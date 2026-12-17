@@ -9,6 +9,8 @@ use gobby_pipelines::executions::{CompletionSubscriberStore, ExecutionStore};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::reads::execution_result;
+
 /// Delivers the endings of pipeline runs, in every project.
 pub struct ExecutionCompletions {
     waiter: Arc<CompletionWaiter>,
@@ -40,8 +42,30 @@ impl ExecutionCompletions {
         outputs: Option<&Map<String, Value>>,
         error: Option<&str>,
     ) {
-        let _ = (&self.waiter, &self.executions);
-        let _ = (execution_id, status, pipeline_name, outputs, error);
+        // Without the row the result goes out without its prompt; the row still has it.
+        let prompt = match self.executions.get_execution(execution_id).await {
+            Ok(run) => run.and_then(|run| run.continuation_prompt),
+            Err(failure) => {
+                tracing::warn!(
+                    target: "gobby",
+                    %execution_id,
+                    error_class = failure.class().as_str(),
+                    "The continuation prompt of an ended run could not be read"
+                );
+                None
+            }
+        };
+        let result = execution_result(
+            status,
+            pipeline_name,
+            outputs.map(|outputs| Value::Object(outputs.clone())),
+            error,
+            prompt.as_deref(),
+        );
+        // Waiters first, so that no mailbox fault or lock holds them.
+        self.waiter
+            .notify(execution_id, &Value::Object(result.clone()));
+        self.deliver(execution_id, &result, "").await;
     }
 
     /// Store one notice of this ending for each subscribed session, wake those sessions once,
@@ -50,7 +74,66 @@ impl ExecutionCompletions {
     /// A notice that could not be stored keeps its row, so a later call delivers it. A failed
     /// wake does not. Python never removes a completed run's rows.
     pub async fn deliver(&self, execution_id: Uuid, result: &Map<String, Value>, message: &str) {
-        let _ = (&self.subscribers, &self.mailbox);
-        let _ = (execution_id, result, message);
+        let mut sessions = match self
+            .subscribers
+            .get_completion_subscribers(execution_id)
+            .await
+        {
+            Ok(sessions) => sessions,
+            Err(failure) => {
+                tracing::warn!(
+                    target: "gobby",
+                    %execution_id,
+                    error_class = failure.class().as_str(),
+                    "The subscribers of an ended run could not be read"
+                );
+                return;
+            }
+        };
+        if sessions.is_empty() {
+            return;
+        }
+        sessions.sort_unstable();
+
+        let mut served = Vec::with_capacity(sessions.len());
+        let mut notices = Vec::with_capacity(sessions.len());
+        for session_id in sessions {
+            match self
+                .mailbox
+                .write_completion_notice(session_id, execution_id, result, message)
+                .await
+            {
+                Ok(Some(notice)) => {
+                    served.push(session_id);
+                    notices.push(notice);
+                }
+                // The session no longer exists, so nobody is left to notify.
+                Ok(None) => served.push(session_id),
+                Err(failure) => tracing::warn!(
+                    target: "gobby",
+                    %execution_id,
+                    %session_id,
+                    error_class = failure.class().as_str(),
+                    "The completion notice of a subscribed session could not be stored"
+                ),
+            }
+        }
+
+        // A notice that is already read is skipped by the wake.
+        self.mailbox.wake_completion_notices(&notices).await;
+
+        if let Err(failure) = self
+            .subscribers
+            .remove_completion_subscribers(execution_id, Some(&served))
+            .await
+        {
+            tracing::warn!(
+                target: "gobby",
+                %execution_id,
+                sessions = served.len(),
+                error_class = failure.class().as_str(),
+                "The served subscribers of an ended run could not be removed"
+            );
+        }
     }
 }

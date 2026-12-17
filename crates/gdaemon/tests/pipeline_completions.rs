@@ -589,6 +589,11 @@ fn logs_never_contain_results_errors_or_prompts() {
         .with(filter_fn(|line| line.target().starts_with("gobby")));
     let completions = completions(&fx, &Arc::default(), &Dispatcher::new(Wake::Failed));
     let outputs = object(json!({"secret-key": "secret-output"}));
+    // tracing caches whether each log line is enabled for the whole process. While one
+    // dispatcher is registered, a line first reached by a parallel test without a subscriber
+    // is cached as off, and this capture would miss it. A second live dispatcher makes every
+    // cache rebuild ask each registered dispatcher, this capture included.
+    let _rebuild_all = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     {
         let _subscriber = tracing::subscriber::set_default(subscriber);
         fx.run(async {
@@ -599,9 +604,14 @@ fn logs_never_contain_results_errors_or_prompts() {
         });
     }
     let logs = String::from_utf8(logs.0.lock().unwrap().clone()).expect("UTF-8 logs");
-    // The refused notice is reported by its ids, which also proves that the capture works.
-    assert!(logs.contains(&id.to_string()), "{logs}");
-    assert!(logs.contains(&FIRST.to_string()), "{logs}");
+    // Each line the test reaches is present, so none of the absences below is vacuous: the
+    // refused notice by its ids, and the failed wake by its count and class.
+    let refused = format!("execution_id={id} session_id={FIRST}");
+    assert_eq!(logs.matches(&refused).count(), 2, "{logs}");
+    assert!(
+        logs.contains("notices=1 error_class=\"unavailable\""),
+        "{logs}"
+    );
     assert!(!logs.contains("secret-"), "{logs}");
     assert!(!logs.contains("synthetic-wake-text"), "{logs}");
 }
