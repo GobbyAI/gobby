@@ -31,10 +31,12 @@ use super::super::hook_execution::{HookExecution, RulePass};
 use super::allow_audit::{AllowAudit, AllowAuditSettings, AuditedDriver};
 use super::gateway::GatewayPolicy;
 use super::observer_host::{ComposedObserverReads, ObserverHost};
+use super::path_host::HubPathFacts;
 use crate::mcp::dispatch::PreDispatch;
 
 /// Inputs supplied by the caller when building the dormant rule pass.
 pub struct PolicySeams {
+    pub hub_paths: Option<HubPathFacts>,
     pub proxies: Arc<dyn ProxyHooks>,
     pub observer_host: ObserverHost,
     pub registrations: Arc<dyn ToolRegistrations>,
@@ -137,6 +139,7 @@ pub struct RulePasses {
 /// driver orders each session's passes.
 pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     let PolicySeams {
+        hub_paths: _,
         proxies,
         observer_host,
         registrations,
