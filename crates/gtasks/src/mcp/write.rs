@@ -631,9 +631,8 @@ async fn escalation(
                 code,
             ))
         }
-        // A UUID resolves without project scope, and the row lock confines it to the caller's
-        // project, so a task of another project is refused here with the resolver's answer
-        // for a UUID that names no task.
+        // A UUID resolves in any project, as Python's does; a task gone before its row lock
+        // answers as the resolver answers a UUID that names no task.
         Err(WriteError::NotFound(_)) => Ok(unresolved(format!("Task {reference} not found"))),
         Err(error) => Err(write_failure(error)),
     }

@@ -8,9 +8,12 @@ use std::future::Future;
 use std::pin::Pin;
 
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::session_variables::SessionVariableTransfer;
 use uuid::Uuid;
 
-use super::claims::{ClaimAuthorityRefusal, ClaimedTransition, require_claim_authority_locked};
+use super::claims::{
+    ClaimAuthorityRefusal, ClaimedTransition, release_projection, require_claim_authority_locked,
+};
 use super::{WriteError, column};
 use crate::close::{CloseRefusal, close_vacated_parent};
 use crate::closure::ClosureEvaluator;
@@ -94,13 +97,24 @@ pub async fn delete_task(
 const GRAPH_CHANGED: &str = "The tasks this delete reaches changed while it ran; \
                              nothing was deleted. Retry the delete.";
 
+/// The refusal of a delete whose deleted tasks gained a claim holder after it locked them.
+const HOLDERS_CHANGED: &str = "The sessions holding claims on the tasks this delete removes \
+                               changed while it ran; nothing was deleted. Retry the delete.";
+
+/// What an authorized delete checked before it wrote: the tasks it may remove and the claim
+/// holders it locked for their release.
+struct Checked {
+    tasks: HashSet<String>,
+    holders: Vec<Uuid>,
+}
+
 /// [`delete_task`] inside the caller's transaction. With `checked`, a task the walk reaches
-/// outside that set refuses the whole delete.
+/// outside its set, or a claim holder outside its locked holders, refuses the whole delete.
 async fn delete_in(
     tx: &Transaction<'_>,
     task_id: &str,
     mode: DeleteMode,
-    checked: Option<&HashSet<String>>,
+    checked: Option<&Checked>,
 ) -> Result<Deleted, WriteError> {
     let Some(origin) = tx
         .query_opt(
@@ -126,13 +140,67 @@ async fn delete_in(
     let walk = Walk {
         mode,
         origin_path: &origin_path,
-        checked,
+        checked: checked.map(|checked| &checked.tasks),
     };
-    delete_one(tx, task_id.to_owned(), walk, &mut visited).await?;
+    // Only rows this transaction removed are released; a visited id whose row was already gone
+    // releases nothing.
+    let mut deleted = Vec::new();
+    delete_one(tx, task_id.to_owned(), walk, &mut visited, &mut deleted).await?;
+    let holders = claim_holders(tx, &deleted).await?;
+    match checked {
+        Some(checked)
+            if holders
+                .iter()
+                .any(|holder| !checked.holders.contains(holder)) =>
+        {
+            return Err(WriteError::Invalid(HOLDERS_CHANGED.to_owned()));
+        }
+        Some(_) => {}
+        None => lock_holders(tx, &holders).await?,
+    }
+    for holder in holders {
+        release_projection(tx, holder, &deleted).await?;
+    }
     Ok(Deleted {
         found: true,
         closure_intent,
     })
+}
+
+/// The sessions whose `claimed_tasks` list any of `tasks`. A delete releases each deleted task
+/// from every such session, as a claim release does; Python's delete leaves the entries, which
+/// then refuse the holder's edits and commits as live-attributed to a task that no longer exists
+/// (a declared difference).
+async fn claim_holders(tx: &Transaction<'_>, tasks: &[String]) -> Result<Vec<Uuid>, WriteError> {
+    tx.query(
+        "SELECT session_id FROM session_variables
+         WHERE jsonb_typeof(variables -> 'claimed_tasks') = 'object'
+           AND variables -> 'claimed_tasks' ?| $1::text[]",
+        &[&tasks],
+    )
+    .await?
+    .iter()
+    .map(|row| column(row, 0))
+    .collect()
+}
+
+/// Hold `holders`' variables for their release in release_task_claim's order: the task rows,
+/// then the session-variable transfer lock, then the variable rows.
+async fn lock_holders(tx: &Transaction<'_>, holders: &[Uuid]) -> Result<(), WriteError> {
+    if holders.is_empty() {
+        return Ok(());
+    }
+    tx.acquire_lock(&SessionVariableTransfer::new(holders.iter().copied()))
+        .await?;
+    // Python's handoff writers lock this row FOR UPDATE without the transfer lock
+    // (src/gobby/sessions/handoff.py:491, 515, 679, 755, 800).
+    tx.query(
+        "SELECT 1 FROM session_variables WHERE session_id = ANY($1)
+         ORDER BY session_id FOR UPDATE",
+        &[&holders],
+    )
+    .await?;
+    Ok(())
 }
 
 /// A delete by a caller through the MCP tool (`_lifecycle_delete.py:19-66`).
@@ -160,10 +228,6 @@ pub(crate) enum DeleteOutcomeKind {
         task: Uuid,
         seq: Option<i32>,
         refusal: ClaimAuthorityRefusal,
-    },
-    /// The cascade reaches a task outside the caller's project, named by the project's name.
-    OutsideProject {
-        project: String,
     },
     /// Python's `TaskHasChildrenError`, with its message.
     HasChildren(String),
@@ -193,8 +257,9 @@ impl From<TransactionError> for DeleteRefusal {
 ///
 /// Python checks the caller's authority over the named task only, then deletes node by node
 /// (`_lifecycle_delete.py:36`, `_lifecycle.py:441-540`). Here every task the delete removes is
-/// locked FOR UPDATE, must be in the caller's project, and must pass the named task's
-/// authority rule before anything is written; one refusal rolls the whole delete back. The
+/// locked FOR UPDATE, in whatever project it is, as Python's walk reads none, and must pass
+/// the named task's authority rule before anything is written; one refusal rolls the whole
+/// delete back. A `manage_task_claims` grant counts only in the caller's project. The
 /// parent the open origin left is evaluated after commit, and a walk failure leaves the delete
 /// committed.
 pub(crate) async fn delete_claimed(
@@ -229,9 +294,8 @@ async fn authorized_delete_in(
     tx.acquire_lock(&ClaimedTransition).await?;
     let Some(origin) = tx
         .query_opt(
-            "SELECT seq_num, path_cache FROM tasks
-             WHERE id = $1 AND project_id = $2 FOR UPDATE",
-            &[&delete.task_id, &delete.project_id],
+            "SELECT seq_num, path_cache FROM tasks WHERE id = $1 FOR UPDATE",
+            &[&delete.task_id],
         )
         .await?
     else {
@@ -254,26 +318,14 @@ async fn authorized_delete_in(
             }
             let rows = tx
                 .query(
-                    "SELECT id, project_id, seq_num FROM tasks
+                    "SELECT id, seq_num FROM tasks
                      WHERE id = ANY($1) ORDER BY id FOR UPDATE",
                     &[&unlocked],
                 )
                 .await?;
             for row in &rows {
                 let id: Uuid = column(row, 0)?;
-                if column::<Uuid>(row, 1)? != delete.project_id {
-                    let project = tx
-                        .query_opt(
-                            "SELECT name FROM projects WHERE id = $1",
-                            &[&delete.project_id],
-                        )
-                        .await?
-                        .map(|row| column::<String>(&row, 0))
-                        .transpose()?
-                        .unwrap_or_else(|| delete.project_id.to_string());
-                    return Err(stopped(DeleteOutcomeKind::OutsideProject { project }));
-                }
-                seqs.insert(id, column(row, 2)?);
+                seqs.insert(id, column(row, 1)?);
                 locked.insert(id);
             }
         };
@@ -284,7 +336,13 @@ async fn authorized_delete_in(
         others.sort_unstable();
         members.extend(others);
     }
-    let checked_set: HashSet<String> = members.iter().map(Uuid::to_string).collect();
+    let tasks: HashSet<String> = members.iter().map(Uuid::to_string).collect();
+    // The grant read below may hold session_variables in SHARE mode, which a holder's variable
+    // write waits on while it holds that holder's mutation lock. Every holder is therefore
+    // locked first, in reopen_claimed's order, and the release takes no lock after the grant.
+    let holders = claim_holders(tx, &tasks.iter().cloned().collect::<Vec<_>>()).await?;
+    lock_holders(tx, &holders).await?;
+    let checked_set = Checked { tasks, holders };
     for task in members {
         let checked = require_claim_authority_locked(
             tx,
@@ -384,6 +442,7 @@ fn delete_one<'a>(
     task_id: String,
     walk: Walk<'a>,
     visited: &'a mut HashSet<String>,
+    deleted: &'a mut Vec<String>,
 ) -> Step<'a> {
     let Walk {
         mode, origin_path, ..
@@ -427,7 +486,7 @@ fn delete_one<'a>(
                 )
                 .await?;
             for child in &children {
-                delete_one(tx, column(child, 0)?, walk, visited).await?;
+                delete_one(tx, column(child, 0)?, walk, visited, deleted).await?;
             }
             // Never follow a dependent that is the origin or its ancestor.
             let dependents = tx
@@ -441,7 +500,7 @@ fn delete_one<'a>(
             for dependent in &dependents {
                 let path: String = column::<Option<String>>(dependent, 1)?.unwrap_or_default();
                 if !is_origin_or_ancestor(&path, origin_path) {
-                    delete_one(tx, column(dependent, 0)?, walk, visited).await?;
+                    delete_one(tx, column(dependent, 0)?, walk, visited, deleted).await?;
                 }
             }
         }
@@ -457,8 +516,13 @@ fn delete_one<'a>(
             &[&task_id],
         )
         .await?;
-        tx.execute("DELETE FROM tasks WHERE id = $1::text::uuid", &[&task_id])
-            .await?;
+        if tx
+            .execute("DELETE FROM tasks WHERE id = $1::text::uuid", &[&task_id])
+            .await?
+            == 1
+        {
+            deleted.push(task_id);
+        }
         Ok(())
     })
 }

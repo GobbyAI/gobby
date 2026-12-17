@@ -28,7 +28,10 @@ const HOME: &str = "/synthetic/node";
 const ROOT: &str = "/synthetic/node/task-checkout";
 const MAIN: &str = "/synthetic/node/main-checkout";
 const COMMON_DIR: &str = "/synthetic/node/main-checkout/.git\n";
+/// The main checkout of OTHER_PROJECT on the node, on `fixture-other`.
+const OTHER_MAIN: &str = "/synthetic/node/other-main-checkout";
 const INTEGRATION_TIP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OTHER_TIP: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const AGENT: &str = "fixture-merger";
 /// The provider session id `driver_cases::event` carries.
 const EXTERNAL_ID: &str = "fixture-provider-session";
@@ -40,6 +43,8 @@ const TASK: Uuid = Uuid::from_u128(0x0b11_0002);
 const DEFINITION: Uuid = Uuid::from_u128(0x0b11_0003);
 const WORKTREE: Uuid = Uuid::from_u128(0x0b11_0004);
 const RULE: Uuid = Uuid::from_u128(0x0b11_0005);
+/// A project other than the admitted one, owning the task in a cross-project world.
+const OTHER_PROJECT: Uuid = Uuid::from_u128(0x0b11_0006);
 
 /// Where the worktree row for ROOT is registered, if anywhere.
 #[derive(Clone, Copy)]
@@ -63,6 +68,9 @@ struct Case {
     main_checkout: bool,
     detached: bool,
     common_dir_fails: bool,
+    /// The task belongs to OTHER_PROJECT, whose node main checkout is OTHER_MAIN; the admitted
+    /// project keeps its own main checkout at MAIN. The delivery merges `fixture-other`.
+    cross_project: bool,
 }
 
 const PROVEN: Case = Case {
@@ -73,6 +81,7 @@ const PROVEN: Case = Case {
     main_checkout: true,
     detached: false,
     common_dir_fails: false,
+    cross_project: false,
 };
 
 /// The node's two checkouts: the task checkout at ROOT, with no merge in progress and a clean
@@ -147,7 +156,20 @@ impl NodeCheckoutBackend for Node {
                     "fixture-integration^{commit}" | "refs/heads/fixture-integration^{commit}",
                 ],
             ) => Some(INTEGRATION_TIP),
+            (
+                ROOT,
+                [
+                    "rev-parse",
+                    "--verify",
+                    "-q",
+                    "fixture-other^{commit}" | "refs/heads/fixture-other^{commit}",
+                ],
+            ) => Some(OTHER_TIP),
             (ROOT, ["status", "--porcelain", "--untracked-files=no"]) => Some(""),
+            (OTHER_MAIN, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) => {
+                Some("/synthetic/node/other-main-checkout/.git\n")
+            }
+            (OTHER_MAIN, ["symbolic-ref", "--quiet", "HEAD"]) => Some("refs/heads/fixture-other\n"),
             (MAIN, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) => {
                 (!self.case.common_dir_fails).then_some(COMMON_DIR)
             }
@@ -224,11 +246,31 @@ fn admitted(session: Uuid, case: Case) -> Option<(bool, Vec<(String, String)>)> 
             )
             .await
             .expect("bind the session to the node delivery");
+        let task_project = if case.cross_project {
+            client
+                .execute(
+                    "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'fixture-other')",
+                    &[&OTHER_PROJECT.to_string()],
+                )
+                .await
+                .expect("seed the other project");
+            client
+                .execute(
+                    "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                     VALUES ($1::text::uuid, $2::text::uuid, $3)",
+                    &[&NODE.to_string(), &OTHER_PROJECT.to_string(), &OTHER_MAIN],
+                )
+                .await
+                .expect("seed the other project's main checkout");
+            OTHER_PROJECT
+        } else {
+            PROJECT
+        };
         client
             .execute(
                 "INSERT INTO tasks (id, project_id, title)
                  VALUES ($1::text::uuid, $2::text::uuid, 'base merge fixture')",
-                &[&TASK.to_string(), &PROJECT.to_string()],
+                &[&TASK.to_string(), &task_project.to_string()],
             )
             .await
             .expect("seed the task");
@@ -274,7 +316,7 @@ fn admitted(session: Uuid, case: Case) -> Option<(bool, Vec<(String, String)>)> 
                         'fixture-task', $5, 'active')",
                     &[
                         &WORKTREE.to_string(),
-                        &PROJECT.to_string(),
+                        &task_project.to_string(),
                         &machine.to_string(),
                         &task.map(|task| task.to_string()),
                         &ROOT,
@@ -308,11 +350,16 @@ fn admitted(session: Uuid, case: Case) -> Option<(bool, Vec<(String, String)>)> 
             HubDriverStore::new(&pool).with_machine_id(HUB),
         )
         .with_node_checkout(move || Box::new(backend.clone()));
+        let branch = if case.cross_project {
+            "fixture-other"
+        } else {
+            "fixture-integration"
+        };
         let mut hook = event(SessionSource::Claude);
         hook.event_type = HookEventType::BeforeTool;
         hook.data = json!({
             "tool_name": "Bash",
-            "tool_input": {"command": "git merge fixture-integration"},
+            "tool_input": {"command": format!("git merge {branch}")},
         })
         .as_object()
         .cloned()
@@ -437,4 +484,44 @@ fn isolated_unprovable_base_merge_authority_is_not_admitted() {
     }
     let expected: Vec<_> = cases.iter().map(|(label, _)| (*label, false)).collect();
     assert_eq!(answers, expected);
+}
+
+/// base_merge_commits.py:68-140: the main checkout is the one of the worktree's own task
+/// project, whatever project the delivery was admitted under. A task of another project merges
+/// that project's main branch, and only the task checkout and that project's main checkout are
+/// read; the admitted project's main checkout never is.
+#[test]
+fn isolated_cross_project_task_merges_its_own_projects_main_branch() {
+    let cross = Case {
+        cross_project: true,
+        ..PROVEN
+    };
+    let Some((admitted, reads)) = admitted(Uuid::from_u128(0x0b11_0030), cross) else {
+        return;
+    };
+    assert!(
+        admitted,
+        "the other project's merge is admitted; git reads: {reads:?}"
+    );
+    let mut cwds: Vec<_> = reads.iter().map(|(cwd, _)| cwd.as_str()).collect();
+    cwds.sort_unstable();
+    cwds.dedup();
+    assert_eq!(cwds, [OTHER_MAIN, ROOT], "git reads: {reads:?}");
+}
+
+/// base_merge_commits.py:68-140: the cross-project world still needs the capability.
+#[test]
+fn isolated_cross_project_merge_without_the_capability_is_not_admitted() {
+    let cross = Case {
+        capability: false,
+        cross_project: true,
+        ..PROVEN
+    };
+    let Some((admitted, reads)) = admitted(Uuid::from_u128(0x0b11_0031), cross) else {
+        return;
+    };
+    assert!(
+        !admitted,
+        "no capability admits nothing; git reads: {reads:?}"
+    );
 }

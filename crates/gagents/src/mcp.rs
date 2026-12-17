@@ -1,7 +1,7 @@
 //! Typed MCP checkout entry point.
 
 use crate::{
-    checkout_attribution, checkout_queries,
+    checkout_attribution, checkout_queries, checkout_status, checkout_sync,
     deletion::{self, Kind, Options, Outcome},
     effects::LocalRemovalSurface,
 };
@@ -71,12 +71,27 @@ async fn dispatch(
     arguments: &Value,
 ) -> Result<Value, DomainError> {
     if let Some(result) =
+        crate::checkout_cleanup::mcp(context, project, caller, server, tool, arguments).await
+    {
+        return result;
+    }
+    if let Some(result) =
         checkout_attribution::mcp(context, project, caller, session, server, tool, arguments).await
     {
         return result;
     }
     if let Some(result) =
         checkout_queries::mcp(context, project, caller, server, tool, arguments).await
+    {
+        return result;
+    }
+    if let Some(result) =
+        checkout_status::mcp(context, project, caller, session, server, tool, arguments).await
+    {
+        return result;
+    }
+    if let Some(result) =
+        checkout_sync::mcp(context, project, caller, server, tool, arguments).await
     {
         return result;
     }

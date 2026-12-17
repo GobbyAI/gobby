@@ -1645,6 +1645,31 @@ fn a_proxy_rest_call_waits_the_configured_tool_timeout_plus_slack() {
     });
 }
 
+#[test]
+fn a_proxied_builtin_call_outlives_the_external_tool_timeout() {
+    let hub = Hub::start();
+    hub.configure("mcp_client_proxy.tool_timeout", &json!(1));
+    hub.runtime.block_on(async {
+        let fixture =
+            Fixture::scaled(&hub, Duration::from_millis(100), Duration::from_secs(1)).await;
+        let server = "gobby-tasks-ops";
+        let tool = "land_commit";
+        let arguments = json!({"task_id": "#1", "commit_sha": "fixture-candidate"});
+        fixture.decide(ticketed(server, tool, arguments.clone()));
+        let result = json!({"success": true, "landing": "fixture-landing"});
+        fixture.endpoint(Ep::Late(Duration::from_millis(1500), result.clone()));
+
+        let reply = fixture
+            .send(&Req::call(server, tool, arguments).wrapped())
+            .await;
+        assert_eq!(reply, ok(result), "the built-in landing reply must survive");
+        assert_eq!(
+            fixture.log.events(),
+            ["context", "op before", "endpoint", "op after"]
+        );
+    });
+}
+
 /// A Native call the policy rewrites to a Proxy target carries the configured tool timeout
 /// to the endpoint, and the client waits it out as for a call made to the Proxy tool.
 /// Scaled as above: a 2 s tool timeout over a 1 s route deadline, answered at 1.5 s.

@@ -21,6 +21,7 @@ use super::driver::{
 };
 use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
 use super::lifecycle::tool_identity;
+use super::mcp_injection_cache::InlineMcp;
 pub use super::pass::PassMode;
 use super::pass::{
     AllowEvaluation, BlockGate, CheckoutHelpers, GATE_HEADER, HelperContext, HelperHost, LoopScope,
@@ -157,6 +158,12 @@ pub trait PassRunner: Send {
         None
     }
 
+    /// Lend the host's inline MCP port, whose late results an allowed hook with model context
+    /// delivers. None when no port is bound.
+    fn inline_mcp(&self) -> Option<&dyn InlineMcp> {
+        None
+    }
+
     /// The fact reads and admitted project path for the after-tool ledger reconcile, lent only
     /// when the driver loaded the session's variables (hooks.py:721). None skips it.
     fn reconcile_reads(&self) -> Option<(&dyn FactReads, &str)> {
@@ -177,6 +184,17 @@ pub trait PassRunner: Send {
         _releases: &'a [CleanLedgerRelease],
     ) -> BoxFut<'a, Result<(), ReleaseError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// The gates of the before-tool retry-limit lane ([`PassMode::RetryLimit`]). None by default.
+    fn retry_limit<'a>(
+        &'a mut self,
+        _triggers: &'a [RuleTriggerEvent],
+        _data: &'a Map<String, Value>,
+        _variables: &'a Map<String, Value>,
+        _facts: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<Vec<BlockGate>, DriverError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn evaluate<'a>(
@@ -782,6 +800,19 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         mode: PassMode,
     ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
         Box::pin(self.run_pass(triggers, data, variables, facts, mode))
+    }
+
+    fn retry_limit<'a>(
+        &'a mut self,
+        triggers: &'a [RuleTriggerEvent],
+        data: &'a Map<String, Value>,
+        variables: &'a Map<String, Value>,
+        facts: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<Vec<BlockGate>, DriverError>> {
+        Box::pin(async move {
+            let lane = self.run_pass(triggers, data, variables, facts, PassMode::RetryLimit);
+            Ok(lane.await?.gates)
+        })
     }
 }
 

@@ -1,5 +1,5 @@
 use gobby_agents::session_port::{
-    RunRow, RunSelector, SessionLink, containing_worktree_id, run_rows,
+    RunRow, RunSelector, SessionLink, active_run_count, containing_worktree_id, run_rows,
 };
 use gobby_core::{
     postgres::connect_readwrite_without_grant,
@@ -187,6 +187,67 @@ async fn run_rows_match_python_reads() -> TestResult {
             Ok(())
         })
         .await?;
+    Ok(())
+}
+
+// Python's lease handoff counts len(list_active_for_machine(machine)) (src/gobby/agents/runner.py:184-186):
+// queued, running and pending runs of one machine, at the listing's default limit of 100
+// (src/gobby/storage/agents/_queries.py:433-475).
+#[tokio::test]
+async fn active_run_count_matches_python() -> TestResult {
+    let fixture = Fixture::open().await?;
+    let client = fixture.pool.get().await?;
+    let mut n = 100;
+    let mut insert = async |machine: Uuid, status: &str| -> TestResult {
+        n += 1;
+        client.execute("INSERT INTO agent_runs(id,machine_id,parent_session_id,status,provider,prompt) VALUES ($1,$2,$3,$4,'fixture','fixture')", &[&run(n), &machine, &A, &status]).await?;
+        Ok(())
+    };
+    for status in [
+        "queued",
+        "pending",
+        "running",
+        "running",
+        "completed",
+        "failed",
+        "error",
+        "success",
+        "timeout",
+        "cancelled",
+    ] {
+        insert(MACHINE, status).await?;
+    }
+    for status in ["queued", "running"] {
+        insert(REMOTE, status).await?;
+    }
+    assert_eq!(
+        active_run_count(&client, MACHINE).await?,
+        4,
+        "this machine's active runs"
+    );
+    assert_eq!(
+        active_run_count(&client, REMOTE).await?,
+        2,
+        "another machine's runs stay apart"
+    );
+    assert_eq!(
+        active_run_count(&client, OWNER).await?,
+        0,
+        "a machine with no runs"
+    );
+    for _ in 0..99 {
+        insert(REMOTE, "pending").await?;
+    }
+    assert_eq!(
+        active_run_count(&client, REMOTE).await?,
+        100,
+        "the listing's limit caps the count"
+    );
+    assert_eq!(
+        active_run_count(&client, MACHINE).await?,
+        4,
+        "the cap is per machine"
+    );
     Ok(())
 }
 

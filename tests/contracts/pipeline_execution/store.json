@@ -1,0 +1,417 @@
+{
+  "executions": {
+    "queries": {
+      "ambiguous_prefix": {
+        "error": "ValueError",
+        "message": "Execution reference is ambiguous: 8400002"
+      },
+      "failed_count": 1,
+      "filtered_count": 2,
+      "filtered_list": [
+        "84000021-0000-4000-8000-000000000000"
+      ],
+      "foreign_prefix": {
+        "error": "ValueError",
+        "message": "Cannot resolve execution reference: 84000022"
+      },
+      "foreign_read": null,
+      "full_reference": {
+        "value": "84000020-0000-4000-8000-000000000000"
+      },
+      "missing_prefix": {
+        "error": "ValueError",
+        "message": "Cannot resolve execution reference: 84000099"
+      },
+      "search_error": [
+        "84000020-0000-4000-8000-000000000000"
+      ],
+      "search_without_errors": [],
+      "unique_prefix": {
+        "value": "84000021-0000-4000-8000-000000000000"
+      }
+    },
+    "transitions": {
+      "completed": {
+        "completed_at": "<timestamp>",
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": null,
+        "id": "84000010-0000-4000-8000-000000000000",
+        "inputs_json": "{\"label\":\"input\"}",
+        "outputs_json": "{\"result\":1}",
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-store-transitions",
+        "project_id": "44080000-0000-4000-8000-000000000001",
+        "resume_token": "synthetic-token",
+        "review_json": null,
+        "session_id": null,
+        "status": "completed",
+        "updated_at": "<timestamp>"
+      },
+      "completed_readback": {
+        "completed_at": "<timestamp>",
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": null,
+        "id": "84000010-0000-4000-8000-000000000000",
+        "inputs_json": "{\"label\":\"input\"}",
+        "outputs_json": "{\"result\":1}",
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-store-transitions",
+        "project_id": "44080000-0000-4000-8000-000000000001",
+        "resume_token": "synthetic-token",
+        "review_json": null,
+        "session_id": null,
+        "status": "completed",
+        "updated_at": "<timestamp>"
+      },
+      "created": {
+        "completed_at": null,
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": null,
+        "id": "84000010-0000-4000-8000-000000000000",
+        "inputs_json": "{\"label\":\"input\"}",
+        "outputs_json": null,
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-store-transitions",
+        "project_id": "44080000-0000-4000-8000-000000000001",
+        "resume_token": null,
+        "review_json": null,
+        "session_id": null,
+        "status": "pending",
+        "updated_at": "<timestamp>"
+      },
+      "created_readback": {
+        "completed_at": null,
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": null,
+        "id": "84000010-0000-4000-8000-000000000000",
+        "inputs_json": "{\"label\":\"input\"}",
+        "outputs_json": null,
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-store-transitions",
+        "project_id": "44080000-0000-4000-8000-000000000001",
+        "resume_token": null,
+        "review_json": null,
+        "session_id": null,
+        "status": "pending",
+        "updated_at": "<timestamp>"
+      },
+      "failed": {
+        "completed_at": "<timestamp>",
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": null,
+        "id": "84000011-0000-4000-8000-000000000000",
+        "inputs_json": null,
+        "outputs_json": null,
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-store-transitions",
+        "project_id": "44080000-0000-4000-8000-000000000001",
+        "resume_token": null,
+        "review_json": null,
+        "session_id": null,
+        "status": "failed",
+        "updated_at": "<timestamp>"
+      },
+      "resume_claim": {
+        "completed_at": null,
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": null,
+        "id": "84000011-0000-4000-8000-000000000000",
+        "inputs_json": null,
+        "outputs_json": null,
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-store-transitions",
+        "project_id": "44080000-0000-4000-8000-000000000001",
+        "resume_token": null,
+        "review_json": null,
+        "session_id": null,
+        "status": "running",
+        "updated_at": "<timestamp>"
+      },
+      "resume_readback": {
+        "completed_at": null,
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": null,
+        "id": "84000011-0000-4000-8000-000000000000",
+        "inputs_json": null,
+        "outputs_json": null,
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-store-transitions",
+        "project_id": "44080000-0000-4000-8000-000000000001",
+        "resume_token": null,
+        "review_json": null,
+        "session_id": null,
+        "status": "running",
+        "updated_at": "<timestamp>"
+      },
+      "running": {
+        "completed_at": null,
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": null,
+        "id": "84000010-0000-4000-8000-000000000000",
+        "inputs_json": "{\"label\":\"input\"}",
+        "outputs_json": null,
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-store-transitions",
+        "project_id": "44080000-0000-4000-8000-000000000001",
+        "resume_token": null,
+        "review_json": null,
+        "session_id": null,
+        "status": "running",
+        "updated_at": "<timestamp>"
+      },
+      "second_resume_claim": null,
+      "terminal_update": null,
+      "token_match": {
+        "completed_at": null,
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": null,
+        "id": "84000010-0000-4000-8000-000000000000",
+        "inputs_json": "{\"label\":\"input\"}",
+        "outputs_json": null,
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-store-transitions",
+        "project_id": "44080000-0000-4000-8000-000000000001",
+        "resume_token": "synthetic-token",
+        "review_json": null,
+        "session_id": null,
+        "status": "waiting_approval",
+        "updated_at": "<timestamp>"
+      },
+      "token_miss": null,
+      "waiting_approval": {
+        "completed_at": null,
+        "continuation_prompt": null,
+        "created_at": "<timestamp>",
+        "definition_json": null,
+        "id": "84000010-0000-4000-8000-000000000000",
+        "inputs_json": "{\"label\":\"input\"}",
+        "outputs_json": null,
+        "parent_execution_id": null,
+        "pipeline_name": "synthetic-store-transitions",
+        "project_id": "44080000-0000-4000-8000-000000000001",
+        "resume_token": "synthetic-token",
+        "review_json": null,
+        "session_id": null,
+        "status": "waiting_approval",
+        "updated_at": "<timestamp>"
+      }
+    }
+  },
+  "history": {
+    "active_readback": {
+      "completed_at": null,
+      "continuation_prompt": null,
+      "created_at": "<timestamp>",
+      "definition_json": null,
+      "id": "84000040-0000-4000-8000-000000000000",
+      "inputs_json": null,
+      "outputs_json": null,
+      "parent_execution_id": null,
+      "pipeline_name": "synthetic-store-history",
+      "project_id": "44080000-0000-4000-8000-000000000001",
+      "resume_token": null,
+      "review_json": null,
+      "session_id": null,
+      "status": "pending",
+      "updated_at": "<timestamp>"
+    },
+    "clear_active": {
+      "blockers": [
+        {
+          "id": "84000040-0000-4000-8000-000000000000",
+          "pipeline_name": "synthetic-store-history",
+          "status": "pending"
+        }
+      ],
+      "blocking_count": 1,
+      "can_clear": false,
+      "deleted_count": 0,
+      "deleted_descendant_count": 0,
+      "descendant_count": 0,
+      "matching_count": 1,
+      "pipeline_name": "synthetic-store-history",
+      "project_id": "44080000-0000-4000-8000-000000000001",
+      "selected_count": 1,
+      "selected_status_counts": {
+        "pending": 1
+      },
+      "status": "blocked",
+      "status_counts": {
+        "pending": 1
+      },
+      "terminal_count": 0
+    },
+    "clear_terminal": {
+      "blockers": [],
+      "blocking_count": 0,
+      "can_clear": false,
+      "deleted_count": 1,
+      "deleted_descendant_count": 0,
+      "descendant_count": 0,
+      "matching_count": 1,
+      "pipeline_name": "synthetic-store-history",
+      "project_id": "44080000-0000-4000-8000-000000000001",
+      "selected_count": 1,
+      "selected_status_counts": {
+        "completed": 1
+      },
+      "status": "cleared",
+      "status_counts": {
+        "completed": 1
+      },
+      "terminal_count": 1
+    },
+    "execution_after_clear": null,
+    "preview_active": {
+      "blockers": [
+        {
+          "id": "84000040-0000-4000-8000-000000000000",
+          "pipeline_name": "synthetic-store-history",
+          "status": "pending"
+        }
+      ],
+      "blocking_count": 1,
+      "can_clear": false,
+      "deleted_count": 0,
+      "deleted_descendant_count": 0,
+      "descendant_count": 0,
+      "matching_count": 1,
+      "pipeline_name": "synthetic-store-history",
+      "project_id": "44080000-0000-4000-8000-000000000001",
+      "selected_count": 1,
+      "selected_status_counts": {
+        "pending": 1
+      },
+      "status": "blocked",
+      "status_counts": {
+        "pending": 1
+      },
+      "terminal_count": 0
+    },
+    "preview_terminal": {
+      "blockers": [],
+      "blocking_count": 0,
+      "can_clear": true,
+      "deleted_count": 0,
+      "deleted_descendant_count": 0,
+      "descendant_count": 0,
+      "matching_count": 1,
+      "pipeline_name": "synthetic-store-history",
+      "project_id": "44080000-0000-4000-8000-000000000001",
+      "selected_count": 1,
+      "selected_status_counts": {
+        "completed": 1
+      },
+      "status": "preview",
+      "status_counts": {
+        "completed": 1
+      },
+      "terminal_count": 1
+    },
+    "steps_after_clear": []
+  },
+  "python_sha": "c05e4d3945e41903d497b37c63bbd39578a6180d",
+  "steps": {
+    "completed": {
+      "approval_timeout_seconds": 30,
+      "approval_token": "synthetic-step-token",
+      "approved_at": null,
+      "approved_by": null,
+      "completed_at": "<timestamp>",
+      "error": null,
+      "execution_id": "84000030-0000-4000-8000-000000000000",
+      "id": "<step-id>",
+      "input_json": "{\"value\":1}",
+      "output_json": "{\"value\":2}",
+      "started_at": "<timestamp>",
+      "status": "completed",
+      "step_id": "synthetic-step"
+    },
+    "created": {
+      "approval_timeout_seconds": null,
+      "approval_token": null,
+      "approved_at": null,
+      "approved_by": null,
+      "completed_at": null,
+      "error": null,
+      "execution_id": "84000030-0000-4000-8000-000000000000",
+      "id": "<step-id>",
+      "input_json": "{\"value\":1}",
+      "output_json": null,
+      "started_at": null,
+      "status": "pending",
+      "step_id": "synthetic-step"
+    },
+    "readback": [
+      {
+        "approval_timeout_seconds": 30,
+        "approval_token": "synthetic-step-token",
+        "approved_at": null,
+        "approved_by": null,
+        "completed_at": "<timestamp>",
+        "error": null,
+        "execution_id": "84000030-0000-4000-8000-000000000000",
+        "id": "<step-id>",
+        "input_json": "{\"value\":1}",
+        "output_json": "{\"value\":2}",
+        "started_at": "<timestamp>",
+        "status": "completed",
+        "step_id": "synthetic-step"
+      }
+    ],
+    "running": {
+      "approval_timeout_seconds": null,
+      "approval_token": null,
+      "approved_at": null,
+      "approved_by": null,
+      "completed_at": null,
+      "error": null,
+      "execution_id": "84000030-0000-4000-8000-000000000000",
+      "id": "<step-id>",
+      "input_json": "{\"value\":1}",
+      "output_json": null,
+      "started_at": "<timestamp>",
+      "status": "running",
+      "step_id": "synthetic-step"
+    },
+    "waiting_approval": {
+      "approval_timeout_seconds": 30,
+      "approval_token": "synthetic-step-token",
+      "approved_at": null,
+      "approved_by": null,
+      "completed_at": null,
+      "error": null,
+      "execution_id": "84000030-0000-4000-8000-000000000000",
+      "id": "<step-id>",
+      "input_json": "{\"value\":1}",
+      "output_json": null,
+      "started_at": "<timestamp>",
+      "status": "waiting_approval",
+      "step_id": "synthetic-step"
+    }
+  },
+  "subscribers": {
+    "after_remove_all": [],
+    "after_selective_remove": [
+      "44080000-0000-4000-8000-000000000004"
+    ],
+    "before": [],
+    "duplicate_add": [
+      "44080000-0000-4000-8000-000000000003"
+    ],
+    "two_subscribers": [
+      "44080000-0000-4000-8000-000000000003",
+      "44080000-0000-4000-8000-000000000004"
+    ]
+  },
+  "version": 1
+}

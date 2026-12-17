@@ -759,8 +759,33 @@ async fn deferred_block_gate_carries_its_effect_metadata() {
             acknowledge_variable: Some("sample_ack".to_owned()),
             delivery: Delivery::OnReceipt,
             recovery_when: Some("True".to_owned()),
+            retry_limit: false,
         }]
     );
+}
+
+// A `retry_limit` rule runs only in its own before-tool lane (core.py:296-304), so the full
+// pass leaves it out (core.py:783 replays the same filtered rules).
+#[tokio::test]
+async fn full_pass_leaves_retry_limit_rules_to_their_lane() {
+    let retry = json!({"event": "before_tool", "retry_limit": true, "effects": [{
+        "type": "block",
+        "reason": "Retry sample"
+    }]});
+    let mut repo = Repository::new(vec![
+        row(1, "fixture-retry", 10, None, retry),
+        row(2, "fixture-ordinary", 20, None, block("Ordinary sample")),
+    ]);
+    let result = subject()
+        .evaluate(&mut repo, &PassInput::default())
+        .await
+        .unwrap();
+    let provenance: Vec<_> = result
+        .gates
+        .iter()
+        .map(|gate| (gate.rule_name.as_str(), gate.retry_limit))
+        .collect();
+    assert_eq!(provenance, [("fixture-ordinary", false)]);
 }
 
 // Fill red (ruling 4fd24de1): once a gate is set, a later rule's inline gate carries no
@@ -794,6 +819,7 @@ async fn later_inline_gate_carries_no_delivery_metadata() {
                 acknowledge_variable: None,
                 delivery: Delivery::Eager,
                 recovery_when: None,
+                retry_limit: false,
             },
             BlockGate {
                 rule_name: "fixture-inline".to_owned(),
@@ -802,6 +828,7 @@ async fn later_inline_gate_carries_no_delivery_metadata() {
                 acknowledge_variable: None,
                 delivery: Delivery::Eager,
                 recovery_when: None,
+                retry_limit: false,
             },
         ]
     );

@@ -29,6 +29,10 @@ use gobby_workflows::event::{ContextPart, HookDecision, HookEvent, HookEventType
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+pub mod agent_instructions;
+mod body;
+pub use body::HubMaterializedActivation;
+
 /// The session variable that holds a help-deferred startup (session_materialize.py:19).
 const DEFERRED: &str = "_help_deferred_activation";
 /// The event metadata key naming the delivery's bound session row.
@@ -311,29 +315,20 @@ impl DeferredMaterialization for HubDeferredMaterialization {
                 })
                 .await
                 .map_err(|error| handler(format!("{error:?}")))?;
-            // The driver persisted the pass's eager changes. Its staged effects ride the
-            // delivery's own receipt, as Python re-records them into the worker staging
-            // (workflows/hooks.py:925-935).
-            if pass.staged_effects != StagedEffects::default() {
-                let staged = serde_json::to_value(&pass.staged_effects)
-                    .map_err(|error| handler(error.to_string()))?;
-                event
-                    .metadata
-                    .insert(STARTUP_STAGED_EFFECTS.to_owned(), staged);
-            }
+            let mut staged = pass.staged_effects;
             if matches!(
                 pass.response.decision,
                 HookDecision::Block | HookDecision::Deny
             ) {
+                carry_startup_effects(event, &staged)?;
                 return Ok(Some(pass.response));
             }
-            if let Some(block) = self
-                .webhooks
-                .blocking(&start, deadline)
-                .await
-                .map_err(|error| handler(error.to_string()))?
-            {
-                return Ok(Some(block));
+            match self.webhooks.blocking(&start, deadline).await {
+                Ok(None) => {}
+                outcome => {
+                    carry_startup_effects(event, &staged)?;
+                    return outcome.map_err(|error| handler(error.to_string()));
+                }
             }
             context.extend(pass.response.context_contributors());
 
@@ -358,19 +353,28 @@ impl DeferredMaterialization for HubDeferredMaterialization {
                 terminal_context: terminal_context(event),
             });
             if event.event_type != HookEventType::BeforeAgent {
-                match self
+                let instructions = match self
                     .agent_instructions
                     .inject(event, &session, &mut startup)
                     .await
                 {
-                    Ok(()) => {}
-                    Err(HandlerError::Handler { message }) => tracing::warn!(
-                        error = %message,
-                        "Agent instructions refused during activation"
-                    ),
-                    Err(error) => return Err(error),
+                    Ok(()) => agent_instructions::take_staged_effects(&mut startup),
+                    Err(HandlerError::Handler { message }) => {
+                        tracing::warn!(error = %message, "Agent instructions refused during activation");
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                };
+                match instructions {
+                    Ok(Some(instructions)) => staged = staged.merge(&instructions),
+                    Ok(None) => {}
+                    Err(error) => {
+                        carry_startup_effects(event, &staged)?;
+                        return Err(error);
+                    }
                 }
             }
+            carry_startup_effects(event, &staged)?;
             if let Err(error) = self.webhooks.dispatch(&start, &startup).await {
                 tracing::warn!(%error, "Startup webhook dispatch failed");
             }
@@ -456,6 +460,19 @@ impl AdmissionRelease for NoAdmission {
 
 fn handler(message: String) -> HandlerError {
     HandlerError::Handler { message }
+}
+
+fn carry_startup_effects(
+    event: &mut HookEvent,
+    staged: &StagedEffects,
+) -> Result<(), HandlerError> {
+    if *staged != StagedEffects::default() {
+        let staged = serde_json::to_value(staged).map_err(|error| handler(error.to_string()))?;
+        event
+            .metadata
+            .insert(STARTUP_STAGED_EFFECTS.to_owned(), staged);
+    }
+    Ok(())
 }
 
 /// The delivery's bound session row id, when it names one.
