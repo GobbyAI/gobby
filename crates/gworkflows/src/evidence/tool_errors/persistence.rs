@@ -1,12 +1,15 @@
 //! Dormant session-variable owner for native tool outcomes.
 
+use chrono::{DateTime, SecondsFormat};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::session_variables::{SessionVariableError, mutate_in};
-use serde_json::{Map, Value};
+use gobby_core::tool_outcomes::hook_event_tool_outcome;
+use gobby_sessions::open_tool_errors::{OpenToolError, normalize_open_tool_error_records};
+use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::observe_tool_failure;
+use super::{ToolFailureObservation, is_wrapper_echo, observe_tool_failure};
 use crate::event::HookEvent;
 
 const OPEN_ERRORS: &str = "open_tool_errors";
@@ -17,16 +20,12 @@ pub async fn track_tool_outcome(
     session_id: Uuid,
     event: &HookEvent,
 ) -> Result<(), SessionVariableError> {
-    let mut data = event.data.clone();
-    data.insert(
-        "is_failure".into(),
-        event
-            .metadata
-            .get("is_failure")
-            .cloned()
-            .unwrap_or_default(),
-    );
-    let data = Value::Object(data);
+    if is_wrapper_echo(&event.data) {
+        return Ok(());
+    }
+    let mut data = Value::Object(event.data.clone());
+    let outcome = hook_event_tool_outcome(&data, &Value::Object(event.metadata.clone()));
+    data["is_failure"] = json!(outcome.succeeded() == Some(false));
     pool.transaction(None, async |txn| {
         mutate_in(txn, session_id, &[OPEN_ERRORS], false, |variables| {
             ((), update(variables, &data, event.timestamp))
@@ -36,16 +35,56 @@ pub async fn track_tool_outcome(
     .await
 }
 
-fn update(_variables: &mut Map<String, Value>, data: &Value, _occurred_at: OffsetDateTime) -> bool {
-    let _observation = observe_tool_failure(data);
-    false
+fn update(variables: &mut Map<String, Value>, data: &Value, occurred_at: OffsetDateTime) -> bool {
+    let observation = observe_tool_failure(data);
+    let Some(identity) = observation.identity() else {
+        return false;
+    };
+    let mut records =
+        normalize_open_tool_error_records(variables.get(OPEN_ERRORS).unwrap_or(&Value::Null));
+    let matches = |record: &OpenToolError| {
+        record.tool == identity.tool && record.target_key == identity.target
+    };
+    if let ToolFailureObservation::Failed { error, .. } = &observation {
+        let Some(timestamp) = DateTime::from_timestamp(occurred_at.unix_timestamp(), 0) else {
+            return false;
+        };
+        let timestamp = timestamp.to_rfc3339_opts(SecondsFormat::Secs, false);
+        if let Some(record) = records.iter_mut().find(|record| matches(record)) {
+            record.error = error.expose().into();
+            if timestamp > record.last_at {
+                record.last_at = timestamp;
+            }
+            record.count = record.count.saturating_add(1);
+        } else {
+            records.extend(normalize_open_tool_error_records(&json!([{
+                "tool": identity.tool,
+                "target_key": identity.target,
+                "error": error.expose(),
+                "first_at": timestamp,
+                "last_at": timestamp,
+                "count": 1
+            }])));
+        }
+        records = normalize_open_tool_error_records(&record_values(&records));
+    } else {
+        let count = records.len();
+        records.retain(|record| !matches(record));
+        if records.len() == count {
+            return false;
+        }
+    }
+    variables.insert(OPEN_ERRORS.into(), record_values(&records));
+    true
+}
+
+fn record_values(records: &[OpenToolError]) -> Value {
+    Value::Array(records.iter().map(OpenToolError::to_json).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gobby_sessions::open_tool_errors::normalize_open_tool_error_records;
-    use serde_json::json;
     use time::Duration;
 
     fn tool_outcome(path: &str, failure: bool, message: &str) -> Value {
