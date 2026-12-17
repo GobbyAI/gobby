@@ -18,6 +18,7 @@ pub mod ws_decisions;
 pub mod ws_handoff;
 pub mod ws_heartbeat;
 pub mod ws_observe;
+pub mod ws_reconnect;
 pub mod ws_turn;
 
 pub use admission::NodeHistoryDelete;

@@ -71,6 +71,7 @@ pub struct ChatRuntime {
     state: Mutex<ChatState>,
     pub(crate) config_host: Option<Arc<dyn ConfigHost>>,
     pub(crate) decision_host: Option<Arc<dyn DecisionHost>>,
+    pub(crate) reconnect_host: Option<Arc<dyn crate::ws_reconnect::ReconnectHost>>,
     pub(crate) turn_host: Option<Arc<dyn TurnHost>>,
     pub(crate) observation: ObserveRuntime,
 }
@@ -181,6 +182,13 @@ pub(crate) fn caller_permits(
 }
 
 impl WsLifecyclePort for ChatRuntime {
+    fn connected<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+    ) -> BoxFut<'a, Result<(), WsHandlerError>> {
+        Box::pin(self.rebroadcast_pending(connection))
+    }
+
     fn disconnected<'a>(
         &'a self,
         connection: &'a WsConnection,
