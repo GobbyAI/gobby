@@ -6,6 +6,7 @@ pub mod family;
 pub mod files;
 mod http;
 pub mod hubs;
+pub mod install;
 pub mod local;
 pub mod materialize;
 pub mod mcp;

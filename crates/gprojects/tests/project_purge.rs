@@ -6,7 +6,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
 use gobby_core::admission::Caller;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::project_fence::ProjectWriteFence;
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_projects::ProjectsFamily;
@@ -99,6 +99,10 @@ struct Lease {
 
 impl PurgeGrants for Ports {
     type Lease = Lease;
+
+    async fn admits(&self, _: &Transaction<'_>, _: Uuid) -> Result<bool, TransactionError> {
+        Ok(true)
+    }
 
     async fn issue(&self, project: Uuid) -> Result<Self::Lease, &'static str> {
         self.call(project, "issue");

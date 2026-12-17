@@ -174,6 +174,11 @@ async fn serve_mutation(
     services: Option<&ProjectServices>,
     request: Request<Body>,
 ) -> Result<Request<Body>, Box<Response<Body>>> {
+    if let Some(project) = purge::project_in_path(request.uri().path()) {
+        let project = project.to_owned();
+        let (parts, _) = request.into_parts();
+        return Err(Box::new(purge::serve(services, &parts, project).await));
+    }
     let Some(route) = checkout_mutation(request.uri().path()) else {
         return Ok(request);
     };

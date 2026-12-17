@@ -1,5 +1,11 @@
+use std::path::Path;
+
 use anyhow::Result;
-use gobby_plans::document::{PlanHeading, collect_headings, compute_fence_mask, decode_plan};
+use gobby_plans::document::{
+    PlanFramingHeading, PlanHeading, PlanIdentity, PlanIdentityError, PlanIdentitySource, PlanKind,
+    PlanOutline, PlanOutlineError, PlanSection, PlanSectionKind, collect_headings,
+    collect_section_outline, compute_fence_mask, decode_plan, resolve_plan_identity,
+};
 
 #[test]
 fn hashes_original_bytes_and_removes_one_utf8_bom() -> Result<()> {
@@ -179,6 +185,323 @@ fn distinguishes_decimal_ids_from_noncanonical_headings() {
             (Some("1"), "2X Shorter matching prefix"),
             (None, "8Z Noncanonical suffix"),
             (None, ""),
+        ]
+    );
+}
+
+#[test]
+fn uses_the_first_unfenced_embedded_plan_id_before_the_filename() {
+    let lines = [
+        "# Plan",
+        "~~~ markdown",
+        "**Plan ID:** fenced",
+        "~~~",
+        "**Plan ID:**",
+        "\u{1f}> **Plan ID:** `draft plan`.;,",
+        "**Plan ID:** later",
+    ];
+    let identity = resolve_plan_identity(
+        Path::new("task-23-name.md"),
+        &lines,
+        None,
+        PlanKind::Implementation,
+    );
+    assert_eq!(
+        identity,
+        PlanIdentity {
+            plan_id: Some("draft plan"),
+            source_line: 6,
+            source: PlanIdentitySource::Embedded,
+            error: None,
+            missing_implementation_id: false,
+        }
+    );
+    let blank_first = resolve_plan_identity(
+        Path::new("task-23.md"),
+        &["**Plan ID:** ;", "**Plan ID:** later"],
+        None,
+        PlanKind::Implementation,
+    );
+    assert_eq!(
+        (
+            blank_first.plan_id,
+            blank_first.source_line,
+            blank_first.source
+        ),
+        (Some(""), 1, PlanIdentitySource::Embedded)
+    );
+    assert!(blank_first.missing_implementation_id);
+}
+
+#[test]
+fn cleans_overrides_and_attributes_identity_errors_to_their_source() {
+    let path = Path::new("task-31.md");
+    let lines = ["# Draft", "**Plan ID:** 'draft ID';"];
+    let mismatch = resolve_plan_identity(
+        path,
+        &lines,
+        Some("\"alternate ID\";"),
+        PlanKind::Implementation,
+    );
+    assert_eq!(
+        mismatch,
+        PlanIdentity {
+            plan_id: Some("alternate ID"),
+            source_line: 1,
+            source: PlanIdentitySource::Override,
+            error: Some(PlanIdentityError::OverrideMismatch {
+                line: 2,
+                embedded: "draft ID",
+                override_id: "alternate ID"
+            }),
+            missing_implementation_id: false,
+        }
+    );
+    let same = resolve_plan_identity(path, &lines, Some("draft ID"), PlanKind::Implementation);
+    assert_eq!(
+        (same.plan_id, same.source, same.error),
+        (Some("draft ID"), PlanIdentitySource::Override, None)
+    );
+    let blank = resolve_plan_identity(path, &lines, Some(" ` `, "), PlanKind::Implementation);
+    assert_eq!(
+        (blank.plan_id, blank.source_line, blank.source, blank.error),
+        (
+            None,
+            1,
+            PlanIdentitySource::Override,
+            Some(PlanIdentityError::BlankOverride)
+        )
+    );
+    assert!(blank.missing_implementation_id);
+}
+
+#[test]
+fn falls_back_only_to_matching_task_filename_stems() {
+    for (path, expected_id) in [
+        ("task-٣٤-subject.md", "٣٤"),
+        ("notes/task-٣٤_extra.md", "٣٤"),
+        ("task-٣٤", "٣٤"),
+        ("task-123.", "123"), // Python 3.14 treats the final dot as a suffix.
+    ] {
+        let identity = resolve_plan_identity(Path::new(path), &[], None, PlanKind::Implementation);
+        assert_eq!(
+            (identity.plan_id, identity.source_line, identity.source),
+            (Some(expected_id), 1, PlanIdentitySource::Filename),
+            "{path}"
+        );
+        assert!(!identity.missing_implementation_id);
+    }
+    let invalid = resolve_plan_identity(
+        Path::new("task-34suffix.md"),
+        &[],
+        None,
+        PlanKind::Implementation,
+    );
+    assert_eq!(
+        (invalid.plan_id, invalid.source),
+        (None, PlanIdentitySource::Missing)
+    );
+}
+
+#[test]
+fn flags_missing_and_unknown_plan_ids_only_for_implementation() {
+    for lines in [&[][..], &["intro", "**Plan ID:** unknown"][..]] {
+        let path = Path::new("draft.md");
+        let implementation = resolve_plan_identity(path, lines, None, PlanKind::Implementation);
+        assert!(implementation.missing_implementation_id);
+        assert_eq!(
+            implementation.source_line,
+            if lines.is_empty() { 1 } else { 2 }
+        );
+        let strategy = resolve_plan_identity(path, lines, None, PlanKind::Strategy);
+        assert!(!strategy.missing_implementation_id);
+        assert_eq!(strategy.plan_id, implementation.plan_id);
+    }
+}
+
+#[test]
+fn outlines_kinds_spans_and_nearest_shallower_parents() {
+    let lines = [
+        "# Plan",
+        "## 1 Parent",
+        "~~~",
+        "kind: framing",
+        "~~~",
+        "\u{1f}",
+        "` kind:\u{1f}verification `",
+        "##### 1.1 Deep",
+        "kind: deferred",
+        "### 1.2 Shallower",
+        "kind: manifest",
+        "## 2 Sibling",
+        "kind: framing",
+        "",
+    ];
+    let outline = collect_section_outline(&lines, PlanKind::Implementation);
+    assert_eq!(
+        outline.sections,
+        [
+            PlanSection {
+                section_id: "1",
+                parent_id: None,
+                heading_level: 2,
+                title: "Parent",
+                kind: PlanSectionKind::Verification,
+                source_span: (2, 7)
+            },
+            PlanSection {
+                section_id: "1.1",
+                parent_id: Some("1"),
+                heading_level: 5,
+                title: "Deep",
+                kind: PlanSectionKind::Deferred,
+                source_span: (8, 9)
+            },
+            PlanSection {
+                section_id: "1.2",
+                parent_id: Some("1"),
+                heading_level: 3,
+                title: "Shallower",
+                kind: PlanSectionKind::Manifest,
+                source_span: (10, 11)
+            },
+            PlanSection {
+                section_id: "2",
+                parent_id: None,
+                heading_level: 2,
+                title: "Sibling",
+                kind: PlanSectionKind::Framing,
+                source_span: (12, 14)
+            },
+        ]
+    );
+    assert!(outline.framing_headings.is_empty());
+    assert!(outline.errors.is_empty());
+}
+
+#[test]
+fn implementation_requires_first_visible_kind_and_explicit_noncanonical_framing() {
+    let lines = [
+        "## Context",
+        "kind: framing",
+        "## Loose",
+        "kind: verification",
+        "## 1 Late kind",
+        "Prose first",
+        "kind: deliverable",
+        "### 1.1 Invalid kind",
+        "kind: invalid",
+        "kind: framing",
+        "## 2 Empty body",
+    ];
+    let outline = collect_section_outline(&lines, PlanKind::Implementation);
+    assert_eq!(
+        outline,
+        PlanOutline {
+            sections: vec![],
+            framing_headings: vec![PlanFramingHeading {
+                line: 1,
+                raw: "## Context",
+                heading_level: 2
+            }],
+            errors: vec![
+                PlanOutlineError::NoncanonicalHeading { line: 3 },
+                PlanOutlineError::MissingKind { line: 5 },
+                PlanOutlineError::MissingKind { line: 8 },
+                PlanOutlineError::MissingKind { line: 11 },
+            ],
+        }
+    );
+}
+
+#[test]
+fn strategy_records_implicit_framing_and_rejects_duplicate_ids() {
+    let lines = [
+        "## Overview",
+        "Context",
+        "## 1 First",
+        "### 1.1 Child",
+        "kind: manifest",
+        "### 1 Duplicate",
+        "## Loose",
+        "kind: verification",
+    ];
+    let outline = collect_section_outline(&lines, PlanKind::Strategy);
+    assert_eq!(
+        outline,
+        PlanOutline {
+            sections: vec![
+                PlanSection {
+                    section_id: "1",
+                    parent_id: None,
+                    heading_level: 2,
+                    title: "First",
+                    kind: PlanSectionKind::Framing,
+                    source_span: (3, 3)
+                },
+                PlanSection {
+                    section_id: "1.1",
+                    parent_id: Some("1"),
+                    heading_level: 3,
+                    title: "Child",
+                    kind: PlanSectionKind::Manifest,
+                    source_span: (4, 5)
+                },
+            ],
+            framing_headings: vec![PlanFramingHeading {
+                line: 1,
+                raw: "## Overview",
+                heading_level: 2
+            }],
+            errors: vec![
+                PlanOutlineError::DuplicateSectionId {
+                    line: 6,
+                    section_id: "1"
+                },
+                PlanOutlineError::NoncanonicalHeading { line: 7 }
+            ],
+        }
+    );
+}
+
+#[test]
+fn rejected_headings_bound_spans_without_reserving_ids_or_becoming_parents() {
+    let lines = [
+        "## 1 Accepted",
+        "kind: verification",
+        "### 1 Duplicate",
+        "kind: framing",
+        "#### 2 Child",
+        "kind: deliverable",
+        "## 3 Missing kind",
+        "### 4 Child",
+        "kind: deliverable",
+        "## 3 Accepted now",
+        "kind: verification",
+    ];
+    let outline = collect_section_outline(&lines, PlanKind::Implementation);
+    let section_fields: Vec<_> = outline
+        .sections
+        .iter()
+        .map(|section| (section.section_id, section.parent_id, section.source_span))
+        .collect();
+    assert_eq!(
+        section_fields,
+        [
+            ("1", None, (1, 2)),
+            ("2", Some("1"), (5, 6)),
+            ("4", Some("1"), (8, 9)),
+            ("3", None, (10, 11))
+        ]
+    );
+    assert_eq!(
+        outline.errors,
+        [
+            PlanOutlineError::DuplicateSectionId {
+                line: 3,
+                section_id: "1"
+            },
+            PlanOutlineError::MissingKind { line: 7 }
         ]
     );
 }

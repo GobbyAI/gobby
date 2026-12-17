@@ -19,8 +19,9 @@
 //! tombstoned and answers `CANCELLED`.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -718,6 +719,135 @@ async fn wrapper_gets_dispatch_unknown_while_an_admitted_handler_finishes_once()
         .expect("the admitted handler must finish after the reply deadline");
     assert_eq!(delta(before, fixture.shared.counts()), (1, 1, 1, 0));
     assert_eq!(fixture.admits(id), 1);
+}
+
+#[derive(Clone, Default)]
+struct TimingLog(Arc<Mutex<Vec<u8>>>);
+
+impl Write for TimingLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn observe_dispatch_timing(
+    column: Column,
+    id: &'static str,
+    active_phase: &str,
+    absent_phase: &str,
+) -> f64 {
+    let fixture = Fixture::new().await;
+    let logs = TimingLog::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+
+    let parked = fixture.dispatch_park(column);
+    parked.arm();
+    let (server, tool) = column.target();
+    // The Native fixture registers no parameters. The Proxy fixture accepts
+    // the sentinel so the test can verify that argument data stays out of logs.
+    let arguments = if column == Column::Proxy {
+        json!({"input": "fixture-private-argument"})
+    } else {
+        json!({})
+    };
+    let request = json!({
+        "server_name": server,
+        "tool_name": tool,
+        "arguments": arguments,
+    });
+    let owner = Arc::clone(&fixture);
+    let mut call = tokio::spawn(async move {
+        owner
+            .send(Who::WrappedAgentA, CALL_PATH, &request, Some(id))
+            .await
+    });
+    tokio::select! {
+        () = parked.reached() => {}
+        early = &mut call => {
+            let error_code = early
+                .expect("the gateway call must not panic")
+                .get("error_code")
+                .cloned();
+            panic!("the gateway replied before reaching the fixture delay: {error_code:?}");
+        }
+    }
+
+    tokio::time::pause();
+    let reply = tokio::time::timeout(Duration::from_secs(29), &mut call).await;
+    tokio::time::resume();
+    parked.open();
+    let reply = reply
+        .expect("the gateway must reply before the wrapper timeout")
+        .expect("the gateway call must complete");
+    assert_eq!(reply["error_code"], "DISPATCH_UNKNOWN", "{reply}");
+    assert_eq!(fixture.admits(id), 1);
+
+    let bytes = logs.0.lock().unwrap();
+    let log = std::str::from_utf8(&bytes).unwrap();
+    let records: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("MCP request timing") && line.contains(id))
+        .collect();
+    let [record] = records.as_slice() else {
+        panic!("expected one timing record for the admitted call, saw {records:?}");
+    };
+    let millis = |field: &str| {
+        record
+            .split_once(&format!("{field}=Some("))
+            .and_then(|(_, value)| value.split_once(')'))
+            .and_then(|(value, _)| value.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("dispatch timing must include {field}: {record}"))
+    };
+    let dispatch = millis(active_phase);
+    assert!(millis("dispatch_queue_ms") < dispatch);
+    assert!(record.contains(&format!("{absent_phase}=None")), "{record}");
+    assert!(
+        record.contains(&format!("server_name={server}")),
+        "{record}"
+    );
+    assert!(record.contains(&format!("tool_name={tool}")), "{record}");
+    assert!(!record.contains("fixture-private-argument"), "{record}");
+    dispatch
+}
+
+#[tokio::test]
+async fn dispatch_timing_separates_native_handler_from_queue() {
+    let duration = observe_dispatch_timing(
+        Column::Native,
+        "4b000000-0000-4000-8000-0000000000c1",
+        "native_handler_ms",
+        "proxy_response_ms",
+    )
+    .await;
+    assert!(
+        duration >= 25_000.0,
+        "the delayed native handler was {duration} ms"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_timing_separates_proxy_response_from_queue() {
+    let duration = observe_dispatch_timing(
+        Column::Proxy,
+        "4b000000-0000-4000-8000-0000000000c2",
+        "proxy_response_ms",
+        "native_handler_ms",
+    )
+    .await;
+    assert!(
+        duration >= 25_000.0,
+        "the delayed proxy response was {duration} ms"
+    );
 }
 
 #[tokio::test]
