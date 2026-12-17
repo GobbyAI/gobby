@@ -32,6 +32,42 @@ pub async fn move_child_session(
     run_id: Uuid,
     child_session_id: Uuid,
 ) -> Result<ChildSessionMove, TransactionError> {
-    let _ = (tx, workspaces, run_id, child_session_id);
-    Ok(ChildSessionMove::Missing)
+    let Some(row) = tx
+        .query_opt(MOVE_CHILD_SESSION, &[&run_id, &child_session_id])
+        .await?
+    else {
+        return Ok(ChildSessionMove::Missing);
+    };
+    let terminal: Option<Uuid> = row.try_get(0)?;
+    let prior: Option<Uuid> = row.try_get(1)?;
+    let cleared_pane = match (terminal, prior) {
+        (Some(terminal), Some(prior)) if prior != child_session_id => {
+            gobby_terminals::clear_pane_label(tx, terminal).await?
+        }
+        _ => None,
+    };
+    if let (Some(workspaces), Some(pane)) = (workspaces, cleared_pane) {
+        // Detached, as the SessionStart rebind's announcement is, so the caller never waits
+        // on the workspace fence.
+        let workspaces = Arc::clone(workspaces);
+        tx.after_commit(Box::new(move || {
+            tokio::spawn(async move { workspaces.publish_pane_label(pane).await });
+            Ok(())
+        }));
+    }
+    Ok(ChildSessionMove::Moved { cleared_pane })
 }
+
+/// Lock the run, point it at the new child session, and return the run's own pending or live
+/// terminal with the child session the run named before the move.
+const MOVE_CHILD_SESSION: &str = "
+    WITH prior AS (
+        SELECT id, child_session_id FROM agent_runs WHERE id = $1 FOR UPDATE
+    )
+    UPDATE agent_runs AS run
+    SET child_session_id = $2, updated_at = now()
+    FROM prior WHERE run.id = prior.id
+    RETURNING (SELECT t.id FROM terminals t
+               WHERE t.id = run.terminal_id AND t.agent_run_id = run.id
+                 AND t.state IN ('pending', 'live')) AS terminal_id,
+              prior.child_session_id AS prior_session_id";
