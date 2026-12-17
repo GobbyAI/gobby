@@ -660,6 +660,63 @@ fn a_blocking_webhook_answers_the_delivery() -> Result<()> {
 }
 
 #[test]
+fn materialized_activation_binds_the_admitted_definition() -> Result<()> {
+    let mut world = world(
+        HUB,
+        json!({DEFERRED: true}),
+        Rules::answering(HookResponse::default()),
+        None,
+    )?;
+    let session = uuid(SESSION)?;
+    let project = uuid(PROJECT)?;
+    let definition = Uuid::new_v4();
+    let name = "fixture-materialized-definition";
+    let body = json!({
+        "provider": "inherit",
+        "surfaces": ["persona"],
+        "prompts": {"persona": "Fixture materialized SessionStart persona."},
+        "workflows": {"rule_selectors": {}},
+    });
+    let mut admin = connect_readwrite_without_grant(world.hub.database.url())?;
+    admin.execute(
+        "INSERT INTO agent_definitions (id, name, enabled, definition_json, source)
+         VALUES ($1, $2, true, $3::text::jsonb, 'custom')",
+        &[&definition, &name, &body.to_string()],
+    )?;
+    admin.execute(
+        "INSERT INTO config_store (key, value) VALUES ('default_agent', $1)",
+        &[&json!(name).to_string()],
+    )?;
+    world.service.body = Arc::new(UnboundStep);
+    let mut work = event(
+        HookEventType::BeforeAgent,
+        json!({"prompt": "Review the fixture project."}),
+    );
+    work.project_id = Some(PROJECT.to_owned());
+    let activated = runtime()?.block_on(world.service.activate(&mut work, deadline()));
+
+    let binding = admin
+        .query_opt(
+            "SELECT definition_id, session_project_id
+             FROM session_agent_definition_bindings WHERE session_id = $1",
+            &[&session],
+        )?
+        .map(|row| (row.get::<_, Uuid>(0), row.get::<_, Option<Uuid>>(1)));
+    assert_eq!(
+        binding,
+        Some((definition, Some(project))),
+        "the deferred activation persists the admitted definition binding: {activated:?}"
+    );
+    assert_eq!(activated, Ok(None));
+    let passes = world.rules.seen();
+    assert_eq!(passes.len(), 1);
+    assert_eq!(passes[0].event.event_type, HookEventType::SessionStart);
+    assert_eq!(passes[0].session_id, Some(session));
+    assert_eq!(passes[0].project, PassProject::Project(project));
+    Ok(())
+}
+
+#[test]
 fn an_unbound_step_refuses_before_any_startup_effect() -> Result<()> {
     let mut world = world(
         HUB,
