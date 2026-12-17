@@ -8,6 +8,20 @@ pub struct PlanSource<'a> {
     pub lines: Vec<&'a str>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanHeading<'a> {
+    pub line_index: usize,
+    pub raw: &'a str,
+    pub level: usize,
+    pub section_id: Option<&'a str>,
+    pub title: &'a str,
+}
+
+/// Collect headings from decoded source lines outside fences.
+pub fn collect_headings<'a>(_lines: &[&'a str]) -> Vec<PlanHeading<'a>> {
+    Vec::new()
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct PlanDecodingError {
