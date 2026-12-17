@@ -130,3 +130,13 @@ pub async fn has_landed_task_commit(
     }
     false
 }
+
+/// Prove landing using commit IDs recorded on a task, including legacy short IDs.
+#[cfg(unix)]
+pub async fn has_landed_recorded_task_commit(
+    shared_checkout: &Path,
+    validated_checkout: &Path,
+    commit_ids: &[&str],
+) -> bool {
+    has_landed_task_commit(shared_checkout, validated_checkout, commit_ids).await
+}
