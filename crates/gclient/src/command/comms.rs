@@ -9,6 +9,10 @@ use serde_json::Value;
 use super::operator::{escape_terminal_text, status_error, OperatorClient, OperatorOutput};
 use super::CommandError;
 
+mod prompt;
+
+pub use prompt::Console;
+
 #[cfg(test)]
 #[path = "../../tests/comms_verb.rs"]
 mod tests;
@@ -90,8 +94,13 @@ const LIST_DEFAULT: Spec = Spec {
     help: LIST_DEFAULT_HELP,
 };
 
-/// Run the words after `comms`. The commands that write are not ported, so they are unknown here.
-pub async fn run(arguments: &[String], client: &OperatorClient) -> OperatorOutput {
+/// Run the words after `comms`. Prompts read from `console`, which shows what is printed
+/// before each one; the output holds the rest. `send` and `attach` are not ported yet.
+pub async fn run(
+    arguments: &[String],
+    client: &OperatorClient,
+    _console: &mut Console,
+) -> OperatorOutput {
     dispatch(arguments, client)
         .await
         .unwrap_or_else(|output| output)

@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use super::run;
+use super::{run, Console};
 use crate::command::operator::cli_golden::CliGolden;
 use crate::command::operator::{OperatorClient, OperatorOutput};
 use crate::mock_daemon::MockDaemon;
@@ -38,7 +38,9 @@ async fn run_words(arguments: &[&str], reply: Option<(u16, Value)>) -> OperatorO
     }
     let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
     let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
-    let output = run(&arguments, &client).await;
+    let mut console = Console::scripted("");
+    let output = run(&arguments, &client, &mut console).await;
+    assert_eq!(console.shown(), "", "{arguments:?} prompted");
     let requests = daemon.requests();
     assert_eq!(requests.len(), expected, "requests sent by {arguments:?}");
     for request in requests {
@@ -357,11 +359,456 @@ async fn an_unreachable_daemon_exits_three() {
     drop(listener);
     let client = OperatorClient::new(&url, Some("operator")).expect("operator client");
     assert_eq!(
-        run(&["status".to_owned()], &client).await,
+        run(&["status".to_owned()], &client, &mut Console::scripted("")).await,
         OperatorOutput {
             exit: 3,
             stdout: String::new(),
             stderr: "daemon request failed\n".into(),
         }
     );
+}
+
+const CHANNELS_PATH: &str = "/api/comms/channels";
+const RETIRED_PATH: &str = "/api/comms/channels/c5b00000-0000-4000-8000-000000000002";
+const ADD_USAGE: &str = "Usage: gobby comms channels add [OPTIONS] CHANNEL_TYPE NAME\n\
+                         Try 'gobby comms channels add --help' for help.\n\n";
+const REMOVE_USAGE: &str = "Usage: gobby comms channels remove [OPTIONS] NAME\n\
+                            Try 'gobby comms channels remove --help' for help.\n\n";
+const CONFIRM: &str = "Are you sure you want to remove this channel? [y/N]: ";
+
+/// One reply of the mock daemon: method, path, status and body.
+type Reply = (&'static str, &'static str, u16, Value);
+
+/// What a write printed, the console's text first, and the method, path and body it sent.
+struct Written {
+    exit: i32,
+    stdout: String,
+    stderr: String,
+    requests: Vec<(String, String, Option<Value>)>,
+}
+
+impl Written {
+    fn sent(&self) -> Vec<(&str, &str)> {
+        self.requests
+            .iter()
+            .map(|(method, target, _)| (method.as_str(), target.as_str()))
+            .collect()
+    }
+
+    /// The body of the one channel the write added.
+    fn added(&self) -> &Value {
+        assert_eq!(self.sent(), [("POST", CHANNELS_PATH)]);
+        self.requests[0].2.as_ref().expect("added channel body")
+    }
+}
+
+/// Run the words after `comms` with `input` piped to its prompts.
+async fn write(arguments: &[&str], input: &str, replies: Vec<Reply>) -> Written {
+    let daemon = MockDaemon::start("operator").await;
+    for (method, path, status, body) in replies {
+        daemon.enqueue(method, path, status, body);
+    }
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+    let mut console = Console::scripted(input);
+    let output = run(&arguments, &client, &mut console).await;
+    let requests = daemon
+        .requests()
+        .into_iter()
+        .map(|request| {
+            assert_eq!(request.authorization.as_deref(), Some("Bearer operator"));
+            (request.method, request.target, request.body)
+        })
+        .collect();
+    Written {
+        exit: output.exit,
+        stdout: format!("{}{}", console.shown(), output.stdout),
+        stderr: output.stderr,
+        requests,
+    }
+}
+
+fn added() -> Reply {
+    ("POST", CHANNELS_PATH, 200, json!({"id": SLACK}))
+}
+
+fn listed() -> Reply {
+    ("GET", CHANNELS_PATH, 200, recorded_channels())
+}
+
+fn deleted() -> Reply {
+    ("DELETE", RETIRED_PATH, 200, json!({"status": "deleted"}))
+}
+
+#[tokio::test]
+async fn channel_writes_match_recorded_cli() {
+    let list = ("GET", CHANNELS_PATH);
+    for (case_name, replies, sent) in [
+        (
+            "cli_v5b_comms_channels_add",
+            vec![added()],
+            &[("POST", CHANNELS_PATH)][..],
+        ),
+        ("cli_v5b_comms_channels_add_invalid_config", vec![], &[]),
+        (
+            "cli_v5b_comms_channels_remove",
+            vec![listed(), deleted()],
+            &[list, ("DELETE", RETIRED_PATH)],
+        ),
+        ("cli_v5b_comms_channels_remove_unconfirmed", vec![], &[]),
+        (
+            "cli_v5b_comms_channels_remove_unknown_channel",
+            vec![listed()],
+            &[list],
+        ),
+    ] {
+        let (golden, arguments) = recorded(case_name);
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let input = golden.invocation.stdin.as_deref().unwrap_or("");
+        let written = write(&arguments, input, replies).await;
+        assert_eq!(written.exit, golden.response.exit, "{case_name}");
+        assert_eq!(written.stdout, golden.response.stdout, "{case_name}");
+        assert_eq!(written.stderr, golden.response.stderr, "{case_name}");
+        assert_eq!(written.sent(), sent, "{case_name}");
+    }
+    let written = write(
+        &["channels", "add", "gobby_chat", "chat"],
+        "",
+        vec![added()],
+    )
+    .await;
+    assert_eq!(
+        written.added(),
+        &json!({"name": "chat", "channel_type": "gobby_chat", "config": {}, "secrets": null})
+    );
+}
+
+#[tokio::test]
+async fn write_help_matches_python_without_a_request() {
+    const HELP: &str = "  --help  Show this message and exit.\n";
+    for (arguments, text) in [
+        (
+            &["channels", "add", "--help"][..],
+            format!(
+                "add [OPTIONS] CHANNEL_TYPE NAME\n\n  Add a new communication channel.\n\n  \
+                 You will be prompted for type-specific configuration.\n\nOptions:\n{HELP}"
+            ),
+        ),
+        (
+            &["channels", "remove", "--yes", "--help"],
+            format!(
+                "remove [OPTIONS] NAME\n\n  Remove a communication channel by name.\n\n\
+                 Options:\n  --yes   Confirm the action without prompting.\n{HELP}"
+            ),
+        ),
+    ] {
+        let output = run_words(arguments, None).await;
+        assert_eq!(output.exit, 0, "{arguments:?}");
+        assert_eq!(output.stdout, format!("Usage: gobby comms channels {text}"));
+        assert_eq!(output.stderr, "", "{arguments:?}");
+    }
+}
+
+#[tokio::test]
+async fn write_usage_errors_match_python_without_a_prompt_or_request() {
+    for (arguments, usage, message) in [
+        (
+            &["channels", "add"][..],
+            ADD_USAGE,
+            "Missing argument 'CHANNEL_TYPE'.",
+        ),
+        (
+            &["channels", "add", "slack"],
+            ADD_USAGE,
+            "Missing argument 'NAME'.",
+        ),
+        (
+            &["channels", "add", "a", "b", "c"],
+            ADD_USAGE,
+            "Got unexpected extra argument (c)",
+        ),
+        (
+            &["channels", "add", "--bogus", "a", "b"],
+            ADD_USAGE,
+            "No such option '--bogus'.",
+        ),
+        (
+            &["channels", "add", "--yes", "a", "b"],
+            ADD_USAGE,
+            "No such option '--yes'.",
+        ),
+        (
+            &["channels", "remove"],
+            REMOVE_USAGE,
+            "Missing argument 'NAME'.",
+        ),
+        (
+            &["channels", "remove", "a", "b", "--yes"],
+            REMOVE_USAGE,
+            "Got unexpected extra argument (b)",
+        ),
+        (
+            &["channels", "remove", "--yes=1", "a"],
+            "",
+            "Option '--yes' does not take a value.",
+        ),
+    ] {
+        let output = run_words(arguments, None).await;
+        assert_eq!(output.exit, 2, "{arguments:?}");
+        assert_eq!(output.stdout, "", "{arguments:?}");
+        assert_eq!(output.stderr, format!("{usage}Error: {message}\n"));
+    }
+}
+
+/// Every typed channel's prompts. A hidden answer is never shown, and an empty one is dropped.
+#[tokio::test]
+async fn secret_prompts_are_read_without_showing_the_answer() {
+    for (channel_type, input, prompts, config, secrets) in [
+        (
+            "slack",
+            "synthetic-bot\nsynthetic-signing\n\n",
+            "Bot Token: \nSigning Secret: \nChannel ID (optional) []: ",
+            json!({}),
+            json!({"bot_token": "synthetic-bot", "signing_secret": "synthetic-signing"}),
+        ),
+        (
+            "telegram",
+            "synthetic-bot\n-100\n",
+            "Bot Token: \nChat ID (optional) []: ",
+            json!({"default_destination": "-100"}),
+            json!({"bot_token": "synthetic-bot"}),
+        ),
+        (
+            "discord",
+            "synthetic-bot\n42\n",
+            "Bot Token: \nChannel ID (optional) []: ",
+            json!({"default_destination": "42"}),
+            json!({"bot_token": "synthetic-bot"}),
+        ),
+        (
+            "teams",
+            "synthetic-app\nsynthetic-password\n",
+            "App ID: \nApp Password: \n",
+            json!({}),
+            json!({"app_id": "synthetic-app", "app_password": "synthetic-password"}),
+        ),
+        (
+            "sms",
+            "synthetic-auth\nAC1\n+15550100\n\n",
+            "Auth Token: \nAccount SID: From Number: \
+             Webhook URL (for signature verification, optional) []: ",
+            json!({"account_sid": "AC1", "from_number": "+15550100"}),
+            json!({"auth_token": "synthetic-auth"}),
+        ),
+    ] {
+        let written = write(
+            &["channels", "add", channel_type, "team"],
+            input,
+            vec![added()],
+        )
+        .await;
+        assert_eq!(written.exit, 0, "{channel_type}");
+        assert_eq!(
+            written.stdout,
+            format!(
+                "Configuring {channel_type} channel: team\n{prompts}\
+                 Channel 'team' added successfully.\n"
+            )
+        );
+        assert_eq!(written.stderr, "", "{channel_type}");
+        assert_eq!(
+            written.added(),
+            &json!({
+                "name": "team", "channel_type": channel_type,
+                "config": config, "secrets": secrets
+            })
+        );
+    }
+}
+
+/// An empty answer to a prompt without a default asks again, and so does a port that is not
+/// an integer.
+#[tokio::test]
+async fn prompts_ask_again_until_the_answer_is_valid() {
+    let input = "synthetic-password\n\nsmtp.test\nx\n25\nimap.test\n993\nfrom@test\n";
+    let written = write(&["channels", "add", "email", "mail"], input, vec![added()]).await;
+    assert_eq!(written.exit, 0);
+    assert_eq!(
+        written.stdout,
+        "Configuring email channel: mail\nPassword: \nSMTP Host: SMTP Host: \
+         SMTP Port: Error: 'x' is not a valid integer.\nSMTP Port: IMAP Host: IMAP Port: \
+         From Address: Channel 'mail' added successfully.\n"
+    );
+    assert_eq!(
+        written.added(),
+        &json!({
+            "name": "mail", "channel_type": "email",
+            "config": {
+                "smtp_host": "smtp.test", "smtp_port": 25, "imap_host": "imap.test",
+                "imap_port": 993, "from_address": "from@test"
+            },
+            "secrets": {"password": "synthetic-password"}
+        })
+    );
+    let written = write(
+        &["channels", "remove", "cli-v5b-retired-channel"],
+        "maybe\nYES\n",
+        vec![listed(), deleted()],
+    )
+    .await;
+    assert_eq!(written.exit, 0);
+    assert_eq!(
+        written.stdout,
+        format!(
+            "{CONFIRM}Error: invalid input\n{CONFIRM}\
+             Channel 'cli-v5b-retired-channel' removed successfully.\n"
+        )
+    );
+    assert_eq!(
+        written.sent(),
+        [("GET", CHANNELS_PATH), ("DELETE", RETIRED_PATH)]
+    );
+}
+
+#[tokio::test]
+async fn raw_configuration_must_be_a_json_object() {
+    const SHOWN: &str = "Configuring custom channel: raw\n\
+                         Enter raw JSON configuration for this channel type:\nConfig JSON [{}]: ";
+    let written = write(&["channels", "add", "custom", "raw"], "[1]\n", vec![]).await;
+    assert_eq!(written.exit, 1);
+    assert_eq!(
+        written.stdout,
+        format!("{SHOWN}Error: Configuration must be a JSON object.\n")
+    );
+    assert_eq!(written.stderr, "");
+    assert!(written.requests.is_empty());
+    for (input, config) in [
+        ("\n", json!({})),
+        ("{\"a\": \"\", \"b\": 1}\n", json!({"b": 1})),
+    ] {
+        let written = write(&["channels", "add", "custom", "raw"], input, vec![added()]).await;
+        assert_eq!(written.exit, 0, "{input:?}");
+        assert_eq!(
+            written.stdout,
+            format!("{SHOWN}Channel 'raw' added successfully.\n")
+        );
+        assert_eq!(
+            written.added(),
+            &json!({"name": "raw", "channel_type": "custom", "config": config, "secrets": null})
+        );
+    }
+}
+
+/// Input that ends before an answer, or a refusal, aborts as Click does, before any request.
+#[tokio::test]
+async fn ended_input_and_refusals_abort_without_a_request() {
+    for (arguments, input, shown) in [
+        (
+            &["channels", "add", "slack", "s"][..],
+            "",
+            "Configuring slack channel: s\nBot Token: \n",
+        ),
+        (
+            &["channels", "add", "custom", "c"],
+            "",
+            "Configuring custom channel: c\n\
+             Enter raw JSON configuration for this channel type:\nConfig JSON [{}]: ",
+        ),
+        (&["channels", "remove", "x"], "", CONFIRM),
+        (&["channels", "remove", "x"], "\n", CONFIRM),
+    ] {
+        let written = write(arguments, input, vec![]).await;
+        assert_eq!(written.exit, 1, "{arguments:?} {input:?}");
+        assert_eq!(written.stdout, shown, "{arguments:?} {input:?}");
+        assert_eq!(written.stderr, "Aborted!\n", "{arguments:?} {input:?}");
+        assert!(written.requests.is_empty(), "{arguments:?} {input:?}");
+    }
+}
+
+/// Refused writes follow the shared error rule: the body is escaped, and a 502, a 503 or an
+/// oversized body prints the status alone.
+#[tokio::test]
+async fn refused_writes_print_the_escaped_body_or_the_status_alone() {
+    const LEAK: &str = "synthetic backend output";
+    const CHAT: &str = "Configuring gobby_chat channel: g\nNo additional configuration required.\n";
+    let leak =
+        || json!({"status": "unavailable", "backend": {"state": "refused", "refusal": LEAK}});
+    for (status, body, reason) in [
+        (
+            400,
+            json!({"detail": "bad\u{202e}"}),
+            r#"{"detail":"bad\u{202e}"}"#,
+        ),
+        (503, leak(), "daemon backend unavailable (HTTP 503)"),
+        (
+            500,
+            json!({"detail": "x".repeat(16 * 1024)}),
+            "daemon returned HTTP 500",
+        ),
+    ] {
+        let reply = ("POST", CHANNELS_PATH, status, body.clone());
+        let written = write(&["channels", "add", "gobby_chat", "g"], "", vec![reply]).await;
+        assert_eq!(written.exit, 1, "{status}");
+        assert_eq!(
+            written.stdout,
+            format!("{CHAT}Error: Failed to add channel: {reason}\n")
+        );
+        assert_eq!(written.stderr, "", "{status}");
+        let reply = ("DELETE", RETIRED_PATH, status, body);
+        let written = write(
+            &["channels", "remove", "cli-v5b-retired-channel", "--yes"],
+            "",
+            vec![listed(), reply],
+        )
+        .await;
+        assert_eq!(written.exit, 1, "{status}");
+        assert_eq!(
+            written.stdout,
+            format!("Error: Failed to remove channel: {reason}\n")
+        );
+        assert_eq!(written.stderr, "", "{status}");
+    }
+    let refused = ("GET", CHANNELS_PATH, 503, leak());
+    let written = write(&["channels", "remove", "x", "--yes"], "", vec![refused]).await;
+    assert_eq!(written.exit, 1);
+    assert_eq!(
+        written.stdout,
+        "Error: Failed to fetch channels to find ID.\n"
+    );
+    assert_eq!(written.sent(), [("GET", CHANNELS_PATH)]);
+}
+
+#[tokio::test]
+async fn malformed_channel_lists_are_not_searched() {
+    let malformed = ("GET", CHANNELS_PATH, 200, json!({}));
+    let written = write(&["channels", "remove", "x", "--yes"], "", vec![malformed]).await;
+    assert_eq!(written.exit, 3);
+    assert_eq!(written.stdout, "");
+    assert_eq!(written.stderr, "daemon returned an invalid channel list\n");
+}
+
+#[tokio::test]
+async fn writes_escape_the_names_they_print() {
+    let written = write(
+        &["channels", "add", "t\u{7}", "n\u{1b}"],
+        "\n",
+        vec![added()],
+    )
+    .await;
+    assert_eq!(written.exit, 0);
+    assert_eq!(
+        written.stdout,
+        "Configuring t\\u{7} channel: n\\u{1b}\n\
+         Enter raw JSON configuration for this channel type:\nConfig JSON [{}]: \
+         Channel 'n\\u{1b}' added successfully.\n"
+    );
+    assert_eq!(written.added()["name"], "n\u{1b}");
+    let written = write(
+        &["channels", "remove", "z\u{9b}", "--yes"],
+        "",
+        vec![listed()],
+    )
+    .await;
+    assert_eq!(written.exit, 1);
+    assert_eq!(written.stdout, "Error: Channel 'z\\u{9b}' not found.\n");
 }
