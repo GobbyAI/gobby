@@ -20,8 +20,22 @@ pub enum TerminalWrite {
     Refused,
 }
 
+/// Watches the exact continuation prompt for one admitted target and pane.
+/// Dropping the receipt retires its registration.
+pub trait PromptReceipt: Send + Sync {
+    /// Start accepting evidence at the first submit boundary.
+    fn arm(&self);
+
+    /// Generation of the admitted matching hook, if one has arrived since arming.
+    fn confirmed_generation(&self) -> Option<i64>;
+}
+
 /// An acquired composer for the verified local terminal. Dropping it releases the lock.
 pub trait ComposerAttempt: Send + Sync {
+    fn watch_prompt<'a>(
+        &'a self,
+        prompt: &'a str,
+    ) -> BoxFut<'a, Effect<Box<dyn PromptReceipt + 'a>>>;
     fn acknowledge_command(&self, command: &'static str) -> BoxFut<'_, Effect<bool>>;
     fn read(&self) -> BoxFut<'_, Effect<ComposerRead>>;
     fn drain(&self, observed: ComposerRead) -> BoxFut<'_, Effect<bool>>;
@@ -30,6 +44,8 @@ pub trait ComposerAttempt: Send + Sync {
     fn enter(&self) -> BoxFut<'_, Effect<TerminalWrite>>;
 }
 
+/// Both reads recheck the target against the current scoped session and pane binding.
+/// A missing or replaced binding returns `None`.
 pub trait ContinuationHost: Send + Sync {
     fn turn<'a>(&'a self, target: &'a Target) -> BoxFut<'a, Effect<Option<TurnState>>>;
     fn acquire<'a>(

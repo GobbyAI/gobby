@@ -22,6 +22,12 @@ enum Operation {
     Paste,
 }
 
+#[derive(Clone, Copy)]
+struct PromptHook {
+    text: &'static str,
+    order: u64,
+}
+
 struct Script {
     pane_live: bool,
     status: &'static str,
@@ -34,6 +40,9 @@ struct Script {
     composer: ComposerRead,
     enter_result: TerminalWrite,
     confirm_from_enter: bool,
+    submit_order: u64,
+    hook_on_paste: Option<PromptHook>,
+    observed_hook: Option<(PromptHook, i64)>,
     operations: Vec<Operation>,
 }
 
@@ -51,6 +60,9 @@ impl Default for Script {
             composer: ComposerRead::Empty,
             enter_result: TerminalWrite::Delivered,
             confirm_from_enter: false,
+            submit_order: 1,
+            hook_on_paste: None,
+            observed_hook: None,
             operations: Vec::new(),
         }
     }
@@ -118,7 +130,40 @@ struct Attempt<'a> {
     _lock: OwnedMutexGuard<()>,
 }
 
+struct Receipt<'a> {
+    host: &'a TestHost,
+    prompt: &'a str,
+    armed_at: Mutex<Option<u64>>,
+}
+
+impl PromptReceipt for Receipt<'_> {
+    fn arm(&self) {
+        let order = self.host.script().submit_order;
+        self.armed_at.lock().unwrap().get_or_insert(order);
+    }
+
+    fn confirmed_generation(&self) -> Option<i64> {
+        let armed_at = (*self.armed_at.lock().unwrap())?;
+        let (hook, generation) = self.host.script().observed_hook?;
+        (hook.order > armed_at && hook.text == self.prompt).then_some(generation)
+    }
+}
+
 impl ComposerAttempt for Attempt<'_> {
+    fn watch_prompt<'a>(
+        &'a self,
+        prompt: &'a str,
+    ) -> BoxFut<'a, Effect<Box<dyn PromptReceipt + 'a>>> {
+        Box::pin(async move {
+            let receipt: Box<dyn PromptReceipt + 'a> = Box::new(Receipt {
+                host: self.host,
+                prompt,
+                armed_at: Mutex::new(None),
+            });
+            Ok(receipt)
+        })
+    }
+
     fn acknowledge_command(&self, command: &'static str) -> BoxFut<'_, Effect<bool>> {
         Box::pin(async move {
             let mut script = self.host.script();
@@ -158,6 +203,10 @@ impl ComposerAttempt for Attempt<'_> {
             assert_eq!(prompt, PROMPT);
             assert_eq!(script.composer, ComposerRead::Empty);
             script.operations.push(Operation::Paste);
+            if let Some(hook) = script.hook_on_paste.take() {
+                script.generation += 1;
+                script.observed_hook = Some((hook, script.generation));
+            }
             self.host.pasted.notify_one();
             Ok(TerminalWrite::Delivered)
         })
@@ -171,6 +220,11 @@ impl ComposerAttempt for Attempt<'_> {
                 script.composer = ComposerRead::Empty;
                 if script.confirm_from_enter {
                     script.generation += 1;
+                    let hook = PromptHook {
+                        text: PROMPT,
+                        order: script.submit_order + 1,
+                    };
+                    script.observed_hook = Some((hook, script.generation));
                 }
             }
             Ok(script.enter_result)
@@ -384,6 +438,42 @@ async fn screen_success_alone_exhausts_bounded_confirmation_windows() {
             Operation::Paste
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_different_prompt_stops_typing_without_confirming() {
+    let host = TestHost::new(Script {
+        hook_on_paste: Some(PromptHook {
+            text: "An operator's different prompt",
+            order: 2,
+        }),
+        ..Script::default()
+    });
+    let delivery = ContinuationDelivery::new(&host);
+
+    assert_eq!(
+        delivery.submit(&target(), PROMPT).await.unwrap(),
+        TypedDelivery::SubmittedUnconfirmed
+    );
+    assert_eq!(host.script().operations, [Operation::Paste]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_matching_hook_observed_late_cannot_confirm_an_earlier_event() {
+    let host = TestHost::new(Script {
+        hook_on_paste: Some(PromptHook {
+            text: PROMPT,
+            order: 0,
+        }),
+        ..Script::default()
+    });
+    let delivery = ContinuationDelivery::new(&host);
+
+    assert_eq!(
+        delivery.submit(&target(), PROMPT).await.unwrap(),
+        TypedDelivery::SubmittedUnconfirmed
+    );
+    assert_eq!(host.script().operations, [Operation::Paste]);
 }
 
 #[tokio::test(start_paused = true)]
