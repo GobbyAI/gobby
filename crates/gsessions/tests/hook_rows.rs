@@ -464,6 +464,41 @@ fn launch_rotate_rollback_preserves_the_previous_row_and_cache() -> Result<()> {
     })
 }
 
+#[test]
+fn launch_rotate_stale_refresh_preserves_the_newer_committed_mapping() -> Result<()> {
+    with_session("active", async |pool| {
+        let first = droid_launch_rotation(&pool, "previous-droid").await?;
+        let (sink, _) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let refresh = pool
+            .transaction(None, async |tx| -> Result<_> {
+                Ok(rows.rotate_launch_in(tx, first).await?)
+            })
+            .await?
+            .expect("first rotation returns cache refresh");
+        let second = HookLaunchRotation {
+            previous_external_id: first.observed_external_id,
+            observed_external_id: "newer-droid",
+            ..first
+        };
+        assert!(rows.rotate_launch(second).await?, "commit newer binding");
+        let current = droid_launch_lookup(second.observed_external_id);
+        let stale = droid_launch_lookup(first.observed_external_id);
+        assert_eq!(rows.get_session_id(current).await?, Some(SESSION));
+        assert_eq!(rows.get_session_id(stale).await?, None);
+
+        rows.apply_cache_refresh(refresh).await;
+
+        assert_eq!(rows.get_session_id(stale).await?, None);
+        assert_eq!(rows.get_session_id(current).await?, Some(SESSION));
+        assert_eq!(
+            rows.get(SESSION).await?.expect("launch row").external_id,
+            second.observed_external_id
+        );
+        Ok(())
+    })
+}
+
 fn assert_session_updated(effects: &Mutex<Vec<StatusEffects>>, session_id: Uuid, project_id: Uuid) {
     let mut effects = effects.lock().expect("hook effects");
     assert_eq!(effects.len(), 1);

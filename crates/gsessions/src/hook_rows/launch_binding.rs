@@ -56,5 +56,5 @@ impl HookRows<'_> {
         Ok(None)
     }
 
-    pub fn apply_cache_refresh(&self, _refresh: HookCacheRefresh) {}
+    pub async fn apply_cache_refresh(&self, _refresh: HookCacheRefresh) {}
 }
