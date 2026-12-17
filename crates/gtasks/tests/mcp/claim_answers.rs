@@ -55,12 +55,12 @@ const CHECKOUT: &str = "/synthetic/checkout";
 const OTHER_CHECKOUT: &str = "/synthetic/other";
 
 /// Binds [`CALLER`] to `checkout` and reads every file there as `digest-<path>`. With `drift`
-/// it adds a pending edit to the caller's ledger while it answers; `unreadable`, the read
+/// it runs that statement, which changes one row, while it answers; `unreadable`, the read
 /// itself answers nothing.
 struct Probe {
     checkout: Option<&'static str>,
     unreadable: bool,
-    drift: Option<Arc<Pool>>,
+    drift: Option<(Arc<Pool>, String)>,
 }
 
 impl Probe {
@@ -99,16 +99,10 @@ impl CheckoutProbe for Probe {
             if self.unreadable {
                 return FingerprintRead::Unavailable;
             }
-            if let Some(pool) = &self.drift {
+            if let Some((pool, statement)) = &self.drift {
                 let client = pool.get().await.expect("the drift connection");
                 let written = client
-                    .execute(
-                        "UPDATE session_variables SET variables = jsonb_set(variables,
-                             ARRAY['session_unclaimed_edits', $2, 'later.rs'],
-                             '{\"digest\": \"digest-later.rs\", \"edited_at\": 9.5}'::jsonb)
-                         WHERE session_id = $1::text::uuid",
-                        &[&CALLER, &CHECKOUT],
-                    )
+                    .execute(statement.as_str(), &[])
                     .await
                     .expect("the drift write");
                 assert_eq!(written, 1);
@@ -128,6 +122,13 @@ async fn seed(client: &Client) -> Result<()> {
         .execute(
             "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'claim answers')",
             &[&PROJECT],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+             VALUES ($1::text::uuid, $2::text::uuid, $3)",
+            &[&MACHINE, &PROJECT, &CHECKOUT],
         )
         .await?;
     for (session, seq) in [(CALLER, 1), (OWNER, 2)] {
@@ -604,16 +605,63 @@ fn edits_that_cannot_be_read_refuse_the_claim() -> Result<()> {
     })
 }
 
+/// A project root moved while the edits are read refuses both tools, and no task, claim or
+/// ledger change is saved. The hand-off's tests cover the other ways a binding moves.
+#[test]
+fn a_checkout_that_moves_while_edits_are_read_refuses_the_claim() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        seed_edits(&client, &[(CHECKOUT, "kept.rs", "digest-kept.rs")]).await?;
+        let moved = format!(
+            "UPDATE project_checkouts SET root_path = '{OTHER_CHECKOUT}', updated_at = now()
+             WHERE machine_id = '{MACHINE}' AND project_id = '{PROJECT}'"
+        );
+        let probe: Arc<dyn CheckoutProbe> = Arc::new(Probe {
+            checkout: Some(CHECKOUT),
+            unreadable: false,
+            drift: Some((pool(&url)?, moved)),
+        });
+        let claiming = claim_registry(&url, Some(Arc::clone(&probe)))?;
+        let creating = create_registry(&url, Some(probe))?;
+        let before = snapshot(&client).await?;
+        for tool in ["claim_task", "create_task"] {
+            client
+                .execute(
+                    "UPDATE project_checkouts SET root_path = $2
+                     WHERE project_id = $1::text::uuid",
+                    &[&PROJECT, &CHECKOUT],
+                )
+                .await?;
+            let answer = if tool == "claim_task" {
+                claim(&claiming, json!({"task_id": "#1"})).await
+            } else {
+                let arguments = json!({"title": "Refused", "category": "code", "claim": true});
+                let context = session_context(CALLER, PROJECT);
+                answer(&creating, tool, context, arguments).await
+            };
+            assert_answer(&answer, &edits_changed(), tool);
+            assert_eq!(snapshot(&client).await?, before, "{tool}");
+        }
+        Ok(())
+    })
+}
+
 /// A pending edit recorded while the others are read refuses both tools, and only that edit is
 /// new afterwards.
 #[test]
 fn edits_that_change_while_they_are_read_refuse_the_claim() -> Result<()> {
     with_database_url(async |url, client| {
         seed(&client).await?;
+        let later = format!(
+            "UPDATE session_variables SET variables = jsonb_set(variables,
+                 ARRAY['session_unclaimed_edits', '{CHECKOUT}', 'later.rs'],
+                 '{{\"digest\": \"digest-later.rs\", \"edited_at\": 9.5}}'::jsonb)
+             WHERE session_id = '{CALLER}'"
+        );
         let probe: Arc<dyn CheckoutProbe> = Arc::new(Probe {
             checkout: Some(CHECKOUT),
             unreadable: false,
-            drift: Some(pool(&url)?),
+            drift: Some((pool(&url)?, later)),
         });
         let claiming = claim_registry(&url, Some(Arc::clone(&probe)))?;
         let creating = create_registry(&url, Some(probe))?;

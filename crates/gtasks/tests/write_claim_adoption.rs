@@ -54,7 +54,9 @@ fn with_hand_offs(test: impl AsyncFnOnce(Arc<Client>, Pool) -> Result<()>) -> Re
                         ('{ACTOR}', 'actor', '{MACHINE}', 'claude', '{PROJECT}', 4, 'active');
                  UPDATE tasks SET claimed_by_session_id = '{FIRST}' WHERE id = '{ROOT}';
                  INSERT INTO session_tasks (session_id, task_id, action)
-                 VALUES ('{FIRST}', '{ROOT}', 'claimed');"
+                 VALUES ('{FIRST}', '{ROOT}', 'claimed');
+                 INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                 VALUES ('{MACHINE}', '{PROJECT}', '{CHECKOUT}');"
             ))
             .await?;
         let pool = Pool::build(
@@ -93,12 +95,13 @@ struct Drift {
 /// A clean holder checkout and a scripted recipient read that records every question. The
 /// recipient session SECOND is bound to `checkout`. A root in `unavailable` gets no
 /// observation. With `drift`, it writes to the recipient while it answers and keeps the
-/// database snapshot taken right after.
+/// database snapshot taken right after. With `interference`, it runs those statements instead.
 struct Scripted {
     checkout: Option<String>,
     answers: BTreeMap<String, Fingerprint>,
     unavailable: Vec<String>,
     drift: Option<Drift>,
+    interference: Option<(Arc<Client>, String)>,
     asked: Mutex<Vec<(String, Vec<String>)>>,
     after_drift: Mutex<Option<Value>>,
 }
@@ -112,6 +115,7 @@ fn scripted(answers: &[(&str, Fingerprint)]) -> Scripted {
             .collect(),
         unavailable: Vec::new(),
         drift: None,
+        interference: None,
         asked: Mutex::new(Vec::new()),
         after_drift: Mutex::new(None),
     }
@@ -162,6 +166,12 @@ impl CheckoutProbe for Scripted {
                 if let Ok(mut slot) = self.after_drift.lock() {
                     *slot = after;
                 }
+            }
+            if let Some((client, statements)) = &self.interference {
+                let applied = client
+                    .batch_execute(&format!("SET lock_timeout = '2s'; {statements}"))
+                    .await;
+                assert!(applied.is_ok(), "the interference failed: {applied:?}");
             }
             if self
                 .unavailable
@@ -567,6 +577,170 @@ fn a_path_taken_live_during_the_fingerprint_read_refuses_without_writes() -> Res
             json!({CHILD: {CHECKOUT: {"a.rs": 0.5}}}),
         )
         .await
+    })
+}
+
+const CLONE: &str = "/synthetic/clone";
+
+/// The recipient works in a registered clone rather than at the project's root.
+async fn bind_to_clone(client: &Client) -> Result<()> {
+    Ok(client
+        .batch_execute(&format!(
+            "INSERT INTO clones (id, project_id, machine_id, clone_path)
+             VALUES (gen_random_uuid(), '{PROJECT}', '{MACHINE}', '{CLONE}');
+             UPDATE sessions SET workspace_path = '{CLONE}', workspace_generation = 1
+             WHERE id = '{SECOND}';"
+        ))
+        .await?)
+}
+
+/// Hand off to a recipient with one unchanged edit in `checkout` while `statements` run during
+/// the fingerprint read. The transfer must refuse in bounded time and change no row.
+async fn refused_when_the_binding_moves(
+    client: Arc<Client>,
+    pool: &Pool,
+    checkout: &str,
+    statements: &str,
+) -> Result<()> {
+    seed_recipient(
+        &client,
+        json!({
+            "session_unclaimed_edits": {checkout: {"a.rs": record(None, 1.0)}},
+            "session_dirty_file_checkouts": {checkout: ["a.rs"]},
+        }),
+    )
+    .await?;
+    let before = snapshot(&client).await?;
+    let mut probe = scripted(&[("a.rs", Fingerprint::Absent)]);
+    probe.checkout = Some(checkout.to_owned());
+    probe.interference = Some((client.clone(), statements.to_owned()));
+    let result = tokio::time::timeout(Duration::from_secs(10), hand_off(pool, &probe))
+        .await
+        .context("the hand-off waited on the binding's rows")?;
+    assert_eq!(
+        probe.asked(),
+        vec![(checkout.to_owned(), vec!["a.rs".to_owned()])]
+    );
+    ensure!(
+        matches!(
+            result,
+            Err(TransferError::Refused(
+                TransferRefusal::RecipientEditsChanged
+            ))
+        ),
+        "expected a recipient-edits conflict: {result:?}"
+    );
+    assert_eq!(snapshot(&client).await?, before);
+    Ok(())
+}
+
+#[test]
+fn a_workspace_changed_during_the_fingerprint_read_refuses_without_writes() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let moved = format!(
+            "UPDATE sessions SET workspace_path = '/synthetic/other',
+                    workspace_generation = workspace_generation + 1 WHERE id = '{SECOND}'"
+        );
+        refused_when_the_binding_moves(client, &pool, CHECKOUT, &moved).await
+    })
+}
+
+/// The path is the same again by the time the locks are held; only the generation tells.
+#[test]
+fn a_workspace_moved_away_and_back_refuses_without_writes() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let returned = format!(
+            "UPDATE sessions SET workspace_generation = workspace_generation + 2
+             WHERE id = '{SECOND}'"
+        );
+        refused_when_the_binding_moves(client, &pool, CHECKOUT, &returned).await
+    })
+}
+
+#[test]
+fn a_project_root_changed_during_the_fingerprint_read_refuses_without_writes() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let moved = format!(
+            "UPDATE project_checkouts SET root_path = '/synthetic/other', updated_at = now()
+             WHERE machine_id = '{MACHINE}' AND project_id = '{PROJECT}'"
+        );
+        refused_when_the_binding_moves(client, &pool, CHECKOUT, &moved).await
+    })
+}
+
+/// Every writer that changes a root advances `updated_at`, which tells when the path returns.
+#[test]
+fn a_project_root_moved_away_and_back_refuses_without_writes() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let key = format!("machine_id = '{MACHINE}' AND project_id = '{PROJECT}'");
+        let returned = format!(
+            "BEGIN;
+             UPDATE project_checkouts SET root_path = '/synthetic/other', updated_at = now()
+             WHERE {key};
+             COMMIT;
+             BEGIN;
+             UPDATE project_checkouts SET root_path = '{CHECKOUT}', updated_at = now()
+             WHERE {key};
+             COMMIT;"
+        );
+        refused_when_the_binding_moves(client, &pool, CHECKOUT, &returned).await
+    })
+}
+
+/// Python's clone deletion leaves the session row alone, so only the clone's own row tells.
+#[test]
+fn a_clone_removed_during_the_fingerprint_read_refuses_without_writes() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        bind_to_clone(&client).await?;
+        let removed = format!("DELETE FROM clones WHERE clone_path = '{CLONE}'");
+        refused_when_the_binding_moves(client, &pool, CLONE, &removed).await
+    })
+}
+
+/// A binding row another writer holds is no proof, and never reads as an absent one: the
+/// transfer refuses instead of waiting or falling back to another checkout.
+#[test]
+fn a_contended_binding_row_refuses_without_waiting() -> Result<()> {
+    for (checkout, table, column) in [
+        (CHECKOUT, "project_checkouts", "root_path"),
+        (CLONE, "clones", "clone_path"),
+    ] {
+        with_hand_offs(async |client, pool| {
+            if checkout == CLONE {
+                bind_to_clone(&client).await?;
+            }
+            let held =
+                format!("BEGIN; SELECT 1 FROM {table} WHERE {column} = '{checkout}' FOR UPDATE");
+            let refused =
+                refused_when_the_binding_moves(client.clone(), &pool, checkout, &held).await;
+            client.batch_execute("ROLLBACK").await?;
+            refused.context(table)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unchanged_clone_binding_adopts_its_edits() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        bind_to_clone(&client).await?;
+        seed_recipient(
+            &client,
+            json!({
+                "session_unclaimed_edits": {CLONE: {"a.rs": record(None, 1.0)}},
+                "session_dirty_file_checkouts": {CLONE: ["a.rs"]},
+            }),
+        )
+        .await?;
+        let mut probe = scripted(&[("a.rs", Fingerprint::Absent)]);
+        probe.checkout = Some(CLONE.to_owned());
+        let result = hand_off(&pool, &probe).await;
+        let recipient = assert_handed(&client, &result).await?;
+        assert_eq!(
+            recipient["task_edited_file_checkouts"][ROOT][CLONE],
+            json!(["a.rs"])
+        );
+        Ok(())
     })
 }
 
