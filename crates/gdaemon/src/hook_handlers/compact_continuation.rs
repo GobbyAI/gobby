@@ -10,7 +10,9 @@ use gobby_core::{
     route_family::BoxFut,
 };
 use gobby_sessions::{
-    compact_continuation::{SameTerminal, TakenMarker, restore_marker, take_marker},
+    compact_continuation::{
+        SameTerminal, TakenMarker, restore_marker, take_marker, take_marker_for_attempt,
+    },
     hook_rows::HookMutationScope,
 };
 use gobby_workflows::event::SessionSource;
@@ -157,22 +159,64 @@ impl Owner {
         proof: Option<&dyn SameTerminal>,
         now: DateTime<Utc>,
     ) -> Effect<Scheduled> {
+        self.schedule_matching(target, proof, now, None).await
+    }
+
+    /// A delayed staged-delivery watcher may consume only its own marker.
+    pub async fn schedule_for_attempt(
+        &self,
+        target: &Target,
+        proof: Option<&dyn SameTerminal>,
+        now: DateTime<Utc>,
+        attempt_id: &str,
+    ) -> Effect<Scheduled> {
+        self.schedule_matching(target, proof, now, Some(attempt_id))
+            .await
+    }
+
+    async fn schedule_matching(
+        &self,
+        target: &Target,
+        proof: Option<&dyn SameTerminal>,
+        now: DateTime<Utc>,
+        attempt_id: Option<&str>,
+    ) -> Effect<Scheduled> {
         if !target.compact {
             return Ok(Scheduled::NoMarker);
         }
-        if let Err(error) = self.boundary.notify(target, proof).await {
+        // A staged watcher already holds the receipt. Replaying its boundary
+        // could notify a newer waiter on the same terminal.
+        if attempt_id.is_none()
+            && let Err(error) = self.boundary.notify(target, proof).await
+        {
             tracing::warn!(session_id = %target.session_id, %error, "compact boundary notification failed");
         }
-        let marker = take_marker(
-            &self.pool,
-            target.scope,
-            target.session_id,
-            target.source.as_str(),
-            &target.external_id,
-            proof,
-            now,
-        )
-        .await
+        let marker = match attempt_id {
+            Some(attempt_id) => {
+                take_marker_for_attempt(
+                    &self.pool,
+                    target.scope,
+                    target.session_id,
+                    (target.source.as_str(), &target.external_id),
+                    proof,
+                    now,
+                    attempt_id,
+                )
+                .await
+            }
+            None => {
+                take_marker(
+                    &self.pool,
+                    target.scope,
+                    target.session_id,
+                    target.source.as_str(),
+                    &target.external_id,
+                    proof,
+                    now,
+                )
+                .await
+            }
+        }
         .map_err(ContinuationError::Storage)?;
         let Some(marker) = marker else {
             return Ok(Scheduled::NoMarker);
@@ -263,20 +307,24 @@ impl ContinuationJob {
     }
 }
 
+macro_rules! guided_compact {
+    ($command:literal) => {
+        concat!(
+            $command,
+            " Gobby saved a structured handoff. Skip the recap. Keep only essential ",
+            "user instructions, active holds and unsaved state. If the handoff is unavailable, ",
+            "stay paused."
+        )
+    };
+}
+
+pub(crate) const CLAUDE_COMPACT: &str = guided_compact!("/compact");
+pub(crate) const DROID_COMPRESS: &str = guided_compact!("/compress");
+
 fn compact_text(source: &SessionSource) -> &'static str {
-    macro_rules! guided {
-        ($command:literal) => {
-            concat!(
-                $command,
-                " Gobby saved a structured handoff. Skip the recap. Keep only essential ",
-                "user instructions, active holds and unsaved state. If the handoff is unavailable, ",
-                "stay paused."
-            )
-        };
-    }
     match source {
-        SessionSource::Claude => guided!("/compact"),
-        SessionSource::Droid => guided!("/compress"),
+        SessionSource::Claude => CLAUDE_COMPACT,
+        SessionSource::Droid => DROID_COMPRESS,
         _ => "/compact",
     }
 }

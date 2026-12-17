@@ -1,5 +1,7 @@
 //! Dormant delegation of an eligible AfterTool handoff to the terminal owner.
 
+use std::sync::Arc;
+
 use gobby_terminals::{
     family::{RouteLatch, SupervisorMode},
     write_api::Route,
@@ -31,17 +33,27 @@ pub fn delegate_after_tool_handoff<'a>(
 
 pub mod boundary;
 pub mod command;
+mod owner;
 pub mod watch;
+pub use owner::{CodexReadiness, ContinuationTarget, StagedDelivery};
 
 /// One native owner shared by staged delivery, boundary notification and Codex watch.
 pub struct Owner {
-    pub boundary: boundary::BoundaryRegistry,
+    pub boundary: Arc<boundary::BoundaryRegistry>,
+    dispatch_owner: Uuid,
+    jobs: tokio::sync::Mutex<tokio::task::JoinSet<()>>,
+    shutdown: tokio::sync::watch::Sender<bool>,
 }
 
 impl Owner {
     /// The compiled terminal mode selects the owner for all handoff effects.
-    pub fn bind(_terminals: &RouteLatch) -> Option<Self> {
-        None
+    pub fn bind(terminals: &RouteLatch) -> Option<Self> {
+        (terminals.mode() == SupervisorMode::Owner).then(|| Self {
+            boundary: Arc::new(boundary::BoundaryRegistry::default()),
+            dispatch_owner: Uuid::new_v4(),
+            jobs: tokio::sync::Mutex::new(tokio::task::JoinSet::new()),
+            shutdown: tokio::sync::watch::channel(false).0,
+        })
     }
 }
 
