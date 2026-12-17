@@ -50,6 +50,7 @@ pub struct Checkout {
     snapshot: tempfile::TempDir,
     current_branch: String,
     holds_gitlink: bool,
+    oid_hex_len: usize,
 }
 
 impl Checkout {
@@ -170,6 +171,36 @@ impl Checkout {
             Some(1) => Ok(false),
             _ => Err(Unavailable),
         }
+    }
+
+    /// Check a full commit object ID against this snapshot's HEAD.
+    pub async fn is_exact_commit_ancestor_of_head(&self, oid: &str) -> Result<bool, Unavailable> {
+        if oid.len() != self.oid_hex_len || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(false);
+        }
+        // A quiet exit 1 from the existence check means this candidate is absent.
+        // An existing object still needs to pass the type check, which can detect corruption.
+        let exists = self
+            .run(&["cat-file", "-e", "--", oid], REF_TIMEOUT)
+            .await?;
+        if !exists.stderr.is_empty() || !exists.stdout.is_empty() {
+            return Err(Unavailable);
+        }
+        match exists.status.code() {
+            Some(0) => {}
+            Some(1) => return Ok(false),
+            _ => return Err(Unavailable),
+        }
+        let output = self
+            .run(&["cat-file", "-t", "--", oid], REF_TIMEOUT)
+            .await?;
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Err(Unavailable);
+        }
+        if output.stdout != b"commit\n" {
+            return Ok(false);
+        }
+        self.is_ancestor(oid, "HEAD").await
     }
 
     /// `git for-each-ref --format=%(refname:short)`, one name per ref.
