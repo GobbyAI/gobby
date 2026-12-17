@@ -6,6 +6,7 @@ use anyhow::Result;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use gobby_core::admission::{Admission, Caller};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::mcp::{ToolContext, ToolError, ToolRegistry};
@@ -36,7 +37,7 @@ fn fixture_hubs() -> Arc<HubReads> {
         HubSummary {
             name: "offline".into(),
             kind: "fixture-catalog".into(),
-            base_url: None,
+            base_url: Some("https://fixture-user@catalog.invalid".into()),
             repo: None,
             auth_key_name: Some("fixture-secret-name".into()),
             auth_configured: false,
@@ -44,7 +45,7 @@ fn fixture_hubs() -> Arc<HubReads> {
         HubSummary {
             name: "alpha".into(),
             kind: "fixture-collection".into(),
-            base_url: None,
+            base_url: Some("https://catalog.invalid?fixture=marker".into()),
             repo: Some("fixture/field-notes".into()),
             auth_key_name: None,
             auth_configured: true,
@@ -92,7 +93,14 @@ fn hit(hub: &str, query: &str) -> Value {
 }
 
 fn request(uri: &str) -> Result<Request<Body>> {
-    Ok(Request::builder().uri(uri).body(Body::empty())?)
+    Ok(Request::builder()
+        .uri(uri)
+        .extension(Admission::Admitted(Caller::ApiKey {
+            user_id: "fixture-user".into(),
+            machine_id: "fixture-machine".into(),
+            key_id: "fixture-key".into(),
+        }))
+        .body(Body::empty())?)
 }
 
 fn claims(family: &SkillsFamily, uri: &str) -> Result<bool> {
@@ -160,6 +168,14 @@ async fn bound_http_hub_list_matches_public_projection() -> Result<()> {
     assert_eq!(
         http(&mut router, LIST).await?,
         (StatusCode::OK, json!({"hubs":projected_hubs(true)}))
+    );
+    let mut unauthenticated = request(LIST)?;
+    unauthenticated
+        .extensions_mut()
+        .insert(Admission::Unauthenticated);
+    assert_eq!(
+        router.call(unauthenticated).await?.status(),
+        StatusCode::UNAUTHORIZED
     );
     Ok(())
 }

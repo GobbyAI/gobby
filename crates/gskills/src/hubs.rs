@@ -6,7 +6,10 @@ use std::{
     num::NonZeroUsize,
 };
 
+use axum::http::Uri;
 use gobby_core::domain_error::DomainError;
+use gobby_core::route_family::BoxFut;
+use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -42,20 +45,109 @@ pub struct HubSkill {
 }
 
 /// Hub reads supplied by an explicitly selected composition.
-pub struct HubReads;
+pub struct HubReads {
+    hubs: Vec<HubSummary>,
+    concurrency: NonZeroUsize,
+    search: Box<ProviderSearch>,
+}
+
+type ProviderSearch = dyn Fn(String, String, i64) -> BoxFut<'static, Result<Vec<HubSkill>, DomainError>>
+    + Send
+    + Sync;
 
 impl HubReads {
     pub fn new<Search, SearchFuture>(
-        _hubs: Vec<HubSummary>,
-        _concurrency: NonZeroUsize,
-        _search: Search,
+        hubs: Vec<HubSummary>,
+        concurrency: NonZeroUsize,
+        search: Search,
     ) -> Self
     where
         Search: Fn(String, String, i64) -> SearchFuture + Send + Sync + 'static,
         SearchFuture: Future<Output = Result<Vec<HubSkill>, DomainError>> + Send + 'static,
     {
-        Self
+        Self {
+            hubs,
+            concurrency,
+            search: Box::new(move |hub, query, limit| Box::pin(search(hub, query, limit))),
+        }
     }
+
+    pub(crate) fn list(&self, include_repo: bool) -> Vec<Value> {
+        self.hubs
+            .iter()
+            .map(|hub| {
+                let auth_required = hub.auth_key_name.is_some();
+                let mut entry = json!({
+                    "name": hub.name,
+                    "type": hub.kind,
+                    "base_url": hub.base_url.as_deref().filter(|url| public_base_url(url)),
+                    "auth_required": auth_required,
+                    "auth_configured": !auth_required || hub.auth_configured,
+                });
+                if let Some(key_name) = &hub.auth_key_name {
+                    entry["auth_key_name"] = json!(key_name);
+                }
+                if include_repo {
+                    entry["repo"] = json!(hub.repo);
+                }
+                entry
+            })
+            .collect()
+    }
+
+    pub(crate) async fn search(&self, query: &str, hub: Option<String>, limit: i64) -> Value {
+        let names: Vec<_> = self.hubs.iter().map(|hub| hub.name.clone()).collect();
+        let selected = hub.filter(|name| !name.is_empty()).map(|name| [name]);
+        let selection = selected.as_ref().map(|names| names.as_slice());
+        let matches = search_hubs(
+            &names,
+            selection,
+            query,
+            limit,
+            self.concurrency,
+            &self.search,
+        )
+        .await;
+        let results: Vec<_> = matches
+            .results
+            .into_iter()
+            .map(|(hub, skill)| {
+                json!({
+                    "slug": skill.slug,
+                    "display_name": skill.display_name,
+                    "description": skill.description,
+                    "hub_name": hub,
+                    "version": skill.version,
+                    "score": skill.score,
+                })
+            })
+            .collect();
+        let errors: BTreeMap<_, _> = matches
+            .errors
+            .into_iter()
+            .map(|(hub, error)| {
+                let message = match error {
+                    HubSearchError::UnknownHub => format!("Unknown hub: {hub}"),
+                    HubSearchError::SearchFailed => "Hub search failed".to_owned(),
+                };
+                (hub, message)
+            })
+            .collect();
+        json!({"results": results, "count": results.len(), "hub_errors": errors})
+    }
+}
+
+fn public_base_url(url: &str) -> bool {
+    if url.contains(['?', '#']) {
+        return false;
+    }
+    let Ok(uri) = url.parse::<Uri>() else {
+        return false;
+    };
+    matches!(uri.scheme_str(), Some("http" | "https"))
+        && uri
+            .authority()
+            .is_some_and(|authority| !authority.as_str().contains('@'))
 }
 
 /// Search the configured hubs through an injected provider operation.
@@ -66,13 +158,13 @@ pub async fn search_hubs<T, Search, SearchFuture>(
     configured: &[String],
     selected: Option<&[String]>,
     query: &str,
-    limit: usize,
+    limit: i64,
     concurrency: NonZeroUsize,
     search: Search,
 ) -> HubSearchResults<T>
 where
     T: Send + 'static,
-    Search: Fn(String, String, usize) -> SearchFuture,
+    Search: Fn(String, String, i64) -> SearchFuture,
     SearchFuture: Future<Output = Result<Vec<T>, DomainError>> + Send + 'static,
 {
     let selected = selected

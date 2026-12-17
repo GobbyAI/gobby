@@ -1,5 +1,7 @@
 //! Dormant MCP delivery family, composed only when explicitly selected.
 
+mod hubs;
+
 use std::sync::Arc;
 
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
@@ -14,15 +16,20 @@ use crate::registry::Registry;
 /// Explicitly composed delivery entry for the native gateway.
 pub struct DeliveryFamily {
     registry: Arc<Registry>,
+    hubs: Option<Arc<HubReads>>,
 }
 
 impl DeliveryFamily {
     pub fn new(registry: Arc<Registry>) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            hubs: None,
+        }
     }
 
     /// Bind hub reads supplied by a trusted MCP composition.
-    pub fn with_hub_reads(self, _hubs: Arc<HubReads>) -> Self {
+    pub fn with_hub_reads(mut self, hubs: Arc<HubReads>) -> Self {
+        self.hubs = Some(hubs);
         self
     }
 }
@@ -30,36 +37,36 @@ impl DeliveryFamily {
 impl ToolFamily for DeliveryFamily {
     fn server(&self) -> ToolServer {
         let registry = Arc::clone(&self.registry);
-        ToolServer::new(
-            "gobby-skills",
-            "Skills registry and delivery",
-            vec![ToolDefinition::from_input_schema(
-                "get_skill",
-                "Get exact skill instructions using a brief projection by default. \
+        let mut tools = vec![ToolDefinition::from_input_schema(
+            "get_skill",
+            "Get exact skill instructions using a brief projection by default. \
                  Follow next_cursor until null before treating the skill as loaded. \
                  names=[...] loads several skills and skill:references/<path>.md references in one call, in order; \
                  levels maps a leveled skill to its level. \
                  Each batch page lists in page.completed the identities whose final bytes it delivered.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string"},
-                        "skill_id": {"type": "string"},
-                        "session_id": {"type": "string"},
-                        "level": {"type": "string"},
-                        "cursor": {"type": "string"},
-                        "brief": {"type": "boolean", "default": true},
-                        "names": {"type": "array"},
-                        "levels": {"type": "object"},
-                    },
-                    "required": [],
-                }),
-                move |context, request| {
-                    let registry = Arc::clone(&registry);
-                    async move { deliver_entry(&registry, context, request).await }
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "skill_id": {"type": "string"},
+                    "session_id": {"type": "string"},
+                    "level": {"type": "string"},
+                    "cursor": {"type": "string"},
+                    "brief": {"type": "boolean", "default": true},
+                    "names": {"type": "array"},
+                    "levels": {"type": "object"},
                 },
-            )],
-        )
+                "required": [],
+            }),
+            move |context, request| {
+                let registry = Arc::clone(&registry);
+                async move { deliver_entry(&registry, context, request).await }
+            },
+        )];
+        if let Some(hubs) = &self.hubs {
+            tools.extend(hubs::tools(hubs));
+        }
+        ToolServer::new("gobby-skills", "Skills registry and delivery", tools)
     }
 }
 
