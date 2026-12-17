@@ -1,6 +1,7 @@
 //! Dormant persistence and execution for memory dream runs.
 
 mod actions;
+mod aggregate;
 mod apply;
 mod decisions;
 mod journal;
@@ -10,7 +11,9 @@ mod plan;
 mod planner;
 mod purge;
 mod related;
+mod report;
 mod revert;
+mod service;
 mod store;
 
 pub use apply::{AppliedAction, DreamApplyError};
@@ -23,4 +26,5 @@ pub use plan::{DreamAction, PlannedAction};
 pub use planner::{DreamPlanner, DreamPlannerRequest};
 pub use purge::DreamHiddenAction;
 pub use related::{DreamStoredVectors, DreamVectorHits, DreamVectors};
+pub use service::{DreamRunRequest, DreamServiceConfig, DreamServiceError, MemoryDreamService};
 pub use store::{ActiveRun, Admission, DreamRun, DreamStore, DreamStoreError, RunEnding};

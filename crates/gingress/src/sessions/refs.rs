@@ -15,12 +15,19 @@ pub enum RefResolutionError {
     Unavailable,
 }
 
+#[derive(Clone, Copy)]
+pub enum RefUsage {
+    Originator,
+    Target,
+}
+
 /// The session owner resolves references in the admitted project context.
 pub trait SessionRefResolver: Send + Sync {
     fn resolve<'a>(
         &'a self,
         reference: &'a str,
         project_id: Option<&'a str>,
+        usage: RefUsage,
     ) -> BoxFut<'a, Result<String, RefResolutionError>>;
 }
 
@@ -51,11 +58,11 @@ pub fn prepare_session_refs<'a>(
             .data
             .get_mut("tool_input")
             .and_then(Value::as_object_mut)?;
-        normalize_session_ref(input, project, resolver).await;
+        normalize_session_ref(input, project, resolver, RefUsage::Originator).await;
         if wrapper
             && let Some(arguments) = input.get_mut("arguments").and_then(Value::as_object_mut)
         {
-            normalize_session_ref(arguments, project, resolver).await;
+            normalize_session_ref(arguments, project, resolver, RefUsage::Target).await;
         }
         let own = own_session.filter(|own| !own.is_empty())?;
         let reference = input.get("session_id").and_then(Value::as_str)?;
@@ -63,7 +70,10 @@ pub fn prepare_session_refs<'a>(
         if trimmed.is_empty() || reference == own {
             return None;
         }
-        match resolver.resolve(trimmed, project).await {
+        match resolver
+            .resolve(trimmed, project, RefUsage::Originator)
+            .await
+        {
             Ok(resolved) if resolved == own => return None,
             Ok(_) => {}
             Err(_) => tracing::debug!("Originator session ref did not resolve"),
@@ -79,6 +89,7 @@ async fn normalize_session_ref(
     input: &mut Map<String, Value>,
     project: Option<&str>,
     resolver: &dyn SessionRefResolver,
+    usage: RefUsage,
 ) {
     let Some(reference) = input
         .get("session_id")
@@ -87,7 +98,7 @@ async fn normalize_session_ref(
     else {
         return;
     };
-    match resolver.resolve(reference, project).await {
+    match resolver.resolve(reference, project, usage).await {
         Ok(resolved) if resolved != reference => {
             input.insert("session_id".into(), Value::String(resolved));
         }

@@ -1,7 +1,17 @@
 use super::{
-    Backend, BackendTable, Hub, Json, SERVER, ToolKey, connect_readwrite_without_grant,
-    descriptor_fixture, json, registry, selected_tool,
+    Backend, BackendTable, FixtureSessions, Hub, Json, Map, NativeTools, SERVER, Step, ToolKey,
+    ToolRegistry, Worker, call_on, connect_readwrite_without_grant, descriptor_fixture, json,
+    registry, selected, selected_registered_tool, selected_tool,
 };
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_skills::local::{EffectTarget, LocalRoot};
+use gobby_skills::mcp::{DeliveryFamily, RefreshAcquisition, RefreshOrigin};
+use gobby_skills::refresh::RefreshSource;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use uuid::Uuid;
 
 macro_rules! recording {
     ($case:literal) => {
@@ -92,10 +102,15 @@ fn replay(fixture: &str, sql: &str, projects: &[&str]) -> Replay {
         .expect("seed a recorded project identity");
     }
     db.batch_execute(sql).expect("seed the recorded skills");
-    replay_seeded(fixture, &hub, &mut db)
+    replay_seeded(fixture, &hub, &mut db, None)
 }
 
-fn replay_seeded(fixture: &str, hub: &Hub, db: &mut postgres::Client) -> Replay {
+fn replay_seeded(
+    fixture: &str,
+    hub: &Hub,
+    db: &mut postgres::Client,
+    refresh: Option<Arc<dyn RefreshAcquisition>>,
+) -> Replay {
     let recording: Json = serde_json::from_str(fixture).expect("the Python mutation recording");
     let invocation = &recording["invocation"];
     let tool = invocation["tool"].as_str().expect("recorded tool name");
@@ -105,9 +120,17 @@ fn replay_seeded(fixture: &str, hub: &Hub, db: &mut postgres::Client) -> Replay 
         .clone();
     let before = skill_state(db);
     let skills = descriptor_fixture(hub.run.url());
-    let (reply, _) = hub
-        .runtime
-        .block_on(selected_tool(&skills, tool, arguments));
+    let (reply, _) = hub.runtime.block_on(async {
+        if let Some(refresh) = refresh {
+            let tools = ToolRegistry::new(vec![Box::new(
+                DeliveryFamily::new(skills).with_refresh_acquisition(refresh),
+            )])
+            .expect("compose a confined acquisition fixture");
+            selected_registered_tool(tools, tool, arguments).await
+        } else {
+            selected_tool(&skills, tool, arguments).await
+        }
+    });
     let response = &recording["response"];
     // The REST recorder wraps raw successful payloads. The gateway returns the payload.
     let expected = if response["success"] == true {
@@ -145,6 +168,39 @@ fn registry_remove_unknown_matches_python() {
 }
 
 #[test]
+fn registry_mutation_preflight_denial_preserves_storage() {
+    let hub = Hub::start();
+    let mut db = connect_readwrite_without_grant(hub.run.url()).expect("connect the run database");
+    db.batch_execute(seed!("remove_skill_ok"))
+        .expect("seed a live skill and its files");
+    let before = skill_state(&mut db);
+    let skills = descriptor_fixture(hub.run.url());
+    let tool = "remove_skill";
+    let refusal = json!({"success":false,"error":"fixture policy refused registry mutation"});
+    let (reply, phases) = hub.runtime.block_on(async {
+        let denied = Worker::new([Step::Result(json!({"decision":"deny","payload":refusal}))]);
+        let tools = NativeTools::new(
+            registry(&skills),
+            selected(&denied, tool),
+            Arc::new(FixtureSessions),
+        );
+        let reply = call_on(
+            tools,
+            tool,
+            Map::from_iter([(
+                "skill_id".into(),
+                json!("4d566194-c6c2-5476-aad9-e378005d7244"),
+            )]),
+        )
+        .await;
+        (reply, denied.script.phases())
+    });
+    assert_eq!(reply, refusal);
+    assert_eq!(phases, ["before"]);
+    assert_eq!(skill_state(&mut db), before);
+}
+
+#[test]
 fn registry_restore_reactivates_the_same_row() {
     let replay = replay(
         recording!("restore_skill_ok"),
@@ -175,12 +231,55 @@ fn registry_update_unknown_matches_python() {
     assert_eq!(replay.before, replay.after);
 }
 
+struct LocalFixture {
+    root: PathBuf,
+    project: Uuid,
+}
+
+impl RefreshAcquisition for LocalFixture {
+    fn acquire<'a>(
+        &'a self,
+        origin: &'a RefreshOrigin,
+    ) -> Pin<Box<dyn Future<Output = Result<RefreshSource, DomainError>> + Send + 'a>> {
+        Box::pin(async move {
+            let entry = self.root.join("SKILL.md");
+            if origin.project != Some(self.project)
+                || origin.path.as_deref().map(Path::new) != Some(entry.as_path())
+            {
+                return Err(DomainError::new(
+                    DomainErrorClass::Validation,
+                    "Unexpected fixture source",
+                ));
+            }
+            let root = self.root.clone();
+            let project = self.project;
+            tokio::task::spawn_blocking(move || {
+                let root = LocalRoot::open(project, project, EffectTarget::Standalone, &root)
+                    .map_err(DomainError::internal)?;
+                let entry = root
+                    .select_file(Path::new("SKILL.md"))
+                    .map_err(DomainError::internal)?;
+                Ok(RefreshSource {
+                    document: root.read(&entry).map_err(DomainError::internal)?,
+                    files: Some(Default::default()),
+                })
+            })
+            .await
+            .map_err(DomainError::internal)?
+        })
+    }
+}
+
 #[test]
 fn registry_update_unchanged_local_source_matches_python() {
     let fixture = recording!("update_skill_local_refresh");
     let recording: Json = serde_json::from_str(fixture).expect("the Python refresh recording");
     let source = tempfile::tempdir().expect("create a private local skill source");
-    let entry = source.path().join("SKILL.md");
+    let root = source
+        .path()
+        .canonicalize()
+        .expect("resolve private fixture root");
+    let entry = root.join("SKILL.md");
     let recorded_source = recording["seed"][2]["file"]["text"]
         .as_str()
         .expect("recorded skill source");
@@ -197,9 +296,23 @@ fn registry_update_unchanged_local_source_matches_python() {
         &[&source_path, &super::DISPATCH_PROJECT],
     )
     .expect("seed a previously imported skill matching the fixture source");
-    let replay = replay_seeded(fixture, &hub, &mut db);
+    let project = Uuid::parse_str(super::DISPATCH_PROJECT).expect("fixture dispatch project");
+    let acquisition = Arc::new(LocalFixture { root, project });
+    let replay = replay_seeded(fixture, &hub, &mut db, Some(acquisition.clone()));
     assert_eq!(replay.reply, replay.expected);
     assert_eq!(replay.before, replay.after);
+
+    std::fs::write(&entry, recorded_source.replace("One.", "Two."))
+        .expect("change the same confined local source");
+    let replay = replay_seeded(fixture, &hub, &mut db, Some(acquisition));
+    assert_eq!(
+        replay.reply,
+        json!({"updated":true,"skipped":false,"skip_reason":null})
+    );
+    assert_eq!(
+        replay.after["4e000000-0000-4000-8000-000000000111"]["content"],
+        "# Local\n\nTwo."
+    );
 }
 
 #[test]

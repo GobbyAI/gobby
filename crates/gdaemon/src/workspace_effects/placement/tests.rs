@@ -15,6 +15,9 @@ use serde_json::json;
 
 use super::*;
 
+#[path = "tests/coexistence.rs"]
+mod coexistence;
+
 const USER: Uuid = Uuid::from_u128(1);
 const MACHINE: Uuid = Uuid::from_u128(2);
 const PROJECT: Uuid = Uuid::from_u128(3);

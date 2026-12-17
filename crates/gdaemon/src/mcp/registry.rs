@@ -10,6 +10,7 @@ use tokio_postgres::Row;
 use uuid::Uuid;
 
 pub mod import;
+pub mod lifecycle;
 pub mod templates;
 pub mod write;
 

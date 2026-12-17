@@ -2,12 +2,11 @@
 
 use std::path::PathBuf;
 
-use crate::checkout_gate::{Gate, Refusal, admit, failure, resolve};
+use crate::checkout_gate::{Gate, Principal, Refusal, admit, failure, resolve};
 use crate::checkout_queries::qualified;
 use crate::deletion::Kind;
 use chrono::{DateTime, SubsecRound, Utc};
 use gobby_core::{
-    admission::Caller,
     capabilities::holds_capability,
     domain_error::DomainError,
     family::FamilyContext,
@@ -97,7 +96,7 @@ fn invalid_arguments(action: Action, server: &str, tool: &str, arguments: &Value
 pub(crate) async fn mcp(
     context: &FamilyContext,
     project: Uuid,
-    caller: &Caller,
+    caller: &Principal,
     current_session: Option<Uuid>,
     server: &str,
     tool: &str,

@@ -1,9 +1,10 @@
 //! Red 4a: the worker adapter for Python's two spawn owner sets maps every failure,
 //! named by `OpError` variant, to the uncertain answer (ruling S9 items 2, 4, 5 and 7).
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use futures_util::FutureExt;
+use gobby_agents::spawn_occupancy::{SpawnClaim, SpawnOccupancy, SpawnResource};
 use gobby_terminals::SpawnOwners;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -15,6 +16,8 @@ use crate::lifecycle::worker_handshake::WorkerSession;
 use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig};
 use crate::lifecycle::worker_ops::{OpError, StopFlag, WorkerOpClient, WorkerOps};
 
+use super::owners::CoexistingOwners;
+
 const PANE: &str = "a3110000-0000-4000-8000-0000000000b1";
 const OTHER_PANE: &str = "a3110000-0000-4000-8000-0000000000b2";
 const TERMINAL: &str = "a3110000-0000-4000-8000-0000000000b3";
@@ -24,6 +27,56 @@ const SENTINEL: &str = "private-worker-text-4a";
 /// The map's bound on each owner call (`docs/port/map-v2.md:982`).
 const PER_CALL: Duration = Duration::from_secs(2);
 const FAR: Duration = Duration::from_secs(100);
+
+#[tokio::test(start_paused = true)]
+async fn coexistence_probes_preserve_reservations_from_both_owners() -> anyhow::Result<()> {
+    let rig = rig([Answer::Reply(json!([PANE])), Answer::Reply(json!([]))]);
+    let native = Arc::new(SpawnOccupancy::default());
+    let attempt_id = Uuid::from_u128(27);
+    native.initialize(&[
+        SpawnClaim {
+            resource: SpawnResource::WorkspacePane(uuid(OTHER_PANE)),
+            attempt_id,
+        },
+        SpawnClaim {
+            resource: SpawnResource::Terminal(uuid(TERMINAL)),
+            attempt_id,
+        },
+    ])?;
+    let owners = CoexistingOwners {
+        python: attached(&rig),
+        native,
+    };
+    let mut panes = owners
+        .workspace_spawns_in_flight(&[uuid(PANE), uuid(OTHER_PANE)])
+        .await
+        .expect("both pane owner sets are available");
+    panes.sort_unstable();
+    assert_eq!(panes, [uuid(PANE), uuid(OTHER_PANE)]);
+    assert_eq!(
+        owners
+            .terminal_spawns_in_doubt(&[uuid(TERMINAL)])
+            .await
+            .expect("both terminal owner sets are available"),
+        [uuid(TERMINAL)]
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn coexistence_probe_cannot_treat_uninitialized_native_owner_as_empty() {
+    let rig = rig([Answer::Reply(json!([]))]);
+    let owners = CoexistingOwners {
+        python: attached(&rig),
+        native: Arc::new(SpawnOccupancy::default()),
+    };
+    assert!(
+        owners
+            .workspace_spawns_in_flight(&[uuid(PANE)])
+            .await
+            .is_err()
+    );
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Set {
