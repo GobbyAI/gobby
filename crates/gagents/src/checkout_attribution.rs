@@ -1,11 +1,11 @@
 //! Dormant database-only checkout attribution tools.
 
+use crate::checkout_gate::{Gate, admit, failure, machine_mismatch, resolve};
 use crate::deletion::Kind;
 use gobby_core::{
     admission::Caller,
-    domain_error::{DomainError, DomainErrorClass},
+    domain_error::DomainError,
     family::FamilyContext,
-    machine::read_machine_id_from_home,
     postgres_pool::{Transaction, TransactionError},
     session_ref::{SessionRefError, py_int, py_isdigit, python_uuid},
 };
@@ -32,38 +32,10 @@ fn operation(server: &str, tool: &str) -> Option<(Kind, Action)> {
     })
 }
 
-fn failure(error: impl Into<String>) -> Value {
-    json!({"success": false, "error": error.into()})
-}
-
-fn route_refusal(code: &str) -> Value {
-    json!({"success": false, "error": code, "error_code": code, "stage": "none"})
-}
-
-fn machine_mismatch(kind: &str, id: Uuid, owner: Uuid, local: Uuid) -> Value {
-    let label = match kind {
-        "worktree" => "Worktree",
-        "clone" => "Clone",
-        _ => "Session",
-    };
-    json!({
-        "success": false,
-        "error": format!("{label} {id} belongs to machine {owner}, not current machine {local}"),
-        "error_code": "machine_ownership_mismatch",
-        "resource_kind": kind,
-        "resource_id": id,
-        "owner_machine_id": owner,
-        "current_machine_id": local,
-    })
-}
-
 struct Request<'a> {
     kind: Kind,
     action: Action,
-    project: Uuid,
-    confined: bool,
-    owner: Option<Uuid>,
-    local: Uuid,
+    gate: Gate,
     current_session: Option<Uuid>,
     reference: &'a str,
     target: Option<&'a str>,
@@ -98,41 +70,14 @@ pub(crate) async fn mcp(
         },
         None => None,
     };
-    let (owner, confined) = match caller {
-        Caller::BreakGlass => (None, false),
-        Caller::ApiKey { user_id, .. } | Caller::Browser { user_id } => {
-            let Ok(owner) = user_id.parse() else {
-                return Some(Ok(route_refusal("machine_not_owned")));
-            };
-            (Some(owner), false)
-        }
-        Caller::BrowserConfined(scope) if scope.project_id.parse() == Ok(project) => {
-            let Ok(owner) = scope.user_id.parse() else {
-                return Some(Ok(route_refusal("machine_not_owned")));
-            };
-            (Some(owner), true)
-        }
-        _ => return Some(Ok(route_refusal("machine_not_owned"))),
-    };
-    let Some(pool) = context.serve_pool() else {
-        return Some(Err(DomainError::new(
-            DomainErrorClass::Unavailable,
-            "Checkout storage not available",
-        )));
-    };
-    let Some(local) = read_machine_id_from_home(context.home())
-        .ok()
-        .and_then(|id| id.parse().ok())
-    else {
-        return Some(Ok(route_refusal("machine_not_found")));
+    let (pool, gate) = match admit(context, project, caller) {
+        Ok(admitted) => admitted,
+        Err(response) => return Some(response),
     };
     let request = Request {
         kind,
         action,
-        project,
-        confined,
-        owner,
-        local,
+        gate,
         current_session,
         reference,
         target,
@@ -148,25 +93,19 @@ async fn attribute(tx: &Transaction<'_>, request: Request<'_>) -> Result<Value, 
     let Request {
         kind,
         action,
-        project,
-        confined,
-        owner,
-        local,
+        gate,
         current_session,
         reference,
         target,
     } = request;
-    let Some(machine) = tx
-        .query_opt(
-            "SELECT owner_user_id FROM machines WHERE id=$1 FOR SHARE",
-            &[&local],
-        )
-        .await?
-    else {
-        return Ok(route_refusal("machine_not_found"));
-    };
-    if owner.is_some() && machine.try_get::<_, Option<Uuid>>(0)? != owner {
-        return Ok(route_refusal("machine_not_owned"));
+    let Gate {
+        project,
+        confined,
+        local,
+        ..
+    } = gate;
+    if let Some(refusal) = gate.machine(tx).await? {
+        return Ok(refusal);
     }
     if matches!((kind, action), (Kind::Clone, Action::Claim)) && current_session.is_none() {
         return Ok(failure("No session context available"));
@@ -176,67 +115,14 @@ async fn attribute(tx: &Transaction<'_>, request: Request<'_>) -> Result<Value, 
         Kind::Worktree => "worktrees",
         Kind::Clone => "clones",
     };
-    let reference = match kind {
-        Kind::Worktree => reference.trim(),
-        Kind::Clone => reference,
+    let row = match resolve(tx, &gate, kind, reference).await? {
+        Ok(row) => row,
+        Err(refusal) => return Ok(refusal.into_value()),
     };
-    let exact = python_uuid(reference).and_then(|id| id.parse::<Uuid>().ok());
-    let prefix = if matches!(kind, Kind::Worktree)
-        && exact.is_none()
-        && !reference.is_empty()
-        && reference
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-    {
-        Some(reference)
-    } else {
-        None
-    };
-    let missing = || match kind {
-        Kind::Worktree => failure(format!(
-            "Worktree '{}' not found",
-            exact.map_or_else(|| reference.to_owned(), |id| id.to_string())
-        )),
-        Kind::Clone => failure(format!("Clone not found: {reference}")),
-    };
-    if exact.is_none() && prefix.is_none() {
-        return Ok(missing());
-    }
-    let scope = confined.then_some(project);
-    let rows = tx.query(
-        &format!("SELECT w.id,w.project_id,w.machine_id,w.branch_name,w.agent_session_id,m.owner_user_id FROM {table} w JOIN machines m ON m.id=w.machine_id WHERE ($3::uuid IS NULL OR w.project_id=$3) AND (w.id=$1 OR starts_with(w.id::text,$2)) ORDER BY w.id LIMIT 2 FOR UPDATE OF w FOR SHARE OF m"),
-        &[&exact, &prefix, &scope],
-    ).await?;
-    let row = match rows.as_slice() {
-        [row] => row,
-        [] => return Ok(missing()),
-        [first, second, ..] => {
-            if first.try_get::<_, Uuid>(2)? != local || second.try_get::<_, Uuid>(2)? != local {
-                return Ok(json!({
-                    "success": false,
-                    "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
-                    "error_code": "ambiguous_reference",
-                    "stage": "none",
-                }));
-            }
-            let first: Uuid = first.try_get(0)?;
-            let second: Uuid = second.try_get(0)?;
-            return Ok(failure(format!(
-                "Ambiguous worktree reference '{reference}' matches: {first}, {second}. Pass the full worktree UUID to disambiguate."
-            )));
-        }
-    };
-    let id: Uuid = row.try_get(0)?;
-    let row_project: Uuid = row.try_get(1)?;
-    let machine: Uuid = row.try_get(2)?;
-    let branch: Option<String> = row.try_get(3)?;
-    let prior_session: Option<Uuid> = row.try_get(4)?;
-    if owner.is_some() && row.try_get::<_, Option<Uuid>>(5)? != owner {
-        return Ok(route_refusal("machine_not_owned"));
-    }
-    if machine != local {
-        return Ok(machine_mismatch(kind.name(), id, machine, local));
-    }
+    let id = row.id;
+    let row_project = row.project;
+    let branch = row.branch;
+    let prior_session = row.agent_session;
 
     let session = match action {
         Action::Claim => {

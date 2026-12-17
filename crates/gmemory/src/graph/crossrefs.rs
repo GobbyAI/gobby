@@ -69,6 +69,18 @@ pub(super) async fn related(
     limit: i64,
     min_similarity: f64,
 ) -> Value {
+    related_in(store, Some(project_id), reference, limit, min_similarity).await
+}
+
+/// Related memories visible to `project_id` plus global rows. No project reads every
+/// project, as Python's `get_related` does (crossref.py:264).
+pub(crate) async fn related_in(
+    store: &MemoryStore,
+    project_id: Option<&str>,
+    reference: &str,
+    limit: i64,
+    min_similarity: f64,
+) -> Value {
     match related_result(store, project_id, reference, limit, min_similarity).await {
         Ok(result) => result,
         Err(error) => {
@@ -84,7 +96,7 @@ pub(super) async fn related(
 
 async fn related_result(
     store: &MemoryStore,
-    project_id: &str,
+    project_id: Option<&str>,
     reference: &str,
     limit: i64,
     min_similarity: f64,
@@ -95,7 +107,7 @@ async fn related_result(
     let rows = connection
         .query(
             "SELECT id::text, created_at::text FROM memories
-         WHERE (project_id = $1::text::uuid OR is_global)
+         WHERE ($1::text IS NULL OR project_id = $1::text::uuid OR is_global)
            AND (CASE WHEN $3 THEN id = $2::text::uuid ELSE starts_with(id::text, $2) END)
          LIMIT 5",
             &[&project_id, &needle, &exact.is_some()],
@@ -140,7 +152,7 @@ async fn related_result(
                     'similarity', c.similarity
                 )::text AS record
          FROM candidates c JOIN memories m ON m.id = c.id
-         WHERE (m.project_id = $2::text::uuid OR m.is_global)
+         WHERE ($2::text IS NULL OR m.project_id = $2::text::uuid OR m.is_global)
          ORDER BY c.similarity DESC",
             &[id, &project_id, &min_similarity, &limit],
         )

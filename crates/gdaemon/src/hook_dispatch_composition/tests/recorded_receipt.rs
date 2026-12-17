@@ -3,18 +3,21 @@ use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, config_channel,
 };
 use gobby_ingress::{
+    adapters::help_routing::{HelpRouting, SkillExpansion},
     adapter_execution::{AdapterExecution, AdmittedDelivery as AdapterAdmission},
     envelope::Envelope,
     pipeline::receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest},
     receipt_store::HubReceiptPreparation,
 };
+use gobby_sessions::model::SessionRow;
 use gobby_workflows::engine::{
+    driver::{DriverInput, OutcomeSnapshot, RuleDriver},
     lifecycle::{
         EnforcementDenial, EnforcementInput, NativeLifecycle, ProcessIdentity, ProxyContext,
         ProxyHooks, ProxyResult, StepVerdict, ToolEnforcement,
     },
     observers::{ObservationKind, ObserverResult, Observers},
-    pass::{CheckoutHelpers, DeferredProxyHook},
+    pass::{CheckoutHelpers, DeferredProxyHook, Outcome},
     receipt_effects::StagedEffects,
 };
 use serde_json::{Map, Value};
@@ -24,6 +27,9 @@ use crate::{
     front_door::{
         hook_execution::{HookExecution, ReceiptStore, RulePass},
         hook_runtime::policy::UnboundActivation,
+    },
+    hook_deferred_activation::{
+        HubDeferredMaterialization, MaterializedActivation, TranscriptRederive, UnboundStep,
     },
     websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher},
 };
@@ -170,6 +176,220 @@ impl ReceiptPreparation for ReceiptProbe {
 }
 
 const DORMANT_DELIVERY_ID: &str = "recorded-dormant-native-receipt";
+
+struct DeferredStartupFailure;
+
+impl HelpRouting for DeferredStartupFailure {
+    fn help_prefix(&self, _: &str) -> Option<String> {
+        None
+    }
+
+    fn rewrite_skill_expansion(&self, _: &SkillExpansion<'_>) -> Option<String> {
+        None
+    }
+}
+
+impl TranscriptRederive for DeferredStartupFailure {
+    fn rederive<'a>(
+        &'a self,
+        _: &'a HookEvent,
+        _: &'a SessionRow,
+    ) -> BoxFut<'a, Result<Option<String>, HandlerError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+impl MaterializedActivation for DeferredStartupFailure {
+    fn activate<'a>(
+        &'a self,
+        _: &'a mut HookEvent,
+        _: &'a SessionRow,
+        _: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Vec<ContextPart>, HandlerError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+impl RuleDriver for DeferredStartupFailure {
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            assert_eq!(input.event.event_type, HookEventType::SessionStart);
+            assert_eq!(input.session_id, Some(LOCAL_SESSION));
+            input.admission.release();
+            Ok(DriverOutcome {
+                response: HookResponse::default(),
+                eager_changes: Map::new(),
+                staged_effects: StagedEffects {
+                    session_id: Some(json!(LOCAL_SESSION)),
+                    session_variables: Some(json!({"fixture_startup_effect": true})),
+                    ..Default::default()
+                },
+                outcome: Outcome::MatchedAllow,
+                audit_records: Vec::new(),
+                observed_claim_task_id: None,
+            })
+        })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        Default::default()
+    }
+}
+
+impl Webhooks for DeferredStartupFailure {
+    fn blocking<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        _: Instant,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        Box::pin(async move {
+            assert_eq!(event.event_type, HookEventType::SessionStart);
+            Err(DispatchError::SeamUnavailable)
+        })
+    }
+
+    fn dispatch<'a>(
+        &'a self,
+        _: &'a HookEvent,
+        _: &'a HookResponse,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close(&self, _: Duration) -> BoxFut<'_, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn deferred_activation_error_prepares_staged_startup_effects() -> Result<()> {
+    let database = database()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Arc::new(Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-deferred-activation-receipt-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?);
+            seed(&pool).await?;
+            pool.get()
+                .await?
+                .execute(
+                    "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+                    &[&LOCAL_SESSION, &json!({"_help_deferred_activation": true})],
+                )
+                .await?;
+
+            let fixture = Fixture::default();
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, HUB);
+            let coordinator = SessionCoordinator::default();
+            let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
+            let worker = WorkerOps::new(worker_rx);
+            let startup = Arc::new(DeferredStartupFailure);
+            let deferred = HubDeferredMaterialization {
+                pool: Arc::clone(&pool),
+                status: Arc::clone(&status),
+                hub_machine: HUB,
+                rules: startup.clone(),
+                webhooks: startup.clone(),
+                help: startup.clone(),
+                body: startup.clone(),
+                transcript: startup,
+                agent_instructions: Arc::new(UnboundStep),
+                startup_claim: Arc::new(UnboundStep),
+            };
+            let composition = HookDispatchComposition {
+                mcp_registry: None,
+                pool: &pool,
+                rows: &rows,
+                coordinator: &coordinator,
+                hub_machine: HUB,
+                project: PassProject::Project(PROJECT),
+                worker: &worker,
+                remaining_preparation: &fixture,
+                receipt_inbox: None,
+                terminal: &fixture,
+                refs: None,
+                project_reads: &fixture,
+                health: &fixture,
+                transcript: &UnboundCompactionReader,
+                deferred: &deferred,
+                handlers: &fixture,
+                rules: &DeferredStartupFailure,
+                observers: &fixture,
+                webhooks: &fixture,
+            };
+            let probe = Arc::new(ReceiptProbe {
+                store: Some(HubReceiptPreparation::new(
+                    Arc::clone(&pool),
+                    Arc::new(chrono::Utc::now),
+                )),
+                requests: Mutex::default(),
+                prepared: Mutex::default(),
+            });
+            let mut manager = HookManager::default().with_receipt_preparation(probe.clone());
+            let mut delivery = event(LOCAL_SESSION);
+            let response = composition
+                .dispatch(
+                    &mut manager,
+                    AdmittedDelivery {
+                        event: &mut delivery,
+                        receipt_delivery_id: Some(DORMANT_DELIVERY_ID),
+                        scope: EpochScope::Local,
+                        caller: Some(HookCallerScope::Project {
+                            caller_project: PROJECT,
+                            admitted_project: Some(PROJECT),
+                        }),
+                        received_at: OffsetDateTime::UNIX_EPOCH,
+                        deadline: Instant::now() + Duration::from_secs(5),
+                        admission: &mut Release,
+                    },
+                )
+                .await?;
+            assert!(
+                response
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with("Handler error:"))
+            );
+            let requests = probe.requests.lock().unwrap().clone();
+            assert_eq!(requests.len(), 1, "activation error must prepare a receipt");
+            let (scope, session, envelope, effects) = &requests[0];
+            assert_eq!(*scope, EpochScope::Local);
+            assert_eq!(session, &LOCAL_SESSION.to_string());
+            assert_eq!(envelope, DORMANT_DELIVERY_ID);
+            assert_eq!(
+                serde_json::to_value(effects)?,
+                json!({
+                    "session_id": LOCAL_SESSION,
+                    "session_variables": {"fixture_startup_effect": true}
+                })
+            );
+            let receipt = response.metadata["_gobby_delivery_receipt"]["receipt_id"]
+                .as_str()
+                .context("activation error receipt id")?;
+            assert_eq!(
+                receipt_state(&pool, Uuid::parse_str(receipt)?).await?.0,
+                "prepared"
+            );
+            assert!(
+                variables(&pool, LOCAL_SESSION)
+                    .await?
+                    .get("fixture_startup_effect")
+                    .is_none()
+            );
+            Ok(())
+        })
+}
 
 #[test]
 fn dormant_manager_returns_the_single_receipt_for_native_staged_effects() -> Result<()> {
