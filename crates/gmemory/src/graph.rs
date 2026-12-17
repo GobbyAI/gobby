@@ -13,6 +13,12 @@ pub(crate) mod writer;
 #[doc(hidden)]
 pub use maintenance::GraphQueue;
 
+#[doc(hidden)]
+#[derive(Default)]
+pub struct MaintenanceCoordination {
+    _private: (),
+}
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
