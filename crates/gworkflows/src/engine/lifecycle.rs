@@ -496,6 +496,12 @@ impl NativeLifecycle {
                 mcp_calls,
             },
         );
+        if turn_end {
+            state.set(
+                "_blocked_turn_end_pending",
+                Value::Bool(response.decision == HookDecision::Block),
+            );
+        }
         // evaluation.py:384-395. A retry-limit escalation is not an original block, so a gate
         // list holding one keeps the recorded block.
         if before_tool
