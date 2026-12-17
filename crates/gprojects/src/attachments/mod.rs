@@ -126,7 +126,8 @@ fn addressed(path: &str) -> Result<Uuid, Refused> {
     attachment_suffix(path)
         .and_then(|rest| rest.strip_prefix('/'))
         .and_then(|rest| rest.split('/').next())
-        .and_then(|id| Uuid::parse_str(id).ok())
+        .and_then(|id| percent_encoding::percent_decode_str(id).decode_utf8().ok())
+        .and_then(|id| Uuid::parse_str(&id).ok())
         .ok_or_else(|| Refused::detail(StatusCode::NOT_FOUND, "Invalid attachment_id"))
 }
 

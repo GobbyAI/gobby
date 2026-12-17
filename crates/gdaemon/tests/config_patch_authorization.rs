@@ -20,9 +20,15 @@ const SECRET_KEY: &str = "ai.embeddings.api_key";
 const BLOCK_REASON: &str = "Fixture policy blocks this configuration change";
 const VARIABLE: &str = "fixture_config_authorization_effect";
 const INVALID_POLICY_PROJECT: &str = "4c000000-0000-4000-8000-000000002636";
+const MCP_TOOL: &str = "gobby-config:patch_config_values";
+const MCP_PATH: &str = "/api/mcp/gobby-config/tools/patch_config_values";
 
 fn config_harness(backend: &'static str) -> GatewayHarness {
-    GatewayHarness::start(HarnessOptions {
+    GatewayHarness::start(config_options(backend))
+}
+
+fn config_options(backend: &'static str) -> HarnessOptions {
+    HarnessOptions {
         configure: Some(Box::new(move |context| {
             seed_project(
                 context,
@@ -42,7 +48,7 @@ fn config_harness(backend: &'static str) -> GatewayHarness {
         })),
         backend_script: Some(POLICY_PROBE_BOOTSTRAP),
         ..HarnessOptions::default()
-    })
+    }
 }
 
 #[test]
@@ -314,19 +320,6 @@ fn public_config_patch_keeps_agent_admission_on_the_exact_native_route() {
                 "the native patch may not admit a runtime-grant request: {body}"
             );
             assert_eq!(stored_config(&daemon), initial);
-
-            let (_, body) = daemon.request(
-                "POST",
-                "/api/mcp/tools/call",
-                agent_headers(&permitted),
-                json!({"server_name": "gobby-config", "tool_name": "patch_config_values", "arguments": payload}),
-            );
-            assert!(
-                body.to_string()
-                    .contains("Agent API tokens cannot modify daemon configuration"),
-                "legacy MCP patch must retain its agent refusal: {body}"
-            );
-            assert_eq!(stored_config(&daemon), initial);
         }
         daemon.teardown();
     }
@@ -349,6 +342,154 @@ fn public_config_patch_operator_alias_stays_on_the_worker() {
         json!(["values", "logging", "missing_fixture_key"])
     );
     assert_eq!(stored_config(&daemon), initial);
+    daemon.teardown();
+}
+
+#[test]
+fn mcp_config_patch_uses_only_its_installed_authorization_policy() {
+    let daemon = GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            native_mount: true,
+            ..config_options("native")
+        },
+        &[MCP_TOOL],
+    );
+    let permitted = daemon.agent_session(SEED_PROJECT_ID);
+    let blocked = daemon.agent_session(SEED_PROJECT_ID);
+    let unmatched = daemon.agent_session(SEED_PROJECT_ID);
+    let invalid_policy = daemon.agent_session(INVALID_POLICY_PROJECT);
+    let allow = json!({"type": "set_permission_response", "permission_decision": "allow"});
+    install_rule(
+        &daemon,
+        "fixture-generic-permit",
+        "before_tool",
+        &unmatched,
+        json!([allow]),
+    );
+    install_rule(
+        &daemon,
+        "fixture-patch-permit",
+        AUTH_EVENT,
+        &permitted,
+        json!([allow]),
+    );
+    install_rule(
+        &daemon,
+        "fixture-patch-block",
+        AUTH_EVENT,
+        &blocked,
+        json!([{"type": "block", "reason": BLOCK_REASON}]),
+    );
+    install_rule(
+        &daemon,
+        "fixture-patch-effect",
+        AUTH_EVENT,
+        &invalid_policy,
+        json!([allow, {"type": "set_variable", "variable": VARIABLE, "value": true}]),
+    );
+
+    let initial = stored_config(&daemon);
+    let body = mcp_patch(
+        &daemon,
+        agent_headers(&blocked),
+        initial.0,
+        PUBLIC_KEY,
+        json!(2345),
+    );
+    assert_eq!(body["error"]["code"], "config_patch_forbidden", "{body}");
+    assert_eq!(body["error"]["message"], BLOCK_REASON);
+    assert_eq!(stored_config(&daemon), initial);
+
+    let body = mcp_patch(
+        &daemon,
+        agent_headers(&permitted),
+        initial.0,
+        PUBLIC_KEY,
+        json!(1234),
+    );
+    assert!(
+        body.get("error").is_none(),
+        "an installed permit must reach the guarded write: {body}"
+    );
+    let allowed = stored_config(&daemon);
+    assert_eq!(allowed.0, initial.0 + 1);
+    assert_eq!(allowed.1[PUBLIC_KEY]["value"], "1234");
+    assert_eq!(allowed.1[PUBLIC_KEY]["source"], "agent");
+
+    let body = mcp_patch(
+        &daemon,
+        agent_headers(&unmatched),
+        allowed.0,
+        PUBLIC_KEY,
+        json!(2345),
+    );
+    assert_eq!(
+        body["error"]["code"], "config_patch_forbidden",
+        "generic BeforeTool permission must not grant config authority: {body}"
+    );
+    assert_eq!(stored_config(&daemon), allowed);
+
+    let body = mcp_patch(
+        &daemon,
+        agent_headers(&invalid_policy),
+        allowed.0,
+        PUBLIC_KEY,
+        json!(2345),
+    );
+    assert_eq!(
+        body["error"]["code"], "config_policy_unavailable",
+        "policy evaluation must fail closed: {body}"
+    );
+    assert_eq!(
+        daemon.stored_variable(&invalid_policy.session_id, VARIABLE),
+        None
+    );
+    assert_eq!(stored_config(&daemon), allowed);
+
+    let body = mcp_patch(
+        &daemon,
+        agent_headers(&permitted),
+        allowed.0,
+        SECRET_KEY,
+        json!("fixture-secret-value"),
+    );
+    assert_eq!(
+        body["error"]["code"], "secret_key_requires_secrets_route",
+        "a permit must not open secret-classified keys: {body}"
+    );
+    assert!(!body.to_string().contains("fixture-secret-value"));
+    assert_eq!(stored_config(&daemon), allowed);
+
+    let body = mcp_patch(
+        &daemon,
+        agent_headers(&permitted),
+        initial.0,
+        PUBLIC_KEY,
+        json!(2345),
+    );
+    assert_eq!(
+        body["error"]["code"], "revision_conflict",
+        "a permit must preserve the revision guard: {body}"
+    );
+    assert_eq!(stored_config(&daemon), allowed);
+
+    let operator = json!({"authorization": format!("Bearer {}", daemon.operator_key())});
+    let body = mcp_patch(&daemon, operator, allowed.0, PUBLIC_KEY, json!(2345));
+    assert!(
+        body.get("error").is_none(),
+        "the operator keeps its authority: {body}"
+    );
+    let after_operator = stored_config(&daemon);
+    assert_eq!(after_operator.0, allowed.0 + 1);
+    assert_eq!(after_operator.1[PUBLIC_KEY]["value"], "2345");
+    assert_eq!(after_operator.1[PUBLIC_KEY]["source"], "user");
+
+    assert!(
+        daemon.backend_log().iter().all(|event| {
+            event["path"] != MCP_PATH && event["tool_name"] != "patch_config_values"
+        }),
+        "the native registry serves every patch"
+    );
     daemon.teardown();
 }
 
@@ -394,6 +535,23 @@ fn patch(
         headers,
         json!({"expected_revision": revision, "values": {key: value}}),
     )
+}
+
+fn mcp_patch(
+    daemon: &GatewayHarness,
+    headers: Value,
+    revision: i64,
+    key: &str,
+    value: Value,
+) -> Value {
+    let (status, body) = daemon.request(
+        "POST",
+        MCP_PATH,
+        headers,
+        json!({"expected_revision": revision, "values": {key: value}}),
+    );
+    assert_eq!(status, 200, "the tool answers its result: {body}");
+    body
 }
 
 fn stored_config(daemon: &GatewayHarness) -> (i64, Value) {

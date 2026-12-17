@@ -66,6 +66,7 @@ pub(super) fn assemble(
         }
     }
     let outcome = if response.decision == HookDecision::Block {
+        scrub_block(&mut response);
         Outcome::Block
     } else if response.modified_input.is_some() {
         Outcome::Mutating
@@ -75,6 +76,13 @@ pub(super) fn assemble(
         pass_outcome
     };
     (response, outcome)
+}
+
+/// A blocked call never carries an input rewrite or an approval (evaluation.py:308-314).
+/// `permission_decision` stays as the pass set it.
+pub(super) fn scrub_block(response: &mut HookResponse) {
+    response.modified_input = None;
+    response.auto_approve = false;
 }
 
 /// One gate renders its own header; several render the aggregate (evaluation.py:874-883,

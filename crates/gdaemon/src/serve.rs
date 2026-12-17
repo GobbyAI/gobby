@@ -439,7 +439,11 @@ where
             worker_ops: supervisor.worker_ops(),
         };
         let registry = mcp::registry_hook::registry_with_broker(&mut deps, broker.clone())?;
-        let policy = mcp::serve_policy(WorkerHandle::new(supervisor.exchange_watch()));
+        let target = SocketAddr::from(([127, 0, 0, 1], backend_http));
+        let policy_http = InternalCaller::for_backend(target, Arc::clone(&auth), form);
+        let policy_worker = || WorkerHandle::new(supervisor.exchange_watch())
+            .with_policy_http(policy_http.clone());
+        let policy = mcp::serve_policy(policy_worker());
         let table = backend_table(&registry, native_tools, policy)?;
         let tools = NativeTools::new(
             registry,
@@ -448,16 +452,12 @@ where
         )
         .with_leases(mcp::runtime::shared_hub_leases(Arc::clone(&pool)))
         .with_post_dispatch(mcp::serve_completion(
-            WorkerHandle::new(supervisor.exchange_watch()),
+            policy_worker(),
             Arc::clone(&pool),
         ))
         .with_proxy(mcp::serve_proxy(
-            WorkerHandle::new(supervisor.exchange_watch()),
-            mcp::serve_compat_client(
-                SocketAddr::from(([127, 0, 0, 1], backend_http)),
-                Arc::clone(&auth),
-                form,
-            ),
+            policy_worker(),
+            mcp::serve_compat_client(target, Arc::clone(&auth), form),
         ));
         extensions.insert(tools);
         extensions.insert(crate::front_door::sessions::status_worker(

@@ -52,6 +52,18 @@ pub(super) fn charge_retry(state: &mut State, data: &Map<String, Value>, source:
     if !truthy(state.scope_get(LAST_BLOCKED_TOOL)) {
         return;
     }
+    // core.py:428-431 (event_utils.py:81-87): a pipeline's direct call_tool clears the block
+    // state, so the next real tool starts from 0. The admitted source decides, not the payload.
+    if source == SessionSource::Pipeline
+        && data
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .is_some_and(is_gobby_call_tool)
+    {
+        state.scope_set(BLOCK_COUNT, json!(0));
+        clear_recovery(state, true);
+        return;
+    }
     let same = state
         .scope_get(LAST_BLOCKED_TOOL)
         .and_then(Value::as_str)
