@@ -107,7 +107,7 @@ impl ReplayDispatch for Gate {
 fn drain(hub: &Hub, inbox: &Inbox, gate: &Arc<Gate>) -> Arc<HubInboxDrain> {
     Arc::new(HubInboxDrain::new(
         hub.pool.clone(),
-        uuid(HUB),
+        inbox.home(),
         inbox.path(),
         gate.clone(),
         no_acks(),

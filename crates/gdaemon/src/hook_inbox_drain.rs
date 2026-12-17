@@ -156,11 +156,16 @@ enum Shape<'a> {
 impl HubInboxDrain {
     pub fn new(
         pool: Arc<Pool>,
-        hub_machine: Uuid,
+        gobby_home: PathBuf,
         inbox: PathBuf,
         dispatch: Arc<dyn ReplayDispatch>,
         receipts: Arc<dyn ReceiptAck>,
     ) -> Self {
+        // RED stub (order 4024): the signature only; the GREEN reads the machine per pass.
+        let hub_machine = gobby_core::machine::read_machine_id_from_home(&gobby_home)
+            .ok()
+            .and_then(|machine| Uuid::try_parse(&machine).ok())
+            .unwrap_or_default();
         Self {
             core: Arc::new(Core {
                 pool,

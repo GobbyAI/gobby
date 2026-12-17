@@ -1,7 +1,8 @@
 //! The hub's startup inbox drain, one pass, called directly while nothing registers it.
 //!
 //! Python runs this pass in `src/gobby/hooks/inbox.py:496-730` and classifies what is left in
-//! `:806-842`. The hub's machine comes from construction only. Hook envelopes reach a recorded
+//! `:806-842`. The hub's machine is the drain's own Gobby home `machine_id`, read at each pass,
+//! never a caller's value or an envelope's. Hook envelopes reach a recorded
 //! [`ReplayDispatch`] and delivery receipts a recorded [`ReceiptAck`], so every row can count
 //! the calls that did not happen. The rows seed Python-shaped rows (D19) and skip when no test
 //! database URL is set.
@@ -188,6 +189,8 @@ fn live_id(tag: &str) -> String {
 struct Dispatches {
     script: HashMap<String, DispatchOutcome>,
     calls: Mutex<Vec<String>>,
+    /// The binding each call was handed.
+    bindings: Mutex<Vec<ReplayBinding>>,
     /// Bytes written over the dispatched envelope's path during the dispatch.
     replace_with: Option<(PathBuf, Vec<u8>)>,
 }
@@ -197,9 +200,10 @@ impl ReplayDispatch for Dispatches {
         &'a self,
         envelope_id: &'a str,
         _envelope: &'a Value,
-        _binding: ReplayBinding,
+        binding: ReplayBinding,
     ) -> BoxFut<'a, DispatchOutcome> {
         self.calls.lock().unwrap().push(envelope_id.to_owned());
+        self.bindings.lock().unwrap().push(binding);
         if let Some((path, bytes)) = &self.replace_with {
             let staged = path.with_extension("replacement.tmp");
             fs::write(&staged, bytes).unwrap();
@@ -251,17 +255,36 @@ impl ReceiptAck for Acks {
 
 struct Inbox {
     dir: tempfile::TempDir,
+    /// The Gobby home the drain reads its machine id from; it names `HUB` unless a row
+    /// changes it.
+    home: tempfile::TempDir,
 }
 
 impl Inbox {
     fn new() -> Self {
-        Self {
+        let inbox = Self {
             dir: tempfile::tempdir().expect("an inbox"),
-        }
+            home: tempfile::tempdir().expect("a home"),
+        };
+        inbox.machine_id(Some(HUB));
+        inbox
     }
 
     fn path(&self) -> PathBuf {
         self.dir.path().to_owned()
+    }
+
+    fn home(&self) -> PathBuf {
+        self.home.path().to_owned()
+    }
+
+    /// Writes the home's `machine_id` file, or removes it.
+    fn machine_id(&self, content: Option<&str>) {
+        let path = self.home.path().join("machine_id");
+        match content {
+            Some(content) => fs::write(path, content).unwrap(),
+            None => fs::remove_file(path).unwrap(),
+        }
     }
 
     fn file(&self, id: &str) -> PathBuf {
@@ -303,6 +326,7 @@ fn inode(path: &Path) -> u64 {
 struct Pass {
     fields: DrainFields,
     dispatched: Vec<String>,
+    bindings: Vec<ReplayBinding>,
     acks: Vec<AckCall>,
 }
 
@@ -316,7 +340,7 @@ fn pass(
     let dispatch = Arc::new(dispatch);
     let drain = HubInboxDrain::new(
         pool,
-        uuid(HUB),
+        inbox.home(),
         inbox.path(),
         dispatch.clone(),
         acks.clone(),
@@ -325,10 +349,12 @@ fn pass(
         .block_on(drain.drain_once(HORIZON_MS))
         .expect("the pass returns its fields");
     let dispatched = dispatch.calls.lock().unwrap().clone();
+    let bindings = dispatch.bindings.lock().unwrap().clone();
     let acks = acks.calls.lock().unwrap().clone();
     Pass {
         fields,
         dispatched,
+        bindings,
         acks,
     }
 }
@@ -483,6 +509,116 @@ fn unknown_session_reaches_the_ordinary_dispatch() {
         no_acks(),
     );
     assert_eq!(pass.dispatched, vec![id.clone()]);
+    assert!(!path.exists());
+    assert_eq!(pass.fields, fields(1, 0, 0, 0));
+}
+
+/// The drain reads the hub's machine from its own Gobby home at each pass. When that read
+/// fails, or names no UUID, the pass is refused before it touches the inbox: no dispatch, no
+/// acknowledgment, no quarantine, no marker, and every file stays in place. The drain was
+/// built while the machine id was readable.
+#[test]
+fn an_unreadable_machine_id_refuses_the_pass_and_changes_nothing() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    for machine_id in [None, Some(" \n"), Some("not-a-machine")] {
+        let inbox = Inbox::new();
+        let id = residue_id("scope");
+        let path = inbox.put(&id, &hook(LOCAL));
+        let ack = residue_id("scope-ack");
+        let ack_path = inbox.put(&ack, &receipt(&id));
+        let (hook_inode, ack_inode) = (inode(&path), inode(&ack_path));
+        let dispatch = Arc::new(Dispatches::default());
+        let acks = Acks::answering(ReceiptAckOutcome::Committed {
+            carrying_envelope_ids: Vec::new(),
+        });
+        let drain = HubInboxDrain::new(
+            hub.pool.clone(),
+            inbox.home(),
+            inbox.path(),
+            dispatch.clone(),
+            acks.clone(),
+        );
+        inbox.machine_id(machine_id);
+        let drained = runtime.block_on(drain.drain_once(HORIZON_MS));
+        assert!(drained.is_err(), "{machine_id:?}: {drained:?}");
+        assert!(dispatch.calls.lock().unwrap().is_empty(), "{machine_id:?}");
+        assert!(acks.calls.lock().unwrap().is_empty(), "{machine_id:?}");
+        assert!(inbox.quarantined().is_empty(), "{machine_id:?}");
+        assert_eq!(inode(&path), hook_inode, "{machine_id:?}");
+        assert_eq!(inode(&ack_path), ack_inode, "{machine_id:?}");
+        assert_eq!(marker(&runtime, &inbox, &id), None, "{machine_id:?}");
+    }
+}
+
+/// The hub's machine is the machine id exactly as its file holds it. An envelope admits only
+/// when it names that same text, as `EpochScope::admit` compares identities with no verified
+/// node identity: the uppercase form is admitted and bound to the hub, and the lowercase form
+/// of the same UUID is refused as another machine.
+#[test]
+fn the_hub_machine_is_the_machine_id_as_written() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let upper = HUB.to_ascii_uppercase();
+    inbox.machine_id(Some(upper.as_str()));
+    let admitted = residue_id("upper");
+    let mut envelope = hook(LOCAL);
+    envelope["input_data"]["machine_id"] = json!(upper);
+    let admitted_path = inbox.put(&admitted, &envelope);
+    let refused = residue_id("lower");
+    let refused_path = inbox.put(&refused, &hook(LOCAL_TWO));
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert_eq!(pass.dispatched, vec![admitted]);
+    assert_eq!(
+        pass.bindings,
+        vec![ReplayBinding {
+            hub_machine: uuid(HUB),
+            session: Some(CheckedSession {
+                id: uuid(LOCAL),
+                project_id: uuid(PROJECT),
+            }),
+        }]
+    );
+    assert!(!admitted_path.exists());
+    assert!(!refused_path.exists());
+    assert_eq!(inbox.quarantined(), vec!["hook_machine_mismatch"]);
+}
+
+/// A named session with no row is authorized absence: the hook replays unbound. Its provider
+/// session id is never used to find a different row, which could bind another session.
+/// Intended difference from the fence's provider-id lookup (coordinator f7013f78).
+#[test]
+fn a_named_session_without_a_row_takes_no_provider_id_fallback() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("named-absent");
+    let mut envelope = hook(UNKNOWN);
+    envelope["input_data"]["session_id"] = json!("ext-local");
+    let path = inbox.put(&id, &envelope);
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert_eq!(pass.dispatched, vec![id]);
+    assert_eq!(
+        pass.bindings,
+        vec![ReplayBinding {
+            hub_machine: uuid(HUB),
+            session: None,
+        }],
+        "no session is bound through the provider id"
+    );
     assert!(!path.exists());
     assert_eq!(pass.fields, fields(1, 0, 0, 0));
 }
@@ -647,7 +783,7 @@ fn session_leaving_the_hub_after_the_recheck_is_refused_at_dispatch_admission() 
     });
     let drain = HubInboxDrain::new(
         hub.pool.clone(),
-        uuid(HUB),
+        inbox.home(),
         inbox.path(),
         dispatch.clone(),
         no_acks(),
