@@ -1,6 +1,6 @@
 //! Dormant operator entry point for session commands.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -8,7 +8,9 @@ use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::operator::{OperatorClient, OperatorOutput};
+use super::operator::{
+    escape_terminal_multiline, escape_terminal_text, OperatorClient, OperatorOutput,
+};
 use super::CommandError;
 
 const LIST_PATH: &[&str] = &["api", "sessions"];
@@ -254,7 +256,10 @@ async fn list(
         cursor = Some((updated_at.to_owned(), id.to_owned()));
     }
     if options.json {
-        let rows: Result<Vec<_>, _> = rows.into_iter().map(cli_row).collect();
+        let rows: Result<Vec<_>, _> = rows
+            .into_iter()
+            .map(|row| cli_row(row, "stored_parent_session_id"))
+            .collect();
         return OperatorOutput::json(&Value::Array(rows?));
     }
     if rows.is_empty() {
@@ -289,34 +294,20 @@ async fn resolve_list_project(
 }
 
 async fn render_list(rows: &[Value], client: &OperatorClient) -> Result<String, CommandError> {
-    let roster = client
+    let mut roster = client
         .request(Method::GET, ATTENTION_PATH, &[], None, None)
         .await?
         .into_json()?;
-    let entries = roster["entries"]
-        .as_array()
+    let reasons = roster
+        .get_mut("blocked_reasons_by_session")
         .ok_or_else(|| CommandError::connection("invalid attention roster response"))?;
-    let mut attention: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for entry in entries {
-        if entry["attention"]["state"] != "blocked" {
-            continue;
-        }
-        if let (Some(session), Some(blocked)) =
-            (entry["session_id"].as_str(), entry["attention"].as_object())
-        {
-            let reason = blocked
-                .get("reason")
-                .and_then(Value::as_str)
-                .filter(|reason| !reason.is_empty())
-                .unwrap_or("Attention required");
-            attention.entry(session).or_default().insert(reason);
-        }
-    }
+    let attention: BTreeMap<String, Vec<String>> = serde_json::from_value(reasons.take())
+        .map_err(|_| CommandError::connection("invalid attention roster response"))?;
     let mut output = format!("Found {} sessions:\n\n", rows.len());
     for row in rows {
         let id = field(row, "id")?;
-        let source = field(row, "source")?;
-        let reference = field(row, "ref")?;
+        let source = escape_terminal_text(field(row, "source")?);
+        let reference = escape_terminal_text(field(row, "ref")?);
         let icon = match row["status"].as_str() {
             Some("active") => "●",
             Some("completed") => "✓",
@@ -325,7 +316,11 @@ async fn render_list(rows: &[Value], client: &OperatorClient) -> Result<String, 
             _ => "?",
         };
         let blocked = attention.get(id).map_or_else(String::new, |reasons| {
-            let reason = reasons.iter().copied().collect::<Vec<_>>().join("; ");
+            let reason = reasons
+                .iter()
+                .map(|reason| escape_terminal_text(reason))
+                .collect::<Vec<_>>()
+                .join("; ");
             if reasons.len() == 1 {
                 format!("! {reason}")
             } else {
@@ -341,6 +336,7 @@ async fn render_list(rows: &[Value], client: &OperatorClient) -> Result<String, 
             _ => String::new(),
         };
         let short_id: String = id.chars().take(8).collect();
+        let short_id = escape_terminal_text(&short_id);
         let _ = writeln!(
             output,
             "{icon} {reference:<5} {short_id}  {source:<12} {blocked:<28} {total}"
@@ -379,29 +375,30 @@ async fn show(
             exit: 1,
             ..OperatorOutput::default()
         }),
-        Some(true) if json_format => OperatorOutput::json(&cli_row(row)?),
+        Some(true) if json_format => OperatorOutput::json(&cli_row(row, "parent_session_id")?),
         Some(true) => render_show(&row).map(stdout),
         None => Err(CommandError::connection("invalid session lookup response")),
     }
 }
 
 fn render_show(row: &Value) -> Result<String, CommandError> {
-    let id = field(row, "id")?;
-    let source = field(row, "source")?;
-    let project = field(row, "project_id")?;
-    let status = row["status"].as_str().unwrap_or("None");
+    let text = |name| field(row, name).map(escape_terminal_text);
+    let id = text("id")?;
+    let source = text("source")?;
+    let project = text("project_id")?;
+    let status = escape_terminal_text(row["status"].as_str().unwrap_or("None"));
     let mut output =
         format!("Session: {id}\nStatus: {status}\nSource: {source}\nProject: {project}\n");
-    if let Some(branch) = nonempty(row, "git_branch") {
+    if let Some(branch) = nonempty(row, "git_branch").map(escape_terminal_text) {
         let _ = writeln!(output, "Branch: {branch}");
     }
     let _ = writeln!(
         output,
         "Created: {}\nUpdated: {}",
-        field(row, "created_at")?,
-        field(row, "updated_at")?
+        text("created_at")?,
+        text("updated_at")?
     );
-    if let Some(parent) = nonempty(row, "parent_session_id") {
+    if let Some(parent) = nonempty(row, "parent_session_id").map(escape_terminal_text) {
         let _ = writeln!(output, "Parent: {parent}");
     }
     let input = tokens(row, "usage_input_tokens");
@@ -419,7 +416,7 @@ fn render_show(row: &Value) -> Result<String, CommandError> {
         let _ = writeln!(
             output,
             "\nSummary:\n{}",
-            &summary[..cutoff.unwrap_or(summary.len())]
+            escape_terminal_multiline(&summary[..cutoff.unwrap_or(summary.len())])
         );
         if cutoff.is_some() {
             output.push_str("...\n");
@@ -496,18 +493,23 @@ const CLI_FIELDS: &[&str] = &[
     "id",
 ];
 
-fn cli_row(row: Value) -> Result<Value, CommandError> {
+fn cli_row(row: Value, parent_field: &str) -> Result<Value, CommandError> {
     let Value::Object(mut fields) = row else {
         return Err(CommandError::connection("invalid session row"));
     };
     CLI_FIELDS
         .iter()
         .map(|&key| {
+            let source = if key == "parent_session_id" {
+                parent_field
+            } else {
+                key
+            };
             fields
-                .swap_remove(key)
+                .swap_remove(source)
                 .map(|value| (key.to_owned(), value))
                 .ok_or_else(|| {
-                    CommandError::connection(format!("session response is missing {key}"))
+                    CommandError::connection(format!("session response is missing {source}"))
                 })
         })
         .collect::<Result<serde_json::Map<_, _>, _>>()

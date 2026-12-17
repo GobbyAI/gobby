@@ -18,7 +18,7 @@ use crate::lifecycle::services::{
 };
 use crate::startup::gate::StartGate;
 use crate::startup::progress::shared;
-use crate::startup::sequence::NativeContentSteps;
+use crate::startup::sequence::{ContentStep, NativeContentSteps};
 use anyhow::{Context, Result, ensure};
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::ActivationEntry;
@@ -184,6 +184,7 @@ pub struct BackendSupervisor {
     owners: Option<Arc<OwnerSnapshot>>,
 
     native_templates: Option<NativeContentSteps>,
+    native_landed_import: Option<ContentStep>,
     /// The lease's periodic and exchange drivers and the current-client watch.
     lease_work: periodic::LeaseWork,
     /// The one stop reservation the admin rows and the signals share.
@@ -253,6 +254,7 @@ impl BackendSupervisor {
             lifespan: Cow::Borrowed(LIFESPAN_START_ORDER),
             owners: None,
             native_templates: None,
+            native_landed_import: None,
             lease_work: periodic::LeaseWork::new(),
             stop,
             stop_requests: tokio::sync::Mutex::new(stop_requests),
@@ -350,6 +352,12 @@ impl BackendSupervisor {
 
     pub(crate) fn with_native_templates(mut self, templates: NativeContentSteps) -> Self {
         self.native_templates = Some(templates);
+        self
+    }
+
+    /// Assign landed import to a trusted native publisher for every worker startup.
+    pub fn with_native_landed_import(mut self, importer: ContentStep) -> Self {
+        self.native_landed_import = Some(importer);
         self
     }
 

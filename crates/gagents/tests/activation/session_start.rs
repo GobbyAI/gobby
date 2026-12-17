@@ -1,7 +1,8 @@
 use anyhow::Result;
 use gobby_agents::activation::ActivationOutcome;
 use gobby_agents::session_start_activation::{
-    VerifiedSessionStartActivation, reconcile_session_start_activation,
+    VerifiedSessionStartActivation, reconcile_bound_session_start_activation,
+    reconcile_session_start_activation,
 };
 use gobby_agents::workspaces::definition_binding::WorkspaceRebind;
 use gobby_core::postgres_pool::Pool;
@@ -172,6 +173,111 @@ fn session_start_explicitly_disabled_returns_unbound() -> Result<()> {
             None
         );
         assert!(binding.take_calls().is_empty());
+        Ok(())
+    })
+}
+
+async fn activate_bound(
+    pool: &Pool,
+    binding: &FixtureDefinitionWorkspaceBinding,
+) -> Result<Option<ActivationOutcome>> {
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE sessions SET session_type = 'terminal', status = 'active' WHERE id = $1",
+            &[&SESSION],
+        )
+        .await?;
+    Ok(reconcile_bound_session_start_activation(
+        pool,
+        binding,
+        admitted(),
+        "activation",
+        "terminal",
+    )
+    .await?)
+}
+
+#[test]
+fn bound_session_start_preserves_injection_only_for_the_same_workspace() -> Result<()> {
+    with_db(async |pool| {
+        configure_default(&pool, CONFIGURED).await?;
+        seed_definition(&pool, CONFIGURED).await?;
+        for (before_dir, expected_injected) in [
+            ("/fixture/session-start", true),
+            ("/fixture/previous-workspace", false),
+        ] {
+            put_variables(
+                &pool,
+                &json!({
+                    "_agent_workspace_dir": before_dir,
+                    "_agent_workspace_injected": true,
+                }),
+            )
+            .await?;
+            let binding = workspace();
+            assert!(matches!(
+                activate_bound(&pool, &binding).await?,
+                Some(ActivationOutcome::Applied { .. })
+            ));
+            let variables = stored_variables(&pool).await?;
+            assert_eq!(variables["_agent_workspace_dir"], "/fixture/session-start");
+            assert_eq!(variables["_agent_workspace_injected"], expected_injected);
+            assert!(matches!(
+                &binding.take_calls()[..],
+                [BindingCall::Rebind(_)]
+            ));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn bound_session_start_binds_default_workspace_without_enabling_a_definition() -> Result<()> {
+    with_db(async |pool| {
+        configure_default(&pool, "none").await?;
+        put_variables(&pool, &json!({"keep": true})).await?;
+        let binding = workspace();
+        assert_eq!(activate_bound(&pool, &binding).await?, None);
+        let after = stored_variables(&pool).await?;
+        assert_eq!(after["_agent_workspace_dir"], "/fixture/session-start");
+        assert_eq!(after["_agent_workspace_definition"], "default");
+        assert_eq!(after["_agent_workspace_persistent"], false);
+        assert_eq!(after["_agent_workspace_injected"], false);
+        assert_eq!(after["keep"], true);
+        assert!(after.get("_agent_type").is_none());
+        assert!(after.get("_agent_definition_hash").is_none());
+        assert!(
+            matches!(&binding.take_calls()[..], [BindingCall::BindUnchanged(request)]
+            if request.definition.is_none() && !request.persistent)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn bound_session_start_keeps_or_leaves_absent_workspace_when_definition_is_unavailable()
+-> Result<()> {
+    with_db(async |pool| {
+        configure_default(&pool, CONFIGURED).await?;
+        seed_definition(&pool, CONFIGURED).await?;
+        for before in [
+            json!({"_agent_type": RETAINED}),
+            json!({"_agent_type": RETAINED, "_agent_workspace_dir": "/fixture/existing",
+                   "_agent_workspace_injected": true}),
+        ] {
+            put_variables(&pool, &before).await?;
+            let binding = workspace();
+            assert_eq!(
+                activate_bound(&pool, &binding).await?,
+                Some(ActivationOutcome::Held {
+                    status: "definition_unavailable",
+                    current: Some(RETAINED.into()),
+                })
+            );
+            assert_eq!(stored_variables(&pool).await?, before);
+            assert!(binding.take_calls().is_empty());
+        }
         Ok(())
     })
 }

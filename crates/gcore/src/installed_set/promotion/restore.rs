@@ -18,6 +18,11 @@ const RESTORE_ORDER: [&str; 6] = ["gcode", "gdaemon", "ghook", "gclient", "gmcp"
 const MAX_JSON_BYTES: u64 = 1024 * 1024;
 
 mod cut;
+mod release;
+mod stage;
+
+pub use release::{RestoreReleaseRequest, preflight_restore_release};
+pub use stage::RestoreStage;
 
 #[cfg(test)]
 mod tests;
@@ -70,6 +75,28 @@ pub fn preflight_admitted_restore(
     preflight_admitted_with_probe(request, source, probe_native_version)
 }
 
+/// Prepare a private copy of admitted retained files and probe the copy.
+/// The retained `gobby` executable alias requires separate admission before staging.
+/// The caller must supply an installed bin path with trusted parent directories.
+pub fn stage_admitted_restore(
+    request: RestoreRequest<'_>,
+    source: RestoreSource<'_>,
+) -> Result<RestoreStage, String> {
+    stage_admitted_with_probe(request, source, probe_native_version)
+}
+
+fn stage_admitted_with_probe(
+    request: RestoreRequest<'_>,
+    source: RestoreSource<'_>,
+    probe: impl FnMut(&Path) -> Option<String>,
+) -> Result<RestoreStage, String> {
+    let bin_dir = request.bin_dir;
+    let id = request.generation_id;
+    stage::require_bin(bin_dir)?;
+    let members = admit(request, Some(source))?;
+    stage::stage_checked_restore(bin_dir, id, members, probe)
+}
+
 fn preflight_admitted_with_probe(
     request: RestoreRequest<'_>,
     source: RestoreSource<'_>,
@@ -89,7 +116,18 @@ fn preflight_with_probe(
 fn preflight(
     request: RestoreRequest<'_>,
     source: Option<RestoreSource<'_>>,
-    mut probe: impl FnMut(&Path) -> Option<String>,
+    probe: impl FnMut(&Path) -> Option<String>,
+) -> Result<Vec<RetainedMember>, String> {
+    let id = request.generation_id;
+    let generation = request.bin_dir.join("generations").join(id);
+    let members = admit(request, source)?;
+    probe_versions(&generation, id, &members, probe)?;
+    Ok(members)
+}
+
+fn admit(
+    request: RestoreRequest<'_>,
+    source: Option<RestoreSource<'_>>,
 ) -> Result<Vec<RetainedMember>, String> {
     let id = request.generation_id;
     if id.is_empty()
@@ -150,9 +188,17 @@ fn preflight(
             return Err(reason);
         }
     }
-    // Check all selected files and admission before running any retained executable.
-    for member in &members {
-        let binary = generation.join(native_bin_name(member.name));
+    Ok(members)
+}
+
+fn probe_versions(
+    directory: &Path,
+    id: &str,
+    members: &[RetainedMember],
+    mut probe: impl FnMut(&Path) -> Option<String>,
+) -> Result<(), String> {
+    for member in members {
+        let binary = directory.join(native_bin_name(member.name));
         let observed = probe(&binary);
         if observed.as_deref() != Some(member.version.as_str()) {
             return Err(format!(
@@ -163,7 +209,7 @@ fn preflight(
             ));
         }
     }
-    Ok(members)
+    Ok(())
 }
 
 fn select_members(

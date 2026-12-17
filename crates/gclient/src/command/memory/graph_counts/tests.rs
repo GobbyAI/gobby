@@ -1,13 +1,76 @@
-use serde_json::json;
+use std::time::Duration;
+
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use crate::command::memory::run;
+use crate::command::memory::tests::{CONTROL_TEXT, ESCAPED_TEXT};
 use crate::command::operator::{cli_golden::CliGolden, OperatorClient, OperatorOutput};
 use crate::mock_daemon::MockDaemon;
 
 const HEALTH: &str = "/api/health";
 const COUNTS: &str = "/api/memories/graph/counts";
 const PROJECT: &str = "e0ced3b4-ff4b-481d-b40a-74eed09ac926";
+
+async fn graph_counts_with_held_response(path: &str, elapsed: Duration) -> OperatorOutput {
+    let cwd = tempfile::tempdir().expect("isolated working directory");
+    let daemon = MockDaemon::start("operator").await;
+    if path == COUNTS {
+        daemon.enqueue("GET", HEALTH, 200, json!({"healthy": true}));
+    }
+    let release = daemon.enqueue_held("GET", path, 200, json!({"total_nodes": 6}));
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let args = ["graph-counts", "--json"].map(str::to_owned);
+    let release_after_elapsed = async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            daemon.wait_for_request(|request| request.method == "GET" && request.target == path),
+        )
+        .await
+        .expect("held graph-counts request reached the mock daemon");
+
+        // The request is in flight. Advance the response deadline without
+        // advancing the preceding loopback connection or health check.
+        tokio::time::pause();
+        tokio::time::advance(elapsed).await;
+        tokio::time::resume();
+        release.notify_one();
+    };
+    let (output, ()) = tokio::join!(run(&args, cwd.path(), &client), release_after_elapsed);
+    output
+}
+
+#[tokio::test]
+async fn counts_response_can_exceed_the_default_request_deadline() {
+    let output = graph_counts_with_held_response(COUNTS, Duration::from_secs(27)).await;
+    assert_eq!(
+        output,
+        OperatorOutput {
+            stdout: "{\"total_nodes\": 6}\n".into(),
+            ..OperatorOutput::default()
+        },
+    );
+}
+
+#[tokio::test]
+async fn counts_response_still_has_a_deadline() {
+    let output = graph_counts_with_held_response(COUNTS, Duration::from_secs(33)).await;
+    assert_eq!(output.exit, 1);
+    assert_eq!(
+        output.stdout,
+        "Error: Could not reach daemon — is it running? (daemon request timed out)\n",
+    );
+}
+
+#[tokio::test]
+async fn health_request_retains_the_default_deadline() {
+    let output = graph_counts_with_held_response(HEALTH, Duration::from_secs(8)).await;
+    assert_eq!(output.exit, 1);
+    assert_eq!(
+        output.stderr,
+        "Error: Daemon not running: daemon request timed out\n"
+    );
+}
 
 fn project_dir() -> TempDir {
     let cwd = tempfile::tempdir().expect("isolated working directory");
@@ -175,4 +238,55 @@ async fn explicitly_empty_graph_scope_is_a_usage_error_without_a_request() {
         },
     );
     assert!(daemon.requests().is_empty());
+}
+
+async fn counts_with_response(status: u16, body: Value, options: &[&str]) -> OperatorOutput {
+    let cwd = tempfile::tempdir().expect("isolated working directory");
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue("GET", HEALTH, 200, json!({"healthy": true}));
+    daemon.enqueue("GET", COUNTS, status, body);
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let args = std::iter::once("graph-counts")
+        .chain(options.iter().copied())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    run(&args, cwd.path(), &client).await
+}
+
+#[tokio::test]
+async fn graph_counts_escapes_the_human_graph_name() {
+    let output = counts_with_response(200, json!({"graph": CONTROL_TEXT}), &[]).await;
+    assert_eq!(output.exit, 0);
+    let graph_line = format!("  Graph: {ESCAPED_TEXT}");
+    assert_eq!(output.stdout.lines().nth(1), Some(graph_line.as_str()));
+}
+
+#[tokio::test]
+async fn graph_counts_escapes_http_error_keys_and_values() {
+    let output = counts_with_response(503, json!({(CONTROL_TEXT): CONTROL_TEXT}), &[]).await;
+    assert_eq!(output.exit, 1);
+    let field = r"mémoires\u001b[31m\r\n\u{85}\u{2028}\u{202e}";
+    assert_eq!(
+        output.stderr,
+        format!("Error: Count failed (HTTP 503): {{\"{field}\":\"{field}\"}}\n"),
+    );
+}
+
+#[tokio::test]
+async fn graph_counts_json_round_trips_control_characters() {
+    let body = json!({"graph": CONTROL_TEXT, (CONTROL_TEXT): CONTROL_TEXT});
+    let output = counts_with_response(200, body.clone(), &["--json"]).await;
+    assert_eq!(output.exit, 0);
+    assert!(output.stderr.is_empty());
+    let line = output
+        .stdout
+        .strip_suffix('\n')
+        .expect("JSON line terminator");
+    assert!(line
+        .bytes()
+        .all(|byte| byte.is_ascii_graphic() || byte == b' '));
+    assert_eq!(
+        serde_json::from_str::<Value>(line).expect("valid JSON"),
+        body
+    );
 }

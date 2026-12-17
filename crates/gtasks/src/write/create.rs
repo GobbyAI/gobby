@@ -52,6 +52,8 @@ pub struct NewTask {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Extras {
     pub created_in_session_id: Option<String>,
+    /// The owner the task is inserted with; its claim is recorded in the same transaction.
+    pub claimed_by_session_id: Option<String>,
     /// Stored as given: an empty list stays a list, unlike labels.
     pub additional_skills: Option<Vec<String>>,
     pub start_date: Option<String>,
@@ -127,11 +129,13 @@ pub(crate) async fn create_in(
                  id, project_id, title, description, parent_task_id,
                  priority, task_type, labels, review_status, category,
                  validation_criteria, review_fail_count, implementation_domain,
-                 created_in_session_id, additional_skills, start_date, due_date, seq_num
+                 created_in_session_id, additional_skills, start_date, due_date,
+                 claimed_by_session_id, seq_num
              )
              SELECT gen_random_uuid(), $1::text::uuid, $2, $3, $4::text::uuid,
                     $5::bigint, $6, $7, 'pending', $8, $9, 0, $10,
                     $11::text::uuid, $12::jsonb, $13::text::date, $14::text::date,
+                    $15::text::uuid,
                     COALESCE(MAX(seq_num), 0) + 1
              FROM tasks WHERE project_id = $1::text::uuid
              RETURNING id::text, seq_num",
@@ -150,6 +154,7 @@ pub(crate) async fn create_in(
                 &skills,
                 &extras.start_date,
                 &extras.due_date,
+                &extras.claimed_by_session_id,
             ],
         )
         .await?;

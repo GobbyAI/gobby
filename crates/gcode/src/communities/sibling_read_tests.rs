@@ -5,7 +5,7 @@ use super::*;
 fn managed_main_checkout_reads_sibling_commands_without_refresh_writes() {
     use crate::commands::grep::{GrepOptions, grep_repo};
     use crate::config::ServiceConfigSelection;
-    use crate::freshness::{FreshnessScope, FreshnessStatus, ensure_fresh};
+    use crate::freshness::{FreshnessScope, FreshnessStatus, ensure_fresh, ensure_read_fresh};
     use crate::index::api::{IndexOptions, IndexRequest};
     use crate::output::Format;
     use gobby_core::grant::{DirectConnections, managed_direct_grant, write_managed_bootstrap};
@@ -210,6 +210,12 @@ fn managed_main_checkout_reads_sibling_commands_without_refresh_writes() {
             assert_eq!(
                 ensure_fresh(&ctx, FreshnessScope::Project).unwrap(),
                 FreshnessStatus::Stale(vec![rel.to_string()])
+            );
+            let one_file = FreshnessScope::Files(vec![rel.into()]);
+            assert_eq!(
+                ensure_read_fresh(&ctx, one_file).unwrap().stale,
+                Some(vec![rel.to_string()]),
+                "a file-scoped check hands grep the stale files it found"
             );
             crate::dispatch::ensure_project_fresh(&ctx, false).unwrap();
             let warnings = crate::test_env::captured_logs(log::Level::Warn);

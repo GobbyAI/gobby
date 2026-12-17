@@ -20,6 +20,7 @@ use gobby_core::mcp::{ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_daemon::checkout_create_effects::CheckoutCreateEffects;
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -119,6 +120,7 @@ impl Effect {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Call {
     Marker {
+        project: Uuid,
         source: PathBuf,
         checkout: PathBuf,
         base_commit: String,
@@ -138,6 +140,7 @@ pub(super) struct Recorder {
 impl CreateEffects for Recorder {
     fn isolation_marker(
         &self,
+        project: Uuid,
         source_root: &Path,
         checkout: &Path,
         base_commit: &str,
@@ -146,6 +149,7 @@ impl CreateEffects for Recorder {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .push(Call::Marker {
+                project,
                 source: source_root.to_path_buf(),
                 checkout: checkout.to_path_buf(),
                 base_commit: base_commit.to_owned(),
@@ -169,8 +173,10 @@ impl CreateEffects for Recorder {
 /// How a fixture is built.
 #[derive(Clone, Copy)]
 pub(super) struct Setup {
-    /// Install the recording `CreateEffects`; without it a create is unavailable.
+    /// Install a `CreateEffects`; without one a create is unavailable.
     pub effects: bool,
+    /// Install the production `CheckoutCreateEffects` instead of the recording one.
+    pub native: bool,
     pub marker: Effect,
     pub pin: Effect,
     /// The user who owns this machine.
@@ -184,6 +190,7 @@ impl Default for Setup {
     fn default() -> Self {
         Self {
             effects: true,
+            native: false,
             marker: Effect::Ok,
             pin: Effect::Ok,
             machine_owner: OWNER,
@@ -354,7 +361,12 @@ impl Fixture {
             },
         )?);
         let mut extensions = Extensions::new();
-        let recorder = setup.effects.then(|| {
+        if setup.effects && setup.native {
+            let effects: Arc<dyn CreateEffects> =
+                Arc::new(CheckoutCreateEffects::new(home.clone(), Arc::clone(&pool)));
+            extensions.insert(effects);
+        }
+        let recorder = (setup.effects && !setup.native).then(|| {
             Arc::new(Recorder {
                 calls: Mutex::new(Vec::new()),
                 marker: setup.marker,
@@ -777,7 +789,7 @@ fn linked_worktrees(path: &Path, root: &Path) -> Result<Value> {
     Ok(Value::Array(linked))
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(bytes)
         .iter()

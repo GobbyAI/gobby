@@ -69,6 +69,7 @@ async fn list_seeded_matches_recorded_cli() {
     let mut row = session();
     row["project_name"] = json!("E2E Test Project");
     row["worktree_id"] = Value::Null;
+    row["stored_parent_session_id"] = Value::Null;
     daemon.enqueue(
         "GET",
         LIST_PATH,
@@ -85,6 +86,35 @@ async fn list_seeded_matches_recorded_cli() {
     let query: std::collections::BTreeMap<_, _> = target.query_pairs().collect();
     assert_eq!(query.get("project_id").map(AsRef::as_ref), Some(PROJECT));
     assert_eq!(query.get("limit").map(AsRef::as_ref), Some("20"));
+}
+
+#[tokio::test]
+async fn list_json_uses_stored_parent_and_omits_transport_field() {
+    let daemon = MockDaemon::start("operator").await;
+    let direct = "a3120000-0000-4000-8000-000000000002";
+    let live = "a3130000-0000-4000-8000-000000000003";
+    let mut child = session();
+    child["parent_session_id"] = json!(live);
+    child["stored_parent_session_id"] = json!(direct);
+    let mut root = session();
+    root["id"] = json!(live);
+    root["stored_parent_session_id"] = Value::Null;
+    daemon.enqueue(
+        "GET",
+        LIST_PATH,
+        200,
+        json!({"sessions": [child, root], "count": 2, "next_cursor": null}),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = sessions::run(&["list".into(), "--json".into()], cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    let rows: Vec<Value> = serde_json::from_str(&output.stdout).expect("sessions JSON");
+    assert_eq!(rows[0]["parent_session_id"], direct);
+    assert_eq!(rows[1].get("parent_session_id"), Some(&Value::Null));
+    assert!(rows
+        .iter()
+        .all(|row| row.get("stored_parent_session_id").is_none()));
 }
 
 #[tokio::test]
@@ -121,7 +151,7 @@ async fn list_rejects_unresolved_project_before_listing() {
     }
 }
 
-async fn show_replay(name: &str, result: Value) {
+async fn show_replay(name: &str, result: Value) -> usize {
     let case = golden(name);
     let daemon = MockDaemon::start("operator").await;
     daemon.enqueue(
@@ -132,29 +162,32 @@ async fn show_replay(name: &str, result: Value) {
     );
     replay(&case, &daemon).await;
     let requests = daemon.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].target, SHOW_PATH);
-    assert_eq!(requests[0].method, "POST");
+    let request = requests.first().expect("session show request");
+    assert_eq!(request.target, SHOW_PATH);
+    assert_eq!(request.method, "POST");
     assert_eq!(
-        requests[0].body,
+        request.body,
         Some(json!({"session_id": case.invocation.argv[2]}))
     );
+    requests.len()
 }
 
 #[tokio::test]
 async fn show_seeded_matches_recorded_cli() {
     let mut row = session();
     row["found"] = json!(true);
-    show_replay("cli_v3_sessions_show_seeded", row).await;
+    let requests = show_replay("cli_v3_sessions_show_seeded", row).await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
 async fn show_unknown_matches_recorded_cli() {
-    show_replay(
+    let requests = show_replay(
         "cli_v3_sessions_show_unknown",
         json!({"found": false, "error": "Session not found"}),
     )
     .await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
@@ -176,7 +209,7 @@ async fn list_text_applies_filters_and_shows_only_blocked_attention() {
         "GET",
         ATTENTION_PATH,
         200,
-        json!({"entries": [
+        json!({"blocked_reasons_by_session": {(SESSION): ["Approval"]}, "entries": [
             {"session_id": SESSION, "attention": {"state": "blocked", "reason": "Approval"}},
             {"session_id": other_id, "attention": null, "provider_error": {
                 "error_type": "provider_error", "message": "Provider failed",
@@ -221,6 +254,46 @@ async fn list_text_applies_filters_and_shows_only_blocked_attention() {
 }
 
 #[tokio::test]
+async fn list_text_shows_all_snapshot_reasons_even_without_roster_entries() {
+    let daemon = MockDaemon::start("operator").await;
+    let mut other = session();
+    let other_id = "a3120000-0000-4000-8000-000000000002";
+    other["id"] = json!(other_id);
+    other["ref"] = json!("E2E Test Project#32");
+    daemon.enqueue(
+        "GET",
+        LIST_PATH,
+        200,
+        json!({"sessions": [session(), other], "count": 2}),
+    );
+    daemon.enqueue(
+        "GET",
+        ATTENTION_PATH,
+        200,
+        json!({
+            "entries": [
+                {"session_id": SESSION, "attention": {"state": "blocked", "reason": "Review"}},
+            ],
+            "blocked_reasons_by_session": {
+                (SESSION): ["Approval", "Review"],
+                (other_id): ["Attention required"],
+            },
+        }),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = sessions::run(&["list".into()], cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "Found 2 sessions:\n\n✓ E2E Test Project#31 a3110000  {:<12} {:<28} \n✓ E2E Test Project#32 a3120000  {:<12} {:<28} \n",
+            "codex", "!2 Approval; Review", "codex", "! Attention required"
+        ),
+    );
+}
+
+#[tokio::test]
 async fn show_delegates_short_reference_and_renders_text() {
     let daemon = MockDaemon::start("operator").await;
     let mut row = session();
@@ -244,4 +317,74 @@ async fn show_delegates_short_reference_and_renders_text() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].target, SHOW_PATH);
     assert_eq!(requests[0].body, Some(json!({"session_id": "#31"})));
+}
+
+#[tokio::test]
+async fn list_escapes_terminal_references_and_attention_reasons() {
+    let daemon = MockDaemon::start("operator").await;
+    let mut row = session();
+    row["ref"] = json!("Test\nProject#31");
+    row["source"] = json!("agent\tname");
+    daemon.enqueue(
+        "GET",
+        LIST_PATH,
+        200,
+        json!({"sessions": [row], "count": 1}),
+    );
+    daemon.enqueue(
+        "GET",
+        ATTENTION_PATH,
+        200,
+        json!({"blocked_reasons_by_session": {(SESSION): ["Review\rrequired"]}, "entries": [
+            {"session_id": SESSION, "attention": {"state": "blocked", "reason": "Review\rrequired"}}
+        ]}),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = sessions::run(&["list".into()], cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "Found 1 sessions:\n\n✓ Test\\nProject#31 a3110000  {:<12} {:<28} \n",
+            r"agent\tname", r"! Review\rrequired"
+        )
+    );
+}
+
+#[tokio::test]
+async fn show_escapes_terminal_branch_and_summary_and_keeps_json_values() {
+    let daemon = MockDaemon::start("operator").await;
+    let branch = "feature\u{1b}/résumé";
+    let summary = "One line\nSecond\u{85} line";
+    let mut row = session();
+    row["found"] = json!(true);
+    row["git_branch"] = json!(branch);
+    row["summary_markdown"] = json!(summary);
+    for _ in 0..2 {
+        daemon.enqueue(
+            "POST",
+            SHOW_PATH,
+            200,
+            json!({"success": true, "result": &row}),
+        );
+    }
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let args = ["show", "--json", "#31"].map(str::to_owned);
+    let output = sessions::run(&args, cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    let decoded: Value = serde_json::from_str(&output.stdout).expect("session JSON");
+    assert_eq!(decoded["git_branch"], branch);
+    assert_eq!(decoded["summary_markdown"], summary);
+
+    let args = ["show", "#31"].map(str::to_owned);
+    let output = sessions::run(&args, cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "Session: {SESSION}\nStatus: completed\nSource: codex\nProject: {PROJECT}\nBranch: feature\\u{{1b}}/résumé\nCreated: {CREATED}\nUpdated: {CREATED}\n\nSummary:\nOne line\nSecond\\u{{85}} line\n"
+        )
+    );
 }
