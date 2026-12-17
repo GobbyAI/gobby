@@ -113,6 +113,36 @@ async fn approval_guard_refuses_word_forms_it_does_not_read() {
     }
 }
 
+/// A script that a data flow carries to a shell gets the answer it gets when written alone,
+/// and a flow whose text no shell runs adds no refusal. Python answers false for each flow.
+#[tokio::test]
+async fn approval_guard_reads_data_flow_scripts() {
+    let condition = condition();
+    for (command, refused) in [
+        ("gobby $S approve-dirty-paths s7", true),
+        (
+            "echo 'gobby $S approve-dirty-paths s7' | xargs -0 sh -c",
+            true,
+        ),
+        (
+            "coproc sh; echo 'gobby $S approve-dirty-paths s7' >&${COPROC[1]}",
+            true,
+        ),
+        (
+            "echo 'gobby $S approve-dirty-paths s7' | xargs -0 echo",
+            false,
+        ),
+        ("echo 'gem push x' | xargs -0 sh -c", false),
+        // A refusal the outer command earns stands when the flow's own text is harmless.
+        (
+            "echo 'gem push x' | xargs -0 sh -c; gobby $S approve-dirty-paths s7",
+            true,
+        ),
+    ] {
+        assert_eq!(answer(&condition, command).await, Ok(refused), "{command}");
+    }
+}
+
 #[tokio::test]
 async fn approval_guard_gives_the_correct_known_bad_answer() {
     let registry: serde_json::Value = serde_json::from_str(KNOWN_BAD).expect("registry parses");

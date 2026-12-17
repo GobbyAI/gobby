@@ -91,7 +91,7 @@ pub(super) fn collect(command: &str) -> Guarded<(Vec<Subject>, Setup)> {
         deepest = deepest.max(depth);
         strict |= shell_setup(&text, &scanned(&text)?, &stages(&text))?;
         // A producer and the shell it feeds can land in different subjects.
-        let mut scripts = fed::native_scripts(&text);
+        let mut scripts = fed::native_scripts(&text)?;
         for subject in try_executable_command_subjects(&text, bodies)? {
             let mut scan = scanned(&subject)?;
             let stages = stages(&subject);

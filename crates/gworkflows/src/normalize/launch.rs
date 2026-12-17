@@ -361,20 +361,21 @@ pub(crate) fn piped_to(
     Ok(cache.0.get(&query).copied().unwrap_or(false))
 }
 
-/// Whether the pipe at `end`, if any, feeds a stage the native reading sees run its stdin
-/// as a shell. `|&` pipes too, and each consumer is judged with the `expansions` of the
-/// prepared command its tokens come from.
-pub(crate) fn native_piped_to_shell(
+/// The token ranges of the stages the pipe at `end`, if any, feeds. `|&` pipes too.
+/// Each is found as it is asked for, so a caller can stop at the first that settles it.
+pub(crate) fn piped_stages(
     tokens: &[ShellToken],
     mut end: usize,
-    expansions: &[String],
-) -> Result<bool, ShellParseError> {
+) -> impl Iterator<Item = (usize, usize)> + '_ {
     let unquoted = |index: usize, value: &str| {
         tokens
             .get(index)
             .is_some_and(|token| !token.quoted && token.value == value)
     };
-    while unquoted(end, "|") {
+    std::iter::from_fn(move || {
+        if !unquoted(end, "|") {
+            return None;
+        }
         let mut start = end + 1;
         if unquoted(start, "&") {
             start += 1;
@@ -386,6 +387,19 @@ pub(crate) fn native_piped_to_shell(
         while end < tokens.len() && !separator(&tokens[end]) {
             end += 1;
         }
+        Some((start, end))
+    })
+}
+
+/// Whether the pipe at `end`, if any, feeds a stage the native reading sees run its stdin
+/// as a shell. Each consumer is judged with the `expansions` of the prepared command its
+/// tokens come from.
+pub(crate) fn native_piped_to_shell(
+    tokens: &[ShellToken],
+    end: usize,
+    expansions: &[String],
+) -> Result<bool, ShellParseError> {
+    for (start, end) in piped_stages(tokens, end) {
         if segment_consumes(&tokens[start..end], expansions, 0, Reading::Native)? {
             return Ok(true);
         }
