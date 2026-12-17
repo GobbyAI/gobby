@@ -59,7 +59,9 @@ pub trait PurgeGrants: Sync {
     type Lease: PurgeLease;
 
     /// Decide, inside the transaction that soft-deletes the project, whether this attempt may
-    /// proceed; a refusal leaves the project live. Required, so no grant admits by omission.
+    /// proceed; a refusal leaves the project live. Asked again under the final parent lock,
+    /// where a refusal fails the purge before any row is hard-deleted. Required, so no grant
+    /// admits by omission.
     fn admits(
         &self,
         tx: &Transaction<'_>,
@@ -288,7 +290,7 @@ async fn purge_project(
                 .await
                 .map_err(PurgeError::Failed)?;
             rows::delete_projection_rows(pool, project).await?;
-            rows::delete_project_rows(guard, project).await
+            rows::delete_project_rows(guard, project, grants).await
         })
         .await
 }

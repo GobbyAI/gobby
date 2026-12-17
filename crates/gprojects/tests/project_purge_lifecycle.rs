@@ -1,6 +1,7 @@
 //! The restore statement used by either runtime must contend with purge.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -59,6 +60,70 @@ impl PurgeLease for Lease {
     async fn revoke(self) -> Result<(), &'static str> {
         Ok(())
     }
+}
+
+/// Admits at archive time and refuses when asked again under the final parent lock, as a grant
+/// does once a child row is committed after cleanup.
+#[derive(Default)]
+struct LateRefusal {
+    asked: AtomicUsize,
+}
+
+impl PurgeCleanup for LateRefusal {
+    async fn prepare(&self, _: Uuid) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    async fn drain_project_jobs(&self, _: Uuid, _: Duration) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    async fn clear_vectors(&self, _: Uuid, _: &[String]) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    async fn clear_graph(&self, _: Uuid) -> Result<(), &'static str> {
+        Ok(())
+    }
+}
+
+impl PurgeGrants for LateRefusal {
+    type Lease = Lease;
+
+    async fn admits(&self, _: &Transaction<'_>, _: Uuid) -> Result<bool, TransactionError> {
+        Ok(self.asked.fetch_add(1, Ordering::SeqCst) == 0)
+    }
+
+    async fn issue(&self, _: Uuid) -> Result<Self::Lease, &'static str> {
+        Ok(Lease)
+    }
+}
+
+#[tokio::test]
+async fn final_refusal_keeps_the_archived_row() {
+    let Some((_database, pool)) = database().await else {
+        return;
+    };
+    let ports = LateRefusal::default();
+    let outcome = purge(&pool, PROJECT, &ports, Some(&ports)).await;
+
+    assert_eq!(
+        PurgeOutcome::response(Some(outcome)).status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(ports.asked.load(Ordering::SeqCst), 2);
+    let archived = pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT deleted_at IS NOT NULL FROM projects WHERE id = $1",
+            &[&PROJECT.parse::<Uuid>().unwrap()],
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0);
+    assert!(archived, "refusal must leave the archived project in place");
 }
 
 #[tokio::test]

@@ -157,6 +157,7 @@ pub(super) async fn delete_projection_rows(
 pub(super) async fn delete_project_rows(
     tx: &Transaction<'_>,
     project: Uuid,
+    grants: &impl PurgeGrants,
 ) -> Result<(), PurgeError> {
     // Upgrade the existing restore guard in this same transaction. The
     // separately committed projection batches never lock the parent.
@@ -167,6 +168,13 @@ pub(super) async fn delete_project_rows(
         &[&project],
     )
     .await?;
+    // Data committed after cleanup ran would cascade without its drain or tombstone.
+    // Ask the grant again under the parent lock, which blocks further child inserts.
+    if !grants.admits(tx, project).await? {
+        return Err(PurgeError::Failed(
+            "Project gained data after purge cleanup",
+        ));
+    }
     for terminal in tx
         .query(
             "SELECT state FROM terminals WHERE project_id = $1 FOR UPDATE",
