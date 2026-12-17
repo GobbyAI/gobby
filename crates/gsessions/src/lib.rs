@@ -7,6 +7,7 @@ pub mod approved_tools;
 mod browser;
 mod claim_hold;
 pub mod clear_lineage;
+pub mod compact_continuation;
 pub mod composer;
 pub mod detail;
 pub mod end_status;
