@@ -1,4 +1,4 @@
-//! Dormant storage boundary for cross-session coordination waits.
+//! Dormant storage and delivery for cross-session coordination waits.
 
 pub mod worker;
 
@@ -145,7 +145,10 @@ impl CoordinationWaits<'_> {
                 };
                 tx.query_one("SELECT resolve_coordination_wait($1)", &[&id])
                     .await?;
-                read_wait(tx, &id).await?.ok_or(WaitError::Unavailable)
+                read_wait(tx, &id)
+                    .await?
+                    .map(|state| state.delivery.wait)
+                    .ok_or(WaitError::Unavailable)
             })
             .await
     }
@@ -155,6 +158,17 @@ impl CoordinationWaits<'_> {
         id: &str,
         waiter_machine: Uuid,
     ) -> Result<Option<CoordinationWait>, WaitError> {
+        Ok(self
+            .refresh_delivery(id, waiter_machine)
+            .await?
+            .map(|state| state.delivery.wait))
+    }
+
+    async fn refresh_delivery(
+        &self,
+        id: &str,
+        waiter_machine: Uuid,
+    ) -> Result<Option<DeliveryState>, WaitError> {
         self.0
             .transaction_with_local(Some(READ_COMMITTED), None, async |tx| {
                 let Some(row) = tx
@@ -265,7 +279,7 @@ impl CoordinationWaits<'_> {
                  WHERE id = $1 AND outcome = 'waiting'",
                 &[&id],
             ).await?;
-            read_wait(tx, id).await?.ok_or(WaitError::Unavailable)
+            read_wait(tx, id).await?.map(|state| state.delivery.wait).ok_or(WaitError::Unavailable)
         }).await
     }
 }
@@ -280,18 +294,37 @@ async fn lock_owner(tx: &Transaction<'_>, owner: Uuid) -> Result<bool, Transacti
     .is_empty())
 }
 
-async fn read_wait(tx: &Transaction<'_>, id: &str) -> Result<Option<CoordinationWait>, WaitError> {
+struct DeliveryState {
+    delivery: worker::CoordinationDelivery,
+    delivered: bool,
+    observed_at: DateTime<Utc>,
+}
+
+async fn read_wait(tx: &Transaction<'_>, id: &str) -> Result<Option<DeliveryState>, WaitError> {
     tx.query_opt(
-        "SELECT id, outcome, expires_at, matched_status, message_id, completed_at
+        "SELECT id, outcome, expires_at, matched_status, message_id, completed_at,
+                waiter_session_id, owner_session_id, delivered_at, clock_timestamp() AS observed_at
          FROM coordination_waits WHERE id = $1",
         &[&id],
     )
     .await?
-    .map(decode_wait)
+    .map(|row| {
+        Ok(DeliveryState {
+            delivery: worker::CoordinationDelivery {
+                waiter: row.try_get("waiter_session_id")?,
+                owner: row.try_get("owner_session_id")?,
+                wait: decode_wait(&row)?,
+            },
+            delivered: row
+                .try_get::<_, Option<DateTime<Utc>>>("delivered_at")?
+                .is_some(),
+            observed_at: row.try_get("observed_at")?,
+        })
+    })
     .transpose()
 }
 
-fn decode_wait(row: Row) -> Result<CoordinationWait, WaitError> {
+fn decode_wait(row: &Row) -> Result<CoordinationWait, WaitError> {
     let outcome = match row.try_get::<_, &str>("outcome")? {
         "waiting" => WaitOutcome::Waiting,
         "released" => WaitOutcome::Released,
