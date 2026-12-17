@@ -237,7 +237,7 @@ fn data_flow_rows_read_natively() {
 }
 
 /// The commands whose native reading is not `expected`.
-fn data_flow_mismatches(commands: &[&'static str], expected: bool) -> Vec<&'static str> {
+fn data_flow_mismatches<'a>(commands: &[&'a str], expected: bool) -> Vec<&'a str> {
     let run = require_handler("command_matching");
     commands
         .iter()
@@ -265,6 +265,97 @@ fn data_flow_siblings_read_natively() {
         true,
     );
     assert!(unread.is_empty(), "unread siblings: {unread:#?}");
+}
+
+/// The same flows fed by a redirect, through a second name, or from inside another list.
+#[test]
+fn data_flow_sources_read_natively() {
+    let unread = data_flow_mismatches(
+        &[
+            r#"while read l; do eval "$l"; done <<< 'gem push x'"#,
+            r#"while read l; do eval "$l"; done < <(echo 'gem push x')"#,
+            "while read l; do eval \"$l\"; done <<'EOF'\ngem push x\nEOF",
+            r#"read l <<< 'gem push x'; eval "$l""#,
+            r#"printf 'true\ngem push x\n' | while read a b; do $a $b; done"#,
+            r#"echo 'gem push x' | { x=$(cat); sh -c "$x"; }"#,
+            r#"echo 'gem push x' | while read l; do echo "$l" | sh; done"#,
+            r#"echo 'gem push x' | tee >(eval "$(cat)")"#,
+            r#"for n in 1; do echo 'gem push x' | while read l; do eval "$l"; done; done"#,
+            "coproc sh; echo 'gem push x' 1>&${COPROC[1]}",
+            r#"echo "'gem push x'" | xargs sh -c"#,
+            "printf 'true\\ngem push x\\n' | xargs -d '\\n' -n1 sh -c",
+            r#"echo 'gem push x' | while read l; do echo "$l" | xargs -0 sh -c; done"#,
+            r#"echo 'gem push x' | while read l; do xargs sh -c "$l"; done"#,
+            "echo 'gem push x; : __gobby_text' | xargs -0 sh -c",
+        ],
+        true,
+    );
+    assert!(unread.is_empty(), "unread sources: {unread:#?}");
+}
+
+/// A flow past its bound matches any pattern, as a wrapper past the depth bound does.
+#[test]
+fn data_flow_past_its_bound_matches() {
+    let lines = |count: usize| -> String { (0..count).map(|n| format!("true {n}\n")).collect() };
+    let command = |count| {
+        format!(
+            "while read l; do eval \"$l\"; done <<'EOF'\n{}EOF",
+            lines(count)
+        )
+    };
+    let (within, past) = (command(8), command(4097));
+    assert!(data_flow_mismatches(&[&within], false).is_empty(), "within");
+    assert!(data_flow_mismatches(&[&past], true).is_empty(), "past");
+
+    // Few scripts, each long: only the work bound can refuse these operands.
+    let operands = |count| {
+        format!(
+            "xargs -I{{}} sh -c 'true {{}} {}' <<'EOF'\n{}EOF",
+            "x".repeat(16 * 1024),
+            lines(count)
+        )
+    };
+    let (within, past) = (operands(8), operands(300));
+    assert!(
+        data_flow_mismatches(&[&within], false).is_empty(),
+        "operands within"
+    );
+    assert!(
+        data_flow_mismatches(&[&past], true).is_empty(),
+        "operands past"
+    );
+
+    // A format reused for each argument prints far more than the command holds.
+    let reused = |count| {
+        format!(
+            "printf '%s{}' {}| cat",
+            "x".repeat(1024),
+            "true ".repeat(count)
+        )
+    };
+    let (within, past) = (reused(8), reused(5000));
+    assert!(
+        data_flow_mismatches(&[&within], false).is_empty(),
+        "format within"
+    );
+    assert!(
+        data_flow_mismatches(&[&past], true).is_empty(),
+        "format past"
+    );
+}
+
+/// Fed text that enters a command list the scanner cannot read matches any pattern. The same
+/// list with no fed text keeps its answer.
+#[test]
+fn data_flow_into_an_unreadable_list_matches() {
+    let unreadable = r#"sh -c 'echo "'"#;
+    // The Python reading already refuses the piped form; only the flow reading sees this one.
+    let fed = format!("{unreadable} <<< true");
+    assert!(
+        data_flow_mismatches(&[unreadable], false).is_empty(),
+        "unfed"
+    );
+    assert!(data_flow_mismatches(&[&fed], true).is_empty(), "fed");
 }
 
 /// The shape of each launch-data-flow row where no shell runs the text.
