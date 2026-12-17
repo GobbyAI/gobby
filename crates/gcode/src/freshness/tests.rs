@@ -714,14 +714,9 @@ mod serial_db {
         assert!(detail.contains("division by zero"), "{detail}");
     }
 
-    /// Forward the first two hub connections and answer nothing afterwards.
-    ///
-    /// An explicit-file refresh connects three times: for the content check, for
-    /// the index locks, then for the indexing pipeline. Silencing every connection
-    /// after the second reproduces #22412 — the pipeline socket is ESTABLISHED and the
-    /// startup handshake is never answered — while the lock connection
-    /// keeps working, which is what put the project advisory lock at risk.
-    fn spawn_silent_pipeline_hub_relay(database_url: &str) -> u16 {
+    /// Forward the first `limit` hub connections and answer nothing afterwards: a later
+    /// socket is ESTABLISHED and its startup handshake is never answered (#22412).
+    fn spawn_limited_hub_relay(database_url: &str, limit: usize) -> u16 {
         let upstream = hub_address(database_url);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the hub relay");
         let port = listener.local_addr().expect("hub relay address").port();
@@ -730,7 +725,7 @@ mod serial_db {
             let mut silenced = Vec::new();
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
-                if forwarded == 2 {
+                if forwarded == limit {
                     // Accepted, never answered, and held open so the client
                     // waits on the handshake instead of reading EOF.
                     silenced.push(stream);
@@ -798,7 +793,10 @@ mod serial_db {
             &test_project_id("gcode-freshness-lock-release"),
             tmp.path(),
         );
-        let port = spawn_silent_pipeline_hub_relay(&ctx.database_url);
+        // Three connections: the content check, the index locks, then the pipeline.
+        // Only the pipeline's is silenced, so the lock connection keeps working,
+        // which is what put the project advisory lock at risk.
+        let port = spawn_limited_hub_relay(&ctx.database_url, 2);
         let relay_ctx = Context {
             database_url: relay_database_url(&ctx.database_url, port),
             ..ctx.clone()
@@ -838,6 +836,41 @@ mod serial_db {
             matches!(competitor, IndexLockResult::Acquired(())),
             "the failed refresh must leave the project lock free, got {competitor:?}"
         );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn changed_file_refresh_opens_at_most_two_hub_connections() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let source = tmp.path().join("lib.rs");
+        std::fs::write(&source, b"pub fn before() {}\n").expect("write source");
+        let ctx = postgres_context_with_root(
+            &test_project_id("gcode-freshness-two-connections"),
+            tmp.path(),
+        );
+        invalidate_test_project(&ctx);
+        full_index(&ctx);
+        std::fs::write(&source, b"pub fn after() {}\n").expect("change source");
+
+        // A third connection is never answered, so needing one degrades the refresh.
+        let port = spawn_limited_hub_relay(&ctx.database_url, 2);
+        let relay_ctx = Context {
+            database_url: relay_database_url(&ctx.database_url, port),
+            ..ctx.clone()
+        };
+        let status = ensure_fresh(
+            &relay_ctx,
+            FreshnessScope::Files(vec![PathBuf::from("lib.rs")]),
+        )
+        .expect("changed file freshness status");
+
+        assert_eq!(status, FreshnessStatus::Checked);
+        assert_eq!(visible_symbol_names(&ctx, "lib.rs"), ["after"]);
+        invalidate_test_project(&ctx);
     }
 
     #[test]
