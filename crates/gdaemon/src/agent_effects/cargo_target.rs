@@ -22,7 +22,7 @@ const DIRECTORY: OFlags = OFlags::RDONLY
 
 // Runs on the blocking removal worker, after Git and while the per-tree lock is held.
 // This query uses the existing Tokio runtime without blocking a runtime worker.
-pub(super) fn build_root(home: &Path, pool: &Pool) -> anyhow::Result<PathBuf> {
+pub(crate) fn build_root(home: &Path, pool: &Pool) -> anyhow::Result<PathBuf> {
     let stored = tokio::runtime::Handle::current().block_on(async {
         let conn = pool.get().await?;
         let row = conn

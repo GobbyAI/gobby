@@ -54,7 +54,13 @@ pub(crate) async fn apply(
     Ok(report)
 }
 
-async fn upsert(
+impl PipelineStore {
+    pub(crate) fn landed_import_pool(&self) -> &gobby_core::postgres_pool::Pool {
+        &self.pool
+    }
+}
+
+pub(crate) async fn upsert(
     store: &PipelineStore,
     project_id: Option<Uuid>,
     file: &ImportFile,
@@ -85,6 +91,19 @@ async fn upsert(
         .pool
         .transaction(None, async |txn| {
             check_name(txn, name, project_id).await?;
+            gobby_templates::sync::rules::validate_regex_cap(
+                txn,
+                name,
+                &definition,
+                gobby_workflows::condition::regex_specs::cap_patterns,
+            )
+            .await
+            .map_err(|error| match error {
+                gobby_templates::sync::rules::PublishError::RegexCap(_) => WriteError(
+                    model::invalid("Pipeline definition exceeds the configured regex cap"),
+                ),
+                other => WriteError(DomainError::internal(other)),
+            })?;
             let rows = txn
                 .query(
                     "SELECT * FROM pipeline_definitions
@@ -146,10 +165,7 @@ async fn check_name(
     name: &str,
     project_id: Option<Uuid>,
 ) -> Result<(), WriteError> {
-    // The Templates landed writers use the agent-definition name lock across all kinds.
-    let key = format!("agent_definitions:name:{name}");
-    txn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&key])
-        .await?;
+    gobby_templates::landed_import::lock_landed_definition_names(txn, [name]).await?;
     let taken: bool = txn
         .query_one(
             "SELECT EXISTS (
@@ -179,7 +195,7 @@ fn conflict() -> WriteError {
     ))
 }
 
-async fn retire(
+pub(crate) async fn retire(
     store: &PipelineStore,
     project_id: Uuid,
     on_disk: &[String],

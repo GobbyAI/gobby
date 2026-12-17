@@ -7,9 +7,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    BackFence, Mailbox, Message, delete_delivered_before_in, expire_zombies_in, get_in,
-    has_pending_in, insert_in, latest_from_sender_in, pending_count_in, pending_in,
-    pending_wakes_in, wake_recipients_in,
+    BackFence, HandoffContinuationTarget, Mailbox, Message, delete_delivered_before_in,
+    expire_zombies_in, get_in, has_pending_in, insert_in, latest_from_sender_in, pending_count_in,
+    pending_in, pending_wakes_in, wake_recipients_in,
 };
 use crate::messaging::mailbox_support::{Fixture, RecordingWake};
 
@@ -481,13 +481,26 @@ async fn handoff_continuation_writes_queued_self_message_with_attempt_metadata()
     let fixture = Fixture::open().await?;
     let base = fixture.message().await?;
     let session_id = base.to_session;
+    let scope = fixture.client.query_one(
+        "UPDATE sessions SET session_type = 'terminal', status = 'awaiting_handoff' WHERE id = $1
+         RETURNING machine_id, project_id, external_id",
+        &[&session_id],
+    ).await?;
     let pool = Arc::new(fixture.pool);
     let wake = RecordingWake::new(pool.clone(), vec![], false);
     let mailbox = Mailbox::new(pool, wake.clone());
+    let target = HandoffContinuationTarget {
+        session_id,
+        machine_id: scope.get(0),
+        project_id: scope.get(1),
+        source: "codex",
+        external_id: scope.get(2),
+    };
     for attempt_id in [Some("synthetic-attempt"), None] {
         let id = mailbox
-            .write_handoff_continuation(session_id, "synthetic continuation", attempt_id)
-            .await?;
+            .write_handoff_continuation(target, "synthetic continuation", attempt_id)
+            .await?
+            .expect("settled target admits a continuation");
         let row = mailbox.get(id).await?;
         assert!(row.is_some(), "continuation row must commit before return");
         let row = row.unwrap();
@@ -504,6 +517,71 @@ async fn handoff_continuation_writes_queued_self_message_with_attempt_metadata()
     }
     assert_eq!(mailbox.pending_count(session_id).await?, 2);
     assert!(mailbox.pending_wakes(session_id).await?.is_empty());
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn handoff_continuation_refuses_a_target_outside_the_settled_scope() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let session_id = fixture.message().await?.to_session;
+    let scope = fixture
+        .client
+        .query_one(
+            "UPDATE sessions SET session_type = 'terminal' WHERE id = $1
+         RETURNING machine_id, project_id, external_id",
+            &[&session_id],
+        )
+        .await?;
+    let target = HandoffContinuationTarget {
+        session_id,
+        machine_id: scope.get(0),
+        project_id: scope.get(1),
+        source: "codex",
+        external_id: scope.get(2),
+    };
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    for mismatched in [
+        HandoffContinuationTarget {
+            machine_id: Uuid::new_v4(),
+            ..target
+        },
+        HandoffContinuationTarget {
+            project_id: Uuid::new_v4(),
+            ..target
+        },
+        HandoffContinuationTarget {
+            source: "claude",
+            ..target
+        },
+        HandoffContinuationTarget {
+            external_id: "replaced external id",
+            ..target
+        },
+    ] {
+        let message = mailbox
+            .write_handoff_continuation(mismatched, "scoped continuation", Some("fixture"))
+            .await?;
+        assert_eq!(message, None);
+    }
+    for status in ["expired", "deleted"] {
+        fixture
+            .client
+            .execute(
+                "UPDATE sessions SET status = $2 WHERE id = $1",
+                &[&session_id, &status],
+            )
+            .await?;
+        assert_eq!(
+            mailbox
+                .write_handoff_continuation(target, "closed continuation", None)
+                .await?,
+            None
+        );
+    }
+    assert_eq!(mailbox.pending_count(session_id).await?, 0);
     assert!(wake.seen.lock().unwrap().is_empty());
     Ok(())
 }
@@ -997,15 +1075,17 @@ async fn history_rejects_out_of_range_page() -> Result<()> {
 
 #[tokio::test]
 async fn daemon_back_rolls_back_if_hold_commits_while_it_waits() -> Result<()> {
-    assert_daemon_back_is_fenced(true).await
+    assert_eq!(observe_daemon_back_after_fence(true).await?, None);
+    Ok(())
 }
 
 #[tokio::test]
 async fn daemon_back_rolls_back_if_stop_begins_while_it_waits() -> Result<()> {
-    assert_daemon_back_is_fenced(false).await
+    assert_eq!(observe_daemon_back_after_fence(false).await?, None);
+    Ok(())
 }
 
-async fn assert_daemon_back_is_fenced(hold_wins: bool) -> Result<()> {
+async fn observe_daemon_back_after_fence(hold_wins: bool) -> Result<Option<Message>> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
@@ -1093,7 +1173,7 @@ async fn assert_daemon_back_is_fenced(hold_wins: bool) -> Result<()> {
     fixture.client.batch_execute("COMMIT").await?;
 
     assert!(send.await?.is_none());
-    assert_eq!(mailbox.get(back.id).await?, None);
+    let row_after_fence = mailbox.get(back.id).await?;
     assert!(wake.seen.lock().unwrap().is_empty());
     if hold_wins {
         assert_eq!(mailbox.get(hold.id).await?, Some(hold.clone()));
@@ -1108,5 +1188,5 @@ async fn assert_daemon_back_is_fenced(hold_wins: bool) -> Result<()> {
         assert_eq!(wakes.len(), 1);
         assert_eq!(*wake.seen.lock().unwrap(), [back.id]);
     }
-    Ok(())
+    Ok(row_after_fence)
 }

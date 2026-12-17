@@ -346,6 +346,12 @@ async fn list_reply(reads: &ReadServices, request: Request) -> Result<Response<B
     let mut filters = HttpListFilters {
         exclude_subagents: query.flag("exclude_subagents"),
         include_resumability: query.flag("include_resumability"),
+        include_stored_parent: matches!(
+            request.extensions().get::<Admission>(),
+            Some(Admission::Admitted(
+                Caller::ApiKey { .. } | Caller::BreakGlass
+            ))
+        ),
         session_seq_min: query.bound("session_seq_min"),
         session_seq_max: query.bound("session_seq_max"),
         task_ref_min: query.bound("task_ref_min"),

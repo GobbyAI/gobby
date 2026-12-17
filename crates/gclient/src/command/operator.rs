@@ -139,6 +139,20 @@ impl OperatorClient {
         project: Option<&str>,
         body: Option<&Value>,
     ) -> Result<OperatorReply, CommandError> {
+        self.request_with_deadline(method, path, query, project, body, DEADLINE)
+            .await
+    }
+
+    /// Set the total timeout for one request, including its response body.
+    pub(crate) async fn request_with_deadline(
+        &self,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, &str)],
+        project: Option<&str>,
+        body: Option<&Value>,
+        deadline: Duration,
+    ) -> Result<OperatorReply, CommandError> {
         // URL parsing can normalize dot segments and discard tabs and newlines.
         if path
             .iter()
@@ -151,7 +165,7 @@ impl OperatorClient {
             .map_err(|_| CommandError::connection("invalid daemon address"))?
             .pop_if_empty()
             .extend(path);
-        let mut request = self.http.request(method, url);
+        let mut request = self.http.request(method, url).timeout(deadline);
         if let Some(authorization) = &self.authorization {
             request = request.header(AUTHORIZATION, authorization.clone());
         }

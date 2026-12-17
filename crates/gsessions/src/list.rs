@@ -78,6 +78,8 @@ pub struct HttpListFilters {
     pub machine_id: Option<Uuid>,
     pub exclude_subagents: bool,
     pub include_resumability: bool,
+    /// Set from admission, never from the list query.
+    pub include_stored_parent: bool,
     pub current_session_id: Option<Uuid>,
     pub cursor: Option<SessionCursor>,
     pub sources: Vec<String>,
@@ -407,6 +409,7 @@ async fn enrich(
         .iter()
         .filter_map(|(row, _)| row.parent_session_id)
         .collect();
+    let include_stored_parent = filters.include_stored_parent && scope == ProjectScope::Unconfined;
     let parents = pool
         .transaction(None, async |tx| {
             nearest_live_parents(tx, stored, scope).await
@@ -449,6 +452,7 @@ async fn enrich(
                 .and_then(|parent| parents.get(&parent).copied().flatten());
             HttpSession {
                 session,
+                stored_parent_session_id: include_stored_parent.then_some(row.parent_session_id),
                 status_line: None,
                 project_name: Some(row.project_name),
                 worktree_id: Some(worktree.map(|worktree| worktree.id)),

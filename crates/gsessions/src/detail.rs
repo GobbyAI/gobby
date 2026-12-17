@@ -89,6 +89,7 @@ pub async fn session_detail(
     };
     Ok(Some(HttpSession {
         session,
+        stored_parent_session_id: None,
         status_line: None,
         project_name: Some(row.project_name),
         worktree_id: None,

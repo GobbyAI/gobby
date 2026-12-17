@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -8,6 +10,66 @@ use crate::mock_daemon::MockDaemon;
 const HEALTH: &str = "/api/health";
 const COUNTS: &str = "/api/memories/graph/counts";
 const PROJECT: &str = "e0ced3b4-ff4b-481d-b40a-74eed09ac926";
+
+async fn graph_counts_with_held_response(path: &str, elapsed: Duration) -> OperatorOutput {
+    let cwd = tempfile::tempdir().expect("isolated working directory");
+    let daemon = MockDaemon::start("operator").await;
+    if path == COUNTS {
+        daemon.enqueue("GET", HEALTH, 200, json!({"healthy": true}));
+    }
+    let release = daemon.enqueue_held("GET", path, 200, json!({"total_nodes": 6}));
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let args = ["graph-counts", "--json"].map(str::to_owned);
+    let release_after_elapsed = async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            daemon.wait_for_request(|request| request.method == "GET" && request.target == path),
+        )
+        .await
+        .expect("held graph-counts request reached the mock daemon");
+
+        // The request is in flight. Advance the response deadline without
+        // advancing the preceding loopback connection or health check.
+        tokio::time::pause();
+        tokio::time::advance(elapsed).await;
+        tokio::time::resume();
+        release.notify_one();
+    };
+    let (output, ()) = tokio::join!(run(&args, cwd.path(), &client), release_after_elapsed);
+    output
+}
+
+#[tokio::test]
+async fn counts_response_can_exceed_the_default_request_deadline() {
+    let output = graph_counts_with_held_response(COUNTS, Duration::from_secs(27)).await;
+    assert_eq!(
+        output,
+        OperatorOutput {
+            stdout: "{\"total_nodes\": 6}\n".into(),
+            ..OperatorOutput::default()
+        },
+    );
+}
+
+#[tokio::test]
+async fn counts_response_still_has_a_deadline() {
+    let output = graph_counts_with_held_response(COUNTS, Duration::from_secs(33)).await;
+    assert_eq!(output.exit, 1);
+    assert_eq!(
+        output.stdout,
+        "Error: Could not reach daemon — is it running? (daemon request timed out)\n",
+    );
+}
+
+#[tokio::test]
+async fn health_request_retains_the_default_deadline() {
+    let output = graph_counts_with_held_response(HEALTH, Duration::from_secs(8)).await;
+    assert_eq!(output.exit, 1);
+    assert_eq!(
+        output.stderr,
+        "Error: Daemon not running: daemon request timed out\n"
+    );
+}
 
 fn project_dir() -> TempDir {
     let cwd = tempfile::tempdir().expect("isolated working directory");

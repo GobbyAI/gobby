@@ -133,6 +133,7 @@ fn with_binding<'a>(
     input.workspace = Some(WorkspaceChange {
         binding,
         persistent: true,
+        preserve_injection_on_same_directory: false,
     });
     input
 }
