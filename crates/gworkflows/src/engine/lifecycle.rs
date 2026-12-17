@@ -441,6 +441,8 @@ impl NativeLifecycle {
                 Recheck::ProxyBlocked(denial) => {
                     // No gate made the block, so its row takes the proxy stage's name.
                     pass.refused(PROXY_STAGE, &data, &state.vars);
+                    let reason = denial.reason.as_deref().unwrap_or_default();
+                    recovery::remember_block(&mut state, &data, Some(PROXY_STAGE), reason, &[]);
                     return Ok(outcome(*denial, state, Outcome::Block));
                 }
                 Recheck::EnforcementBlocked(denial) => {
@@ -493,6 +495,15 @@ impl NativeLifecycle {
                 mcp_calls,
             },
         );
+        // evaluation.py:384-395. A retry-limit escalation is not an original block, so a gate
+        // list holding one keeps the recorded block.
+        if before_tool
+            && response.decision == HookDecision::Block
+            && !gates.iter().any(|gate| gate.retry_limit)
+        {
+            let reason = response.reason.as_deref().unwrap_or_default();
+            recovery::remember_block(&mut state, &data, None, reason, &gates);
+        }
         if let (Some(reader), Some(session_id)) = (&self.active_step, context.session_id)
             && current_step::can_deliver_notice(&context)
         {
@@ -523,7 +534,8 @@ impl DriverLifecycle for NativeLifecycle {
 }
 
 /// End the event on an agent or step refusal. `state` already holds the step check's writes, so
-/// the runner hears the step that the audit row names (evaluation.py:377).
+/// the runner hears the step that the audit row names (evaluation.py:377). Every refusal is a
+/// BeforeTool block, so it records the recovery state.
 fn refuse(
     denial: EnforcementDenial,
     pass: &mut dyn PassRunner,
@@ -535,6 +547,13 @@ fn refuse(
         recovery::clear_edit_write(&mut state);
     }
     pass.refused(denial.rule_name, data, &state.vars);
+    recovery::remember_block(
+        &mut state,
+        data,
+        Some(denial.rule_name),
+        &denial.reason,
+        &[],
+    );
     outcome(denial.into_response(), state, Outcome::Block)
 }
 
