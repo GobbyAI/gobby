@@ -217,7 +217,17 @@ pub(crate) async fn serve(
         Ok(access) => access,
         Err(refusal) => return *refusal,
     };
-    let values = services.config_epoch().active_values;
+    let epoch = services.config_epoch();
+    // Before the first published configuration, no store can be shown absent; answer as
+    // retryable without touching the project.
+    if epoch.revision == 0 {
+        return Refused::detail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Project purge is waiting for the active configuration",
+        )
+        .into_response();
+    }
+    let values = epoch.active_values;
     let pool = Arc::clone(pool);
     let attempt = tokio::spawn(async move {
         let grants = hub::admit(&values);

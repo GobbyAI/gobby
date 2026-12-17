@@ -129,7 +129,35 @@ fn start() -> (FullDaemon, postgres::Client) {
     let database =
         connect_readwrite_without_grant(database_url).expect("connect to isolated run database");
     wait_for_open_admission(&daemon.front_door());
+    wait_for_published_configuration(&daemon);
     (daemon, database)
+}
+
+/// Admission can open before the native configuration poller has read Python's first published
+/// state, and native purge answers 503 until it has. Purging an unknown id changes nothing, so
+/// poll with it until the answer is the not-found that a configured hub gives.
+fn wait_for_published_configuration(daemon: &FullDaemon) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (status, response) = post_json(
+            &format!("{}/api/projects/{UNKNOWN}/purge", daemon.front_door()),
+            Some(daemon.operator_key()),
+            &json!(null),
+        )
+        .expect("purge request returns JSON");
+        if status != 503 {
+            assert_eq!(
+                status, 404,
+                "a configured hub answers not-found: {response}"
+            );
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the native configuration was never published: {response}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 fn deleted(database: &mut postgres::Client, project: &str) -> Option<bool> {
