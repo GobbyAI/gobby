@@ -92,7 +92,7 @@ async fn writes_scope_and_tool_changes_commit_together() -> Result<()> {
             create(tx, &global_row).await?,
             "registry must create the exact scoped row"
         );
-        assert!(!remove(tx, &journal, PROJECT, "sHaReD").await?);
+        assert!(!remove(tx, &journal, PROJECT, "sHaReD", global_row.id).await?);
         assert!(!update(tx, &project_row).await?);
         assert!(create(tx, &project_row).await?);
         let mut duplicate = server(PROJECT);
@@ -103,6 +103,9 @@ async fn writes_scope_and_tool_changes_commit_together() -> Result<()> {
         invalid.name = "invalid".into();
         invalid.transport = "websocket".into();
         invalid.url = Some("wss://fixture.invalid/mcp".into());
+        assert!(create(tx, &invalid).await.is_err());
+        invalid.transport = "http".into();
+        invalid.url = Some("https://fixture-user@fixture.invalid/mcp".into());
         assert!(create(tx, &invalid).await.is_err());
         assert_eq!(
             replace_tools(tx, &journal, project_row.id, &[tool(" Old "), tool("OLD")]).await?,
@@ -118,11 +121,12 @@ async fn writes_scope_and_tool_changes_commit_together() -> Result<()> {
     assert_eq!(saved.name, "shared");
     assert_eq!(saved.env, project_row.env);
     let old = tool_rows(&pool, project_row.id).await?;
-    assert_eq!(
-        (&old[0].1, &old[0].2),
-        (&"Old".to_owned(), &Some(json!({"type": "object"})))
-    );
-    let old_id = old[0].0.to_string();
+    let [(old_id, old_name, old_schema)] = old.as_slice() else {
+        bail!("expected exactly one cached tool");
+    };
+    assert_eq!(old_name, "Old");
+    assert_eq!(old_schema, &Some(json!({"type": "object"})));
+    let old_id = old_id.to_string();
     let created = changes(&pool).await?;
     assert_eq!(created, [(old_id.clone(), false)]);
 
@@ -151,6 +155,7 @@ async fn writes_scope_and_tool_changes_commit_together() -> Result<()> {
     assert_eq!(changes(&pool).await?, created);
 
     pool.transaction(None, async |tx| -> Result<()> {
+        assert!(update(tx, &project_row).await?);
         assert_eq!(
             replace_tools(tx, &journal, project_row.id, &[tool("New")]).await?,
             1
@@ -158,6 +163,12 @@ async fn writes_scope_and_tool_changes_commit_together() -> Result<()> {
         Ok(())
     })
     .await?;
+    assert!(
+        !get_by_id(&pool, PROJECT, project_row.id)
+            .await?
+            .context("updated project row")?
+            .enabled
+    );
     let new_id = tool_rows(&pool, project_row.id).await?[0].0.to_string();
     assert_eq!(
         changes(&pool).await?,
@@ -168,13 +179,23 @@ async fn writes_scope_and_tool_changes_commit_together() -> Result<()> {
         ]
     );
 
+    let replacement = server(PROJECT);
     pool.transaction(None, async |tx| -> Result<()> {
-        assert!(remove(tx, &journal, PROJECT, "SHARED").await?);
+        assert!(remove(tx, &journal, PROJECT, "SHARED", project_row.id).await?);
+        assert!(create(tx, &replacement).await?);
+        assert!(!remove(tx, &journal, PROJECT, "SHARED", project_row.id).await?);
+        assert!(!update(tx, &project_row).await?);
         Ok(())
     })
     .await?;
     assert!(get_by_id(&pool, PROJECT, project_row.id).await?.is_none());
     assert!(get_by_id(&pool, PROJECT, global_row.id).await?.is_some());
+    assert!(
+        get_by_id(&pool, PROJECT, replacement.id)
+            .await?
+            .context("replacement row")?
+            .enabled
+    );
     assert!(tool_rows(&pool, project_row.id).await?.is_empty());
     assert_eq!(
         changes(&pool).await?,
