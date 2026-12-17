@@ -1,7 +1,7 @@
 use std::{future::ready, sync::Mutex};
 
 use super::*;
-use crate::hook_handlers::test_support::{assert_unavailable, event};
+use crate::hook_handlers::test_support::event;
 use gobby_workflows::event::{HookDecision, SessionSource};
 use serde_json::json;
 
@@ -306,12 +306,6 @@ fn git_tool() -> HookEvent {
     );
     event.lifecycle.request_id = Some("native-execution".into());
     event
-}
-
-#[tokio::test]
-async fn scaffold_reports_unavailable() {
-    let kind = HookEventType::AfterTool;
-    assert_unavailable(kind, after_tool(&mut event(kind)).await);
 }
 
 #[tokio::test]
