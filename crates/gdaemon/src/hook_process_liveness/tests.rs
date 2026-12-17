@@ -1,15 +1,15 @@
-use std::process::Command;
-
 use gobby_core::admission::ProcessStart;
 use gobby_core::process_identity::ProcessInfo;
 use gobby_ingress::sessions::cli_claim::ProcessLiveness;
 
 use super::{SystemLiveness, dead};
-use crate::front_door::peer_identity::{AcceptedTuple, ProcessTable, SystemTable};
+use crate::front_door::peer_identity::{AcceptedTuple, ProcessTable};
 
-/// This test process's start, as the host's process table reads it.
+/// This test process's start, as the host's process table reads it. Only the macOS and
+/// Linux readers read a start; elsewhere every start is unreadable.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn own_start() -> f64 {
-    SystemTable
+    crate::front_door::peer_identity::SystemTable
         .start(std::process::id())
         .expect("the test process's own start is readable")
         .legacy_seconds()
@@ -40,6 +40,7 @@ impl ProcessTable for Unreadable {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn the_running_process_is_alive_with_or_without_its_start() {
     let pid = std::process::id();
@@ -53,12 +54,15 @@ fn the_running_process_is_alive_with_or_without_its_start() {
 #[cfg(unix)]
 #[test]
 fn an_exited_and_reaped_child_is_dead() {
-    let mut child = Command::new("true").spawn().expect("spawn a child");
+    let mut child = std::process::Command::new("true")
+        .spawn()
+        .expect("spawn a child");
     let pid = child.id();
     child.wait().expect("reap the child");
     assert!(SystemLiveness.is_dead(pid, None));
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_live_pid_that_started_at_another_time_is_dead() {
     let pid = std::process::id();
