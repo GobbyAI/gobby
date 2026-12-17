@@ -9,8 +9,8 @@ use serde_json::json;
 
 use super::value::{Dict, Value, truthy};
 use super::{
-    Args, Cause, Condition, ConditionError, HelperError, HelperFuture, ParseCause, Scope,
-    normalize, validate,
+    Args, Cause, Condition, ConditionError, FunctionSet, HelperError, HelperFuture, ParseCause,
+    Scope, normalize, validate,
 };
 
 fn cause(result: Result<impl std::fmt::Debug, ConditionError>) -> Option<Cause> {
@@ -443,6 +443,94 @@ fn errors_carry_no_expression_text() {
     assert!(truthy(
         &Value::Opaque(super::value::OpaqueKind::generator())
     ));
+}
+
+fn run_in(
+    source: &str,
+    functions: &FunctionSet,
+    scope: &mut TestScope,
+) -> Result<serde_json::Value, ConditionError> {
+    let condition = Condition::prepare(source, functions)?;
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("current-thread runtime")
+        .block_on(condition.evaluate(scope))
+        .map(|value| value.to_json())
+}
+
+fn listed(name: &str) -> bool {
+    matches!(name, "len" | "str" | "isinstance" | "dict")
+}
+
+/// `safe_evaluator.py:246-263`: a bare name resolves from the context, then from the allowed
+/// functions, and otherwise raises `Unknown variable`, lazily, only on a branch Python takes.
+/// Rows were measured with `SafeExpressionEvaluator` over the pipeline helper set and over
+/// the rule builtins.
+#[test]
+fn bare_builtin_names_follow_the_vocabulary() {
+    let exact = FunctionSet::exact(listed);
+    let empty = || TestScope::default();
+    for source in ["list", "bool", "str(list)", "False or list", "[] or any"] {
+        assert_eq!(
+            cause(run_in(source, &exact, &mut empty())),
+            Some(Cause::Binding),
+            "{source}"
+        );
+    }
+    assert_eq!(
+        run_in("True or list", &exact, &mut empty()),
+        Ok(json!(true))
+    );
+    assert_eq!(
+        run_in("False and list", &exact, &mut empty()),
+        Ok(json!(false))
+    );
+    assert_eq!(
+        run_in("list if False else 1", &exact, &mut empty()),
+        Ok(json!(1))
+    );
+    // A listed builtin resolves by name.
+    assert_eq!(
+        run_in("isinstance({}, dict)", &exact, &mut empty()),
+        Ok(json!(true))
+    );
+    assert_eq!(
+        run_in("str(len) == str(len)", &exact, &mut empty()),
+        Ok(json!(true))
+    );
+    // A context variable shadows a builtin name, listed or not.
+    let mut shadowed = TestScope::default();
+    shadowed
+        .variables
+        .insert("list", Value::Str(Arc::from("a")));
+    shadowed
+        .variables
+        .insert("dict", Value::Str(Arc::from("b")));
+    assert_eq!(
+        run_in("list + dict", &exact, &mut shadowed),
+        Ok(json!("ab"))
+    );
+
+    // Beside the core builtins every builtin name resolves, as before.
+    let rule = FunctionSet::with_builtins(helpers);
+    for source in [
+        "isinstance([], list)",
+        "isinstance({}, dict)",
+        "str(isinstance) == str(isinstance)",
+        "bool(any) and bool(all) and bool(int)",
+    ] {
+        assert_eq!(
+            run_in(source, &rule, &mut empty()),
+            Ok(json!(true)),
+            "{source}"
+        );
+        assert_eq!(run(source, &mut empty()), Ok(json!(true)), "{source}");
+    }
+    assert_eq!(run_in("list", &rule, &mut shadowed), Ok(json!("a")));
+    assert_eq!(
+        cause(run_in("missing", &rule, &mut empty())),
+        Some(Cause::Binding)
+    );
 }
 
 /// A host that offers every helper and answers each call `True`.
