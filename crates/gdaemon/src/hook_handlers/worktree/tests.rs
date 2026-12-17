@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use gobby_workflows::event::HookDecision;
+use gobby_workflows::event::HookEventType;
 use serde_json::{Value, json};
 
 use super::*;
