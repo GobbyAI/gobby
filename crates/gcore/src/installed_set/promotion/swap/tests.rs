@@ -72,7 +72,7 @@ impl Install {
 
 fn receipt() -> ReleaseIdentity {
     ReleaseIdentity {
-        artifact_sha256: "a".repeat(64),
+        artifact_sha256: "ceffe727ab2fa2c7c3322ee4a1aa0c2d2a4664836c2133df93dd15055bb617be".into(),
         source_identity: "b".repeat(64),
         version: VERSION.into(),
     }
@@ -140,7 +140,7 @@ fn state_written_after_staging_refuses_hold_and_burn_before_rename() {
     fs::create_dir(install.bin.join("generations")).unwrap();
     for (state, message) in [
         (
-            json!({"hold": {"token": "required", "expires_at": "2999-01-01T00:00:00Z"}}),
+            json!({"hold": {"token": "required", "expires_at": "2999-01-01T00:00:00Z", "first_seq": 1}}),
             "held",
         ),
         (json!({"burned": {"gcode": {VERSION: {}}}}), "burned"),
@@ -260,9 +260,9 @@ fn partial_swap_with_successful_settlement_keeps_the_swap_failure() {
     let mut settled = Vec::new();
     let report = swap_staged(
         install.request(&[
-            member(&code, &receipt),
-            member(&daemon, &receipt),
             member(&hook, &receipt),
+            member(&daemon, &receipt),
+            member(&code, &receipt),
         ]),
         |name, _| {
             settled.push(name.to_owned());
@@ -305,7 +305,7 @@ fn partial_swap_settles_in_order_and_records_all_swaps_even_if_settlement_interr
             ))
         },
         |from, to| {
-            if to == install.binary("ghook") {
+            if to.file_name() == Some(native_bin_name("ghook").as_ref()) {
                 return Err(io::Error::other("injected third rename failure"));
             }
             rename(from, to)
@@ -336,4 +336,56 @@ fn partial_swap_settles_in_order_and_records_all_swaps_even_if_settlement_interr
         "fixture-commit"
     );
     assert!(state["installed"].get("ghook").is_none());
+}
+
+#[test]
+fn release_receipt_mismatch_refuses_the_entire_set_before_mutation() {
+    let install = Install::new();
+    let code = install.stage("gcode");
+    let daemon = install.stage("gdaemon");
+    let correct = receipt();
+    let different_version = ReleaseIdentity {
+        version: "1.2.4".into(),
+        ..receipt()
+    };
+    let different_artifact = ReleaseIdentity {
+        artifact_sha256: "a".repeat(64),
+        ..receipt()
+    };
+
+    for mismatch in [&different_version, &different_artifact] {
+        let report = swap_staged(
+            install.request(&[member(&code, &correct), member(&daemon, mismatch)]),
+            |_, _| panic!("invalid release receipt must not settle"),
+        );
+        assert!(
+            matches!(report.failure, Some(SwapFailure::Preparation(ref cause)) if cause.kind() == io::ErrorKind::InvalidInput),
+            "{report:?}"
+        );
+        assert!(report.promoted.is_empty());
+        assert!(!install.bin.join("generations").exists());
+        for name in ["gcode", "gdaemon"] {
+            assert_eq!(fs::read(install.binary(name)).unwrap(), b"outgoing");
+            assert_eq!(fs::read(install.receipt(name)).unwrap(), OUTGOING_RECEIPT);
+        }
+    }
+}
+
+#[test]
+fn settlement_unwind_records_installed_members() {
+    let install = Install::new();
+    let stage = install.stage("gcode");
+    let receipt = receipt();
+    let result = std::panic::catch_unwind(|| {
+        swap_staged(install.request(&[member(&stage, &receipt)]), |_, _| {
+            panic!("injected settlement unwind")
+        })
+    });
+
+    assert!(result.is_err());
+    assert_eq!(fs::read(install.binary("gcode")).unwrap(), b"signed");
+    assert_eq!(
+        install.state()["installed"]["gcode"]["source_commit"],
+        "fixture-commit"
+    );
 }

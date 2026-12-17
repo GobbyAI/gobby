@@ -15,6 +15,8 @@ use crate::installed_set::{
     OUTPUT_LIMIT, PROBE_TIMEOUT, ProbeError, SET_MEMBERS, capture_probe, exit_code, native_bin_name,
 };
 
+use super::release::file_digest;
+
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +34,9 @@ pub struct StagedCandidate {
     _directory: StagingDirectory,
     path: PathBuf,
     runtime_stamp: Option<Vec<u8>>,
+    pub(super) member: &'static str,
+    pub(super) version: String,
+    pub(super) artifact_sha256: String,
 }
 
 impl StagedCandidate {
@@ -103,23 +108,28 @@ pub(super) fn stage_with(
     probe_stamp: impl FnOnce(&Path) -> Result<(i32, Vec<u8>), String>,
     prepare: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<StagedCandidate, String> {
-    let member = request.member;
-    if !SET_MEMBERS.contains(&member) {
-        return Err(format!("unknown workspace binary set member: {member}"));
-    }
+    let member = SET_MEMBERS
+        .into_iter()
+        .find(|member| *member == request.member)
+        .ok_or_else(|| format!("unknown workspace binary set member: {}", request.member))?;
     let staged_io = |error| format!("{member} binary staging failed: {error}");
     let bin_dir = std::path::absolute(request.bin_dir).map_err(staged_io)?;
     fs::create_dir_all(&bin_dir).map_err(staged_io)?;
     let name = native_bin_name(member);
     let directory =
         StagingDirectory::create(&bin_dir, &format!("{name}-staging")).map_err(staged_io)?;
+    let path = directory.path().join(name);
+    copy_executable(request.source, &path).map_err(staged_io)?;
+    let artifact_sha256 = file_digest(&path).map_err(staged_io)?;
 
     let mut staged = StagedCandidate {
-        path: directory.path().join(name),
+        path,
         _directory: directory,
         runtime_stamp: None,
+        member,
+        version: request.version.to_owned(),
+        artifact_sha256,
     };
-    copy_executable(request.source, staged.path()).map_err(staged_io)?;
     sign(staged.path())?;
     if member == "ghook" {
         let (code, payload) = probe_stamp(staged.path())?;
