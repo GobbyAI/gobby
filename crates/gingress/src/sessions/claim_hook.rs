@@ -7,9 +7,13 @@
 //! owner the decision did not prove.
 
 use gobby_core::route_family::BoxFut;
-use serde_json::Value;
+use gobby_workflows::event::SessionSource;
+use serde_json::{Map, Value};
 
-use super::cli_claim::{ClaimDecision, Claimant, CliClaimStore, ProcessLiveness, SessionRevival};
+use super::cli_claim::{
+    ClaimDecision, Claimant, CliClaimStore, ProcessLiveness, SessionRevival, decide_cli_claim,
+};
+use super::coordinator::StartupKey;
 use crate::pipeline::DispatchError;
 
 /// The resolved facts about one hook.
@@ -48,8 +52,59 @@ pub fn claim_hook<'a>(
     ports: ClaimPorts<'a>,
     input_data: &'a mut Value,
 ) -> BoxFut<'a, Result<Option<ClaimDecision>, DispatchError>> {
-    let _ = (input, ports, input_data);
-    Box::pin(async { Err(DispatchError::SeamUnavailable) })
+    Box::pin(async move {
+        // An agent run is owned by its run, and the Git guard is no CLI: neither owns,
+        // pins or mints a session row of its own.
+        if input.agent_run || input.git_source {
+            return Ok(None);
+        }
+        let (Some(machine_id), Some(source), Some(external_id), Some(body)) = (
+            input.machine,
+            input.source.and_then(SessionSource::from_wire),
+            input.external_id,
+            input_data.as_object_mut(),
+        ) else {
+            return Ok(None);
+        };
+        let key = StartupKey {
+            machine_id,
+            source,
+            external_id,
+        };
+        // A CLI that is leaving has no session to bring back.
+        let revival = (!input.end).then_some(ports.revival);
+        let decision = decide_cli_claim(
+            ports.store,
+            ports.liveness,
+            revival,
+            input.claimant,
+            key,
+            input.start,
+        )
+        .await?;
+        let owner = match decision {
+            ClaimDecision::Proven(cli) => Some(cli.cli_pid()),
+            ClaimDecision::Unproven => None,
+            ClaimDecision::Refused(_) => return Ok(Some(decision)),
+        };
+        let context = body
+            .entry("terminal_context")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !context.is_object() {
+            *context = Value::Object(Map::new());
+        }
+        if let Value::Object(context) = context {
+            match owner {
+                Some(pid) => {
+                    context.insert("parent_pid".into(), pid.into());
+                }
+                None => {
+                    context.remove("parent_pid");
+                }
+            }
+        }
+        Ok(Some(decision))
+    })
 }
 
 #[cfg(test)]

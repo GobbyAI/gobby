@@ -88,6 +88,7 @@ impl CliClaimStore for Store {
 
     fn take_over<'a>(
         &'a self,
+        _key: StartupKey<'a>,
         _row: &'a TerminalOwner,
         _cli: StartupPin,
     ) -> BoxFut<'a, Result<bool, DispatchError>> {
