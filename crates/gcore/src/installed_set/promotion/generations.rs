@@ -11,6 +11,10 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::constant_time_eq;
 use crate::version_pins::MANAGED_BIN_VERSION_PINS;
 
+mod store;
+
+pub use store::{GenerationLock, retain_outgoing, retention_refusal};
+
 #[cfg(test)]
 mod tests;
 
