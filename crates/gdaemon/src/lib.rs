@@ -50,6 +50,7 @@ pub mod hook_resume_finalize;
 pub mod hook_rule_queries;
 pub mod hook_seat_owners;
 pub mod hook_session_end;
+pub mod hook_skill_metadata;
 mod hook_spool;
 pub mod hook_startup_registration;
 pub mod hook_summary;
