@@ -42,7 +42,11 @@ fn retry_gate() -> BlockGate {
 }
 
 fn edit() -> Value {
-    json!({"tool_name": "Edit", "tool_input": {"file_path": "/fixture/a.txt"}})
+    json!({
+        "tool_name": "Edit",
+        "canonical_tool_kind": "write",
+        "tool_input": {"file_path": "/fixture/a.txt"},
+    })
 }
 
 /// Scripted passes with a scripted retry lane that records the variables it was asked on.
@@ -297,9 +301,13 @@ impl DriverLifecycle for LaneOnly {
                 )
                 .await?;
             let mut response = HookResponse::default();
-            if !gates.is_empty() {
+            if let Some(gate) = gates.first() {
+                // The lifecycle's gate header, so the audit names the gate it rendered.
                 response.decision = HookDecision::Block;
-                response.reason = Some("fixture lane block".into());
+                response.reason = Some(format!(
+                    "Rule enforced by Gobby: [{}]\n{}",
+                    gate.rule_name, gate.reason
+                ));
             }
             *self.gates.lock().expect("fixture lane gates") = gates;
             Ok(DriverOutcome {
