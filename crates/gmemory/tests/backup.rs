@@ -9,7 +9,10 @@ use std::{
     time::Duration,
 };
 
-use gobby_core::route_family::RouteFamily;
+use gobby_core::{
+    mcp::{ToolCaller, ToolContext},
+    route_family::RouteFamily,
+};
 use gobby_memory::{BackupFixtureError, MemoryFamily};
 use gobby_test_support::database::{RunDatabase, new_run_suffix};
 use serde_json::{Value, json};
@@ -50,6 +53,41 @@ async fn seed_project(db: &RunDatabase) {
         format!("INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'backup test')"),
     )
     .await;
+}
+
+#[tokio::test]
+async fn backup_tool_binding_requires_trusted_manager() {
+    let db = database(false).await;
+    let family = family(&db).await;
+    let caller = ToolContext {
+        project_id: Some(PROJECT.to_owned()),
+        caller: Some(ToolCaller::ApiKey {
+            user_id: "backup-fixture-user".to_owned(),
+        }),
+        ..ToolContext::default()
+    };
+    let mut mismatches = Vec::new();
+    for tool in ["backup_memories", "restore_memories"] {
+        let actual = family.write_tool_fixture(tool, &caller, json!({})).await;
+        let expected = json!({
+            "success": false,
+            "error": "Memory backup manager not available"
+        });
+        if actual.as_ref() != Some(&expected) {
+            mismatches.push((tool, actual));
+        }
+        assert_eq!(
+            gobby_memory::MEMORY
+                .write_tool_fixture(tool, &caller, json!({}))
+                .await,
+            None,
+            "the production family has no active fixture dispatch for {tool}"
+        );
+    }
+    assert!(
+        mismatches.is_empty(),
+        "unbound backup tools: {mismatches:?}"
+    );
 }
 
 fn python_update(url: &str) {
