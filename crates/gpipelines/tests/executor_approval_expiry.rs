@@ -311,3 +311,75 @@ fn expired_token_cannot_be_approved() {
     assert_eq!(outcome_without(&rejected, TOKEN), TOKEN_REFUSED);
     assert_eq!((fx.steps(run), fx.execution(run)), before);
 }
+
+/// Port rule, narrower than storage/pipelines.py:42-56: an external id and source can name a
+/// session of another owner, so a live session is closed only when the stored execution row
+/// names it. Another live session and a row without a session are looked up and left open, and
+/// the rejection or expiry still succeeds.
+#[test]
+fn only_the_session_on_the_execution_row_is_closed() {
+    let Some(fx) = Fixture::new() else { return };
+    let foreign = gobby_pipelines::executor::SessionRecord {
+        id: executor_support::CALLER,
+        parent_session_id: None,
+    };
+    let mut seen = Vec::new();
+    let mut wanted = Vec::new();
+    for (case, live, unowned) in [("mismatch", foreign, false), ("null", LIVE_CHILD, true)] {
+        for decision in ["reject", "expiry"] {
+            let token = format!("synthetic-token-{case}-{decision}");
+            let (run, _) = overdue(&fx, PROJECT, "gated", &token, 60);
+            if unowned {
+                fx.sql(&format!(
+                    "UPDATE pipeline_executions SET session_id = NULL WHERE id = '{run}'"
+                ));
+            }
+            let stored = fx.execution(run).expect("execution row").session_id;
+            assert_eq!(stored, (!unowned).then_some(CHILD));
+            let sessions = Arc::new(Sessions {
+                active: Some(live),
+                ..Sessions::default()
+            });
+            if decision == "reject" {
+                let store = fx.store();
+                let result = fx.run(reject_step(&store, Some(sessions.as_ref()), &token, None));
+                assert_eq!(outcome_without(&result, &token), "ok:cancelled");
+            } else {
+                let result = pass(&fx, None, &sessions, 100);
+                assert_eq!(result.expired, vec![expired("gated", run)]);
+                assert!(result.failed.is_empty());
+            }
+            assert_eq!(status(&fx, run), "cancelled");
+            assert_eq!(sessions.active_lookups(), vec![child_lookup(run)]);
+            seen.push((case, decision, sessions.closed()));
+            wanted.push((case, decision, Vec::new()));
+        }
+    }
+    assert_eq!(seen, wanted);
+}
+
+/// Port rule: storage/pipelines.py:60-75 trusts its caller to pair the two ids. Here a waiting
+/// step of another run, in this project or another, is refused with the missing-execution text
+/// under either store scope, and all rows stay as they were.
+#[test]
+fn step_of_another_run_is_never_expired() {
+    let Some(fx) = Fixture::new() else { return };
+    fx.sql(&format!(
+        "INSERT INTO projects (id, name) VALUES ('{OTHER}', 'other project')"
+    ));
+    let (run, _) = overdue(&fx, PROJECT, "gated", TOKEN, 60);
+    let (sibling, sibling_step) = overdue(&fx, PROJECT, "gated", "synthetic-token-sibling", 60);
+    let (foreign, foreign_step) = overdue(&fx, OTHER, "gated", "synthetic-token-foreign", 60);
+    let rows = || [run, sibling, foreign].map(|id| (fx.steps(id), fx.execution(id)));
+    let before = rows();
+    for scope in [None, Some(PROJECT)] {
+        for step in [sibling_step, foreign_step] {
+            let result = fx.run(fx.store_for(scope).expire_approval_timeout(step, run));
+            assert_eq!(
+                result.map_err(|error| error.to_string()),
+                Err(format!("Pipeline execution {run} not found"))
+            );
+            assert!(rows() == before, "a mismatched pair changed a row");
+        }
+    }
+}

@@ -12,9 +12,10 @@ use serde_json::Value;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use super::{ExecutionStore, StepStatus, TxnError, column, validation};
+use super::{ExecutionStatus, ExecutionStore, StepStatus, TxnError, column, validation};
 
 const DECISION_ONLY: &str = "Approval decisions must reset or fail the step";
+const APPROVAL_TIMED_OUT: &str = "Approval timed out";
 
 /// One `step_executions` row.
 ///
@@ -274,7 +275,8 @@ impl ExecutionStore {
     }
 
     /// Waiting steps whose `started_at + approval_timeout_seconds` is before now, oldest
-    /// start first, within the store scope.
+    /// start first, within the store scope. Steps of a terminal execution are left out:
+    /// expiring one is always refused, so it would come back on every pass.
     pub async fn get_expired_approval_steps(
         &self,
         limit: i64,
@@ -289,6 +291,7 @@ impl ExecutionStore {
                    AND se.started_at IS NOT NULL
                    AND se.started_at + (se.approval_timeout_seconds * INTERVAL '1 second') < NOW()
                    AND ($2::uuid IS NULL OR pe.project_id = $2)
+                   AND pe.status NOT IN ('completed', 'failed', 'cancelled')
                  ORDER BY se.started_at ASC
                  LIMIT $3",
                 &[&waiting, &self.project_id, &limit],
@@ -298,15 +301,61 @@ impl ExecutionStore {
     }
 
     /// Fails an overdue waiting step with `Approval timed out` and cancels its execution in
-    /// one transaction. A step that is no longer waiting is refused as not found, and a
-    /// missing or terminal execution rolls the step back.
+    /// one transaction. A step that is no longer waiting is refused as not found. An
+    /// execution that is missing, terminal, outside the store scope or not the step's own is
+    /// refused as not found and rolls the step back.
     pub async fn expire_approval_timeout(
         &self,
         step_execution_id: i32,
         execution_id: Uuid,
     ) -> Result<(), DomainError> {
-        let _ = (step_execution_id, execution_id);
-        Ok(())
+        let waiting = StepStatus::WaitingApproval.as_str();
+        let failed = StepStatus::Failed.as_str();
+        let cancelled = ExecutionStatus::Cancelled.as_str();
+        self.pool
+            .transaction(None, async |txn| {
+                // The status guard keeps a decision made after the step was listed.
+                let expired = txn
+                    .execute(
+                        "UPDATE step_executions
+                         SET status = $2, error = $3,
+                             completed_at = COALESCE(completed_at, statement_timestamp())
+                         WHERE id = $1 AND status = $4",
+                        &[&step_execution_id, &failed, &APPROVAL_TIMED_OUT, &waiting],
+                    )
+                    .await?;
+                if expired == 0 {
+                    return Err(TxnError(validation(format!(
+                        "Step execution {step_execution_id} not found"
+                    ))));
+                }
+                let ended = txn
+                    .execute(
+                        "UPDATE pipeline_executions
+                         SET status = $2, completed_at = statement_timestamp(),
+                             updated_at = statement_timestamp()
+                         WHERE id = $1
+                           AND ($3::uuid IS NULL OR project_id = $3)
+                           AND status NOT IN ('completed', 'failed', 'cancelled')
+                           AND EXISTS (SELECT 1 FROM step_executions
+                                       WHERE id = $4 AND execution_id = $1)",
+                        &[
+                            &execution_id,
+                            &cancelled,
+                            &self.project_id,
+                            &step_execution_id,
+                        ],
+                    )
+                    .await?;
+                if ended == 0 {
+                    return Err(TxnError(validation(format!(
+                        "Pipeline execution {execution_id} not found"
+                    ))));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|error: TxnError| error.0)
     }
 
     /// Resets `from_step_id` and every later step (id order) to pending; returns the
