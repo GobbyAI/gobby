@@ -13,6 +13,7 @@ use crate::parser::validate_runtime_metadata;
 use crate::repo::{self, Changes};
 
 pub(crate) mod http;
+pub(crate) mod mutations;
 
 /// PostgreSQL `unique_violation`, raised by migration 499's live-name slot.
 const UNIQUE_VIOLATION: &str = "23505";
@@ -203,6 +204,28 @@ impl Registry {
             .await?;
         Ok(details)
     }
+}
+
+/// Read metadata for each installed, enabled skill visible to the admitted project.
+pub async fn installed_trigger_metadata(
+    pool: &Pool,
+    project: Option<Uuid>,
+) -> Result<Vec<(String, Option<Value>)>, DomainError> {
+    let rows = pool
+        .transaction(None, async |tx| -> Result<_, Failure> {
+            Ok(repo::list_trigger_metadata(tx, project).await?)
+        })
+        .await?;
+    rows.into_iter()
+        .map(|(name, metadata)| {
+            let metadata = metadata
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(DomainError::internal)?;
+            Ok((name, metadata))
+        })
+        .collect()
 }
 
 /// Resolve presence into column changes. Python stores an empty `allowed_tools` list or

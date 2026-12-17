@@ -113,7 +113,8 @@ pub type Parser<'a> = &'a dyn Fn(&str) -> Result<ExpressionAst, PythonSourceErro
 pub struct Condition(Prepared);
 
 enum Prepared {
-    Ready(ExpressionAst),
+    /// The tree, and the builtins its bare names may resolve to under its vocabulary.
+    Ready(ExpressionAst, eval::NamedBuiltins),
     /// Admitted, but nested past [`EVALUATION_DEPTH_LIMIT`]; every evaluation refuses.
     TooDeep,
     /// Admitted, but a string literal holds a lone-surrogate escape, which Python keeps and a
@@ -124,7 +125,7 @@ enum Prepared {
 impl std::fmt::Debug for Condition {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self.0 {
-            Prepared::Ready(_) => "Condition::Ready",
+            Prepared::Ready(..) => "Condition::Ready",
             Prepared::TooDeep => "Condition::TooDeep",
             Prepared::Surrogate => "Condition::Surrogate",
         })
@@ -222,13 +223,16 @@ impl Condition {
         if surrogate {
             return Ok(Self(Prepared::Surrogate));
         }
-        Ok(Self(Prepared::Ready(tree)))
+        let builtins = eval::NamedBuiltins::of(functions);
+        Ok(Self(Prepared::Ready(tree, builtins)))
     }
 
     /// Evaluate against `scope`. Helper reads happen only on branches Python would take.
     pub async fn evaluate(&self, scope: &mut (dyn Scope + Send)) -> Result<Value, ConditionError> {
         match &self.0 {
-            Prepared::Ready(tree) => eval::evaluate(tree.expression(), scope).await,
+            Prepared::Ready(tree, builtins) => {
+                eval::evaluate(tree.expression(), *builtins, scope).await
+            }
             Prepared::TooDeep => Err(deterministic(
                 Cause::EvaluationDepth,
                 "expression nests past the evaluation depth limit",

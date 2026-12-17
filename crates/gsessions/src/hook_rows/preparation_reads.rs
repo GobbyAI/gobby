@@ -1,5 +1,5 @@
 use gobby_core::domain_error::DomainError;
-use gobby_core::postgres_pool::TransactionError;
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -136,66 +136,76 @@ impl HookRows<'_> {
         }
         self.pool
             .read_snapshot(async |tx| -> Result<_, TransactionError> {
-                let rows = tx
-                    .query(
-                        "SELECT s.id, s.status, s.terminal_context,
-                                sv.variables ->> 'handoff_source' AS compact_marker
-                         FROM sessions s LEFT JOIN session_variables sv ON sv.session_id = s.id
-                         WHERE s.machine_id = $1 AND s.project_id = $2 AND s.source = $3
-                           AND s.session_type = 'terminal'
-                         ORDER BY s.created_at DESC, s.id DESC LIMIT $4",
-                        &[
-                            &machine,
-                            &project,
-                            &source,
-                            &MAX_COMPACT_CONTINUATION_CANDIDATES,
-                        ],
-                    )
-                    .await?;
-                let mut newest = true;
-                let mut selected: Option<Uuid> = None;
-                let mut conflicting = Vec::new();
-                for row in &rows {
-                    let stored: Option<Value> = row.try_get("terminal_context")?;
-                    if !matches_process(stored.as_ref(), context) {
-                        continue;
-                    }
-                    let status: Option<&str> = row.try_get("status")?;
-                    let marker: Option<&str> = row.try_get("compact_marker")?;
-                    // An expired mark is usable only until this CLI moves to a newer session.
-                    if status == Some("awaiting_handoff")
-                        || (newest && status == Some("expired") && marker == Some("compact"))
-                    {
-                        let id = row.try_get("id")?;
-                        if let Some(first) = selected {
-                            if conflicting.is_empty() {
-                                conflicting.push(first);
-                            }
-                            conflicting.push(id);
-                        } else {
-                            selected = Some(id);
-                        }
-                    }
-                    newest = false;
-                }
-                if !conflicting.is_empty() {
-                    return Ok(CompactSelection::Ambiguous(conflicting));
-                }
-                match selected {
-                    Some(id) => Ok(session_row(tx, id)
-                        .await?
-                        .map_or(CompactSelection::Miss, |row| {
-                            CompactSelection::Candidate(Box::new(row))
-                        })),
-                    None => Ok(CompactSelection::Miss),
-                }
+                compact_selection_in(tx, machine, project, source, context).await
             })
             .await
             .map_err(DomainError::internal)
     }
 }
 
-fn matches_process(stored: Option<&Value>, context: &Map<String, Value>) -> bool {
+pub(super) async fn compact_selection_in(
+    tx: &Transaction<'_>,
+    machine: Uuid,
+    project: Uuid,
+    source: &str,
+    context: &Map<String, Value>,
+) -> Result<CompactSelection, TransactionError> {
+    let rows = tx
+        .query(
+            "SELECT s.id, s.status, s.terminal_context,
+                                sv.variables ->> 'handoff_source' AS compact_marker
+                         FROM sessions s LEFT JOIN session_variables sv ON sv.session_id = s.id
+                         WHERE s.machine_id = $1 AND s.project_id = $2 AND s.source = $3
+                           AND s.session_type = 'terminal'
+                         ORDER BY s.created_at DESC, s.id DESC LIMIT $4",
+            &[
+                &machine,
+                &project,
+                &source,
+                &MAX_COMPACT_CONTINUATION_CANDIDATES,
+            ],
+        )
+        .await?;
+    let mut newest = true;
+    let mut selected: Option<Uuid> = None;
+    let mut conflicting = Vec::new();
+    for row in &rows {
+        let stored: Option<Value> = row.try_get("terminal_context")?;
+        if !matches_process(stored.as_ref(), context) {
+            continue;
+        }
+        let status: Option<&str> = row.try_get("status")?;
+        let marker: Option<&str> = row.try_get("compact_marker")?;
+        // An expired mark is usable only until this CLI moves to a newer session.
+        if status == Some("awaiting_handoff")
+            || (newest && status == Some("expired") && marker == Some("compact"))
+        {
+            let id = row.try_get("id")?;
+            if let Some(first) = selected {
+                if conflicting.is_empty() {
+                    conflicting.push(first);
+                }
+                conflicting.push(id);
+            } else {
+                selected = Some(id);
+            }
+        }
+        newest = false;
+    }
+    if !conflicting.is_empty() {
+        return Ok(CompactSelection::Ambiguous(conflicting));
+    }
+    match selected {
+        Some(id) => Ok(session_row(tx, id)
+            .await?
+            .map_or(CompactSelection::Miss, |row| {
+                CompactSelection::Candidate(Box::new(row))
+            })),
+        None => Ok(CompactSelection::Miss),
+    }
+}
+
+pub(super) fn matches_process(stored: Option<&Value>, context: &Map<String, Value>) -> bool {
     terminal_context(stored)
         .and_then(|stored| match stored {
             Value::Object(stored) => Some(stored),
