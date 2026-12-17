@@ -14,7 +14,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Response, StatusCode};
-use gobby_core::admission::py_strip;
+use gobby_core::admission::{self, Admission, Caller, py_strip};
 use gobby_core::family::FramePublisher;
 use gobby_core::session_ref::py_isdigit;
 use serde_json::{Map, Value, json};
@@ -35,6 +35,7 @@ use crate::write::comments::{
 use crate::write::create::{NewTask, create_task};
 use crate::write::crud::{DeleteMode, WriteWithCloseError, delete_task_with_close};
 use crate::write::dependencies::{DependencyType, add_dependency, remove_dependency};
+use crate::write::labels::LabelActor;
 use crate::write::update::{TaskPatch, UpdateCheck, update_checked_with_close, validated};
 
 /// The `detail` of a route's own `except Exception` (`tasks.py:330-332,415-417`).
@@ -199,7 +200,9 @@ const UPDATE_FIELDS: [&str; 10] = [
 
 /// `PATCH /api/tasks/{id}` (`tasks.py:345-392`). The body binds first (400), then the task
 /// resolves (404), then extras are refused (400). A body that sets no field answers the task
-/// unchanged and publishes nothing. Labels are refused until the labels pair. The update is
+/// unchanged and publishes nothing. Labels replace the task's, null clearing them, under
+/// storage's security-review removal rule only, judged inside the update's transaction before
+/// any field is written; a refusal is the route's 400 and publishes nothing. The update is
 /// committed before its `task_updated` frame is published; a failure after the commit keeps
 /// the update, answers the route's 500 and publishes nothing. With no bound evaluator the
 /// route refuses before any read or write, as delete does.
@@ -217,13 +220,12 @@ pub(super) async fn update(
         let set = UPDATE_FIELDS
             .iter()
             .any(|field| body.fields.contains_key(*field));
-        let labels = body.fields.contains_key("labels");
         let title = body.string("title", true);
         let description = body.string("description", true);
         let priority = body.nullable_int("priority");
         let task_type = body.nullable_task_type();
-        // Bound only for its validation error: a present `labels` is refused below.
-        let _ = body.strings("labels");
+        // A null list stores none (`_updates.py:150-151`).
+        let labels = body.strings("labels").map(Option::unwrap_or_default);
         let parent_task_id = body.string("parent_task_id", true);
         let category = body.string("category", true);
         let validation_criteria = body.string("validation_criteria", true);
@@ -237,12 +239,6 @@ pub(super) async fn update(
             return Err(Failure::value_error(
                 StatusCode::BAD_REQUEST,
                 format!("Unsupported task field(s): {}.", extras.join(", ")),
-            ));
-        }
-        if labels {
-            return Err(Failure::value_error(
-                StatusCode::BAD_REQUEST,
-                "PATCH /api/tasks/{id} cannot change labels yet.".into(),
             ));
         }
         if !set {
@@ -260,6 +256,7 @@ pub(super) async fn update(
             task_type,
             implementation_domain,
             affected_files,
+            labels,
             ..TaskPatch::default()
         };
         // A null title fails storage's NOT NULL after its field checks, which Python answers
@@ -273,6 +270,7 @@ pub(super) async fn update(
         // A confined caller reaches a new parent only in its own project (ruling 50).
         let check = UpdateCheck {
             confined_project: confined(&parts)?.map(str::to_owned),
+            label_actor: Some(label_actor(&parts)),
             ..UpdateCheck::default()
         };
         let store = pool.as_ref().ok_or(Failure::Unavailable)?;
@@ -282,6 +280,10 @@ pub(super) async fn update(
             .map_err(|error| match error {
                 WriteWithCloseError::Write(WriteError::Invalid(message)) => {
                     Failure::value_error(StatusCode::BAD_REQUEST, message)
+                }
+                // The route's `except ValueError` (`tasks.py:383-385`); nothing was written.
+                WriteWithCloseError::Write(refused @ WriteError::Label(_)) => {
+                    Failure::value_error(StatusCode::BAD_REQUEST, refused.to_string())
                 }
                 WriteWithCloseError::Write(missing @ WriteError::NotFound(_)) => {
                     Failure::value_error(StatusCode::NOT_FOUND, missing.to_string())
@@ -309,6 +311,20 @@ pub(super) async fn update(
         Ok(task)
     };
     answer(write.await)
+}
+
+/// Who storage's security-review removal rule judges for PATCH. Python's route runs storage
+/// under `operator_label_changes` when the request has no principal, which every caller
+/// admitted to the route is (`tasks.py:373-381`). A managed agent's bearer is no route of the
+/// family's capability matrix, so it never reaches PATCH; if it did, it would be judged as a
+/// call with no session and refused.
+fn label_actor(parts: &Parts) -> LabelActor {
+    match admission::of(parts) {
+        Admission::Admitted(
+            Caller::Agent(_) | Caller::AgentRenewal(_) | Caller::RuntimeGrant(_),
+        ) => LabelActor::Session(None),
+        _ => LabelActor::Operator,
+    }
 }
 
 /// `cascade: bool = Query(False)`, parsed as pydantic parses a query boolean.
