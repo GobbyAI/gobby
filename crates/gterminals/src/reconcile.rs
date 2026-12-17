@@ -42,6 +42,19 @@ pub enum Observation<'a> {
     Refused,
 }
 
+/// Match a post-reconciliation inventory to durable rows for occupancy recovery.
+/// The caller must authenticate the observation and fence the startup lease.
+pub fn match_reconciled_inventory<'a>(
+    _machine: Uuid,
+    _epochs: &crate::host::EpochSnapshot,
+    _observation: Observation<'_>,
+    _rows: &'a [Terminal],
+) -> Result<Vec<&'a Terminal>, ReconcileError> {
+    Err(ReconcileError::Inventory(
+        "reconciled inventory unavailable".into(),
+    ))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessStatus {
     Alive,
