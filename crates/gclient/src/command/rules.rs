@@ -5,7 +5,7 @@ use std::path::Path;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 
-use super::operator::{OperatorClient, OperatorOutput};
+use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
 use super::CommandError;
 
 #[cfg(test)]
@@ -46,6 +46,20 @@ const SHOW_HELP: &str = "Usage: gobby rules show [OPTIONS] NAME
 
 Options:
   --json  Output as JSON
+  --help  Show this message and exit.
+";
+const ENABLE_HELP: &str = "Usage: gobby rules enable [OPTIONS] NAME
+
+  Enable a rule.
+
+Options:
+  --help  Show this message and exit.
+";
+const DISABLE_HELP: &str = "Usage: gobby rules disable [OPTIONS] NAME
+
+  Disable a rule.
+
+Options:
   --help  Show this message and exit.
 ";
 const SUMMARY: &[&str] = &[
@@ -91,6 +105,16 @@ const SHOW: Verb = Verb {
     switches: &["--json"],
     takes_name: true,
 };
+const ENABLE: Verb = Verb {
+    help: ENABLE_HELP,
+    values: &[],
+    switches: &[],
+    takes_name: true,
+};
+const DISABLE: Verb = Verb {
+    help: DISABLE_HELP,
+    ..ENABLE
+};
 
 #[derive(Default)]
 struct Words {
@@ -114,6 +138,14 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
         },
         "show" => match SHOW.parse(arguments) {
             Ok(words) => show(&words, cwd, client).await,
+            Err(output) => Ok(output),
+        },
+        "enable" => match ENABLE.parse(arguments) {
+            Ok(words) => toggle(&words.name, true, cwd, client).await,
+            Err(output) => Ok(output),
+        },
+        "disable" => match DISABLE.parse(arguments) {
+            Ok(words) => toggle(&words.name, false, cwd, client).await,
             Err(output) => Ok(output),
         },
         option if option.starts_with('-') => Ok(misused(HELP, &no_such_option(option))),
@@ -272,10 +304,7 @@ async fn show(
         )
         .await?;
     if reply.status == StatusCode::NOT_FOUND {
-        return Err(CommandError {
-            code: 1,
-            message: format!("Rule not found: {}", words.name),
-        });
+        return Err(not_found(&words.name));
     }
     let mut body = reply.into_json()?;
     // Python's storage hands every stored object on with sorted keys.
@@ -316,6 +345,54 @@ async fn show(
     Ok(printed(stdout))
 }
 
+async fn toggle(
+    name: &str,
+    enabled: bool,
+    cwd: &Path,
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
+    let project = client.resolve_project(cwd, None).await?;
+    let query: Vec<(&str, &str)> = project
+        .iter()
+        .map(|project| ("project_id", project.as_str()))
+        .collect();
+    let reply = client
+        .request(
+            Method::PUT,
+            &["api", "rules", name, "toggle"],
+            &query,
+            None,
+            Some(&json!({"enabled": enabled})),
+        )
+        .await?;
+    match reply.status {
+        StatusCode::OK => {
+            let done = if enabled { "Enabled" } else { "Disabled" };
+            let name = escape_terminal_text(name);
+            Ok(printed(format!("{done} rule: {name}\n")))
+        }
+        StatusCode::NOT_FOUND => Err(not_found(name)),
+        status => {
+            let mut message = format!("Error toggling rule: HTTP {}", status.as_u16());
+            let body = reply.body.unwrap_or_default();
+            let reason = filled(&body["detail"])
+                .or_else(|| filled(&body["error"]))
+                .unwrap_or(reply.text);
+            if !reason.is_empty() {
+                message.push_str(&format!(": {}", escape_terminal_text(&reason)));
+            }
+            Err(CommandError { code: 1, message })
+        }
+    }
+}
+
+fn not_found(name: &str) -> CommandError {
+    CommandError {
+        code: 1,
+        message: format!("Rule not found: {}", escape_terminal_text(name)),
+    }
+}
+
 fn pick(rule: &Value, fields: &[&str]) -> Value {
     fields
         .iter()
@@ -323,14 +400,14 @@ fn pick(rule: &Value, fields: &[&str]) -> Value {
         .collect()
 }
 
-/// A stored value as Python's `str` prints it.
+/// A stored value as Python's `str` prints it, escaped for the terminal.
 fn text(value: &Value) -> String {
     match value {
         Value::Null => "None".into(),
         Value::Bool(true) => "True".into(),
         Value::Bool(false) => "False".into(),
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
+        Value::String(text) => escape_terminal_text(text).into_owned(),
+        other => escape_terminal_text(&other.to_string()).into_owned(),
     }
 }
 
@@ -373,6 +450,7 @@ fn misused(help: &str, message: &str) -> OperatorOutput {
         .split(" [OPTIONS]")
         .next()
         .unwrap_or_default();
+    let message = escape_terminal_text(message);
     refused(format!(
         "{usage}\nTry '{command} --help' for help.\n\nError: {message}\n"
     ))

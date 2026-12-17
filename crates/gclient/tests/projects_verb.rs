@@ -1,4 +1,8 @@
+use std::path::Path;
+use std::time::Duration;
+
 use serde_json::{json, Value};
+use tempfile::TempDir;
 
 use super::cli_golden::CliGolden;
 use super::{projects, OperatorClient, OperatorOutput};
@@ -7,6 +11,10 @@ use crate::mock_daemon::MockDaemon;
 const PROJECT: &str = "c5b00000-0000-4000-8000-000000000001";
 const CREATED: &str = "2026-01-01T00:00:00+00:00";
 const ROOT: &str = "/synthetic/checkout";
+const MACHINE: &str = "21000000-0000-4000-8000-000000000002";
+const OTHER: &str = "c5b00000-0000-4000-8000-000000000002";
+/// The working directory and Gobby home of a verb that reads neither.
+const UNUSED: &str = "/synthetic/unused";
 
 /// A row as the native list serves it, with the fields the CLI does not print.
 fn row(id: &str, name: &str, root: Option<&str>) -> Value {
@@ -27,7 +35,7 @@ async fn run(arguments: &[String], rows: Option<Value>) -> OperatorOutput {
         daemon.enqueue("GET", "/api/projects", 200, rows);
     }
     let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
-    let output = projects::run(arguments, &client).await;
+    let output = projects::run(arguments, Path::new(UNUSED), Path::new(UNUSED), &client).await;
     let requests = daemon.requests();
     assert_eq!(requests.len(), expected, "requests sent");
     for request in requests {
@@ -201,7 +209,7 @@ async fn run_write(arguments: &[String], name: &str, write: Option<Write>) -> Op
         daemon.enqueue(write.method, &target, write.status, write.reply.clone());
     }
     let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
-    let output = projects::run(arguments, &client).await;
+    let output = projects::run(arguments, Path::new(UNUSED), Path::new(UNUSED), &client).await;
     let requests = daemon.requests();
     assert_eq!(
         requests.len(),
@@ -345,13 +353,347 @@ async fn write_usage_errors_match_python_without_a_request() {
             "Option '--json' does not take a value.",
         ),
     ] {
-        let output = run(&words(arguments), None).await;
-        assert_eq!(output.exit, 2, "{arguments:?}");
-        assert_eq!(output.stdout, "", "{arguments:?}");
+        assert_usage_error(arguments, usage, message).await;
+    }
+}
+
+async fn assert_usage_error(arguments: &[&str], usage: &str, message: &str) {
+    let output = run(&words(arguments), None).await;
+    assert_eq!(output.exit, 2, "{arguments:?}");
+    assert_eq!(output.stdout, "", "{arguments:?}");
+    assert_eq!(
+        output.stderr,
+        format!("{usage}Error: {message}\n"),
+        "{arguments:?}"
+    );
+}
+
+/// A checkout marked as `PROJECT`, and the Gobby home of this machine.
+struct Place {
+    cwd: TempDir,
+    home: TempDir,
+}
+
+impl Place {
+    fn new() -> Self {
+        let cwd = tempfile::tempdir().expect("isolated checkout");
+        let dot = cwd.path().join(".gobby");
+        std::fs::create_dir(&dot).expect("project marker directory");
+        std::fs::write(dot.join("project.json"), json!({"id": PROJECT}).to_string())
+            .expect("project marker");
+        let home = tempfile::tempdir().expect("isolated Gobby home");
+        std::fs::write(home.path().join("machine_id"), MACHINE).expect("machine ID");
+        Self { cwd, home }
+    }
+
+    fn root(&self) -> &str {
+        self.cwd.path().to_str().expect("UTF-8 checkout")
+    }
+}
+
+fn deleted_row(id: &str, name: &str) -> Value {
+    let mut row = row(id, name, None);
+    row["deleted_at"] = json!(CREATED);
+    row
+}
+
+fn post(body: Option<Value>, status: u16, reply: Value) -> Option<Write> {
+    Some(Write {
+        method: "POST",
+        body,
+        status,
+        reply,
+    })
+}
+
+/// Run purge or rebind against `rows`, expecting `write` at that verb's route for `PROJECT`.
+async fn run_retained(
+    arguments: &[String],
+    place: &Place,
+    rows: Value,
+    write: Option<Write>,
+) -> OperatorOutput {
+    let target = match arguments[0].as_str() {
+        "purge" => format!("/api/projects/{PROJECT}/purge"),
+        _ => format!("/api/projects/{PROJECT}/checkouts/{MACHINE}/rebind"),
+    };
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue("GET", "/api/projects?include_deleted=true", 200, rows);
+    if let Some(write) = &write {
+        daemon.enqueue(write.method, &target, write.status, write.reply.clone());
+    }
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let output = projects::run(arguments, place.cwd.path(), place.home.path(), &client).await;
+    let requests = daemon.requests();
+    assert_eq!(
+        requests.len(),
+        1 + usize::from(write.is_some()),
+        "requests sent by {arguments:?}"
+    );
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, "/api/projects?include_deleted=true");
+    if let Some(write) = write {
+        assert_eq!(requests[1].method, write.method);
+        assert_eq!(requests[1].target, target);
         assert_eq!(
-            output.stderr,
-            format!("{usage}Error: {message}\n"),
-            "{arguments:?}"
+            requests[1].authorization.as_deref(),
+            Some("Bearer operator")
         );
+        assert_eq!(requests[1].body, write.body);
+    }
+    output
+}
+
+fn assert_refused(output: &OperatorOutput, stderr: &str) {
+    assert_eq!(output.exit, 1, "{stderr}");
+    assert_eq!(output.stdout, "", "{stderr}");
+    assert_eq!(output.stderr, stderr);
+}
+
+fn rebound(root: &str) -> Value {
+    json!({"checkout": {"machine_id": MACHINE, "root_path": root}})
+}
+
+#[tokio::test]
+async fn purge_matches_recorded_cli_for_a_deleted_project() {
+    let golden = CliGolden::load("cli_v5b_projects_purge").expect("recorded purge case");
+    let reply = json!({
+        "project_id": PROJECT, "status": "purged", "message": "Project purge completed"
+    });
+    let output = run_retained(
+        &golden.invocation.argv[1..],
+        &Place::new(),
+        json!([deleted_row(PROJECT, "cli-v5b-purge")]),
+        post(None, 200, reply),
+    )
+    .await;
+    golden.assert_output(
+        output.exit,
+        &output.stdout.replace(PROJECT, "@uuid:1@"),
+        &output.stderr,
+    );
+}
+
+#[tokio::test]
+async fn purge_and_rebind_refusals_match_recorded_cli_without_a_write() {
+    for case_name in [
+        "cli_v5b_projects_purge_confirmation_mismatch",
+        "cli_v5b_projects_rebind_unknown_project",
+    ] {
+        let golden = CliGolden::load(case_name).expect("recorded projects case");
+        let output = run_retained(
+            &golden.invocation.argv[1..],
+            &Place::new(),
+            json!([row(PROJECT, "cli-v5b-project", None)]),
+            None,
+        )
+        .await;
+        golden.assert_output(output.exit, &output.stdout, &output.stderr);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_purge_reports_the_daemon_and_no_success() {
+    let protected = json!({"detail": {
+        "project_id": PROJECT, "status": "protected", "message": "Project 'gobby' is protected"
+    }});
+    let unavailable = json!({"detail": "Project purge service is unavailable"});
+    for (status, reply, stderr) in [
+        (
+            403,
+            protected,
+            "Purge failed: Project 'gobby' is protected\n",
+        ),
+        (
+            503,
+            unavailable,
+            "Purge failed: Project purge service is unavailable\n",
+        ),
+    ] {
+        let output = run_retained(
+            &words(&["purge", PROJECT, "--confirm", "gobby"]),
+            &Place::new(),
+            json!([row(PROJECT, "gobby", None)]),
+            post(None, status, reply),
+        )
+        .await;
+        assert_refused(&output, stderr);
+    }
+}
+
+/// Purge `PROJECT` against a daemon that answers the purge only after `elapsed`.
+async fn purge_answered_after(elapsed: Duration) -> OperatorOutput {
+    let target = format!("/api/projects/{PROJECT}/purge");
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue(
+        "GET",
+        "/api/projects?include_deleted=true",
+        200,
+        json!([deleted_row(PROJECT, "synthetic-project")]),
+    );
+    let release = daemon.enqueue_held("POST", &target, 200, json!({"status": "purged"}));
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let place = Place::new();
+    let arguments = words(&["purge", PROJECT, "--confirm", "synthetic-project"]);
+    let answer = async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            daemon.wait_for_request(|request| request.method == "POST" && request.target == target),
+        )
+        .await
+        .expect("held purge request reached the mock daemon");
+        // Only the purge is in flight, so only its deadline sees the time pass.
+        tokio::time::pause();
+        tokio::time::advance(elapsed).await;
+        tokio::time::resume();
+        release.notify_one();
+    };
+    let purge = projects::run(&arguments, place.cwd.path(), place.home.path(), &client);
+    let (output, ()) = tokio::join!(purge, answer);
+    output
+}
+
+/// `purge_project` in `src/gobby/cli/projects.py` calls the daemon with `timeout=300.0`.
+#[tokio::test]
+async fn purge_waits_as_long_as_python_for_the_daemon() {
+    let output = purge_answered_after(Duration::from_secs(290)).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, "{\n  \"status\": \"purged\"\n}\n");
+}
+
+#[tokio::test]
+async fn purge_gives_up_after_the_python_deadline() {
+    let output = purge_answered_after(Duration::from_secs(301)).await;
+    assert_eq!(output.exit, 3, "{}", output.stderr);
+    assert_eq!(output.stdout, "");
+    assert!(
+        output.stderr.contains("daemon request timed out"),
+        "{}",
+        output.stderr
+    );
+}
+
+#[tokio::test]
+async fn purge_refuses_a_name_that_several_projects_have_held() {
+    for other in [deleted_row(OTHER, "twin"), row(OTHER, "twin", None)] {
+        let output = run_retained(
+            &words(&["purge", "twin", "--confirm", "twin"]),
+            &Place::new(),
+            json!([deleted_row(PROJECT, "twin"), other]),
+            None,
+        )
+        .await;
+        assert_refused(&output, "ambiguous project name 'twin'; use a UUID\n");
+    }
+}
+
+#[tokio::test]
+async fn rebind_matches_recorded_cli() {
+    let golden = CliGolden::load("cli_v5b_projects_rebind").expect("recorded rebind case");
+    let place = Place::new();
+    let output = run_retained(
+        &golden.invocation.argv[1..],
+        &place,
+        json!([row(PROJECT, "cli-v5b-plan-project", None)]),
+        post(Some(json!({"root_path": place.root()})), 200, rebound(ROOT)),
+    )
+    .await;
+    golden.assert_output(
+        output.exit,
+        &output
+            .stdout
+            .replace(ROOT, "@root:cwd@")
+            .replace(PROJECT, "@uuid:1@"),
+        &output.stderr,
+    );
+}
+
+#[tokio::test]
+async fn rebind_prefers_the_live_project_then_the_one_the_marker_names() {
+    let twins = [
+        json!([deleted_row(OTHER, "twin"), row(PROJECT, "twin", None)]),
+        json!([deleted_row(OTHER, "twin"), deleted_row(PROJECT, "twin")]),
+    ];
+    for rows in twins {
+        let place = Place::new();
+        let body = json!({"root_path": place.root()});
+        let output = run_retained(
+            &words(&["rebind", "twin"]),
+            &place,
+            rows,
+            post(Some(body), 200, rebound(ROOT)),
+        )
+        .await;
+        assert_eq!(output.exit, 0, "{}", output.stderr);
+        assert!(output
+            .stdout
+            .starts_with(&format!("Rebound twin ({PROJECT}) to {ROOT}\n")));
+    }
+    let output = run_retained(
+        &words(&["rebind", "twin", "/synthetic/unmarked"]),
+        &Place::new(),
+        json!([deleted_row(OTHER, "twin"), deleted_row(PROJECT, "twin")]),
+        None,
+    )
+    .await;
+    assert_refused(
+        &output,
+        "ambiguous project name 'twin'; use a UUID or a PATH whose marker selects one\n",
+    );
+}
+
+#[tokio::test]
+async fn rebind_normalizes_an_absolute_path_and_leaves_the_rest_to_the_daemon() {
+    for (path, sent) in [
+        ("/synthetic/other/../checkout/", ROOT),
+        ("checkout/../other", "checkout/../other"),
+        ("~/checkout", "~/checkout"),
+    ] {
+        let message = format!("synthetic refusal of {sent}");
+        let refusal = json!({"detail": {
+            "error": "InvalidCheckoutRootError", "message": message
+        }});
+        let output = run_retained(
+            &words(&["rebind", PROJECT, path]),
+            &Place::new(),
+            json!([deleted_row(PROJECT, "synthetic-project")]),
+            post(Some(json!({"root_path": sent})), 400, refusal),
+        )
+        .await;
+        assert_refused(&output, &format!("{message}\n"));
+    }
+}
+
+#[tokio::test]
+async fn rebind_without_a_machine_id_sends_no_write() {
+    let place = Place::new();
+    std::fs::remove_file(place.home.path().join("machine_id")).expect("remove machine ID");
+    let output = run_retained(
+        &words(&["rebind", PROJECT]),
+        &place,
+        json!([row(PROJECT, "synthetic-project", None)]),
+        None,
+    )
+    .await;
+    assert_refused(&output, "Local machine ID is unavailable\n");
+}
+
+#[tokio::test]
+async fn purge_and_rebind_usage_errors_match_python_without_a_request() {
+    const PURGE: &str = "Usage: gobby projects purge [OPTIONS] PROJECT_REF\n\
+                         Try 'gobby projects purge --help' for help.\n\n";
+    const REBIND: &str = "Usage: gobby projects rebind [OPTIONS] PROJECT_REF [PATH]\n\
+                          Try 'gobby projects rebind --help' for help.\n\n";
+    for (arguments, usage, message) in [
+        (&["purge"][..], PURGE, "Missing argument 'PROJECT_REF'."),
+        (&["purge", "a"], PURGE, "Missing option '--confirm'."),
+        (&["rebind"], REBIND, "Missing argument 'PROJECT_REF'."),
+        (
+            &["rebind", "a", "b", "c"],
+            REBIND,
+            "Got unexpected extra argument (c)",
+        ),
+    ] {
+        assert_usage_error(arguments, usage, message).await;
     }
 }

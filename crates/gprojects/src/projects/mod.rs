@@ -287,16 +287,25 @@ fn this_machine(services: &ProjectServices) -> CheckoutMachine {
 }
 
 /// The inventory of the machine the query names, or of this one. Another machine lists only the
-/// projects it has a checkout of.
+/// projects it has a checkout of. Only `include_deleted=true` adds the deleted projects.
 async fn list(
     services: &ProjectServices,
     pool: &std::sync::Arc<Pool>,
     parts: &Parts,
 ) -> Result<Value, Box<Response<Body>>> {
-    let requested = query_pairs(parts.uri.query().unwrap_or_default())
-        .into_iter()
-        .rfind(|(name, _)| name == "machine_id")
-        .map(|(_, value)| value);
+    let query = query_pairs(parts.uri.query().unwrap_or_default());
+    let last = |key: &str| {
+        query
+            .iter()
+            .rfind(|(name, _)| name == key)
+            .map(|(_, value)| value.to_string())
+    };
+    let requested = last("machine_id");
+    let selection = if last("include_deleted").as_deref() == Some("true") {
+        Selection::LiveAndDeleted
+    } else {
+        Selection::Live
+    };
     let local = services.hub_machine_id();
     require_owned(pool, parts, requested.as_deref(), local).await?;
     let machine = match requested.as_deref() {
@@ -306,7 +315,7 @@ async fn list(
         },
         _ => this_machine(services),
     };
-    inventory(pool, parts, Selection::Live, machine, Times::Offset).await
+    inventory(pool, parts, selection, machine, Times::Offset).await
 }
 
 /// The selected projects the caller may read. No file is opened for a project the guard dropped,

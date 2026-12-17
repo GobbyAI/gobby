@@ -8,6 +8,7 @@ pub mod agent;
 pub mod compact_continuation;
 pub mod compaction;
 pub mod composer;
+pub mod continuation_delivery;
 pub mod droid_compact_start;
 pub mod observation;
 pub mod session_end;

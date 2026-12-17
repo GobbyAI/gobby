@@ -1190,3 +1190,195 @@ async fn observe_daemon_back_after_fence(hold_wins: bool) -> Result<Option<Messa
     }
     Ok(row_after_fence)
 }
+
+async fn register_mailbox_reply(fixture: &Fixture, reply: &Message) -> Result<(String, Uuid)> {
+    use crate::coordination_wait::{CoordinationWaits, WaitCondition, WaitRequest};
+
+    let machine = fixture
+        .client
+        .query_one(
+            "SELECT machine_id FROM sessions WHERE id = $1",
+            &[&reply.to_session],
+        )
+        .await?
+        .try_get(0)?;
+    let wait = CoordinationWaits(&fixture.pool)
+        .register(WaitRequest {
+            waiter: reply.to_session,
+            owner: reply.from_session,
+            condition: WaitCondition::Reply,
+            timeout_seconds: 600.0,
+        })
+        .await?;
+    Ok((wait.id, machine))
+}
+
+#[tokio::test]
+async fn coordination_completion_persists_python_reply_payload() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let reply = fixture.message().await?;
+    let (wait_id, machine) = register_mailbox_reply(&fixture, &reply).await?;
+    fixture
+        .client
+        .execute(
+            "UPDATE coordination_waits SET expires_at = '2040-01-02T03:04:05.123400+00:00'
+             WHERE id = $1",
+            &[&wait_id],
+        )
+        .await?;
+    fixture
+        .pool
+        .transaction(None, async |tx| insert_in(tx, &reply).await)
+        .await?;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+
+    let id = mailbox
+        .write_coordination_completion(&wait_id, reply.to_session, machine)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("terminal reply produced no durable completion"))?;
+    let row = mailbox.get(id).await?.unwrap();
+    let content = format!("Coordination wait {wait_id}: replied");
+    assert_eq!(row.from_session, reply.to_session);
+    assert_eq!(row.to_session, reply.to_session);
+    assert_eq!(row.content, content);
+    assert_eq!(row.message_type, "completion_notification");
+    assert_eq!(row.priority, "normal");
+    assert_eq!(row.delivered_at, None);
+    assert_eq!(
+        row.metadata,
+        Some(json!({
+            "success": true,
+            "wait_id": wait_id,
+            "owner_session_id": reply.from_session,
+            "outcome": "replied",
+            "completed": true,
+            "notification_registered": false,
+            "expires_at": "2040-01-02T03:04:05.123400+00:00",
+            "matched_status": null,
+            "message_id": reply.id,
+            "completion_id": wait_id,
+            "completion_message": content,
+        }))
+    );
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn coordination_completion_refuses_wrong_binding_and_waiting_row() -> Result<()> {
+    use crate::coordination_wait::CoordinationWaits;
+
+    let fixture = Fixture::open().await?;
+    let reply = fixture.message().await?;
+    let (wait_id, machine) = register_mailbox_reply(&fixture, &reply).await?;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(pool.clone(), wake);
+
+    assert_eq!(
+        mailbox
+            .write_coordination_completion(&wait_id, reply.to_session, machine)
+            .await?,
+        None
+    );
+    CoordinationWaits(&pool)
+        .cancel(&wait_id, reply.to_session)
+        .await?;
+    for (id, recipient, machine) in [
+        (wait_id.as_str(), reply.from_session, machine),
+        (wait_id.as_str(), reply.to_session, Uuid::new_v4()),
+        ("missing-wait", reply.to_session, machine),
+    ] {
+        assert_eq!(
+            mailbox
+                .write_coordination_completion(id, recipient, machine)
+                .await?,
+            None
+        );
+    }
+    assert_eq!(mailbox.pending_count(reply.to_session).await?, 0);
+    assert_eq!(mailbox.pending_count(reply.from_session).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn coordination_completion_reuses_read_notice_before_wait_acknowledgment() -> Result<()> {
+    use crate::coordination_wait::CoordinationWaits;
+
+    let fixture = Fixture::open().await?;
+    let reply = fixture.message().await?;
+    let (wait_id, machine) = register_mailbox_reply(&fixture, &reply).await?;
+    let waiter = reply.to_session;
+    let pool = Arc::new(fixture.pool);
+    let waits = CoordinationWaits(&pool);
+    waits.cancel(&wait_id, waiter).await?;
+    let mut unrelated = reply.clone();
+    unrelated.from_session = waiter;
+    unrelated.message_type = "completion_notification".into();
+    unrelated.content = format!("Coordination wait {wait_id}: cancelled");
+    unrelated.metadata = Some(json!({"completion_id": wait_id}));
+    unrelated.delivered_at = Some(Utc::now());
+    pool.transaction(None, async |tx| insert_in(tx, &unrelated).await)
+        .await?;
+
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let first = Mailbox::new(pool.clone(), wake.clone());
+    let id = first
+        .write_coordination_completion(&wait_id, waiter, machine)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no durable completion before acknowledgment"))?;
+    assert_ne!(id, unrelated.id);
+
+    drop(first);
+    assert!(
+        pool.transaction(None, async |tx| super::close_delivery_in(tx, id).await)
+            .await?
+    );
+    assert!(waits.pending_ids(machine).await?.contains(&wait_id));
+
+    let restarted = Mailbox::new(pool.clone(), wake);
+    assert_eq!(
+        restarted
+            .write_coordination_completion(&wait_id, waiter, machine)
+            .await?,
+        Some(id)
+    );
+    assert_eq!(restarted.pending_count(waiter).await?, 0);
+    assert!(waits.mark_delivered(&wait_id, machine).await?);
+    assert_eq!(
+        restarted
+            .write_coordination_completion(&wait_id, waiter, machine)
+            .await?,
+        None
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn coordination_completion_concurrent_writers_share_one_row() -> Result<()> {
+    use crate::coordination_wait::CoordinationWaits;
+
+    let fixture = Fixture::open().await?;
+    let reply = fixture.message().await?;
+    let (wait_id, machine) = register_mailbox_reply(&fixture, &reply).await?;
+    let waiter = reply.to_session;
+    let pool = Arc::new(fixture.pool);
+    CoordinationWaits(&pool).cancel(&wait_id, waiter).await?;
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let first = Mailbox::new(pool.clone(), wake.clone());
+    let second = Mailbox::new(pool, wake);
+
+    let (left, right) = tokio::try_join!(
+        first.write_coordination_completion(&wait_id, waiter, machine),
+        second.write_coordination_completion(&wait_id, waiter, machine),
+    )?;
+    let id =
+        left.ok_or_else(|| anyhow::anyhow!("concurrent delivery produced no durable completion"))?;
+    assert_eq!(right, Some(id));
+    let pending = first.pending(waiter).await?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, id);
+    Ok(())
+}

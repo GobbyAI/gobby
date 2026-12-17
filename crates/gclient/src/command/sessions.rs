@@ -1,6 +1,6 @@
 //! Dormant operator entry point for session commands.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -294,29 +294,15 @@ async fn resolve_list_project(
 }
 
 async fn render_list(rows: &[Value], client: &OperatorClient) -> Result<String, CommandError> {
-    let roster = client
+    let mut roster = client
         .request(Method::GET, ATTENTION_PATH, &[], None, None)
         .await?
         .into_json()?;
-    let entries = roster["entries"]
-        .as_array()
+    let reasons = roster
+        .get_mut("blocked_reasons_by_session")
         .ok_or_else(|| CommandError::connection("invalid attention roster response"))?;
-    let mut attention: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for entry in entries {
-        if entry["attention"]["state"] != "blocked" {
-            continue;
-        }
-        if let (Some(session), Some(blocked)) =
-            (entry["session_id"].as_str(), entry["attention"].as_object())
-        {
-            let reason = blocked
-                .get("reason")
-                .and_then(Value::as_str)
-                .filter(|reason| !reason.is_empty())
-                .unwrap_or("Attention required");
-            attention.entry(session).or_default().insert(reason);
-        }
-    }
+    let attention: BTreeMap<String, Vec<String>> = serde_json::from_value(reasons.take())
+        .map_err(|_| CommandError::connection("invalid attention roster response"))?;
     let mut output = format!("Found {} sessions:\n\n", rows.len());
     for row in rows {
         let id = field(row, "id")?;

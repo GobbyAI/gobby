@@ -197,7 +197,8 @@ fn production_families_with_broker(
 }
 
 /// The Sessions terminal owner over the served home, announcing through the served terminal
-/// handle and `broker` when both exist.
+/// handle and `broker` when both exist, and cleared labels through the served workspace
+/// reader, which exists only when both workspace routes are Native.
 #[cfg(unix)]
 fn terminal_owner(
     deps: &ServeDeps<'_>,
@@ -209,6 +210,10 @@ fn terminal_owner(
     let owner = match deps.services.get::<TemplatesHome>() {
         Some(home) => SessionTerminals::for_home(pool, &home.0),
         None => SessionTerminals::new(pool),
+    };
+    let owner = match deps.services.get::<gobby_terminals::WorkspaceRead>() {
+        Some(workspaces) => owner.announcing_labels(workspaces),
+        None => owner,
     };
     match (
         deps.services.get::<gobby_terminals::ws::TerminalHandle>(),

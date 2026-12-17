@@ -13,6 +13,8 @@ use uuid::Uuid;
 
 use super::attachments::{self, AttachmentDraft};
 
+mod coordination;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub id: Uuid,

@@ -6,7 +6,10 @@ use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 
 use super::ReadCommand;
-use super::{parse_read, resolve_project, stdout, CommandError, OperatorClient, OperatorOutput};
+use super::{
+    escape_terminal_text, parse_read, resolve_project, stdout, CommandError, OperatorClient,
+    OperatorOutput,
+};
 
 const COMMAND: &str = "gobby memory graph-counts";
 const USAGE: &str = "Usage: gobby memory graph-counts [OPTIONS]";
@@ -69,6 +72,7 @@ pub(super) async fn run<'a>(
         let detail = reply
             .body
             .map_or_else(|| "non-JSON response".into(), |body| body.to_string());
+        let detail = escape_terminal_text(&detail);
         return Err(failure(format!(
             "Count failed (HTTP {}): {detail}",
             reply.status.as_u16()
@@ -114,10 +118,13 @@ struct GraphCounts {
 
 impl GraphCounts {
     fn render(&self, project: Option<&str>) -> String {
-        let scope = project.map_or_else(|| "all projects".into(), |id| format!("project {id}"));
+        let scope = project.map_or_else(
+            || "all projects".into(),
+            |id| format!("project {}", escape_terminal_text(id)),
+        );
+        let graph = escape_terminal_text(self.graph.as_deref().unwrap_or("gobby_kg"));
         format!(
-            "Knowledge graph counts for {scope}:\n  Graph: {}\n  Nodes: {} total\n    Memory: {}\n    Entity: {}\n    CodeSymbol: {}\n  Relationships: {} total\n    Entity: {}\n    MENTIONED_IN: {}\n    RELATES_TO_CODE: {}\n",
-            self.graph.as_deref().unwrap_or("gobby_kg"),
+            "Knowledge graph counts for {scope}:\n  Graph: {graph}\n  Nodes: {} total\n    Memory: {}\n    Entity: {}\n    CodeSymbol: {}\n  Relationships: {} total\n    Entity: {}\n    MENTIONED_IN: {}\n    RELATES_TO_CODE: {}\n",
             self.total_nodes,
             self.memory_nodes,
             self.entity_nodes,
