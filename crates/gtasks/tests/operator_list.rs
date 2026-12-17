@@ -1,9 +1,17 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use anyhow::Result;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode};
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_tasks::operator_list::{authorize, list, resolve_prefix};
 use gobby_tasks::query::{ListFilters, list_tasks_snapshot};
+use serde_json::{Value, json};
+use tower_service::Service;
 
-use super::support::{CHILD, FOREIGN, PROJECT, ROOT, with_database};
+use super::support::{BLOCKER, CHILD, FOREIGN, PROJECT, ROOT, with_database, with_database_url};
 
 #[test]
 fn operator_reads_require_operator_admission() {
@@ -104,6 +112,49 @@ fn operator_prefix_lookup_counts_all_literal_matches() -> Result<()> {
             assert_eq!(missing.count, 0);
             assert!(missing.matches.is_empty());
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn operator_ready_filters_priority_and_type_before_paging() -> Result<()> {
+    with_database_url(async |client, url| {
+        for (id, priority) in [(CHILD, 2), (BLOCKER, 1)] {
+            client
+                .execute(
+                    "UPDATE tasks SET task_type = 'bug', priority = $1
+                     WHERE id = $2::text::uuid",
+                    &[&priority, &id],
+                )
+                .await?;
+        }
+        let pool = Arc::new(Pool::build(
+            &url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-operator-ready-test".into(),
+                acquire_timeout: Duration::from_secs(2),
+            },
+        )?);
+        let mut router = gobby_tasks::operator_list::router::<()>(pool);
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/operator/tasks/list")
+            .header("x-gobby-project-id", PROJECT)
+            .extension(Admission::Admitted(Caller::BreakGlass))
+            .body(Body::from(
+                json!({"queue": "ready", "priority": 2, "task_type": "bug", "limit": 1})
+                    .to_string(),
+            ))?;
+        std::future::poll_fn(|cx| Service::<Request<Body>>::poll_ready(&mut router, cx)).await?;
+        let response = router.call(request).await?;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await?;
+        let body: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(status, StatusCode::OK, "operator ready reply: {body}");
+        let rows = body["rows"].as_array().expect("ready result rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], CHILD);
         Ok(())
     })
 }

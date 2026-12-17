@@ -15,6 +15,10 @@ const RESOLVE_PATH: &[&str] = &["api", "operator", "tasks", "resolve"];
 #[path = "tasks_listing.rs"]
 mod listing;
 
+#[cfg(test)]
+#[path = "../../tests/tasks_ready_verb.rs"]
+mod ready_tests;
+
 /// Run the dormant tasks group using arguments after `tasks`.
 pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
     run_in_terminal(arguments, cwd, client, None).await
