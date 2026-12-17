@@ -26,6 +26,112 @@ const THIRD: &str = "52000000-0000-4000-8000-000000000013";
 const FOURTH: &str = "52000000-0000-4000-8000-000000000014";
 const TERMINAL: &str = "57000000-0000-4000-8000-000000000001";
 
+#[test]
+fn named_git_lookup_replays_only_a_live_admitted_session() {
+    seeded(
+        &format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+             VALUES ('{FIRST}', 'git-live', '{MACHINE}', 'claude', '{PROJECT}', 'idle'),
+                    ('{SECOND}', 'git-expired', '{MACHINE}', 'claude', '{PROJECT}', 'expired'),
+                    ('{THIRD}', 'git-deleted', '{MACHINE}', 'claude', '{PROJECT}', 'deleted');",
+        ),
+        async |pool| {
+            let machine = MACHINE.parse().unwrap();
+            let project = PassProject::Project(PROJECT.parse().unwrap());
+            let sink = effect_guard();
+            let rows = HookRows::new(&pool, &sink, None, machine);
+            let before = durable_state(&pool).await;
+            let mut event = preparation_event(FIRST);
+            event.source = SessionSource::Git;
+            let hit = read_preparation_selection(
+                &rows,
+                machine,
+                project,
+                &event,
+                Selection::NamedLiveGit,
+            )
+            .await;
+            assert!(
+                matches!(&hit, Ok(SelectedSession::Candidate(row)) if row.row.id == FIRST),
+                "{hit:?}"
+            );
+            for id in [SECOND, THIRD, AWAY_SESSION, "invalid-id"] {
+                event.session_id = id.into();
+                assert_eq!(
+                    read_preparation_selection(
+                        &rows,
+                        machine,
+                        project,
+                        &event,
+                        Selection::NamedLiveGit
+                    )
+                    .await,
+                    Ok(SelectedSession::Miss),
+                    "{id}",
+                );
+            }
+            event.session_id = FIRST.into();
+            assert_eq!(
+                read_preparation_selection(
+                    &rows,
+                    FOREIGN_MACHINE.parse().unwrap(),
+                    project,
+                    &event,
+                    Selection::NamedLiveGit
+                )
+                .await,
+                Ok(SelectedSession::Miss),
+            );
+            assert_eq!(durable_state(&pool).await, before);
+        },
+    );
+}
+
+#[test]
+fn acp_lookup_replays_only_the_typed_parent_in_the_admitted_scope() {
+    seeded(
+        &format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, session_type)
+             VALUES ('{FIRST}', 'acp-shared', '{MACHINE}', 'claude', '{PROJECT}', 'idle', 'web_chat'),
+                    ('{SECOND}', 'acp-shared', '{MACHINE}', 'claude', '{PROJECT}', 'active', 'terminal');",
+        ),
+        async |pool| {
+            let machine = MACHINE.parse().unwrap();
+            let project = PassProject::Project(PROJECT.parse().unwrap());
+            let sink = effect_guard();
+            let rows = HookRows::new(&pool, &sink, None, machine);
+            let before = durable_state(&pool).await;
+            let mut event = preparation_event("acp-shared");
+            let context = json!({"gobby_acp_child": "1"});
+            event.data.insert("terminal_context".into(), context.clone());
+            let hit = read_preparation_selection(
+                &rows, machine, project, &event, Selection::AcpParent,
+            ).await;
+            assert!(matches!(&hit, Ok(SelectedSession::Candidate(row)) if row.row.id == FIRST && row.row.session_type == "web_chat"), "{hit:?}");
+            assert_eq!(
+                read_preparation_selection(&rows, machine, PassProject::Project(AWAY.parse().unwrap()), &event, Selection::AcpParent).await,
+                Ok(SelectedSession::Miss),
+            );
+            assert_eq!(
+                read_preparation_selection(&rows, FOREIGN_MACHINE.parse().unwrap(), project, &event, Selection::AcpParent).await,
+                Ok(SelectedSession::Miss),
+            );
+            event.data.remove("terminal_context");
+            assert_eq!(
+                read_preparation_selection(&rows, machine, project, &event, Selection::AcpParent).await,
+                Ok(SelectedSession::Miss),
+            );
+            event.data.insert("terminal_context".into(), context);
+            event.session_id = "acp-missing".into();
+            assert_eq!(
+                read_preparation_selection(&rows, machine, project, &event, Selection::AcpParent).await,
+                Ok(SelectedSession::Miss),
+            );
+            assert_eq!(durable_state(&pool).await, before);
+        },
+    );
+}
+
 fn effect_guard() -> StatusSink {
     Arc::new(|_| panic!("a selector must not dispatch session effects"))
 }
@@ -215,12 +321,21 @@ fn native_grok_child_requires_the_live_local_terminal_process() {
             let cross_project = read_preparation_selection(
                 &rows, machine, PassProject::Project(AWAY.parse().unwrap()), &event, Selection::NativeGrokChild,
             ).await;
+            event.data.insert("terminal_context".into(), json!({
+                "gobby_terminal_id": FIRST,
+                "parent_pid": 424242,
+                "parent_create_time": 1700000000.25,
+            }));
+            let missing_terminal = read_preparation_selection(
+                &rows, machine, project, &event, Selection::NativeGrokChild,
+            ).await;
             event.data.insert("terminal_context".into(), terminal_context(424242, 1700000001.25));
             let reused_pid = read_preparation_selection(&rows, machine, project, &event, Selection::NativeGrokChild).await;
             assert_eq!(durable_state(&pool).await, before);
             assert_candidate(hit, FIRST);
             assert_eq!(foreign, Ok(SelectedSession::Miss));
             assert_eq!(cross_project, Ok(SelectedSession::Miss));
+            assert_eq!(missing_terminal, Ok(SelectedSession::Miss));
             assert_eq!(reused_pid, Ok(SelectedSession::Miss));
         },
     );

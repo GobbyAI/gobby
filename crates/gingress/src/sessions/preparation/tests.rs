@@ -574,6 +574,87 @@ fn session_preparation_orders_scoped_selection_gates_and_owner_effects() {
 }
 
 #[test]
+fn inherited_grok_hint_with_native_process_proof_wins_before_mapping() {
+    let script = Script {
+        calls: Mutex::default(),
+        reads: Mutex::new([SelectedSession::Miss, found(HUB, false)].into()),
+        alive: false,
+    };
+    let coordinator = SessionCoordinator::default();
+    let preparation = CoordinatedPreparation {
+        coordinator: &coordinator,
+        hub_machine: HUB,
+        owner: &script,
+        terminal: &script,
+        managed: &script,
+        refs: None,
+    };
+    let mut event = event(HookEventType::Stop, SessionSource::Grok);
+    event
+        .metadata
+        .insert("_platform_session_id".into(), json!(SESSION));
+    let result = ready(preparation.prepare(&mut event, EpochScope::Local, None, Instant::now()));
+
+    assert_eq!(
+        script.calls.into_inner().unwrap(),
+        [
+            Call::Select(Selection::PlatformId(SESSION), EpochScope::Local),
+            Call::Select(Selection::NativeGrokChild, EpochScope::Local),
+            Call::Effect(
+                PreparationEffect::EnrichTaskContext,
+                Some(SESSION.into()),
+                EpochScope::Local
+            ),
+        ],
+    );
+    assert_eq!(result, Ok(Some(HookResponse::default())));
+    assert_eq!(
+        event.metadata.get("_native_subagent_binding"),
+        Some(&json!(true))
+    );
+}
+
+#[test]
+fn inherited_grok_hint_without_native_owner_falls_through_to_mapping() {
+    let script = Script {
+        calls: Mutex::default(),
+        reads: Mutex::new(
+            [
+                SelectedSession::Miss,
+                SelectedSession::Miss,
+                SelectedSession::Miss,
+                found(HUB, false),
+            ]
+            .into(),
+        ),
+        alive: false,
+    };
+    let coordinator = SessionCoordinator::default();
+    let preparation = CoordinatedPreparation {
+        coordinator: &coordinator,
+        hub_machine: HUB,
+        owner: &script,
+        terminal: &script,
+        managed: &script,
+        refs: None,
+    };
+    let mut event = event(HookEventType::Stop, SessionSource::Grok);
+    event
+        .metadata
+        .insert("_platform_session_id".into(), json!(SESSION));
+    let result = ready(preparation.prepare(&mut event, EpochScope::Local, None, Instant::now()));
+
+    assert!(script.calls.into_inner().unwrap().starts_with(&[
+        Call::Select(Selection::PlatformId(SESSION), EpochScope::Local),
+        Call::Select(Selection::NativeGrokChild, EpochScope::Local),
+        Call::Select(Selection::ProjectCache(None), EpochScope::Local),
+        Call::Select(Selection::Mapping, EpochScope::Local),
+    ]));
+    assert_eq!(result, Ok(None));
+    assert!(!event.metadata.contains_key("_native_subagent_binding"));
+}
+
+#[test]
 fn transcript_recheck_budget_resets_only_for_verified_local_lifecycle_events() {
     use HookEventType::{SessionEnd, SessionStart};
 
