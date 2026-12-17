@@ -1,0 +1,214 @@
+#[path = "support/cli_golden.rs"]
+mod cli_golden;
+
+use super::mock_daemon::MockDaemon;
+use cli_golden::CliGolden;
+use gobby_client::command::{operator::OperatorClient, sessions};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+const LIST_PATH: &str = "/api/sessions";
+const SHOW_PATH: &str = "/api/mcp/gobby-sessions/tools/get_session";
+const ATTENTION_PATH: &str = "/api/attention/roster";
+const PROJECT: &str = "00000000-0000-0000-0000-000000000e2e";
+const SESSION: &str = "a3110000-0000-4000-8000-000000000001";
+const MACHINE: &str = "eceac6f2-5a13-4b0e-992c-ff7a2d39fcc7";
+const CREATED: &str = "2026-01-01T00:00:00+00:00";
+const ACTIVE: &str = "2026-01-01T01:00:00+00:00";
+const MASKS: [(&str, &str); 5] = [
+    (MACHINE, "@uuid:1@"),
+    (PROJECT, "@uuid:2@"),
+    (SESSION, "@uuid:3@"),
+    (CREATED, "@ts:1@"),
+    (ACTIVE, "@ts:2@"),
+];
+
+fn project_dir() -> TempDir {
+    let cwd = tempfile::tempdir().expect("isolated cwd");
+    let dot = cwd.path().join(".gobby");
+    std::fs::create_dir(&dot).expect("project marker directory");
+    std::fs::write(dot.join("project.json"), json!({"id": PROJECT}).to_string())
+        .expect("project marker");
+    cwd
+}
+
+fn golden(name: &str) -> CliGolden {
+    let case = CliGolden::load(name).expect("recorded sessions command");
+    assert!(case.invocation.cwd.is_none());
+    assert_eq!(case.invocation.stdin.as_deref(), Some(""));
+    assert_eq!(case.invocation.argv[0], "sessions");
+    case
+}
+
+fn session() -> Value {
+    let case = golden("cli_v3_sessions_show_seeded");
+    let fixture = MASKS
+        .iter()
+        .fold(case.response.stdout, |text, (value, mask)| {
+            text.replace(*mask, value)
+        });
+    serde_json::from_str(&fixture).expect("recorded session row")
+}
+
+async fn replay(case: &CliGolden, daemon: &MockDaemon) {
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = sessions::run(&case.invocation.argv[1..], cwd.path(), &client).await;
+    let stdout = MASKS.iter().fold(output.stdout, |text, (value, mask)| {
+        text.replace(*value, mask)
+    });
+    case.assert_output(output.exit, &stdout, &output.stderr);
+}
+
+#[tokio::test]
+async fn list_seeded_matches_recorded_cli() {
+    let case = golden("cli_v3_sessions_list_seeded");
+    let daemon = MockDaemon::start("operator").await;
+    let mut row = session();
+    row["project_name"] = json!("E2E Test Project");
+    row["worktree_id"] = Value::Null;
+    daemon.enqueue(
+        "GET",
+        LIST_PATH,
+        200,
+        json!({"sessions": [row], "count": 1, "next_cursor": null}),
+    );
+    replay(&case, &daemon).await;
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    let target = reqwest::Url::parse(&format!("{}{}", daemon.url(), requests[0].target))
+        .expect("recorded request URL");
+    assert_eq!(target.path(), LIST_PATH);
+    let query: std::collections::BTreeMap<_, _> = target.query_pairs().collect();
+    assert_eq!(query.get("project_id").map(AsRef::as_ref), Some(PROJECT));
+    assert_eq!(query.get("limit").map(AsRef::as_ref), Some("20"));
+}
+
+#[tokio::test]
+async fn list_unknown_option_matches_recorded_cli() {
+    let case = golden("cli_v3_sessions_list_unknown_option");
+    let daemon = MockDaemon::start("operator").await;
+    replay(&case, &daemon).await;
+    assert!(daemon.requests().is_empty(), "usage error sent no request");
+}
+
+async fn show_replay(name: &str, result: Value) {
+    let case = golden(name);
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue(
+        "POST",
+        SHOW_PATH,
+        200,
+        json!({"success": true, "result": result}),
+    );
+    replay(&case, &daemon).await;
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].target, SHOW_PATH);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(
+        requests[0].body,
+        Some(json!({"session_id": case.invocation.argv[2]}))
+    );
+}
+
+#[tokio::test]
+async fn show_seeded_matches_recorded_cli() {
+    let mut row = session();
+    row["found"] = json!(true);
+    show_replay("cli_v3_sessions_show_seeded", row).await;
+}
+
+#[tokio::test]
+async fn show_unknown_matches_recorded_cli() {
+    show_replay(
+        "cli_v3_sessions_show_unknown",
+        json!({"found": false, "error": "Session not found"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn list_text_applies_filters_and_groups_blocked_reasons() {
+    let daemon = MockDaemon::start("operator").await;
+    let mut row = session();
+    row["usage_input_tokens"] = json!(1250);
+    daemon.enqueue(
+        "GET",
+        LIST_PATH,
+        200,
+        json!({"sessions": [row], "count": 1}),
+    );
+    daemon.enqueue(
+        "GET",
+        ATTENTION_PATH,
+        200,
+        json!({"entries": [
+            {"session_id": SESSION, "attention": {"reason": "Waiting"}},
+            {"session_id": SESSION, "attention": {"reason": "Approval"}},
+            {"session_id": SESSION, "attention": {"reason": "Waiting"}},
+            {"session_id": SESSION, "attention": null},
+            {"session_id": "another-session", "attention": {"reason": "Unrelated"}}
+        ]}),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let args = [
+        "list",
+        "-n",
+        "1",
+        "-s",
+        "completed",
+        "--source",
+        "codex",
+        "--machine-id",
+        MACHINE,
+    ]
+    .map(str::to_owned);
+    let output = sessions::run(&args, cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "Found 1 sessions:\n\n✓ E2E Test Project#31 a3110000  {:<12} {:<28} 1.2K\n",
+            "codex", "!2 Approval; Waiting"
+        ),
+    );
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 2);
+    let target = reqwest::Url::parse(&format!("{}{}", daemon.url(), requests[0].target))
+        .expect("recorded request URL");
+    let query: std::collections::BTreeMap<_, _> = target.query_pairs().collect();
+    assert_eq!(query.get("limit").map(AsRef::as_ref), Some("1"));
+    assert_eq!(query.get("status").map(AsRef::as_ref), Some("completed"));
+    assert_eq!(query.get("source").map(AsRef::as_ref), Some("codex"));
+    assert_eq!(query.get("machine_id").map(AsRef::as_ref), Some(MACHINE));
+    assert!(!query.contains_key("project_id"), "no implicit list filter");
+    assert_eq!(requests[1].target, ATTENTION_PATH);
+}
+
+#[tokio::test]
+async fn show_delegates_short_reference_and_renders_text() {
+    let daemon = MockDaemon::start("operator").await;
+    let mut row = session();
+    row["found"] = json!(true);
+    row["git_branch"] = json!("feature/session");
+    daemon.enqueue(
+        "POST",
+        SHOW_PATH,
+        200,
+        json!({"success": true, "result": row}),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = sessions::run(&["show".into(), "#31".into()], cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        format!("Session: {SESSION}\nStatus: completed\nSource: codex\nProject: {PROJECT}\nBranch: feature/session\nCreated: {CREATED}\nUpdated: {CREATED}\n"),
+    );
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].target, SHOW_PATH);
+    assert_eq!(requests[0].body, Some(json!({"session_id": "#31"})));
+}
