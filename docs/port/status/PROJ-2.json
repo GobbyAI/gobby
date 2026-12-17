@@ -118,8 +118,8 @@
     },
     {
       "row": "MCP gobby-hub:list_all_projects",
-      "status": "partial",
-      "evidence": "Order 4030 matched the original default, include_system and unknown-argument operator REST replies with zero skips (1574cca9, gobby#23367/60893), at 5e989bbb82c5e7dc4bea84f0f69c4c06e6308ad2 / 280c8a68a0f4090f0148cec20b14705ce60efbff. Static 881d2ed6 and security 94e21670 verified the compiled Native REST mount without an override. The receipt has no tool-specific failing-first pair, independent runtime mount marker or downstream owner trace."
+      "status": "done",
+      "evidence": "red 9bd0575452302e1ab82946bd5c7e8bceca4e7ae4 green 80b1732853b86d342f9b08870f5545066b26df9d test cargo +1.98.0 nextest run --locked --offline -p gobby-daemon --test suite -E 'test(=projects_mcp::recorded_project_listing_uses_the_native_tool_without_python_dispatch) | test(=mcp_registry_hook::the_production_hook_contributes_task_session_and_rule_tools_on_proxy)'. Order 4256 failed at the missing production registry entry. Order 4257 passed strict Clippy and both selected tests with zero selected skips (53ab82cb-2ed8-4f19-96e6-e15ee87a1996, gobby#23367/60893). The native owner matched the original default, include_system and unknown-argument operator REST replies without Python MCP or compatibility dispatch. The registry check confirmed the shipped Proxy default. Order 4030 independently matched the three original REST replies (1574cca9). Merge 167767f5c39cbfb7a2b6cc0d840868759a94ced2 carried the evidence into landing c4d83c1bd9103524dc009077a0f3855b7cc8a5aa. Activation remains gated on cutover."
     },
     {
       "row": "MCP stdio gobby:init_project",

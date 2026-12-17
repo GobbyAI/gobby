@@ -368,6 +368,9 @@ mod node_agents;
 #[path = "node_checkouts.rs"]
 mod node_checkouts;
 
+#[path = "node_code_index_warning.rs"]
+mod node_code_index_warning;
+
 #[path = "node_command_corpus.rs"]
 mod node_command_corpus;
 
@@ -424,6 +427,11 @@ mod project_purge_serve;
 
 #[path = "projects_browser_admission.rs"]
 mod projects_browser_admission;
+
+#[cfg(unix)]
+#[path = "projects_mcp.rs"]
+mod projects_mcp;
+
 #[cfg(unix)]
 #[path = "projects_routing.rs"]
 mod projects_routing;
