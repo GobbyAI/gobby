@@ -110,3 +110,26 @@ pub fn admit_resume_target<'a>(
     }
     Ok(thread)
 }
+
+/// The resumed seat's provider and the inputs to launch model resolution.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResumeLaunchDefaults<'a> {
+    pub provider: &'a str,
+    pub model: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
+}
+
+/// Select launch defaults for an already-admitted seat.
+pub fn resume_launch_defaults<'a>(
+    provider: &'a str,
+    _saved_model: Option<&'a str>,
+    _saved_reasoning_effort: Option<&'a str>,
+    _requested_model: Option<&'a str>,
+    _requested_reasoning_effort: Option<&'a str>,
+) -> ResumeLaunchDefaults<'a> {
+    ResumeLaunchDefaults {
+        provider,
+        model: None,
+        reasoning_effort: None,
+    }
+}
