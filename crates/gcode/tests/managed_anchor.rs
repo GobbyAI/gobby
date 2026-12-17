@@ -831,6 +831,31 @@ mod serial_db {
         assert_graph_read_runs(&fixture, "under a replaced directory");
     }
 
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_path_names_endpoints_in_its_held_checkout() {
+        let fixture = ToolChatFixture::new("held-checkout-path");
+        let id = fixture.symbol_id("anchored_marker");
+        assert_lists_held_path(&fixture, &["path", &id, &id], "anchored_marker");
+    }
+
+    /// Both ends are given by ID, so a printed name could come only from the indexed symbol.
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_path_never_names_an_endpoint_in_a_replaced_directory() {
+        let fixture = ToolChatFixture::new("replaced-directory-path");
+        let id = fixture.symbol_id("anchored_marker");
+        assert_drops_swapped_path(&fixture, &["path", &id, &id], "anchored_marker");
+    }
+
     fn cleanup_project(conn: &mut Client, project_id: &str) -> anyhow::Result<()> {
         let project_id = uuid::Uuid::parse_str(project_id)?;
         for statement in [
