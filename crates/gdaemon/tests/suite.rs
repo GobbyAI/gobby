@@ -70,7 +70,10 @@ mod admission_wiring;
 mod ag4_checkouts_admission;
 
 mod ag4_checkouts_delete;
+mod ag4_checkouts_cleanup;
 
+#[path = "ag4_checkouts_attribution.rs"]
+mod ag4_checkouts_attribution;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
 
@@ -149,6 +152,9 @@ mod full_daemon_session_token;
 #[path = "heartbeat.rs"]
 mod heartbeat;
 
+#[path = "hook_deferred_activation.rs"]
+mod hook_deferred_activation;
+
 #[path = "hook_execution.rs"]
 mod hook_execution;
 
@@ -179,11 +185,20 @@ mod hooks_replay;
 #[path = "hooks_webhooks.rs"]
 mod hooks_webhooks;
 
+#[path = "hook_webhook_adapter.rs"]
+mod hook_webhook_adapter;
+
 #[path = "http_contracts.rs"]
 mod http_contracts;
 
 #[cfg(unix)]
+mod sandbox_reaper;
+
+#[cfg(unix)]
 mod session_terminals;
+
+#[cfg(unix)]
+mod transcript_mirror_ops;
 
 #[path = "sessions_artifact_dispatch.rs"]
 mod sessions_artifact_dispatch;
@@ -336,6 +351,9 @@ mod node_command_parity;
 #[path = "node_hooks.rs"]
 mod node_hooks;
 
+#[path = "node_hub_ingress.rs"]
+mod node_hub_ingress;
+
 #[path = "node_internal_route.rs"]
 mod node_internal_route;
 
@@ -409,6 +427,7 @@ mod service_drain;
 mod service_lifecycle;
 
 mod skills_family;
+mod skills_http;
 #[cfg(unix)]
 mod skills_node;
 mod skills_node_transport;

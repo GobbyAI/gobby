@@ -16,7 +16,7 @@ use gobby_tasks::closure::{
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
-use super::support::{CHILD, ROOT};
+use super::support::{CHILD, PROJECT, ROOT};
 use super::{RecordingPublisher, bound_router, task_request, with_relations};
 
 /// An attestation row whose body is not a stored record.
@@ -154,6 +154,81 @@ fn delete_closes_the_vacated_parent_through_the_bound_evaluator() -> Result<()> 
             evaluator.evaluated()
         );
         published_child_delete(&publisher)
+    })
+}
+
+/// The delete releases the deleted task from the `claimed_tasks` of the session that lists it,
+/// in the delete's transaction, and keeps its other claims (RED 3900; Python leaves the entry,
+/// a declared difference).
+#[test]
+fn delete_releases_the_deleted_tasks_claim() -> Result<()> {
+    const MACHINE: &str = "61000000-0000-4000-8000-000000000001";
+    const HOLDER: &str = "61000000-0000-4000-8000-000000000002";
+    with_relations(async |client, pool, url| {
+        client
+            .batch_execute(&format!(
+                "WITH owner AS (
+                    INSERT INTO users (id, email, name, password_hash)
+                    VALUES (gen_random_uuid(), 'relations@example.invalid', 'relations', 'unused')
+                    RETURNING id
+                 )
+                 INSERT INTO machines (id, hostname, owner_user_id)
+                 SELECT '{MACHINE}'::uuid, 'current', owner.id FROM owner;
+                 INSERT INTO sessions (id, external_id, machine_id, source, project_id, status,
+                                       seq_num)
+                 VALUES ('{HOLDER}'::uuid, '{HOLDER}', '{MACHINE}'::uuid, 'codex',
+                         '{PROJECT}'::uuid, 'active', 1);
+                 UPDATE tasks SET claimed_by_session_id = '{HOLDER}'::uuid
+                 WHERE id = '{CHILD}'::uuid;"
+            ))
+            .await?;
+        let variables = json!({
+            "claimed_tasks": {CHILD: "#2", ROOT: "#1"},
+            "active_task_id": CHILD,
+            "task_claimed": true,
+            "task_has_commits": true,
+        });
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables)
+                 VALUES ($1::text::uuid, $2::text::jsonb)",
+                &[&HOLDER, &variables.to_string()],
+            )
+            .await?;
+        let evaluator = Arc::new(Synthetic::allowing());
+        let (status, body, _publisher) =
+            delete_child(&url, pool, Some(Arc::clone(&evaluator) as _)).await?;
+        ensure!(
+            status == StatusCode::OK && body == json!({"deleted": true, "id": CHILD}),
+            "delete answered {status} {body}"
+        );
+        let stored: Value = serde_json::from_str(
+            &client
+                .query_one(
+                    "SELECT variables::text FROM session_variables
+                     WHERE session_id = $1::text::uuid",
+                    &[&HOLDER],
+                )
+                .await?
+                .get::<_, String>(0),
+        )?;
+        let claims = json!({
+            "claimed_tasks": stored["claimed_tasks"],
+            "active_task_id": stored["active_task_id"],
+            "task_claimed": stored["task_claimed"],
+            "task_has_commits": stored["task_has_commits"],
+        });
+        ensure!(
+            claims
+                == json!({
+                    "claimed_tasks": {ROOT: "#1"},
+                    "active_task_id": null,
+                    "task_claimed": true,
+                    "task_has_commits": true,
+                }),
+            "holder's claims after the delete: {claims}"
+        );
+        Ok(())
     })
 }
 

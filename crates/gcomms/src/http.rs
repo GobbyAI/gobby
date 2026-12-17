@@ -94,18 +94,14 @@ fn admit(parts: &Parts) -> Result<&Caller, Refusal> {
 }
 
 /// One message as FastAPI encodes Python's `asdict`: ids as strings and `created_at` as
-/// `datetime.isoformat()`, which writes no fraction when the microsecond is 0.
+/// `datetime.isoformat()`.
 fn python_row(message: &CommsMessage) -> Value {
     json!({
         "id": message.id.to_string(),
         "channel_id": message.channel_id.to_string(),
         "direction": message.direction.as_str(),
         "content": message.content,
-        "created_at": message
-            .created_at
-            .format("%Y-%m-%dT%H:%M:%S%.6f+00:00")
-            .to_string()
-            .replacen(".000000+", "+", 1),
+        "created_at": message.python_created_at(),
         "identity_id": message.identity_id.map(|id| id.to_string()),
         "content_type": message.content_type,
         "platform_message_id": message.platform_message_id,

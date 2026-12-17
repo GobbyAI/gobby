@@ -32,6 +32,7 @@ struct Contract {
     wait_tool_timeout_seconds: f64,
     extended_timeout_tool_names: Vec<String>,
     extended_tool_timeout_seconds: f64,
+    http_timeout_buffer_seconds: f64,
     wrapper_grace_seconds: f64,
 }
 
@@ -277,6 +278,21 @@ impl ClientGuard {
         let timeout = self.timeout?;
         Duration::try_from_secs_f64(timeout + contract().wrapper_grace_seconds).ok()
     }
+}
+
+/// Time to receive a compatibility tool reply, including the wrapper's HTTP buffer.
+pub(super) fn compatibility_reply_budget(tool: &str, arguments: &Value) -> Duration {
+    let contract = contract();
+    let seconds = if contract.wait_tool_names.iter().any(|name| name == tool) {
+        let guard = ClientGuard::prepare(tool, arguments.as_object().cloned().unwrap_or_default());
+        guard
+            .timeout
+            .filter(|_| guard.refusal.is_none())
+            .unwrap_or(contract.wait_tool_timeout_seconds)
+    } else {
+        contract.extended_tool_timeout_seconds
+    };
+    Duration::from_secs_f64(seconds + contract.http_timeout_buffer_seconds)
 }
 
 /// The wrapper's answer for a guarded call to `tool` that outlived its wait.

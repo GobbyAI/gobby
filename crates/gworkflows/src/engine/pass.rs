@@ -14,7 +14,7 @@ use crate::condition::helpers::{
     sessions::{HelperQueries, Reads},
 };
 use crate::condition::regex_specs::NativeCompiler;
-use crate::condition::rule_queries::{QueryFuture, TaskQueries};
+use crate::condition::rule_queries::TaskQueries;
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
 use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent, ToolScope};
@@ -30,9 +30,10 @@ use super::compiled::{
     CompiledCondition, CompiledEffect, CompiledLoad, CompiledRule, CompiledRuleSource,
     CompiledRules,
 };
-use super::eval_context::{TASK_VARIABLE_DEFAULTS, is_fact_name};
+use super::mcp_injection_cache::InlineMcp;
 use super::selection::{effect_matches_event, selected};
 use super::tool_class::ToolClassPolicy;
+use context::{context_map, named};
 
 #[path = "pass/config_patch.rs"]
 pub(super) mod config_patch;
@@ -53,60 +54,17 @@ mod tool_outcomes_tests;
 #[path = "pass/wait_facts_tests.rs"]
 mod wait_facts_tests;
 
+#[path = "pass/context.rs"]
+mod context;
+
 pub mod tool_scope;
 
 const OMITTED_REASON: &str = "Rule block effect omitted a reason. Update the rule definition to explain why the event was blocked.";
 const GATE_SEPARATOR: &str = "\n\n";
 pub(super) const GATE_HEADER: &str = "Rule enforced by Gobby: ";
 
-/// What a bound helper may read of the event under evaluation. It implements no `Debug`:
-/// variables and event data can hold text that must not reach a log.
-#[derive(Clone, Copy)]
-pub struct HelperContext<'a> {
-    /// The running variables, with the writes of the rules already applied in this pass.
-    pub variables: &'a Map<String, Json>,
-    pub data: &'a Map<String, Json>,
-    pub metadata: &'a Map<String, Json>,
-    /// `tool_input`, else `arguments`, when it is an object.
-    pub tool_input: Option<&'a Map<String, Json>>,
-    /// The caller's verified checkout path ([`PassInput::project_path`]).
-    pub project_path: Option<&'a str>,
-    /// The facts computed before the pass; `None` in a step handler's condition.
-    pub facts: Option<&'a Map<String, Json>>,
-}
-
-/// Helpers the caller binds: everything the pass itself does not answer.
-pub trait HelperHost: Send + Sync {
-    fn has_function(&self, name: &str) -> bool;
-    fn task_id<'a>(&'a self, _reference: &'a str) -> QueryFuture<'a, Option<String>> {
-        Box::pin(async { Err(HelperError::Seam) })
-    }
-
-    /// Supplies the current UTC instant for rule evaluation.
-    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError>;
-
-    /// A name the host does not bind must fail, never answer a default.
-    fn call<'a>(
-        &'a self,
-        context: HelperContext<'a>,
-        name: &'a str,
-        args: Args,
-    ) -> HelperFuture<'a>;
-}
-
-/// The helpers that read the delivery's checkout, lent to a step handler's `when`.
-pub trait CheckoutHelpers: Send {
-    /// `project_id` is the project the caller verified, and `variables` the handler's, with the
-    /// writes so far.
-    fn call(
-        &mut self,
-        project_id: Option<Uuid>,
-        project_path: Option<&str>,
-        variables: &Map<String, Json>,
-        name: &str,
-        args: Args,
-    ) -> Result<Value, HelperError>;
-}
+mod host;
+pub use host::{CheckoutHelpers, HelperContext, HelperHost};
 
 const OUTSTANDING_MONOLITH_PATHS: &str = "outstanding_monolith_paths";
 const PROJECTED_MONOLITH_PATHS: &str = "projected_monolith_paths";
@@ -244,6 +202,9 @@ pub struct BlockGate {
     pub acknowledge_variable: Option<String>,
     pub delivery: Delivery,
     pub recovery_when: Option<String>,
+    /// Whether a `retry_limit` rule made this gate. Its escalation is not an original block,
+    /// so it leaves the recorded recovery state alone (evaluation.py:385).
+    pub retry_limit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -361,6 +322,7 @@ impl PassDriver {
             context: Vec::new(),
             proxy_hooks: Vec::new(),
             tool_scope: None,
+            inline_blocks: Vec::new(),
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
@@ -395,6 +357,8 @@ pub(super) struct Run<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     pub(super) context: Vec<ContextPart>,
     pub(super) proxy_hooks: Vec<DeferredProxyHook>,
     pub(super) tool_scope: Option<ToolScope>,
+    /// Block reasons from inline `mcp_call` outcomes, made gates by the rule loop.
+    pub(super) inline_blocks: Vec<String>,
 }
 
 impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, B> {
@@ -454,6 +418,21 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
                 }
             } else {
                 applied |= self.apply(rule, effect).await?;
+                // evaluation.py:568-576: an inline outcome may block; later effects still apply.
+                for reason in std::mem::take(&mut self.inline_blocks) {
+                    gates.push(BlockGate {
+                        rule_name: rule.name.clone(),
+                        reason,
+                        condition: combined_condition(
+                            rule.body.when.as_deref(),
+                            effect.effect.when.as_deref(),
+                        ),
+                        acknowledge_variable: None,
+                        delivery: Delivery::Eager,
+                        recovery_when: None,
+                        retry_limit: rule.body.retry_limit,
+                    });
+                }
             }
         }
         if let Some(effect) = deferred {
@@ -542,6 +521,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
                 Delivery::Eager
             },
             recovery_when: delivery.then(|| metadata.recovery_when.clone()).flatten(),
+            retry_limit: rule.body.retry_limit,
         })
     }
 
@@ -599,6 +579,12 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
         }
     }
 
+    /// The host's inline MCP port. Only a full pass applies non-block effects, so the
+    /// block-only replay never reaches it.
+    pub(super) fn inline_port(&self) -> Option<&'i dyn InlineMcp> {
+        self.input.host.inline_mcp()
+    }
+
     /// Render a rule template; text without template syntax is returned as is. A render
     /// failure other than a deadline yields the source text, as the rule environment does.
     pub(super) async fn render(&mut self, source: &str) -> Result<String, PassError> {
@@ -620,6 +606,19 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
     pub(super) fn data(&self) -> &Map<String, Json> {
         self.input.data
     }
+
+    pub(super) fn input(&self) -> &'p PassInput<'i> {
+        self.input
+    }
+
+    /// The delivery's checkout is a node's.
+    pub(super) fn node_origin(&self) -> bool {
+        self.reads.node_origin()
+    }
+
+    pub(super) fn reads(&mut self) -> &mut CheckoutReads<'c, B> {
+        self.reads
+    }
 }
 
 fn is_block(effect: &CompiledEffect) -> bool {
@@ -634,84 +633,6 @@ fn combined_condition(rule: Option<&str>, effect: Option<&str>) -> Option<Json> 
         (Some(rule), None) => Some(Json::from(rule)),
         (Some(rule), Some(effect)) => Some(json!({"rule": rule, "effect": effect})),
     }
-}
-
-/// The names a condition or template reads: the variables flattened, then the facts, then the
-/// owed variables, then `variables`, `event`, `tool_input`, `source` and `project`. No variable
-/// answers for a fact.
-fn context_map(
-    input: &PassInput<'_>,
-    facts: &Map<String, Json>,
-    variables: &Map<String, Json>,
-) -> Map<String, Json> {
-    let mut context = variables.clone();
-    context.retain(|name, _| !is_fact_name(name));
-    context.extend(
-        facts
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone())),
-    );
-    context.extend(task_variables(facts));
-    for name in ["variables", "event", "tool_input", "source", "project"] {
-        context.insert(
-            name.to_owned(),
-            named(input, facts, variables, name).unwrap_or(Json::Null),
-        );
-    }
-    context
-}
-
-fn task_variables(facts: &Map<String, Json>) -> impl Iterator<Item = (String, Json)> + '_ {
-    TASK_VARIABLE_DEFAULTS
-        .into_iter()
-        .map(|(name, default)| (name.to_owned(), task_variable(facts, name, default)))
-}
-
-fn task_variable(facts: &Map<String, Json>, name: &str, default: bool) -> Json {
-    facts
-        .get(name)
-        .and_then(Json::as_bool)
-        .unwrap_or(default)
-        .into()
-}
-
-/// One name of [`context_map`].
-fn named(
-    input: &PassInput<'_>,
-    facts: &Map<String, Json>,
-    variables: &Map<String, Json>,
-    name: &str,
-) -> Option<Json> {
-    if let Some((_, default)) = TASK_VARIABLE_DEFAULTS.iter().find(|(key, _)| *key == name) {
-        return Some(task_variable(facts, name, *default));
-    }
-    Some(match name {
-        "variables" => Json::Object(
-            variables
-                .clone()
-                .into_iter()
-                .chain(task_variables(facts))
-                .collect(),
-        ),
-        "event" => json!({
-            "event_type": input.event_type,
-            "data": input.data,
-            "metadata": input.metadata,
-            "source": null,
-        }),
-        "tool_input" => Json::Object(
-            super::selection::tool_input(input.data)
-                .cloned()
-                .unwrap_or_default(),
-        ),
-        "source" => Json::Null,
-        "project" => variables.get("project").cloned().unwrap_or(Json::Null),
-        other => match facts.get(other) {
-            Some(fact) => fact.clone(),
-            None if is_fact_name(other) => return None,
-            None => variables.get(other)?.clone(),
-        },
-    })
 }
 
 struct PassScope<'s, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {

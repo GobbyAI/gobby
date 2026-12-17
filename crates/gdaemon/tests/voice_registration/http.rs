@@ -106,12 +106,8 @@ async fn submit_audio(
 
 #[tokio::test]
 async fn scoped_status_reports_full_audio_capabilities() {
-    let mut fixture = voice_http_fixture(
-        Some(bound_status()),
-        voice_config(4, ([127, 0, 0, 1], 9).into()),
-        |state| state,
-    )
-    .await;
+    let config = voice_config(4, ([127, 0, 0, 1], 9).into());
+    let mut fixture = voice_http_fixture(None, config, |state| state).await;
     let grant = status_grant(AiCapability::Daemon {});
     let reply = fixture
         .send(
@@ -289,6 +285,7 @@ async fn selection_fallback_and_secret_fail_closed() {
         audio_binding("first", first.address, true),
         audio_binding("second", second.address, true),
     ];
+    bindings[0]["url"] = json!(format!("http://{}/v1///", first.address));
     let fixture = voice_http_fixture(Some(bound_status()), audio_config(32, &bindings), |state| {
         state
     })

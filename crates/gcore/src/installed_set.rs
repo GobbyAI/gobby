@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+pub mod promotion;
+
 /// The coherent set's members, in Python's `SET_MEMBERS` order.
 pub const SET_MEMBERS: [&str; 3] = ["gcode", "gdaemon", "ghook"];
 /// The installed set's schema identity pin under the bin directory.

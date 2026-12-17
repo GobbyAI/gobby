@@ -3,7 +3,7 @@
 
 use crate::{
     admission::agent_http_admission_class,
-    checkout_queries,
+    checkout_cleanup, checkout_queries,
     deletion::{self, Kind as CheckoutKind, Options, Outcome},
     effects::LocalRemovalSurface,
     recovery::recover_deleting,
@@ -30,6 +30,14 @@ const CLAIMS: &[RouteClaim] = &[
     read_claim(checkout_queries::WORKTREES),
     read_claim(checkout_queries::WORKTREE_STATS),
     read_claim(checkout_queries::CLONES),
+    RouteClaim {
+        method: Some(Method::POST),
+        path: PathMatch::Exact(checkout_cleanup::HTTP_PATH),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    },
     RouteClaim {
         method: Some(Method::DELETE),
         path: PathMatch::Template("/api/source-control/worktrees/{}"),
@@ -263,6 +271,21 @@ async fn serve(ctx: Option<&FamilyContext>, request: Request<Body>) -> Response<
         Err(refusal) => return refusal.into_response(),
     };
     let path = parts.uri.path();
+    if parts.method == Method::POST && path == checkout_cleanup::HTTP_PATH {
+        let Some(ctx) = ctx else {
+            return response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"detail":"Checkout storage not available"}),
+            );
+        };
+        return match checkout_cleanup::http(ctx, caller, parts.uri.query()).await {
+            Ok(value) => response(StatusCode::OK, value),
+            Err(error) => response(
+                gobby_core::domain_error::http::status(error.class()),
+                json!({"detail":error.detail().cloned().unwrap_or_else(|| json!(error.message()))}),
+            ),
+        };
+    }
     if parts.method == Method::GET && checkout_queries::is_http_path(path) {
         let Some(ctx) = ctx else {
             return response(

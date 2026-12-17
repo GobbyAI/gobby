@@ -654,7 +654,10 @@ async fn restore_one(
 }
 
 /// Take the shared fence, then each memory's key in ascending order, as Python does.
-async fn lock_memories(tx: &Transaction<'_>, ids: impl Iterator<Item = Uuid>) -> Result<()> {
+pub(crate) async fn lock_memories(
+    tx: &Transaction<'_>,
+    ids: impl Iterator<Item = Uuid>,
+) -> Result<()> {
     let keys: BTreeSet<i64> = ids.map(lock_key).collect();
     for key in [PROJECTION_FENCE].into_iter().chain(keys) {
         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&key])
@@ -663,7 +666,7 @@ async fn lock_memories(tx: &Transaction<'_>, ids: impl Iterator<Item = Uuid>) ->
     Ok(())
 }
 
-async fn append(
+pub(crate) async fn append(
     tx: &Transaction<'_>,
     state: &EmbeddingGenerationState,
     id: Uuid,

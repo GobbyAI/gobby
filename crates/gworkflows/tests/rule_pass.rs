@@ -759,7 +759,35 @@ async fn deferred_block_gate_carries_its_effect_metadata() {
             acknowledge_variable: Some("sample_ack".to_owned()),
             delivery: Delivery::OnReceipt,
             recovery_when: Some("True".to_owned()),
+            retry_limit: false,
         }]
+    );
+}
+
+// A gate made by a `retry_limit` rule says so, so the lifecycle can keep it from replacing the
+// recorded original block (evaluation.py:385; blocked_tool_recovery.py:293).
+#[tokio::test]
+async fn retry_limit_gate_carries_its_provenance() {
+    let retry = json!({"event": "before_tool", "retry_limit": true, "effects": [{
+        "type": "block",
+        "reason": "Retry sample"
+    }]});
+    let mut repo = Repository::new(vec![
+        row(1, "fixture-retry", 10, None, retry),
+        row(2, "fixture-ordinary", 20, None, block("Ordinary sample")),
+    ]);
+    let result = subject()
+        .evaluate(&mut repo, &PassInput::default())
+        .await
+        .unwrap();
+    let provenance: Vec<_> = result
+        .gates
+        .iter()
+        .map(|gate| (gate.rule_name.as_str(), gate.retry_limit))
+        .collect();
+    assert_eq!(
+        provenance,
+        [("fixture-retry", true), ("fixture-ordinary", false)]
     );
 }
 
@@ -794,6 +822,7 @@ async fn later_inline_gate_carries_no_delivery_metadata() {
                 acknowledge_variable: None,
                 delivery: Delivery::Eager,
                 recovery_when: None,
+                retry_limit: false,
             },
             BlockGate {
                 rule_name: "fixture-inline".to_owned(),
@@ -802,6 +831,7 @@ async fn later_inline_gate_carries_no_delivery_metadata() {
                 acknowledge_variable: None,
                 delivery: Delivery::Eager,
                 recovery_when: None,
+                retry_limit: false,
             },
         ]
     );

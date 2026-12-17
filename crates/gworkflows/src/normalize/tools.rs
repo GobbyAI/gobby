@@ -220,7 +220,7 @@ fn set_canonical_tool_metadata<B: NodeCheckoutBackend>(
     shell_metadata: bool,
     can_rewrite_input: bool,
 ) -> Result<(), ShellError> {
-    data.remove(APPLY_REWRITE_KEY);
+    data.shift_remove(APPLY_REWRITE_KEY);
     let tool_name = data.get("tool_name").cloned();
     let tool_name = tool_name.as_ref();
     let tool_input = data.get("tool_input").cloned();
@@ -380,13 +380,13 @@ fn normalize<B: NodeCheckoutBackend>(
     // Phase 1: field aliases. A marker survives only on a repeat pass over input it
     // already replaced; any sender-supplied marker is re-derived or dropped below.
     let prior_error = tool_input_error(data);
-    data.remove(TOOL_INPUT_ERROR_FIELD);
+    data.shift_remove(TOOL_INPUT_ERROR_FIELD);
     let source = tool_input_source(data);
 
     alias_key(data, "function_name", "tool_name");
     alias_key(data, "toolName", "tool_name");
-    if let Some(tool_name) = data.remove("tool_name") {
-        data.insert("tool_name".into(), canonicalize_shell_tool_name(tool_name));
+    if let Some(tool_name) = data.get_mut("tool_name") {
+        *tool_name = canonicalize_shell_tool_name(std::mem::take(tool_name));
     }
     for alias in ["toolArgs", "parameters", "args"] {
         alias_key(data, alias, "tool_input");
