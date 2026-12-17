@@ -1,5 +1,8 @@
 //! The loopback write route's admission: the current backend child's token.
 
+mod action_hold;
+pub use action_hold::{ActionHold, ActionHoldError};
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
@@ -390,7 +393,7 @@ impl Route {
                 self.acquire(terminal_id, lease, token).await
             }
             Call::RenewAction { hold } => self.renew(hold.id, token).await,
-            Call::ReleaseAction { hold } => self.release(hold.id).await,
+            Call::ReleaseAction { hold } => self.release(hold.id),
             Call::RetainUnresolved {
                 terminal_id,
                 action_key,
@@ -471,8 +474,8 @@ impl Route {
         {
             return stale_hold();
         }
-        if let Err(reply) = self.validate_held(&held).await {
-            return reply;
+        if let Err(error) = self.validate_held(&held).await {
+            return error.into_reply();
         }
         let terminal = request.terminal_id;
         let begun = lock(&self.shared.gates)
@@ -495,129 +498,6 @@ impl Route {
             }
             Err(error) => hold_refusal(error),
         }
-    }
-
-    async fn validate_held(&self, held: &HeldAction) -> Result<(), Value> {
-        let coordinator = &self.shared.coordinator;
-        let row = coordinator
-            .require(held.terminal_id)
-            .await
-            .map_err(|error| encode_refusal(&error))?;
-        if row.attempt_generation != held.attempt_generation || row.host_epoch != held.host_epoch {
-            return Err(stale_hold());
-        }
-        // A held operation stays bound to the control state at acquisition.
-        if coordinator.control(held.terminal_id).await != held.control {
-            return Err(encode_refusal(&Refusal::StaleLease));
-        }
-        Ok(())
-    }
-
-    async fn renew(&self, id: Uuid, token: &Arc<str>) -> Value {
-        let held = lock(&self.shared.holds).get(&id).cloned();
-        let Some(held) = held else {
-            return stale_hold();
-        };
-        if !Arc::ptr_eq(token, &held.token) || !self.token_is(token) {
-            return stale_hold();
-        }
-        if let Err(reply) = self.validate_held(&held).await {
-            return reply;
-        }
-        if held.lease.is_some()
-            && let Err(error) = self
-                .shared
-                .coordinator
-                .revalidate(held.terminal_id, Origin::Operator, held.lease)
-                .await
-        {
-            return encode_refusal(&error);
-        }
-        // Commit the renewal under the token read lock so rotation cannot
-        // interleave with extending the existing gate.
-        let current = self
-            .token
-            .current
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !current
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, token))
-        {
-            return stale_hold();
-        }
-        match lock(&self.shared.gates).get_mut(&held.terminal_id) {
-            Some(gate) => match gate.renew(held.hold, Instant::now()) {
-                Ok(()) => json!({"status": "renewed"}),
-                Err(error) => hold_refusal(error),
-            },
-            None => stale_hold(),
-        }
-    }
-
-    async fn acquire(&self, terminal: Uuid, lease: Option<LeaseClaim>, token: &Arc<str>) -> Value {
-        if !self.token_is(token) {
-            return refused(Stage::None, "retired_token", "the write token was retired");
-        }
-        let coordinator = &self.shared.coordinator;
-        // Read before the lease is revalidated and before any wait, so the hold
-        // never binds a control state newer than the lease it was checked under.
-        let control = coordinator.control(terminal).await;
-        if let Some(claim) = lease
-            && let Err(error) = coordinator
-                .revalidate(terminal, Origin::Operator, Some(claim))
-                .await
-        {
-            return encode_refusal(&error);
-        }
-        let row = match coordinator.require(terminal).await {
-            Ok(row) => row,
-            Err(error) => return encode_refusal(&error),
-        };
-        // Unheld work in flight or queued, and an active hold, make acquire wait
-        // for them to drain or lapse. An uncertain effect that only proof can
-        // settle refuses at once.
-        let deadline = Instant::now() + QUEUE_MAX_AGE;
-        let hold = loop {
-            // Every attempt revalidates the token, so a waiter whose token
-            // retired during the wait takes no hold.
-            if !self.token_is(token) {
-                return refused(Stage::None, "retired_token", "the write token was retired");
-            }
-            let taken = {
-                let mut gates = lock(&self.shared.gates);
-                let gate = gates.entry(terminal).or_default();
-                gate.acquire(Instant::now())
-                    .map_err(|error| (error, gate.uncertainty().is_none()))
-            };
-            match taken {
-                Ok(hold) => break hold,
-                Err((HoldError::Busy, true)) if Instant::now() < deadline => {
-                    self.shared.busy_waits.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(ADMIT_POLL).await;
-                    pump(&self.shared, terminal);
-                }
-                Err((error, _)) => return hold_refusal(error),
-            }
-        };
-        // The token may have retired around the grant. A hold it no longer
-        // owns is released at once, so it never blocks the replacement's writes.
-        if !self.token_is(token) {
-            release_reserved(&self.shared, vec![(terminal, hold)]);
-            return refused(Stage::None, "retired_token", "the write token was retired");
-        }
-        let held = HeldAction {
-            terminal_id: terminal,
-            lease,
-            control,
-            token: Arc::clone(token),
-            attempt_generation: row.attempt_generation,
-            host_epoch: row.host_epoch,
-            hold,
-        };
-        let id = Uuid::new_v4();
-        lock(&self.shared.holds).insert(id, held);
-        json!({"status": "held", "hold": {"id": id}})
     }
 
     async fn wake_batch(&self, requests: Vec<WireWake>, token: &Arc<str>) -> Value {
@@ -664,24 +544,6 @@ impl Route {
             })
             .collect();
         self.enqueue(lane, Work::Wake(requests), bytes).await
-    }
-
-    async fn release(&self, id: Uuid) -> Value {
-        let removed = lock(&self.shared.holds).remove(&id);
-        let Some(held) = removed else {
-            return stale_hold();
-        };
-        let released = {
-            let mut gates = lock(&self.shared.gates);
-            gates
-                .get_mut(&held.terminal_id)
-                .map(|gate| gate.release(held.hold, Instant::now()))
-        };
-        pump(&self.shared, held.terminal_id);
-        match released {
-            Some(Ok(())) if self.token_is(&held.token) => json!({"status": "released"}),
-            _ => stale_hold(),
-        }
     }
 
     fn token_is(&self, token: &Arc<str>) -> bool {

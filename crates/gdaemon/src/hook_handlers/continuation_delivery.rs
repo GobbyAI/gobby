@@ -12,6 +12,7 @@ use gobby_terminals::write::verified_submit::{
     VerifiedSubmitRequest, VerifiedWrite, VerifiedWriteGuard,
 };
 use gobby_terminals::write::{Coordinator, Delivery as WriteDelivery, Refusal, Stage};
+use gobby_terminals::write_api::ActionHold;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
@@ -117,6 +118,7 @@ pub trait PromptReceipts: Send + Sync {
 pub struct NativeContinuationHost<'a> {
     pub pool: &'a Pool,
     pub writer: &'a Coordinator,
+    pub action_hold: Option<&'a ActionHold>,
     pub ledger: &'a Mutex<ComposerLedger>,
     pub probe: &'a dyn ComposerProbe,
     pub pane: &'a dyn VerifiedLocalPane,

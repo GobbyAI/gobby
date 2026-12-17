@@ -76,6 +76,15 @@ pub struct VerifiedSubmitLease<'a> {
 }
 
 impl Coordinator {
+    /// Acquire the verified submit lease under a hold from the same write route.
+    pub async fn lock_verified_submit_under_hold<'a>(
+        &'a self,
+        _terminal_id: Uuid,
+        _hold: &'a crate::write_api::ActionHold,
+    ) -> Result<VerifiedSubmitLease<'a>, Refusal> {
+        Err(Refusal::StaleLease)
+    }
+
     /// Acquire the same write lock used by the terminal's other composer writers.
     pub async fn lock_verified_submit(&self, terminal_id: Uuid) -> VerifiedSubmitLease<'_> {
         VerifiedSubmitLease {

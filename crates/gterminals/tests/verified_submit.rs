@@ -4,12 +4,13 @@ use std::time::{Duration, Instant};
 use gobby_terminals::leases::Registry;
 use gobby_terminals::repository::{State, Terminal};
 use gobby_terminals::write::verified_submit::{
-    ComposerKey, ComposerProbe, ComposerState, VerifiedSubmitOutcome, VerifiedSubmitRequest,
-    VerifiedWrite, VerifiedWriteGuard,
+    ComposerKey, ComposerProbe, ComposerState, VerifiedSubmitLease, VerifiedSubmitOutcome,
+    VerifiedSubmitRequest, VerifiedWrite, VerifiedWriteGuard,
 };
 use gobby_terminals::write::{
     BoxFuture, Coordinator, Delivery, Kind, Refusal, Runtime, Runtimes, Step, WriteFailure,
 };
+use gobby_terminals::write_api::{ActionHold, Route, TokenLease, TokenSlot};
 use serde_json::json;
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -197,6 +198,242 @@ async fn empty_composer_after_separate_enter_verifies_submission() -> anyhow::Re
     assert_eq!(
         submit(ComposerState::Empty).await?,
         VerifiedSubmitOutcome::Verified
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_action_hold_admits_verified_submit_on_its_route_coordinator() -> anyhow::Result<()> {
+    let (_hub, coordinator, script) = fixture(
+        ComposerState::Empty,
+        ComposerState::Empty,
+        Delivery::Delivered,
+    )
+    .await?;
+    let coordinator = Arc::new(coordinator);
+    let token = TokenSlot::default();
+    let _installed = token.install("verified-hold-fixture".into());
+    let authority = token
+        .current()
+        .expect("the fixture installed its authority");
+    let route = Route::new(Arc::clone(&coordinator), token);
+    let hold = route
+        .acquire_action_hold(script.terminal_id, None, &authority)
+        .await?;
+
+    let lease = coordinator
+        .lock_verified_submit_under_hold(script.terminal_id, &hold)
+        .await;
+    assert!(
+        lease.is_ok(),
+        "the active route hold must admit the verified lease"
+    );
+    let result = lease?
+        .submit(request(script.terminal_id, TEXT), &*script, None)
+        .await?;
+    assert_eq!(result, VerifiedSubmitOutcome::Verified);
+    hold.renew().await?;
+    hold.release()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn verified_submit_rejects_foreign_terminal_coordinator_and_rotated_hold()
+-> anyhow::Result<()> {
+    let (hub, coordinator, script) = fixture(
+        ComposerState::Empty,
+        ComposerState::Empty,
+        Delivery::Delivered,
+    )
+    .await?;
+    let coordinator = Arc::new(coordinator);
+    let (other_leases, _events) = Registry::new(16);
+    let other = Coordinator::new(
+        hub.coordinator_pool()?,
+        Arc::new(other_leases),
+        Runtimes {
+            native: Some(script.clone()),
+        },
+    );
+    let token = TokenSlot::default();
+    let _installed = token.install("verified-hold-original".into());
+    let authority = token.current().unwrap();
+    let route = Route::new(Arc::clone(&coordinator), token.clone());
+    let hold = route
+        .acquire_action_hold(script.terminal_id, None, &authority)
+        .await?;
+    assert!(
+        coordinator
+            .lock_verified_submit_under_hold(Uuid::new_v4(), &hold)
+            .await
+            .is_err()
+    );
+    assert!(
+        other
+            .lock_verified_submit_under_hold(script.terminal_id, &hold)
+            .await
+            .is_err()
+    );
+    let _replacement = token.install("verified-hold-replacement".into());
+    assert!(
+        coordinator
+            .lock_verified_submit_under_hold(script.terminal_id, &hold)
+            .await
+            .is_err()
+    );
+    assert!(script.events.lock().unwrap().is_empty());
+    Ok(())
+}
+
+struct RotateBeforeWrite {
+    at: VerifiedWrite,
+    token: TokenSlot,
+    replacement: Mutex<Option<TokenLease>>,
+}
+
+impl VerifiedWriteGuard for RotateBeforeWrite {
+    fn allows<'a>(&'a self, _: &'a Terminal, write: VerifiedWrite) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            if std::mem::discriminant(&write) == std::mem::discriminant(&self.at) {
+                *self.replacement.lock().unwrap() = Some(self.token.install("rotated".into()));
+            }
+            true
+        })
+    }
+
+    fn before_dispatch(&self, write: VerifiedWrite) {
+        assert!(
+            std::mem::discriminant(&write) != std::mem::discriminant(&self.at),
+            "a lost hold must not arm confirmation"
+        );
+    }
+}
+
+struct RotatingFixture {
+    hub: Hub,
+    coordinator: Arc<Coordinator>,
+    script: Arc<Script>,
+    hold: ActionHold,
+    guard: RotateBeforeWrite,
+    _installed: TokenLease,
+}
+
+impl RotatingFixture {
+    async fn lock(&self) -> anyhow::Result<VerifiedSubmitLease<'_>> {
+        let lease = self
+            .coordinator
+            .lock_verified_submit_under_hold(self.script.terminal_id, &self.hold)
+            .await;
+        assert!(
+            lease.is_ok(),
+            "a valid hold must admit the verified lease before token rotation"
+        );
+        Ok(lease?)
+    }
+}
+
+async fn rotation_fixture(at: VerifiedWrite) -> anyhow::Result<RotatingFixture> {
+    let (hub, coordinator, script) = fixture(
+        ComposerState::Empty,
+        ComposerState::Empty,
+        Delivery::Delivered,
+    )
+    .await?;
+    let coordinator = Arc::new(coordinator);
+    let token = TokenSlot::default();
+    let installed = token.install("before-rotation".into());
+    let authority = token.current().unwrap();
+    let route = Route::new(Arc::clone(&coordinator), token.clone());
+    let hold = route
+        .acquire_action_hold(script.terminal_id, None, &authority)
+        .await?;
+    let guard = RotateBeforeWrite {
+        at,
+        token,
+        replacement: Mutex::new(None),
+    };
+    Ok(RotatingFixture {
+        hub,
+        coordinator,
+        script,
+        hold,
+        guard,
+        _installed: installed,
+    })
+}
+
+#[tokio::test]
+async fn losing_action_hold_after_paste_keeps_latch_and_refuses_enter() -> anyhow::Result<()> {
+    let fx = rotation_fixture(VerifiedWrite::Enter).await?;
+    let outcome = fx
+        .lock()
+        .await?
+        .submit(
+            request(fx.script.terminal_id, TEXT),
+            &*fx.script,
+            Some(&fx.guard),
+        )
+        .await?;
+    assert_eq!(outcome, VerifiedSubmitOutcome::Unverified);
+    assert!(
+        matches!(fx.script.events.lock().unwrap().as_slice(), [Event::Probe, Event::Write(step, _)] if step.kind == Kind::Text)
+    );
+    let row = fx.hub.get(fx.script.terminal_id).await?;
+    assert!(
+        row.unresolved_writes.get(ACTION).is_some(),
+        "the delivered paste remains latched"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn losing_action_hold_before_paste_leaves_no_write_or_latch() -> anyhow::Result<()> {
+    let fx = rotation_fixture(VerifiedWrite::Paste).await?;
+    let outcome = fx
+        .lock()
+        .await?
+        .submit(
+            request(fx.script.terminal_id, TEXT),
+            &*fx.script,
+            Some(&fx.guard),
+        )
+        .await?;
+    assert_eq!(outcome, VerifiedSubmitOutcome::ComposerUnknown);
+    assert!(matches!(
+        fx.script.events.lock().unwrap().as_slice(),
+        [Event::Probe]
+    ));
+    assert!(
+        fx.hub
+            .get(fx.script.terminal_id)
+            .await?
+            .unresolved_writes
+            .get(ACTION)
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn losing_action_hold_before_composer_key_leaves_no_write_or_latch() -> anyhow::Result<()> {
+    let fx = rotation_fixture(VerifiedWrite::Drain).await?;
+    let outcome = fx
+        .lock()
+        .await?
+        .composer_key(
+            &request(fx.script.terminal_id, TEXT),
+            ComposerKey::EraseLeft(1),
+            &*fx.script,
+            &fx.guard,
+        )
+        .await?;
+    assert_eq!(outcome, None);
+    assert!(fx.script.events.lock().unwrap().is_empty());
+    let row = fx.hub.get(fx.script.terminal_id).await?;
+    assert!(
+        row.unresolved_writes
+            .as_object()
+            .is_some_and(|writes| writes.is_empty())
     );
     Ok(())
 }
