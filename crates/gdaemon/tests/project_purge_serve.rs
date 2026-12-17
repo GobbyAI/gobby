@@ -135,7 +135,8 @@ fn start() -> (FullDaemon, postgres::Client) {
 
 /// Admission can open before the native configuration poller has read Python's first published
 /// state, and native purge answers 503 until it has. Purging an unknown id changes nothing, so
-/// poll with it until the answer is the not-found that a configured hub gives.
+/// poll with it until the answer is not-found. This proves publication only: an unknown id
+/// answers not-found before any grant is evaluated, so each case proves admission itself.
 fn wait_for_published_configuration(daemon: &FullDaemon) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -146,10 +147,7 @@ fn wait_for_published_configuration(daemon: &FullDaemon) {
         )
         .expect("purge request returns JSON");
         if status != 503 {
-            assert_eq!(
-                status, 404,
-                "a configured hub answers not-found: {response}"
-            );
+            assert_eq!(status, 404, "a published hub answers not-found: {response}");
             return;
         }
         assert!(
@@ -172,10 +170,24 @@ fn deleted(database: &mut postgres::Client, project: &str) -> Option<bool> {
 
 /// A project whose memory lives in the vector store is refused before the soft delete. Python
 /// soft-deletes first and then fails its cleanup (src/gobby/projects/purge.py `_purge_project`),
-/// so a live row after the refusal shows the native route answered.
+/// so a live row after the refusal shows the native route answered. A hub-only project purged
+/// first in the same run shows the published configuration admits, so the refusal comes from
+/// the memory row and not from configuration.
 #[test]
 fn purge_with_external_data_refuses_before_soft_delete() {
     let (daemon, mut database) = start();
+    let (status, response) = post_json(
+        &format!("{}/api/projects/{PROJECT}/purge", daemon.front_door()),
+        Some(daemon.operator_key()),
+        &json!(null),
+    )
+    .expect("purge request returns JSON");
+    assert_eq!(
+        status, 200,
+        "the hub-only control must be admitted: {response}"
+    );
+    assert_eq!(deleted(&mut database, PROJECT), None);
+
     let (status, response) = post_json(
         &format!("{}/api/projects/{REFUSED}/purge", daemon.front_door()),
         Some(daemon.operator_key()),
