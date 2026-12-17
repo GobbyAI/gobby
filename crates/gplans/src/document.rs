@@ -4,7 +4,8 @@ mod manifest;
 
 pub use manifest::{
     PlanManifest, PlanManifestEntry, PlanManifestError, PlanManifestErrorKind, PlanManifestField,
-    collect_draft_manifest,
+    PlanManifestInvariantError, PlanManifestInvariantErrorKind, collect_draft_manifest,
+    validate_manifest_invariants,
 };
 
 use std::{collections::HashSet, path::Path, sync::LazyLock};

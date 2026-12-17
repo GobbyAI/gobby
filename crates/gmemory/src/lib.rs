@@ -225,6 +225,10 @@ impl MemoryFamily {
         arguments: serde_json::Value,
     ) -> Option<serde_json::Value> {
         use mcp::read_requests::ReadTool;
+        if tool == mcp::review_tools::LIST_CHECK_KEYS {
+            let store = self.state().get().filter(|_| self.records_bound)?;
+            return Some(mcp::review_tools::list_check_keys(store, project_id?, arguments).await);
+        }
         let tool = match tool {
             "list_memories" => ReadTool::List,
             "search_memories" => ReadTool::Search,

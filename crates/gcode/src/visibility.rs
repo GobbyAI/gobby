@@ -22,7 +22,7 @@ pub(crate) use selectors::{
     visible_selectors_sql,
 };
 
-pub use catalog::{tombstone_count, visible_kinds, visible_tree};
+pub use catalog::{tombstone_count, visible_kind_files, visible_kinds, visible_tree};
 
 pub const TOMBSTONE_LANGUAGE: &str = "__gcode_deleted__";
 pub const TOMBSTONE_HASH: &str = "__gcode_tombstone__";

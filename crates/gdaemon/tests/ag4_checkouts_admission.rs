@@ -516,6 +516,14 @@ fn checkout_routes_admit_only_the_verified_class() {
                 kind: ClaimKind::Any,
             },
             RouteClaim {
+                method: Some(Method::POST),
+                path: PathMatch::Exact("/api/source-control/worktrees"),
+                gate: Gate::AfterRefusal,
+                credential: Credential::AfterAuthenticate,
+                peer: PeerRule::Any,
+                kind: ClaimKind::Any,
+            },
+            RouteClaim {
                 method: Some(Method::DELETE),
                 path: PathMatch::Template("/api/source-control/worktrees/{}"),
                 gate: Gate::AfterRefusal,

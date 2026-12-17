@@ -5,6 +5,7 @@ mod aggregate;
 mod apply;
 mod decisions;
 mod journal;
+mod nightly;
 mod options;
 mod orchestrator;
 mod plan;
@@ -18,6 +19,7 @@ mod store;
 
 pub use apply::{AppliedAction, DreamApplyError};
 pub use decisions::{DecisionDraft, DecisionStatus};
+pub use nightly::NightlyDreamError;
 pub use orchestrator::{
     DreamScope, DreamSweep, DreamSweepConfig, DreamSweepError, DreamSweepMode, DreamSweepOptions,
     DreamSweepResult, DreamSweepState,

@@ -1,6 +1,8 @@
 //! One-shot workspace commands. Parsing is kept separate from the TUI startup parser.
 
 mod help;
+pub mod memory;
+pub mod operator;
 mod refs;
 mod verbs;
 

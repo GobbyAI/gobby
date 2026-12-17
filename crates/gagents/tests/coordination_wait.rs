@@ -1,0 +1,508 @@
+use std::time::Duration;
+
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use gobby_agents::coordination_wait::{
+    CoordinationWaits, WaitCondition, WaitError, WaitOutcome, WaitRequest,
+};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_test_support::database::start_migrated_run_database;
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const WAITER: Uuid = Uuid::from_u128(1);
+const OWNER: Uuid = Uuid::from_u128(2);
+const MACHINE: Uuid = Uuid::from_u128(3);
+const USER: Uuid = Uuid::from_u128(4);
+const PROJECT: Uuid = Uuid::from_u128(5);
+const FOREIGN: Uuid = Uuid::from_u128(6);
+
+fn with_db(test: impl AsyncFnOnce(&Pool) -> Result<()>) -> Result<()> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let identity = schema_identity();
+    let database = start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )?;
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 3,
+                    application_name: "gobby-gdaemon-coordination-wait-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let client = pool.get().await?;
+            client.batch_execute(&format!(
+                "INSERT INTO users (id, email, name, password_hash)
+                   VALUES ('{USER}', 'waits@example.test', 'Fixture', 'fixture');
+                 INSERT INTO machines (id, owner_user_id) VALUES ('{MACHINE}', '{USER}');
+                 INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'coordination-fixture');
+                 INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) VALUES
+                   ('{WAITER}', 'waiter', '{MACHINE}', 'codex', '{PROJECT}', 'active'),
+                   ('{OWNER}', 'owner', '{MACHINE}', 'codex', '{PROJECT}', 'active');"
+            )).await?;
+            drop(client);
+            test(&pool).await
+        });
+    database.teardown()?;
+    result
+}
+
+fn request(condition: WaitCondition<'_>) -> WaitRequest<'_> {
+    WaitRequest {
+        waiter: WAITER,
+        owner: OWNER,
+        condition,
+        timeout_seconds: 900.0,
+    }
+}
+
+async fn send(pool: &Pool, sequence: u128, kind: &str, metadata: Option<Value>) -> Result<String> {
+    let id = Uuid::from_u128(sequence);
+    // The sender clock can be far behind the database clock. Commit order decides replies.
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO inter_session_messages
+         (id, from_session, to_session, content, sent_at, message_type, metadata_json)
+         VALUES ($1, $2, $3, 'fixture', '2000-01-01T00:00:00Z'::timestamptz, $4, $5)",
+            &[&id, &OWNER, &WAITER, &kind, &metadata],
+        )
+        .await?;
+    Ok(id.to_string())
+}
+
+#[test]
+fn duplicate_live_registration_keeps_canonical_identity_and_original_deadline() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        let first_request = request(WaitCondition::Statuses(&["waiting", "idle", "idle"]));
+        let first = waits
+            .register(first_request)
+            .await
+            .expect("first wait registers");
+        let duplicate = waits
+            .register(WaitRequest {
+                condition: WaitCondition::Statuses(&["idle", "waiting"]),
+                timeout_seconds: 10.0,
+                ..first_request
+            })
+            .await
+            .expect("duplicate returns the live wait");
+        assert_eq!(first.outcome, WaitOutcome::Waiting);
+        assert_eq!(duplicate, first);
+        let stored = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT condition_key, expires_at, statuses FROM coordination_waits WHERE id = $1",
+                &[&first.id],
+            )
+            .await?;
+        assert_eq!(stored.get::<_, String>(0), r#"[null,["idle","waiting"]]"#);
+        assert_eq!(stored.get::<_, DateTime<Utc>>(1), first.expires_at);
+        assert_eq!(stored.get::<_, Vec<String>>(2), ["idle", "waiting"]);
+        Ok(())
+    })
+}
+
+#[test]
+fn registration_resolves_current_status_with_persisted_completion() -> Result<()> {
+    with_db(async |pool| {
+        let wait = CoordinationWaits(pool)
+            .register(request(WaitCondition::Statuses(&["active"])))
+            .await
+            .expect("already-matched status resolves at registration");
+        assert_eq!(wait.outcome, WaitOutcome::StatusMatched);
+        assert_eq!(wait.matched_status.as_deref(), Some("active"));
+        assert!(wait.completed_at.is_some());
+        let stored: String = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT outcome FROM coordination_waits WHERE id = $1",
+                &[&wait.id],
+            )
+            .await?
+            .get(0);
+        assert_eq!(stored, "status_matched");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_keyed_release_is_consumed_once_across_registrations() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        let request = request(WaitCondition::Key("gate"));
+        let old = send(
+            pool,
+            20,
+            "coordination_release",
+            Some(json!({"coordination_key":"gate"})),
+        )
+        .await?;
+        let first = waits
+            .register(request)
+            .await
+            .expect("committed release resolves immediately");
+        assert_eq!(first.outcome, WaitOutcome::Released);
+        assert_eq!(first.message_id.as_deref(), Some(old.as_str()));
+        let next = waits
+            .register(request)
+            .await
+            .expect("new wait after terminal outcome");
+        assert_ne!(next.id, first.id);
+        assert_eq!(next.outcome, WaitOutcome::Waiting);
+        let new = send(
+            pool,
+            21,
+            "coordination_release",
+            Some(json!({"coordination_key":"gate"})),
+        )
+        .await?;
+        let released = waits
+            .refresh(&next.id, MACHINE)
+            .await
+            .expect("refresh succeeds")
+            .expect("wait exists");
+        assert_eq!(released.outcome, WaitOutcome::Released);
+        assert_eq!(released.message_id.as_deref(), Some(new.as_str()));
+        assert!(released.completed_at.is_some());
+        Ok(())
+    })
+}
+
+#[test]
+fn reply_completion_uses_commit_order_and_ignores_daemon_receipts() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        send(pool, 30, "message", None).await?;
+        let wait = waits
+            .register(request(WaitCondition::Reply))
+            .await
+            .expect("reply wait registers");
+        assert_eq!(wait.outcome, WaitOutcome::Waiting);
+        send(pool, 31, "agent_started", None).await?;
+        send(pool, 32, "agent_recovery", None).await?;
+        let after_receipts = waits
+            .refresh(&wait.id, MACHINE)
+            .await
+            .expect("refresh succeeds");
+        assert_eq!(
+            after_receipts.as_ref().map(|row| row.outcome),
+            Some(WaitOutcome::Waiting)
+        );
+        let id = send(pool, 33, "message", None).await?;
+        let replied = waits
+            .refresh(&wait.id, MACHINE)
+            .await
+            .expect("refresh succeeds")
+            .expect("wait exists");
+        assert_eq!(replied.outcome, WaitOutcome::Replied);
+        assert_eq!(replied.message_id.as_deref(), Some(id.as_str()));
+        Ok(())
+    })
+}
+
+#[test]
+fn owner_end_and_expired_deadline_resolve_distinct_outcomes() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        let timed = waits
+            .register(request(WaitCondition::Key("deadline")))
+            .await
+            .expect("timeout wait registers");
+        let ended = waits
+            .register(request(WaitCondition::Reply))
+            .await
+            .expect("owner-end wait registers");
+        let client = pool.get().await?;
+        client
+            .execute(
+                "UPDATE coordination_waits SET expires_at = '2000-01-01T00:00:00Z' WHERE id = $1",
+                &[&timed.id],
+            )
+            .await?;
+        assert_eq!(waits.refresh(&timed.id, FOREIGN).await, Ok(None));
+        let timeout = waits
+            .refresh(&timed.id, MACHINE)
+            .await
+            .expect("refresh succeeds")
+            .expect("wait exists");
+        assert_eq!(timeout.outcome, WaitOutcome::Timeout);
+        assert!(timeout.completed_at.is_some());
+        client
+            .execute(
+                "UPDATE sessions SET status = 'completed' WHERE id = $1",
+                &[&OWNER],
+            )
+            .await?;
+        let owner_ended = waits
+            .refresh(&ended.id, MACHINE)
+            .await
+            .expect("refresh succeeds")
+            .expect("wait exists");
+        assert_eq!(owner_ended.outcome, WaitOutcome::OwnerEnded);
+        assert!(owner_ended.completed_at.is_some());
+        Ok(())
+    })
+}
+
+#[test]
+fn cancellation_checks_waiter_and_keeps_an_outcome_that_already_won() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        let request = request(WaitCondition::Reply);
+        let first = waits.register(request).await.expect("first wait registers");
+        assert_eq!(
+            waits.cancel(&first.id, OWNER).await,
+            Err(WaitError::NotOwned)
+        );
+        let cancelled = waits
+            .cancel(&first.id, WAITER)
+            .await
+            .expect("waiter can cancel");
+        assert_eq!(cancelled.outcome, WaitOutcome::Cancelled);
+        assert!(cancelled.completed_at.is_some());
+        let second = waits
+            .register(request)
+            .await
+            .expect("registration after cancel");
+        send(pool, 40, "message", None).await?;
+        let settled = waits
+            .cancel(&second.id, WAITER)
+            .await
+            .expect("settled wait remains visible");
+        assert_eq!(settled.outcome, WaitOutcome::Replied);
+        Ok(())
+    })
+}
+
+#[test]
+fn invalid_requests_do_not_create_waits_and_background_waits_require_self() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        for (invalid, expected) in [
+            (
+                request(WaitCondition::Key(" ")),
+                WaitError::InvalidCondition,
+            ),
+            (
+                request(WaitCondition::Statuses(&["invented"])),
+                WaitError::InvalidCondition,
+            ),
+            (
+                request(WaitCondition::Statuses(&[])),
+                WaitError::InvalidCondition,
+            ),
+            (
+                request(WaitCondition::Background("external")),
+                WaitError::InvalidOwner,
+            ),
+            (
+                WaitRequest {
+                    owner: WAITER,
+                    ..request(WaitCondition::Reply)
+                },
+                WaitError::InvalidOwner,
+            ),
+            (
+                WaitRequest {
+                    owner: FOREIGN,
+                    ..request(WaitCondition::Reply)
+                },
+                WaitError::MissingOwner,
+            ),
+            (
+                WaitRequest {
+                    waiter: FOREIGN,
+                    ..request(WaitCondition::Reply)
+                },
+                WaitError::MissingWaiter,
+            ),
+            (
+                WaitRequest {
+                    timeout_seconds: f64::NAN,
+                    ..request(WaitCondition::Reply)
+                },
+                WaitError::InvalidTimeout,
+            ),
+            (
+                WaitRequest {
+                    timeout_seconds: 3601.0,
+                    ..request(WaitCondition::Reply)
+                },
+                WaitError::InvalidTimeout,
+            ),
+        ] {
+            assert_eq!(waits.register(invalid).await, Err(expected));
+        }
+        let count: i64 = pool
+            .get()
+            .await?
+            .query_one("SELECT count(*) FROM coordination_waits", &[])
+            .await?
+            .get(0);
+        assert_eq!(count, 0);
+        let background = waits
+            .register(WaitRequest {
+                owner: WAITER,
+                ..request(WaitCondition::Background("build"))
+            })
+            .await
+            .expect("self-owned background wait registers");
+        assert_eq!(background.outcome, WaitOutcome::Waiting);
+        let stored: String = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT condition_key FROM coordination_waits WHERE id = $1",
+                &[&background.id],
+            )
+            .await?
+            .get(0);
+        assert_eq!(stored, r#"["build",null]"#);
+        Ok(())
+    })
+}
+
+#[test]
+fn registration_waits_for_the_owner_transaction_then_sees_its_status() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        let mut owner = pool.get().await?;
+        let tx = owner.transaction().await?;
+        let backend: i32 = tx.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+        tx.execute(
+            "UPDATE sessions SET status = 'idle' WHERE id = $1",
+            &[&OWNER],
+        )
+        .await?;
+        let observer = pool.get().await?;
+        let mut registration =
+            std::pin::pin!(waits.register(request(WaitCondition::Statuses(&["idle"]))));
+        let observed_lock = async {
+            loop {
+                let is_blocked: bool = observer
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                      WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                        &[&backend],
+                    )
+                    .await?
+                    .get(0);
+                if is_blocked {
+                    return Ok::<_, tokio_postgres::Error>(());
+                }
+            }
+        };
+        tokio::select! {
+            result = &mut registration => panic!("registration returned before the owner committed: {result:?}"),
+            observed = tokio::time::timeout(Duration::from_secs(5), observed_lock) => observed??,
+        }
+        tx.commit().await?;
+        let wait = registration.await.expect("register after owner commits");
+        assert_eq!(wait.outcome, WaitOutcome::StatusMatched);
+        assert_eq!(wait.matched_status.as_deref(), Some("idle"));
+        Ok(())
+    })
+}
+
+#[test]
+fn refresh_rechecks_machine_after_waiting_on_the_owner() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        let wait = waits
+            .register(request(WaitCondition::Key("move")))
+            .await
+            .expect("wait registers before the waiter moves");
+        let mut owner = pool.get().await?;
+        owner
+            .execute(
+                "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+                &[&FOREIGN, &USER],
+            )
+            .await?;
+        // Establish the owner as the first row in the existing session lock order.
+        owner
+            .execute(
+                "UPDATE sessions SET created_at = '2000-01-01T00:00:00Z' WHERE id = $1",
+                &[&OWNER],
+            )
+            .await?;
+        owner
+            .execute(
+                "UPDATE coordination_waits SET expires_at = '2000-01-01T00:00:00Z' WHERE id = $1",
+                &[&wait.id],
+            )
+            .await?;
+        let tx = owner.transaction().await?;
+        let owner_backend: i32 = tx.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+        tx.query_one(
+            "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
+            &[&OWNER],
+        )
+        .await?;
+        let observer = pool.get().await?;
+        let mut refresh = std::pin::pin!(waits.refresh(&wait.id, MACHINE));
+        let move_waiter = async {
+            loop {
+                let blocked: bool = observer
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                      WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                        &[&owner_backend],
+                    )
+                    .await?
+                    .get(0);
+                if blocked {
+                    break;
+                }
+            }
+            observer
+                .execute(
+                    "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+                    &[&FOREIGN, &WAITER],
+                )
+                .await
+        };
+        let moved = tokio::select! {
+            result = &mut refresh => panic!("refresh returned while the owner was locked: {result:?}"),
+            moved = tokio::time::timeout(Duration::from_secs(5), move_waiter) => moved??,
+        };
+        assert_eq!(moved, 1);
+        tx.commit().await?;
+        let result = refresh.await.expect("refresh returns a scoped result");
+        let stored = observer
+            .query_one(
+                "SELECT outcome, completed_at FROM coordination_waits WHERE id = $1",
+                &[&wait.id],
+            )
+            .await?;
+        assert_eq!(
+            (
+                result.is_none(),
+                stored.get::<_, String>(0).as_str(),
+                stored.get::<_, Option<DateTime<Utc>>>(1)
+            ),
+            (true, "waiting", None),
+        );
+        Ok(())
+    })
+}

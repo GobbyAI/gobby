@@ -206,8 +206,10 @@ pub fn search_text(
     let mut conn = db::connect_readonly(&ctx.database_url)?;
     let expanded_paths = fts::expand_paths(options.paths);
     let path_patterns = fts::compile_patterns(&expanded_paths)?;
-    let has_path_filters = !expanded_paths.is_empty();
-    let fetch_limit = if has_path_filters {
+    // Rows filtered after the fetch are counted here. The database count would include rows a held
+    // checkout leaves out.
+    let count_kept = !expanded_paths.is_empty() || crate::config::anchored::current().is_some();
+    let fetch_limit = if count_kept {
         fts::FILTERED_FETCH_CAP
     } else {
         ((options.offset + options.limit) * 3).max(200)
@@ -220,8 +222,8 @@ pub fn search_text(
         &expanded_paths,
         fetch_limit,
     )?;
-    let cap_hint = (has_path_filters && all_results.len() >= fts::FILTERED_FETCH_CAP)
-        .then(filtered_fetch_cap_hint);
+    let cap_hint =
+        (count_kept && all_results.len() >= fts::FILTERED_FETCH_CAP).then(filtered_fetch_cap_hint);
     let path_hint =
         fts::path_filter_requires_post_filter(&expanded_paths).then(path_filter_post_filter_hint);
     let hint = token_budget::combine_hints(cap_hint, path_hint);
@@ -233,7 +235,7 @@ pub fn search_text(
         })
         .collect();
     let all_results = retain_indexed_results(&mut conn, ctx, all_results, |r| r.file_path.as_str());
-    let total = if has_path_filters {
+    let total = if count_kept {
         all_results.len()
     } else {
         fts::count_text_visible(&mut conn, query, ctx, options.language, &expanded_paths)?
@@ -289,7 +291,7 @@ pub fn search_content(
         },
     )?;
     let page = page_content(candidates, options.offset, options.limit, |file_path| {
-        scope::path_exists_in_current_project(ctx, file_path)
+        indexed_paths::present(ctx, file_path)
     });
 
     output::print_empty_diagnostic(
