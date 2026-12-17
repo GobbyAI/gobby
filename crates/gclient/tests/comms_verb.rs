@@ -212,7 +212,7 @@ async fn status_names_failed_inactive_and_disabled_channels() {
 async fn refused_reads_print_the_escaped_body_and_fail() {
     for arguments in READS {
         let reply = json!({"detail": "down\u{202e}"});
-        let output = run_words(arguments, Some((503, reply))).await;
+        let output = run_words(arguments, Some((500, reply))).await;
         let subject = if arguments == READS[0] {
             "channel status"
         } else {
@@ -277,8 +277,8 @@ async fn backend_failures_print_a_fixed_error_without_the_daemon_text() {
     }
 }
 
-/// An error body past 16 KiB is dropped unread, and a 502 or 503 that is not a JSON object
-/// could have come from anything, so both print the status alone.
+/// An error body past 16 KiB is dropped, and the text of a 502 or 503 could have come from
+/// anything, so both print the status alone.
 #[tokio::test]
 async fn oversized_and_unclassified_errors_print_only_the_status() {
     let oversized = || json!({"detail": "x".repeat(16 * 1024)});
@@ -293,6 +293,11 @@ async fn oversized_and_unclassified_errors_print_only_the_status() {
         (
             503,
             json!(["synthetic text"]),
+            "daemon backend unavailable (HTTP 503)",
+        ),
+        (
+            503,
+            json!({"detail": "synthetic text"}),
             "daemon backend unavailable (HTTP 503)",
         ),
     ] {
