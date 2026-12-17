@@ -63,6 +63,7 @@ def register_routes(app: FastAPI, server: "HTTPServer") -> None:
         create_codex_thread_credential_router,
     )
     from gobby.servers.routes.mcp.endpoints.compat import create_compat_router
+    from gobby.servers.routes.mcp.endpoints.compat_policy import create_policy_router
     from gobby.servers.routes.node_hooks import create_node_hooks_router
     from gobby.servers.routes.node_runs import create_node_runs_router
     from gobby.servers.routes.nodes import create_nodes_router
@@ -87,6 +88,7 @@ def register_routes(app: FastAPI, server: "HTTPServer") -> None:
     app.include_router(create_cron_router(server))
     app.include_router(create_mcp_router())
     app.include_router(create_compat_router(server))
+    app.include_router(create_policy_router())
     app.include_router(create_hooks_router(server))
     app.include_router(create_codex_thread_credential_router(server))
     app.include_router(create_node_hooks_router(server))

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderMap, HeaderValue, Request, Response, request::Parts};
 use gobby_core::admission::{
     Admission, AgentClaims, Caller, Confinement, InternalCall, InternalCallError, OutboundRequest,
@@ -18,7 +18,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
 use gobby_daemon::front_door::auth::KeyIdentity;
 use gobby_daemon::front_door::health::BackendState;
-use gobby_daemon::front_door::internal_call::VerifiedCredential;
+use gobby_daemon::front_door::internal_call::{InternalCaller, VerifiedCredential};
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::lifecycle::worker_exchange::{
@@ -37,7 +37,7 @@ use gobby_daemon::mcp::session::{EffectBarrier, OwnerKey};
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::periodic::PeriodicRequest;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::common::fixture_args::fixture_args;
@@ -240,7 +240,7 @@ struct PolicyHolds {
 struct Worker {
     frames: Arc<Mutex<Vec<Value>>>,
     reply: Value,
-    holds: Arc<Mutex<Option<Arc<PolicyHolds>>>>,
+    holds: Option<Arc<PolicyHolds>>,
 }
 
 impl WorkerChannel for Worker {
@@ -250,26 +250,17 @@ impl WorkerChannel for Worker {
             .lock()
             .expect("worker frames")
             .push(frame["body"].clone());
-        let holds = self.holds.lock().expect("policy holds").clone();
-        let mut result = self.reply.clone();
-        if let Some(holds) = holds {
-            match frame["body"]["op"].as_str() {
-                Some("periodic.schedule") => {
-                    holds.periodic_started.notify_one();
-                    holds.release_periodic.notified().await;
-                    result = json!({});
-                }
-                Some(POLICY_OP) => {
-                    let arguments = &frame["body"]["params"]["request"]["caller"]["arguments"];
-                    if arguments["input"] == "slow" {
-                        holds.pass_started.notify_one();
-                        holds.release_pass.notified().await;
-                    }
-                    result["arguments"] = arguments.clone();
-                }
-                _ => {}
-            }
-        }
+        let result = if let Some(holds) = &self.holds {
+            assert_eq!(
+                frame["body"]["op"], "periodic.schedule",
+                "policy must use HTTP"
+            );
+            holds.periodic_started.notify_one();
+            holds.release_periodic.notified().await;
+            json!({})
+        } else {
+            self.reply.clone()
+        };
         Ok(json!({
             "protocol_version": 1,
             "generation": frame["generation"],
@@ -290,6 +281,53 @@ fn exchange(worker: Worker, generation: u64) -> (ExchangeDriver, ExchangeClient<
     )
 }
 
+async fn policy_backend(holds: Arc<PolicyHolds>) -> (InternalCaller, oneshot::Sender<()>) {
+    const PATH: &str = "/api/internal/mcp-compat/tools/policy";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("policy listener");
+    let target = listener.local_addr().expect("policy listener address");
+    let router = axum::Router::new().route(
+        PATH,
+        axum::routing::post(move |headers: HeaderMap, body: Bytes| async move {
+            assert_eq!(headers["x-gobby-internal-call"], "boot-secret");
+            assert_eq!(headers["x-gobby-caller-class"], "daemon_owned");
+            assert!(!headers.contains_key("authorization"));
+            let wire: Value = serde_json::from_slice(&body).expect("policy request JSON");
+            assert_eq!(wire["generation"], 7);
+            assert!(wire["deadline_ms"].as_u64().is_some());
+            let policy = &wire["request"];
+            assert_eq!(policy["phase"], "before");
+            assert!(
+                policy.get("arguments").is_none(),
+                "duplicate policy arguments"
+            );
+            let call = &policy["caller"];
+            assert_eq!(call["server_name"], SERVER);
+            assert_eq!(call["tool_name"], TOOL);
+            let arguments = &call["arguments"];
+            if arguments["input"] == "slow" {
+                holds.pass_started.notify_one();
+                holds.release_pass.notified().await;
+            }
+            let mut reply = allow();
+            reply["arguments"] = arguments.clone();
+            axum::Json(reply)
+        }),
+    );
+    let (stop, stopped) = oneshot::channel();
+    tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            })
+            .await
+            .expect("serve policy");
+    });
+    let state = FrontDoorState::new(target, BackendState::Down, auth(Arc::new(FixedKey(KEY))));
+    (InternalCaller::new(state), stop)
+}
+
 struct Fixture {
     door: FrontDoor,
     worker: Worker,
@@ -298,6 +336,7 @@ struct Fixture {
     effects: Arc<Effects>,
     _driver: ExchangeDriver,
     _status: watch::Sender<BackendStatus>,
+    _policy_stop: Option<oneshot::Sender<()>>,
 }
 
 /// Who the fixture's MCP session is held for and how its callers are verified.
@@ -310,6 +349,7 @@ struct Door {
     as_caller: Option<Caller>,
     /// The database caller authorities are read from.
     database_url: String,
+    policy_holds: Option<Arc<PolicyHolds>>,
 }
 
 impl Default for Door {
@@ -319,6 +359,7 @@ impl Default for Door {
             cookies: None,
             as_caller: None,
             database_url: "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test".into(),
+            policy_holds: None,
         }
     }
 }
@@ -335,7 +376,7 @@ impl Fixture {
         let worker = Worker {
             frames: Arc::default(),
             reply,
-            holds: Arc::default(),
+            holds: door.policy_holds.clone(),
         };
         let (driver, client) = exchange(worker.clone(), 7);
         let (publish, current) = watch::channel(Some(client));
@@ -346,7 +387,15 @@ impl Fixture {
                 .map(|(key, backend)| (key.clone(), backend))
                 .collect(),
         };
-        let built = BackendTable::new(entries, serve_policy(WorkerHandle::new(current)));
+        let mut worker_handle = WorkerHandle::new(current);
+        let policy_stop = if let Some(holds) = door.policy_holds {
+            let (caller, stop) = policy_backend(holds).await;
+            worker_handle = worker_handle.with_policy_http(caller);
+            Some(stop)
+        } else {
+            None
+        };
+        let built = BackendTable::new(entries, serve_policy(worker_handle));
         assert!(
             built.is_ok(),
             "production policy must admit a Native entry: {:?}",
@@ -401,6 +450,7 @@ impl Fixture {
             effects,
             _driver: driver,
             _status: status,
+            _policy_stop: policy_stop,
         }
     }
 
@@ -509,13 +559,13 @@ fn lease() -> (String, String) {
 
 #[tokio::test]
 async fn independent_policy_passes_finish_while_a_pass_and_periodic_exchange_are_held() {
+    let holds = Arc::new(PolicyHolds::default());
     let door = Door {
         database_url: std::env::var("DATABASE_URL").expect("isolated policy test database"),
+        policy_holds: Some(Arc::clone(&holds)),
         ..Door::default()
     };
     let fixture = Arc::new(Fixture::with(GatewayMount::Native, allow(), door).await);
-    let holds = Arc::new(PolicyHolds::default());
-    *fixture.worker.holds.lock().expect("policy holds") = Some(Arc::clone(&holds));
     let periodic = fixture
         .publish
         .borrow()
@@ -727,6 +777,7 @@ fn a_native_handler_sees_the_operator_for_an_api_key_and_a_class_a_cookie() {
             cookies: Some(Arc::new(SessionCookieVerifier::new(Arc::new(pool)))),
             as_caller: None,
             database_url: run.url().to_owned(),
+            policy_holds: None,
         };
         let by_cookie = Fixture::with(GatewayMount::Native, allow(), door).await;
         let answer = by_cookie

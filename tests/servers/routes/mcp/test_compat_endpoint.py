@@ -779,7 +779,7 @@ async def test_encode_reply_counts_the_whole_reply_and_re_encodes_it() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_assembled_app_registers_exactly_the_four_compat_post_routes(world: World) -> None:
+async def test_assembled_app_registers_exact_compat_post_routes(world: World) -> None:
     routes = {
         (route.path, method)
         for route in world.app.routes
@@ -797,6 +797,7 @@ async def test_assembled_app_registers_exactly_the_four_compat_post_routes(world
         (f"{PREFIX}/tools/list", "POST"),
         (f"{PREFIX}/tools/schema", "POST"),
         (f"{PREFIX}/tools/call", "POST"),
+        (f"{PREFIX}/tools/policy", "POST"),
     }
 
 
