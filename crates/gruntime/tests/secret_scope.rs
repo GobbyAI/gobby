@@ -5,18 +5,75 @@
 //! managed slots use them, touch a row only when its description equals the caller's
 //! marker. Every value here is synthetic and no assertion message carries one.
 
+use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use gobby_core::postgres_pool::Pool;
 use gobby_runtime::secret_write::{self, SecretWriteError};
 use gobby_runtime::secrets::SecretStore;
+use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use super::common::{TestDb, database_case, pool};
 
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
+
+/// Runs `[operation, name, project, value]` steps on Python's `SecretStore` and prints what
+/// each read answered.
+const PYTHON_STORE: &str = r#"
+import json
+import os
+import sys
+from pathlib import Path
+
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.secrets import SecretStore
+
+db = PostgresHubDatabase(os.environ['DATABASE_URL'])
+try:
+    store = SecretStore(db, gobby_home=Path(os.environ['GOBBY_HOME']))
+    answers = []
+    for operation, name, project, value in json.load(sys.stdin):
+        if operation == 'set':
+            store.set(name, value, 'mcp_server', project_id=project)
+        else:
+            answers.append(store.get(name, project_id=project))
+    print(json.dumps(answers))
+finally:
+    db.close()
+"#;
+
+/// Python's answers to the reads in `steps`, over the hub at `url` and the key file in
+/// `home`. The steps go through stdin, and a failure repeats none of Python's output.
+pub(super) async fn python_store(url: &str, home: &Path, steps: &Value) -> Result<Value> {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut python = tokio::process::Command::new("uv")
+        .args(["run", "--no-sync", "python", "-c", PYTHON_STORE])
+        .current_dir(&repository)
+        .env("PYTHONPATH", repository.join("src"))
+        .env("GOBBY_HOME", home)
+        .env("GOBBY_TEST_PROTECT", "1")
+        .env("DATABASE_URL", url)
+        .env_remove("GOBBY_SECRET_KEK_PASSPHRASE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("run Python's secret store")?;
+    let mut stdin = python.stdin.take().context("Python's stdin")?;
+    stdin.write_all(steps.to_string().as_bytes()).await?;
+    drop(stdin);
+    let output = python.wait_with_output().await?;
+    ensure!(output.status.success(), "Python's secret store failed");
+    serde_json::from_slice(&output.stdout)
+        .ok()
+        .context("Python's secret store answered no JSON")
+}
 
 struct Scoped {
     pool: Arc<Pool>,
@@ -25,7 +82,7 @@ struct Scoped {
     /// A second project, whose same-name rows `project` must never read or change.
     other: Uuid,
     global: Uuid,
-    _home: TempDir,
+    home: TempDir,
 }
 
 impl Scoped {
@@ -44,7 +101,7 @@ impl Scoped {
             project,
             other,
             global: Uuid::parse_str(GLOBAL_PROJECT_ID)?,
-            _home: home,
+            home,
         })
     }
 
@@ -762,6 +819,98 @@ async fn owned_writes_keep_the_category_and_name_refusals() -> Result<()> {
         }
         assert!(hub.rows("mine").await?.is_empty());
         assert!(hub.rows("not a name").await?.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn set_in_round_trips_with_python() -> Result<()> {
+    database_case(async |db| {
+        let hub = Scoped::new(db).await?;
+        let project = Some(hub.project);
+        let scope = hub.project.to_string();
+        hub.store
+            .set_in("from_rust", "rust-global", "general", None, None)
+            .await?;
+        hub.store
+            .set_in("from_rust", "rust-project", "mcp_server", None, project)
+            .await?;
+        hub.store
+            .set_in("shared", "rust-shared", "general", None, None)
+            .await?;
+        let rust_row = hub.id("from_rust", hub.project).await?;
+
+        let answers = python_store(
+            &db.url,
+            hub.home.path(),
+            &json!([
+                ["get", "from_rust", scope, null],
+                ["get", "from_rust", null, null],
+                ["get", "shared", scope, null],
+                ["set", "from_rust", scope, "python-update"],
+                ["set", "from_python", null, "python-global"],
+                ["set", "from_python", scope, "python-project"],
+            ]),
+        )
+        .await?;
+        assert!(
+            answers == json!(["rust-project", "rust-global", "rust-shared"]),
+            "Python does not read what set_in wrote in each scope"
+        );
+
+        assert!(
+            hub.store
+                .secret_scoped("from_rust", project)
+                .await?
+                .as_deref()
+                == Some("python-update"),
+            "the project read does not answer Python's update"
+        );
+        assert_eq!(
+            hub.id("from_rust", hub.project).await?,
+            rust_row,
+            "Python's upsert made a new row"
+        );
+        assert!(
+            hub.store.secret("from_rust").await?.as_deref() == Some("rust-global"),
+            "Python's project update changed the global secret"
+        );
+        assert!(
+            hub.store
+                .secret_scoped("from_python", project)
+                .await?
+                .as_deref()
+                == Some("python-project"),
+            "the project read does not answer Python's project secret"
+        );
+        assert!(
+            hub.store.secret("from_python").await?.as_deref() == Some("python-global"),
+            "the global read does not answer Python's global secret"
+        );
+
+        let python_row = hub.id("from_python", hub.project).await?;
+        hub.store
+            .set_in("from_python", "rust-update", "mcp_server", None, project)
+            .await?;
+        assert_eq!(
+            hub.id("from_python", hub.project).await?,
+            python_row,
+            "the upsert over Python's row made a new row"
+        );
+        let answers = python_store(
+            &db.url,
+            hub.home.path(),
+            &json!([
+                ["get", "from_python", scope, null],
+                ["get", "from_python", null, null],
+            ]),
+        )
+        .await?;
+        assert!(
+            answers == json!(["rust-update", "python-global"]),
+            "Python does not read the upsert over its own row"
+        );
         Ok(())
     })
     .await

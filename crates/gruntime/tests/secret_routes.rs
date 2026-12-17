@@ -29,6 +29,7 @@ use uuid::Uuid;
 use super::common::{
     TestDb, api_key_admission, call, claims, database_case, family, json_body, pool,
 };
+use super::secret_scope::python_store;
 
 const SECRETS: &str = "/api/config/secrets";
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
@@ -1026,6 +1027,153 @@ async fn invalid_bodies_are_422() -> Result<()> {
             .await?;
         assert_eq!(saved_as(&extra), saved("mine", "general", None));
         assert_eq!(hub.store.secret("mine").await?.as_deref(), Some("kept"));
+        Ok(())
+    })
+    .await
+}
+
+/// Every row but those in `project`'s scope, as [`Hub::state`] gives them.
+async fn state_outside(hub: &Hub, project: Uuid) -> Result<Vec<String>> {
+    let project = project.to_string();
+    let mut rows = hub.state().await?;
+    rows.retain(|row| !row.ends_with(&project));
+    Ok(rows)
+}
+
+#[tokio::test]
+async fn save_writes_the_given_projects_secret() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::new(db).await?;
+        let project = Uuid::new_v4();
+        db.seed_project(project).await?;
+        hub.seed_secret("bound", "global-value").await?;
+        hub.seed_config(QDRANT, r#""$secret:bound""#).await?;
+        let before = hub.state().await?;
+
+        // A config key references the global secret of this name. The project's own secret
+        // is no part of the config, so neither that secret nor the revision moves.
+        let answer = hub
+            .save(&json!({
+                "name": " Bound ", "value": "project-value",
+                "category": "mcp_server", "description": "Mine", "project_id": project,
+            }))
+            .await?;
+        assert_eq!(
+            saved_as(&answer),
+            (
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "name": "bound",
+                    "category": "mcp_server",
+                    "description": "Mine",
+                    "project_id": project,
+                    "scope": "project",
+                }),
+            )
+        );
+        assert!(
+            state_outside(&hub, project).await? == before,
+            "the project save changed something outside its scope"
+        );
+
+        let again = hub
+            .save(&json!({"name": "bound", "value": "project-update", "project_id": project}))
+            .await?;
+        assert_eq!(
+            again.1["secret"]["id"], answer.1["secret"]["id"],
+            "the second save made a new row"
+        );
+        assert!(
+            state_outside(&hub, project).await? == before,
+            "the project update changed something outside its scope"
+        );
+
+        let answers = python_store(
+            &db.url,
+            hub.home.path(),
+            &json!([
+                ["get", "bound", project, null],
+                ["get", "bound", null, null]
+            ]),
+        )
+        .await?;
+        assert!(
+            answers == json!(["project-update", "global-value"]),
+            "Python does not read the saved value in each scope"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_null_or_global_project_saves_the_global_secret() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::new(db).await?;
+        hub.seed_secret("bound", "before").await?;
+        hub.seed_config(QDRANT, r#""$secret:bound""#).await?;
+
+        // The global project's own id is still a config change of the keys that reference
+        // the secret, so the revision moves as it does with no project.
+        let mut revision = REVISION;
+        for (project, value) in [(Value::Null, "first"), (json!(GLOBAL_PROJECT_ID), "second")] {
+            let answer = hub
+                .save(&json!({"name": "bound", "value": value, "project_id": project}))
+                .await?;
+            assert_eq!(
+                saved_as(&answer),
+                saved(
+                    "bound",
+                    "general",
+                    Some(&format!("Config secret for {QDRANT}"))
+                )
+            );
+            revision += 1;
+            assert_eq!(hub.revision().await?, revision);
+            assert!(
+                hub.store.secret("bound").await?.as_deref() == Some(value),
+                "the global secret is not saved"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_unusable_project_saves_nothing() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::new(db).await?;
+        let before = hub.state().await?;
+
+        let invalid = detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid secret request");
+        for project in [
+            r#""""#,
+            r#""not-a-project""#,
+            r#""00000000-0000-0000-0000-00000000000""#,
+            r#""\ud800""#,
+            "1",
+            "false",
+            "[]",
+            "{}",
+        ] {
+            let body = format!(r#"{{"name": "mine", "value": "lost", "project_id": {project}}}"#);
+            assert_eq!(
+                hub.send(Method::POST, SECRETS, Some(body)).await?,
+                invalid,
+                "{project}"
+            );
+        }
+
+        let unknown = hub
+            .save(&json!({"name": "mine", "value": "lost", "project_id": Uuid::new_v4()}))
+            .await?;
+        assert_eq!(unknown, detail(StatusCode::BAD_REQUEST, "Unknown project"));
+        assert!(
+            hub.state().await? == before,
+            "a refused save wrote something"
+        );
         Ok(())
     })
     .await
