@@ -1,7 +1,7 @@
 use std::sync::{Mutex, MutexGuard};
 
 use gobby_ingress::handlers::agent::skill_hint::InstalledSkillTriggers;
-use gobby_workflows::event::{HookDecision, SessionSource};
+use gobby_workflows::event::{HookDecision, HookEventType, SessionSource};
 use serde_json::{Value, json};
 
 use super::*;
