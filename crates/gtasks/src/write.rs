@@ -15,6 +15,8 @@ use serde_json::Value;
 use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
 
+use crate::targets::CheckoutRefusal;
+
 pub mod annotations;
 pub mod backup;
 pub mod claim_transfer;
@@ -84,6 +86,8 @@ pub enum WriteError {
     /// The restore found no backup file at its path. Python's restore returns zero here;
     /// the public tool refuses instead.
     BackupMissing(PathBuf),
+    /// The MCP update's declared targets have no usable checkout; nothing is written.
+    Checkout(CheckoutRefusal),
     /// The transaction itself failed, including a stale write fence.
     Transaction(TransactionError),
 }
@@ -145,6 +149,7 @@ impl fmt::Display for WriteError {
             Self::BackupMissing(path) => {
                 write!(f, "No task backup file found at {}", path.display())
             }
+            Self::Checkout(refusal) => refusal.fmt(f),
             Self::Transaction(error) => error.fmt(f),
         }
     }

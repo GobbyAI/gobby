@@ -1,5 +1,9 @@
 #[path = "support/driver_cases.rs"]
 pub mod driver_cases;
+#[path = "support/lifecycle_fixtures.rs"]
+pub mod lifecycle_fixtures;
+#[path = "support/lifecycle_rewrite.rs"]
+pub mod lifecycle_rewrite;
 
 use driver_cases::*;
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
@@ -16,7 +20,7 @@ use gobby_workflows::{
         pass::Outcome,
         tool_class::ToolClassPolicy,
     },
-    event::{HookDecision, HookEventType, SessionSource},
+    event::{HookDecision, HookEventType, HookResponse, SessionSource},
     seams::{
         CheckoutFacts, NodeReadError, NodeReply, NodeRequest, PathFact, PathKind,
         memory::{ScriptedCheckout, ScriptedRead},
@@ -1909,4 +1913,183 @@ impl<B: gobby_workflows::seams::NodeCheckoutBackend> gobby_workflows::seams::Nod
             request => self.operation.read(machine_id, request),
         }
     }
+}
+
+/// Declines the turn on its own, as a lifecycle override does, without running the rule pass.
+struct UngatedBlock(Option<&'static str>);
+
+impl DriverLifecycle for UngatedBlock {
+    fn run<'a>(
+        &'a self,
+        _context: LifecycleContext<'a>,
+        _pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            Ok(DriverOutcome {
+                response: HookResponse {
+                    decision: HookDecision::Block,
+                    reason: self.0.map(str::to_owned),
+                    ..Default::default()
+                },
+                eager_changes: Map::new(),
+                staged_effects: Default::default(),
+                outcome: Outcome::ZeroMatch,
+                audit_records: Vec::new(),
+                observed_claim_task_id: None,
+            })
+        })
+    }
+}
+
+/// Runs the gated pass, then answers Allow anyway.
+struct GatedThenAllow;
+
+impl DriverLifecycle for GatedThenAllow {
+    fn run<'a>(
+        &'a self,
+        context: LifecycleContext<'a>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            let completed = pass
+                .evaluate(
+                    &[RuleTriggerEvent::BeforeTool],
+                    &context.event.data,
+                    context.variables,
+                    &Map::new(),
+                    PassMode::Full,
+                )
+                .await?;
+            assert_eq!(completed.response.decision, HookDecision::Block);
+            Ok(DriverOutcome {
+                response: Default::default(),
+                eager_changes: completed.eager_changes,
+                staged_effects: Default::default(),
+                outcome: completed.outcome,
+                audit_records: Vec::new(),
+                observed_claim_task_id: None,
+            })
+        })
+    }
+}
+
+/// A probe whose persisted variables name the step, plus the given extras.
+fn stepped_probe(extra: &[(&str, Value)]) -> Arc<Probe> {
+    let probe = Arc::new(Probe::default());
+    {
+        let mut persisted = probe.persisted.lock().expect("fixture variables");
+        persisted.insert("current_step".into(), json!("fixture-step"));
+        for (key, value) in extra {
+            persisted.insert((*key).to_owned(), value.clone());
+        }
+    }
+    probe
+}
+
+#[tokio::test]
+async fn final_block_without_gates_writes_one_row() {
+    for (reason, name) in [
+        (
+            Some("Rule enforced by Gobby: [fixture-override]\nfixture stop"),
+            "fixture-override",
+        ),
+        (Some("Synthetic final decline"), "rule-engine-block"),
+        (None, "rule-engine-block"),
+    ] {
+        let probe = stepped_probe(&[]);
+        let driver = subject(Vec::new(), probe.clone(), Arc::new(UngatedBlock(reason)));
+        let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+        let mut hook = event(SessionSource::Codex);
+        let mut admission = Admission(0);
+        let outcome = driver
+            .evaluate(input(
+                &mut hook,
+                Some(Uuid::from_u128(506)),
+                &classes,
+                &mut admission,
+            ))
+            .await
+            .expect("completed ungated block");
+
+        assert_eq!(outcome.response.decision, HookDecision::Block);
+        assert_eq!(outcome.response.reason.as_deref(), reason);
+        assert_eq!(
+            *probe.block_audit.lock().expect("audit rows"),
+            [(name.to_owned(), "fixture-step".to_owned())],
+            "audit rows for {reason:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gated_pass_that_ends_in_allow_writes_no_block_row() {
+    let probe = stepped_probe(&[]);
+    let driver = subject(
+        vec![StoredRule {
+            name: "fixture-block".into(),
+            definition: Some(json!({
+                "event": "before_tool", "mandatory": true,
+                "effects": [{"type": "block", "reason": "Synthetic gate declined"}],
+            })),
+            ..note_row()
+        }],
+        probe.clone(),
+        Arc::new(GatedThenAllow),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.data.insert("tool_name".into(), json!("Read"));
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(507)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("completed allow");
+
+    assert_eq!(outcome.response.decision, HookDecision::Allow);
+    assert!(probe.block_audit.lock().expect("audit rows").is_empty());
+}
+
+#[tokio::test]
+async fn native_stop_override_after_a_tool_failure_writes_its_row() {
+    let probe = stepped_probe(&[("tool_block_pending", json!(true))]);
+    let driver = subject(
+        Vec::new(),
+        probe.clone(),
+        Arc::new(lifecycle_rewrite::subject(
+            lifecycle_rewrite::Seams::default(),
+        )),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.event_type = HookEventType::Stop;
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(508)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("completed stop override");
+
+    assert_eq!(outcome.response.decision, HookDecision::Block);
+    let reason = outcome.response.reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.starts_with("Rule enforced by Gobby: [tool-failure-recovery]"),
+        "{reason:?}"
+    );
+    assert_eq!(
+        *probe.block_audit.lock().expect("audit rows"),
+        [(
+            "tool-failure-recovery".to_owned(),
+            "fixture-step".to_owned()
+        )]
+    );
 }

@@ -173,6 +173,8 @@ impl<'a> Ready<'a> {
 /// What a route made of one request.
 enum Outcome {
     Answer(Response<Body>),
+    /// Context resolution failed before any tool call could be counted.
+    ContextUnavailable(Response<Body>),
     Relay,
     /// Relay whole, and compare Python's answer with this one under the schema ledger.
     Compare(Value),
@@ -182,6 +184,7 @@ enum Outcome {
 /// every other route only by `POST`. Apart from a confined caller's, every request relays
 /// whole when the native runtime cannot serve it.
 pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
+    let start = tokio::time::Instant::now();
     // A confined caller reaches only the lists (the surface's browser scope), and no
     // Python serves it, so its list is answered natively and never relayed. Every other
     // row is a write it holds no authority for: it gets Python's class B refusal before
@@ -212,11 +215,11 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
     let outcome = if path == SCHEMA_PATH {
         schema(state, &ready, &parts, &bytes).await
     } else {
-        call(state, &ready, &parts, &bytes, &path).await
+        call(state, &ready, &parts, &bytes, &path, start).await
     };
     let resent = Request::from_parts(parts, resend(bytes, trailers));
     match outcome {
-        Outcome::Answer(response) => response,
+        Outcome::Answer(response) | Outcome::ContextUnavailable(response) => response,
         Outcome::Relay => proxy::forward(state, resent).await,
         Outcome::Compare(native) => {
             let response = proxy::forward(state, resent).await;
@@ -597,10 +600,8 @@ async fn call(
     parts: &Parts,
     bytes: &Bytes,
     path: &str,
+    start: tokio::time::Instant,
 ) -> Outcome {
-    let Ok(authority) = EffectAuthority::from_verified(parts, ready.pool).await else {
-        return Outcome::Relay;
-    };
     let (Some(body), Ok(wrapper)) = (object(bytes), wrapper_version(parts)) else {
         return Outcome::Relay;
     };
@@ -635,7 +636,7 @@ async fn call(
             }
         }
     };
-    let Some(mut rest) = read else {
+    let Some(rest) = read else {
         return Outcome::Relay;
     };
     if wrapper.is_some()
@@ -651,6 +652,105 @@ async fn call(
         Served::RestCall
     };
     let pass_runs = preflight::pass_runs(served, wrapper.is_some(), caller);
+    let scope = Scope::of(parts.extensions.get::<Admission>());
+    let call_id = parts.headers.get(CALL_ID_HEADER).map(HeaderValue::to_str);
+    let Ok(call_id) = call_id.transpose() else {
+        if EffectAuthority::from_verified(parts, ready.pool)
+            .await
+            .is_err()
+        {
+            return Outcome::Relay;
+        }
+        rest_shapes::count(&state.context, Counter::Total);
+        return Outcome::Answer(rest_shapes::refused(
+            StatusCode::BAD_REQUEST,
+            "Invalid x-gobby-call-id header",
+        ));
+    };
+    let ordinary = wrapper.is_some() && rest_shapes::ordinary_wrapper_tool(&rest.tool);
+    let budget = call_id
+        .and_then(|id| super::request_budget::RequestBudget::new(id, start, ordinary))
+        .map(Arc::new);
+    let identity = budget
+        .as_ref()
+        .and_then(|budget| budget.deadline())
+        .map(|deadline| (deadline, rest.server.clone(), rest.tool.clone()));
+    let run = dispatch_call(
+        state,
+        ready,
+        CallRequest {
+            rest,
+            parts,
+            body,
+            served,
+            pass_runs,
+            cli_internal,
+            scope: scope.as_ref(),
+            call_id,
+            budget: budget.clone(),
+        },
+    );
+    let outcome = if let (Some(budget), Some((deadline, server, tool))) = (&budget, identity) {
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => {
+                Outcome::Answer(budget.reply_at_deadline(ready.cancel, scope.as_ref().zip(call_id), &server, &tool))
+            }
+            outcome = run => outcome,
+        }
+    } else {
+        run.await
+    };
+    match &outcome {
+        Outcome::Answer(response) => {
+            super::request_budget::account_reply(&state.context, response, budget.as_deref())
+        }
+        Outcome::ContextUnavailable(_) => {
+            if let Some(budget) = &budget {
+                budget.report("context_unavailable", false);
+            }
+        }
+        Outcome::Relay | Outcome::Compare(_) => {
+            if let Some(budget) = &budget {
+                budget.report("relayed", false);
+            }
+        }
+    }
+    outcome
+}
+
+struct CallRequest<'a> {
+    rest: RestCall,
+    parts: &'a Parts,
+    body: Value,
+    served: Served,
+    pass_runs: bool,
+    cli_internal: bool,
+    scope: Option<&'a Scope>,
+    call_id: Option<&'a str>,
+    budget: Option<Arc<super::request_budget::RequestBudget>>,
+}
+
+async fn dispatch_call(
+    state: &FrontDoorState,
+    ready: &Ready<'_>,
+    request: CallRequest<'_>,
+) -> Outcome {
+    let CallRequest {
+        mut rest,
+        parts,
+        body,
+        served,
+        pass_runs,
+        cli_internal,
+        scope,
+        call_id,
+        budget,
+    } = request;
+    let Ok(authority) = EffectAuthority::from_verified(parts, ready.pool).await else {
+        return Outcome::Relay;
+    };
+    let per_tool = matches!(served, Served::RestPerTool);
     let backend = ready.tools.table().backend(&rest.server, &rest.tool);
     let native = backend == Backend::Native;
     // A Native call is bounded by its own handler; a Proxy call by Python's tool timeout,
@@ -665,26 +765,16 @@ async fn call(
     // one is checked again by the Proxy backend before it is sent.
     let encoded = outbound(&rest, &body, cli_internal, timeout);
     if encoded.len() > REQUEST_MAX_BYTES {
-        rest_shapes::count(&state.context, Counter::Total);
         let answer =
             rest_shapes::request_too_large(&rest.server, &rest.tool, encoded.chars().count());
-        return Outcome::Answer(too_large(state, &answer));
+        return Outcome::Answer(super::request_budget::tag_reply(&answer));
     }
     drop(encoded);
     // The caller's cancel namespace, its verified bound session, and the call's own id. A
     // live tombstone for the id answers before any context request, and again once the
     // context is resolved and before the pass; the call entry's admit stays authoritative.
-    let scope = Scope::of(parts.extensions.get::<Admission>());
-    // An id that is not readable text is refused: run as a call with no id, it would ignore
-    // a cancel that names it.
-    let call_id = parts.headers.get(CALL_ID_HEADER).map(HeaderValue::to_str);
-    let Ok(call_id) = call_id.transpose() else {
-        rest_shapes::count(&state.context, Counter::Total);
-        let error = "Invalid x-gobby-call-id header";
-        return Outcome::Answer(rest_shapes::refused(StatusCode::BAD_REQUEST, error));
-    };
-    if tombstoned(ready.cancel, scope.as_ref(), call_id) {
-        return cancelled(state, &rest.server, &rest.tool);
+    if tombstoned(ready.cancel, scope, call_id) {
+        return cancelled(&rest.server, &rest.tool);
     }
     // A Native registry server is the gateway's own, which Python's checks never cover. For
     // any other, the call route asks even for an unmarked Proxy call, for Python's server
@@ -699,25 +789,24 @@ async fn call(
             // A failed verdict-only ask leaves the call as it stands without one.
             Err(_) if !contextual => None,
             Err(NoContext::Refused(refusal)) => {
-                rest_shapes::count(&state.context, Counter::Total);
                 return Outcome::Answer(*refusal);
             }
-            Err(NoContext::Unavailable(unavailable)) => return Outcome::Answer(*unavailable),
+            Err(NoContext::Unavailable(unavailable)) => {
+                return Outcome::ContextUnavailable(*unavailable);
+            }
         }
     } else {
         None
     };
     if let Some(reply) = reply.as_ref().filter(|_| checked)
-        && let Some(answer) = rest_shapes::server_checks(
-            &state.context,
-            reply.server_resolution.as_ref(),
-            &mut rest.server,
-        )
+        && let Some(answer) =
+            rest_shapes::server_checks(reply.server_resolution.as_ref(), &mut rest.server)
     {
         return Outcome::Answer(answer);
     }
     let backend = ready.tools.table().backend(&rest.server, &rest.tool);
-    let context = if let Some(reply) = reply.filter(|_| backend != Backend::Proxy || pass_runs) {
+    let mut context = if let Some(reply) = reply.filter(|_| backend != Backend::Proxy || pass_runs)
+    {
         // An unbound pass-running call is never dispatched natively: Python answers it. A
         // Proxy call goes to the endpoint, behind which Python dispatches it anyway.
         if pass_runs && reply.session_id.is_none() && backend != Backend::Proxy {
@@ -746,10 +835,13 @@ async fn call(
             .with_cli_internal(cli_internal)
     };
     // A cancel that landed while the context was resolved: the last point before the pass.
-    if tombstoned(ready.cancel, scope.as_ref(), call_id) {
-        return cancelled(state, &rest.server, &rest.tool);
+    if let Some(budget) = &budget {
+        budget.context_done();
     }
-    rest_shapes::count(&state.context, Counter::Total);
+    context.request_budget = budget;
+    if tombstoned(ready.cancel, scope, call_id) {
+        return cancelled(&rest.server, &rest.tool);
+    }
     let entry = CallEntry::new(
         Arc::clone(ready.tools),
         Arc::clone(ready.cancel),
@@ -759,7 +851,7 @@ async fn call(
     let answer = entry
         .call_rest(RestEntryCall {
             inbound: parts,
-            scope: scope.as_ref(),
+            scope,
             call_id,
             context,
             served,
@@ -777,21 +869,18 @@ async fn call(
         })
         .await;
     let shaped = match answer.form {
-        RestForm::BackendUnavailable => {
-            rest_shapes::count(&state.context, Counter::Failed);
-            return Outcome::Answer(state.backend_unavailable());
+        RestForm::BackendUnavailable => return Outcome::Answer(state.backend_unavailable()),
+        RestForm::RequestTooLarge => {
+            return Outcome::Answer(super::request_budget::tag_reply(&answer.result));
         }
-        RestForm::RequestTooLarge => return Outcome::Answer(too_large(state, &answer.result)),
-        RestForm::InternalError => {
-            rest_shapes::count(&state.context, Counter::Failed);
-            return Outcome::Answer(rest_shapes::internal_error());
+        RestForm::InternalError => return Outcome::Answer(rest_shapes::internal_error()),
+        RestForm::DeadlineElapsed => {
+            return Outcome::Answer(super::request_budget::tag_deadline(&answer.result));
         }
-        RestForm::ToolResult => rest_shapes::shaped(&state.context, answer.result, true),
-        RestForm::Plain | RestForm::Answered => {
-            rest_shapes::shaped(&state.context, answer.result, false)
-        }
+        RestForm::ToolResult => rest_shapes::shape(answer.result, true),
+        RestForm::Plain | RestForm::Answered => rest_shapes::shape(answer.result, false),
     };
-    Outcome::Answer(rest_shapes::ok(&shaped))
+    Outcome::Answer(super::request_budget::tag_reply(&shaped))
 }
 
 /// Whether `scope` holds a live tombstone for `call_id`, read without registering or
@@ -802,21 +891,11 @@ fn tombstoned(registry: &Registry, scope: Option<&Scope>, call_id: Option<&str>)
 
 /// The answer to a call to `server:tool` whose id its namespace already cancelled, as the
 /// call entry's admit answers it, with nothing sent.
-fn cancelled(state: &FrontDoorState, server: &str, tool: &str) -> Outcome {
-    rest_shapes::count(&state.context, Counter::Total);
+fn cancelled(server: &str, tool: &str) -> Outcome {
     let payload = Refused::Cancelled.payload(server, tool);
-    Outcome::Answer(rest_shapes::ok(&rest_shapes::shaped(
-        &state.context,
-        payload,
-        false,
+    Outcome::Answer(super::request_budget::tag_reply(&rest_shapes::shape(
+        payload, false,
     )))
-}
-
-/// The too-large `answer` to a request over the outbound bound, before the pass or after
-/// it, as it stands, counted as a failed call.
-fn too_large(state: &FrontDoorState, answer: &Value) -> Response<Body> {
-    rest_shapes::count(&state.context, Counter::Failed);
-    rest_shapes::ok(answer)
 }
 
 /// Serves `POST /api/mcp/tools/schema` for a Native tool named as written, with Python's

@@ -19,6 +19,8 @@ mod delete_claims;
 mod foreign_uuids;
 #[path = "mcp/update.rs"]
 mod update;
+#[path = "mcp/update_targets.rs"]
+mod update_targets;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

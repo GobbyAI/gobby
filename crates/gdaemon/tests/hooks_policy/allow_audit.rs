@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, ensure};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::hook_ledger::EpochScope;
+use gobby_core::telemetry::{SampleValue, Telemetry};
 use gobby_daemon::front_door::hook_execution::RulePass;
 use gobby_daemon::front_door::hook_runtime::allow_audit::{AllowAuditCounts, AllowAuditSettings};
 use gobby_daemon::front_door::hook_runtime::policy::{adapter_execution, rule_pass};
@@ -58,6 +59,7 @@ fn hook_pass_writes_its_allow_line() -> Result<()> {
     assert_allow_line(&lines[0], RULE)?;
     std::thread::sleep(SETTLE);
     assert_eq!(capture.lines(RULE)?.len(), 1, "one allowing rule, one line");
+    assert_rule_metrics(RULE, "allow", Some(&lines[0]))?;
     Ok(())
 }
 
@@ -88,6 +90,7 @@ fn gateway_pass_writes_its_allow_line() -> Result<()> {
 
     let lines = capture.lines_within(RULE, 1, WAIT)?;
     assert_allow_line(&lines[0], RULE)?;
+    assert_rule_metrics(RULE, "allow", Some(&lines[0]))?;
     Ok(())
 }
 
@@ -198,6 +201,35 @@ fn blocking_pass_writes_no_allow_line() -> Result<()> {
         capture.lines(RULE)?.is_empty(),
         "a block is audited in the hub, not as an allow line"
     );
+    assert_rule_metrics(RULE, "block", None)?;
+    Ok(())
+}
+
+fn assert_rule_metrics(rule: &str, result: &str, allow_line: Option<&str>) -> Result<()> {
+    let labels = [("result", result.to_owned()), ("rule", rule.to_owned())];
+    let samples = Telemetry::global().snapshot();
+    let value = |name| {
+        samples
+            .iter()
+            .find(|sample| sample.name == name && sample.labels == labels)
+            .map(|sample| &sample.value)
+    };
+    assert_eq!(
+        value("rule_evaluations_total"),
+        Some(&SampleValue::Counter(1)),
+        "each {result} audit record increments the labeled evaluation counter"
+    );
+    let Some(SampleValue::Histogram { count, sum }) = value("rule_evaluation_duration_seconds")
+    else {
+        anyhow::bail!("missing labeled evaluation duration histogram for {result}");
+    };
+    assert_eq!(*count, 1, "one duration observation for the audit record");
+    assert!(sum.is_finite() && *sum >= 0.0);
+    if let Some(line) = allow_line {
+        let record: Value = serde_json::from_str(line)?;
+        let latency_ms = record["latency_ms"].as_f64().context("audit latency")?;
+        assert!((*sum - latency_ms / 1000.0).abs() <= f64::EPSILON);
+    }
     Ok(())
 }
 

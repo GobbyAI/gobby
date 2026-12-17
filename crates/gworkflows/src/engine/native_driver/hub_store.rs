@@ -24,7 +24,7 @@ use crate::engine::observers::{
     release_session_dirty_files, skill_state,
 };
 
-/// The hub store: `session_variables` and block rows in `workflow_audit_log`.
+/// The hub store: `session_variables` and enforcement rows in `workflow_audit_log`.
 pub struct HubDriverStore<'p> {
     pool: &'p Pool,
     machine_id: Option<Uuid>,
@@ -280,6 +280,9 @@ const LOCK_CLAIMS: &str = "SELECT id::text, seq_num, \
 const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, event_type, rule_id, \
      result, tool_name, condition, reason) \
      VALUES ($1::text::uuid, $2, 'rule_eval', $3, 'block', $4, $5, $6)";
+const INSERT_SUPPRESSION: &str = "INSERT INTO workflow_audit_log (session_id, step, event_type, rule_id, \
+     result, tool_name, condition, reason) \
+     VALUES ($1::text::uuid, $2, 'rule_eval', $3, 'allow', $4, '-', $5)";
 
 impl DriverStore for HubDriverStore<'_> {
     fn base_merge_checkout<'a>(
@@ -440,6 +443,38 @@ impl DriverStore for HubDriverStore<'_> {
         })
     }
 
+    fn audit_suppression<'a>(
+        &'a self,
+        session_id: Uuid,
+        step: &'a str,
+        tool_name: &'a str,
+        rule_name: &'a str,
+        reason: &'a str,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let written = match self.pool.get().await {
+                Ok(client) => client
+                    .execute(
+                        INSERT_SUPPRESSION,
+                        &[
+                            &session_id.to_string(),
+                            &step,
+                            &rule_name,
+                            &tool_name,
+                            &reason,
+                        ],
+                    )
+                    .await
+                    .map(drop)
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            if let Err(error) = written {
+                tracing::warn!("Workflow suppression audit failed: {error}");
+            }
+        })
+    }
+
     fn audit<'a>(
         &'a self,
         session_id: Uuid,
@@ -573,6 +608,21 @@ impl DriverStore for OwnedHubDriverStore {
         claims: &'a ClaimMerge,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move { self.store().merge(session_id, changes, claims).await })
+    }
+
+    fn audit_suppression<'a>(
+        &'a self,
+        session_id: Uuid,
+        step: &'a str,
+        tool_name: &'a str,
+        rule_name: &'a str,
+        reason: &'a str,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            self.store()
+                .audit_suppression(session_id, step, tool_name, rule_name, reason)
+                .await
+        })
     }
 
     fn audit<'a>(
