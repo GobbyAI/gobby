@@ -2,7 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::node_commands::{ReportAgent, ReportBody, ReportExit};
+use chrono::{DateTime, TimeDelta, Utc};
+use gobby_agents::effects::EffectFailure;
+
+use crate::node_commands::{CancelPayload, ReplyResult, ReportAgent, ReportBody, ReportExit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TerminalKey<'a> {
@@ -174,4 +177,36 @@ pub fn select_unlaunched_exit(
         transition,
         cleanup_run,
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AbsentSettlement {
+    Wait,
+    Fence(CancelPayload),
+    MarkExited,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeadRunState {
+    Missing,
+    Active,
+    Terminal,
+}
+
+pub fn select_absent_settlement(
+    _key: TerminalKey<'_>,
+    _state: TerminalState<'_>,
+    _attempt_started_at: DateTime<Utc>,
+    _now: DateTime<Utc>,
+    _in_doubt: TimeDelta,
+) -> AbsentSettlement {
+    AbsentSettlement::Wait
+}
+
+pub fn fence_proves_stop(_reply: Result<&ReplyResult, &EffectFailure>) -> bool {
+    false
+}
+
+pub fn select_dead_cleanup(_run: DeadRunState, _dead_reason: Option<&str>) -> Option<&str> {
+    None
 }
