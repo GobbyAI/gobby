@@ -1,4 +1,4 @@
-//! Dormant `tasks list` argument and output contract.
+//! Dormant task list and ready queue commands.
 
 use std::collections::HashMap;
 use std::io::{self, IsTerminal};
@@ -8,7 +8,7 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{not_found, OperatorClient, OperatorOutput};
+use super::{escape_terminal_text, not_found, OperatorClient, OperatorOutput};
 use crate::command::CommandError;
 
 #[path = "tasks_list_render.rs"]
@@ -64,6 +64,8 @@ struct Options<'a> {
     state: Option<&'a str>,
     project: Option<&'a str>,
     limit: i64,
+    priority: Option<i32>,
+    task_type: Option<&'a str>,
     claimed: bool,
     unclaimed: bool,
     active: bool,
@@ -73,20 +75,36 @@ struct Options<'a> {
     blocked: bool,
     group: bool,
     json: bool,
+    flat: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Verb {
+    List,
+    Ready,
 }
 
 pub(super) async fn run(
+    verb: Verb,
     arguments: &[String],
     cwd: &Path,
     client: &OperatorClient,
     terminal: Option<Terminal>,
 ) -> OperatorOutput {
-    let options = match parse(arguments) {
+    let parsed = match verb {
+        Verb::List => parse(arguments),
+        Verb::Ready => parse_ready(arguments),
+    };
+    let options = match parsed {
         Ok(options) => options,
         Err(output) => return output,
     };
-    match list(options, cwd, client, terminal).await {
+    match list(verb, options, cwd, client, terminal).await {
         Ok(output) => output,
+        Err(mut error) if matches!(verb, Verb::Ready) => {
+            error.message = escape_terminal_text(&error.message).into_owned();
+            OperatorOutput::from_error(error)
+        }
         Err(error) => OperatorOutput::from_error(error),
     }
 }
@@ -104,7 +122,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             }
             break;
         }
-        let (flag, attached) = split_option(argument);
+        let (flag, attached) = split_option(argument, &["-p", "-l"]);
         let mut value = || {
             attached
                 .or_else(|| arguments.next())
@@ -161,13 +179,75 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
     Ok(options)
 }
 
-fn split_option(argument: &str) -> (&str, Option<&str>) {
+fn parse_ready(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
+    let mut options = Options {
+        limit: 10,
+        ready: true,
+        ..Options::default()
+    };
+    let mut arguments = arguments.iter().map(String::as_str);
+    while let Some(argument) = arguments.next() {
+        if argument == "--" {
+            if let Some(extra) = arguments.next() {
+                return Err(ready_usage(&format!(
+                    "Got unexpected extra argument ({extra})"
+                )));
+            }
+            break;
+        }
+        let (flag, attached) = split_option(argument, &["-n", "-p", "-t"]);
+        let mut value = || {
+            attached
+                .or_else(|| arguments.next())
+                .ok_or_else(|| ready_usage(&format!("Option '{flag}' requires an argument.")))
+        };
+        match flag {
+            "--limit" | "-n" => {
+                let limit = value()?;
+                options.limit = limit.parse().map_err(|_| {
+                    ready_usage(&format!(
+                        "Invalid value for '--limit' / '-n': '{limit}' is not a valid integer."
+                    ))
+                })?;
+            }
+            "--project" | "-p" => options.project = Some(value()?),
+            "--priority" => {
+                let priority = value()?;
+                options.priority = Some(priority.parse().map_err(|_| {
+                    ready_usage(&format!(
+                        "Invalid value for '--priority': '{priority}' is not a valid integer."
+                    ))
+                })?);
+            }
+            "--type" | "-t" => options.task_type = Some(value()?),
+            "--json" if attached.is_none() => options.json = true,
+            "--flat" if attached.is_none() => options.flat = true,
+            "--help" if attached.is_none() => return Err(ready_help()),
+            "--json" | "--flat" | "--help" => {
+                return Err(ready_usage(&format!(
+                    "Option '{flag}' does not take a value."
+                )));
+            }
+            _ if flag.starts_with('-') => {
+                return Err(ready_usage(&format!("No such option: {flag}")));
+            }
+            _ => {
+                return Err(ready_usage(&format!(
+                    "Got unexpected extra argument ({flag})"
+                )))
+            }
+        }
+    }
+    Ok(options)
+}
+
+fn split_option<'a>(argument: &'a str, short_flags: &[&'a str]) -> (&'a str, Option<&'a str>) {
     if argument.starts_with("--") {
         return argument
             .split_once('=')
             .map_or((argument, None), |(flag, value)| (flag, Some(value)));
     }
-    for flag in ["-p", "-l"] {
+    for &flag in short_flags {
         if let Some(value) = argument
             .strip_prefix(flag)
             .filter(|value| !value.is_empty())
@@ -238,6 +318,34 @@ fn usage(message: &str) -> OperatorOutput {
     }
 }
 
+fn ready_usage(message: &str) -> OperatorOutput {
+    OperatorOutput {
+        exit: 2,
+        stderr: format!(
+            "Usage: gobby tasks ready [OPTIONS]\nTry 'gobby tasks ready --help' for help.\n\nError: {}\n",
+            escape_terminal_text(message)
+        ),
+        ..OperatorOutput::default()
+    }
+}
+
+fn ready_help() -> OperatorOutput {
+    stdout(
+        concat!(
+            "Usage: gobby tasks ready [OPTIONS]\n\n",
+            "  List tasks with no unresolved blocking dependencies.\n\nOptions:\n",
+            "  -n, --limit INTEGER  Max results\n",
+            "  -p, --project TEXT   Filter by project (name or UUID)\n",
+            "  --priority INTEGER   Filter by priority\n",
+            "  -t, --type TEXT      Filter by type\n",
+            "  --json               Output as JSON\n",
+            "  --flat               Flat list without tree hierarchy\n",
+            "  --help               Show this message and exit.\n",
+        )
+        .to_owned(),
+    )
+}
+
 fn help() -> OperatorOutput {
     stdout(
         concat!(
@@ -265,6 +373,7 @@ fn help() -> OperatorOutput {
 }
 
 async fn list(
+    verb: Verb,
     options: Options<'_>,
     cwd: &Path,
     client: &OperatorClient,
@@ -280,7 +389,7 @@ async fn list(
     };
     let filtered =
         options.state.is_some() || queue.is_some() || closed.is_some() || claimed.is_some();
-    let request = json!({
+    let mut request = json!({
         "state": options.state,
         "queue": queue,
         "claimed": claimed,
@@ -288,9 +397,15 @@ async fn list(
         "escalated": options.escalated.then_some(true),
         "limit": options.limit,
         "all_projects": project.is_none(),
-        "include_ancestors": filtered && !options.json,
+        "include_ancestors": filtered && !options.json && !options.flat,
         "display": !options.json,
     });
+    if let Some(priority) = options.priority {
+        request["priority"] = json!(priority);
+    }
+    if let Some(task_type) = options.task_type {
+        request["task_type"] = json!(task_type);
+    }
     let reply = client
         .request(
             Method::POST,
@@ -326,7 +441,12 @@ async fn list(
     let label = label.map_or(String::new(), |label| format!("{label} "));
     let body = render::rows(
         &listing,
-        options.group || project.is_none(),
+        matches!(verb, Verb::List) && (options.group || project.is_none()),
+        if options.flat {
+            render::Layout::Flat
+        } else {
+            render::Layout::Tree
+        },
         terminal.unwrap_or_else(Terminal::current),
     );
     Ok(stdout(format!(
