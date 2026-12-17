@@ -23,6 +23,7 @@ fancy-regex = "=0.11.0"
 futures-util = "0.3"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process", "route-family"] }
 gobby-runtime = { path = "../gruntime" }
+gobby-voice-wire = { path = "../gvoice-wire" }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
 schemars = "1.2"
