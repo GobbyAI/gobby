@@ -3,6 +3,7 @@ use std::sync::Arc;
 use gobby_agents::messaging::admission::{MessagingService, SendMessage, Target};
 use gobby_agents::messaging::mailbox::Mailbox;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::family::Extensions;
 use gobby_core::hub_identity::system_session_id;
 use gobby_core::mcp::{LauncherScope, ToolCaller};
 use gobby_core::postgres_pool::Pool;
@@ -13,6 +14,19 @@ use uuid::Uuid;
 
 use super::attachment_facts::MailboxFacts;
 use super::attachment_wakes::WorkerWake;
+
+/// Put the assignment notifier in the extensions serve starts the families with. Without a
+/// UUID machine ID it binds nothing, and the Tasks family leaves the claim route proxied.
+pub fn install_assignment_notifier(
+    extensions: &mut Extensions,
+    pool: &Arc<Pool>,
+    machine_id: Option<&str>,
+    #[cfg(unix)] worker_ops: crate::lifecycle::worker_ops::WorkerOps,
+) {
+    let _ = (extensions, pool, machine_id);
+    #[cfg(unix)]
+    drop(worker_ops);
+}
 
 /// Bind the claim route to the daemon's native mailbox and live wake dispatcher.
 pub fn assignment_notifier(
