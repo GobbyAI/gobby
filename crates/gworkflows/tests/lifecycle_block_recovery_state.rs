@@ -380,3 +380,67 @@ async fn a_retry_limit_gate_keeps_the_recorded_block() {
         );
     }
 }
+
+/// `ensure_block_reason` for the proxy-hook block (core.py:722-729,
+/// blocked_tool_recovery.py:146-170): the stage's exact fallback.
+const PROXY_FALLBACK: &str = "Rule enforced by Gobby: [rtk-pipeline]\nGobby blocked this event without providing a reason. This is a bug.";
+
+/// A proxy-hook block whose response carries `reason`.
+async fn proxy_block(reason: Option<&str>) -> DriverOutcome {
+    let denial = HookResponse {
+        decision: HookDecision::Block,
+        reason: reason.map(str::to_owned),
+        ..Default::default()
+    };
+    let (outcome, _) = run(
+        Seams {
+            proxies: Arc::new(ScriptedProxy::new(ProxyResult::Block(Box::new(denial)))),
+            ..Seams::default()
+        },
+        HookEventType::BeforeTool,
+        bash("fixture"),
+        &Map::new(),
+        vec![pass(None, vec![proxy_hook()], Vec::new())],
+    )
+    .await;
+    assert_eq!(outcome.response.decision, HookDecision::Block);
+    outcome
+}
+
+#[tokio::test]
+async fn a_reasonless_proxy_block_shows_and_records_the_stage_fallback() {
+    for reason in [None, Some(""), Some(" \n\t "), Some("\u{1f}\u{a0}")] {
+        let outcome = proxy_block(reason).await;
+        assert_eq!(
+            outcome.response.reason.as_deref(),
+            Some(PROXY_FALLBACK),
+            "{reason:?}"
+        );
+        assert_eq!(
+            recorded(&outcome.eager_changes),
+            expected("Bash", "rtk-pipeline", PROXY_FALLBACK, json!([])),
+            "{reason:?}"
+        );
+    }
+}
+
+/// Python's `str.strip` also strips the separator controls U+001C..U+001F.
+#[tokio::test]
+async fn a_proxy_reason_is_stripped_where_it_shows_and_where_it_is_recorded() {
+    for reason in [
+        "  fixture proxy stop \n",
+        "\u{1c}fixture proxy stop\u{1f}\u{2003}",
+    ] {
+        let outcome = proxy_block(Some(reason)).await;
+        assert_eq!(
+            outcome.response.reason.as_deref(),
+            Some("fixture proxy stop"),
+            "{reason:?}"
+        );
+        assert_eq!(
+            recorded(&outcome.eager_changes),
+            expected("Bash", "rtk-pipeline", "fixture proxy stop", json!([])),
+            "{reason:?}"
+        );
+    }
+}

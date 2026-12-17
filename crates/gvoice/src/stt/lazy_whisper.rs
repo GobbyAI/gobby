@@ -12,6 +12,11 @@ use tokio_util::sync::CancellationToken;
 use super::artifact::{ArtifactRequest, PinnedArtifact, lookup};
 use super::artifact_resolver::{DownloadLimits, load_cached_whisper};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod native;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use native::NativeWhisper;
+
 #[cfg(all(test, unix))]
 mod tests;
 

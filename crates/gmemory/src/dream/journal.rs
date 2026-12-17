@@ -47,11 +47,7 @@ async fn snapshot_data(
     id: Uuid,
     memory: &str,
 ) -> Result<Value, DreamApplyError> {
-    let mut memory: Value = serde_json::from_str(memory)?;
-    if memory["tags"].is_null() {
-        memory["tags"] = json!([]);
-    }
-    normalize_timestamps(&mut memory)?;
+    let mut memory = decode_memory(memory)?;
     let crossrefs = tx
         .query(
             "SELECT to_jsonb(c)::text FROM memory_crossrefs AS c
@@ -67,6 +63,88 @@ async fn snapshot_data(
     }
     memory["_crossrefs"] = Value::Array(captured);
     Ok(memory)
+}
+
+fn decode_memory(memory: &str) -> Result<Value, DreamApplyError> {
+    let mut memory: Value = serde_json::from_str(memory)?;
+    if memory["tags"].is_null() {
+        memory["tags"] = json!([]);
+    }
+    normalize_timestamps(&mut memory)?;
+    Ok(memory)
+}
+
+pub(super) async fn lock_memory(
+    tx: &Transaction<'_>,
+    id: Uuid,
+) -> Result<Option<Value>, DreamApplyError> {
+    let row = tx
+        .query_opt(
+            "SELECT to_jsonb(m)::text FROM memories AS m WHERE id = $1 FOR UPDATE",
+            &[&id],
+        )
+        .await?;
+    row.as_ref()
+        .map(|row| decode_memory(row.get(0)))
+        .transpose()
+}
+
+pub(super) struct Snapshot {
+    pub id: i32,
+    pub memory_id: Uuid,
+    pub action: String,
+    pub before: Value,
+    pub after: Value,
+}
+
+pub(super) async fn applied_snapshots(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+) -> Result<Vec<Snapshot>, DreamApplyError> {
+    let rows = tx
+        .query(
+            "SELECT id, memory_id, action, COALESCE(before_data::text, 'null'),
+                    COALESCE(after_data::text, 'null')
+             FROM memory_dream_snapshots WHERE run_id = $1 AND applied ORDER BY id DESC",
+            &[&run_id],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(Snapshot {
+                id: row.get(0),
+                memory_id: row.get(1),
+                action: row.get(2),
+                before: serde_json::from_str(row.get(3))?,
+                after: serde_json::from_str(row.get(4))?,
+            })
+        })
+        .collect()
+}
+
+pub(super) async fn restore_crossrefs(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    crossrefs: &[Value],
+) -> Result<(), DreamApplyError> {
+    tx.execute(
+        "DELETE FROM memory_crossrefs WHERE source_id = $1 OR target_id = $1",
+        &[&id],
+    )
+    .await?;
+    if !crossrefs.is_empty() {
+        tx.execute(
+            "INSERT INTO memory_crossrefs(source_id,target_id,similarity,created_at)
+             SELECT source_id,target_id,similarity,created_at
+             FROM jsonb_to_recordset($1::text::jsonb)
+                  AS edge(source_id uuid,target_id uuid,similarity real,created_at timestamptz)
+             ON CONFLICT (source_id,target_id) DO UPDATE
+             SET similarity = EXCLUDED.similarity, created_at = EXCLUDED.created_at",
+            &[&json!(crossrefs).to_string()],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn insert(
