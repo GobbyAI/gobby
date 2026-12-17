@@ -103,14 +103,16 @@ pub trait ChannelAdapter: Send + Sync {
     fn supports_polling(&self) -> bool;
 
     /// Opens the platform connection with the channel's configuration
-    /// (Python's `initialize`).
+    /// (Python's `initialize`). It must finish within a deadline of its own: a deactivation
+    /// or stop waits for a connect in flight.
     fn connect<'a>(
         &'a self,
         config: &'a Map<String, Value>,
         secrets: &'a dyn SecretLookup,
     ) -> AdapterCall<'a, ()>;
 
-    /// Closes the connection (Python's `shutdown`).
+    /// Closes the connection (Python's `shutdown`). Like `connect`, it must finish within a
+    /// deadline of its own.
     fn disconnect(&self) -> AdapterCall<'_, ()>;
 
     /// Reads inbound messages from a push or a poll. A push whose signature does not verify

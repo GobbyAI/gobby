@@ -2,19 +2,35 @@
 //! connect, and its activation retry. It ports the runtime state of Python's
 //! `AdapterLifecycleOperations` (`src/gobby/communications/lifecycle.py:49-416, 570-603`) and
 //! the runtime half of `channel_to_dict` (`src/gobby/communications/manager.py:885-892`).
+//!
+//! Python's manager owns every live connection until COMMS-2 activates, so nothing starts
+//! this runtime yet. Polling, rate limits and Telegram target restore come with their own
+//! pairs; until the polling manager lands no native poll runs, so `is_polling` is false.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use gobby_core::postgres_pool::Pool;
-use serde_json::{Map, Value};
+use chrono::{DateTime, Utc};
+use gobby_core::postgres_pool::{Pool, PoolError};
+use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 use crate::adapter::{AdapterError, ChannelAdapter, SecretLookup};
-use crate::model::ChannelConfig;
-use crate::store::StoreError;
+use crate::model::{ChannelConfig, python_isoformat};
+use crate::redaction::redact_and_bound;
+use crate::store::{self, StoreError};
 
 /// The longest stored `init_error`, in characters (`lifecycle.py:157`).
 pub const INIT_ERROR_MAX_CHARS: usize = 512;
+
+/// The dropped `gobby_chat` type: its rows stay inert and the runtime never activates them.
+const GOBBY_CHAT: &str = "gobby_chat";
+
+/// SQLSTATEs outside classes 08, 40 and 53 that Python's `is_pool_unavailable` retries.
+const OUTAGE_SQLSTATES: [&str; 4] = ["57P01", "57P02", "57P03", "57P05"];
 
 /// Builds the adapter for a channel type (Python's adapter registry).
 pub trait AdapterFactory: Send + Sync {
@@ -39,17 +55,17 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// The wait after one that failed.
+    /// The wait after one that failed: doubled, up to the cap.
     pub fn next_delay(&self, delay: Duration) -> Duration {
-        delay
+        delay.saturating_mul(2).min(self.max)
     }
 }
 
 /// Why a channel did not activate.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ActivationError {
-    /// No adapter serves the channel's type.
-    #[error("No adapter registered for channel type {0}")]
+    /// No adapter serves the channel's type. The text is Python's, with its `repr` quoting.
+    #[error("No adapter registered for channel type {}", python_repr(.0))]
     NoAdapter(String),
     /// The adapter did not connect.
     #[error(transparent)]
@@ -59,13 +75,77 @@ pub enum ActivationError {
     Superseded,
 }
 
+/// A connected channel.
+struct Active {
+    channel: ChannelConfig,
+    adapter: Arc<dyn ChannelAdapter>,
+}
+
+/// A pending activation retry (Python's `_InitRetry` and its task).
+struct Retry {
+    id: u64,
+    channel_id: Uuid,
+    attempts: u32,
+    next_retry_at: DateTime<Utc>,
+    /// Wakes the retry from its backoff sleep when it is cancelled.
+    cancel: Arc<Notify>,
+    task: JoinHandle<()>,
+}
+
+impl Retry {
+    /// End the retry and wait for it, so an adapter it is connecting is shut down
+    /// (Python's `_cancel_retry`, whose cancelled `init_adapter` awaits `shutdown`). The
+    /// caller has already superseded the channel's generation or set `stopping`.
+    async fn drain(self) {
+        self.cancel.notify_one();
+        // A panicked retry has nothing left to shut down.
+        drop(self.task.await);
+    }
+}
+
+#[derive(Default)]
+struct State {
+    stopping: bool,
+    active: HashMap<String, Active>,
+    init_errors: HashMap<String, String>,
+    generations: HashMap<Uuid, u64>,
+    retries: HashMap<String, Retry>,
+    next_retry_id: u64,
+}
+
+impl State {
+    fn generation(&self, channel_id: Uuid) -> u64 {
+        self.generations.get(&channel_id).copied().unwrap_or(0)
+    }
+
+    /// Whether retry `id` still owns the channel's retry: no stop, deactivation or
+    /// replacement has overtaken it (Python's cancelled retry task).
+    fn retry_live(&self, name: &str, channel_id: Uuid, generation: u64, id: u64) -> bool {
+        !self.stopping
+            && self.generation(channel_id) == generation
+            && self.retries.get(name).is_some_and(|retry| retry.id == id)
+    }
+
+    fn record_init_failure(&mut self, name: &str, detail: &str) {
+        let detail = if detail.is_empty() { "Error" } else { detail };
+        let bounded = redact_and_bound(detail, INIT_ERROR_MAX_CHARS)
+            .unwrap_or_else(|_| detail.chars().take(INIT_ERROR_MAX_CHARS).collect());
+        self.init_errors.insert(name.to_owned(), bounded);
+    }
+}
+
+struct Inner {
+    pool: Arc<Pool>,
+    factory: Arc<dyn AdapterFactory>,
+    secrets: Arc<dyn SecretLookup>,
+    policy: RetryPolicy,
+    state: Mutex<State>,
+}
+
 /// The channels' adapter connections and their runtime state. Clones share one runtime.
 #[derive(Clone)]
 pub struct ChannelRuntime {
-    _pool: Arc<Pool>,
-    _factory: Arc<dyn AdapterFactory>,
-    _secrets: Arc<dyn SecretLookup>,
-    _policy: RetryPolicy,
+    inner: Arc<Inner>,
 }
 
 impl ChannelRuntime {
@@ -76,51 +156,393 @@ impl ChannelRuntime {
         policy: RetryPolicy,
     ) -> Self {
         Self {
-            _pool: pool,
-            _factory: factory,
-            _secrets: secrets,
-            _policy: policy,
+            inner: Arc::new(Inner {
+                pool,
+                factory,
+                secrets,
+                policy,
+                state: Mutex::new(State::default()),
+            }),
         }
     }
 
-    /// Activate every enabled channel (Python's `start`).
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn generation(&self, channel_id: Uuid) -> u64 {
+        self.state().generation(channel_id)
+    }
+
+    /// Activate every enabled channel, scheduling a retry for each transient failure
+    /// (Python's `start`). `gobby_chat` rows stay inert.
     pub async fn start(&self) -> Result<(), StoreError> {
+        self.state().stopping = false;
+        for channel in store::list_channels(&self.inner.pool, true).await? {
+            if channel.channel_type != GOBBY_CHAT {
+                self.activate_or_retry(&channel).await;
+            }
+        }
         Ok(())
     }
 
-    /// Connect the channel's adapter and publish it (Python's `activate_channel`).
-    pub async fn activate(&self, _channel: &ChannelConfig) -> Result<(), ActivationError> {
-        Ok(())
+    /// Connect the channel's adapter and publish it (Python's `activate_channel`). A failed
+    /// connect disconnects the adapter; an activation that a deactivation or stop overtook
+    /// disconnects it and answers [`ActivationError::Superseded`].
+    pub async fn activate(&self, channel: &ChannelConfig) -> Result<(), ActivationError> {
+        self.activate_at(channel, self.generation(channel.id), None)
+            .await
     }
 
-    /// Activate the channel, or record why it failed (Python's `_activate_or_retry`).
-    pub async fn activate_or_retry(&self, _channel: &ChannelConfig) -> bool {
+    /// [`Self::activate`] bound to the channel's `generation` as its caller saw it and, for a
+    /// retry, to that retry still owning the channel: both are checked under the lock that
+    /// publishes the adapter, so a deactivation anywhere before that point supersedes it.
+    async fn activate_at(
+        &self,
+        channel: &ChannelConfig,
+        generation: u64,
+        retry: Option<u64>,
+    ) -> Result<(), ActivationError> {
+        let adapter = self
+            .inner
+            .factory
+            .adapter(&channel.channel_type)
+            .ok_or_else(|| ActivationError::NoAdapter(channel.channel_type.clone()))?;
+        if let Err(error) = adapter
+            .connect(&channel.config_json, self.inner.secrets.as_ref())
+            .await
+        {
+            // Python suppresses the shutdown's own failure (`lifecycle.py:283-288`).
+            drop(adapter.disconnect().await);
+            return Err(error.into());
+        }
+        let published = {
+            let mut state = self.state();
+            let owned = retry.is_none_or(|id| {
+                state
+                    .retries
+                    .get(&channel.name)
+                    .is_some_and(|pending| pending.id == id)
+            });
+            if state.stopping || state.generation(channel.id) != generation || !owned {
+                false
+            } else {
+                state.active.insert(
+                    channel.name.clone(),
+                    Active {
+                        channel: channel.clone(),
+                        adapter: Arc::clone(&adapter),
+                    },
+                );
+                state.init_errors.remove(&channel.name);
+                true
+            }
+        };
+        if published {
+            Ok(())
+        } else {
+            drop(adapter.disconnect().await);
+            Err(ActivationError::Superseded)
+        }
+    }
+
+    /// Activate the channel, or record why it failed and, for a transient failure of an
+    /// enabled channel, schedule its retry (Python's `_activate_or_retry`). True when the
+    /// channel is active.
+    pub async fn activate_or_retry(&self, channel: &ChannelConfig) -> bool {
+        {
+            let state = self.state();
+            let active = state.active.contains_key(&channel.name);
+            if active || state.retries.contains_key(&channel.name) {
+                return active;
+            }
+        }
+        let generation = self.generation(channel.id);
+        let error = match self.activate(channel).await {
+            Ok(()) => return true,
+            Err(ActivationError::Superseded) => return false,
+            Err(error) => error,
+        };
+        let mut state = self.state();
+        if state.stopping || state.generation(channel.id) != generation {
+            return false;
+        }
+        state.record_init_failure(&channel.name, &activation_detail(&error));
+        if !(activation_transient(&error) && channel.enabled) {
+            return false;
+        }
+        let id = state.next_retry_id;
+        state.next_retry_id += 1;
+        let cancel = Arc::new(Notify::new());
+        // Spawned under the lock, so every pending retry holds its task for a drain.
+        let task =
+            tokio::spawn(
+                self.clone()
+                    .retry(channel.clone(), generation, id, Arc::clone(&cancel)),
+            );
+        state.retries.insert(
+            channel.name.clone(),
+            Retry {
+                id,
+                channel_id: channel.id,
+                attempts: 1,
+                next_retry_at: after(self.inner.policy.base),
+                cancel,
+                task,
+            },
+        );
         false
     }
 
-    /// Disconnect the channel and clear its runtime state (Python's `deactivate_channel`).
-    pub async fn deactivate(&self, _name: &str, _channel: Option<&ChannelConfig>) {}
+    /// Retry a transiently failed activation with the policy's backoff until it succeeds,
+    /// fails permanently, or the channel is deactivated, disabled, removed or replaced
+    /// (Python's `_retry_activation`).
+    async fn retry(self, channel: ChannelConfig, generation: u64, id: u64, cancel: Arc<Notify>) {
+        let name = channel.name.clone();
+        let mut delay = self.inner.policy.base;
+        while !self.state().stopping {
+            // A cancellation ends the sleep early; one that lands while the adapter connects
+            // is seen by `activate`, which shuts the superseded adapter down.
+            if tokio::time::timeout(delay, cancel.notified()).await.is_ok() {
+                break;
+            }
+            if !self.state().retry_live(&name, channel.id, generation, id) {
+                break;
+            }
+            let outcome = match store::channel_by_name(&self.inner.pool, &name).await {
+                Ok(Some(current)) if current.id == channel.id && current.enabled => {
+                    if !self.state().retry_live(&name, channel.id, generation, id) {
+                        break;
+                    }
+                    match self.activate_at(&current, generation, Some(id)).await {
+                        Ok(()) | Err(ActivationError::Superseded) => break,
+                        Err(error) => (activation_detail(&error), activation_transient(&error)),
+                    }
+                }
+                Ok(_) => break,
+                Err(error) => (error.to_string(), store_outage(&error)),
+            };
+            let (detail, transient) = outcome;
+            let mut state = self.state();
+            // A deactivation or stop that cleared the state while this attempt ran wins.
+            if !state.retry_live(&name, channel.id, generation, id) {
+                break;
+            }
+            state.record_init_failure(&name, &detail);
+            if !transient {
+                break;
+            }
+            delay = self.inner.policy.next_delay(delay);
+            if let Some(retry) = state.retries.get_mut(&name) {
+                retry.attempts += 1;
+                retry.next_retry_at = after(delay);
+            }
+        }
+        let mut state = self.state();
+        if state.retries.get(&name).is_some_and(|retry| retry.id == id) {
+            state.retries.remove(&name);
+        }
+    }
 
-    /// Disconnect every adapter and clear the runtime state (Python's `stop`).
-    pub async fn stop(&self) {}
+    /// Disconnect the channel and clear its runtime state, cancelling and draining a pending
+    /// retry (Python's `deactivate_channel`). Passing the channel supersedes any activation
+    /// still connecting it; a pending retry's activation is superseded either way.
+    pub async fn deactivate(&self, name: &str, channel: Option<&ChannelConfig>) {
+        let (retry, active) = {
+            let mut state = self.state();
+            let retry = state.retries.remove(name);
+            let superseded = channel
+                .map(|channel| channel.id)
+                .into_iter()
+                .chain(retry.as_ref().map(|retry| retry.channel_id))
+                .collect::<std::collections::HashSet<_>>();
+            for channel_id in superseded {
+                *state.generations.entry(channel_id).or_default() += 1;
+            }
+            state.init_errors.remove(name);
+            (retry, state.active.remove(name))
+        };
+        if let Some(retry) = retry {
+            retry.drain().await;
+        }
+        if let Some(active) = active {
+            drop(active.adapter.disconnect().await);
+        }
+    }
+
+    /// Cancel every retry, disconnect every adapter and clear the runtime state (Python's
+    /// `stop`).
+    pub async fn stop(&self) {
+        let (retries, active) = {
+            let mut state = self.state();
+            state.stopping = true;
+            state.init_errors.clear();
+            let retries: Vec<Retry> = state.retries.drain().map(|(_, retry)| retry).collect();
+            let active: Vec<Active> = state.active.drain().map(|(_, active)| active).collect();
+            (retries, active)
+        };
+        for retry in retries {
+            retry.drain().await;
+        }
+        for active in active {
+            drop(active.adapter.disconnect().await);
+        }
+    }
 
     /// Whether the channel's adapter is connected.
-    pub fn is_active(&self, _name: &str) -> bool {
-        false
+    pub fn is_active(&self, name: &str) -> bool {
+        self.state().active.contains_key(name)
     }
 
     /// The channel's pending retry (Python's `retry_status`).
-    pub fn retry_status(&self, _name: &str) -> Map<String, Value> {
-        Map::new()
+    pub fn retry_status(&self, name: &str) -> Map<String, Value> {
+        retry_fields(&self.state(), name)
     }
 
-    /// The runtime fields Python's `channel_to_dict` adds to a channel row.
-    pub fn runtime_fields(&self, _name: &str) -> Map<String, Value> {
-        Map::new()
+    /// The runtime fields Python's `channel_to_dict` adds to a channel row: `active`,
+    /// `init_error` and the retry status.
+    pub fn runtime_fields(&self, name: &str) -> Map<String, Value> {
+        let state = self.state();
+        let mut fields = Map::new();
+        fields.insert("active".into(), state.active.contains_key(name).into());
+        fields.insert("init_error".into(), init_error(&state, name));
+        fields.extend(retry_fields(&state, name));
+        fields
     }
 
-    /// The channel's health (Python's `get_channel_status`).
-    pub async fn channel_status(&self, _name: &str) -> Result<Map<String, Value>, StoreError> {
-        Ok(Map::new())
+    /// The channel's health (Python's `get_channel_status`): its connected adapter's
+    /// capabilities when active, its stored row and last failure when not, and `not_found`
+    /// when no channel has the name.
+    pub async fn channel_status(&self, name: &str) -> Result<Map<String, Value>, StoreError> {
+        {
+            let state = self.state();
+            if let Some(active) = state.active.get(name) {
+                let mut status = object(json!({
+                    "name": name,
+                    "channel_type": active.channel.channel_type,
+                    "status": "active",
+                    "active": true,
+                    "enabled": active.channel.enabled,
+                    "supports_webhooks": active.adapter.supports_webhooks(),
+                    "supports_polling": active.adapter.supports_polling(),
+                    "is_polling": false,
+                    "init_error": null,
+                }));
+                status.extend(retry_fields(&state, name));
+                return Ok(status);
+            }
+        }
+        let Some(channel) = store::channel_by_name(&self.inner.pool, name).await? else {
+            return Ok(object(
+                json!({"name": name, "status": "not_found", "active": false}),
+            ));
+        };
+        let state = self.state();
+        let mut status = object(json!({
+            "name": name,
+            "channel_type": channel.channel_type,
+            "status": "inactive",
+            "active": false,
+            "enabled": channel.enabled,
+            "init_error": init_error(&state, name),
+        }));
+        status.extend(retry_fields(&state, name));
+        Ok(status)
     }
+}
+
+fn retry_fields(state: &State, name: &str) -> Map<String, Value> {
+    let retry = state.retries.get(name);
+    object(json!({
+        "retry_pending": retry.is_some(),
+        "retry_attempts": retry.map_or(0, |retry| retry.attempts),
+        "next_retry_at": retry.map(|retry| python_isoformat(&retry.next_retry_at)),
+    }))
+}
+
+fn init_error(state: &State, name: &str) -> Value {
+    state
+        .init_errors
+        .get(name)
+        .map_or(Value::Null, |error| Value::String(error.clone()))
+}
+
+fn object(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+fn after(delay: Duration) -> DateTime<Utc> {
+    Utc::now() + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::MAX)
+}
+
+/// The failure's own text, as Python's `str(error)` gives it.
+fn activation_detail(error: &ActivationError) -> String {
+    match error {
+        ActivationError::Adapter(
+            AdapterError::Config(detail)
+            | AdapterError::Platform(detail)
+            | AdapterError::Transient(detail),
+        ) => detail.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn activation_transient(error: &ActivationError) -> bool {
+    matches!(error, ActivationError::Adapter(AdapterError::Transient(_)))
+}
+
+/// A hub outage, which the retry outlasts (Python's `is_pool_unavailable`).
+fn store_outage(error: &StoreError) -> bool {
+    match error {
+        StoreError::Pool(pool) => matches!(
+            pool,
+            PoolError::AcquireTimeout
+                | PoolError::Unavailable { .. }
+                | PoolError::RuntimeRoleUnavailable { .. }
+        ),
+        StoreError::Read(error) => match error.code() {
+            Some(state) => {
+                let code = state.code();
+                ["08", "40", "53"]
+                    .iter()
+                    .any(|class| code.starts_with(class))
+                    || OUTAGE_SQLSTATES.contains(&code)
+            }
+            None => error.is_closed(),
+        },
+        StoreError::Direction => false,
+    }
+}
+
+/// A string as Python's `repr` quotes it: single quotes unless the text holds a single
+/// quote and no double quote.
+fn python_repr(text: &str) -> String {
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut repr = String::with_capacity(text.len() + 2);
+    repr.push(quote);
+    for character in text.chars() {
+        match character {
+            '\\' => repr.push_str("\\\\"),
+            '\n' => repr.push_str("\\n"),
+            '\r' => repr.push_str("\\r"),
+            '\t' => repr.push_str("\\t"),
+            c if c == quote => {
+                repr.push('\\');
+                repr.push(c);
+            }
+            c => repr.push(c),
+        }
+    }
+    repr.push(quote);
+    repr
 }

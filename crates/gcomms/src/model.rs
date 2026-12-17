@@ -54,7 +54,7 @@ pub struct CommsIdentity {
 }
 
 /// One `comms_channels` row, as Python's `ChannelConfig` carries it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ChannelConfig {
     pub id: Uuid,
     pub channel_type: String,
@@ -63,6 +63,24 @@ pub struct ChannelConfig {
     pub enabled: bool,
     pub config_json: Map<String, Value>,
     pub webhook_secret: Option<String>,
+}
+
+/// Prints the webhook secret as redacted and only the configuration's keys, since a
+/// configuration value can be a credential.
+impl std::fmt::Debug for ChannelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelConfig")
+            .field("id", &self.id)
+            .field("channel_type", &self.channel_type)
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("config_keys", &self.config_json.keys().collect::<Vec<_>>())
+            .field(
+                "webhook_secret",
+                &self.webhook_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl CommsMessage {

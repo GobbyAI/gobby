@@ -533,6 +533,96 @@ async fn a_deactivation_supersedes_a_connect_in_flight() -> Result<()> {
     Ok(())
 }
 
+/// What a teardown during a retry's connect left behind.
+struct Drained {
+    /// The teardown was still running when the connect was released.
+    waited: bool,
+    disconnects: usize,
+    fields: Map<String, Value>,
+}
+
+/// The state a drained teardown leaves: two shut-down adapters (the failed one and the
+/// retry's) and a channel with no runtime state.
+fn assert_drained(drained: &Drained) {
+    assert!(drained.waited, "the teardown waits for the retry");
+    assert_eq!(
+        drained.disconnects, 2,
+        "the failed adapter and the retry's adapter both shut down"
+    );
+    assert_eq!(
+        drained.fields,
+        object(json!({
+            "active": false,
+            "init_error": null,
+            "retry_pending": false,
+            "retry_attempts": 0,
+            "next_retry_at": null,
+        }))
+    );
+}
+
+/// Tear the runtime down while a retry's connect is in flight, then let the connect finish.
+/// `None` when no test hub is configured.
+async fn teardown_during_a_retry_connect(stop: bool) -> Result<Option<Drained>> {
+    let gate = Arc::new(Notify::new());
+    let Some(h) = Harness::open(
+        policy(20, 40),
+        vec![
+            fail(AdapterError::Transient("HTTP 503".into())),
+            (Some(Arc::clone(&gate)), Ok(())),
+        ],
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let channel = h.channel("alerts", FAKE, Some(true)).await?;
+
+    assert!(!h.runtime.activate_or_retry(&channel).await);
+    eventually("the retry's connect", || h.ledger.connects() == 2).await?;
+    let teardown = {
+        let runtime = h.runtime.clone();
+        tokio::spawn(async move {
+            if stop {
+                runtime.stop().await;
+            } else {
+                runtime.deactivate("alerts", None).await;
+            }
+        })
+    };
+    eventually("the teardown to take the retry", || {
+        h.runtime.retry_status("alerts")["retry_pending"] == json!(false)
+    })
+    .await?;
+    let waited = !teardown.is_finished();
+    gate.notify_one();
+    teardown.await?;
+
+    Ok(Some(Drained {
+        waited,
+        disconnects: h.ledger.disconnects(),
+        fields: h.runtime.runtime_fields("alerts"),
+    }))
+}
+
+/// A deactivation during a retry's connect waits for it and shuts its adapter down.
+#[tokio::test]
+async fn deactivate_drains_a_retry_connect_in_flight() -> Result<()> {
+    if let Some(drained) = teardown_during_a_retry_connect(false).await? {
+        assert_drained(&drained);
+    }
+    Ok(())
+}
+
+/// A stop during a retry's connect waits for it and shuts its adapter down.
+#[tokio::test]
+async fn stop_drains_a_retry_connect_in_flight() -> Result<()> {
+    if let Some(drained) = teardown_during_a_retry_connect(true).await? {
+        assert_drained(&drained);
+    }
+    Ok(())
+}
+
 /// A retry stops without connecting once the channel's row is disabled, keeping the last
 /// error.
 #[tokio::test]
