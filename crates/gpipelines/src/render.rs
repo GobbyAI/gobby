@@ -10,65 +10,60 @@
 //! The host environment and the host-local day are injectable so rendering is deterministic
 //! under test: without an injected value a renderer reads the process environment and
 //! [`host_local_today`] at each call, as Python reads `os.environ` and `date.today()`.
+//!
+//! Templates render in the strict workflow environment ([`TemplateMode::StrictWorkflow`]), the
+//! immutable sandbox Python's `TemplateEngine()` builds. Pure expressions and conditions use the
+//! shared condition evaluator with Python's exact helper sets.
 
+mod coerce;
+mod expression;
+mod host;
 mod inputs;
 mod outputs;
+mod step;
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
+use gobby_runtime::pystr;
 use gobby_workflows::condition::ConditionError;
-use gobby_workflows::templates::{RenderError, Templates};
+use gobby_workflows::templates::{RenderError, TemplateMode, Templates};
 use serde_json::{Map, Value};
 
+pub use coerce::coerce_value;
+pub use host::{filter_env, host_local_today, project_file_exists};
 pub use inputs::input_refusal;
 pub use outputs::{build_outputs, coerce_rendered_value};
 
 /// A JSON object used as a render or evaluation context.
 pub type Context = Map<String, Value>;
 
-/// Host-local calendar date as `YYYY-MM-DD`, the day dated reports are named by.
-///
-/// Mirrors `host_local_today` (`renderer.py:28-30`).
-pub fn host_local_today() -> String {
-    String::new()
-}
+/// Context keys a step id never replaces when steps flatten to top-level names
+/// (`renderer.py:101-115`).
+const RESERVED_CONTEXT_KEYS: [&str; 11] = [
+    "inputs",
+    "steps",
+    "env",
+    "session_id",
+    "parent_session_id",
+    "project_id",
+    "project_path",
+    "current_branch",
+    "invocation_id",
+    "today",
+    "_string_inputs",
+];
 
-/// Whether a regular file exists at `relative_path` under the project checkout at
-/// `project_path`, after resolving symlinks, and stays inside it.
-///
-/// Mirrors the closure `_project_file_exists` builds (`renderer.py:33-43`): no project path, an
-/// empty or absolute relative path, a missing file, a directory, or a resolved path outside the
-/// resolved checkout all answer `false`.
-pub fn project_file_exists(project_path: Option<&str>, relative_path: &str) -> bool {
-    let _ = (project_path, relative_path);
-    false
-}
-
-/// A copy of `env` with sensitive variables removed, in input order.
-///
-/// Mirrors `_filter_env` (`renderer.py:76-98`). With `allowed_keys`, only those exact names
-/// are kept, and the database credential names (compared upper-cased) stay excluded. Without
-/// it, the sensitive names and any name with a sensitive underscore-delimited segment are
-/// excluded case-insensitively.
-pub fn filter_env(
-    env: impl IntoIterator<Item = (String, String)>,
-    allowed_keys: Option<&BTreeSet<String>>,
-) -> Vec<(String, String)> {
-    let _ = (env, allowed_keys);
-    Vec::new()
-}
-
-/// Auto-coerce a rendered argument string to a native value: `""`, `null` and `none` become
-/// null, `true`/`false` (any case) become booleans, then Python `int()` and `float()` parses
-/// are tried. Non-strings pass through.
-///
-/// Mirrors `StepRenderer._coerce_value` (`renderer.py:238-267`).
-pub fn coerce_value(value: Value) -> Value {
-    let _ = value;
-    Value::Null
-}
+/// Session and project fields copied into render and condition contexts.
+const SESSION_FIELDS: [&str; 6] = [
+    "session_id",
+    "parent_session_id",
+    "project_id",
+    "project_path",
+    "current_branch",
+    "invocation_id",
+];
 
 /// How [`StepRenderer::render_mcp_arguments`] treats rendered values.
 ///
@@ -109,6 +104,22 @@ impl fmt::Display for RenderFailure {
 }
 
 impl std::error::Error for RenderFailure {}
+
+/// A template error with its engine detail replaced by fixed text. Engine details can quote
+/// rendered data (an undefined key, a filter argument), and render context data includes
+/// the exposed environment, so a pipeline error keeps only the kind of failure.
+fn value_free(error: RenderError) -> RenderError {
+    match error {
+        RenderError::Undefined(_) => {
+            RenderError::Undefined("template referenced an undefined value".to_owned())
+        }
+        RenderError::Security(_) => {
+            RenderError::Security("template operation refused by the sandbox".to_owned())
+        }
+        RenderError::Template(_) => RenderError::Template("template failed to render".to_owned()),
+        RenderError::DeadlineExceeded => RenderError::DeadlineExceeded,
+    }
+}
 
 /// What failed inside [`StepRenderer::render_step`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +196,11 @@ impl fmt::Debug for StepRenderer {
     }
 }
 
+/// `context.get(key, default)`.
+fn field_or(context: &Context, key: &str, default: Value) -> Value {
+    context.get(key).cloned().unwrap_or(default)
+}
+
 impl StepRenderer {
     /// `StepRenderer(template_engine)`: no allowlist, lenient conditions, and the process
     /// environment and host-local day read at each call.
@@ -224,7 +240,19 @@ impl StepRenderer {
 
     /// Whether a template engine is configured (Python's `self.template_engine` truthiness).
     pub fn has_templates(&self) -> bool {
-        false
+        self.templates.is_some()
+    }
+
+    fn today(&self) -> String {
+        self.today.clone().unwrap_or_else(host_local_today)
+    }
+
+    fn filtered_env(&self) -> Map<String, Value> {
+        let env = self.env.clone().unwrap_or_else(host::process_env);
+        filter_env(env, self.allowed_env_keys.as_ref())
+            .into_iter()
+            .map(|(name, value)| (name, Value::String(value)))
+            .collect()
     }
 
     /// The render context: inputs, steps, the filtered environment, session and project
@@ -233,15 +261,24 @@ impl StepRenderer {
     ///
     /// Mirrors `StepRenderer.build_render_context` (`renderer.py:132-161`).
     pub fn build_render_context(&self, context: &Context) -> Context {
-        let _ = (
-            self.templates.is_some(),
-            &self.allowed_env_keys,
-            self.strict_conditions,
-            &self.env,
-            &self.today,
-            context,
+        let mut rendered = Map::new();
+        rendered.insert(
+            "inputs".to_owned(),
+            field_or(context, "inputs", Value::Object(Map::new())),
         );
-        Map::new()
+        let steps = field_or(context, "steps", Value::Object(Map::new()));
+        rendered.insert("steps".to_owned(), steps.clone());
+        rendered.insert("env".to_owned(), Value::Object(self.filtered_env()));
+        for field in SESSION_FIELDS {
+            rendered.insert(field.to_owned(), field_or(context, field, Value::Null));
+        }
+        rendered.insert("today".to_owned(), Value::String(self.today()));
+        rendered.insert(
+            "_string_inputs".to_owned(),
+            field_or(context, "_string_inputs", Value::Array(Vec::new())),
+        );
+        flatten_steps(&mut rendered, &steps);
+        rendered
     }
 
     /// Render the step's `exec`, `timeout_seconds`, `prompt`, `mcp.arguments`,
@@ -250,8 +287,18 @@ impl StepRenderer {
     ///
     /// Mirrors `StepRenderer.render_step` (`renderer.py:163-225`).
     pub fn render_step(&self, step: &Value, context: &Context) -> Result<Value, StepRenderError> {
-        let _ = (step, context);
-        Ok(Value::Null)
+        if self.templates.is_none() {
+            return Ok(step.clone());
+        }
+        let render_context = self.build_render_context(context);
+        let mut rendered = step.clone();
+        step::render_fields(self, &mut rendered, &render_context).map_err(|cause| {
+            StepRenderError {
+                step_id: step_id(step),
+                cause,
+            }
+        })?;
+        Ok(rendered)
     }
 
     /// Rewrite each `${{ ... }}` to `{{ ... }}` and render the result. Empty text, and any text
@@ -259,8 +306,19 @@ impl StepRenderer {
     ///
     /// Mirrors `StepRenderer.render_string` (`renderer.py:227-236`).
     pub fn render_string(&self, source: &str, context: &Context) -> Result<String, RenderFailure> {
-        let _ = (source, context);
-        Ok(String::new())
+        let Some(templates) = self.templates.as_deref() else {
+            return Ok(source.to_owned());
+        };
+        if source.is_empty() {
+            return Ok(String::new());
+        }
+        templates
+            .render(
+                TemplateMode::StrictWorkflow,
+                &jinja_delimiters(source),
+                context,
+            )
+            .map_err(|error| RenderFailure::Template(value_free(error)))
     }
 
     /// Evaluate a pure expression over `context` with the pipeline helpers (`len`, `bool`,
@@ -272,8 +330,9 @@ impl StepRenderer {
         expression: &str,
         context: &Context,
     ) -> Result<Value, RenderFailure> {
-        let _ = (expression, context);
-        Ok(Value::Null)
+        expression::evaluate_value(expression, context)
+            .map(|value| value.to_json())
+            .map_err(RenderFailure::Expression)
     }
 
     /// Render nested tool arguments. A pure `${{ expr }}` keeps its value's native type (a
@@ -287,8 +346,57 @@ impl StepRenderer {
         context: &Context,
         options: ArgumentOptions,
     ) -> Result<Context, RenderFailure> {
-        let _ = (args, context, options);
-        Ok(Map::new())
+        let mut rendered = Map::new();
+        for (key, value) in args {
+            let value = self.render_argument_value(value, context, options.coerce_strings)?;
+            if options.drop_none && value.is_null() {
+                continue;
+            }
+            rendered.insert(key.clone(), value);
+        }
+        Ok(rendered)
+    }
+
+    fn render_argument_value(
+        &self,
+        value: &Value,
+        context: &Context,
+        coerce_strings: bool,
+    ) -> Result<Value, RenderFailure> {
+        match value {
+            Value::String(text) => match expression::pure_expression(text) {
+                Some(source) => {
+                    let resolved = expression::evaluate_value(source, context)
+                        .map_err(RenderFailure::Expression)?;
+                    let string_input = expression::direct_input_name(source)
+                        .is_some_and(|name| expression::is_string_input(context, &name));
+                    if string_input {
+                        return Ok(expression::python_str(resolved));
+                    }
+                    let resolved = resolved.to_json();
+                    Ok(if coerce_strings {
+                        coerce_value(resolved)
+                    } else {
+                        resolved
+                    })
+                }
+                None => self.render_string(text, context).map(Value::String),
+            },
+            Value::Object(fields) => {
+                let options = ArgumentOptions {
+                    coerce_strings,
+                    drop_none: false,
+                };
+                self.render_mcp_arguments(fields, context, options)
+                    .map(Value::Object)
+            }
+            Value::Array(items) => items
+                .iter()
+                .map(|item| self.render_argument_value(item, context, coerce_strings))
+                .collect::<Result<_, _>>()
+                .map(Value::Array),
+            other => Ok(other.clone()),
+        }
     }
 
     /// Resolve `$step_id.output[.field.path]` from `context["steps"]`. A string that is not
@@ -296,8 +404,28 @@ impl StepRenderer {
     ///
     /// Mirrors `StepRenderer.resolve_reference` (`renderer.py:352-382`).
     pub fn resolve_reference(&self, reference: &str, context: &Context) -> Value {
-        let _ = (reference, context);
-        Value::Null
+        let Some((step_id, field_path)) = parse_reference(reference) else {
+            return Value::String(reference.to_owned());
+        };
+        let mut output = context
+            .get("steps")
+            .and_then(|steps| steps.get(step_id))
+            .and_then(|step| step.get("output"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if let Some(path) = field_path
+            && output.is_object()
+        {
+            for part in path.split('.') {
+                match output {
+                    Value::Object(mut fields) => {
+                        output = fields.remove(part).unwrap_or(Value::Null);
+                    }
+                    _ => break,
+                }
+            }
+        }
+        output
     }
 
     /// Whether the step runs: no condition runs; otherwise the condition (with any
@@ -312,7 +440,92 @@ impl StepRenderer {
         step: &Value,
         context: &Context,
     ) -> Result<bool, ConditionFailure> {
-        let _ = (step, context);
-        Ok(false)
+        let condition = match step.get("condition") {
+            None | Some(Value::Null) => return Ok(true),
+            Some(Value::String(condition)) if condition.is_empty() => return Ok(true),
+            Some(Value::String(condition)) => condition.as_str(),
+            Some(_) => "",
+        };
+        let condition = expression::pure_expression(condition).unwrap_or(pystr::strip(condition));
+        let steps = field_or(context, "steps", Value::Object(Map::new()));
+        let mut scope = Map::new();
+        scope.insert(
+            "inputs".to_owned(),
+            field_or(context, "inputs", Value::Object(Map::new())),
+        );
+        scope.insert("steps".to_owned(), steps.clone());
+        for field in SESSION_FIELDS {
+            scope.insert(field.to_owned(), field_or(context, field, Value::Null));
+        }
+        scope.insert("today".to_owned(), Value::String(self.today()));
+        flatten_steps(&mut scope, &steps);
+        match expression::evaluate_condition(condition, &scope, context.get("project_path")) {
+            Ok(runs) => Ok(runs),
+            Err(error) if self.strict_conditions => Err(ConditionFailure {
+                step_id: step_id(step),
+                error,
+            }),
+            // Fail closed: a broken condition never runs its step.
+            Err(_) => Ok(false),
+        }
     }
+}
+
+/// Each step id that is not a reserved context key, as a top-level name.
+fn flatten_steps(context: &mut Context, steps: &Value) {
+    let Value::Object(steps) = steps else {
+        return;
+    };
+    for (step_id, data) in steps {
+        if !RESERVED_CONTEXT_KEYS.contains(&step_id.as_str()) {
+            context.insert(step_id.clone(), data.clone());
+        }
+    }
+}
+
+/// The step's id as Python formats it into an error.
+fn step_id(step: &Value) -> String {
+    match step.get("id") {
+        Some(Value::String(id)) => id.clone(),
+        Some(other) => other.to_string(),
+        None => "None".to_owned(),
+    }
+}
+
+/// `re.sub(r"\$\{\{(.*?)\}\}", r"{{\1}}", source, flags=re.DOTALL)`.
+fn jinja_delimiters(source: &str) -> String {
+    let mut rewritten = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find("${{") {
+        let Some(end) = rest[start + 3..].find("}}") else {
+            break;
+        };
+        rewritten.push_str(&rest[..start]);
+        rewritten.push_str("{{");
+        rewritten.push_str(&rest[start + 3..start + 3 + end]);
+        rewritten.push_str("}}");
+        rest = &rest[start + 3 + end + 2..];
+    }
+    rewritten.push_str(rest);
+    rewritten
+}
+
+/// `re.match(r"\$([a-zA-Z_][a-zA-Z0-9_]*)\.output(?:\.(.+))?", reference)`: the step id and
+/// the field path, which stops before a newline.
+fn parse_reference(reference: &str) -> Option<(&str, Option<&str>)> {
+    let rest = reference.strip_prefix('$')?;
+    let length = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        .count();
+    let (step_id, rest) = rest.split_at(length);
+    if step_id.is_empty() || step_id.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    let rest = rest.strip_prefix(".output")?;
+    let path = rest
+        .strip_prefix('.')
+        .map(|path| path.split('\n').next().unwrap_or_default())
+        .filter(|path| !path.is_empty());
+    Some((step_id, path))
 }
