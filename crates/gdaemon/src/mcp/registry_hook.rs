@@ -136,6 +136,15 @@ fn production_families_with_broker(
     if let Some(port) = deps.composer_release.clone() {
         tools = tools.with_composer_release(port);
     }
+    // One terminal owner serves the Sessions routes, through the extensions, and the tools.
+    #[cfg(unix)]
+    {
+        let terminals = gobby_sessions::ports::SessionTerminalsPort(Arc::new(
+            crate::session_terminals::SessionTerminals::new(Arc::clone(&deps.pool)),
+        ));
+        deps.services.insert(terminals.clone());
+        tools = tools.with_terminals(terminals);
+    }
     families.push(Box::new(tools));
     #[cfg(unix)]
     families.push(crate::terminal_tools::family(

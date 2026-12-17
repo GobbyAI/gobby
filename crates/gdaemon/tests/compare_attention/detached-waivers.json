@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "waivers": [
+    {
+      "id": "attention.get-roster.no-response-cache",
+      "surface": "HTTP GET /api/attention/roster",
+      "behaviour": "Within the one-second cache window, Python repeats the roster at the same epoch and sequence even after a seat becomes visible.",
+      "decision": ".gobby/plans/s2-7-hub-attention-dispatch.md#3.1",
+      "replacement": "The native roster recomputes each read under the cursor, so the new seat appears immediately at the same epoch and sequence."
+    },
+    {
+      "id": "attention.get-roster.publish-after-commit",
+      "surface": "HTTP GET /api/attention/roster",
+      "behaviour": "Python advances the cursor and publishes a transition before its outer transaction commits. A rollback can leave the roster without the announced state.",
+      "decision": ".gobby/plans/s2-7-hub-attention-dispatch.md#2.1",
+      "replacement": "The native store assigns sequence and publishes after commit. A rolled-back transition leaves the roster cursor unchanged and emits no frame."
+    }
+  ]
+}

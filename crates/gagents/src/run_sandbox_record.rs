@@ -21,6 +21,8 @@ use std::{
 use gobby_core::files_home::{Admitted, ReadOnlyFilesHome, RelPath};
 use serde_json::{Map, Value};
 
+use crate::termination::SandboxViolations;
+
 /// Python's `_MAX_COUNTED_VIOLATIONS`: a log's count stops here.
 const MAX_COUNTED_VIOLATIONS: usize = 10_000;
 /// The read buffer. A long line is scanned through it and never held whole.
@@ -235,6 +237,23 @@ fn more_unread(reader: &mut BufReader<Take<&File>>) -> bool {
 /// The bytes Python's `bytes.strip()` removes: ASCII whitespace with the vertical tab.
 fn blank(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// The count `record_sandbox_retention` (src/gobby/agents/sandbox_reaper.py:379-402) writes
+/// beside a reaped run's retained violation log: the log's nonblank lines under the
+/// 10,000-line cap when `retained_path` is trusted under `<gobby_home>/logs/sandbox-violations`,
+/// else zero, as Python's `sandbox_record` reports with no trusted log and no frozen count.
+pub fn retained_violation_count(gobby_home: &Path, retained_path: &str) -> SandboxViolations {
+    let root = resolve(&gobby_home.join("logs").join("sandbox-violations"));
+    let raw = Value::String(retained_path.to_owned());
+    let mut budget = LISTING_READ_BUDGET_BYTES;
+    let (count, truncated) = trusted_log(Some(&raw), &root, |_| true).map_or((0, false), |log| {
+        count_violation_lines(log.get(), &mut budget)
+    });
+    SandboxViolations {
+        count: u32::try_from(count).unwrap_or(u32::MAX),
+        truncated,
+    }
 }
 
 #[cfg(test)]

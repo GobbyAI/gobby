@@ -168,7 +168,7 @@ pub(crate) async fn escalate_claimed(
                 (_, owner) => {
                     transitions::escalate_in(tx, &task_id, escalation.reason, None).await?;
                     if let Some(owner) = owner {
-                        release_projection(tx, owner, &task_id).await?;
+                        release_projection(tx, owner, &[&task_id]).await?;
                     }
                     let escalated_at: DateTime<Utc> = column(
                         &tx.query_one(

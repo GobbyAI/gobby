@@ -30,6 +30,8 @@ use crate::graph::{DependencyDirection, enriched_dependency_tree};
 use crate::mcp::{sort, task_type_filter_values};
 use crate::query::{ListFilters, count_by_state, hydrate, list_tasks_snapshot};
 
+#[path = "http_body.rs"]
+mod body;
 #[path = "http_claim.rs"]
 pub(crate) mod claim;
 #[path = "http_lifecycle.rs"]
@@ -222,6 +224,8 @@ fn confined(parts: &Parts) -> Result<Option<&str>, Failure> {
 
 /// The query parameters as FastAPI validates them: the last value of a repeated parameter
 /// counts, and every refused parameter is reported, in the order the route declares them.
+/// A refusal answers the `Validation` class's 400 with FastAPI's `detail` list unchanged,
+/// where Python answers 422 (`docs/contracts/domain-errors.md:121-124`).
 struct Query {
     pairs: Vec<(String, String)>,
     errors: Vec<Value>,
@@ -317,7 +321,7 @@ impl Query {
             return Ok(());
         }
         Err(Failure::Detail(
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::BAD_REQUEST,
             Value::Array(self.errors),
         ))
     }

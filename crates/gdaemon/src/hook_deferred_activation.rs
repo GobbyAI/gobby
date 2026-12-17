@@ -2,6 +2,7 @@
 //! (`activate_deferred_session`, hooks/session_materialize.py). Dormant: nothing binds it into
 //! a production composition until the joint switch.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -17,15 +18,18 @@ use gobby_ingress::handlers::responses::{SessionStartResponseInput, compose_sess
 use gobby_ingress::pipeline::ordering::Webhooks;
 use gobby_ingress::seams::{HandlerError, PendingContextError};
 use gobby_ingress::sessions::activation::DeferredMaterialization;
-use gobby_sessions::hook_rows::HookRows;
+use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::model::{McpSessionBrief, SessionRow, TaskRefs};
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::transcripts::paths::{TranscriptFolders, find_deferred_hook_transcript};
 use gobby_workflows::engine::driver::{AdmissionRelease, DriverInput, PassProject, RuleDriver};
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{ContextPart, HookDecision, HookEvent, HookEventType, HookResponse};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+
+pub mod agent_instructions;
 
 /// The session variable that holds a help-deferred startup (session_materialize.py:19).
 const DEFERRED: &str = "_help_deferred_activation";
@@ -57,6 +61,89 @@ pub trait TranscriptRederive: Send + Sync {
         event: &'a HookEvent,
         session: &'a SessionRow,
     ) -> BoxFut<'a, Result<Option<String>, HandlerError>>;
+}
+
+/// Transcript re-derivation for a materialized hub session.
+pub struct HubTranscriptRederive {
+    pool: Arc<Pool>,
+    status: StatusSink,
+    hub_machine: Uuid,
+    folders: Arc<TranscriptFolders>,
+}
+
+impl HubTranscriptRederive {
+    pub fn new(
+        pool: Arc<Pool>,
+        status: StatusSink,
+        hub_machine: Uuid,
+        folders: TranscriptFolders,
+    ) -> Self {
+        Self {
+            pool,
+            status,
+            hub_machine,
+            folders: Arc::new(folders),
+        }
+    }
+}
+
+impl TranscriptRederive for HubTranscriptRederive {
+    fn rederive<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        session: &'a SessionRow,
+    ) -> BoxFut<'a, Result<Option<String>, HandlerError>> {
+        Box::pin(async move {
+            if self.hub_machine.is_nil() || session.machine_id != self.hub_machine {
+                return Ok(None);
+            }
+            let folders = Arc::clone(&self.folders);
+            let source = session.source.clone();
+            let external_id = session.external_id.clone();
+            let cwd = hook_cwd(event);
+            let reported = event
+                .data
+                .get("transcript_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(str::to_owned);
+            let stored = session.transcript_path.clone();
+            let path = tokio::task::spawn_blocking(move || {
+                find_deferred_hook_transcript(
+                    &folders,
+                    &source,
+                    &external_id,
+                    cwd.as_deref().map(Path::new),
+                    reported.as_deref().map(Path::new),
+                    stored.as_deref().map(Path::new),
+                )
+                .and_then(|path| path.into_os_string().into_string().ok())
+            })
+            .await
+            .map_err(|error| handler(format!("deferred transcript discovery failed: {error}")))?;
+            let Some(path) = path else {
+                return Ok(None);
+            };
+            if session.transcript_path.as_deref() == Some(path.as_str()) {
+                return Ok(Some(path));
+            }
+
+            let rows = HookRows::new(&self.pool, &self.status, None, self.hub_machine);
+            let scope = HookMutationScope {
+                machine_id: self.hub_machine,
+                project_id: session.project_id,
+            };
+            let updated = rows
+                .update_transcript_path_in_scope(scope, session, &path)
+                .await
+                .map_err(|error| handler(format!("deferred transcript update failed: {error:?}")))?
+                .ok_or_else(|| HandlerError::Ingress {
+                    reason: "the deferred session changed scope during transcript discovery"
+                        .to_owned(),
+                })?;
+            Ok((updated.transcript_path.as_deref() == Some(path.as_str())).then_some(path))
+        })
+    }
 }
 
 /// The agent instructions a non-prompt activation adds to the startup response
@@ -226,29 +313,20 @@ impl DeferredMaterialization for HubDeferredMaterialization {
                 })
                 .await
                 .map_err(|error| handler(format!("{error:?}")))?;
-            // The driver persisted the pass's eager changes. Its staged effects ride the
-            // delivery's own receipt, as Python re-records them into the worker staging
-            // (workflows/hooks.py:925-935).
-            if pass.staged_effects != StagedEffects::default() {
-                let staged = serde_json::to_value(&pass.staged_effects)
-                    .map_err(|error| handler(error.to_string()))?;
-                event
-                    .metadata
-                    .insert(STARTUP_STAGED_EFFECTS.to_owned(), staged);
-            }
+            let mut staged = pass.staged_effects;
             if matches!(
                 pass.response.decision,
                 HookDecision::Block | HookDecision::Deny
             ) {
+                carry_startup_effects(event, &staged)?;
                 return Ok(Some(pass.response));
             }
-            if let Some(block) = self
-                .webhooks
-                .blocking(&start, deadline)
-                .await
-                .map_err(|error| handler(error.to_string()))?
-            {
-                return Ok(Some(block));
+            match self.webhooks.blocking(&start, deadline).await {
+                Ok(None) => {}
+                outcome => {
+                    carry_startup_effects(event, &staged)?;
+                    return outcome.map_err(|error| handler(error.to_string()));
+                }
             }
             context.extend(pass.response.context_contributors());
 
@@ -273,19 +351,28 @@ impl DeferredMaterialization for HubDeferredMaterialization {
                 terminal_context: terminal_context(event),
             });
             if event.event_type != HookEventType::BeforeAgent {
-                match self
+                let instructions = match self
                     .agent_instructions
                     .inject(event, &session, &mut startup)
                     .await
                 {
-                    Ok(()) => {}
-                    Err(HandlerError::Handler { message }) => tracing::warn!(
-                        error = %message,
-                        "Agent instructions refused during activation"
-                    ),
-                    Err(error) => return Err(error),
+                    Ok(()) => agent_instructions::take_staged_effects(&mut startup),
+                    Err(HandlerError::Handler { message }) => {
+                        tracing::warn!(error = %message, "Agent instructions refused during activation");
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                };
+                match instructions {
+                    Ok(Some(instructions)) => staged = staged.merge(&instructions),
+                    Ok(None) => {}
+                    Err(error) => {
+                        carry_startup_effects(event, &staged)?;
+                        return Err(error);
+                    }
                 }
             }
+            carry_startup_effects(event, &staged)?;
             if let Err(error) = self.webhooks.dispatch(&start, &startup).await {
                 tracing::warn!(%error, "Startup webhook dispatch failed");
             }
@@ -371,6 +458,19 @@ impl AdmissionRelease for NoAdmission {
 
 fn handler(message: String) -> HandlerError {
     HandlerError::Handler { message }
+}
+
+fn carry_startup_effects(
+    event: &mut HookEvent,
+    staged: &StagedEffects,
+) -> Result<(), HandlerError> {
+    if *staged != StagedEffects::default() {
+        let staged = serde_json::to_value(staged).map_err(|error| handler(error.to_string()))?;
+        event
+            .metadata
+            .insert(STARTUP_STAGED_EFFECTS.to_owned(), staged);
+    }
+    Ok(())
 }
 
 /// The delivery's bound session row id, when it names one.
