@@ -174,6 +174,7 @@ def group_key(
 # real one, and the case end is read on the same host's local wall clock.
 LIVENESS_POLL_SECONDS = _DEFAULT_POLL_INTERVAL
 LIVENESS_START_MESSAGE = "SessionLivenessMonitor started"
+LIVENESS_START_MESSAGES = (LIVENESS_START_MESSAGE, "session liveness monitor started")
 DAEMON_LOG_NAME = "daemon.log"
 LOG_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 _LOG_TIME_WIDTH = len("YYYY-MM-DD HH:MM:SS")
@@ -191,7 +192,11 @@ def monitor_start(log_text: str, *, case_name: str) -> datetime:
     A log with no start line, or one whose time cannot be read, is refused with the named error
     and its reason; no other anchor stands in for it.
     """
-    lines = [line for line in log_text.splitlines() if LIVENESS_START_MESSAGE in line]
+    lines = [
+        line
+        for line in log_text.splitlines()
+        if any(marker in line for marker in LIVENESS_START_MESSAGES)
+    ]
     if not lines:
         raise LivenessWindowError(
             f"{case_name}: {_CROSSED} (the daemon log records no monitor start)"
