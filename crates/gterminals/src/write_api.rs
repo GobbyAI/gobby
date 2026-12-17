@@ -611,10 +611,22 @@ fn spawn_execute(shared: &Arc<Shared>, terminal: Uuid, effect: EffectId, pending
 
 /// Settles an admitted effect when its work ends, even by panic. An effect that
 /// ends without a verdict is uncertain; the route's active count drops either way.
-struct Admitted {
+pub(crate) struct Admitted {
     shared: Arc<Shared>,
     terminal: Uuid,
     effect: Option<EffectId>,
+}
+
+impl Admitted {
+    pub(crate) fn finish(mut self) {
+        let mut gates = lock(&self.shared.gates);
+        if let Some(gate) = gates.get_mut(&self.terminal)
+            && let Some(effect) = self.effect.take()
+        {
+            let settled = gate.finish(effect, Instant::now());
+            debug_assert!(settled.is_ok(), "the admitted effect is in flight");
+        }
+    }
 }
 
 impl Drop for Admitted {

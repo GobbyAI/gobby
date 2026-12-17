@@ -1,8 +1,9 @@
 use super::{
-    ADMIT_POLL, Arc, HeldAction, HoldError, Instant, LeaseClaim, Ordering, Origin, PoisonError,
-    QUEUE_MAX_AGE, Refusal, Route, Stage, Uuid, Value, encode_refusal, hold_refusal, json, lock,
-    pump, refused, release_reserved,
+    ADMIT_POLL, ActionGate, Admitted, Arc, Coordinator, HeldAction, HoldError, HoldToken, Instant,
+    LeaseClaim, Ordering, Origin, Pending, PoisonError, QUEUE_MAX_AGE, Refusal, Route, Stage, Uuid,
+    Value, encode_refusal, hold_refusal, json, lock, pump, refused, release_reserved,
 };
+use crate::repository::Terminal;
 use tokio::runtime::Handle;
 
 /// A failure to acquire, renew, or release terminal action custody.
@@ -34,6 +35,47 @@ pub struct ActionHold {
 }
 
 impl ActionHold {
+    pub(crate) async fn validate_verified(
+        &self,
+        coordinator: &Coordinator,
+        terminal_id: Uuid,
+    ) -> Result<(), ActionHoldError> {
+        let held = self.held.as_ref().ok_or(HoldError::SupersededToken)?;
+        if terminal_id != held.terminal_id
+            || !std::ptr::eq(coordinator, self.route.shared.coordinator.as_ref())
+        {
+            return Err(Refusal::StaleLease.into());
+        }
+        self.route.validate_bound(held).await?;
+        self.route.with_bound_gate(held, ActionGate::validate)
+    }
+
+    pub(crate) async fn begin_verified(
+        &self,
+        terminal: &Terminal,
+    ) -> Result<Admitted, ActionHoldError> {
+        let held = self.held.as_ref().ok_or(HoldError::SupersededToken)?;
+        if terminal.id != held.terminal_id
+            || terminal.attempt_generation != held.attempt_generation
+            || terminal.host_epoch != held.host_epoch
+        {
+            return Err(Refusal::StaleLease.into());
+        }
+        self.route.validate_bound(held).await?;
+        let effect = self.route.with_bound_gate(held, ActionGate::begin)?;
+        let shared = Arc::clone(&self.route.shared);
+        shared.active.fetch_add(1, Ordering::SeqCst);
+        Ok(Admitted {
+            shared,
+            terminal: held.terminal_id,
+            effect: Some(effect),
+        })
+    }
+
+    pub(crate) fn runtime(&self) -> &Handle {
+        &self.runtime
+    }
+
     /// Extend the idle hold under the original token and terminal binding.
     pub async fn renew(&self) -> Result<(), ActionHoldError> {
         let held = self.held.as_ref().ok_or(HoldError::SupersededToken)?;
@@ -59,7 +101,8 @@ impl Drop for ActionHold {
 
 impl Route {
     /// Acquire custody on the same gate the write route uses. The typed
-    /// handle is owned by its caller and never enters the wire hold map.
+    /// handle is owned by its caller and never enters the wire hold map. The
+    /// route and handle must stay within the lifetime of the acquiring runtime.
     pub async fn acquire_action_hold(
         &self,
         terminal_id: Uuid,
@@ -95,7 +138,15 @@ impl Route {
         held: &HeldAction,
         token: &Arc<str>,
     ) -> Result<(), ActionHoldError> {
-        if !Arc::ptr_eq(token, &held.token) || !self.token_is(token) {
+        if !Arc::ptr_eq(token, &held.token) {
+            return Err(HoldError::SupersededToken.into());
+        }
+        self.validate_bound(held).await?;
+        self.with_bound_gate(held, ActionGate::renew)
+    }
+
+    async fn validate_bound(&self, held: &HeldAction) -> Result<(), ActionHoldError> {
+        if !self.token_is(&held.token) {
             return Err(HoldError::SupersededToken.into());
         }
         self.validate_held(held).await?;
@@ -105,7 +156,15 @@ impl Route {
                 .revalidate(held.terminal_id, Origin::Operator, Some(lease))
                 .await?;
         }
-        // Do not let token rotation interleave with extending the gate.
+        Ok(())
+    }
+
+    fn with_bound_gate<T>(
+        &self,
+        held: &HeldAction,
+        apply: impl FnOnce(&mut ActionGate<Pending>, HoldToken, Instant) -> Result<T, HoldError>,
+    ) -> Result<T, ActionHoldError> {
+        // Serialize the gate operation with write-token rotation.
         let current = self
             .token
             .current
@@ -113,15 +172,15 @@ impl Route {
             .unwrap_or_else(PoisonError::into_inner);
         if !current
             .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, token))
+            .is_some_and(|active| Arc::ptr_eq(active, &held.token))
         {
             return Err(HoldError::SupersededToken.into());
         }
-        lock(&self.shared.gates)
+        let mut gates = lock(&self.shared.gates);
+        let gate = gates
             .get_mut(&held.terminal_id)
-            .ok_or(HoldError::SupersededToken)?
-            .renew(held.hold, Instant::now())?;
-        Ok(())
+            .ok_or(HoldError::SupersededToken)?;
+        Ok(apply(gate, held.hold, Instant::now())?)
     }
 
     async fn acquire_bound(

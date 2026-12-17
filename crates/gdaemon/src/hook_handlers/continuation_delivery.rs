@@ -188,10 +188,19 @@ impl ContinuationHost for NativeContinuationHost<'_> {
         baseline: Option<i64>,
     ) -> BoxFut<'a, Effect<Option<Box<dyn ComposerAttempt + 'a>>>> {
         Box::pin(async move {
-            let lease = self
-                .writer
-                .lock_verified_submit(self.pane.terminal_id())
-                .await;
+            let terminal_id = self.pane.terminal_id();
+            let lease = if let Some(hold) = self.action_hold {
+                let Ok(lease) = self
+                    .writer
+                    .lock_verified_submit_under_hold(terminal_id, hold)
+                    .await
+                else {
+                    return Ok(None);
+                };
+                lease
+            } else {
+                self.writer.lock_verified_submit(terminal_id).await
+            };
             let Some(terminal) = self.terminal().await? else {
                 return Ok(None);
             };

@@ -1,6 +1,11 @@
+use std::future::{Future, poll_fn};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use futures_util::poll;
+use gobby_core::postgres_pool::Pool;
 use gobby_terminals::leases::Registry;
 use gobby_terminals::repository::{State, Terminal};
 use gobby_terminals::write::verified_submit::{
@@ -84,6 +89,16 @@ async fn fixture(
     final_frame: ComposerState,
     text_delivery: Delivery,
 ) -> anyhow::Result<(Hub, Coordinator, Arc<Script>)> {
+    let (hub, coordinator, script, _) =
+        fixture_with_pool(initial_frame, final_frame, text_delivery).await?;
+    Ok((hub, coordinator, script))
+}
+
+async fn fixture_with_pool(
+    initial_frame: ComposerState,
+    final_frame: ComposerState,
+    text_delivery: Delivery,
+) -> anyhow::Result<(Hub, Coordinator, Arc<Script>, Arc<Pool>)> {
     let hub = Hub::new().await?;
     let mut row = terminal();
     row.state = State::Live;
@@ -103,14 +118,15 @@ async fn fixture(
         events: Mutex::new(Vec::new()),
         text_delivery,
     });
+    let pool = hub.coordinator_pool()?;
     let coordinator = Coordinator::new(
-        hub.coordinator_pool()?,
+        Arc::clone(&pool),
         Arc::new(leases),
         Runtimes {
             native: Some(script.clone()),
         },
     );
-    Ok((hub, coordinator, script))
+    Ok((hub, coordinator, script, pool))
 }
 
 const ACTION: &str = "workspace-pane-send:test:attempt";
@@ -625,6 +641,123 @@ async fn held_retry_checks_the_entire_draft_and_preserves_conflict() -> anyhow::
 }
 
 struct AllowComposerWrite;
+
+#[derive(Default)]
+struct EnterAuthority {
+    allows_enter: AtomicBool,
+    enter_dispatched: AtomicBool,
+}
+
+impl VerifiedWriteGuard for EnterAuthority {
+    fn allows<'a>(&'a self, _: &'a Terminal, write: VerifiedWrite) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            matches!(write, VerifiedWrite::Paste) || self.allows_enter.load(Ordering::SeqCst)
+        })
+    }
+
+    fn before_dispatch(&self, write: VerifiedWrite) {
+        if matches!(write, VerifiedWrite::Enter) {
+            self.enter_dispatched.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[tokio::test]
+async fn held_enter_rechecks_composer_authority_after_waiting_for_hold_binding()
+-> anyhow::Result<()> {
+    let (hub, coordinator, script, pool) = fixture_with_pool(
+        ComposerState::Empty,
+        ComposerState::Empty,
+        Delivery::Delivered,
+    )
+    .await?;
+    let id = script.terminal_id;
+    let guard = EnterAuthority::default();
+    // Seed a delivered paste without Enter, so the held submit will resume it.
+    let initial = coordinator.lock_verified_submit(id).await;
+    assert_eq!(
+        initial
+            .submit(request(id, TEXT), &*script, Some(&guard))
+            .await?,
+        VerifiedSubmitOutcome::Unverified
+    );
+    drop(initial);
+    guard.allows_enter.store(true, Ordering::SeqCst);
+
+    let coordinator = Arc::new(coordinator);
+    let token = TokenSlot::default();
+    let _installed = token.install("verified-hold-guard-order".into());
+    let authority = token.current().expect("fixture installs a route token");
+    let route = Route::new(Arc::clone(&coordinator), token);
+    let hold = route.acquire_action_hold(id, None, &authority).await?;
+    let lease = coordinator
+        .lock_verified_submit_under_hold(id, &hold)
+        .await?;
+    let entered = Notify::new();
+    let release = Notify::new();
+    let start = script.events.lock().unwrap().len();
+    let retry = RetryProbe {
+        script: &script,
+        start,
+        before: ComposerState::Draft(TEXT.into()),
+        pause: Some((&entered, &release)),
+    };
+    let resume = lease.submit(request(id, TEXT), &retry, Some(&guard));
+    tokio::pin!(resume);
+    timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            () = entered.notified() => (),
+            _ = &mut resume => panic!("held retry completed before reading its draft"),
+        }
+    })
+    .await?;
+
+    // Exhaust this coordinator's private pool while the draft probe is paused.
+    // Queue a checkout just behind the submit's post-probe terminal load, so
+    // that the subsequent hold-binding read must wait on the pool again.
+    let first = pool.get().await?;
+    let second = pool.get().await?;
+    release.notify_one();
+    assert!(poll!(&mut resume).is_pending());
+    assert_eq!(pool.status().waiting, 1);
+    let reserve = pool.get();
+    tokio::pin!(reserve);
+    assert!(poll!(&mut reserve).is_pending());
+    drop(first);
+    let reserved = timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            client = &mut reserve => client,
+            _ = &mut resume => panic!("held retry completed before its hold validation"),
+        }
+    })
+    .await??;
+    timeout(
+        Duration::from_secs(3),
+        poll_fn(|cx| {
+            assert!(resume.as_mut().poll(cx).is_pending());
+            if pool.status().waiting == 1 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await?;
+    guard.allows_enter.store(false, Ordering::SeqCst);
+    drop((second, reserved));
+
+    let result = timeout(Duration::from_secs(3), &mut resume).await??;
+    let dispatched = guard.enter_dispatched.load(Ordering::SeqCst);
+    let wrote = script.events.lock().unwrap()[start..]
+        .iter()
+        .any(|event| matches!(event, Event::Write(_, _)));
+    assert_eq!(
+        (result, dispatched, wrote),
+        (VerifiedSubmitOutcome::Unverified, false, false)
+    );
+    assert!(hub.get(id).await?.unresolved_writes.get(ACTION).is_some());
+    Ok(())
+}
 
 impl VerifiedWriteGuard for AllowComposerWrite {
     fn allows<'a>(&'a self, _: &'a Terminal, _: VerifiedWrite) -> BoxFuture<'a, bool> {
