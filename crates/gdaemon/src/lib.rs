@@ -37,6 +37,7 @@ pub mod hook_fact_reads;
 pub mod hook_handlers;
 pub mod hook_handoff_delivery;
 pub mod hook_inbox_drain;
+pub mod hook_mirror_targets;
 pub mod hook_pre_compact;
 pub mod hook_preparation;
 pub mod hook_preparation_composition;
