@@ -580,6 +580,85 @@ fn companion_swap_matches_legacy_stamp_to_unsigned_bytes() {
     );
 }
 
+#[test]
+#[cfg(unix)]
+fn companion_swap_settles_version_and_unsigned_source_stamps_by_new_inode() {
+    use std::os::unix::fs::MetadataExt;
+
+    for name in ["gclient", "gmcp", "gterm"] {
+        let install = Install::new();
+        let (staged, identity) = stage_companion(&install, name);
+        let version_stamp = install.bin.join(format!(".{name}-version"));
+        fs::write(&version_stamp, b"1.2.2\n").unwrap();
+        let outgoing_stamp = fs::File::open(&version_stamp).unwrap();
+        let report = swap_component_with(companion_request(&install, &staged), |_| {
+            Some("1.2.2".into())
+        });
+
+        assert_eq!(report.promoted, [name], "{report:?}");
+        assert!(report.failure.is_none(), "{report:?}");
+        assert_eq!(
+            fs::read(&version_stamp).unwrap(),
+            format!("{VERSION}\n").as_bytes()
+        );
+        assert_eq!(
+            fs::read(install.bin.join(format!(".{name}-source-sha256"))).unwrap(),
+            format!("{}\n", identity.artifact_sha256).as_bytes()
+        );
+        assert_ne!(
+            fs::metadata(&version_stamp).unwrap().ino(),
+            outgoing_stamp.metadata().unwrap().ino()
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_settlement_failure_keeps_promoted_member_and_still_records() {
+    let install = Install::new();
+    let (staged, identity) = stage_companion(&install, "gterm");
+    let blocked = install.bin.join(".gterm-version");
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("occupied"), b"").unwrap();
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        Some("1.2.2".into())
+    });
+
+    assert_eq!(report.promoted, ["gterm"], "{report:?}");
+    assert!(
+        matches!(
+            &report.failure,
+            Some(SwapFailure::Settlement { unsettled, earlier_swap: None, .. })
+                if unsettled == &["gterm"]
+        ),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.to_string().contains("stamps unsettled for gterm")),
+        "{report:?}"
+    );
+    assert_eq!(fs::read(install.binary("gterm")).unwrap(), b"signed");
+    assert_eq!(
+        fs::read(install.bin.join(".gterm-source-sha256")).unwrap(),
+        format!("{}\n", identity.artifact_sha256).as_bytes()
+    );
+    let current: Value =
+        serde_json::from_slice(&fs::read(install.receipt("gterm")).unwrap()).unwrap();
+    assert_eq!(current, serde_json::to_value(identity).unwrap());
+    let state = install.state();
+    assert_eq!(
+        state["installed"]["gterm"]["source_commit"],
+        "fixture-commit"
+    );
+    assert_eq!(
+        state["installed"]["gterm"]["sha256"],
+        super::super::release::file_digest(&install.binary("gterm")).unwrap()
+    );
+}
+
 #[cfg(unix)]
 fn assert_companion_refusal(install: &Install, name: &str, report: &SwapReport, reason: &str) {
     assert!(report.promoted.is_empty(), "{report:?}");
@@ -591,6 +670,12 @@ fn assert_companion_refusal(install: &Install, name: &str, report: &SwapReport, 
         "{report:?}"
     );
     assert_eq!(fs::read(install.binary(name)).unwrap(), b"outgoing");
+    for stamp in [format!(".{name}-version"), format!(".{name}-source-sha256")] {
+        assert!(
+            !install.bin.join(&stamp).exists(),
+            "{stamp} written before admission"
+        );
+    }
     if let Ok(mut entries) = fs::read_dir(install.bin.join("generations")) {
         assert!(entries.all(|entry| !entry.unwrap().file_type().unwrap().is_dir()));
     }

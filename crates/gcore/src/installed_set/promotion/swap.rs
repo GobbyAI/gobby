@@ -11,6 +11,7 @@ use super::release::{
     ReleaseIdentity, open_regular, recheck_component_release, write_release_identity,
 };
 use super::stage::{COMPANION_MEMBERS, StagedCandidate, StagingDirectory};
+use super::stamps::write_stamp;
 use crate::installed_set::{SET_MEMBERS, native_bin_name};
 use crate::version_pins::MANAGED_BIN_VERSION_PINS;
 
@@ -39,8 +40,8 @@ pub struct ComponentSwapRequest<'a> {
     pub source_commit: Option<&'a str>,
 }
 
-/// Promote one companion under the generation lock. Caller-specific stamp and
-/// alias settlement must be wired before using this from an installer.
+/// Promote one companion under the generation lock, then settle its source-hash
+/// and version stamps under the same lock. The `gobby` alias is not written here.
 pub fn swap_staged_component(request: ComponentSwapRequest<'_>) -> SwapReport {
     swap_component_with(request, super::release::native::probe_native_version)
 }
@@ -118,6 +119,25 @@ fn swap_component_locked(
         report.warnings.push(format!(
             "{name}: could not write new release receipt: {error}"
         ));
+    }
+    let settled = write_stamp(
+        &bin_dir,
+        &format!(".{name}-source-sha256"),
+        format!("{}\n", staged.artifact_sha256).as_bytes(),
+    )
+    .and_then(|()| {
+        write_stamp(
+            &bin_dir,
+            &format!(".{name}-version"),
+            format!("{}\n", staged.version).as_bytes(),
+        )
+    });
+    if let Err(cause) = settled {
+        report.failure = Some(SwapFailure::Settlement {
+            unsettled: vec![name],
+            cause,
+            earlier_swap: None,
+        });
     }
     if let Err(error) = progress.record() {
         report
