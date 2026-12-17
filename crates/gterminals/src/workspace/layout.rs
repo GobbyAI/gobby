@@ -184,6 +184,24 @@ impl Layout {
         }
     }
 
+    pub(super) fn set_pane_ratio(&mut self, pane: Uuid, new_ratio: f64) {
+        if let Self::Split {
+            ratio, children, ..
+        } = self
+        {
+            if children
+                .iter()
+                .any(|child| matches!(child, Self::Pane { pane_id } if *pane_id == pane))
+            {
+                *ratio = new_ratio;
+            } else {
+                for child in children.iter_mut() {
+                    child.set_pane_ratio(pane, new_ratio);
+                }
+            }
+        }
+    }
+
     pub(super) fn place(
         layout: Option<Self>,
         pane: Uuid,
