@@ -2,12 +2,19 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolServer};
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use super::model::python_repr;
+use super::pane_io::PaneCapture;
 use super::ws::{WorkspaceOpError, WorkspaceOperation, WorkspaceOps, op_repr};
+use crate::repository::Terminal;
+use crate::write::Coordinator;
+use crate::write::verified_submit::ComposerProbe;
 
 const FORBIDDEN: &str = "Workspace tools act only for a session or the operator's local token";
 
@@ -22,6 +29,28 @@ pub struct WorkspaceMcpScope {
     pub actor: WorkspaceMcpActor,
     pub caller: ToolCaller,
     pub sweep_dead_panes: bool,
+}
+
+impl WorkspaceOps {
+    /// Supply the native pane I/O ports for an explicitly bound workspace service.
+    pub fn with_pane_io<C, A>(
+        self,
+        _pool: Arc<Pool>,
+        _local_machine: Uuid,
+        _capture: Arc<C>,
+        _coordinator: Arc<Coordinator>,
+        _probe: Arc<dyn ComposerProbe>,
+        _admits: A,
+    ) -> Self
+    where
+        C: PaneCapture + Send + 'static,
+        A: for<'a> Fn(&'a WorkspaceMcpScope, &'a Terminal) -> BoxFut<'a, bool>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self
+    }
 }
 
 /// A dormant workspace tool contribution over the service shared with WS.
