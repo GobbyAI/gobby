@@ -1,5 +1,6 @@
 //! Shared HTTP and output boundary for dormant operator verbs.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use gobby_core::project::{find_project_root, read_project_id};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use reqwest::{Client, Method, StatusCode, Url};
 use serde_json::Value;
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use uuid::Uuid;
 
 use super::CommandError;
@@ -31,6 +33,46 @@ mod tests;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const PROJECT_HEADER: &str = "x-gobby-project-id";
+
+/// Escape control and format characters in an untrusted single-line value.
+pub(crate) fn escape_terminal_text(text: &str) -> Cow<'_, str> {
+    escape_terminal(text, is_terminal_control)
+}
+
+/// Escape controls in an untrusted text block while preserving its line breaks.
+pub(crate) fn escape_terminal_multiline(text: &str) -> Cow<'_, str> {
+    escape_terminal(text, |character| {
+        character != '\n' && is_terminal_control(character)
+    })
+}
+
+fn is_terminal_control(character: char) -> bool {
+    character.is_control()
+        || matches!(character, '\u{2028}' | '\u{2029}')
+        || character.general_category() == GeneralCategory::Format
+}
+
+fn escape_terminal(text: &str, should_escape: impl Fn(char) -> bool) -> Cow<'_, str> {
+    let Some(first) = text.find(&should_escape) else {
+        return Cow::Borrowed(text);
+    };
+    let (prefix, tail) = text.split_at(first);
+    let mut output = String::with_capacity(text.len());
+    output.push_str(prefix);
+    for character in tail.chars() {
+        if should_escape(character) {
+            match character {
+                '\n' => output.push_str(r"\n"),
+                '\r' => output.push_str(r"\r"),
+                '\t' => output.push_str(r"\t"),
+                _ => output.extend(character.escape_unicode()),
+            }
+        } else {
+            output.push(character);
+        }
+    }
+    Cow::Owned(output)
+}
 
 pub struct OperatorClient {
     http: Client,
@@ -212,7 +254,7 @@ impl OperatorReply {
             } else {
                 1
             },
-            message,
+            message: escape_terminal_text(&message).into_owned(),
         })
     }
 }

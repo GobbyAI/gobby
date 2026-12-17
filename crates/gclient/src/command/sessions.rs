@@ -8,7 +8,9 @@ use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::operator::{OperatorClient, OperatorOutput};
+use super::operator::{
+    escape_terminal_multiline, escape_terminal_text, OperatorClient, OperatorOutput,
+};
 use super::CommandError;
 
 const LIST_PATH: &[&str] = &["api", "sessions"];
@@ -315,8 +317,8 @@ async fn render_list(rows: &[Value], client: &OperatorClient) -> Result<String, 
     let mut output = format!("Found {} sessions:\n\n", rows.len());
     for row in rows {
         let id = field(row, "id")?;
-        let source = field(row, "source")?;
-        let reference = field(row, "ref")?;
+        let source = escape_terminal_text(field(row, "source")?);
+        let reference = escape_terminal_text(field(row, "ref")?);
         let icon = match row["status"].as_str() {
             Some("active") => "●",
             Some("completed") => "✓",
@@ -325,7 +327,11 @@ async fn render_list(rows: &[Value], client: &OperatorClient) -> Result<String, 
             _ => "?",
         };
         let blocked = attention.get(id).map_or_else(String::new, |reasons| {
-            let reason = reasons.iter().copied().collect::<Vec<_>>().join("; ");
+            let reason = reasons
+                .iter()
+                .map(|reason| escape_terminal_text(reason))
+                .collect::<Vec<_>>()
+                .join("; ");
             if reasons.len() == 1 {
                 format!("! {reason}")
             } else {
@@ -341,6 +347,7 @@ async fn render_list(rows: &[Value], client: &OperatorClient) -> Result<String, 
             _ => String::new(),
         };
         let short_id: String = id.chars().take(8).collect();
+        let short_id = escape_terminal_text(&short_id);
         let _ = writeln!(
             output,
             "{icon} {reference:<5} {short_id}  {source:<12} {blocked:<28} {total}"
@@ -386,22 +393,23 @@ async fn show(
 }
 
 fn render_show(row: &Value) -> Result<String, CommandError> {
-    let id = field(row, "id")?;
-    let source = field(row, "source")?;
-    let project = field(row, "project_id")?;
-    let status = row["status"].as_str().unwrap_or("None");
+    let text = |name| field(row, name).map(escape_terminal_text);
+    let id = text("id")?;
+    let source = text("source")?;
+    let project = text("project_id")?;
+    let status = escape_terminal_text(row["status"].as_str().unwrap_or("None"));
     let mut output =
         format!("Session: {id}\nStatus: {status}\nSource: {source}\nProject: {project}\n");
-    if let Some(branch) = nonempty(row, "git_branch") {
+    if let Some(branch) = nonempty(row, "git_branch").map(escape_terminal_text) {
         let _ = writeln!(output, "Branch: {branch}");
     }
     let _ = writeln!(
         output,
         "Created: {}\nUpdated: {}",
-        field(row, "created_at")?,
-        field(row, "updated_at")?
+        text("created_at")?,
+        text("updated_at")?
     );
-    if let Some(parent) = nonempty(row, "parent_session_id") {
+    if let Some(parent) = nonempty(row, "parent_session_id").map(escape_terminal_text) {
         let _ = writeln!(output, "Parent: {parent}");
     }
     let input = tokens(row, "usage_input_tokens");
@@ -419,7 +427,7 @@ fn render_show(row: &Value) -> Result<String, CommandError> {
         let _ = writeln!(
             output,
             "\nSummary:\n{}",
-            &summary[..cutoff.unwrap_or(summary.len())]
+            escape_terminal_multiline(&summary[..cutoff.unwrap_or(summary.len())])
         );
         if cutoff.is_some() {
             output.push_str("...\n");
