@@ -180,6 +180,7 @@ fn production_families_with_broker(
     families.push(crate::agent_tools::family(
         Arc::clone(&deps.pool),
         broker,
+        deps.services.get::<gobby_terminals::WorkspaceRead>(),
         #[cfg(unix)]
         deps.worker_ops.clone(),
     ));

@@ -58,9 +58,24 @@ impl NativeTerminalStore {
         self
     }
 
-    /// Announce the pane whose label `outcome` cleared once `tx` commits.
+    /// Announce the pane whose label `outcome` cleared once `tx` commits. The publish runs
+    /// detached, as `SessionTerminals::announce_label`'s does, so the bind never waits for
+    /// the workspace fence.
     fn announce_cleared(&self, tx: &Transaction<'_>, outcome: &session_binding::BindOutcome) {
-        let _ = (tx, outcome, &self.workspaces);
+        let (
+            Some(workspaces),
+            session_binding::BindOutcome::Bound {
+                cleared_pane: Some(pane),
+            },
+        ) = (&self.workspaces, outcome)
+        else {
+            return;
+        };
+        let (workspaces, pane) = (Arc::clone(workspaces), *pane);
+        tx.after_commit(Box::new(move || {
+            tokio::spawn(async move { workspaces.publish_pane_label(pane).await });
+            Ok(())
+        }));
     }
 }
 
