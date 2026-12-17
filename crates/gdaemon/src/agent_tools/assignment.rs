@@ -23,13 +23,23 @@ pub fn install_assignment_notifier(
     machine_id: Option<&str>,
     #[cfg(unix)] worker_ops: crate::lifecycle::worker_ops::WorkerOps,
 ) {
-    let _ = (extensions, pool, machine_id);
-    #[cfg(unix)]
-    drop(worker_ops);
+    let Some(machine_id) = machine_id.and_then(|id| Uuid::parse_str(id).ok()) else {
+        tracing::warn!(
+            target: "gobby.daemon",
+            "gdaemon serve: task assignment notices need a UUID machine ID; the claim route stays proxied"
+        );
+        return;
+    };
+    extensions.insert(assignment_notifier(
+        Arc::clone(pool),
+        machine_id,
+        #[cfg(unix)]
+        worker_ops,
+    ));
 }
 
 /// Bind the claim route to the daemon's native mailbox and live wake dispatcher.
-pub fn assignment_notifier(
+fn assignment_notifier(
     pool: Arc<Pool>,
     machine_id: Uuid,
     #[cfg(unix)] worker_ops: crate::lifecycle::worker_ops::WorkerOps,
