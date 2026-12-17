@@ -694,7 +694,13 @@ fn isolated_failed_block_audit_preserves_the_rule_decision() {
     let pool = fixture_pool(db.url());
     let id = session.to_string();
     let driver = subject_with_store(
-        vec![block_rule(1, "fixture-block", None, None, "Fixture decline")],
+        vec![block_rule(
+            1,
+            "fixture-block",
+            None,
+            None,
+            "Fixture decline",
+        )],
         Arc::new(Probe::default()),
         Arc::new(before_tool_pass()),
         HubDriverStore::new(&pool),
