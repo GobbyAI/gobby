@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 use super::unavailable;
 
+pub mod setup;
+
 /// Scope from verified ingress facts.
 #[derive(Clone, Copy)]
 pub enum HookScope {
