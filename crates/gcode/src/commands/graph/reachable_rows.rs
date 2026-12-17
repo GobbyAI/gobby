@@ -5,8 +5,7 @@ use crate::config::anchored;
 use crate::models::{GraphPathStep, GraphResult};
 use crate::search::fts::ResolvedGraphSymbol;
 
-/// Keeps the rows whose file `reachable` keeps. Each distinct file is offered once, so the dropped
-/// note counts files, not rows.
+/// Keeps the rows whose file `reachable` keeps. Each distinct file is offered once.
 pub(crate) fn retain_reachable_rows(
     rows: Vec<GraphResult>,
     reachable: impl FnOnce(Vec<String>) -> Vec<String>,
@@ -23,11 +22,12 @@ pub(super) fn held_rows(rows: Vec<GraphResult>) -> Vec<GraphResult> {
 }
 
 /// Under a held checkout, keeps a resolved symbol only while its declaring file is still reached,
-/// so a read never prints the ID or name of one that is not. A symbol with no file is kept.
+/// so a read never prints the ID or name of one that is not. It is answered as an unknown symbol,
+/// without the dropped note. A symbol with no file is kept.
 pub(super) fn held_symbol(symbol: Option<ResolvedGraphSymbol>) -> Option<ResolvedGraphSymbol> {
     symbol.filter(
         |symbol| match (anchored::current(), symbol.file_path.as_ref()) {
-            (Some(anchor), Some(file)) => !anchored::reachable(anchor, [file.clone()]).is_empty(),
+            (Some(anchor), Some(file)) => anchor.reaches(file),
             _ => true,
         },
     )
@@ -61,11 +61,11 @@ pub(super) fn held_path(path: Vec<GraphPathStep>) -> Vec<GraphPathStep> {
     }
 }
 
-/// The ambiguity suggestions a read prints. Each names an indexed file, so a held checkout prints
-/// only how many there are rather than files it may no longer reach.
+/// The ambiguity suggestions a read prints. Each names an indexed file, so a held checkout lists
+/// none of them and does not say how many there are.
 pub(super) fn held_suggestions(suggestions: &[String]) -> String {
     if anchored::current().is_some() {
-        format!("{} (not listed for a held checkout)", suggestions.len())
+        "not listed for a held checkout".to_string()
     } else {
         suggestions.join(", ")
     }

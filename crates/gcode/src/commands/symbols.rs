@@ -268,31 +268,33 @@ pub fn symbol(ctx: &Context, id: &str, format: Format) -> anyhow::Result<()> {
     let mut conn = db::connect_readonly(&ctx.database_url)?;
     let sym = visibility::visible_symbol_by_id(&mut conn, ctx, id)?;
 
-    let printed = match sym {
+    let read = match sym {
         Some(s) => {
-            if let Some(source) = read_symbol_source(&ctx.project_root, &s)? {
-                match format {
-                    Format::Json => {
-                        let mut result = serde_json::to_value(&s)?;
-                        result["source"] = serde_json::Value::String(source.text);
-                        output::print_json(&result)
-                    }
-                    Format::Text => {
-                        println!("{}", source.text);
-                        Ok(())
-                    }
-                }
-            } else {
-                match format {
-                    Format::Json => output::print_json(&s),
-                    Format::Text => {
-                        println!("{}: file not found on disk", s.file_path);
-                        Ok(())
-                    }
-                }
-            }
+            let source = read_symbol_source(&ctx.project_root, &s)?;
+            // A held checkout answers for a symbol it cannot read as for one that does not exist.
+            (source.is_some() || crate::config::anchored::current().is_none())
+                .then_some((s, source))
         }
-        None => anyhow::bail!("Symbol not found in current project: {id}"),
+        None => None,
+    };
+    let Some((s, source)) = read else {
+        anyhow::bail!("Symbol not found in current project: {id}");
+    };
+    let printed = match (source, format) {
+        (Some(source), Format::Json) => {
+            let mut result = serde_json::to_value(&s)?;
+            result["source"] = serde_json::Value::String(source.text);
+            output::print_json(&result)
+        }
+        (Some(source), Format::Text) => {
+            println!("{}", source.text);
+            Ok(())
+        }
+        (None, Format::Json) => output::print_json(&s),
+        (None, Format::Text) => {
+            println!("{}: file not found on disk", s.file_path);
+            Ok(())
+        }
     };
     crate::config::anchored::print_notes(ctx.quiet);
     printed
@@ -303,12 +305,17 @@ pub(crate) struct ReadSymbolSource {
     pub(crate) text: String,
 }
 
+/// The symbol's source, or `None` when its file is gone. A held checkout gives `None` for every file
+/// it does not reach, and leaves out the reason, which would name the indexed path.
 pub(crate) fn read_symbol_source(
     root: &Path,
     symbol: &Symbol,
 ) -> anyhow::Result<Option<ReadSymbolSource>> {
     let source = if let Some(anchor) = crate::config::anchored::current() {
-        anchor.read(&symbol.file_path)?
+        match anchor.read(&symbol.file_path) {
+            Ok(source) => source,
+            Err(_) => return Ok(None),
+        }
     } else {
         match std::fs::read(root.join(&symbol.file_path)) {
             Ok(source) => source,
