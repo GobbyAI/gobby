@@ -28,7 +28,7 @@ pub enum SessionReference {
 
 impl SessionReference {
     /// The session, or the text of Python's `ValueError` for `reference` in `project_id`.
-    pub(crate) fn or_python_error(
+    pub fn or_python_error(
         self,
         reference: &str,
         project_id: Option<Uuid>,

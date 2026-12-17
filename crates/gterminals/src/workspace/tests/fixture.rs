@@ -28,7 +28,46 @@ struct Schema {
     name: String,
 }
 
+/// A transaction that another session keeps open until it is released or dropped.
+pub(super) struct Held {
+    release: std::sync::mpsc::Sender<()>,
+    session: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Held {
+    pub(super) async fn release(self) -> anyhow::Result<()> {
+        drop(self.release);
+        self.session.await?
+    }
+}
+
 impl Fixture {
+    /// Runs `sql` as the schema owner in a transaction that stays open, keeping its locks.
+    pub(super) async fn hold(&self, sql: &str) -> anyhow::Result<Held> {
+        let (url, name, sql) = (
+            self.schema.url.clone(),
+            self.schema.name.clone(),
+            sql.to_owned(),
+        );
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let session = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut connection = gobby_core::postgres::connect_readwrite(&url)?;
+            connection.batch_execute(&format!(
+                "SET statement_timeout = 5000; SET search_path TO {name}; BEGIN; {sql}"
+            ))?;
+            let _ = locked.send(());
+            let _ = released.recv();
+            connection.batch_execute("ROLLBACK")?;
+            Ok(())
+        });
+        if ready.await.is_err() {
+            session.await??;
+            anyhow::bail!("the lock session ended early");
+        }
+        Ok(Held { release, session })
+    }
+
     pub(super) async fn new() -> anyhow::Result<Self> {
         let url =
             gobby_test_support::hub_guard::database_url_with_env(&|name| std::env::var(name).ok())?;

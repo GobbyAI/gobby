@@ -15,22 +15,15 @@ use gobby_core::child::{
     ChildSpec, EnvPolicy, OwnedChild, OwnerLoss, ProviderEnvironment, StdioSpec, StopLadder,
     Watchdog,
 };
-use rmcp::service::RunningService;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{RoleClient, serve_client};
 
-use super::PoolConfig;
 use super::launch_env::{Host, prepare};
 use super::wire::ServerSpec;
+use super::{Launched, PoolConfig};
 
 /// How long a stopping server gets after SIGTERM, and after SIGKILL to be reaped.
 const STOP_GRACE: Duration = Duration::from_secs(5);
-
-/// A connected server: its MCP session and the process tree that serves it.
-pub(super) struct Launched {
-    pub(super) service: RunningService<RoleClient, ()>,
-    pub(super) child: OwnedChild,
-}
 
 pub(super) fn stop_ladder() -> StopLadder {
     StopLadder::graceful(STOP_GRACE, STOP_GRACE)
@@ -79,7 +72,10 @@ pub(super) async fn launch(spec: &ServerSpec, config: &PoolConfig) -> Result<Lau
     };
     let transport = AsyncRwTransport::<RoleClient, _, _>::new_client(stdout, stdin);
     let service = serve_client((), transport).await.map_err(|_| ())?;
-    Ok(Launched { service, child })
+    Ok(Launched {
+        service,
+        child: Some(child),
+    })
 }
 
 /// Where a server's stderr goes: the server log, opened for appending and created when missing.

@@ -172,6 +172,9 @@ mod hook_execution;
 #[path = "hook_inbox_drain.rs"]
 mod hook_inbox_drain;
 
+#[path = "hook_skill_metadata.rs"]
+mod hook_skill_metadata;
+
 #[path = "hooks_activation_reconcile.rs"]
 mod hooks_activation_reconcile;
 
@@ -265,6 +268,10 @@ mod mcp_cancel;
 #[cfg(all(unix, feature = "mcp-fixture"))]
 #[path = "mcp_client.rs"]
 mod mcp_client;
+
+#[cfg(all(unix, feature = "mcp-fixture"))]
+#[path = "mcp_client_http.rs"]
+mod mcp_client_http;
 
 #[cfg(all(unix, feature = "mcp-fixture"))]
 #[path = "mcp_client_stdio.rs"]

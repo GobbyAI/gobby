@@ -19,8 +19,9 @@ use super::ws::{WorkspaceOpError, decode_read};
 pub(crate) const ATTACH_MESSAGE: &str = "workspace_attach";
 pub(crate) const SNAPSHOT_MESSAGE: &str = "workspace_snapshot";
 
-/// How long one label read may hold the fence, which every workspace read waits on.
-const LABEL_READ_BOUND: Duration = Duration::from_secs(5);
+/// How long one label read may hold the fence, which every workspace read waits on. The pool's
+/// and the statement's own limits end first; this one covers a server that stops answering.
+const LABEL_READ_BOUND: Duration = Duration::from_secs(15);
 
 pub(crate) fn schedule(_: &Value) -> WsSchedule {
     // Use the workspace operation chain without classifying a read as a mutation.
