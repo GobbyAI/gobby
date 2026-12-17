@@ -68,17 +68,21 @@ impl Registry for Records {
         }
     }
 
-    fn insert(&self, owner: Owner, request: &CreateCheckout<'_>) -> Effect<Uuid> {
+    fn replace(
+        &self,
+        owner: Owner,
+        existing: Option<&Record>,
+        request: &CreateCheckout<'_>,
+    ) -> Effect<Uuid> {
         assert_eq!(request.project.project_id, Some(owner.project));
-        self.trace.borrow_mut().push(("insert", owner));
+        let mut trace = self.trace.borrow_mut();
+        if let Some(record) = existing {
+            assert_eq!(record.id, RECORD);
+            assert_eq!(record.project_id, owner.project);
+            trace.push(("delete", owner));
+        }
+        trace.push(("insert", owner));
         Ok(NEW_RECORD)
-    }
-
-    fn delete(&self, owner: Owner, record: &Record) -> Effect<()> {
-        assert_eq!(record.id, RECORD);
-        assert_eq!(record.project_id, owner.project);
-        self.trace.borrow_mut().push(("delete", owner));
-        Ok(())
     }
 }
 
@@ -157,14 +161,14 @@ impl Fixture {
     }
 
     fn adapter<'a>(&'a self, registry: &'a Records) -> LocalWorktrees<'a, Records> {
-        LocalWorktrees {
-            scope: LocalScope {
+        LocalWorktrees::new(
+            LocalScope {
                 owner: OWNER,
                 repository: &self.project.repo,
                 checkout_root: &self.root,
             },
             registry,
-        }
+        )
     }
 
     fn create(&self, mode: BranchMode) -> CreateCheckout<'_> {
@@ -435,6 +439,67 @@ fn rollback_reuse_preserves_preexisting_branch() {
 }
 
 #[test]
+fn failed_post_add_verification_allows_scoped_rollback() {
+    for mode in [BranchMode::Create, BranchMode::Reuse] {
+        let fixture = Fixture::new();
+        let registry = Records::default();
+        let adapter = fixture.adapter(&registry);
+        if mode == BranchMode::Reuse {
+            git(
+                &fixture.project.repo,
+                &["branch", BRANCH, &fixture.base.commit],
+            );
+        }
+        let prior_tip = fixture.branch();
+        let request = fixture.create(mode);
+
+        let error = adapter
+            .create_checkout_with(&request, launch_git, |_, _| {
+                assert!(fixture.listed());
+                Err(refusal("Verification timed out"))
+            })
+            .expect_err("verification failure must reach the caller");
+        assert!(error.0.contains("Verification timed out"));
+        adapter
+            .rollback_checkout(&request)
+            .expect("roll back the checkout");
+
+        assert!(!fixture.listed());
+        assert!(!fixture.checkout.exists());
+        assert_eq!(fixture.branch(), prior_tip);
+    }
+}
+
+#[test]
+fn completed_add_with_capture_error_allows_rollback() {
+    let fixture = Fixture::new();
+    let registry = Records::default();
+    let adapter = fixture.adapter(&registry);
+    let request = fixture.create(BranchMode::Create);
+
+    let error = adapter
+        .create_checkout_with(
+            &request,
+            |repo, args| {
+                let (output, capture_failed) = launch_git(repo, args)?;
+                assert_eq!(output.status, GitExit::Code(0));
+                assert!(!capture_failed);
+                Ok((output, true))
+            },
+            |_, _| panic!("capture failure must stop verification"),
+        )
+        .expect_err("capture error must reach the caller");
+    assert!(error.0.contains("Git command output unavailable"));
+    assert!(fixture.listed());
+    adapter
+        .rollback_checkout(&request)
+        .expect("roll back the checkout");
+    assert!(!fixture.listed());
+    assert!(!fixture.checkout.exists());
+    assert_eq!(fixture.branch(), None);
+}
+
+#[test]
 fn partial_rollback_retries_without_discarding_current_branch_tip() {
     let fixture = Fixture::new();
     let registry = Records::default();
@@ -461,8 +526,10 @@ fn partial_rollback_retries_without_discarding_current_branch_tip() {
     assert_eq!(fixture.branch(), None);
 
     adapter
-        .create_checkout(&request)
-        .expect("create another checkout");
+        .create_checkout_with(&request, launch_git, |_, _| {
+            Err(refusal("Verification timed out"))
+        })
+        .expect_err("verification failed after creating another checkout");
     git(
         &fixture.project.repo,
         &[
