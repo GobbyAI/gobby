@@ -56,6 +56,7 @@ pub mod spawn_initial_variables;
 pub mod spawn_launch_model;
 pub mod spawn_model_compatibility;
 pub mod spawn_occupancy;
+pub mod spawn_prepare;
 pub mod spawn_provider;
 pub mod spawn_reasoning;
 pub mod spawn_resume_metadata;
