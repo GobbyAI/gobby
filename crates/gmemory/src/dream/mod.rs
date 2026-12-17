@@ -11,6 +11,7 @@ mod planner;
 mod purge;
 mod related;
 mod revert;
+mod service;
 mod store;
 
 pub use apply::{AppliedAction, DreamApplyError};
@@ -23,4 +24,5 @@ pub use plan::{DreamAction, PlannedAction};
 pub use planner::{DreamPlanner, DreamPlannerRequest};
 pub use purge::DreamHiddenAction;
 pub use related::{DreamStoredVectors, DreamVectorHits, DreamVectors};
+pub use service::{DreamRunRequest, DreamServiceConfig, MemoryDreamService};
 pub use store::{ActiveRun, Admission, DreamRun, DreamStore, DreamStoreError, RunEnding};
