@@ -625,6 +625,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         self.mutating("kill", fields).await.map(drop)
     }
 
+    /// A TERM kill that returns the host's `killed` field: true only once the host proved
+    /// the group gone, false when it held no such slot.
+    pub async fn kill_reporting(
+        &mut self,
+        _host_terminal_id: &str,
+        _grace_ms: u64,
+    ) -> Result<bool, ControlError> {
+        Err(ControlError::Malformed(
+            "kill_reporting is not implemented".into(),
+        ))
+    }
+
     pub async fn resize(
         &mut self,
         host_terminal_id: &str,
