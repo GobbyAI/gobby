@@ -74,6 +74,8 @@ mod ag4_checkouts_delete;
 
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;
+#[path = "ag4_checkouts_mcp_callers.rs"]
+mod ag4_checkouts_mcp_callers;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
 #[path = "ag4_checkouts_status.rs"]
@@ -365,6 +367,9 @@ mod node_command_corpus;
 #[path = "node_command_parity.rs"]
 mod node_command_parity;
 
+#[path = "node_detection_manifests.rs"]
+mod node_detection_manifests;
+
 #[path = "node_hooks.rs"]
 mod node_hooks;
 
@@ -514,6 +519,7 @@ mod ui_dispatch;
 #[cfg(unix)]
 mod ui_lifecycle;
 
+mod voice_cutover;
 mod voice_registration;
 
 #[cfg(unix)]

@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use gobby_core::falkor::GraphClient;
 use serde_json::{Value, json};
@@ -26,8 +26,15 @@ impl Maintenance {
         let Some(config) = self.store.settings().graph_store() else {
             return;
         };
+        let guard = if dry_run {
+            None
+        } else {
+            Some(Arc::clone(&self.graph_exclusion).lock_owned().await)
+        };
         let ids = ids.clone();
         match query(config, move |client| {
+            // A cancelled waiter does not stop the blocking graph sweep.
+            let _guard = guard;
             let rows = run_cypher(
                 client,
                 "MATCH (m:Memory) RETURN DISTINCT m.memory_id AS id",
