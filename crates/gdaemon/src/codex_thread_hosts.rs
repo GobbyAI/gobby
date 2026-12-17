@@ -1,6 +1,7 @@
 //! Dormant storage seam for the hub's Codex thread owners.
 
 use gobby_core::postgres_pool::Pool;
+use tokio_postgres::types::ToSql;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThreadHost {
@@ -44,27 +45,25 @@ impl<'a> ThreadHosts<'a> {
         host: ThreadHost,
         displaced: Option<ThreadHost>,
     ) -> anyhow::Result<bool> {
-        let client = self.pool.get().await?;
         let changed = if let Some(displaced) = displaced {
-            client
-                .execute(
-                    "UPDATE codex_thread_hosts
+            self.write(
+                "UPDATE codex_thread_hosts
                  SET host_pid = $3, host_create_time = $4, seen_at = clock_timestamp()
                  WHERE machine_id = $1 AND external_id = $2
                    AND ((host_pid = $5 AND host_create_time = $6)
                      OR (host_pid = $3 AND host_create_time = $4))",
-                    &[
-                        &self.hub_machine,
-                        &thread,
-                        &host.pid,
-                        &host.create_time,
-                        &displaced.pid,
-                        &displaced.create_time,
-                    ],
-                )
-                .await?
+                &[
+                    &self.hub_machine,
+                    &thread,
+                    &host.pid,
+                    &host.create_time,
+                    &displaced.pid,
+                    &displaced.create_time,
+                ],
+            )
+            .await?
         } else {
-            client.execute(
+            self.write(
                 "INSERT INTO codex_thread_hosts (machine_id, external_id, host_pid, host_create_time)
                  VALUES ($1, $2, $3, $4)
                  ON CONFLICT (machine_id, external_id) DO UPDATE
@@ -78,7 +77,7 @@ impl<'a> ThreadHosts<'a> {
     }
 
     pub async fn refresh(&self, thread: &str, host: ThreadHost) -> anyhow::Result<bool> {
-        Ok(self.pool.get().await?.execute(
+        Ok(self.write(
             "UPDATE codex_thread_hosts SET seen_at = clock_timestamp()
              WHERE machine_id = $1 AND external_id = $2 AND host_pid = $3 AND host_create_time = $4",
             &[&self.hub_machine, &thread, &host.pid, &host.create_time],
@@ -86,14 +85,15 @@ impl<'a> ThreadHosts<'a> {
     }
 
     pub async fn hold_thread_for_cli(&self, thread: &str, cli: ThreadHost) -> anyhow::Result<()> {
-        self.pool.get().await?.execute(
+        self.write(
             "INSERT INTO codex_thread_hosts (machine_id, external_id, host_pid, host_create_time)
              VALUES ($1, $2, $3, $4)
              ON CONFLICT (machine_id, external_id) DO UPDATE
              SET host_pid = EXCLUDED.host_pid, host_create_time = EXCLUDED.host_create_time,
                  seen_at = clock_timestamp()",
             &[&self.hub_machine, &thread, &cli.pid, &cli.create_time],
-        ).await?;
+        )
+        .await?;
         Ok(())
     }
 
@@ -103,36 +103,38 @@ impl<'a> ThreadHosts<'a> {
         thread: &str,
         cli: ThreadHost,
     ) -> anyhow::Result<()> {
-        self.pool
-            .get()
-            .await?
-            .execute(
-                "DELETE FROM codex_thread_hosts h WHERE h.machine_id = $1 AND h.external_id = $2
+        self.write(
+            "DELETE FROM codex_thread_hosts h WHERE h.machine_id = $1 AND h.external_id = $2
                AND ((h.host_pid = $3 AND h.host_create_time = $4) OR EXISTS (
                  SELECT 1 FROM session_startup_marks m
                  WHERE m.machine_id = $1 AND m.source = 'codex' AND m.external_id = $2
                    AND m.cli_pid = $3 AND m.cli_create_time = $4
                  FOR UPDATE
                ))",
-                &[&self.hub_machine, &thread, &cli.pid, &cli.create_time],
-            )
-            .await?;
+            &[&self.hub_machine, &thread, &cli.pid, &cli.create_time],
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn unregister(&self, thread: &str, host: Option<ThreadHost>) -> anyhow::Result<()> {
         let pid = host.map(|owner| owner.pid);
         let create_time = host.map(|owner| owner.create_time);
-        self.pool
-            .get()
-            .await?
-            .execute(
-                "DELETE FROM codex_thread_hosts WHERE machine_id = $1 AND external_id = $2
+        self.write(
+            "DELETE FROM codex_thread_hosts WHERE machine_id = $1 AND external_id = $2
                AND ($3::integer IS NULL OR (host_pid = $3 AND host_create_time = $4))",
-                &[&self.hub_machine, &thread, &pid, &create_time],
-            )
-            .await?;
+            &[&self.hub_machine, &thread, &pid, &create_time],
+        )
+        .await?;
         Ok(())
+    }
+
+    /// Run one write behind the pool's write fence and count the rows it changed.
+    async fn write(&self, statement: &str, params: &[&(dyn ToSql + Sync)]) -> anyhow::Result<u64> {
+        Ok(self
+            .pool
+            .transaction(None, async |txn| txn.execute(statement, params).await)
+            .await?)
     }
 }
 

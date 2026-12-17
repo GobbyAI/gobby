@@ -196,14 +196,14 @@ impl StartupMarkWriter for HookStartupRegistration<'_> {
         Box::pin(async move {
             // The first write wins: a repeat keeps its creation time and any pin.
             self.pool
-                .get()
-                .await
-                .map_err(unavailable)?
-                .execute(
-                    "INSERT INTO session_startup_marks (machine_id, source, external_id)
-                     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-                    &[&key.machine_id, &key.source.as_str(), &key.external_id],
-                )
+                .transaction(None, async |txn| {
+                    txn.execute(
+                        "INSERT INTO session_startup_marks (machine_id, source, external_id)
+                         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                        &[&key.machine_id, &key.source.as_str(), &key.external_id],
+                    )
+                    .await
+                })
                 .await
                 .map_err(unavailable)?;
             Ok(())

@@ -33,6 +33,26 @@ mod tests;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const PROJECT_HEADER: &str = "x-gobby-project-id";
+/// An error body longer than this is dropped.
+const MAX_ERROR_BODY: usize = 16 * 1024;
+
+/// A 502 or 503 can quote backend output, so its body is never read.
+fn is_gateway_failure(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
+    )
+}
+
+/// Describe a failed reply by its status alone.
+pub(super) fn status_error(status: StatusCode) -> String {
+    let code = status.as_u16();
+    if is_gateway_failure(status) {
+        format!("daemon backend unavailable (HTTP {code})")
+    } else {
+        format!("daemon returned HTTP {code}")
+    }
+}
 
 /// Escape control and format characters in an untrusted single-line value.
 pub(crate) fn escape_terminal_text(text: &str) -> Cow<'_, str> {
@@ -83,8 +103,9 @@ pub struct OperatorClient {
 /// A completed HTTP exchange. Callers can handle selected statuses before using the fallback.
 pub struct OperatorReply {
     pub status: StatusCode,
+    /// `None` when the body is not JSON or was dropped.
     pub body: Option<Value>,
-    /// The body as sent. Escape it before printing.
+    /// The body as sent, or empty when it was dropped. Escape it before printing.
     pub text: String,
 }
 
@@ -182,7 +203,7 @@ impl OperatorClient {
         if let Some(body) = body {
             request = request.json(body);
         }
-        let response = request.send().await.map_err(|error| {
+        let mut response = request.send().await.map_err(|error| {
             CommandError::connection(if error.is_timeout() {
                 "daemon request timed out"
             } else {
@@ -190,10 +211,20 @@ impl OperatorClient {
             })
         })?;
         let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| CommandError::connection("could not read daemon response"))?;
+        let mut bytes = Vec::new();
+        if !is_gateway_failure(status) {
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| CommandError::connection("could not read daemon response"))?
+            {
+                if !status.is_success() && bytes.len() + chunk.len() > MAX_ERROR_BODY {
+                    bytes.clear();
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+        }
         let body = serde_json::from_slice(&bytes).ok();
         let text = String::from_utf8_lossy(&bytes).into_owned();
         Ok(OperatorReply { status, body, text })
@@ -217,11 +248,12 @@ impl OperatorClient {
                 .as_array()
                 .ok_or_else(|| CommandError::connection("invalid project listing"))?;
             let mut matches = rows.iter().filter(|row| row["name"] == project);
+            let shown = escape_terminal_text(project);
             let row = matches
                 .next()
-                .ok_or_else(|| CommandError::usage(format!("unknown project: {project}")))?;
+                .ok_or_else(|| CommandError::usage(format!("unknown project: {shown}")))?;
             if matches.next().is_some() {
-                return Err(CommandError::usage(format!("ambiguous project: {project}")));
+                return Err(CommandError::usage(format!("ambiguous project: {shown}")));
             }
             let id = row["id"]
                 .as_str()
@@ -244,11 +276,25 @@ impl OperatorClient {
 
 impl OperatorReply {
     pub fn into_json(self) -> Result<Value, CommandError> {
-        let body = self.body.ok_or_else(|| {
-            CommandError::connection(format!(
-                "daemon returned non-JSON HTTP {}",
-                self.status.as_u16()
-            ))
+        if is_gateway_failure(self.status) {
+            return Err(CommandError {
+                code: 1,
+                message: status_error(self.status),
+            });
+        }
+        let refusal = if self.status == StatusCode::UNAUTHORIZED {
+            3
+        } else {
+            1
+        };
+        let body = self.body.ok_or_else(|| CommandError {
+            // A refusal whose body is empty or was dropped as oversized exits as a refusal.
+            code: if self.text.is_empty() && !self.status.is_success() {
+                refusal
+            } else {
+                3
+            },
+            message: format!("daemon returned non-JSON HTTP {}", self.status.as_u16()),
         })?;
         if self.status.is_success() {
             return Ok(body);
@@ -263,14 +309,10 @@ impl OperatorReply {
         let message = match (code, message) {
             (Some(code), Some(message)) => format!("{code}: {message}"),
             (Some(text), None) | (None, Some(text)) => text.to_owned(),
-            (None, None) => format!("daemon returned HTTP {}", self.status.as_u16()),
+            (None, None) => status_error(self.status),
         };
         Err(CommandError {
-            code: if self.status == StatusCode::UNAUTHORIZED {
-                3
-            } else {
-                1
-            },
+            code: refusal,
             message: escape_terminal_text(&message).into_owned(),
         })
     }

@@ -250,6 +250,10 @@ impl MemoryFamily {
             let store = self.state().get().filter(|_| self.records_bound)?;
             return Some(mcp::review_tools::list_check_keys(store, project_id?, arguments).await);
         }
+        if tool == mcp::review_tools::RECALL_BY_CLASS {
+            let store = self.state().get().filter(|_| self.records_bound)?;
+            return Some(mcp::review_tools::recall_by_class(store, project_id?, &arguments).await);
+        }
         let tool = match tool {
             "list_memories" => ReadTool::List,
             "search_memories" => ReadTool::Search,

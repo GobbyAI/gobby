@@ -69,7 +69,9 @@ pub mod spawn_prepare;
 pub mod spawn_provider;
 pub mod spawn_reasoning;
 pub mod spawn_resume_admission;
+pub mod spawn_resume_context;
 pub mod spawn_resume_metadata;
+pub mod spawn_resume_placement;
 pub mod spawn_write_grants;
 pub mod spawned_clear;
 pub mod stale;
@@ -80,6 +82,7 @@ pub mod stuck;
 pub mod terminal_turn_observer;
 pub mod termination;
 pub mod termination_authority;
+pub mod termination_requests;
 pub mod turn;
 pub mod workspaces;
 

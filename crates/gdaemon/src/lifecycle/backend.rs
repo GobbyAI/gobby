@@ -723,7 +723,7 @@ impl BackendSupervisor {
                 crashes = 0;
             }
             if status.code() == Some(78) {
-                return Ok(self.refuse_on_exit_78(&backend));
+                return Ok(self.refuse_on_exit_78());
             }
             // The child is gone: report it down until the next spawn or stop, not starting.
             self.state.send_replace(BackendStatus::Stopped);
@@ -843,16 +843,12 @@ impl BackendSupervisor {
         Ok(SupervisorExit::Stopped)
     }
 
-    /// The exit for a child that ended with status 78, its own refusal. The refusal is sticky, and
-    /// its reason is the child's last line.
-    fn refuse_on_exit_78(&self, backend: &BackendChild) -> SupervisorExit {
-        let reason = backend.last_line.borrow().clone();
+    /// The exit for a child that ended with status 78, its own refusal. The refusal is sticky. Its
+    /// reason is fixed text, because the front door serves it before authentication; what the
+    /// child printed is in the daemon log only.
+    fn refuse_on_exit_78(&self) -> SupervisorExit {
         self.state.send_replace(BackendStatus::Refused {
-            reason: if reason.is_empty() {
-                "backend exited with status 78".into()
-            } else {
-                reason
-            },
+            reason: "backend exited with status 78; see the daemon log".into(),
         });
         SupervisorExit::Refused
     }

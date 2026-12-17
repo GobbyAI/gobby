@@ -13,6 +13,8 @@
 
 #[path = "mcp/claim.rs"]
 mod claim;
+#[path = "mcp/claim_answers.rs"]
+mod claim_answers;
 #[path = "mcp/closure.rs"]
 mod closure;
 #[path = "mcp/create.rs"]

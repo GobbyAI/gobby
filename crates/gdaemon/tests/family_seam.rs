@@ -685,6 +685,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "hooks",
             "memory",
             "obs",
+            "pipelines",
             "projects",
             "providers",
             "rules",
@@ -762,7 +763,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
 /// preflights still reach Python. A family that answers its own preflights overrides
 /// `preflight_owned` and changes this list in the same commit.
 #[test]
-fn only_rules_owns_route_table_preflights() {
+fn route_table_preflight_inventory_matches_owned_paths() {
     let methods: Vec<Method> = [
         "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY",
     ]
@@ -791,6 +792,8 @@ fn only_rules_owns_route_table_preflights() {
         [
             ("rules", "GET".to_owned(), "/api/rules"),
             ("rules", "GET".to_owned(), "/api/variables"),
+            ("skills", "GET".to_owned(), "/api/skills"),
+            ("skills", "POST".to_owned(), "/api/skills"),
         ]
     );
 }
@@ -815,11 +818,13 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
             "cron",
             "code_index",
             "health",
+            "memory",
             "obs",
             "projects",
             "providers",
             "rules",
             "sessions",
+            "skills",
             "source_control",
             "ui",
             // #26014 Voice plan, HTTP admission / machine class (line 151):
@@ -850,6 +855,7 @@ fn families_list_holds_no_surface() {
             "hooks",
             "memory",
             "obs",
+            "pipelines",
             "projects",
             "providers",
             "rules",
@@ -1363,6 +1369,7 @@ fn activation_plan_excludes_surfaces() {
             "hooks",
             "memory",
             "obs",
+            "pipelines",
             "projects",
             "providers",
             "rules",
@@ -1421,6 +1428,7 @@ async fn composition_preserves_startup() {
             "hooks",
             "memory",
             "obs",
+            "pipelines",
             "projects",
             "providers",
             "rules",
@@ -1467,6 +1475,7 @@ async fn composition_preserves_startup() {
                 "hooks",
                 "memory",
                 "obs",
+                "pipelines",
                 "projects",
                 "providers",
                 "rules",

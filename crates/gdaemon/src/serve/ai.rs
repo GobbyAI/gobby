@@ -5,23 +5,179 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use gobby_ai::AiState;
 use gobby_ai::config::{AiConfigSnapshot, SecretSource};
 use gobby_ai::host::{
     AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
 };
 use gobby_ai::llm::TextGenerationService;
+use gobby_ai::llm::status::{VoiceAudioStatus, VoiceStatusSource, VoiceStatusUnavailable};
+use gobby_ai::{AiFamily, AiState, LocalStore};
+use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend};
 use gobby_core::family::{ConfigEpoch, Extensions};
+use gobby_core::grant::GrantBundle;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_runtime::config::ActiveState;
-use gobby_runtime::secrets::SecretError;
+use gobby_runtime::secrets::{SecretError, SecretStore};
 use tokio::sync::watch;
 
 use crate::family_start::{ActiveConfigSource, ConfigEpochSource};
+use crate::front_door::FrontDoorState;
+use crate::front_door::admission::agent::LookupError;
+use crate::front_door::admission::grant::{
+    FamilyGrantService, GrantContext, GrantService, GrantTable,
+};
+use crate::front_door::registry::surfaces;
 use crate::front_door::sessions::summary_model::summary_model_port;
+use gobby_core::route_family::RouteFamily;
 
 mod generation_host;
+mod native_host;
+mod tool_chat;
+
+pub(super) fn bind_routes(
+    extensions: &mut Extensions,
+    pool: &Arc<Pool>,
+    home: &Path,
+    machine_id: Option<&str>,
+    bootstrap: &HubDatabaseBootstrap,
+    mount: crate::mcp::surface::GatewayMount,
+) -> anyhow::Result<&'static [&'static dyn RouteFamily<FrontDoorState>]> {
+    let config = &bootstrap.front_door;
+    let mut families = crate::front_door::registry::selectable(Some(pool), home);
+    let ai_native = config.routes.get("ai") == Some(&RouteBackend::Native);
+    if ai_native {
+        let state = extensions
+            .get::<Arc<AiState>>()
+            .ok_or_else(|| anyhow::anyhow!("AI route installation requires the shared AI state"))?;
+        let mut ai = AiFamily::new(Arc::clone(state.as_ref()));
+        if let (Some(database_url), Some(machine)) = (
+            bootstrap.database_url.as_deref(),
+            machine_id.and_then(|id| uuid::Uuid::parse_str(id).ok()),
+        ) {
+            ai = ai.with_chat_service(Arc::new(tool_chat::HubChat::new(
+                Arc::clone(state.as_ref()),
+                pool,
+                home,
+                database_url,
+                machine,
+            )));
+        }
+        let voice_backend = families
+            .iter()
+            .find(|family| family.name() == "voice")
+            .map(|voice| {
+                config
+                    .routes
+                    .get("voice")
+                    .copied()
+                    .unwrap_or_else(|| voice.default_backend())
+            });
+        if voice_backend == Some(RouteBackend::Native) {
+            ai = ai.with_voice_source(Arc::new(HubVoiceStatus {
+                pool: Arc::clone(pool),
+                deployment_token: gobby_core::grant::deployment_token(home),
+                home: home.to_owned(),
+                search_path: std::env::var_os("PATH")
+                    .map(|path| std::env::split_paths(&path).collect())
+                    .unwrap_or_default(),
+            }));
+        }
+        let ai_slot = families
+            .iter_mut()
+            .find(|family| family.name() == "ai")
+            .ok_or_else(|| anyhow::anyhow!("AI route installation requires the AI family slot"))?;
+        *ai_slot = Box::leak(Box::new(ai));
+    }
+    let families = mount.families(&families);
+    for name in crate::front_door::routes::unimplemented_families(&families, &config.routes) {
+        tracing::warn!(
+            target: super::TARGET,
+            "gdaemon serve: front_door.routes.{name} requests a native backend gdaemon does not implement; proxying"
+        );
+    }
+    if ai_native {
+        install_grants(extensions, pool, home, machine_id, &families)?;
+    }
+    Ok(Box::leak(families.into_boxed_slice()))
+}
+
+struct HubVoiceStatus {
+    pool: Arc<Pool>,
+    deployment_token: String,
+    home: PathBuf,
+    search_path: Vec<PathBuf>,
+}
+
+impl VoiceStatusSource for HubVoiceStatus {
+    fn status(&self) -> BoxFut<'_, Result<VoiceAudioStatus, VoiceStatusUnavailable>> {
+        Box::pin(async {
+            crate::voice_audio::active_voice_audio_status(
+                &self.pool,
+                &self.deployment_token,
+                &self.home,
+                &self.search_path,
+            )
+            .await
+            .map_err(|_| VoiceStatusUnavailable)
+        })
+    }
+}
+
+pub(super) fn install_grants(
+    extensions: &mut Extensions,
+    pool: &Arc<Pool>,
+    home: &Path,
+    machine_id: Option<&str>,
+    families: &[&'static dyn RouteFamily<FrontDoorState>],
+) -> Result<(), crate::front_door::admission::grant::GrantTableError> {
+    extensions.insert(GrantTable::build(families, &surfaces())?);
+    let authority: Arc<dyn GrantService> = Arc::new(HubGrantService {
+        pool: Arc::clone(pool),
+        home: home.to_owned(),
+        deployment_token: gobby_core::grant::deployment_token(home),
+        machine_id: machine_id.map(str::to_owned),
+    });
+    extensions.insert(FamilyGrantService {
+        family: "ai",
+        service: authority,
+    });
+    Ok(())
+}
+
+struct HubGrantService {
+    pool: Arc<Pool>,
+    home: PathBuf,
+    deployment_token: String,
+    machine_id: Option<String>,
+}
+
+impl GrantService for HubGrantService {
+    fn context(&self) -> BoxFut<'_, Result<Option<GrantContext>, LookupError>> {
+        Box::pin(async {
+            let fence = gobby_runtime::read_grant_fence(&self.pool, &self.deployment_token)
+                .await
+                .map_err(|_| LookupError::Query)?;
+            Ok(fence.map(|fence| GrantContext {
+                deployment_token: self.deployment_token.clone(),
+                fencing_epoch: fence.epoch,
+                signing_secret: fence.secret,
+                local_machine_id: self.machine_id.clone(),
+            }))
+        })
+    }
+
+    fn principal_revoked<'a>(
+        &'a self,
+        grant: &'a GrantBundle,
+    ) -> BoxFut<'a, Result<bool, LookupError>> {
+        Box::pin(async move {
+            gobby_runtime::grant_principal_revoked(&self.home, &self.pool, grant)
+                .await
+                .map_err(|_| LookupError::Query)
+        })
+    }
+}
 
 #[cfg(test)]
 #[path = "ai/generation_host/tests.rs"]
@@ -33,6 +189,44 @@ pub(super) fn install(
     home: &Path,
 ) -> Arc<dyn ConfigEpochSource> {
     Arc::new(install_generation(extensions, pool, home))
+}
+
+pub(super) fn install_native(
+    extensions: &mut Extensions,
+    pool: &Arc<Pool>,
+    home: &Path,
+    machine_id: Option<&str>,
+) -> anyhow::Result<Arc<dyn ConfigEpochSource>> {
+    let (snapshots, config) = watch::channel(None);
+    let summary_state = AiState::new(
+        config.clone(),
+        Arc::new(DormantAiHost),
+        Arc::new(generation_host::GenerationHost::new(config.clone())),
+    );
+    extensions.insert(summary_model_port(Arc::new(TextGenerationService::new(
+        summary_state,
+    ))));
+
+    let secrets = Arc::new(SecretStore::new(Arc::clone(pool), home.to_owned()));
+    let host = Arc::new(native_host::NativeHost::new(
+        config.clone(),
+        secrets.clone(),
+    )?);
+    let local_store = machine_id.map(|id| LocalStore {
+        pool: Arc::clone(pool),
+        machine_id: id.to_owned(),
+    });
+    let state = AiState::with_native_services(config, secrets, host.clone(), local_store, host);
+    extensions.insert_shared(Arc::new(TextGenerationService::new(Arc::clone(&state))));
+    extensions.insert(state);
+    Ok(Arc::new(ServeConfigSource {
+        active: ActiveConfigSource {
+            pool: Arc::clone(pool),
+            token: gobby_core::grant::deployment_token(home),
+        },
+        snapshots,
+        invalid: AtomicBool::new(false),
+    }))
 }
 
 fn install_generation(
@@ -88,7 +282,7 @@ struct ServeConfigSource {
 impl ConfigEpochSource for ServeConfigSource {
     fn read(&self) -> BoxFut<'_, anyhow::Result<ConfigEpoch>> {
         Box::pin(async move {
-            Ok(publish_ai_config(
+            Ok(publish_polled_ai_config(
                 self.active.load().await?,
                 &self.active.token,
                 &self.snapshots,
@@ -96,6 +290,27 @@ impl ConfigEpochSource for ServeConfigSource {
             ))
         })
     }
+}
+
+fn publish_polled_ai_config(
+    active: Option<ActiveState>,
+    token: &str,
+    snapshots: &watch::Sender<Option<Arc<AiConfigSnapshot>>>,
+    invalid: &AtomicBool,
+) -> ConfigEpoch {
+    // A poll of the same durable revision preserves the authority of active exchanges.
+    if let Some(active) = active.as_ref()
+        && snapshots
+            .borrow()
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.revision() == active.revision)
+    {
+        return ConfigEpoch {
+            revision: active.revision,
+            active_values: Arc::new(active.document.active_values.clone()),
+        };
+    }
+    publish_ai_config(active, token, snapshots, invalid)
 }
 
 fn publish_ai_config(
@@ -614,7 +829,67 @@ mod tests {
         assert!(!rejected.load(Ordering::Relaxed));
     }
 
-    fn active_state(revision: i64, values: Value) -> ActiveState {
+    #[tokio::test]
+    async fn native_embedding_host_routes_only_the_active_configured_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (publisher, mut config) = watch::channel(None);
+        let rejected = AtomicBool::new(false);
+        let values = json!({
+            "ai.embeddings.api_base": format!("{origin}/v1"),
+            "ai.embeddings.dim": 2,
+            "ai.embeddings.model": "synthetic",
+        });
+        publish_ai_config(
+            Some(active_state(1, values.clone())),
+            "fixture",
+            &publisher,
+            &rejected,
+        );
+        let initial = config
+            .borrow_and_update()
+            .clone()
+            .expect("fixture snapshot");
+        publish_polled_ai_config(
+            Some(active_state(1, values)),
+            "fixture",
+            &publisher,
+            &rejected,
+        );
+        assert!(
+            !config.has_changed().unwrap(),
+            "a repeated poll preserves the active authority"
+        );
+        assert!(Arc::ptr_eq(config.borrow().as_ref().unwrap(), &initial));
+        let host = native_host::NativeHost::new(config, Arc::new(DormantAiHost)).unwrap();
+
+        let mut refused = http_fixture_request(&origin);
+        refused.url = format!("{origin}/unconfigured/models");
+        assert!(matches!(
+            AiHost::send(&host, refused).await,
+            Err(TransportError::Other(message)) if message == crate::ai_transport::REFUSED_DESTINATION
+        ));
+        let mut request = http_fixture_request(&origin);
+        request.url = format!("{origin}/v1/models");
+        let (answer, served) = tokio::join!(
+            AiHost::send(&host, request),
+            timeout(HTTP_FIXTURE_LIMIT, async {
+                let mut stream =
+                    receive_http_fixture_request(&listener, b"GET /v1/models HTTP/1.1\r\n").await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+            })
+        );
+        assert_eq!(answer.unwrap().body.as_ref(), b"ok");
+        served
+            .expect("configured request reached only the fixture")
+            .unwrap();
+    }
+
+    pub(super) fn active_state(revision: i64, values: Value) -> ActiveState {
         ActiveState {
             revision,
             document: serde_json::from_value(json!({

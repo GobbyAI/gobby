@@ -30,6 +30,8 @@ pub fn router<S: Clone + Send + Sync + 'static>(pool: Arc<Pool>) -> Router<S> {
 #[serde(deny_unknown_fields)]
 struct ListRequest {
     limit: i64,
+    priority: Option<i32>,
+    task_type: Option<String>,
     claimed: Option<bool>,
     closed: Option<bool>,
     escalated: Option<bool>,
@@ -71,8 +73,15 @@ async fn resolve(State(pool): State<Arc<Pool>>, request: Request) -> Response<Bo
 async fn read_list(pool: &Pool, request: Request) -> Result<Response<Body>, Refusal> {
     let (headers, query) = authenticated_body::<ListRequest>(request).await?;
     let project = project_scope(&headers, query.all_projects)?;
+    let task_types = query
+        .task_type
+        .as_deref()
+        .filter(|task_type| !task_type.is_empty())
+        .map(|task_type| [task_type]);
     let filters = ListFilters {
         project: project.as_deref(),
+        priority: query.priority,
+        task_types: task_types.as_ref().map(|task_types| task_types.as_slice()),
         claimed: query.claimed,
         closed: query.closed,
         escalated: query.escalated,

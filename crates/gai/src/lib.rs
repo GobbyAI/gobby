@@ -96,6 +96,17 @@ impl AiState {
         Self::build(config, secrets, host, local_store, None)
     }
 
+    /// Compose the native daemon routes, local diagnostics, and config-bound health probes.
+    pub fn with_native_services(
+        config: watch::Receiver<Option<Arc<AiConfigSnapshot>>>,
+        secrets: Arc<dyn SecretSource>,
+        host: Arc<dyn AiHost>,
+        local_store: Option<LocalStore>,
+        health_http: Arc<dyn EndpointHealthHttp>,
+    ) -> Arc<Self> {
+        Self::build(config, secrets, host, local_store, Some(health_http))
+    }
+
     fn build(
         config: watch::Receiver<Option<Arc<AiConfigSnapshot>>>,
         secrets: Arc<dyn SecretSource>,

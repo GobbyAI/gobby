@@ -1,0 +1,1074 @@
+{
+ "rows": [
+  {
+   "id": "00000000-0000-4000-8000-0000000000f1",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: a\n- principle: old\n- prevention: Old text",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "pattern:a",
+    "occurrence:a1",
+    "source-kind:ci_check"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-09T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000011",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: a-content\n- principle: Keep  state   owned..\n- prevention: Lock first; Avoid  sharing the handle. ; . ",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "pattern:a",
+    "occurrence:a2",
+    "occurrence:a2b",
+    "source-kind:ci_check",
+    "category:cat",
+    "check-key:key",
+    "check-key:second"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-10T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000012",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: a\n- principle: mid\n- prevention: Mid text",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "pattern:a",
+    "occurrence:a3",
+    "source-kind:test_failure"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-09T05:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000032",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- principle: Tie loses on id\n- prevention: Avoid the tie",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "pattern:c",
+    "occurrence:c1",
+    "source-kind:ci_check"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-08T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000031",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: b\n- principle: Same text\n- prevention: Same text",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "pattern:b",
+    "occurrence:b1",
+    "source-kind:test_failure"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-08T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000033",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: c\n- principle: x\n- prevention: y",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "pattern:c",
+    "occurrence:c2"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-07T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000034",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: b\n- principle: x\n- prevention: y",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "pattern:b",
+    "occurrence:b2"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-07T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000041",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: empty\n- principle:  \n- prevention: \t",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "pattern:empty",
+    "occurrence:e1",
+    "occurrence:e2",
+    "occurrence:e3",
+    "occurrence:e4",
+    "occurrence:e5"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-20T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000051",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: shared\n- principle: Shared principle",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "occurrence:s"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-19T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000052",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: shared\n- principle: older",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "occurrence:s"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-18T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000061",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "Intro\u2028- principle: first\u001c - principle:  \u0130stanbul rule \r- other: no\u0085- prevention: \u0130\u0130 do it; avoid \u015e\u00c7 now.; ",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-17T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000062",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: last\n- principle: Last",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "pattern:last"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000071",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: x1\n- principle: stale\n- prevention: stale",
+   "tags": [
+    "review-lesson",
+    "stale",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "pattern:x1"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-21T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000072",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: x2\n- principle: hidden\n- prevention: hidden",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "pattern:x2"
+   ],
+   "is_global": false,
+   "hidden": true,
+   "created_at": "2026-03-21T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000073",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: x3\n- principle: global\n- prevention: global",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "pattern:x3"
+   ],
+   "is_global": true,
+   "hidden": false,
+   "created_at": "2026-03-21T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000074",
+   "project": "FOREIGN",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: x4\n- principle: foreign\n- prevention: foreign",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "pattern:x4"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-21T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000075",
+   "project": "PROJECT",
+   "memory_type": "fact",
+   "content": "# Lesson\n- pattern_id: x5\n- principle: fact\n- prevention: fact",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:synthetic",
+    "pattern:x5"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-21T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000076",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: p\n- principle: Plan\n- prevention: Plan well",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:plan",
+    "lesson-type:synthetic",
+    "pattern:p",
+    "source-kind:plan_review"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-21T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000077",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: o\n- principle: Other\n- prevention: Other text",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:other-class",
+    "pattern:o"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-21T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000078",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Lesson\n- pattern_id: h\n- principle: Hashed",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "lesson-type:aaaaaaaaaaaaaaaaaaaaaaaaaaa-b78244167af1",
+    "pattern:h"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-03-21T00:00:00+00:00"
+  }
+ ],
+ "cases": [
+  {
+   "name": "default limit",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 3,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000011",
+      "pattern_id": "a-content",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "ci_check",
+      "category": "cat",
+      "check_key": "key",
+      "occurrence_count": 4,
+      "principle": "Keep  state   owned..",
+      "prevention": "Lock first; Avoid  sharing the handle. ; .",
+      "do": "Lock first",
+      "avoid": "sharing the handle"
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000031",
+      "pattern_id": "b",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "test_failure",
+      "category": "",
+      "check_key": "",
+      "occurrence_count": 2,
+      "principle": "Same text",
+      "prevention": "Same text",
+      "do": "Same text",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000032",
+      "pattern_id": "c",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "ci_check",
+      "category": "",
+      "check_key": "",
+      "occurrence_count": 2,
+      "principle": "Tie loses on id",
+      "prevention": "Avoid the tie",
+      "do": "",
+      "avoid": "the tie"
+     }
+    ],
+    "message": "<review-guidance>\n- matched lesson class [a-content]\n  Do: Lock first\n  Avoid: sharing the handle\n  Principle: Keep state owned\n- matched lesson class [b]\n  Do: Same text\n- matched lesson class [c]\n  Avoid: the tie\n  Principle: Tie loses on id\n</review-guidance>"
+   }
+  },
+  {
+   "name": "limit above range",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "limit": 99
+   },
+   "expected": {
+    "success": true,
+    "count": 5,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000011",
+      "pattern_id": "a-content",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "ci_check",
+      "category": "cat",
+      "check_key": "key",
+      "occurrence_count": 4,
+      "principle": "Keep  state   owned..",
+      "prevention": "Lock first; Avoid  sharing the handle. ; .",
+      "do": "Lock first",
+      "avoid": "sharing the handle"
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000031",
+      "pattern_id": "b",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "test_failure",
+      "category": "",
+      "check_key": "",
+      "occurrence_count": 2,
+      "principle": "Same text",
+      "prevention": "Same text",
+      "do": "Same text",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000032",
+      "pattern_id": "c",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "ci_check",
+      "category": "",
+      "check_key": "",
+      "occurrence_count": 2,
+      "principle": "Tie loses on id",
+      "prevention": "Avoid the tie",
+      "do": "",
+      "avoid": "the tie"
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000051",
+      "pattern_id": "shared",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "",
+      "category": "",
+      "check_key": "",
+      "occurrence_count": 1,
+      "principle": "Shared principle",
+      "prevention": "",
+      "do": "Shared principle",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000061",
+      "pattern_id": "",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "",
+      "category": "",
+      "check_key": "",
+      "occurrence_count": 0,
+      "principle": "\u0130stanbul rule",
+      "prevention": "\u0130\u0130 do it; avoid \u015e\u00c7 now.;",
+      "do": "\u0130\u0130 do it",
+      "avoid": "now"
+     }
+    ],
+    "message": "<review-guidance>\n- matched lesson class [a-content]\n  Do: Lock first\n  Avoid: sharing the handle\n  Principle: Keep state owned\n- matched lesson class [b]\n  Do: Same text\n- matched lesson class [c]\n  Avoid: the tie\n  Principle: Tie loses on id\n- matched lesson class [shared]\n  Do: Shared principle\n- matched lesson class [review-lesson]\n  Do: \u0130\u0130 do it\n  Avoid: now\n  Principle: \u0130stanbul rule\n</review-guidance>"
+   }
+  },
+  {
+   "name": "limit below range",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "limit": 0
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000011",
+      "pattern_id": "a-content",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "ci_check",
+      "category": "cat",
+      "check_key": "key",
+      "occurrence_count": 4,
+      "principle": "Keep  state   owned..",
+      "prevention": "Lock first; Avoid  sharing the handle. ; .",
+      "do": "Lock first",
+      "avoid": "sharing the handle"
+     }
+    ],
+    "message": "<review-guidance>\n- matched lesson class [a-content]\n  Do: Lock first\n  Avoid: sharing the handle\n  Principle: Keep state owned\n</review-guidance>"
+   }
+  },
+  {
+   "name": "numeric text limit",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "limit": " 2 "
+   },
+   "expected": {
+    "success": true,
+    "count": 2,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000011",
+      "pattern_id": "a-content",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "ci_check",
+      "category": "cat",
+      "check_key": "key",
+      "occurrence_count": 4,
+      "principle": "Keep  state   owned..",
+      "prevention": "Lock first; Avoid  sharing the handle. ; .",
+      "do": "Lock first",
+      "avoid": "sharing the handle"
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000031",
+      "pattern_id": "b",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "test_failure",
+      "category": "",
+      "check_key": "",
+      "occurrence_count": 2,
+      "principle": "Same text",
+      "prevention": "Same text",
+      "do": "Same text",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- matched lesson class [a-content]\n  Do: Lock first\n  Avoid: sharing the handle\n  Principle: Keep state owned\n- matched lesson class [b]\n  Do: Same text\n</review-guidance>"
+   }
+  },
+  {
+   "name": "fractional limit",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "limit": 2.9
+   },
+   "expected": {
+    "success": true,
+    "count": 2,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000011",
+      "pattern_id": "a-content",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "ci_check",
+      "category": "cat",
+      "check_key": "key",
+      "occurrence_count": 4,
+      "principle": "Keep  state   owned..",
+      "prevention": "Lock first; Avoid  sharing the handle. ; .",
+      "do": "Lock first",
+      "avoid": "sharing the handle"
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000031",
+      "pattern_id": "b",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "test_failure",
+      "category": "",
+      "check_key": "",
+      "occurrence_count": 2,
+      "principle": "Same text",
+      "prevention": "Same text",
+      "do": "Same text",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- matched lesson class [a-content]\n  Do: Lock first\n  Avoid: sharing the handle\n  Principle: Keep state owned\n- matched lesson class [b]\n  Do: Same text\n</review-guidance>"
+   }
+  },
+  {
+   "name": "boolean limit",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "limit": true
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000011",
+      "pattern_id": "a-content",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "ci_check",
+      "category": "cat",
+      "check_key": "key",
+      "occurrence_count": 4,
+      "principle": "Keep  state   owned..",
+      "prevention": "Lock first; Avoid  sharing the handle. ; .",
+      "do": "Lock first",
+      "avoid": "sharing the handle"
+     }
+    ],
+    "message": "<review-guidance>\n- matched lesson class [a-content]\n  Do: Lock first\n  Avoid: sharing the handle\n  Principle: Keep state owned\n</review-guidance>"
+   }
+  },
+  {
+   "name": "word limit",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "limit": "many"
+   },
+   "expected": {
+    "success": false,
+    "error": "limit must be a numeric value between 1 and 5"
+   }
+  },
+  {
+   "name": "null limit",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "limit": null
+   },
+   "expected": {
+    "success": false,
+    "error": "limit must be a numeric value between 1 and 5"
+   }
+  },
+  {
+   "name": "list limit",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "limit": []
+   },
+   "expected": {
+    "success": false,
+    "error": "limit must be a numeric value between 1 and 5"
+   }
+  },
+  {
+   "name": "two classes normalized",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "Other Class",
+     "other_class",
+     "nothing"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000077",
+      "pattern_id": "o",
+      "lesson_domain": "code",
+      "lesson_type": "other-class",
+      "source_kind": "",
+      "category": "",
+      "check_key": "",
+      "occurrence_count": 0,
+      "principle": "Other",
+      "prevention": "Other text",
+      "do": "Other text",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- matched lesson class [o]\n  Do: Other text\n  Principle: Other\n</review-guidance>"
+   }
+  },
+  {
+   "name": "bounded class",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000078",
+      "pattern_id": "h",
+      "lesson_domain": "code",
+      "lesson_type": "aaaaaaaaaaaaaaaaaaaaaaaaaaa-b78244167af1",
+      "source_kind": "",
+      "category": "",
+      "check_key": "",
+      "occurrence_count": 0,
+      "principle": "Hashed",
+      "prevention": "",
+      "do": "Hashed",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- matched lesson class [h]\n  Do: Hashed\n</review-guidance>"
+   }
+  },
+  {
+   "name": "one source kind",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "source_kinds": [
+     "ci_check"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 2,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000011",
+      "pattern_id": "a-content",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "ci_check",
+      "category": "cat",
+      "check_key": "key",
+      "occurrence_count": 3,
+      "principle": "Keep  state   owned..",
+      "prevention": "Lock first; Avoid  sharing the handle. ; .",
+      "do": "Lock first",
+      "avoid": "sharing the handle"
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000032",
+      "pattern_id": "c",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "ci_check",
+      "category": "",
+      "check_key": "",
+      "occurrence_count": 1,
+      "principle": "Tie loses on id",
+      "prevention": "Avoid the tie",
+      "do": "",
+      "avoid": "the tie"
+     }
+    ],
+    "message": "<review-guidance>\n- matched lesson class [a-content]\n  Do: Lock first\n  Avoid: sharing the handle\n  Principle: Keep state owned\n- matched lesson class [c]\n  Avoid: the tie\n  Principle: Tie loses on id\n</review-guidance>"
+   }
+  },
+  {
+   "name": "source kind union",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "source_kinds": [
+     "test_failure",
+     "ci_check",
+     "ci_check"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 3,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000011",
+      "pattern_id": "a-content",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "ci_check",
+      "category": "cat",
+      "check_key": "key",
+      "occurrence_count": 4,
+      "principle": "Keep  state   owned..",
+      "prevention": "Lock first; Avoid  sharing the handle. ; .",
+      "do": "Lock first",
+      "avoid": "sharing the handle"
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000031",
+      "pattern_id": "b",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "test_failure",
+      "category": "",
+      "check_key": "",
+      "occurrence_count": 1,
+      "principle": "Same text",
+      "prevention": "Same text",
+      "do": "Same text",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000032",
+      "pattern_id": "c",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "ci_check",
+      "category": "",
+      "check_key": "",
+      "occurrence_count": 1,
+      "principle": "Tie loses on id",
+      "prevention": "Avoid the tie",
+      "do": "",
+      "avoid": "the tie"
+     }
+    ],
+    "message": "<review-guidance>\n- matched lesson class [a-content]\n  Do: Lock first\n  Avoid: sharing the handle\n  Principle: Keep state owned\n- matched lesson class [b]\n  Do: Same text\n- matched lesson class [c]\n  Avoid: the tie\n  Principle: Tie loses on id\n</review-guidance>"
+   }
+  },
+  {
+   "name": "null source kinds",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "source_kinds": null,
+    "limit": 1
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000011",
+      "pattern_id": "a-content",
+      "lesson_domain": "code",
+      "lesson_type": "synthetic",
+      "source_kind": "ci_check",
+      "category": "cat",
+      "check_key": "key",
+      "occurrence_count": 4,
+      "principle": "Keep  state   owned..",
+      "prevention": "Lock first; Avoid  sharing the handle. ; .",
+      "do": "Lock first",
+      "avoid": "sharing the handle"
+     }
+    ],
+    "message": "<review-guidance>\n- matched lesson class [a-content]\n  Do: Lock first\n  Avoid: sharing the handle\n  Principle: Keep state owned\n</review-guidance>"
+   }
+  },
+  {
+   "name": "no source kinds",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "source_kinds": []
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "plan domain",
+   "arguments": {
+    "lesson_domain": "plan",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "source_kinds": [
+     "plan_review"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000076",
+      "pattern_id": "p",
+      "lesson_domain": "plan",
+      "lesson_type": "synthetic",
+      "source_kind": "plan_review",
+      "category": "",
+      "check_key": "",
+      "occurrence_count": 0,
+      "principle": "Plan",
+      "prevention": "Plan well",
+      "do": "Plan well",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- matched lesson class [p]\n  Do: Plan well\n  Principle: Plan\n</review-guidance>"
+   }
+  },
+  {
+   "name": "unknown domain first",
+   "arguments": {
+    "lesson_domain": "Code",
+    "lesson_types": [],
+    "source_kinds": [
+     "x"
+    ],
+    "limit": "x"
+   },
+   "expected": {
+    "success": false,
+    "error": "lesson_domain must be one of: code, plan"
+   }
+  },
+  {
+   "name": "types before sources",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     " \u001c"
+    ],
+    "source_kinds": [
+     "x"
+    ]
+   },
+   "expected": {
+    "success": false,
+    "error": "lesson_types must contain non-empty strings"
+   }
+  },
+  {
+   "name": "types not a list",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": "synthetic"
+   },
+   "expected": {
+    "success": false,
+    "error": "lesson_types must contain at least one lesson type"
+   }
+  },
+  {
+   "name": "type not text",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic",
+     3
+    ]
+   },
+   "expected": {
+    "success": false,
+    "error": "lesson_types must contain non-empty strings"
+   }
+  },
+  {
+   "name": "sources not a list",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "source_kinds": "ci_check"
+   },
+   "expected": {
+    "success": false,
+    "error": "source_kinds must be a list"
+   }
+  },
+  {
+   "name": "unknown source before limit",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "source_kinds": [
+     "it's"
+    ],
+    "limit": "x"
+   },
+   "expected": {
+    "success": false,
+    "error": "unknown source kind: \"it's\""
+   }
+  },
+  {
+   "name": "numeric source",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "source_kinds": [
+     3
+    ]
+   },
+   "expected": {
+    "success": false,
+    "error": "unknown source kind: 3"
+   }
+  },
+  {
+   "name": "escaped source",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "source_kinds": [
+     "a\n\"'\\\u200b"
+    ]
+   },
+   "expected": {
+    "success": false,
+    "error": "unknown source kind: 'a\\n\"\\'\\\\\\u200b'"
+   }
+  },
+  {
+   "name": "foreign domain source",
+   "arguments": {
+    "lesson_domain": "code",
+    "lesson_types": [
+     "synthetic"
+    ],
+    "source_kinds": [
+     "plan_review"
+    ]
+   },
+   "expected": {
+    "success": false,
+    "error": "source kind 'plan_review' does not belong to lesson_domain 'code'"
+   }
+  }
+ ]
+}

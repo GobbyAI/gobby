@@ -55,7 +55,7 @@ pub(crate) async fn runtime_config(
     if let Err(rejection) = verify_static(&grant, &context, unix_now()) {
         return rejection_response(rejection);
     }
-    match principal_revoked(&state, pool, &grant).await {
+    match principal_revoked(&state.home, pool, &grant).await {
         Ok(false) => {}
         Ok(true) => return rejection_response(Rejection::Revoked),
         Err(response) => return *response,
@@ -89,12 +89,15 @@ fn grant_required() -> Response<Body> {
 
 /// The deployment's fencing epoch and grant-signing secret, read per request so a
 /// bumped epoch is seen at once.
-pub(crate) struct Fence {
-    pub(crate) epoch: i64,
-    pub(crate) secret: String,
+pub struct Fence {
+    /// The current fencing epoch.
+    pub epoch: i64,
+    /// The secret used to verify grants for this deployment.
+    pub secret: String,
 }
 
-pub(crate) async fn read_fence(
+/// Read the current signing fence for the deployment, if it has been registered.
+pub async fn read_fence(
     pool: &Pool,
     token: &str,
 ) -> Result<Option<Fence>, Box<dyn std::error::Error + Send + Sync>> {
