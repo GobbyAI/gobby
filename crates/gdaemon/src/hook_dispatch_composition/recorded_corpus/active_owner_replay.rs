@@ -45,6 +45,7 @@ mod target_witnesses;
 const RETIRED: [&str; 2] = ["codex-pre-model-request", "codex-post-model-request"];
 
 mod collaborator_trace;
+mod collaborator_trace_lifecycle;
 
 #[test]
 fn dormant_dispatch_replays_all_active_pipeline_cases() -> Result<()> {
