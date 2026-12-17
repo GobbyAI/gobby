@@ -3,7 +3,9 @@
 
 use crate::{
     admission::agent_http_admission_class,
-    checkout_cleanup, checkout_queries, checkout_sync,
+    checkout_cleanup,
+    checkout_gate::Principal,
+    checkout_queries, checkout_sync,
     deletion::{self, Kind as CheckoutKind, Options, Outcome},
     effects::LocalRemovalSurface,
     recovery::recover_deleting,
@@ -356,7 +358,7 @@ async fn serve(ctx: Option<&FamilyContext>, request: Request<Body>) -> Response<
         kind,
         id,
         None,
-        Some(caller),
+        Some(&Principal::Route(caller.clone())),
         options,
         LocalRemovalSurface::Http,
     )
