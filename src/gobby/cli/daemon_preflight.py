@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from gobby.cli import service_preflight
 from gobby.config.agent_build import validate_build_root
 from gobby.config.bootstrap import BootstrapConfigError, load_bootstrap, node_daemon_refusal
 from gobby.install.bin_set_coherence import BinarySetCoherenceError, probe_set_member_identity
@@ -55,8 +57,13 @@ def restart_start_refusal(
     gdaemon: Path | None = None,
     *,
     expected_identity: dict[str, int | str] | None = None,
+    warn_unhealthy_services: Callable[[str], object] | None = None,
 ) -> str | None:
     """Name the reason the start half would fail, or None.
+
+    An unhealthy managed service refuses, because the start half waits on Compose health.
+    A caller whose start half never runs Compose, or that restarts the containers itself,
+    passes ``warn_unhealthy_services``; it receives the text and the proof passes.
 
     ``runtime`` is the invocation's CLI runtime, passed explicitly so ``pack`` and
     ``unpack``, which stop the daemon outside a restart, can prove the same start
@@ -128,7 +135,12 @@ def restart_start_refusal(
             verify_catalog_test_cluster(url)
     except SchemaContractError as exc:
         return str(exc)
-    return None
+
+    services = service_preflight.managed_services_refusal()
+    if services is not None and warn_unhealthy_services is not None:
+        warn_unhealthy_services(services)
+        return None
+    return services
 
 
 def _candidate_identity_refusal(

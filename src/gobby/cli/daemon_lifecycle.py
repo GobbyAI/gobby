@@ -537,8 +537,13 @@ def restart(
     from gobby.cli.runtime import get_cli_runtime
     from gobby.releases.activation import agent_activation_refusal
 
+    backend_only = os.name != "nt" and not full and not docker_flag and expected_identity is None
+    # A backend-only restart never runs Compose, and --docker restarts the containers itself.
+    warns = backend_only or docker_flag
     refusal = agent_activation_refusal("restart") or restart_start_refusal(
-        get_cli_runtime(ctx), expected_identity=expected_identity
+        get_cli_runtime(ctx),
+        expected_identity=expected_identity,
+        warn_unhealthy_services=(lambda text: _step(f"Warning: {text}")) if warns else None,
     )
     if refusal:
         _step(f"Refusing to restart: {refusal}", error=True)
@@ -549,7 +554,7 @@ def restart(
         raise click.UsageError("--force and --wait are mutually exclusive")
 
     logged_stale_markers: set[tuple[str, str | None, str]] = set()
-    if os.name != "nt" and not full and not docker_flag and expected_identity is None:
+    if backend_only:
         result = _restart_backend(
             ctx,
             force=force,

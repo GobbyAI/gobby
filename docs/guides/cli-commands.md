@@ -230,6 +230,13 @@ On refusal it prints the failing migration, statement, and PostgreSQL error wher
 and leaves the running daemon alone, because a stop that cannot start again has
 no way back.
 
+The proof also asks Docker whether the managed PostgreSQL, Qdrant and FalkorDB
+containers are healthy. `gobby restart --full`, `gobby cutover`,
+`gobby hub-backup`, `gobby pack`, `gobby unpack` and `gobby rollback` refuse and
+name the failing service, because their start half waits on it. A plain
+`gobby restart` replaces only the backend, so it prints a warning and continues.
+`gobby restart --docker` also only warns: it restarts the containers.
+
 ### `gobby status`
 
 Show daemon status, runtime information, and configured ports.
@@ -245,6 +252,9 @@ Check daemon health.
 ```bash
 gobby health
 ```
+
+A degraded daemon exits 1 and lists its degraded services. The daemon checks the
+graph service once a minute, so a new hang can take about a minute to appear.
 
 ### `gobby tokens`
 

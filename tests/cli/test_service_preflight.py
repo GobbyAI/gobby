@@ -228,6 +228,7 @@ def test_restart_docker_reaches_the_stop_with_a_hung_service(
     result = CliRunner().invoke(cli, ["restart", "--docker"])
 
     assert "Refusing to restart" not in result.output
+    assert "Warning: managed services are not healthy: falkordb" in result.output
     stop.assert_called_once()
 
 
