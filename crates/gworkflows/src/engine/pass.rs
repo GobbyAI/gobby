@@ -235,6 +235,9 @@ pub(super) struct AllowEvaluation {
 pub enum PassMode {
     Full,
     BlockEffectsOnly,
+    /// The before-tool retry-limit lane (core.py:296-304): the retry_limit rules alone, block
+    /// effects only.
+    RetryLimit,
 }
 
 /// How far one rule loop goes.
