@@ -1,9 +1,14 @@
 //! Dormant operator project verbs.
 
 use std::fmt::Write as _;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
+use gobby_core::machine::read_machine_id_from_home;
+use gobby_core::project::{find_project_root, read_project_id};
 use reqwest::Method;
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 use super::{OperatorClient, OperatorOutput};
 use crate::command::CommandError;
@@ -64,12 +69,42 @@ Options:
   --confirm TEXT  Type the project name to confirm deletion  [required]
   --help          Show this message and exit.
 ";
+const PURGE_USAGE: &str = "Usage: gobby projects purge [OPTIONS] PROJECT_REF\n";
+const PURGE_HELP: &str = "
+  Permanently purge a project through the running daemon.
+
+Options:
+  --confirm TEXT  Confirm permanent deletion by entering the project name.
+                  [required]
+  --help          Show this message and exit.
+";
+/// Python's timeout for the purge request.
+const PURGE_DEADLINE: Duration = Duration::from_secs(300);
+const REBIND_USAGE: &str = "Usage: gobby projects rebind [OPTIONS] PROJECT_REF [PATH]\n";
+const REBIND_HELP: &str = "
+  Rebind this machine's checkout for PROJECT_REF to PATH (default: cwd).
+
+  Verifies the local machine, validates the marker at PATH, then rebinds.
+  Soft-deleted projects stay deleted. Ambiguous deleted names need a UUID or a
+  PATH whose marker selects one row.
+
+Options:
+  --help  Show this message and exit.
+";
+const REBIND_CACHE_HINT: &str = "Note: a running daemon caches each project's root until it \
+                                 restarts; run `gobby restart` so it uses the new checkout.\n";
+const INCLUDE_DELETED: &[(&str, &str)] = &[("include_deleted", "true")];
 /// Names that can be neither renamed, deleted nor taken. The daemon's PATCH does not check them.
 const SYSTEM_NAMES: [&str; 5] = ["_orphaned", "_migrated", "_personal", "_global", "gobby"];
 const MISSING_REFERENCE: &str = "Missing argument 'PROJECT_REF'.";
 
 /// Run the dormant projects group using arguments after `projects`.
-pub async fn run(arguments: &[String], client: &OperatorClient) -> OperatorOutput {
+pub async fn run(
+    arguments: &[String],
+    cwd: &Path,
+    gobby_home: &Path,
+    client: &OperatorClient,
+) -> OperatorOutput {
     let Some((verb, rest)) = arguments.split_first() else {
         return OperatorOutput {
             exit: 2,
@@ -83,6 +118,8 @@ pub async fn run(arguments: &[String], client: &OperatorClient) -> OperatorOutpu
         "show" => show(rest, client).await,
         "rename" => rename(rest, client).await,
         "delete" => delete(rest, client).await,
+        "purge" => purge(rest, client).await,
+        "rebind" => rebind(rest, cwd, gobby_home, client).await,
         option if option.starts_with('-') => return no_such_option(GROUP_USAGE, "", option),
         name => return usage_error(GROUP_USAGE, "", &format!("No such command '{name}'.")),
     };
@@ -103,7 +140,7 @@ async fn list(
     if !parsed.positions.is_empty() {
         return Ok(extra_arguments(LIST_USAGE, " list", &parsed.positions));
     }
-    let mut rows = projects(client).await?;
+    let mut rows = projects(client, &[]).await?;
     if !parsed.has("--all") {
         rows.retain(|row| {
             row.get("name")
@@ -156,7 +193,7 @@ async fn show(
     if !extra.is_empty() {
         return Ok(extra_arguments(SHOW_USAGE, " show", extra));
     }
-    let rows = projects(client).await?;
+    let rows = projects(client, &[]).await?;
     let row = resolve(&rows, reference)?;
     if parsed.has("--json") {
         return OperatorOutput::json(&project(row)?);
@@ -202,7 +239,7 @@ async fn rename(
         [reference, new_name] => (reference, new_name),
         [_, _, ref extra @ ..] => return Ok(extra_arguments(RENAME_USAGE, " rename", extra)),
     };
-    let rows = projects(client).await?;
+    let rows = projects(client, &[]).await?;
     let row = resolve(&rows, reference)?;
     let old_name = text(row, "name")?;
     if SYSTEM_NAMES.contains(&old_name) {
@@ -241,27 +278,11 @@ async fn delete(
     arguments: &[String],
     client: &OperatorClient,
 ) -> Result<OperatorOutput, CommandError> {
-    let parsed = match Arguments::parse(arguments, &["--confirm"], DELETE_USAGE, " delete") {
+    let (reference, confirm) = match confirmed(arguments, DELETE_USAGE, DELETE_HELP, " delete") {
         Ok(parsed) => parsed,
         Err(output) => return Ok(output),
     };
-    if parsed.has("--help") {
-        return Ok(help(DELETE_USAGE, DELETE_HELP));
-    }
-    let Some((reference, extra)) = parsed.positions.split_first() else {
-        return Ok(usage_error(DELETE_USAGE, " delete", MISSING_REFERENCE));
-    };
-    let Some(confirm) = parsed.confirm else {
-        return Ok(usage_error(
-            DELETE_USAGE,
-            " delete",
-            "Missing option '--confirm'.",
-        ));
-    };
-    if !extra.is_empty() {
-        return Ok(extra_arguments(DELETE_USAGE, " delete", extra));
-    }
-    let rows = projects(client).await?;
+    let rows = projects(client, &[]).await?;
     let row = resolve(&rows, reference)?;
     let name = text(row, "name")?;
     if SYSTEM_NAMES.contains(&name) {
@@ -288,6 +309,189 @@ async fn delete(
     })
 }
 
+/// Purge through the daemon, which refuses protected projects. A name that several projects have
+/// held is refused here, where Python picks one of them.
+async fn purge(
+    arguments: &[String],
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
+    let (reference, confirm) = match confirmed(arguments, PURGE_USAGE, PURGE_HELP, " purge") {
+        Ok(parsed) => parsed,
+        Err(output) => return Ok(output),
+    };
+    let rows = projects(client, INCLUDE_DELETED).await?;
+    let row = match find(&rows, "id", reference) {
+        Some(row) => row,
+        None => match named(&rows, reference)[..] {
+            [] => return Err(not_found(reference)),
+            [row] => row,
+            _ => {
+                return Err(refusal(format!(
+                    "ambiguous project name '{reference}'; use a UUID"
+                )))
+            }
+        },
+    };
+    let name = text(row, "name")?;
+    if confirm != name {
+        return Err(refusal(format!(
+            "Confirmation mismatch. Enter the exact project name: {name}"
+        )));
+    }
+    let reply = client
+        .request_with_deadline(
+            Method::POST,
+            &["api", "projects", text(row, "id")?, "purge"],
+            &[],
+            None,
+            None,
+            PURGE_DEADLINE,
+        )
+        .await?;
+    let purged = reply.status.is_success();
+    let mut body = reply.into_json().map_err(|mut error| {
+        if !purged {
+            error.message = format!("Purge failed: {}", error.message);
+        }
+        error
+    })?;
+    body.sort_all_objects();
+    OperatorOutput::json(&body)
+}
+
+/// Rebind this machine's checkout through the daemon, which validates the machine, the path and
+/// its marker.
+async fn rebind(
+    arguments: &[String],
+    cwd: &Path,
+    gobby_home: &Path,
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
+    let parsed = match Arguments::parse(arguments, &[], REBIND_USAGE, " rebind") {
+        Ok(parsed) => parsed,
+        Err(output) => return Ok(output),
+    };
+    if parsed.has("--help") {
+        return Ok(help(REBIND_USAGE, REBIND_HELP));
+    }
+    let (reference, path) = match parsed.positions[..] {
+        [] => return Ok(usage_error(REBIND_USAGE, " rebind", MISSING_REFERENCE)),
+        [reference] => (reference, cwd),
+        [reference, path] => (reference, Path::new(path)),
+        [_, _, ref extra @ ..] => return Ok(extra_arguments(REBIND_USAGE, " rebind", extra)),
+    };
+    let root = root_candidate(path);
+    let rows = projects(client, INCLUDE_DELETED).await?;
+    let row = resolve_retained(&rows, reference, &root)?;
+    let (name, id) = (text(row, "name")?, text(row, "id")?);
+    let machine = read_machine_id_from_home(gobby_home)
+        .map_err(|_| refusal("Local machine ID is unavailable".to_owned()))?;
+    let root = root
+        .to_str()
+        .ok_or_else(|| refusal("checkout root is not UTF-8".to_owned()))?;
+    let reply = client
+        .request(
+            Method::POST,
+            &["api", "projects", id, "checkouts", &machine, "rebind"],
+            &[],
+            None,
+            Some(&json!({"root_path": root})),
+        )
+        .await?
+        .into_json()?;
+    let rebound = checkout_root(&reply)?
+        .ok_or_else(|| CommandError::connection("daemon returned no checkout"))?;
+    Ok(OperatorOutput {
+        stdout: format!("Rebound {name} ({id}) to {rebound}\n{REBIND_CACHE_HINT}"),
+        ..OperatorOutput::default()
+    })
+}
+
+/// An absolute path without `.` and `..`. The daemon refuses any other path, so it is sent as is.
+fn root_candidate(path: &Path) -> PathBuf {
+    if !path.is_absolute() {
+        return path.to_owned();
+    }
+    let mut root = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                root.pop();
+            }
+            component => root.push(component),
+        }
+    }
+    root
+}
+
+/// The project `reference` names: by UUID, then the live one, then the only deleted one, then the
+/// deleted one the marker at `root` names.
+fn resolve_retained<'a>(
+    rows: &'a [Value],
+    reference: &str,
+    root: &Path,
+) -> Result<&'a Value, CommandError> {
+    if let Ok(id) = Uuid::parse_str(reference) {
+        return find(rows, "id", &id.to_string()).ok_or_else(|| not_found(reference));
+    }
+    let (deleted, live): (Vec<_>, Vec<_>) = named(rows, reference)
+        .into_iter()
+        .partition(|row| row.get("deleted_at").is_some_and(|at| !at.is_null()));
+    match (&live[..], &deleted[..]) {
+        ([row], _) | ([], [row]) => Ok(row),
+        ([], [_, _, ..]) => marker_id(root)
+            .and_then(|id| deleted.into_iter().find(|row| row["id"] == id))
+            .ok_or_else(|| {
+                refusal(format!(
+                    "ambiguous project name '{reference}'; use a UUID or a PATH whose marker \
+                     selects one"
+                ))
+            }),
+        _ => Err(not_found(reference)),
+    }
+}
+
+fn marker_id(root: &Path) -> Option<String> {
+    if !root.is_absolute() || !root.is_dir() {
+        return None;
+    }
+    read_project_id(&find_project_root(root)?).ok()
+}
+
+/// The reference and the confirmation of a verb that destroys a project, or what to print instead.
+fn confirmed<'a>(
+    arguments: &'a [String],
+    usage: &str,
+    body: &str,
+    verb: &str,
+) -> Result<(&'a str, &'a str), OperatorOutput> {
+    let parsed = Arguments::parse(arguments, &["--confirm"], usage, verb)?;
+    if parsed.has("--help") {
+        return Err(help(usage, body));
+    }
+    let Some((reference, extra)) = parsed.positions.split_first() else {
+        return Err(usage_error(usage, verb, MISSING_REFERENCE));
+    };
+    let Some(confirm) = parsed.confirm else {
+        return Err(usage_error(usage, verb, "Missing option '--confirm'."));
+    };
+    if !extra.is_empty() {
+        return Err(extra_arguments(usage, verb, extra));
+    }
+    Ok((*reference, confirm))
+}
+
+fn not_found(reference: &str) -> CommandError {
+    refusal(format!("Project not found: {reference}"))
+}
+
+fn named<'a>(rows: &'a [Value], name: &str) -> Vec<&'a Value> {
+    rows.iter()
+        .filter(|row| row.get("name").and_then(Value::as_str) == Some(name))
+        .collect()
+}
+
 fn refusal(message: String) -> CommandError {
     CommandError { code: 1, message }
 }
@@ -300,12 +504,15 @@ fn find<'a>(rows: &'a [Value], key: &str, value: &str) -> Option<&'a Value> {
 fn resolve<'a>(rows: &'a [Value], reference: &str) -> Result<&'a Value, CommandError> {
     find(rows, "id", reference)
         .or_else(|| find(rows, "name", reference))
-        .ok_or_else(|| refusal(format!("Project not found: {reference}")))
+        .ok_or_else(|| not_found(reference))
 }
 
-async fn projects(client: &OperatorClient) -> Result<Vec<Value>, CommandError> {
+async fn projects(
+    client: &OperatorClient,
+    query: &[(&str, &str)],
+) -> Result<Vec<Value>, CommandError> {
     let reply = client
-        .request(Method::GET, &["api", "projects"], &[], None, None)
+        .request(Method::GET, &["api", "projects"], query, None, None)
         .await?;
     match reply.into_json()? {
         Value::Array(rows) => Ok(rows),

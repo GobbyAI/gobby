@@ -138,7 +138,7 @@ impl WorkspaceReadStore {
             .map_err(operation_error)
     }
 
-    async fn require_local_node(
+    pub(super) async fn require_local_node(
         &self,
         node: Option<&str>,
         confined: bool,

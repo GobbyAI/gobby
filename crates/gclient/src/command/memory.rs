@@ -6,7 +6,7 @@ use std::path::Path;
 use reqwest::Method;
 use serde::Deserialize;
 
-use super::operator::{OperatorClient, OperatorOutput};
+use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
 use super::CommandError;
 
 mod graph_counts;
@@ -191,6 +191,7 @@ fn option_error(option: &str, usage: &str, command: &str) -> CommandError {
 }
 
 fn usage_error(usage: &str, command: &str, message: &str) -> CommandError {
+    let message = escape_terminal_text(message);
     CommandError::usage(format!(
         "{usage}\nTry '{command} --help' for help.\n\nError: {message}"
     ))
@@ -212,7 +213,11 @@ async fn resolve_project(
     };
     client
         .resolve_project(cwd, Some(reference))
-        .await?
+        .await
+        .map_err(|mut error| {
+            error.message = escape_terminal_text(&error.message).into_owned();
+            error
+        })?
         .map(Some)
         .ok_or_else(|| CommandError::usage("Error: Project reference did not resolve."))
 }
@@ -244,6 +249,7 @@ async fn stats(
         output.push_str("  By Type:\n");
         // The public response does not preserve Python's first-seen memory order.
         for (memory_type, count) in stats.by_type {
+            let memory_type = escape_terminal_text(&memory_type);
             output.push_str(&format!("    {memory_type}: {count}\n"));
         }
     }

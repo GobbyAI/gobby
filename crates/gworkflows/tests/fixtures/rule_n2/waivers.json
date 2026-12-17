@@ -4,7 +4,7 @@
     {
       "id": "rule-engine.command-match.stdin-fed-shell",
       "surface": "HTTP POST /api/hooks/execute",
-      "behaviour": "The native command matcher treats a shell reading piped or process-substituted text as a stdin-fed launch, and matches rule command patterns against that text, where Python's command_patterns_match does not.",
+      "behaviour": "The native command matcher treats a shell reading piped or process-substituted text as a stdin-fed launch, and matches rule command patterns against that text, where Python's command_patterns_match does not. It also matches literal text that reaches a shell through one of four data flows: a command substitution that copies stdin, a variable filled by read, a coprocess's input descriptor, and xargs operands (task 26203).",
       "decision": "#26018",
       "replacement": "Stricter only: the native matcher blocks more and never less."
     },

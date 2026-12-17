@@ -6,16 +6,17 @@
 //! 264-345`: the entry refusals (disabled, nesting depth, call-stack cycle, missing or
 //! terminal resume, concurrent failed resume), execution create or resume, child-session
 //! setup, the execution context, the three cancellation checkpoints, step-row replay,
-//! conditions, rendering, the `exec`, `prompt` and `invoke_pipeline` handlers, step output
-//! classification, the failed-steps safety net, pipeline outputs, the failure handler and
-//! pipeline events.
+//! conditions, rendering, the `wait`, `exec`, `prompt` and `invoke_pipeline` handlers, step
+//! output classification, the failed-steps safety net, pipeline outputs, the failure handler
+//! and pipeline events.
 //!
 //! The approval gate, the approve and reject decisions and the expiry pass are in
 //! [`approvals`]; resuming an approved run is in [`decisions`].
 //!
-//! `wait` and `mcp` steps, completion delivery and detached runs belong to later pairs. The
-//! collaborator seams are in [`host`]; until the `wait` and `mcp` hosts exist, those steps
-//! fail with Python's missing-collaborator text (no completion registry, no tool proxy).
+//! `mcp` steps, completion delivery and detached runs belong to later pairs. The collaborator
+//! seams are in [`host`], except the LLM and completion seams beside their handlers in
+//! [`prompt`] and [`wait`]. Without a wait host a `wait` step fails with Python's
+//! missing-registry text; an `mcp` step always fails with its missing-tool-proxy text.
 //! Nothing here is wired into the daemon yet. The executor never logs a rendered command.
 
 mod approvals;
@@ -26,6 +27,7 @@ mod host;
 mod nested;
 mod prompt;
 mod steps;
+mod wait;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -53,6 +55,7 @@ pub use host::{
     PipelineLoader, PipelineSessions, ProjectContext, RegisterSession, SessionRecord,
 };
 pub use prompt::{PROMPT_STEP_CALLER, PromptFailure, PromptRunner, run_prompt_step};
+pub use wait::{WaitFailure, WaitHost, WaitRequest};
 
 /// The pipeline settings one top-level run reads (Python `PipelineConfig`).
 #[derive(Debug, Clone, PartialEq)]
@@ -147,6 +150,7 @@ pub struct Executor {
     sessions: Option<Arc<dyn PipelineSessions>>,
     project: Option<Arc<dyn ProjectContext>>,
     delivery: Option<Arc<dyn CompletionDelivery>>,
+    wait_host: Option<Arc<dyn WaitHost>>,
 }
 
 /// Names which collaborators are set; never prints a value.
@@ -162,6 +166,7 @@ impl fmt::Debug for Executor {
             .field("sessions", &self.sessions.is_some())
             .field("project", &self.project.is_some())
             .field("delivery", &self.delivery.is_some())
+            .field("wait_host", &self.wait_host.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -186,8 +191,8 @@ struct Run<'a> {
 
 impl Executor {
     /// An executor over `store` with the default [`PipelineConfig`], no LLM service, no
-    /// loader, no event callback, no session manager, no project context and no completion
-    /// delivery. `system_session_id` stands in for a missing caller session
+    /// loader, no event callback, no session manager, no project context, no completion
+    /// delivery and no wait host. `system_session_id` stands in for a missing caller session
     /// (`gobby_core::hub_identity::system_session_id`).
     pub fn new(
         store: ExecutionStore,
@@ -209,6 +214,7 @@ impl Executor {
             sessions: None,
             project: None,
             delivery: None,
+            wait_host: None,
         }
     }
 
@@ -244,6 +250,12 @@ impl Executor {
 
     pub fn with_delivery(mut self, delivery: Arc<dyn CompletionDelivery>) -> Self {
         self.delivery = Some(delivery);
+        self
+    }
+
+    /// The completion registry that `wait` steps block on.
+    pub fn with_wait_host(mut self, host: Arc<dyn WaitHost>) -> Self {
+        self.wait_host = Some(host);
         self
     }
 

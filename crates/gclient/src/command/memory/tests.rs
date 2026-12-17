@@ -6,6 +6,8 @@ use crate::mock_daemon::MockDaemon;
 
 const STATS: &str = "/api/memories/stats";
 const PROJECT: &str = "e0ced3b4-ff4b-481d-b40a-74eed09ac926";
+pub(super) const CONTROL_TEXT: &str = "mémoires\u{1b}[31m\r\n\u{85}\u{2028}\u{202e}";
+pub(super) const ESCAPED_TEXT: &str = r"mémoires\u{1b}[31m\r\n\u{85}\u{2028}\u{202e}";
 
 async fn replay(case: &str, stats: Option<Value>) -> (CliGolden, OperatorOutput, MockDaemon) {
     let golden = CliGolden::load(case).expect("recorded memory case");
@@ -126,4 +128,54 @@ async fn memory_stats_prints_the_breakdown_in_type_order() {
             ..OperatorOutput::default()
         },
     );
+}
+
+#[tokio::test]
+async fn memory_stats_escapes_daemon_type_labels() {
+    let cwd = tempfile::tempdir().expect("isolated working directory");
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue(
+        "GET",
+        STATS,
+        200,
+        json!({"total_count": 1, "by_type": {(CONTROL_TEXT): 1}}),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let output = run(&["stats".into()], cwd.path(), &client).await;
+    assert_eq!(
+        output,
+        OperatorOutput {
+            stdout: format!(
+                "Memory Statistics:\n  Total Memories: 1\n  By Type:\n    {ESCAPED_TEXT}: 1\n"
+            ),
+            ..OperatorOutput::default()
+        },
+    );
+}
+
+#[tokio::test]
+async fn memory_usage_escapes_option_text_without_changing_layout() {
+    let cwd = tempfile::tempdir().expect("isolated working directory");
+    let daemon = MockDaemon::start("operator").await;
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let args = ["stats".into(), format!("--{CONTROL_TEXT}")];
+    let output = run(&args, cwd.path(), &client).await;
+    assert_eq!(output.exit, 2);
+    assert_eq!(
+        output.stderr,
+        format!("Usage: gobby memory stats [OPTIONS]\nTry 'gobby memory stats --help' for help.\n\nError: No such option '--{ESCAPED_TEXT}'.\n"),
+    );
+    assert!(daemon.requests().is_empty());
+}
+
+#[tokio::test]
+async fn memory_escapes_the_project_reference_in_resolver_errors() {
+    let cwd = tempfile::tempdir().expect("isolated working directory");
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue("GET", "/api/projects", 200, json!([]));
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let args = ["stats", "--project", CONTROL_TEXT].map(str::to_owned);
+    let output = run(&args, cwd.path(), &client).await;
+    assert_eq!(output.exit, 2);
+    assert_eq!(output.stderr, format!("unknown project: {ESCAPED_TEXT}\n"));
 }

@@ -83,7 +83,14 @@ impl AttentionFamily {
         let Some(store) = store else {
             return unavailable();
         };
-        match store.roster(scope).await {
+        let include_blocked_reasons = matches!(
+            admission::of(parts),
+            Admission::Admitted(Caller::ApiKey { .. })
+        );
+        match store
+            .roster_with_blocked_reasons(scope, include_blocked_reasons)
+            .await
+        {
             Ok(roster) => json_response(
                 StatusCode::OK,
                 Self::roster_payload(roster, terminal_lease).await,
@@ -127,7 +134,15 @@ impl AttentionFamily {
             }
             entries.push(payload);
         }
-        json!({"epoch": roster.snapshot.epoch, "seq": roster.snapshot.seq, "entries": entries})
+        let mut payload = json!({
+            "epoch": roster.snapshot.epoch,
+            "seq": roster.snapshot.seq,
+            "entries": entries,
+        });
+        if let Some(reasons) = roster.blocked_reasons_by_session {
+            payload["blocked_reasons_by_session"] = json!(reasons);
+        }
+        payload
     }
 }
 
@@ -207,6 +222,9 @@ impl BrowserScope for AttentionFamily {
 
 /// Normalize independently generated roster values in a comparison copy.
 pub fn normalize_roster_comparison(roster: &mut Value) {
+    if let Some(fields) = roster.as_object_mut() {
+        fields.remove("blocked_reasons_by_session");
+    }
     if let Some(epoch) = roster.get_mut("epoch").filter(|epoch| epoch.is_string()) {
         *epoch = Value::String(String::new());
     }

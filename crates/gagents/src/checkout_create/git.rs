@@ -18,6 +18,11 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const ADD_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Python's refusal when there is no branch to take as the base.
+pub(super) const DETACHED_HEAD: &str =
+    "Detached HEAD requires an explicit base branch; retry with base_branch.";
+pub(super) const DETACHED_HEAD_CODE: &str = "detached_head_requires_base";
+
 /// One Git command's outcome as Python's `subprocess.run` gives it to its caller.
 enum Run {
     Done(GitOutput),
@@ -187,10 +192,7 @@ pub(super) fn select_base(repo: &Path, requested: Option<&str>) -> Result<Base, 
             match current.ok().filter(|branch| !branch.is_empty()) {
                 Some(branch) => (branch, "HEAD".to_owned()),
                 None => {
-                    return Err(Failure::new(
-                        "Detached HEAD requires an explicit base branch; retry with base_branch.",
-                        "detached_head_requires_base",
-                    ));
+                    return Err(Failure::new(DETACHED_HEAD, DETACHED_HEAD_CODE));
                 }
             }
         }

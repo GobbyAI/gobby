@@ -212,7 +212,7 @@ impl Collector {
                 return Ok(false);
             }
         }
-        let unread = fed::native_scripts(level)
+        let unread = fed::native_scripts(level)?
             .into_iter()
             .filter(|script| !emitted.contains(script))
             .collect();
@@ -443,7 +443,11 @@ pub(crate) fn shell_input_scripts(
             }
         }
         if reading == Reading::Native {
-            for script in native.get_or_insert_with(|| fed::native_scripts(command)) {
+            let added = match &native {
+                Some(added) => added,
+                None => native.insert(fed::native_scripts(command)?),
+            };
+            for script in added {
                 if !scripts.contains(script) {
                     scripts.push(script.clone());
                 }

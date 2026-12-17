@@ -342,3 +342,47 @@ fn admitted_restore_returns_checked_members_without_leaving_retention_probe_file
         b"installed daemon"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn admitted_restore_stages_the_checked_executable_before_probing_it() {
+    let repo = Repo::new();
+    let mut fixture = Fixture::new();
+    fixture.manifest["members"]["gdaemon"]["source_commit"] = json!(repo.after);
+    fixture.write_manifest();
+    let mut probes = Vec::new();
+    let stage = stage_admitted_with_probe(fixture.request(&[]), repo.source(), |path| {
+        probes.push(path.to_owned());
+        version(path)
+    })
+    .unwrap();
+    let binary = native_bin_name("gdaemon");
+    assert_eq!(probes, [stage.directory().join(&binary)]);
+    assert_eq!(
+        stage.members()[0].sha256,
+        fixture.manifest["members"]["gdaemon"]["sha256"]
+            .as_str()
+            .unwrap()
+    );
+    assert_eq!(
+        fs::read(fixture.bin.join(binary)).unwrap(),
+        b"installed daemon"
+    );
+    assert_eq!(fs::read_dir(&fixture.retained).unwrap().count(), 9);
+}
+
+#[cfg(unix)]
+#[test]
+fn refused_restore_does_not_create_a_private_stage_or_probe() {
+    let repo = Repo::new();
+    let mut fixture = Fixture::new();
+    fixture.manifest["members"]["gdaemon"]["source_commit"] = json!(repo.before);
+    fixture.write_manifest();
+    let error = stage_admitted_with_probe(fixture.request(&[]), repo.source(), |_| {
+        panic!("unadmitted restore must not reach an executable probe")
+    })
+    .err()
+    .unwrap();
+    assert!(error.contains("does not descend"), "{error}");
+    assert_eq!(fs::read_dir(&fixture.bin).unwrap().count(), 3);
+}
