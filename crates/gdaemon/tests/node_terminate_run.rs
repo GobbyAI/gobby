@@ -338,6 +338,16 @@ async fn hides_foreign_runs_and_preserves_no_op_and_retry_results() -> Result<()
     let client = fixture.pool.get().await?;
     client
         .execute(
+            "UPDATE agent_runs SET pending_terminal_action = 'fail', pending_terminal_reason = NULL,
+                     termination_requested_at = statement_timestamp() WHERE id = $1",
+            &[&RUN],
+        )
+        .await?;
+    let mut incomplete_intent = terminate_body(RUN);
+    incomplete_intent["cause"] = json!("timeout");
+    expect_outcome(fixture.submit(incomplete_intent).await, false, true).await?;
+    client
+        .execute(
             "UPDATE agent_runs SET resume_metadata_json = jsonb_build_object('reconciliation_pending', true) WHERE id = $1",
             &[&RUN],
         )
@@ -366,6 +376,22 @@ async fn fresh_effects_precede_stop_and_retry_reuses_the_original_intent() -> Re
     let mut replay = terminate_body(RUN);
     replay["pane_tail"] = json!("replay must not overwrite the fresh pane");
     replay["checkpoint"] = checkpoint(OTHER_COMMIT);
+    let client = fixture.pool.get().await?;
+    client
+        .execute(
+            "UPDATE terminals SET attempt_generation = 2 WHERE id = $1",
+            &[&TERMINAL],
+        )
+        .await?;
+    expect_outcome(fixture.submit(replay.clone()).await, false, true).await?;
+    assert_eq!(fixture.effects.lock().unwrap().len(), 1);
+    client
+        .execute(
+            "UPDATE terminals SET attempt_generation = 1 WHERE id = $1",
+            &[&TERMINAL],
+        )
+        .await?;
+    drop(client);
     expect_outcome(fixture.submit(replay).await, true, false).await?;
     assert_eq!(fixture.checkpoint_commits().await?, [ORIGINAL_COMMIT]);
     assert_eq!(fixture.pane_tail(), "original sk-<redacted>");
