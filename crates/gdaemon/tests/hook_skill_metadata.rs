@@ -93,7 +93,7 @@ impl Rig {
 }
 
 fn excluding(name: &str, selectors: &[&str]) -> Value {
-    json!({"name": name, "prompts": {}, "workflows": {
+    json!({"name": name, "prompts": {"agent": "Fixture prompt."}, "workflows": {
         "rule_selectors": {}, "skill_selectors": {"exclude": selectors}}})
 }
 

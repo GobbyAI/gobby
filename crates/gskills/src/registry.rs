@@ -13,6 +13,7 @@ use crate::model::{
 };
 use crate::parser::validate_runtime_metadata;
 use crate::repo::{self, Changes};
+use crate::search::is_internal;
 
 pub(crate) mod http;
 pub(crate) mod mutations;
@@ -233,11 +234,31 @@ pub async fn installed_trigger_metadata(
 /// Read one row per skill name visible to `project`, its own row ahead of a global one,
 /// without skill bodies. Python's exclusion selectors also see disabled skills.
 pub async fn visible_skill_metadata(
-    _pool: &Pool,
-    _project: Option<Uuid>,
-    _enabled_only: bool,
+    pool: &Pool,
+    project: Option<Uuid>,
+    enabled_only: bool,
 ) -> Result<Vec<SkillMetadata>, DomainError> {
-    Ok(Vec::new())
+    let rows = pool
+        .transaction(None, async |tx| -> Result<_, Failure> {
+            Ok(repo::list_metadata(tx, project, enabled_only).await?)
+        })
+        .await?;
+    rows.into_iter()
+        .map(|(name, description, source_type, metadata)| {
+            let metadata: Option<Value> = metadata
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(DomainError::internal)?;
+            Ok(SkillMetadata {
+                name,
+                description,
+                internal: metadata.as_ref().is_some_and(is_internal),
+                source_type,
+                metadata,
+            })
+        })
+        .collect()
 }
 
 /// Resolve presence into column changes. Python stores an empty `allowed_tools` list or
