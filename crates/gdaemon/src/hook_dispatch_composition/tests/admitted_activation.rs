@@ -173,7 +173,6 @@ fn dormant_dispatch_reconciles_admitted_activation_before_rules() -> anyhow::Res
                             admission: &mut Release,
                         },
                         &activation,
-                        None,
                     )
                     .await;
                 if refused {
@@ -216,6 +215,7 @@ fn dormant_dispatch_reconciles_admitted_activation_before_rules() -> anyhow::Res
                 "provider": "inherit",
                 "surfaces": ["persona"],
                 "prompts": {"persona": "Fixture SessionStart persona."},
+                "workflows": {"rule_selectors": {}},
             });
             pool.transaction(None, async |tx| {
                 tx.execute(
@@ -256,8 +256,7 @@ fn dormant_dispatch_reconciles_admitted_activation_before_rules() -> anyhow::Res
                         deadline: Instant::now() + Duration::from_secs(5),
                         admission: &mut Release,
                     },
-                    &activation,
-                    Some(&binding),
+                    &binding,
                 )
                 .await?;
             assert_eq!(response.decision, HookDecision::Allow);
