@@ -570,6 +570,57 @@ fn dormant_hook_dispatch_runs_the_admitted_session_and_refuses_the_foreign_row()
                     Seen::Handler(json!(LOCAL_SESSION))
                 ]
             );
+            let other_project = Uuid::new_v4();
+            let other_session = Uuid::new_v4();
+            {
+                let client = pool.get().await?;
+                client
+                    .execute(
+                        "UPDATE sessions SET seq_num = 908 WHERE id = $1",
+                        &[&FOREIGN_SESSION],
+                    )
+                    .await?;
+                client
+                    .execute(
+                        "INSERT INTO projects (id, name) VALUES ($1, 'outside-dispatch-fixture')",
+                        &[&other_project],
+                    )
+                    .await?;
+                client
+                    .execute(
+                        "INSERT INTO sessions
+                         (id, external_id, machine_id, source, project_id, status, seq_num)
+                         VALUES ($1, $2, $3, 'claude', $4, 'active', 908)",
+                        &[
+                            &other_session,
+                            &other_session.to_string(),
+                            &HUB,
+                            &other_project,
+                        ],
+                    )
+                    .await?;
+            }
+            let mut tool = event(LOCAL_SESSION);
+            tool.event_type = HookEventType::BeforeTool;
+            tool.data = serde_json::from_value(json!({
+                "tool_name": "mcp__gobby__call_tool",
+                "tool_input": {
+                    "session_id": "outside-dispatch-fixture#908",
+                    "arguments": {"session_id": "#908"}
+                }
+            }))?;
+            let response = deliver_event(&composition, &mut manager, &mut tool).await?;
+            assert_eq!(
+                tool.data["tool_input"]["arguments"]["session_id"],
+                json!(FOREIGN_SESSION)
+            );
+            assert_eq!(response.decision, HookDecision::Block);
+            assert!(response.reason.as_deref().is_some_and(|reason| {
+                reason.starts_with(
+                    "session_id 'outside-dispatch-fixture#908' does not name this session",
+                )
+            }));
+            assert_eq!(fixture.seen.lock().unwrap().len(), 2);
             Ok(())
         })
 }
