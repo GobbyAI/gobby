@@ -1,5 +1,12 @@
 //! Byte decoding and Markdown structure for plan documents.
 
+mod manifest;
+
+pub use manifest::{
+    PlanManifest, PlanManifestEntry, PlanManifestError, PlanManifestErrorKind, PlanManifestField,
+    collect_draft_manifest,
+};
+
 use std::{collections::HashSet, path::Path, sync::LazyLock};
 
 use regex::Regex;
