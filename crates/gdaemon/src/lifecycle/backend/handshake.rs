@@ -192,6 +192,7 @@ impl BackendSupervisor {
             CONTENT_STEPS,
             progress,
             self.native_templates.as_ref(),
+            self.native_landed_import.as_ref(),
             &cron_handlers,
         )
         .await?;
