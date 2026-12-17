@@ -49,7 +49,7 @@ pub trait WebChatWake: Send + Sync {
 }
 
 /// Decides and attempts one live wake. The caller serializes requests to the same session.
-pub async fn dispatch_live_wake(
+async fn dispatch_live_wake(
     host: &dyn AttentionHost,
     web_chat: &dyn WebChatWake,
     request: WakeRequest<'_>,
@@ -275,4 +275,21 @@ async fn wake_terminal(
     };
     drop(terminal);
     Ok(settle_wake(host, request.session, WakeMethod::Terminal, result).await)
+}
+
+/// Shared dispatcher for live wake callers in one daemon.
+#[derive(Default)]
+pub struct LiveWakeDispatcher {
+    _placeholder: (),
+}
+
+impl LiveWakeDispatcher {
+    pub async fn dispatch(
+        &self,
+        host: &dyn AttentionHost,
+        web_chat: &dyn WebChatWake,
+        request: WakeRequest<'_>,
+    ) -> Result<LiveWake, DomainError> {
+        dispatch_live_wake(host, web_chat, request).await
+    }
 }
