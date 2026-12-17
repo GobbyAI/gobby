@@ -1,0 +1,440 @@
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::PoolSettings;
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_test_support::database::start_migrated_run_database;
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use serde_json::json;
+
+use super::*;
+use crate::hook_handlers::session_start::admission::StartRowKind;
+
+const SESSION: Uuid = Uuid::from_u128(1);
+const MACHINE: Uuid = Uuid::from_u128(2);
+const PROJECT: Uuid = Uuid::from_u128(3);
+const USER: Uuid = Uuid::from_u128(4);
+const TERMINAL: Uuid = Uuid::from_u128(5);
+
+async fn binding_snapshot(store: &NativeTerminalStore) -> anyhow::Result<(Option<Uuid>, Value)> {
+    let client = store.pool.get().await?;
+    let row = client
+        .query_one(
+            "SELECT terminals.session_id, sessions.terminal_context
+         FROM terminals CROSS JOIN sessions WHERE terminals.id = $1 AND sessions.id = $2",
+            &[&TERMINAL, &SESSION],
+        )
+        .await?;
+    Ok((row.try_get(0)?, row.try_get(1)?))
+}
+
+fn with_binding(
+    state: State,
+    holder: Option<Uuid>,
+    reject_release: bool,
+    test: impl AsyncFnOnce(NativeTerminalStore, StartRow, LocalCliProof) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let identity = schema_identity();
+    let database = start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )?;
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    client.batch_execute(&format!(
+        "INSERT INTO users (id, email, name, password_hash)
+         VALUES ('{USER}', 'owner@example.test', 'Fixture', 'fixture');
+         INSERT INTO machines (id, hostname, owner_user_id) VALUES ('{MACHINE}', 'fixture', '{USER}');
+         INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'fixture');"
+    ))?;
+    client.execute(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                               status, session_type, terminal_context)
+         VALUES ($1, 'fixture', $2, 'codex', $3, 9, 'active', 'terminal', $4)",
+        &[&SESSION, &MACHINE, &PROJECT, &stored_context()],
+    )?;
+    client.execute(
+        "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id, session_id)
+         VALUES ($1, 'native', 'gobby', $2, 'fixture', $3, $4, $5)",
+        &[&TERMINAL, &state.as_str(), &MACHINE, &PROJECT, &holder],
+    )?;
+    if reject_release {
+        client
+            .batch_execute("ALTER TABLE terminals ADD CHECK (session_id IS NOT NULL) NOT VALID")?;
+    }
+    drop(client);
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-test-terminal-owner".into(),
+                    acquire_timeout: Duration::from_secs(10),
+                },
+            )?;
+            let store = NativeTerminalStore::new(
+                Arc::new(pool),
+                MACHINE,
+                Arc::new(|_| {}),
+                Arc::new(Mutex::new(ComposerLedger::default())),
+                Arc::new(Notify::new()),
+            );
+            let row = StartRow {
+                id: SESSION,
+                external_id: "fixture".into(),
+                machine_id: MACHINE,
+                project_id: PROJECT,
+                source: gobby_workflows::event::SessionSource::Codex,
+                kind: StartRowKind::Terminal,
+                status: Some("active".into()),
+            };
+            test(store, row, live_proof()).await
+        });
+    database.teardown()?;
+    result
+}
+
+fn live_proof() -> LocalCliProof {
+    let pid = std::process::id();
+    let birth = process_birth_identity(pid).expect("live fixture process birth");
+    LocalCliProof { pid, birth }
+}
+
+fn cleared_context() -> Value {
+    let proof = live_proof();
+    json!({"parent_pid": proof.pid, "parent_create_time": proof.birth.created_at, "keep": true})
+}
+
+fn stored_context() -> Value {
+    let mut context = cleared_context();
+    context["gobby_terminal_id"] = json!(TERMINAL);
+    context
+}
+
+async fn set_context(store: &NativeTerminalStore, context: &Value) -> anyhow::Result<()> {
+    store
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE sessions SET terminal_context = $2 WHERE id = $1",
+            &[&SESSION, &context],
+        )
+        .await?;
+    Ok(())
+}
+
+#[test]
+fn evaluated_refusal_releases_binding_and_clears_context() -> anyhow::Result<()> {
+    with_binding(
+        State::Exited,
+        Some(SESSION),
+        false,
+        async |store, row, proof| {
+            let outcome = store
+                .bind_verified(&row, TERMINAL, &proof)
+                .await
+                .expect("refusal");
+            assert_eq!(outcome, TerminalBindOutcome::NoCandidate);
+            assert_eq!(binding_snapshot(&store).await?, (None, cleared_context()));
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn evaluated_refusal_rolls_back_context_when_release_fails() -> anyhow::Result<()> {
+    with_binding(
+        State::Exited,
+        Some(SESSION),
+        true,
+        async |store, row, proof| {
+            assert!(store.bind_verified(&row, TERMINAL, &proof).await.is_err());
+            assert_eq!(
+                binding_snapshot(&store).await?,
+                (Some(SESSION), stored_context())
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn generic_refusal_preserves_matching_binding_and_context() -> anyhow::Result<()> {
+    with_binding(
+        State::Pending,
+        Some(SESSION),
+        false,
+        async |store, row, _| {
+            store
+                .clear_refused(&row, &json!(TERMINAL))
+                .await
+                .expect("generic cleanup");
+            assert_eq!(
+                binding_snapshot(&store).await?,
+                (Some(SESSION), stored_context())
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn generic_refusal_clears_context_without_matching_binding() -> anyhow::Result<()> {
+    with_binding(State::Pending, None, false, async |store, row, _| {
+        store
+            .clear_refused(&row, &json!(TERMINAL))
+            .await
+            .expect("generic cleanup");
+        assert_eq!(binding_snapshot(&store).await?, (None, cleared_context()));
+        Ok(())
+    })
+}
+
+#[test]
+fn evaluated_refusal_releases_binding_without_clearing_other_terminal_context() -> anyhow::Result<()>
+{
+    with_binding(
+        State::Exited,
+        Some(SESSION),
+        false,
+        async |store, row, proof| {
+            let mut context = stored_context();
+            context["gobby_terminal_id"] = json!(Uuid::from_u128(6));
+            context["parent_create_time"] = json!(proof.birth.created_at.to_string());
+            set_context(&store, &context).await?;
+            let outcome = store
+                .bind_verified(&row, TERMINAL, &proof)
+                .await
+                .expect("refusal");
+            assert_eq!(outcome, TerminalBindOutcome::NoCandidate);
+            assert_eq!(binding_snapshot(&store).await?, (None, context));
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn evaluated_refusal_preserves_binding_of_a_newer_cli() -> anyhow::Result<()> {
+    with_binding(
+        State::Exited,
+        Some(SESSION),
+        false,
+        async |store, row, proof| {
+            let mut newer = stored_context();
+            newer["parent_pid"] = json!(proof.pid + 1);
+            newer["parent_create_time"] = json!(proof.birth.created_at + 1.0);
+            set_context(&store, &newer).await?;
+            assert!(verify_live_cli(&proof).await.is_some());
+            let outcome = store
+                .bind_verified(&row, TERMINAL, &proof)
+                .await
+                .expect("stale refusal");
+            assert_eq!(outcome, TerminalBindOutcome::NoCandidate);
+            assert_eq!(binding_snapshot(&store).await?, (Some(SESSION), newer));
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn evaluated_refusal_preserves_binding_without_stored_cli_birth() -> anyhow::Result<()> {
+    with_binding(
+        State::Exited,
+        Some(SESSION),
+        false,
+        async |store, row, proof| {
+            let mut context = stored_context();
+            context
+                .as_object_mut()
+                .unwrap()
+                .remove("parent_create_time");
+            set_context(&store, &context).await?;
+            let outcome = store
+                .bind_verified(&row, TERMINAL, &proof)
+                .await
+                .expect("refusal");
+            assert_eq!(outcome, TerminalBindOutcome::NoCandidate);
+            assert_eq!(binding_snapshot(&store).await?, (Some(SESSION), context));
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn reuse_expires_holder_without_birth_and_transfers_binding() -> anyhow::Result<()> {
+    with_binding(
+        State::Pending,
+        Some(SESSION),
+        false,
+        async |store, old, proof| {
+            let retained = json!({"gobby_terminal_id": TERMINAL, "parent_pid": proof.pid});
+            set_context(&store, &retained).await?;
+            assert_eq!(binding_snapshot(&store).await?, (Some(old.id), retained));
+
+            let caller = StartRow {
+                id: Uuid::from_u128(7),
+                external_id: "reuse-caller".into(),
+                ..old.clone()
+            };
+            store.pool.get().await?.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                                   status, session_type)
+             VALUES ($1, $2, $3, 'codex', $4, 10, 'active', 'terminal')",
+            &[&caller.id, &caller.external_id, &caller.machine_id, &caller.project_id],
+        ).await?;
+            let candidate = store
+                .scan(&caller, context_reuse::SCAN_LIMIT)
+                .await
+                .expect("expiry scan")
+                .into_iter()
+                .find(|candidate| candidate.id == old.id)
+                .expect("old holder candidate");
+            let expired = store
+                .pool
+                .transaction(None, async |tx| -> anyhow::Result<_> {
+                    Ok(context_reuse::expire(
+                        tx,
+                        scope(&caller),
+                        candidate,
+                        async || {
+                            Ok(Some(VerifiedContext {
+                                terminal: Some(TERMINAL),
+                                tty: None,
+                                pid: proof.pid,
+                                started_at: proof.birth.created_at,
+                            }))
+                        },
+                        store.status.clone(),
+                    )
+                    .await?)
+                })
+                .await?;
+            assert!(expired);
+
+            let outcome = store
+                .pool
+                .transaction(None, async |tx| -> anyhow::Result<_> {
+                    let expired = tx.query_one(
+                "SELECT s.status, v.variables -> 'contested_terminal_expiry' ->> 'cause'
+                 FROM sessions s JOIN session_variables v ON v.session_id = s.id WHERE s.id = $1",
+                &[&old.id],
+            ).await?;
+                    assert_eq!(expired.try_get::<_, Option<&str>>(0)?, Some("expired"));
+                    assert_eq!(
+                        expired.try_get::<_, Option<&str>>(1)?,
+                        Some("context_reuse")
+                    );
+                    assert!(!held_by_other(tx, old.id, &caller).await?);
+                    Ok(session_binding::bind_session(
+                        tx,
+                        TERMINAL,
+                        caller.id,
+                        caller.project_id,
+                        Some(old.id),
+                    )
+                    .await?)
+                })
+                .await?;
+            assert!(matches!(
+                outcome,
+                session_binding::BindOutcome::Bound { .. }
+            ));
+            assert_eq!(binding_snapshot(&store).await?.0, Some(caller.id));
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn unavailable_locked_proof_preserves_matching_binding_and_context() -> anyhow::Result<()> {
+    with_binding(
+        State::Pending,
+        Some(SESSION),
+        false,
+        async |store, row, proof| {
+            let outcome = store
+                .bind_verified(&row, TERMINAL, &proof)
+                .await
+                .expect("unavailable proof");
+            assert_eq!(outcome, TerminalBindOutcome::NoCandidate);
+            assert_eq!(
+                binding_snapshot(&store).await?,
+                (Some(SESSION), stored_context())
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn host_shell_stamp_allows_post_spawn_delay_but_rejects_pid_reuse() {
+    let kernel_birth = 1_700_000_000.237_109;
+    let host_stamp = 1_700_000_000.244_811;
+    assert!(shell_birth_matches_host_stamp(kernel_birth, host_stamp));
+    assert!(!shell_birth_matches_host_stamp(
+        host_stamp + 0.001,
+        host_stamp
+    ));
+    assert!(!shell_birth_matches_host_stamp(
+        host_stamp - 1.0,
+        host_stamp
+    ));
+}
+
+#[test]
+fn linux_clock_correction_checks_the_whole_boot_offset() {
+    let coarse_boot = 1_699_999_000.0;
+    let elapsed = 2_000.0;
+    let realtime = coarse_boot + elapsed + 0.995;
+    let stamp = 1_700_000_000.244_811;
+    let coarse_birth = 1_699_999_999.242_109;
+    let corrected = corrected_shell_birth(
+        coarse_birth,
+        coarse_boot,
+        realtime,
+        elapsed,
+        realtime + 0.000_001,
+    )
+    .expect("agreeing boot offset");
+    assert!(!shell_birth_matches_host_stamp(coarse_birth, stamp));
+    assert!(shell_birth_matches_host_stamp(corrected, stamp));
+    let reused = corrected_shell_birth(
+        coarse_birth + 0.02,
+        coarse_boot,
+        realtime,
+        elapsed,
+        realtime + 0.000_001,
+    )
+    .expect("agreeing boot offset");
+    assert!(!shell_birth_matches_host_stamp(reused, stamp));
+    let boundary = coarse_boot + elapsed + 1.0;
+    assert_eq!(
+        corrected_shell_birth(
+            coarse_birth,
+            coarse_boot,
+            boundary - 0.000_001,
+            elapsed,
+            boundary,
+        ),
+        None
+    );
+    assert_eq!(
+        corrected_shell_birth(
+            coarse_birth,
+            coarse_boot,
+            realtime,
+            elapsed,
+            realtime - 0.000_001,
+        ),
+        None
+    );
+}
