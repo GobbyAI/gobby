@@ -1,5 +1,7 @@
 //! Dormant selection of actions from a consumed node report.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::node_commands::{ReportAgent, ReportBody};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,18 +32,76 @@ pub enum ReconcileDecision<'a> {
     SettleAbsent(TerminalKey<'a>),
 }
 
+type AbsentTerminals = HashSet<(String, String)>;
+
 #[derive(Default)]
 pub struct RemoteReconcile {
-    _unimplemented: (),
+    absent_by_machine: HashMap<String, AbsentTerminals>,
 }
 
 impl RemoteReconcile {
+    /// Call once per taken snapshot, with the authenticated remote machine ID
+    /// and that machine's reconcilable rows after explicit exits are settled.
+    /// Decisions request effects; callers must recheck the effect guards.
     pub fn consume<'a>(
         &mut self,
-        _machine_id: &str,
-        _report: &'a ReportBody,
-        _terminals: &[ReconcilableTerminal<'a>],
+        machine_id: &str,
+        report: &'a ReportBody,
+        terminals: &[ReconcilableTerminal<'a>],
     ) -> Vec<ReconcileDecision<'a>> {
-        Vec::new()
+        let unprotected = terminals
+            .iter()
+            .filter(|terminal| !terminal.recovery_protected);
+        let by_key: HashMap<_, _> = unprotected
+            .clone()
+            .map(|row| (row.key, row.state))
+            .collect();
+        let accepted: HashSet<_> = report.accepted.iter().map(String::as_str).collect();
+        let host_epoch = report.host_epoch.to_string();
+        let mut confirmed = HashSet::new();
+        let mut decisions = Vec::new();
+
+        for agent in &report.agents {
+            let key = TerminalKey {
+                run_id: &agent.run_id,
+                terminal_id: &agent.terminal_id,
+            };
+            match by_key.get(&key) {
+                Some(TerminalState::Pending) => {
+                    decisions.push(ReconcileDecision::RecordSpawnIdentity {
+                        agent,
+                        host_epoch: report.host_epoch,
+                    });
+                    confirmed.insert(key);
+                }
+                Some(TerminalState::Started {
+                    host_epoch: stored_epoch,
+                }) if *stored_epoch == Some(host_epoch.as_str()) => {
+                    confirmed.insert(key);
+                }
+                _ => {}
+            }
+        }
+
+        let absent_before = self.absent_by_machine.get(machine_id);
+        let mut absent_now = AbsentTerminals::new();
+        for row in unprotected {
+            let key = row.key;
+            if confirmed.contains(&key) || accepted.contains(key.run_id) {
+                continue;
+            }
+            let identity = (key.run_id.to_owned(), key.terminal_id.to_owned());
+            if absent_before.is_some_and(|previous| previous.contains(&identity)) {
+                decisions.push(ReconcileDecision::SettleAbsent(key));
+            }
+            absent_now.insert(identity);
+        }
+        if absent_now.is_empty() {
+            self.absent_by_machine.remove(machine_id);
+        } else {
+            self.absent_by_machine
+                .insert(machine_id.to_owned(), absent_now);
+        }
+        decisions
     }
 }
