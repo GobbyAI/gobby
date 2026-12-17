@@ -199,3 +199,42 @@ fn later_same_version_changed_source_refuses_the_whole_selection_without_writes(
         .map(|paths| paths.each_ref().map(|path| fs::read(path).unwrap()));
     assert_eq!(after, original);
 }
+
+#[test]
+fn refuses_an_unverifiable_installed_member_and_leaves_its_files_in_place() {
+    let fixture = Fixture::new();
+    let installed = fixture.install("gdaemon", "trusted-daemon-source");
+    fs::write(
+        &installed[0],
+        b"#!/bin/sh\nprintf '%s\\n' 'version unavailable'\n",
+    )
+    .unwrap();
+    let original = installed.each_ref().map(|path| fs::read(path).unwrap());
+    let stage = fixture.staged(&["gdaemon"]);
+    let sources = BTreeMap::from([("gdaemon", "trusted-daemon-source")]);
+    let error = preflight_restore_release(request(&stage, &sources)).unwrap_err();
+    assert!(
+        error.contains("gdaemon") && error.contains("installed version cannot be verified"),
+        "{error}"
+    );
+    assert_eq!(
+        installed.each_ref().map(|path| fs::read(path).unwrap()),
+        original
+    );
+}
+
+#[test]
+fn refuses_an_identical_staged_executable_replaced_by_a_symlink() {
+    let fixture = Fixture::new();
+    let stage = fixture.staged(&["gdaemon"]);
+    let candidate = &stage.members()[0].files[0];
+    fs::remove_file(candidate).unwrap();
+    std::os::unix::fs::symlink(fixture.retained.join(native_bin_name("gdaemon")), candidate)
+        .unwrap();
+    let sources = BTreeMap::from([("gdaemon", "trusted-daemon-source")]);
+    let error = preflight_with(request(&stage, &sources), must_not_admit).unwrap_err();
+    assert!(
+        error.contains("gdaemon") && error.contains("sha256"),
+        "{error}"
+    );
+}
