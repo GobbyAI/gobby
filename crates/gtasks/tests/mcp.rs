@@ -13,6 +13,8 @@
 
 #[path = "mcp/closure.rs"]
 mod closure;
+#[path = "mcp/delegate.rs"]
+mod delegate;
 #[path = "mcp/delete_claims.rs"]
 mod delete_claims;
 #[path = "mcp/foreign_uuids.rs"]
