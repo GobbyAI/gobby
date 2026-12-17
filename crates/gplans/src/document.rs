@@ -148,6 +148,51 @@ pub struct PlanHeading<'a> {
     pub title: &'a str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanSectionKind {
+    Deliverable,
+    Framing,
+    Verification,
+    Deferred,
+    Manifest,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanSection<'a> {
+    pub section_id: &'a str,
+    pub parent_id: Option<&'a str>,
+    pub heading_level: usize,
+    pub title: &'a str,
+    pub kind: PlanSectionKind,
+    pub source_span: (usize, usize),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanFramingHeading<'a> {
+    pub line: usize,
+    pub raw: &'a str,
+    pub heading_level: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlanOutlineError<'a> {
+    NoncanonicalHeading { line: usize },
+    MissingKind { line: usize },
+    DuplicateSectionId { line: usize, section_id: &'a str },
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PlanOutline<'a> {
+    pub sections: Vec<PlanSection<'a>>,
+    pub framing_headings: Vec<PlanFramingHeading<'a>>,
+    pub errors: Vec<PlanOutlineError<'a>>,
+}
+
+/// Outline the sections and framing headings of a decoded plan.
+pub fn collect_section_outline<'a>(_lines: &[&'a str], _plan_kind: PlanKind) -> PlanOutline<'a> {
+    PlanOutline::default()
+}
+
 /// Collect headings from decoded source lines outside fences.
 pub fn collect_headings<'a>(lines: &[&'a str]) -> Vec<PlanHeading<'a>> {
     let (fence_mask, _) = compute_fence_mask(lines);

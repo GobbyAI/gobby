@@ -2,8 +2,9 @@ use std::path::Path;
 
 use anyhow::Result;
 use gobby_plans::document::{
-    PlanHeading, PlanIdentity, PlanIdentityError, PlanIdentitySource, PlanKind, collect_headings,
-    compute_fence_mask, decode_plan, resolve_plan_identity,
+    PlanFramingHeading, PlanHeading, PlanIdentity, PlanIdentityError, PlanIdentitySource, PlanKind,
+    PlanOutline, PlanOutlineError, PlanSection, PlanSectionKind, collect_headings,
+    collect_section_outline, compute_fence_mask, decode_plan, resolve_plan_identity,
 };
 
 #[test]
@@ -316,4 +317,191 @@ fn flags_missing_and_unknown_plan_ids_only_for_implementation() {
         assert!(!strategy.missing_implementation_id);
         assert_eq!(strategy.plan_id, implementation.plan_id);
     }
+}
+
+#[test]
+fn outlines_kinds_spans_and_nearest_shallower_parents() {
+    let lines = [
+        "# Plan",
+        "## 1 Parent",
+        "~~~",
+        "kind: framing",
+        "~~~",
+        "\u{1f}",
+        "` kind:\u{1f}verification `",
+        "##### 1.1 Deep",
+        "kind: deferred",
+        "### 1.2 Shallower",
+        "kind: manifest",
+        "## 2 Sibling",
+        "kind: framing",
+        "",
+    ];
+    let outline = collect_section_outline(&lines, PlanKind::Implementation);
+    assert_eq!(
+        outline.sections,
+        [
+            PlanSection {
+                section_id: "1",
+                parent_id: None,
+                heading_level: 2,
+                title: "Parent",
+                kind: PlanSectionKind::Verification,
+                source_span: (2, 7)
+            },
+            PlanSection {
+                section_id: "1.1",
+                parent_id: Some("1"),
+                heading_level: 5,
+                title: "Deep",
+                kind: PlanSectionKind::Deferred,
+                source_span: (8, 9)
+            },
+            PlanSection {
+                section_id: "1.2",
+                parent_id: Some("1"),
+                heading_level: 3,
+                title: "Shallower",
+                kind: PlanSectionKind::Manifest,
+                source_span: (10, 11)
+            },
+            PlanSection {
+                section_id: "2",
+                parent_id: None,
+                heading_level: 2,
+                title: "Sibling",
+                kind: PlanSectionKind::Framing,
+                source_span: (12, 14)
+            },
+        ]
+    );
+    assert!(outline.framing_headings.is_empty());
+    assert!(outline.errors.is_empty());
+}
+
+#[test]
+fn implementation_requires_first_visible_kind_and_explicit_noncanonical_framing() {
+    let lines = [
+        "## Context",
+        "kind: framing",
+        "## Loose",
+        "kind: verification",
+        "## 1 Late kind",
+        "Prose first",
+        "kind: deliverable",
+        "### 1.1 Invalid kind",
+        "kind: invalid",
+        "kind: framing",
+        "## 2 Empty body",
+    ];
+    let outline = collect_section_outline(&lines, PlanKind::Implementation);
+    assert_eq!(
+        outline,
+        PlanOutline {
+            sections: vec![],
+            framing_headings: vec![PlanFramingHeading {
+                line: 1,
+                raw: "## Context",
+                heading_level: 2
+            }],
+            errors: vec![
+                PlanOutlineError::NoncanonicalHeading { line: 3 },
+                PlanOutlineError::MissingKind { line: 5 },
+                PlanOutlineError::MissingKind { line: 8 },
+                PlanOutlineError::MissingKind { line: 11 },
+            ],
+        }
+    );
+}
+
+#[test]
+fn strategy_records_implicit_framing_and_rejects_duplicate_ids() {
+    let lines = [
+        "## Overview",
+        "Context",
+        "## 1 First",
+        "### 1.1 Child",
+        "kind: manifest",
+        "### 1 Duplicate",
+        "## Loose",
+        "kind: verification",
+    ];
+    let outline = collect_section_outline(&lines, PlanKind::Strategy);
+    assert_eq!(
+        outline,
+        PlanOutline {
+            sections: vec![
+                PlanSection {
+                    section_id: "1",
+                    parent_id: None,
+                    heading_level: 2,
+                    title: "First",
+                    kind: PlanSectionKind::Framing,
+                    source_span: (3, 3)
+                },
+                PlanSection {
+                    section_id: "1.1",
+                    parent_id: Some("1"),
+                    heading_level: 3,
+                    title: "Child",
+                    kind: PlanSectionKind::Manifest,
+                    source_span: (4, 5)
+                },
+            ],
+            framing_headings: vec![PlanFramingHeading {
+                line: 1,
+                raw: "## Overview",
+                heading_level: 2
+            }],
+            errors: vec![
+                PlanOutlineError::DuplicateSectionId {
+                    line: 6,
+                    section_id: "1"
+                },
+                PlanOutlineError::NoncanonicalHeading { line: 7 }
+            ],
+        }
+    );
+}
+
+#[test]
+fn rejected_headings_bound_spans_without_reserving_ids_or_becoming_parents() {
+    let lines = [
+        "## 1 Accepted",
+        "kind: verification",
+        "### 1 Duplicate",
+        "kind: framing",
+        "#### 2 Child",
+        "kind: deliverable",
+        "## 3 Missing kind",
+        "### 4 Child",
+        "kind: deliverable",
+        "## 3 Accepted now",
+        "kind: verification",
+    ];
+    let outline = collect_section_outline(&lines, PlanKind::Implementation);
+    let section_fields: Vec<_> = outline
+        .sections
+        .iter()
+        .map(|section| (section.section_id, section.parent_id, section.source_span))
+        .collect();
+    assert_eq!(
+        section_fields,
+        [
+            ("1", None, (1, 2)),
+            ("2", Some("1"), (5, 6)),
+            ("4", Some("1"), (8, 9)),
+            ("3", None, (10, 11))
+        ]
+    );
+    assert_eq!(
+        outline.errors,
+        [
+            PlanOutlineError::DuplicateSectionId {
+                line: 3,
+                section_id: "1"
+            },
+            PlanOutlineError::MissingKind { line: 7 }
+        ]
+    );
 }
