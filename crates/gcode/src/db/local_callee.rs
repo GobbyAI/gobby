@@ -77,17 +77,8 @@ pub fn resolve_local_callee_symbol_ids(
             exact.push(slot, [file.clone(), name.clone()])?;
         }
     }
-    let exact_sql = format!(
-        "SELECT DISTINCT req.slot, s.id, s.kind, s.parent_symbol_id
-         FROM unnest($3::int8[], $4::text[], $5::text[]) AS req(slot, file_path, name)
-         CROSS JOIN LATERAL (
-             SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
-               AND s.name = req.name
-               AND s.file_path = req.file_path
-         ) s"
-    );
     let rows = conn.query(
-        &exact_sql,
+        &exact_callee_query(),
         &[
             &machine_id,
             &project_id,
@@ -112,19 +103,8 @@ pub fn resolve_local_callee_symbol_ids(
         return Ok(answers);
     }
     let kinds = ["function", "class", "type"];
-    let prefix_sql = format!(
-        "SELECT DISTINCT req.slot, s.id, s.kind, s.parent_symbol_id
-         FROM unnest($3::int8[], $4::text[], $5::text[]) AS req(slot, module_prefix, name)
-         CROSS JOIN LATERAL (
-             SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
-               AND s.name = req.name
-               AND s.file_path LIKE req.module_prefix ESCAPE '#'
-               AND s.parent_symbol_id IS NULL
-               AND s.kind = ANY($6)
-         ) s"
-    );
     let rows = conn.query(
-        &prefix_sql,
+        &prefix_callee_query(),
         &[
             &machine_id,
             &project_id,
@@ -138,6 +118,32 @@ pub fn resolve_local_callee_symbol_ids(
         answers[slot] = select_local_callee_candidate_id(&candidates);
     }
     Ok(answers)
+}
+
+fn exact_callee_query() -> String {
+    format!(
+        "SELECT DISTINCT req.slot, s.id, s.kind, s.parent_symbol_id
+         FROM unnest($3::int8[], $4::text[], $5::text[]) AS req(slot, file_path, name)
+         CROSS JOIN LATERAL (
+             SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
+               AND s.name = req.name
+               AND s.file_path = req.file_path
+         ) s"
+    )
+}
+
+fn prefix_callee_query() -> String {
+    format!(
+        "SELECT DISTINCT req.slot, s.id, s.kind, s.parent_symbol_id
+         FROM unnest($3::int8[], $4::text[], $5::text[]) AS req(slot, module_prefix, name)
+         CROSS JOIN LATERAL (
+             SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
+               AND s.name = req.name
+               AND s.file_path LIKE req.module_prefix ESCAPE '#'
+               AND s.parent_symbol_id IS NULL
+               AND s.kind = ANY($6)
+         ) s"
+    )
 }
 
 /// Resolve Rust `Type::assoc()` calls whose UpperCamelCase qualifier came from a
@@ -425,6 +431,10 @@ fn unique_id(ids: &[&String]) -> Option<String> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "local_callee/plan_tests.rs"]
+mod plan_tests;
 
 #[cfg(test)]
 mod tests {
