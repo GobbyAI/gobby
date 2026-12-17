@@ -17,17 +17,26 @@ pub async fn run_git_in_held_directory_capped(
     root: &OwnedFd,
     command: Command,
     timeout: Duration,
-    _cap: u64,
+    cap: u64,
 ) -> io::Result<Output> {
-    run_git_in_held_directory(root, command, timeout).await
+    run_in_held_directory(root, command, timeout, Some(cap)).await
 }
 
 /// Run a caller-configured Git command under a deadline in the held directory.
 /// Repository and Git configuration admission belong to the caller.
 pub async fn run_git_in_held_directory(
     root: &OwnedFd,
+    command: Command,
+    timeout: Duration,
+) -> io::Result<Output> {
+    run_in_held_directory(root, command, timeout, None).await
+}
+
+async fn run_in_held_directory(
+    root: &OwnedFd,
     mut command: Command,
     timeout: Duration,
+    cap: Option<u64>,
 ) -> io::Result<Output> {
     crate::held_directory::start_in(command.as_std_mut(), root.try_clone()?);
     let mut child = command
@@ -41,7 +50,8 @@ pub async fn run_git_in_held_directory(
     let mut group = Group(child.id().and_then(|id| id.try_into().ok()));
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let finished = async {
-        let (stdout, stderr) = tokio::try_join!(read(stdout), read(stderr))?;
+        // A pipe past its cap fails the join at once; the group drop then kills the child.
+        let (stdout, stderr) = tokio::try_join!(read(stdout, cap), read(stderr, cap))?;
         let status = child.wait().await?;
         io::Result::Ok(Output {
             status,
@@ -67,10 +77,24 @@ impl Drop for Group {
     }
 }
 
-async fn read(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
+async fn read(pipe: Option<impl AsyncRead + Unpin>, cap: Option<u64>) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    if let Some(mut pipe) = pipe {
+    let Some(mut pipe) = pipe else {
+        return Ok(bytes);
+    };
+    let Some(cap) = cap else {
         pipe.read_to_end(&mut bytes).await?;
+        return Ok(bytes);
+    };
+    // One byte past the cap is enough to know the pipe carries more.
+    pipe.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "child output past its cap",
+        ));
     }
     Ok(bytes)
 }

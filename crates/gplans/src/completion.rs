@@ -137,15 +137,23 @@ pub async fn has_landed_marked_task_commit(
     shared_checkout: &Path,
     validated_checkout: &Path,
     commit_ids: &[&str],
-    _task_seq: Option<i64>,
+    task_seq: Option<i64>,
 ) -> bool {
-    has_landed_recorded_task_commit(shared_checkout, validated_checkout, commit_ids).await
+    prove_landed_task_commit(
+        shared_checkout,
+        validated_checkout,
+        commit_ids,
+        CommitIds::Marked(task_seq),
+    )
+    .await
 }
 
 #[cfg(unix)]
 enum CommitIds {
     Exact,
     Recorded,
+    /// Recorded IDs, then the commits the shared history marks with this task sequence.
+    Marked(Option<i64>),
 }
 
 #[cfg(unix)]
@@ -155,7 +163,11 @@ async fn prove_landed_task_commit(
     commit_ids: &[&str],
     kind: CommitIds,
 ) -> bool {
-    if commit_ids.is_empty() {
+    let task_seq = match kind {
+        CommitIds::Marked(task_seq) => task_seq,
+        CommitIds::Exact | CommitIds::Recorded => None,
+    };
+    if commit_ids.is_empty() && task_seq.is_none() {
         return false;
     }
     let Ok(shared) = Checkout::open(shared_checkout).await else {
@@ -164,15 +176,26 @@ async fn prove_landed_task_commit(
     let Ok(validated) = Checkout::open(validated_checkout).await else {
         return false;
     };
+    // As in Python, the history is read before any candidate, and a failed read proves nothing.
+    let marked = match task_seq {
+        Some(seq) => match shared.task_marked_commits(seq).await {
+            Ok(marked) => marked,
+            Err(_) => return false,
+        },
+        None => Vec::new(),
+    };
 
-    for &oid in commit_ids {
-        let full = match kind {
-            CommitIds::Exact => Cow::Borrowed(oid),
-            CommitIds::Recorded => match expand_in_both(&shared, &validated, oid).await {
+    let recorded = commit_ids.iter().map(|&oid| (oid, true));
+    let found = marked.iter().map(|oid| (oid.as_str(), false));
+    for (oid, is_recorded) in recorded.chain(found) {
+        let full = if is_recorded && !matches!(kind, CommitIds::Exact) {
+            match expand_in_both(&shared, &validated, oid).await {
                 Ok(Some(full)) => full,
                 Ok(None) => continue,
                 Err(_) => return false,
-            },
+            }
+        } else {
+            Cow::Borrowed(oid)
         };
         match shared.is_exact_commit_ancestor_of_head(&full).await {
             Ok(true) => {}
