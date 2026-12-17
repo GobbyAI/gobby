@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use axum::body::{Body, to_bytes};
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderValue, Request, StatusCode};
 use axum::response::Response;
 use gobby_core::admission::{Admission, Caller};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -49,7 +49,7 @@ async fn submit(machine: Option<&str>, body: Value, pool: Option<&Pool>) -> Resp
         HUB,
         pool,
         CAP,
-        false,
+        &[],
     )
     .await
 }
@@ -128,18 +128,11 @@ async fn requires_remote_admission_before_consuming_the_body() -> Result<()> {
     forged
         .headers_mut()
         .insert("x-gobby-machine-id", NODE.parse()?);
-    let missing = serve(forged, HUB, None, 1, true).await;
+    let missing = serve(forged, HUB, None, 1, &[HeaderValue::from_static(NODE)]).await;
     refusal(missing, StatusCode::FORBIDDEN, "node_identity_required").await?;
     assert!(!polled.load(Ordering::Relaxed));
 
-    let local = serve(
-        request(Some(HUB), watched_body(&polled)),
-        HUB,
-        None,
-        1,
-        false,
-    )
-    .await;
+    let local = serve(request(Some(HUB), watched_body(&polled)), HUB, None, 1, &[]).await;
     refusal(local, StatusCode::FORBIDDEN, "machine_is_local").await?;
     assert!(!polled.load(Ordering::Relaxed));
     Ok(())
@@ -156,13 +149,22 @@ async fn refuses_caller_machine_claims_and_invalid_streams_before_persistence() 
     )
     .await?;
 
-    let stamped = request(Some(NODE), Body::from(checkout(PROJECT, ROOT).to_string()));
-    refusal(
-        serve(stamped, HUB, None, CAP, true).await,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "invalid_body",
-    )
-    .await?;
+    let honest = HeaderValue::from_static(NODE);
+    let polled = Arc::new(AtomicBool::new(false));
+    for incoming in [
+        vec![HeaderValue::from_static(HUB)],
+        vec![honest.clone(), honest],
+        vec![HeaderValue::from_bytes(b"\xff")?],
+    ] {
+        let stamped = request(Some(NODE), watched_body(&polled));
+        refusal(
+            serve(stamped, HUB, None, CAP, &incoming).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_body",
+        )
+        .await?;
+        assert!(!polled.load(Ordering::Relaxed));
+    }
 
     let chunks = futures_util::stream::iter([
         Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"{")),
@@ -174,7 +176,7 @@ async fn refuses_caller_machine_claims_and_invalid_streams_before_persistence() 
             HUB,
             None,
             2,
-            false,
+            &[],
         )
         .await,
         StatusCode::PAYLOAD_TOO_LARGE,
@@ -198,7 +200,14 @@ async fn registers_only_for_bound_machine_and_retries_idempotently() -> Result<(
         return Ok(());
     };
     let body = checkout(PROJECT, ROOT);
-    let created = submit(Some(NODE), body.clone(), Some(&fixture.pool)).await;
+    let created = serve(
+        request(Some(NODE), Body::from(body.to_string())),
+        HUB,
+        Some(&fixture.pool),
+        CAP,
+        &[HeaderValue::from_static(NODE)],
+    )
+    .await;
     assert_eq!(created.status(), StatusCode::OK);
     assert_eq!(
         json_body(created).await?,
@@ -235,6 +244,12 @@ async fn maps_project_and_checkout_refusals_to_node_details() -> Result<()> {
     )
     .await?;
     refusal(
+        submit(Some(NODE), checkout(UNKNOWN_PROJECT, "relative/root"), pool).await,
+        StatusCode::NOT_FOUND,
+        "project_not_found",
+    )
+    .await?;
+    refusal(
         submit(Some(NODE), checkout(PROJECT, "relative/root"), pool).await,
         StatusCode::UNPROCESSABLE_ENTITY,
         "invalid_body",
@@ -263,6 +278,12 @@ async fn maps_project_and_checkout_refusals_to_node_details() -> Result<()> {
         .await?;
     refusal(
         submit(Some(NODE), checkout(OTHER_PROJECT, OTHER_ROOT), pool).await,
+        StatusCode::CONFLICT,
+        "project_deleted",
+    )
+    .await?;
+    refusal(
+        submit(Some(NODE), checkout(OTHER_PROJECT, "relative/root"), pool).await,
         StatusCode::CONFLICT,
         "project_deleted",
     )
