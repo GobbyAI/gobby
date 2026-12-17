@@ -199,6 +199,7 @@ impl Fixture {
             terminal: &self.effects,
             completion: &self.effects,
             sessions: Arc::new(|_| {}),
+            held_terminals: &[],
         }
     }
 }
