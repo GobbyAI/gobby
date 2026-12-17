@@ -9,6 +9,8 @@ use serde::Deserialize;
 use super::operator::{OperatorClient, OperatorOutput};
 use super::CommandError;
 
+mod graph_counts;
+
 const GROUP_USAGE: &str = "Usage: gobby memory [OPTIONS] COMMAND [ARGS]...";
 const STATS_USAGE: &str = "Usage: gobby memory stats [OPTIONS]";
 
@@ -79,6 +81,7 @@ async fn execute(
     }
 
     match args.next() {
+        Some("graph-counts") => graph_counts::run(args, cwd, client).await,
         Some("stats") => match parse_stats(args)? {
             StatsCommand::Help => Ok(stdout(STATS_HELP.into())),
             StatsCommand::Read(project) => stats(client, cwd, project).await,
