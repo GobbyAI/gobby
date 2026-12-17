@@ -63,7 +63,8 @@ SERVICE_HEALTH = "service-health"
 GRAPH_SERVICE = "falkordb"
 GRAPH_PING_TIMEOUT_SECONDS = 5.0
 SERVICE_HEALTH_INTERVAL_SECONDS = 60
-# Pings still closing after their bound; asyncio keeps only a weak reference to a task.
+# The worker's one live probe, until its client has closed; asyncio keeps only a weak
+# reference to a task.
 _GRAPH_PINGS: set[asyncio.Task[bool]] = set()
 
 
@@ -353,8 +354,11 @@ async def _graph_answers(falkor: Any) -> bool:
     """Whether the graph service answers one ping within the bound, on a fresh connection.
 
     ``asyncio.wait`` returns at the bound even when the cancelled client is stuck closing;
-    ``asyncio.timeout`` would wait for that cleanup.
+    ``asyncio.timeout`` would wait for that cleanup. While an earlier probe is still closing,
+    the service counts as not answering and no second probe opens.
     """
+    if _GRAPH_PINGS:
+        return False
     ping = asyncio.create_task(_ping_graph(falkor), name="graph-ping")
     _GRAPH_PINGS.add(ping)
     ping.add_done_callback(_graph_ping_ended)
