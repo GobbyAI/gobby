@@ -518,6 +518,7 @@ mod ui_dispatch;
 #[cfg(unix)]
 mod ui_lifecycle;
 
+mod voice_cutover;
 mod voice_registration;
 
 #[cfg(unix)]
