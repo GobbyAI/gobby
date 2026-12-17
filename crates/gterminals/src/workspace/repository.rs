@@ -11,6 +11,12 @@ use super::model::{
 };
 use super::occupancy::{self, Scope};
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "dormant workspace row operations")
+)]
+pub(crate) mod rows;
+
 // workspaces.py:208–211
 fn missing(kind: &str, reference: impl std::fmt::Display) -> Error {
     Error::NotFound(format!("{kind} {reference} not found").into())
