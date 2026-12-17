@@ -76,9 +76,17 @@ pub struct SearchHit {
     pub score: f64,
 }
 
+pub(crate) struct DiscoveryHit {
+    pub(crate) hit: SearchHit,
+    pub(crate) description: String,
+    pub(crate) skillport: Value,
+}
+
 struct Candidate {
     id: Uuid,
     name: String,
+    description: String,
+    skillport: Value,
     text: String,
     category: Option<String>,
     tags: Vec<String>,
@@ -138,6 +146,19 @@ impl Registry {
         project: Option<Uuid>,
         query: SearchQuery<'_>,
     ) -> Result<Vec<SearchHit>, DomainError> {
+        Ok(self
+            .search_discovery(project, query)
+            .await?
+            .into_iter()
+            .map(|result| result.hit)
+            .collect())
+    }
+
+    pub(crate) async fn search_discovery(
+        &self,
+        project: Option<Uuid>,
+        query: SearchQuery<'_>,
+    ) -> Result<Vec<DiscoveryHit>, DomainError> {
         validate_query(&query)?;
         if query.mode == SearchMode::Embedding {
             return Err(DomainError::new(
@@ -156,7 +177,7 @@ impl Registry {
             ranked = fuse_rankings([(&ranked, keyword_weight), (&[], 0.0)]);
         }
         let ranked = (!ranked.is_empty()).then_some(ranked);
-        Ok(search_hits(candidates, ranked, &query))
+        Ok(discovery_hits(candidates, ranked, &query))
     }
 
     async fn search_candidates(
@@ -258,6 +279,17 @@ fn search_hits(
     ranked: Option<Ranking>,
     query: &SearchQuery<'_>,
 ) -> Vec<SearchHit> {
+    discovery_hits(candidates, ranked, query)
+        .into_iter()
+        .map(|result| result.hit)
+        .collect()
+}
+
+fn discovery_hits(
+    candidates: Vec<Candidate>,
+    ranked: Option<Ranking>,
+    query: &SearchQuery<'_>,
+) -> Vec<DiscoveryHit> {
     let (wanted, window, filtered) = search_window(query);
     let scored = match ranked {
         None => rank_local(candidates, query.query),
@@ -281,10 +313,14 @@ fn search_hits(
         .take(wanted)
         .filter(|(_, candidate)| query.include_internal || !candidate.internal)
         .take(query.top_k)
-        .map(|(score, candidate)| SearchHit {
-            skill_id: candidate.id,
-            skill_name: candidate.name,
-            score,
+        .map(|(score, candidate)| DiscoveryHit {
+            hit: SearchHit {
+                skill_id: candidate.id,
+                skill_name: candidate.name,
+                score,
+            },
+            description: candidate.description,
+            skillport: candidate.skillport,
         })
         .collect()
 }
@@ -396,18 +432,23 @@ fn candidate(id: Uuid, name: String, description: &str, metadata: &Value) -> Can
         text.push(' ');
         text.push_str(part);
     }
-    // Python `Skill.is_internal`: a null top-level flag defers to `gobby.internal`.
-    let internal = match metadata.get("internal") {
-        Some(flag) if !flag.is_null() => truthy(flag),
-        _ => truthy(&metadata["gobby"]["internal"]),
-    };
     Candidate {
         id,
         text,
         name,
+        description: description.to_owned(),
+        skillport: skillport.clone(),
         category,
         tags,
-        internal,
+        internal: is_internal(metadata),
+    }
+}
+
+pub(crate) fn is_internal(metadata: &Value) -> bool {
+    // A null top-level flag defers to the nested flag.
+    match metadata.get("internal") {
+        Some(flag) if !flag.is_null() => truthy(flag),
+        _ => truthy(&metadata["gobby"]["internal"]),
     }
 }
 

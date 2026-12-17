@@ -45,7 +45,7 @@ async fn rebuild(
         Err(response) => return *response,
     };
     let run = match service.prepare_graph().await {
-        Ok(Some(run)) => run,
+        Ok(Some(run)) => run.for_http(),
         Ok(None) => {
             return detail(
                 StatusCode::BAD_REQUEST,

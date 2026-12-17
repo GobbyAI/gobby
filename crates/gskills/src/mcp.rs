@@ -3,6 +3,9 @@
 mod companions;
 mod hubs;
 mod install;
+mod registry_reads;
+
+pub use registry_reads::DiscoveryExclusions;
 
 use std::sync::Arc;
 
@@ -20,6 +23,7 @@ use crate::registry::Registry;
 /// Explicitly composed delivery entry for the native gateway.
 pub struct DeliveryFamily {
     registry: Arc<Registry>,
+    exclusions: Option<Arc<dyn DiscoveryExclusions>>,
     hubs: Option<Arc<HubReads>>,
     install: Option<Arc<InstallFixture>>,
 }
@@ -34,9 +38,16 @@ impl DeliveryFamily {
     pub fn new(registry: Arc<Registry>) -> Self {
         Self {
             registry,
+            exclusions: None,
             hubs: None,
             install: None,
         }
+    }
+
+    /// Bind current-definition discovery exclusions for admitted sessions.
+    pub fn with_discovery_exclusions(mut self, exclusions: Arc<dyn DiscoveryExclusions>) -> Self {
+        self.exclusions = Some(exclusions);
+        self
     }
 
     /// Bind hub reads supplied by a trusted MCP composition.
@@ -76,6 +87,10 @@ impl ToolFamily for DeliveryFamily {
             },
         )];
         tools.extend(companions::tools(&self.registry));
+        tools.extend(registry_reads::tools(
+            &self.registry,
+            self.exclusions.clone(),
+        ));
         if let Some(hubs) = &self.hubs {
             tools.extend(hubs::tools(hubs));
         }

@@ -10,6 +10,7 @@ pub mod inbox;
 pub mod integrations;
 pub mod maintenance;
 pub mod node_hooks;
+pub mod pending_tool_context;
 pub mod pipeline;
 pub mod project;
 pub mod project_checkouts;
