@@ -4,6 +4,7 @@
 pub mod allow_audit;
 mod gateway;
 pub mod helper_queries;
+pub mod hold_open;
 pub mod observer_host;
 pub mod path_host;
 pub mod policy;

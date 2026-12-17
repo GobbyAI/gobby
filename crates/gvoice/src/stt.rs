@@ -11,6 +11,8 @@ mod decoder_tests;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+use std::sync::Arc;
 use std::time::Instant;
 
 use gobby_core::child::{
@@ -18,6 +20,15 @@ use gobby_core::child::{
     resolve_executable, run,
 };
 use gobby_core::route_family::BoxFut;
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+use tokio::sync::Mutex;
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+use tokio_util::sync::CancellationToken;
+
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+use lazy_whisper::WhisperLoadControl;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use lazy_whisper::{LazyWhisper, NativeWhisper};
 
 /// The operation an engine performs on the input speech.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,11 +117,43 @@ pub fn whisper_engine(
         return Err(SttError::Unavailable);
     }
     let search_path = std::env::join_paths(search_path).map_err(|_| SttError::Unavailable)?;
-    Ok(Box::new(WhisperReadiness { search_path }))
+    Ok(Box::new(WhisperReadiness {
+        search_path,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        native: None,
+    }))
+}
+
+/// Build the native engine from an approved cache and a trusted startup search path.
+/// Model loading and decoding begin only on an explicit transcription request.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn whisper_engine_with_cache(
+    search_path: &[PathBuf],
+    cache: LazyWhisper<NativeWhisper>,
+    use_gpu: bool,
+) -> Result<Box<dyn SttEngine>, SttError> {
+    let search_path = std::env::join_paths(search_path).map_err(|_| SttError::Unavailable)?;
+    Ok(Box::new(WhisperReadiness {
+        search_path,
+        native: Some(WhisperInference {
+            cache,
+            use_gpu,
+            slot: Arc::new(Mutex::new(())),
+        }),
+    }))
 }
 
 struct WhisperReadiness {
     search_path: OsString,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    native: Option<WhisperInference>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct WhisperInference {
+    cache: LazyWhisper<NativeWhisper>,
+    use_gpu: bool,
+    slot: Arc<Mutex<()>>,
 }
 
 const PCM_SAMPLE_BYTES: usize = size_of::<i16>();
@@ -194,11 +237,83 @@ impl SttEngine for WhisperReadiness {
                 leader_exit: LeaderExit::AwaitEof,
             };
             let outcome = run(spec, request.deadline, CancelSignal::new()).await;
-            let _pcm = decode_output(outcome, MAX_PCM_BYTES)?;
-            // Inference is still dormant.
+            let pcm = decode_output(outcome, MAX_PCM_BYTES)?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(native) = &self.native {
+                let engine = native
+                    .cache
+                    .initialize_native(request.deadline.into(), native.use_gpu)
+                    .await
+                    .map_err(|error| match error.kind() {
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted => {
+                            SttError::Timeout
+                        }
+                        _ => SttError::Unavailable,
+                    })?;
+                return infer_pcm(&native.slot, pcm, request, move |samples, options| {
+                    engine.transcribe(&samples, options)
+                })
+                .await;
+            }
+            drop(pcm);
             Err(SttError::Unavailable)
         })
     }
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+struct WhisperInferenceOptions {
+    task: TranscriptionTask,
+    language: Option<String>,
+    prompt: Option<String>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    control: WhisperLoadControl,
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+async fn infer_pcm(
+    slot: &Arc<Mutex<()>>,
+    pcm: Vec<u8>,
+    request: TranscribeRequest<'_>,
+    infer: impl FnOnce(Vec<f32>, WhisperInferenceOptions) -> Result<Transcription, SttError>
+    + Send
+    + 'static,
+) -> Result<Transcription, SttError> {
+    let deadline = request.deadline.into();
+    let cancellation = CancellationToken::new();
+    let _cancel_on_drop = cancellation.clone().drop_guard();
+    let control = WhisperLoadControl::new(deadline, cancellation);
+    let options = WhisperInferenceOptions {
+        task: request.task,
+        language: request.language.map(str::to_owned),
+        prompt: request.prompt.map(str::to_owned),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        control: control.clone(),
+    };
+    let result = tokio::time::timeout_at(deadline, async {
+        let permit = Arc::clone(slot).lock_owned().await;
+        control.check().map_err(|_| SttError::Timeout)?;
+        let worker_control = control.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            worker_control.check().map_err(|_| SttError::Timeout)?;
+            let samples = pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|bytes| f32::from(i16::from_le_bytes(*bytes)) / 32768.0)
+                .collect();
+            drop(pcm);
+            worker_control.check().map_err(|_| SttError::Timeout)?;
+            infer(samples, options)
+        })
+        .await
+        .map_err(|_| SttError::Failed)?
+    })
+    .await
+    .map_err(|_| SttError::Timeout)?;
+    control.check().map_err(|_| SttError::Timeout)?;
+    result
 }
 
 fn decode_output(outcome: RunOutcome, byte_limit: usize) -> Result<Vec<u8>, SttError> {

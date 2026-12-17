@@ -22,6 +22,7 @@ use gobby_core::{
     domain_error::{DomainError, DomainErrorClass, http},
     postgres_pool::{Pool, TransactionError},
 };
+use gobby_sessions::lineage::nearest_live_parent_ids;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -224,7 +225,9 @@ async fn with_sandbox(runs: Vec<(Value, Option<Value>)>, home: PathBuf) -> Optio
 }
 
 /// The selected runs projected in list order, each with its stored sandbox metadata. The
-/// limit is also the batch size.
+/// limit is also the batch size. Each listed `parent_session_id` is the stored parent's
+/// nearest live ancestor in any project, or null (Python's `nearest_live_parent_ids`,
+/// agents.py:654-660); the selection and its joins keep the stored parent.
 async fn listed(
     pool: &Pool,
     status: Option<RunStatus>,
@@ -241,7 +244,17 @@ async fn listed(
             let sandbox: Option<Value> = row.try_get(15).map_err(TransactionError::from)?;
             rows.insert(id, (projection(&row, now)?, sandbox));
         }
-        Ok(ids.iter().filter_map(|id| rows.remove(id)).collect())
+        let stored = selected.iter().map(|joined| joined.run.parent_session_id);
+        let live = nearest_live_parent_ids(tx, stored.collect()).await?;
+        Ok(selected
+            .iter()
+            .filter_map(|joined| {
+                let (mut listed, sandbox) = rows.remove(&joined.run.id)?;
+                let parent = live.get(&joined.run.parent_session_id).copied().flatten();
+                listed["parent_session_id"] = json!(parent);
+                Some((listed, sandbox))
+            })
+            .collect())
     })
     .await
 }

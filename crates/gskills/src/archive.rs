@@ -6,7 +6,7 @@ mod topic_tar;
 pub use topic_tar::read_topic_tar;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
@@ -20,6 +20,15 @@ use crate::parser::{MAX_SKILL_MD_BYTES, ParsedSkill, parse_skill};
 use crate::startup::{MAX_SKILL_TOTAL_BYTES, load_companion};
 
 const ENTRY: &str = "SKILL.md";
+
+/// Byte ceilings supplied by the ZIP acquisition caller.
+#[derive(Clone, Copy, Debug)]
+pub struct ZipLimits {
+    /// Maximum size of the complete ZIP source.
+    pub compressed_bytes: u64,
+    /// Maximum bytes read from all decoded documents and companions in load-all mode.
+    pub load_all_decoded_bytes: usize,
+}
 
 /// A selected skill document and its UTF-8 companions, keyed relative to the skill root.
 #[derive(Debug)]
@@ -149,18 +158,27 @@ struct SnapshotReader<'a, R> {
     archive: ZipArchive<R>,
     directory: &'a Directory,
     buffer: Vec<u8>,
+    remaining_decoded: Option<usize>,
 }
 
 /// Read selected skill snapshots without publishing any files.
+/// The seekable source must remain stable for the duration of the read.
 ///
 /// Activation prerequisite: before any handler calls this reader, enforce a configured
 /// archive input size limit upstream and a configured cumulative load-all output budget.
 /// Budget exhaustion must return typed Validation with no partial result.
 pub fn read_zip(
-    source: impl Read + Seek,
+    mut source: impl Read + Seek,
     internal_path: Option<&str>,
     load_all: bool,
+    limits: ZipLimits,
 ) -> Result<Vec<ZipSkill>, DomainError> {
+    let size = source
+        .seek(SeekFrom::End(0))
+        .map_err(|_| invalid("Could not determine ZIP archive size"))?;
+    if size > limits.compressed_bytes {
+        return Err(invalid("ZIP archive exceeds the compressed input limit"));
+    }
     let mut buffer = vec![0; MAX_CENTRAL_DIRECTORY_RECORD_SIZE];
     let archive = ZipArchive::from_seekable(source, &mut buffer)
         .map_err(|_| invalid("Invalid ZIP archive"))?;
@@ -169,6 +187,7 @@ pub fn read_zip(
         archive,
         directory: &directory,
         buffer,
+        remaining_decoded: load_all.then_some(limits.load_all_decoded_bytes),
     };
 
     let requested = internal_path
@@ -330,7 +349,13 @@ impl<R: ReaderAt> SnapshotReader<'_, R> {
         {
             return Err(invalid("Encrypted ZIP member"));
         }
-        codec::decode(entry.reader(), member, limit, probe_binary)
+        codec::decode(
+            entry.reader(),
+            member,
+            limit,
+            probe_binary,
+            &mut self.remaining_decoded,
+        )
     }
 }
 

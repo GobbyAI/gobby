@@ -18,10 +18,13 @@ pub(super) fn decode(
     member: &Member,
     limit: usize,
     probe_binary: bool,
+    remaining_decoded: &mut Option<usize>,
 ) -> Result<Output, DomainError> {
     let expected = member.wayfinder.uncompressed_size_hint();
     let compressed = member.wayfinder.compressed_size_hint();
-    let output = |reader: &mut dyn Read| read_output(reader, expected, limit, probe_binary);
+    let mut output = |reader: &mut dyn Read| {
+        read_output(reader, expected, limit, probe_binary, remaining_decoded)
+    };
     let (bytes, consumed) = match member.method {
         CompressionMethod::STORE => {
             let mut source = source.take(compressed);
@@ -96,20 +99,35 @@ fn read_output(
     expected: u64,
     limit: usize,
     probe_binary: bool,
+    remaining_decoded: &mut Option<usize>,
 ) -> Result<Output, DomainError> {
-    let bound = expected.min(limit as u64) + 1;
+    // Read one byte beyond the tighter ceiling to distinguish exact fits from overflow.
+    let bound = expected
+        .min(limit as u64)
+        .min(remaining_decoded.map_or(u64::MAX, |remaining| remaining as u64))
+        .saturating_add(1);
     let mut reader = reader.take(bound);
     let mut bytes = Vec::new();
-    if probe_binary {
+    let binary = if probe_binary {
         (&mut reader)
             .take(BINARY_SAMPLE_BYTES as u64)
             .read_to_end(&mut bytes)
             .map_err(stream_error)?;
-        if bytes.contains(&0) && bytes.len() as u64 <= expected {
-            return Ok(Output::Binary);
-        }
+        bytes.contains(&0) && bytes.len() as u64 <= expected
+    } else {
+        false
+    };
+    if !binary {
+        reader.read_to_end(&mut bytes).map_err(stream_error)?;
     }
-    reader.read_to_end(&mut bytes).map_err(stream_error)?;
+    if let Some(remaining) = remaining_decoded {
+        *remaining = remaining
+            .checked_sub(bytes.len())
+            .ok_or_else(|| invalid("ZIP load-all exceeds the decoded output limit"))?;
+    }
+    if binary {
+        return Ok(Output::Binary);
+    }
     if bytes.len() > limit && expected > limit as u64 {
         return Ok(Output::TooLarge);
     }
