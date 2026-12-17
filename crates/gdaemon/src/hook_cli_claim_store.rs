@@ -4,14 +4,13 @@ use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::{
     pipeline::DispatchError,
     sessions::{
+        LIVE_SESSION_STATUSES,
         cli_claim::{CliClaimStore, StartupPin, StartupPinWriter, TerminalOwner, same_process},
         coordinator::StartupKey,
     },
 };
 use serde_json::Value;
 use tokio_postgres::{Client, Row};
-
-use crate::front_door::admission::agent::LIVE_SESSION_STATUSES;
 
 /// Reads terminal rows and startup marks for a claim, and writes its take-over and pin.
 pub struct HookCliClaimStore<'a> {

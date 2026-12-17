@@ -6,6 +6,8 @@ use gobby_ingress::seams::HandlerError;
 use gobby_workflows::event::{HookDecision, HookEvent, HookResponse};
 use uuid::Uuid;
 
+pub mod setup;
+
 /// Scope from verified ingress facts.
 #[derive(Clone, Copy)]
 pub enum HookScope {

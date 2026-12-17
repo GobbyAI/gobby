@@ -1,5 +1,6 @@
 //! Pipeline definitions.
 
+pub mod dry_run;
 pub mod executions;
 pub mod http;
 pub mod mcp;

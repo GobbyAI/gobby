@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 #[path = "progress_classify.rs"]
 mod classify;
+pub mod hook_tools;
 pub use classify::{classify_tool_call, classify_tool_start};
 
 // As in the Python tracker, an event and its in-process streak transition are
