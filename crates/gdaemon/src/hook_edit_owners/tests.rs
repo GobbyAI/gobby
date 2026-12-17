@@ -1,0 +1,606 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
+use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest};
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::{EditReservationError, HookEditOwner, HookEditScope};
+
+const PROJECT: Uuid = Uuid::from_u128(20501);
+const OTHER_PROJECT: Uuid = Uuid::from_u128(20502);
+const HUB: Uuid = Uuid::from_u128(20503);
+const NODE: Uuid = Uuid::from_u128(20504);
+const SESSION: Uuid = Uuid::from_u128(20505);
+const SIBLING: Uuid = Uuid::from_u128(20506);
+const TASK: Uuid = Uuid::from_u128(20507);
+const OTHER_TASK: Uuid = Uuid::from_u128(20508);
+const CALLS: &str = "worktree_shell_calls";
+const OVERLAPS: &str = "worktree_shell_overlaps";
+
+struct UnavailableNode;
+
+impl NodeCheckoutBackend for UnavailableNode {
+    fn read(&mut self, machine: Uuid, _request: NodeRequest) -> Result<NodeReply, NodeReadError> {
+        assert_eq!(machine, NODE);
+        Err(NodeReadError::TransportClosed)
+    }
+}
+
+struct Fixture {
+    pool: Arc<Pool>,
+    _database: RunDatabase,
+    _root: tempfile::TempDir,
+    primary: PathBuf,
+    worktree: PathBuf,
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<()> {
+    let status = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+        ])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()?;
+    ensure!(
+        status.status.success(),
+        "fixture git failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    Ok(())
+}
+
+fn checkout_marker(root: &Path) -> Result<()> {
+    fs::create_dir_all(root.join(".gobby"))?;
+    fs::write(
+        root.join(".gobby/project.json"),
+        json!({"id": PROJECT}).to_string(),
+    )?;
+    Ok(())
+}
+
+impl Fixture {
+    async fn new() -> Result<Self> {
+        let url = database_url_for_tests()?;
+        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+        let database = tokio::task::spawn_blocking(move || {
+            let identity = schema_identity();
+            start_migrated_run_database(
+                &guard,
+                identity.runner_protocol_version,
+                &identity.root_hash,
+                |url| {
+                    let mut client = connect_readwrite_without_grant(url)?;
+                    SchemaRunner::new(&mut client, "public")?.apply()?;
+                    Ok(())
+                },
+            )
+        })
+        .await??;
+        let pool = Arc::new(Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 4,
+                application_name: "gobby-gdaemon-hook-edit-owners-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?);
+        let root = tempfile::tempdir()?;
+        let path = root.path().canonicalize()?;
+        let primary = path.join("primary");
+        let worktree = path.join("linked");
+        fs::create_dir(&primary)?;
+        git(&primary, &["init", "-b", "main"])?;
+        git(&primary, &["commit", "--allow-empty", "-m", "fixture base"])?;
+        git(
+            &primary,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic",
+                worktree.to_str().context("fixture path")?,
+            ],
+        )?;
+        checkout_marker(&primary)?;
+        checkout_marker(&worktree)?;
+        let client = pool.get().await?;
+        client.batch_execute(&format!(
+            "INSERT INTO users (id, email, name, password_hash) VALUES
+                 ('00000000-0000-0000-0000-000000000001', 'edit-owner@example.test', 'Fixture', 'fixture');
+             INSERT INTO machines (id, owner_user_id) VALUES
+                 ('{HUB}', '00000000-0000-0000-0000-000000000001'),
+                 ('{NODE}', '00000000-0000-0000-0000-000000000001');
+             INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'edits'), ('{OTHER_PROJECT}', 'foreign');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status) VALUES
+                 ('{SESSION}', 'edit-owner', '{HUB}', 'codex', '{PROJECT}', 1, 'active'),
+                 ('{SIBLING}', 'edit-sibling', '{HUB}', 'codex', '{PROJECT}', 2, 'active');
+             INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id) VALUES
+                 ('{TASK}', '{PROJECT}', 1, 'Owner claim', '{SESSION}'),
+                 ('{OTHER_TASK}', '{PROJECT}', 2, 'Sibling claim', '{SESSION}');"
+        )).await?;
+        client
+            .execute(
+                "UPDATE sessions SET workspace_path = $2 WHERE id = $1",
+                &[&SESSION, &worktree.to_str().context("fixture path")?],
+            )
+            .await?;
+        client.execute(
+            "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path, agent_session_id, status)
+             VALUES (gen_random_uuid(), $1, $2, 'topic', $3, $4, 'active')",
+            &[&PROJECT, &HUB, &worktree.to_str().context("fixture path")?, &SESSION],
+        ).await?;
+        drop(client);
+        Ok(Self {
+            pool,
+            _database: database,
+            _root: root,
+            primary,
+            worktree,
+        })
+    }
+
+    fn scope(&self) -> HookEditScope {
+        HookEditScope {
+            session: SESSION,
+            project: PROJECT,
+            machine: HUB,
+            epoch: EpochScope::Local,
+            deadline: Instant::now() + Duration::from_secs(15),
+        }
+    }
+
+    fn root(&self) -> &str {
+        self.worktree.to_str().expect("UTF-8 fixture checkout")
+    }
+
+    async fn seed(&self, session: Uuid, variables: &Value) -> Result<()> {
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)
+             ON CONFLICT (session_id) DO UPDATE SET variables = EXCLUDED.variables",
+                &[&session, variables],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn variables(&self, session: Uuid) -> Result<Value> {
+        let row = self
+            .pool
+            .get()
+            .await?
+            .query_opt(
+                "SELECT variables FROM session_variables WHERE session_id = $1",
+                &[&session],
+            )
+            .await?;
+        Ok(row.map_or_else(|| json!({}), |row| row.get(0)))
+    }
+}
+
+fn event(kind: HookEventType, cwd: &Path, execution: Option<&str>, data: Value) -> HookEvent {
+    let mut hook = HookEvent {
+        event_type: kind,
+        source: SessionSource::Codex,
+        session_id: "edit-owner".into(),
+        timestamp: OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(120),
+        data: data.as_object().expect("object fixture").clone(),
+        machine_id: Some(NODE.to_string()),
+        cwd: Some(cwd.to_str().expect("UTF-8 fixture checkout").to_owned()),
+        user_id: None,
+        project_id: Some(OTHER_PROJECT.to_string()),
+        task_id: None,
+        workflow_id: None,
+        metadata: Map::from_iter([("_platform_session_id".into(), json!(SIBLING))]),
+        lifecycle: Default::default(),
+    };
+    hook.lifecycle.request_id = execution.map(str::to_owned);
+    hook
+}
+
+fn legacy_edit(kind: HookEventType, root: &Path, call: &str, file: &str) -> HookEvent {
+    event(
+        kind,
+        root,
+        Some(call),
+        json!({"tool_name": "Edit", "tool_input": {"file_path": file}}),
+    )
+}
+
+fn call_entry(root: &str) -> Value {
+    json!({
+        "root": root,
+        "started_at": OffsetDateTime::now_utc().unix_timestamp(),
+        "attributable": true,
+        "overlapped": false,
+        "dirty": {},
+        "task_started_at": null
+    })
+}
+
+#[tokio::test]
+async fn reservation_registers_only_admitted_worktree_edits_and_marks_overlap() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let root = fixture.root();
+    let key = format!("edit:request:{root}");
+    fixture
+        .seed(SIBLING, &json!({(CALLS): {"shell": call_entry(root)}}))
+        .await?;
+
+    let legacy = legacy_edit(
+        HookEventType::BeforeTool,
+        &fixture.worktree,
+        "request",
+        "one.rs",
+    );
+    for hook in [
+        event(
+            HookEventType::BeforeTool,
+            &fixture.worktree,
+            None,
+            json!({"tool_name": "Edit", "tool_input": {"path": "one.rs"}}),
+        ),
+        event(
+            HookEventType::BeforeTool,
+            &fixture.worktree,
+            Some("not-an-edit"),
+            json!({"tool_name": "Read"}),
+        ),
+        event(
+            HookEventType::BeforeTool,
+            &fixture.worktree,
+            Some("empty-paths"),
+            json!({"tool_name": "Edit"}),
+        ),
+        event(
+            HookEventType::BeforeTool,
+            &fixture.worktree,
+            Some("shell"),
+            json!({"tool_name": "Bash", "canonical_tool_kind": "write", "canonical_repo_mutation": true, "canonical_edit_file_paths": ["one.rs"]}),
+        ),
+        legacy_edit(
+            HookEventType::BeforeTool,
+            &fixture.primary,
+            "unregistered",
+            "one.rs",
+        ),
+    ] {
+        owner.reserve_edit_path(fixture.scope(), &hook).await?;
+    }
+    assert!(fixture.variables(SESSION).await?[CALLS].is_null());
+
+    owner.reserve_edit_path(fixture.scope(), &legacy).await?;
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(
+        stored[CALLS][&key]["root"], root,
+        "reserve the normalized legacy edit in its registered checkout"
+    );
+    assert_eq!(stored[CALLS][&key]["attributable"], false);
+    assert_eq!(stored[CALLS][&key]["overlapped"], true);
+    assert_eq!(
+        fixture.variables(SIBLING).await?[CALLS]["shell"]["overlapped"],
+        true
+    );
+
+    let mut canonical = legacy.clone();
+    canonical.data.extend(Map::from_iter([
+        ("verification_execution_id".into(), json!("verified")),
+        ("canonical_tool_kind".into(), json!("write")),
+        ("canonical_repo_mutation".into(), json!(true)),
+        (
+            "canonical_edit_file_paths".into(),
+            json!(["one.rs", "two.rs", "one.rs", false]),
+        ),
+    ]));
+    owner.reserve_edit_path(fixture.scope(), &canonical).await?;
+    owner.reserve_edit_path(fixture.scope(), &canonical).await?;
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(stored[CALLS].as_object().context("call ledger")?.len(), 2);
+    assert_eq!(stored[CALLS][format!("edit:verified:{root}")]["root"], root);
+
+    let scope = HookEditScope {
+        project: OTHER_PROJECT,
+        ..fixture.scope()
+    };
+    assert!(owner.reserve_edit_path(scope, &legacy).await.is_err());
+    assert_eq!(fixture.variables(SESSION).await?, stored);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reservation_refuses_foreign_or_unproven_sequencer_paths() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let mut hook = event(
+        HookEventType::BeforeTool,
+        &fixture.worktree,
+        Some("sequencer"),
+        json!({"tool_name": "Bash", "canonical_git_sequencer_scope_paths": ["inside.rs"]}),
+    );
+    owner.reserve_edit_path(fixture.scope(), &hook).await?;
+    assert!(fixture.variables(SESSION).await?[CALLS].is_null());
+    hook.data.insert(
+        "canonical_git_sequencer_scope_paths".into(),
+        json!([fixture.primary.join("outside.rs")]),
+    );
+    let refusal = owner.reserve_edit_path(fixture.scope(), &hook).await;
+    assert!(
+        matches!(refusal, Err(EditReservationError::Refused(reason)) if reason.contains("own checkout")),
+        "an out-of-checkout sequencer target must block"
+    );
+
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE sessions SET machine_id = $2 WHERE id = $1",
+            &[&SESSION, &NODE],
+        )
+        .await?;
+    hook.data.insert(
+        "canonical_git_sequencer_scope_paths".into(),
+        json!(["inside.rs"]),
+    );
+    let scope = HookEditScope {
+        machine: NODE,
+        epoch: EpochScope::Remote(NODE),
+        ..fixture.scope()
+    };
+    let refusal = owner.reserve_edit_path(scope, &hook).await;
+    assert!(
+        matches!(refusal, Err(EditReservationError::Refused(reason)) if reason.contains("own checkout")),
+        "an unavailable node must not use the local checkout as proof"
+    );
+    assert!(fixture.variables(SESSION).await?[CALLS].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn release_settles_only_the_requested_edit_in_the_admitted_session() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let root = fixture.root();
+    let own = format!("edit:call:{root}");
+    let other = format!("edit:call-else:{root}");
+    let retry = format!("edit:reject:{root}");
+    let malformed = "edit:call:missing-root";
+    let state = json!({(CALLS): {
+        (&own): call_entry(root), (&other): call_entry(root), (&retry): call_entry(root),
+        (malformed): {"started_at": 1},
+    }});
+    fixture.seed(SESSION, &state).await?;
+    fixture
+        .seed(SIBLING, &json!({(CALLS): {(&own): call_entry(root)}}))
+        .await?;
+    let no_id = event(
+        HookEventType::AfterTool,
+        &fixture.worktree,
+        None,
+        json!({"tool_name": "Edit"}),
+    );
+    owner
+        .release_worktree_edit_calls(fixture.scope(), &no_id)
+        .await?;
+    assert_eq!(fixture.variables(SESSION).await?, state);
+
+    let mut post = legacy_edit(
+        HookEventType::AfterTool,
+        &fixture.worktree,
+        "not-current",
+        "one.rs",
+    );
+    post.data
+        .insert("verification_execution_id".into(), json!("call"));
+    post.metadata.insert("is_failure".into(), json!(true));
+    owner
+        .release_worktree_edit_calls(fixture.scope(), &post)
+        .await?;
+    let once = fixture.variables(SESSION).await?;
+    assert!(
+        once[CALLS].get(&own).is_none(),
+        "release the exact completed call even after failure"
+    );
+    assert!(once[CALLS].get(&other).is_some());
+    assert!(once[CALLS].get(malformed).is_some());
+    owner
+        .release_worktree_edit_calls(fixture.scope(), &post)
+        .await?;
+    assert_eq!(fixture.variables(SESSION).await?, once);
+    assert!(fixture.variables(SIBLING).await?[CALLS].get(&own).is_some());
+
+    let rejected = legacy_edit(
+        HookEventType::BeforeTool,
+        &fixture.worktree,
+        "reject",
+        "one.rs",
+    );
+    owner.release_edit_path(fixture.scope(), &rejected).await?;
+    assert!(
+        fixture.variables(SESSION).await?[CALLS]
+            .get(&retry)
+            .is_none()
+    );
+    assert!(
+        fixture.variables(SESSION).await?[CALLS]
+            .get(&other)
+            .is_some()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mutation_records_frozen_task_and_deduplicates_index_notifications() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let notifications = Mutex::new(Vec::new());
+    let notify = |project, root: &str, path: &str| {
+        notifications
+            .lock()
+            .unwrap()
+            .push((project, root.to_owned(), path.to_owned()));
+    };
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, Some(&notify));
+    let root = fixture.root();
+    let task = TASK.to_string();
+    let other = OTHER_TASK.to_string();
+    fs::write(fixture.worktree.join("one.rs"), b"one")?;
+    fs::write(fixture.worktree.join("two.rs"), b"two")?;
+    fixture.seed(SESSION, &json!({
+        "claimed_tasks": {(&task): true, (&other): true},
+        "task_tool_bindings": {"codex:call": {"started_at": 100, "task_id": task, "checkout_tasks": {(root): task}}},
+        "task_edited_file_times": {(&task): {"one.rs": 150}},
+        "task_edited_checkout_times": {(&task): {(root): {"one.rs": 150}}},
+        (OVERLAPS): {(root): ["one.rs", "foreign.rs"]}
+    })).await?;
+    let hook = event(
+        HookEventType::AfterTool,
+        &fixture.worktree,
+        Some("call"),
+        json!({
+            "tool_name": "Edit", "canonical_structured_mutation": true,
+            "canonical_edit_file_paths": ["one.rs", "one.rs", false, "", "two.rs"],
+            "tool_input": {"file_path": "ignore.rs"}
+        }),
+    );
+    owner
+        .record_file_mutation(fixture.scope(), &hook, true)
+        .await?;
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(
+        stored["session_edited_files"],
+        json!(["one.rs", "two.rs"]),
+        "record canonical mutation paths in first-seen order"
+    );
+    assert_eq!(stored["session_dirty_files"], json!(["one.rs", "two.rs"]));
+    assert_eq!(
+        stored["session_dirty_file_checkouts"][root],
+        json!(["one.rs", "two.rs"])
+    );
+    assert_eq!(
+        stored["task_edited_files"][&task],
+        json!(["one.rs", "two.rs"])
+    );
+    assert_eq!(
+        stored["task_edited_file_checkouts"][&task][root],
+        json!(["one.rs", "two.rs"])
+    );
+    assert_eq!(
+        stored["task_edited_file_times"][&task]["one.rs"].as_f64(),
+        Some(150.0)
+    );
+    assert_eq!(
+        stored["task_edited_checkout_times"][&task][root]["two.rs"].as_f64(),
+        Some(120.0)
+    );
+    assert_eq!(stored[OVERLAPS][root], json!(["foreign.rs"]));
+    assert!(stored["task_edited_files"].get(&other).is_none());
+    assert_eq!(fixture.variables(SIBLING).await?, json!({}));
+    assert_eq!(
+        *notifications.lock().unwrap(),
+        [
+            (PROJECT, root.to_owned(), "one.rs".to_owned()),
+            (PROJECT, root.to_owned(), "two.rs".to_owned()),
+        ]
+    );
+    let had_edits: bool = fixture
+        .pool
+        .get()
+        .await?
+        .query_one("SELECT had_edits FROM sessions WHERE id = $1", &[&SESSION])
+        .await?
+        .get(0);
+    assert!(had_edits);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mutation_keeps_unbound_legacy_edits_and_skips_shell_overlap_and_landed_paths() -> Result<()>
+{
+    let fixture = Fixture::new().await?;
+    let root = fixture.root();
+    let task = TASK.to_string();
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    fs::write(fixture.worktree.join("legacy.rs"), b"legacy")?;
+    let legacy = legacy_edit(
+        HookEventType::AfterTool,
+        &fixture.worktree,
+        "missing-binding",
+        "legacy.rs",
+    );
+    owner
+        .record_file_mutation(fixture.scope(), &legacy, false)
+        .await?;
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(
+        stored["session_unclaimed_edits"][root]["legacy.rs"]["edited_at"].as_f64(),
+        Some(120.0),
+        "a successful edit without tool-start proof remains session-owned"
+    );
+    assert_eq!(
+        stored["session_unclaimed_edits"][root]["legacy.rs"]["digest"],
+        json!(gobby_sessions::git_blob_sha1(b"legacy"))
+    );
+    assert!(stored.get("task_edited_files").is_none());
+
+    let no_paths = event(
+        HookEventType::AfterTool,
+        &fixture.worktree,
+        Some("empty"),
+        json!({"tool_name": "Edit", "canonical_structured_mutation": true, "canonical_file_paths": []}),
+    );
+    owner
+        .record_file_mutation(fixture.scope(), &no_paths, true)
+        .await?;
+    assert_eq!(fixture.variables(SESSION).await?, stored);
+
+    fs::write(fixture.worktree.join("landed.rs"), b"landed")?;
+    git(&fixture.worktree, &["add", "landed.rs"])?;
+    git(&fixture.worktree, &["commit", "-m", "landed after event"])?;
+    fs::write(fixture.worktree.join("ours.rs"), b"ours")?;
+    fixture.seed(SESSION, &json!({
+        "claimed_tasks": {(&task): true},
+        "task_tool_bindings": {"codex:shell": {"started_at": 100, "task_id": task, "checkout_tasks": {(root): task}}},
+        (OVERLAPS): {(root): ["overlap.rs"]}
+    })).await?;
+    let shell = event(
+        HookEventType::AfterTool,
+        &fixture.worktree,
+        Some("shell"),
+        json!({
+            "tool_name": "Bash", "canonical_file_paths": ["overlap.rs", "landed.rs", "ours.rs"],
+        }),
+    );
+    owner
+        .record_file_mutation(fixture.scope(), &shell, true)
+        .await?;
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(stored["task_edited_files"][&task], json!(["ours.rs"]));
+    assert_eq!(stored[OVERLAPS][root], json!(["overlap.rs"]));
+    Ok(())
+}
