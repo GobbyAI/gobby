@@ -364,6 +364,9 @@ mod node_agents;
 #[path = "node_checkouts.rs"]
 mod node_checkouts;
 
+#[path = "node_code_index_warning.rs"]
+mod node_code_index_warning;
+
 #[path = "node_command_corpus.rs"]
 mod node_command_corpus;
 
