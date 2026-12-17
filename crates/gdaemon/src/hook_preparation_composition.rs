@@ -166,6 +166,7 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
                 Box::pin(self.sessions.record_machine_ingress(event, scope))
             }
             PreparationEffect::BackfillTerminal
+            | PreparationEffect::RecoverCompact
             | PreparationEffect::ReviveExpired
             | PreparationEffect::EnrichTaskContext => {
                 self.sessions.effect(event, scope, session, effect)
@@ -220,6 +221,8 @@ pub(crate) use tests::test_processor;
 
 #[cfg(test)]
 mod activity_machine_tests;
+#[cfg(test)]
+mod compact_recovery_tests;
 
 #[cfg(test)]
 mod native_bindings_tests;

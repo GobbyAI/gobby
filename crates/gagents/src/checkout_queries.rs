@@ -19,7 +19,7 @@ use gobby_core::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::deletion::Kind;
+use crate::{checkout_gate::Principal, deletion::Kind};
 
 pub(crate) const WORKTREES: &str = "/api/source-control/worktrees";
 pub(crate) const WORKTREE_STATS: &str = "/api/source-control/worktrees/stats";
@@ -84,7 +84,7 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn new(ctx: &'a FamilyContext, caller: &Caller) -> Result<Self, DomainError> {
+    fn new(ctx: &'a FamilyContext, principal: &Principal) -> Result<Self, DomainError> {
         let unavailable = || {
             DomainError::new(
                 DomainErrorClass::Unavailable,
@@ -96,7 +96,23 @@ impl<'a> Reader<'a> {
             .ok()
             .and_then(|id| id.parse().ok())
             .ok_or_else(unavailable)?;
-        let (owner, confined_project) = match caller {
+        let (owner, confined_project) = match principal {
+            Principal::Owner(user) => (Some(*user), None),
+            Principal::Unbound => (None, None),
+            Principal::Route(caller) => Self::route(caller)?,
+        };
+        Ok(Self {
+            pool,
+            home: ctx.home(),
+            local,
+            owner,
+            confined_project,
+        })
+    }
+
+    /// A route caller's user and confining project.
+    fn route(caller: &Caller) -> Result<(Option<Uuid>, Option<Uuid>), DomainError> {
+        Ok(match caller {
             Caller::ApiKey { user_id, .. } | Caller::Browser { user_id } => (
                 Some(
                     user_id
@@ -121,13 +137,6 @@ impl<'a> Reader<'a> {
             ),
             Caller::BreakGlass => (None, None),
             _ => return Err(machine_refused("machine_not_owned")),
-        };
-        Ok(Self {
-            pool,
-            home: ctx.home(),
-            local,
-            owner,
-            confined_project,
         })
     }
 
@@ -429,7 +438,7 @@ pub(crate) async fn http(
             _ => {}
         }
     }
-    let reader = Reader::new(ctx, caller)?;
+    let reader = Reader::new(ctx, &Principal::Route(caller.clone()))?;
     let explicit_project = optional_uuid(project.as_deref().filter(|id| !id.is_empty()))?;
     let project = reader.project(explicit_project)?;
     if path == WORKTREE_STATS {
@@ -476,7 +485,7 @@ pub(crate) async fn http(
 pub(crate) async fn mcp(
     ctx: &FamilyContext,
     project: Uuid,
-    caller: &Caller,
+    caller: &Principal,
     server: &str,
     tool: &str,
     arguments: &Value,
@@ -498,7 +507,7 @@ pub(crate) async fn mcp(
 async fn mcp_read(
     ctx: &FamilyContext,
     project: Uuid,
-    caller: &Caller,
+    caller: &Principal,
     (kind, read): (Kind, Read),
     (server, tool): (&str, &str),
     arguments: &Value,

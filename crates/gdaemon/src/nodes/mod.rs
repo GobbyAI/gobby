@@ -2,6 +2,7 @@
 pub mod admission_api;
 pub mod agents;
 pub mod channel;
+pub mod detection_manifests;
 pub mod hooks;
 pub mod hub_ingress;
 pub mod internal_api;
