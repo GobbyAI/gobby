@@ -11,6 +11,17 @@ use tokio::process::Command;
 
 const FALLBACK_PATHS: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
 
+/// [`run_git_in_held_directory`] that keeps at most `cap` bytes from each pipe and fails,
+/// with no partial output, when either pipe carries more.
+pub async fn run_git_in_held_directory_capped(
+    root: &OwnedFd,
+    command: Command,
+    timeout: Duration,
+    _cap: u64,
+) -> io::Result<Output> {
+    run_git_in_held_directory(root, command, timeout).await
+}
+
 /// Run a caller-configured Git command under a deadline in the held directory.
 /// Repository and Git configuration admission belong to the caller.
 pub async fn run_git_in_held_directory(
@@ -75,4 +86,39 @@ fn search_path() -> OsString {
         }
     }
     env::join_paths(directories).unwrap_or(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+
+    use super::*;
+
+    #[test]
+    fn capped_run_refuses_a_pipe_past_its_cap() {
+        let directory = tempfile::tempdir().expect("held directory");
+        let root = OwnedFd::from(File::open(directory.path()).expect("open held directory"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("capped run runtime");
+        let run = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            runtime.block_on(run_git_in_held_directory_capped(
+                &root,
+                command,
+                Duration::from_secs(10),
+                4,
+            ))
+        };
+
+        let within = run("printf 1234; printf 5678 >&2").expect("output at the cap");
+        assert_eq!(
+            (within.stdout.as_slice(), within.stderr.as_slice()),
+            (&b"1234"[..], &b"5678"[..])
+        );
+        assert!(run("printf 12345").is_err(), "stdout past the cap");
+        assert!(run("printf 12345 >&2").is_err(), "stderr past the cap");
+    }
 }

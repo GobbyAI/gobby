@@ -215,27 +215,7 @@ fn undecodable_history_proves_nothing_for_a_recorded_commit() {
     init(&shared, "--object-format=sha1");
     let recorded = commit(&shared, "Recorded");
     // `git commit` would re-encode the byte, so the object is written raw.
-    let tree = git(&shared, &["rev-parse", "HEAD^{tree}"]);
-    let mut object = format!(
-        "tree {tree}\nparent {recorded}\n\
-         author Fixture <fixture@example.invalid> 1700000000 +0000\n\
-         committer Fixture <fixture@example.invalid> 1700000000 +0000\n\n"
-    )
-    .into_bytes();
-    object.extend_from_slice(b"[sample-#7] feat: \xff\n");
-    let object_path = root.join("object");
-    std::fs::write(&object_path, object).expect("commit object bytes");
-    let undecodable = git(
-        &shared,
-        &[
-            "hash-object",
-            "-t",
-            "commit",
-            "-w",
-            object_path.to_str().expect("fixture path"),
-        ],
-    );
-    git(&shared, &["update-ref", "HEAD", &undecodable]);
+    raw_commit(&root, &shared, &recorded, b"[sample-#7] feat: \xff\n");
 
     assert!(
         prove_marked(&shared, &shared, &[&recorded], Some(8)),
@@ -245,6 +225,57 @@ fn undecodable_history_proves_nothing_for_a_recorded_commit() {
         !prove_marked(&shared, &shared, &[&recorded], Some(7)),
         "undecodable marked subject"
     );
+}
+
+#[test]
+fn oversized_history_proves_nothing_for_a_recorded_commit() {
+    let temp = tempfile::tempdir().expect("temporary checkout parent");
+    let root = temp
+        .path()
+        .canonicalize()
+        .expect("canonical temporary path");
+    let shared = root.join("shared");
+    init(&shared, "--object-format=sha1");
+    let recorded = commit(&shared, "Recorded");
+    // One marked subject longer than the 16 MiB history read cap.
+    let mut message = b"[sample-#7] feat: ".to_vec();
+    message.resize(16 * 1024 * 1024 + 1, b'x');
+    message.push(b'\n');
+    raw_commit(&root, &shared, &recorded, &message);
+
+    assert!(
+        prove_marked(&shared, &shared, &[&recorded], Some(8)),
+        "history without the oversized subject"
+    );
+    assert!(
+        !prove_marked(&shared, &shared, &[&recorded], Some(7)),
+        "oversized marked subject"
+    );
+}
+
+/// Write a commit object with these exact message bytes on top of `parent` and move HEAD to it.
+fn raw_commit(root: &Path, checkout: &Path, parent: &str, message: &[u8]) {
+    let tree = git(checkout, &["rev-parse", "HEAD^{tree}"]);
+    let mut object = format!(
+        "tree {tree}\nparent {parent}\n\
+         author Fixture <fixture@example.invalid> 1700000000 +0000\n\
+         committer Fixture <fixture@example.invalid> 1700000000 +0000\n\n"
+    )
+    .into_bytes();
+    object.extend_from_slice(message);
+    let object_path = root.join("object");
+    std::fs::write(&object_path, object).expect("commit object bytes");
+    let oid = git(
+        checkout,
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            object_path.to_str().expect("fixture path"),
+        ],
+    );
+    git(checkout, &["update-ref", "HEAD", &oid]);
 }
 
 fn prove_marked(shared: &Path, validated: &Path, commits: &[&str], task_seq: Option<i64>) -> bool {
