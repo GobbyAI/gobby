@@ -168,7 +168,7 @@ fn string_literal(source: &str) -> Option<String> {
     Some(literal)
 }
 
-fn python_repr(value: &Value) -> String {
+pub(crate) fn python_repr(value: &Value) -> String {
     match value {
         Value::Null => "None".to_owned(),
         Value::Bool(true) => "True".to_owned(),
@@ -208,17 +208,38 @@ fn python_quote(value: &str) -> String {
             '\n' => quoted.push_str("\\n"),
             '\r' => quoted.push_str("\\r"),
             '\t' => quoted.push_str("\\t"),
-            ch if ch.is_control() || (ch.is_whitespace() && ch != ' ') => {
+            ch if !python_printable(ch) => {
                 let code = u32::from(ch);
-                if code <= 0xff {
-                    let _ = write!(quoted, "\\x{code:02x}");
-                } else {
-                    let _ = write!(quoted, "\\u{code:04x}");
-                }
+                let _ = match code {
+                    0..=0xff => write!(quoted, "\\x{code:02x}"),
+                    0x100..=0xffff => write!(quoted, "\\u{code:04x}"),
+                    _ => write!(quoted, "\\U{code:08x}"),
+                };
             }
             ch => quoted.push(ch),
         }
     }
     quoted.push(quote);
     quoted
+}
+
+/// Python's `str.isprintable()` for one character.
+fn python_printable(ch: char) -> bool {
+    if ch.is_ascii() {
+        return !ch.is_control();
+    }
+    // Invisible marks and fillers, such as the emoji variation selector, that
+    // `escape_debug` escapes and Python prints.
+    if matches!(
+        ch,
+        '\u{34f}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180d}'
+            | '\u{180f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}'
+            | '\u{e0100}'..='\u{e01ef}'
+    ) {
+        return true;
+    }
+    // `str::escape_debug` escapes unprintable characters anywhere, and combining
+    // marks, which Python prints, only in first place.
+    let probe = format!("a{ch}");
+    !ch.is_whitespace() && probe.escape_debug().eq(probe.chars())
 }

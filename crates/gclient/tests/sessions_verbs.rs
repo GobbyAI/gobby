@@ -1,9 +1,14 @@
 #[path = "support/cli_golden.rs"]
-mod cli_golden;
+pub(super) mod cli_golden;
+
+use std::collections::BTreeMap;
 
 use super::mock_daemon::MockDaemon;
 use cli_golden::CliGolden;
-use gobby_client::command::{operator::OperatorClient, sessions};
+use gobby_client::command::{
+    operator::{OperatorClient, OperatorOutput},
+    sessions,
+};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -387,4 +392,225 @@ async fn show_escapes_terminal_branch_and_summary_and_keeps_json_values() {
             "Session: {SESSION}\nStatus: completed\nSource: codex\nProject: {PROJECT}\nBranch: feature\\u{{1b}}/résumé\nCreated: {CREATED}\nUpdated: {CREATED}\n\nSummary:\nOne line\nSecond\\u{{85}} line\n"
         )
     );
+}
+
+async fn stats(args: &[&str], daemon: &MockDaemon) -> OperatorOutput {
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let args: Vec<String> = std::iter::once("stats")
+        .chain(args.iter().copied())
+        .map(str::to_owned)
+        .collect();
+    sessions::run(&args, cwd.path(), &client).await
+}
+
+/// The decoded query of every recorded request, all of which must list sessions.
+fn list_queries(daemon: &MockDaemon) -> Vec<BTreeMap<String, String>> {
+    daemon
+        .requests()
+        .iter()
+        .map(|request| {
+            let target = reqwest::Url::parse(&format!("{}{}", daemon.url(), request.target))
+                .expect("recorded request URL");
+            assert_eq!(target.path(), LIST_PATH);
+            target.query_pairs().into_owned().collect()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn stats_seeded_matches_recorded_cli() {
+    let case = golden("cli_v3_sessions_stats_seeded");
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue("GET", PROJECT_PATH, 200, json!({"id": PROJECT}));
+    daemon.enqueue(
+        "GET",
+        LIST_PATH,
+        200,
+        json!({"sessions": [session()], "count": 1, "next_cursor": null}),
+    );
+    replay(&case, &daemon).await;
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].target, PROJECT_PATH);
+    let target = reqwest::Url::parse(&format!("{}{}", daemon.url(), requests[1].target))
+        .expect("recorded request URL");
+    assert_eq!(target.path(), LIST_PATH);
+    assert!(target
+        .query_pairs()
+        .any(|(name, value)| name == "project_id" && value == PROJECT));
+}
+
+#[tokio::test]
+async fn stats_unknown_option_matches_recorded_cli() {
+    let case = golden("cli_v3_sessions_stats_unknown_option");
+    let daemon = MockDaemon::start("operator").await;
+    replay(&case, &daemon).await;
+    assert!(daemon.requests().is_empty(), "usage error sent no request");
+}
+
+#[tokio::test]
+async fn stats_help_names_the_project_option_and_the_group_lists_stats() {
+    let daemon = MockDaemon::start("operator").await;
+    let output = stats(&["--help"], &daemon).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        "Usage: gobby sessions stats [OPTIONS]\n\n  Show session statistics.\n\nOptions:\n  -p, --project TEXT  Filter by project (name or UUID)\n  --help              Show this message and exit.\n"
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let group = sessions::run(&["--help".into()], cwd.path(), &client).await;
+    assert!(
+        group
+            .stdout
+            .contains("\n  stats                Show session statistics.\n"),
+        "{}",
+        group.stdout
+    );
+    assert!(daemon.requests().is_empty(), "help sent no request");
+}
+
+#[tokio::test]
+async fn stats_without_sessions_prints_the_empty_message() {
+    // An empty project reference is no filter, so it is never looked up.
+    for args in [&[][..], &["--project", ""][..]] {
+        let daemon = MockDaemon::start("operator").await;
+        daemon.enqueue(
+            "GET",
+            LIST_PATH,
+            200,
+            json!({"sessions": [], "count": 0, "next_cursor": null}),
+        );
+        let output = stats(args, &daemon).await;
+        assert_eq!(output.exit, 0, "{}", output.stderr);
+        assert_eq!(output.stdout, "No sessions found.\n");
+        let queries = list_queries(&daemon);
+        assert_eq!(queries.len(), 1);
+        assert!(!queries[0].contains_key("project_id"));
+    }
+}
+
+#[tokio::test]
+async fn stats_sorts_counts_and_keeps_unrecognized_names() {
+    let daemon = MockDaemon::start("operator").await;
+    let rows: Vec<Value> = [
+        ("expired", "synthetic-cli"),
+        ("active", "grok"),
+        ("expired", "claude"),
+        ("paused\tlate", "synthetic-cli"),
+    ]
+    .iter()
+    .map(|(status, source)| json!({"status": status, "source": source}))
+    .collect();
+    daemon.enqueue(
+        "GET",
+        LIST_PATH,
+        200,
+        json!({"sessions": rows, "count": 4, "next_cursor": null}),
+    );
+    let output = stats(&[], &daemon).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        "Session Statistics:\n  Total Sessions: 4\n\n  By Status:\n    active: 1\n    expired: 2\n    paused\\tlate: 1\n\n  By Source:\n    claude: 1\n    grok: 1\n    synthetic-cli: 2\n"
+    );
+}
+
+#[tokio::test]
+async fn stats_rejects_unresolved_project_before_listing() {
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue("GET", "/api/projects", 200, json!([]));
+    let output = stats(&["-p", "unknown"], &daemon).await;
+    assert_eq!(output.exit, 1);
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, "Project not found: unknown\n");
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].target, "/api/projects");
+}
+
+/// The project and usage errors that stats shares with list escape caller text.
+#[tokio::test]
+async fn list_escapes_caller_text_in_errors() {
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue("GET", "/api/projects", 200, json!([]));
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let args = ["list", "-p", "bad\nname"].map(str::to_owned);
+    let output = sessions::run(&args, cwd.path(), &client).await;
+    assert_eq!(output.exit, 1);
+    assert_eq!(output.stderr, "Project not found: bad\\nname\n");
+
+    let args = ["list", "--bad\u{1b}[2J"].map(str::to_owned);
+    let output = sessions::run(&args, cwd.path(), &client).await;
+    assert_eq!(output.exit, 2);
+    assert!(!output.stderr.contains('\u{1b}'), "{}", output.stderr);
+    assert!(
+        output
+            .stderr
+            .ends_with("Error: No such option '--bad\\u{1b}[2J'.\n"),
+        "{}",
+        output.stderr
+    );
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1, "only the project lookup was sent");
+}
+
+#[tokio::test]
+async fn stats_stops_at_ten_thousand_sessions() {
+    let daemon = MockDaemon::start("operator").await;
+    // Every page, the tenth included, offers a next page; an eleventh must stay unread.
+    for page in 0..11 {
+        let mut rows = vec![json!({"status": "expired", "source": "claude"}); 1000];
+        if page == 9 {
+            rows[999] = json!({"status": "active", "source": "grok"});
+        }
+        daemon.enqueue(
+            "GET",
+            LIST_PATH,
+            200,
+            json!({"sessions": rows, "count": 1000, "next_cursor": {
+                "updated_at": CREATED, "id": format!("cursor-{page}")
+            }}),
+        );
+    }
+    let output = stats(&[], &daemon).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        "Session Statistics:\n  Total Sessions: 10000\n\n  By Status:\n    active: 1\n    expired: 9999\n\n  By Source:\n    claude: 9999\n    grok: 1\n"
+    );
+    let cursors: Vec<_> = list_queries(&daemon)
+        .iter_mut()
+        .map(|query| query.remove("cursor_id"))
+        .collect();
+    let expected: Vec<_> = std::iter::once(None)
+        .chain((0..9).map(|page| Some(format!("cursor-{page}"))))
+        .collect();
+    assert_eq!(cursors, expected);
+}
+
+/// Click reports an option missing its value with the error line alone, without usage.
+#[tokio::test]
+async fn option_missing_its_value_prints_only_the_error_line() {
+    let daemon = MockDaemon::start("operator").await;
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    for (args, flag) in [
+        (vec!["list", "-p"], "-p"),
+        (vec!["list", "--json", "--limit"], "--limit"),
+        (vec!["stats", "--project"], "--project"),
+    ] {
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let output = sessions::run(&args, cwd.path(), &client).await;
+        assert_eq!(output.exit, 2, "{args:?}");
+        assert_eq!(output.stdout, "", "{args:?}");
+        assert_eq!(
+            output.stderr,
+            format!("Error: Option '{flag}' requires an argument.\n"),
+            "{args:?}"
+        );
+    }
+    assert!(daemon.requests().is_empty(), "usage errors sent no request");
 }

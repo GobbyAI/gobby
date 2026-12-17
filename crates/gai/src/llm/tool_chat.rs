@@ -6,3 +6,4 @@ pub mod dispatch;
 pub mod droid;
 pub mod grok;
 pub mod mcp_server;
+pub mod native;
