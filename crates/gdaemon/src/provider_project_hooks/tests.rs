@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 use super::{InstallError, InstallPaths, install_project_hooks};
@@ -10,7 +11,7 @@ use super::{InstallError, InstallPaths, install_project_hooks};
 type TestResult = Result<(), Box<dyn Error>>;
 
 struct Fixture {
-    workspace: TempDir,
+    _workspace: TempDir,
     project: PathBuf,
     assets: PathBuf,
     home: PathBuf,
@@ -34,7 +35,7 @@ impl Fixture {
         fs::write(assets.join("claude/commands/example.md"), "Example command")?;
         fs::write(&router, "---\nname: router\n---\nRouter text\n")?;
         Ok(Self {
-            workspace,
+            _workspace: workspace,
             project,
             assets,
             home,
@@ -43,14 +44,24 @@ impl Fixture {
     }
 
     fn install(&self, provider: &str) -> Result<Vec<PathBuf>, InstallError> {
+        self.install_with_router_history(provider, &[], &[])
+    }
+
+    fn install_with_router_history(
+        &self,
+        provider: &str,
+        router_history: &[[u8; 32]],
+        retired_router_names: &[&str],
+    ) -> Result<Vec<PathBuf>, InstallError> {
         install_project_hooks(
             &self.project,
             provider,
             &InstallPaths {
                 assets_root: &self.assets,
                 bin_dir: &self.home.join("bin"),
-                hooks_dir: &self.home.join("hooks"),
                 router_skill: Some(&self.router),
+                router_history,
+                retired_router_names,
             },
         )
     }
@@ -120,13 +131,16 @@ fn check_project_hooks_merge(provider: &str, relative: &str) -> Result<Value, Bo
     let encoded = hooks.to_string();
     assert!(!encoded.contains("--gobby-owned stale"));
     assert!(encoded.contains("--gobby-owned"));
-    assert!(encoded.contains("provider home/bin/ghook"));
+    let ghook = super::binary_path(&fixture.home.join("bin"), "ghook");
+    let ghook = serde_json::to_string(ghook.to_str().unwrap())?;
+    assert!(encoded.contains(ghook.trim_matches('"')));
 
     fixture
         .install(provider)
         .expect("repeated project hook install");
     assert_eq!(read_json(&path)?, settings, "{provider}");
     assert_eq!(fs::read_dir(&fixture.home)?.count(), 2);
+    assert_eq!(fs::read_dir(fixture.home.join("bin"))?.count(), 0);
     assert_eq!(fs::read_dir(fixture.home.join("hooks"))?.count(), 0);
     Ok(settings)
 }
@@ -137,18 +151,17 @@ fn claude_project_install_writes_support_files_and_preserves_memory_choice() -> 
     let path = fixture.project.join(".claude/settings.json");
     write_json(
         &path,
-        &json!({"statusLine": {"type": "command", "command": "echo tokens"}}),
+        &json!({"statusLine": {"type": "command", "command": "echo 'tokens'"}}),
     )?;
 
     let written = fixture.install("claude").expect("Claude project install");
     let settings = read_json(&path)?;
     assert_eq!(settings["autoMemoryEnabled"], false);
-    assert!(
-        settings["statusLine"]["command"]
-            .as_str()
-            .unwrap()
-            .contains("echo tokens")
-    );
+    let downstream = settings["statusLine"]["command"]
+        .as_str()
+        .and_then(|value| value.strip_prefix(super::DOWNSTREAM))
+        .and_then(super::read_shell_word);
+    assert_eq!(downstream.as_deref(), Some("echo 'tokens'"));
     let provenance = fixture.project.join(".claude/.gobby-auto-memory.json");
     assert!(written.contains(&provenance));
     assert_eq!(
@@ -163,6 +176,13 @@ fn claude_project_install_writes_support_files_and_preserves_memory_choice() -> 
     assert_eq!(
         fs::read_to_string(fixture.project.join(".gobby/docs/example.md"))?,
         "Example docs"
+    );
+    fixture.install("claude")?;
+    assert_eq!(read_json(&path)?, settings);
+    assert!(
+        written
+            .iter()
+            .any(|file| file.extension().is_some_and(|value| value == "backup"))
     );
 
     let user_fixture = Fixture::new()?;
@@ -194,7 +214,9 @@ fn droid_project_install_merges_local_mcp_and_copies_router_skill() -> TestResul
     assert_eq!(managed["type"], "stdio");
     assert_eq!(
         managed["command"],
-        fixture.home.join("bin/gmcp").to_str().unwrap()
+        super::binary_path(&fixture.home.join("bin"), "gmcp")
+            .to_str()
+            .unwrap()
     );
     assert!(
         fixture
@@ -246,7 +268,7 @@ fn project_install_reports_unsupported_provider_without_writes() -> TestResult {
 #[test]
 fn project_install_does_not_write_through_external_directory_symlink() -> TestResult {
     let fixture = Fixture::new()?;
-    let external = fixture.workspace.path().join("external");
+    let external = fixture.project.with_file_name("external");
     fs::create_dir(&external)?;
     std::os::unix::fs::symlink(&external, fixture.project.join(".codex"))?;
     assert!(matches!(
@@ -254,6 +276,29 @@ fn project_install_does_not_write_through_external_directory_symlink() -> TestRe
         Err(InstallError::Failed(_))
     ));
     assert_eq!(fs::read_dir(external)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn claude_router_preserves_custom_assets_and_retires_verified_carriers() -> TestResult {
+    let fixture = Fixture::new()?;
+    let commands = fixture.project.join(".claude/commands");
+    fs::create_dir_all(&commands)?;
+    let router = commands.join("router.md");
+    let retired = commands.join("retired.md");
+    let old_carrier = b"old bundled carrier";
+    let known = [Sha256::digest(old_carrier).into()];
+    fs::write(&router, "custom router")?;
+    fs::write(&retired, old_carrier)?;
+
+    fixture.install_with_router_history("claude", &known, &["retired"])?;
+    assert_eq!(fs::read(&router)?, b"custom router");
+    assert_eq!(fs::read(&retired)?, old_carrier);
+
+    fs::write(&router, old_carrier)?;
+    fixture.install_with_router_history("claude", &known, &["retired"])?;
+    assert_eq!(fs::read(&router)?, fs::read(&fixture.router)?);
+    assert!(!retired.exists());
     Ok(())
 }
 
