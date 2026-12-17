@@ -1,5 +1,7 @@
 //! Dormant HTTP surface for pipeline definitions.
 
+mod definition_actions;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -28,6 +30,7 @@ use crate::store::{
     CreateDefinition, DefinitionPatch, DefinitionSource, ListDefinitions, PipelineDefinitionRow,
     PipelineStore,
 };
+use definition_actions::{Action, Templates};
 
 const DEFINITIONS: &str = "/api/pipelines/definitions";
 const UNDER_DEFINITIONS: &str = "/api/pipelines/definitions/{*rest}";
@@ -40,34 +43,40 @@ pub type DefinitionObserver = Arc<dyn Fn(&'static str, Uuid) + Send + Sync>;
 pub struct PipelineDefinitions {
     store: Arc<PipelineStore>,
     observer: DefinitionObserver,
+    templates: Arc<Templates>,
 }
 
 impl PipelineDefinitions {
     /// Construct the dormant family.
     pub fn new(store: Arc<PipelineStore>, observer: DefinitionObserver) -> Self {
-        Self { store, observer }
+        Self {
+            store,
+            observer,
+            templates: Arc::default(),
+        }
     }
 
     /// Supply the bundled template bodies keyed by their declared names.
-    pub fn with_templates(self, _templates: impl IntoIterator<Item = (String, Value)>) -> Self {
+    pub fn with_templates(mut self, templates: impl IntoIterator<Item = (String, Value)>) -> Self {
+        self.templates = Arc::new(templates.into_iter().collect());
         self
     }
 
     async fn answer(&self, request: Request<Body>) -> Response<Body> {
         match self.execute(request).await {
-            Ok(value) => respond(StatusCode::OK, &value),
+            Ok(response) => response,
             Err(error) => error.into_response(),
         }
     }
 
-    async fn execute(&self, request: Request<Body>) -> Result<Value, Error> {
+    async fn execute(&self, request: Request<Body>) -> Result<Response<Body>, Error> {
         let (parts, body) = request.into_parts();
         let route = route(&parts.method, parts.uri.path())
             .ok_or_else(|| Error::detail(StatusCode::NOT_FOUND, "Not Found"))?;
         let confined = admit(&parts)?;
-        match route {
+        let value = match route {
             Route::List => self.list(&parts).await,
-            Route::Get(id) => self.get(&parts, id, confined).await,
+            Route::Get(id) => self.get(&parts, id, confined).await.map(definition),
             Route::Create => {
                 let fields = Fields::read(Request::from_parts(parts, body)).await?;
                 let row = self.store.create(fields.create()?).await.map_err(|err| {
@@ -128,11 +137,11 @@ impl PipelineDefinitions {
                 (self.observer)("pipeline_updated", id);
                 Ok(definition(row))
             }
-            Route::Action => Err(Error::detail(
-                StatusCode::NOT_IMPLEMENTED,
-                "Not Implemented",
-            )),
-        }
+            Route::Action(action) => {
+                return self.execute_action(action, parts, body, confined).await;
+            }
+        }?;
+        Ok(respond(StatusCode::OK, &value))
     }
 
     async fn list(&self, parts: &Parts) -> Result<Value, Error> {
@@ -169,16 +178,23 @@ impl PipelineDefinitions {
         let definitions: Vec<_> = rows
             .into_iter()
             .map(|row| {
-                let mut value = row_json(row.into_inner());
-                value["has_template_update"] = json!(false);
+                let row = row.into_inner();
+                let drift = self.templates.has_drift(&row);
+                let mut value = row_json(row);
+                value["has_template_update"] = json!(drift);
                 value
             })
             .collect();
         Ok(json!({"status": "success", "count": definitions.len(), "definitions": definitions}))
     }
 
-    async fn get(&self, parts: &Parts, raw_id: &str, confined: bool) -> Result<Value, Error> {
-        let row = if confined {
+    async fn get(
+        &self,
+        parts: &Parts,
+        raw_id: &str,
+        confined: bool,
+    ) -> Result<PipelineDefinitionRow, Error> {
+        if confined {
             scoped_get(parts, || async {
                 let id = Uuid::parse_str(raw_id).ok();
                 match id {
@@ -191,15 +207,14 @@ impl PipelineDefinitions {
                 }
             })
             .await
-            .map_err(Error::Admission)?
-            .into_inner()
+            .map(|row| row.into_inner())
+            .map_err(Error::Admission)
         } else {
             self.store
                 .get(definition_id(raw_id)?, false)
                 .await
-                .map_err(|err| Error::lookup(&err))?
-        };
-        Ok(definition(row))
+                .map_err(|err| Error::lookup(&err))
+        }
     }
 }
 
@@ -249,9 +264,10 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for PipelineDefinitions {
 impl BrowserScope for PipelineDefinitions {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
         route(method, path).map(|route| match route {
-            Route::List | Route::Get(_) => ObjectScope::Object {
+            Route::List | Route::Get(_) | Route::Action(Action::Export) => ObjectScope::Object {
                 kind: "pipeline_definition",
             },
+            Route::Action(Action::Templates) => ObjectScope::ProjectSelector,
             _ => ObjectScope::Refuse,
         })
     }
@@ -265,7 +281,7 @@ enum Route<'a> {
     Toggle(&'a str),
     Delete(&'a str),
     Restore(&'a str),
-    Action,
+    Action(Action),
 }
 
 fn route<'a>(method: &Method, path: &'a str) -> Option<Route<'a>> {
@@ -277,26 +293,28 @@ fn route<'a>(method: &Method, path: &'a str) -> Option<Route<'a>> {
             _ => None,
         };
     }
-    let rest = rest.strip_prefix('/')?;
-    let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
-    if id.is_empty() || rest.ends_with('/') {
-        return None;
-    }
+    let (id, action) = definition_segments(path)?;
     match (method, action) {
-        (&Method::GET, "") if id == "templates" => Some(Route::Action),
-        (&Method::POST, "") if id == "import" => Some(Route::Action),
-        (&Method::GET, "") if id != "templates" => Some(Route::Get(id)),
+        (&Method::GET, "") if id == "templates" => Some(Route::Action(Action::Templates)),
+        (&Method::POST, "") if id == "import" => Some(Route::Action(Action::Import)),
+        (&Method::GET, "") => Some(Route::Get(id)),
         (&Method::PUT, "") => Some(Route::Update(id)),
         (&Method::DELETE, "") => Some(Route::Delete(id)),
         (&Method::PUT, "toggle") => Some(Route::Toggle(id)),
         (&Method::POST, "restore") => Some(Route::Restore(id)),
-        (&Method::GET, "export")
-        | (
-            &Method::POST,
-            "duplicate" | "move-to-project" | "move-to-global" | "restore-from-template",
-        ) => Some(Route::Action),
+        (&Method::GET, "export") => Some(Route::Action(Action::Export)),
+        (&Method::POST, "duplicate") => Some(Route::Action(Action::Duplicate)),
+        (&Method::POST, "move-to-project") => Some(Route::Action(Action::MoveToProject)),
+        (&Method::POST, "move-to-global") => Some(Route::Action(Action::MoveToGlobal)),
+        (&Method::POST, "restore-from-template") => Some(Route::Action(Action::RestoreTemplate)),
         _ => None,
     }
+}
+
+fn definition_segments(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix(DEFINITIONS)?.strip_prefix('/')?;
+    let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
+    (!id.is_empty() && !rest.ends_with('/')).then_some((id, action))
 }
 
 fn admit(parts: &Parts) -> Result<bool, Error> {
