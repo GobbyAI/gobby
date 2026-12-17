@@ -207,7 +207,9 @@ fn prepare<'a>(
     })
 }
 
-fn variable_description(entry: &Map<String, Value>) -> Result<Option<&str>, &'static str> {
+pub(crate) fn variable_description(
+    entry: &Map<String, Value>,
+) -> Result<Option<&str>, &'static str> {
     match entry.get("description") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(description)) => Ok(Some(description)),

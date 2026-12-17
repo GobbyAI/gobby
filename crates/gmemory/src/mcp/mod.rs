@@ -6,6 +6,7 @@ pub(crate) mod id_resolution;
 pub mod mem2_tools;
 pub(crate) mod read_requests;
 pub(crate) mod reads;
+pub mod review_tools;
 pub(crate) mod scope;
 mod write_requests;
 pub(crate) mod write_tools;

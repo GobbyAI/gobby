@@ -12,12 +12,18 @@ use uuid::Uuid;
 
 use super::CommandError;
 
+#[path = "projects.rs"]
+pub mod projects;
 #[path = "tasks.rs"]
 pub mod tasks;
 
 #[cfg(test)]
 #[path = "../../tests/support/cli_golden.rs"]
 pub(crate) mod cli_golden;
+
+#[cfg(test)]
+#[path = "../../tests/projects_verb.rs"]
+mod projects_tests;
 
 #[cfg(test)]
 #[path = "../../tests/tasks_verb.rs"]

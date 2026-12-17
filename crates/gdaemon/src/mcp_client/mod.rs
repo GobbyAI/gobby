@@ -9,6 +9,7 @@ mod stdio;
 pub mod wire;
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -40,6 +41,13 @@ pub struct PoolConfig {
     pub tombstone_ttl: Duration,
     /// The most tombstones kept; the oldest is evicted first.
     pub tombstone_cap: usize,
+    /// The executable hosting the private child watchdog (`<host> --child-watchdog <endpoint>`).
+    /// Every stdio server runs under it, so the server's tree is reaped when this process dies.
+    pub watchdog_host: PathBuf,
+    /// The owner-only file every stdio server's stderr is appended to on Unix. The launch checks
+    /// the file and its directory, which it makes private. The caller must have admitted every
+    /// directory above that one as trusted: the default's is the Gobby home.
+    pub server_log: PathBuf,
 }
 
 impl Default for PoolConfig {
@@ -55,7 +63,22 @@ impl Default for PoolConfig {
             idle_timeout: Duration::from_secs(300),
             tombstone_ttl: Duration::from_secs(600),
             tombstone_cap: 4096,
+            watchdog_host: running_executable(),
+            server_log: gobby_core::gobby_home()
+                .map(|home| home.join("logs").join("mcp-servers.log"))
+                .unwrap_or_default(),
         }
+    }
+}
+
+/// This process's executable. On Linux it is `/proc/self/exe`, which still runs the live binary
+/// after a new-inode promote leaves `current_exe()` naming a deleted path. An unresolved path
+/// stays empty, so every stdio connect fails rather than running a server unsupervised.
+fn running_executable() -> PathBuf {
+    if cfg!(target_os = "linux") {
+        PathBuf::from("/proc/self/exe")
+    } else {
+        std::env::current_exe().unwrap_or_default()
     }
 }
 
@@ -556,7 +579,7 @@ impl Pool {
                 return Err(expired());
             }
             let launched = tokio::select! {
-                launched = stdio::launch(spec) => Some(launched),
+                launched = stdio::launch(spec, &self.config) => Some(launched),
                 () = signal.fired() => return Err(cancelled()),
                 () = sleep_until(connect_deadline) => None,
             };
