@@ -643,8 +643,8 @@ pub(crate) async fn reopen_claimed(
             let Some(row) = tx
                 .query_opt(
                     "SELECT claimed_by_session_id, seq_num FROM tasks
-                     WHERE id = $1 AND project_id = $2 FOR UPDATE",
-                    &[&reopen.task_id, &reopen.project_id],
+                     WHERE id = $1 FOR UPDATE",
+                    &[&reopen.task_id],
                 )
                 .await?
             else {

@@ -186,6 +186,17 @@ pub trait PassRunner: Send {
         Box::pin(async { Ok(()) })
     }
 
+    /// The gates of the before-tool retry-limit lane ([`PassMode::RetryLimit`]). None by default.
+    fn retry_limit<'a>(
+        &'a mut self,
+        _triggers: &'a [RuleTriggerEvent],
+        _data: &'a Map<String, Value>,
+        _variables: &'a Map<String, Value>,
+        _facts: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<Vec<BlockGate>, DriverError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     fn evaluate<'a>(
         &'a mut self,
         triggers: &'a [RuleTriggerEvent],
@@ -789,6 +800,19 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         mode: PassMode,
     ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
         Box::pin(self.run_pass(triggers, data, variables, facts, mode))
+    }
+
+    fn retry_limit<'a>(
+        &'a mut self,
+        triggers: &'a [RuleTriggerEvent],
+        data: &'a Map<String, Value>,
+        variables: &'a Map<String, Value>,
+        facts: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<Vec<BlockGate>, DriverError>> {
+        Box::pin(async move {
+            let lane = self.run_pass(triggers, data, variables, facts, PassMode::RetryLimit);
+            Ok(lane.await?.gates)
+        })
     }
 }
 

@@ -42,7 +42,7 @@ use super::facts::stop_wait::{StopWaitFacts, stop_wait_facts};
 use super::mcp_injection_cache::injected;
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use super::observers::{ObservationKind, ObserverResult, Observers};
-use super::pass::{CheckoutHelpers, DeferredProxyHook, Outcome};
+use super::pass::{CheckoutHelpers, DeferredProxyHook, GATE_HEADER, Outcome};
 use super::tool_class::ToolClassPolicy;
 pub use current_step::HubActiveStepRead;
 pub(super) use current_step::read_error;
@@ -345,6 +345,41 @@ impl NativeLifecycle {
             mcp_calls.extend(recovery::turn_start(&mut state));
         }
 
+        // core.py:697-702.
+        let mut facts = eval_context::facts(&context);
+        facts.extend(ownership);
+        facts.extend(review);
+        // core.py:296-304, blocked_tool_recovery.py:269-294: the retry_limit rules run alone,
+        // block effects only, ahead of enforcement. Their block is not an original block, so the
+        // recorded one stays (evaluation.py:385); the refused write settles its mark (493).
+        if before_tool {
+            let gates = pass
+                .retry_limit(&rule_events, &data, &state.vars, &facts)
+                .await?;
+            if !gates.is_empty() {
+                if armed {
+                    recovery::clear_edit_write(&mut state);
+                }
+                let tool_name = match recovery::tool_identity(&data) {
+                    name if name.is_empty() => "-".to_owned(),
+                    name => name,
+                };
+                let (response, result) = response::assemble(
+                    HookResponse::default(),
+                    Outcome::ZeroMatch,
+                    Assembly {
+                        decision: recovery::Override::None,
+                        gates: &gates,
+                        turn_end_event: false,
+                        state: &mut state,
+                        tool_name: &tool_name,
+                        mcp_calls,
+                    },
+                );
+                return Ok(outcome(response, state, result));
+            }
+        }
+
         // core.py:539-602: agent enforcement carries the base-merge admission; step follows.
         if before_tool {
             let input = EnforcementInput::new(&context, &data, &state.vars);
@@ -380,10 +415,6 @@ impl NativeLifecycle {
             recovery::after_tool(&mut state, &data, &event.metadata);
         }
 
-        // core.py:697-702.
-        let mut facts = eval_context::facts(&context);
-        facts.extend(ownership);
-        facts.extend(review);
         let target =
             eval_context::project_target_task(&context, pass, &data, &state.vars, None).await?;
         target.write_facts(&mut facts);
@@ -438,11 +469,12 @@ impl NativeLifecycle {
                 .await?
             {
                 Recheck::Unchanged => {}
-                Recheck::ProxyBlocked(denial) => {
+                Recheck::ProxyBlocked(mut denial) => {
                     // No gate made the block, so its row takes the proxy stage's name.
                     pass.refused(PROXY_STAGE, &data, &state.vars);
-                    let reason = denial.reason.as_deref().unwrap_or_default();
-                    recovery::remember_block(&mut state, &data, Some(PROXY_STAGE), reason, &[]);
+                    let reason = proxy_reason(denial.reason.as_deref());
+                    recovery::remember_block(&mut state, &data, Some(PROXY_STAGE), &reason, &[]);
+                    denial.reason = Some(reason);
                     return Ok(outcome(*denial, state, Outcome::Block));
                 }
                 Recheck::EnforcementBlocked(denial) => {
@@ -555,6 +587,22 @@ fn refuse(
         &[],
     );
     outcome(denial.into_response(), state, Outcome::Block)
+}
+
+/// `ensure_block_reason` (blocked_tool_recovery.py:146-170) for the proxy-hook block
+/// (core.py:722-729): the reason stripped as Python's `str.strip` does, which also strips
+/// U+001C..U+001F, or the stage's fallback when nothing is left (evaluation.py:315-323).
+fn proxy_reason(reason: Option<&str>) -> String {
+    let cleaned = reason
+        .unwrap_or_default()
+        .trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c));
+    if !cleaned.is_empty() {
+        return cleaned.to_owned();
+    }
+    tracing::warn!("proxy-hook block response omitted its reason; using the stage fallback");
+    format!(
+        "{GATE_HEADER}[{PROXY_STAGE}]\nGobby blocked this event without providing a reason. This is a bug."
+    )
 }
 
 fn outcome(response: HookResponse, mut state: State, outcome: Outcome) -> DriverOutcome {

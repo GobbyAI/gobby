@@ -44,6 +44,15 @@ pub async fn is_ancestor(
     }
 }
 
+/// Python's `nearest_live_parent_ids`: `nearest_live_parents` across every project,
+/// in the caller's transaction.
+pub async fn nearest_live_parent_ids(
+    tx: &Transaction<'_>,
+    parents: Vec<Uuid>,
+) -> Result<HashMap<Uuid, Option<Uuid>>, TransactionError> {
+    nearest_live_parents(tx, parents, ProjectScope::Unconfined).await
+}
+
 /// A session as the ancestry walk reads it. A missing row is the default: live, with
 /// no project.
 #[derive(Clone, Copy, Default)]
