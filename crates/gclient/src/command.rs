@@ -3,6 +3,7 @@
 mod help;
 pub mod operator;
 mod refs;
+pub mod rules;
 mod verbs;
 
 use std::collections::{BTreeMap, BTreeSet};
