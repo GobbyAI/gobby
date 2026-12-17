@@ -1,0 +1,891 @@
+{
+  "completed": {
+    "durable_subscribers": [
+      "45210000-0000-4000-8000-000000000110",
+      "45210000-0000-4000-8000-000000000111"
+    ],
+    "execution": {
+      "continuation_prompt": null,
+      "outputs": {
+        "result": "synthetic result"
+      },
+      "session_id": "45210000-0000-4000-8000-000000000111",
+      "status": "completed"
+    },
+    "other_wakes": [],
+    "registry": {
+      "continuation_prompt": null,
+      "registered": true,
+      "result": {
+        "outputs": {
+          "result": "synthetic result"
+        },
+        "pipeline_name": "synthetic-completion-delivery",
+        "status": "completed"
+      },
+      "subscribers": [
+        "45210000-0000-4000-8000-000000000110",
+        "45210000-0000-4000-8000-000000000111"
+      ]
+    },
+    "steps": [
+      {
+        "error": null,
+        "output": {
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "synthetic result"
+        },
+        "status": "completed",
+        "step_id": "produce"
+      }
+    ],
+    "subscribers": {
+      "child": {
+        "messages": [
+          {
+            "content": "Completion available",
+            "delivered_at": null,
+            "from_session": "45210000-0000-4000-8000-000000000111",
+            "id": "<message-2>",
+            "message_type": "completion_notification",
+            "metadata": {
+              "completion_id": "<execution-1>",
+              "completion_message": "",
+              "outputs": {
+                "result": "synthetic result"
+              },
+              "pipeline_name": "synthetic-completion-delivery",
+              "status": "completed"
+            },
+            "priority": "normal",
+            "sent_at": "<timestamp>",
+            "to_session": "45210000-0000-4000-8000-000000000111"
+          }
+        ],
+        "session_id": "45210000-0000-4000-8000-000000000111",
+        "wakes": [
+          {
+            "message": "",
+            "result": {
+              "completion_id": "<execution-1>",
+              "outputs": {
+                "result": "synthetic result"
+              },
+              "pipeline_name": "synthetic-completion-delivery",
+              "status": "completed"
+            },
+            "returned": {
+              "decline_reason": "session_active",
+              "delivered": false,
+              "ism_persisted": true,
+              "method": "next_call_context",
+              "session_id": "45210000-0000-4000-8000-000000000111",
+              "skipped": "session_active"
+            },
+            "session_id": "45210000-0000-4000-8000-000000000111"
+          }
+        ]
+      },
+      "parent": {
+        "messages": [
+          {
+            "content": "Completion available",
+            "delivered_at": null,
+            "from_session": "45210000-0000-4000-8000-000000000110",
+            "id": "<message-1>",
+            "message_type": "completion_notification",
+            "metadata": {
+              "completion_id": "<execution-1>",
+              "completion_message": "",
+              "outputs": {
+                "result": "synthetic result"
+              },
+              "pipeline_name": "synthetic-completion-delivery",
+              "status": "completed"
+            },
+            "priority": "normal",
+            "sent_at": "<timestamp>",
+            "to_session": "45210000-0000-4000-8000-000000000110"
+          }
+        ],
+        "session_id": "45210000-0000-4000-8000-000000000110",
+        "wakes": [
+          {
+            "message": "",
+            "result": {
+              "completion_id": "<execution-1>",
+              "outputs": {
+                "result": "synthetic result"
+              },
+              "pipeline_name": "synthetic-completion-delivery",
+              "status": "completed"
+            },
+            "returned": {
+              "decline_reason": "session_active",
+              "delivered": false,
+              "ism_persisted": true,
+              "method": "next_call_context",
+              "session_id": "45210000-0000-4000-8000-000000000110",
+              "skipped": "session_active"
+            },
+            "session_id": "45210000-0000-4000-8000-000000000110"
+          }
+        ]
+      }
+    }
+  },
+  "completed_with_continuation_prompt": {
+    "durable_subscribers": [
+      "45210000-0000-4000-8000-000000000150",
+      "45210000-0000-4000-8000-000000000151"
+    ],
+    "execution": {
+      "continuation_prompt": "Synthetic continuation: read the delivered result.",
+      "outputs": {
+        "result": "synthetic result"
+      },
+      "session_id": "45210000-0000-4000-8000-000000000151",
+      "status": "completed"
+    },
+    "other_wakes": [],
+    "registry": {
+      "continuation_prompt": "Synthetic continuation: read the delivered result.",
+      "registered": true,
+      "result": {
+        "continuation_prompt": "Synthetic continuation: read the delivered result.",
+        "outputs": {
+          "result": "synthetic result"
+        },
+        "pipeline_name": "synthetic-completion-delivery",
+        "status": "completed"
+      },
+      "subscribers": [
+        "45210000-0000-4000-8000-000000000150",
+        "45210000-0000-4000-8000-000000000151"
+      ]
+    },
+    "steps": [
+      {
+        "error": null,
+        "output": {
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "synthetic result"
+        },
+        "status": "completed",
+        "step_id": "produce"
+      }
+    ],
+    "subscribers": {
+      "child": {
+        "messages": [
+          {
+            "content": "Synthetic continuation: read the delivered result.",
+            "delivered_at": null,
+            "from_session": "45210000-0000-4000-8000-000000000151",
+            "id": "<message-10>",
+            "message_type": "completion_notification",
+            "metadata": {
+              "completion_id": "<execution-5>",
+              "completion_message": "",
+              "continuation_prompt": "Synthetic continuation: read the delivered result.",
+              "outputs": {
+                "result": "synthetic result"
+              },
+              "pipeline_name": "synthetic-completion-delivery",
+              "status": "completed"
+            },
+            "priority": "normal",
+            "sent_at": "<timestamp>",
+            "to_session": "45210000-0000-4000-8000-000000000151"
+          }
+        ],
+        "session_id": "45210000-0000-4000-8000-000000000151",
+        "wakes": [
+          {
+            "message": "",
+            "result": {
+              "completion_id": "<execution-5>",
+              "continuation_prompt": "Synthetic continuation: read the delivered result.",
+              "outputs": {
+                "result": "synthetic result"
+              },
+              "pipeline_name": "synthetic-completion-delivery",
+              "status": "completed"
+            },
+            "returned": {
+              "decline_reason": "session_active",
+              "delivered": false,
+              "ism_persisted": true,
+              "method": "next_call_context",
+              "session_id": "45210000-0000-4000-8000-000000000151",
+              "skipped": "session_active"
+            },
+            "session_id": "45210000-0000-4000-8000-000000000151"
+          }
+        ]
+      },
+      "parent": {
+        "messages": [
+          {
+            "content": "Synthetic continuation: read the delivered result.",
+            "delivered_at": null,
+            "from_session": "45210000-0000-4000-8000-000000000150",
+            "id": "<message-9>",
+            "message_type": "completion_notification",
+            "metadata": {
+              "completion_id": "<execution-5>",
+              "completion_message": "",
+              "continuation_prompt": "Synthetic continuation: read the delivered result.",
+              "outputs": {
+                "result": "synthetic result"
+              },
+              "pipeline_name": "synthetic-completion-delivery",
+              "status": "completed"
+            },
+            "priority": "normal",
+            "sent_at": "<timestamp>",
+            "to_session": "45210000-0000-4000-8000-000000000150"
+          }
+        ],
+        "session_id": "45210000-0000-4000-8000-000000000150",
+        "wakes": [
+          {
+            "message": "",
+            "result": {
+              "completion_id": "<execution-5>",
+              "continuation_prompt": "Synthetic continuation: read the delivered result.",
+              "outputs": {
+                "result": "synthetic result"
+              },
+              "pipeline_name": "synthetic-completion-delivery",
+              "status": "completed"
+            },
+            "returned": {
+              "decline_reason": "session_active",
+              "delivered": false,
+              "ism_persisted": true,
+              "method": "next_call_context",
+              "session_id": "45210000-0000-4000-8000-000000000150",
+              "skipped": "session_active"
+            },
+            "session_id": "45210000-0000-4000-8000-000000000150"
+          }
+        ]
+      }
+    }
+  },
+  "failed_by_exception": {
+    "durable_subscribers": [
+      "45210000-0000-4000-8000-000000000120",
+      "45210000-0000-4000-8000-000000000121"
+    ],
+    "execution": {
+      "continuation_prompt": null,
+      "outputs": {
+        "error": "synthetic step exception"
+      },
+      "session_id": "45210000-0000-4000-8000-000000000121",
+      "status": "failed"
+    },
+    "other_wakes": [],
+    "registry": {
+      "continuation_prompt": null,
+      "registered": true,
+      "result": {
+        "error": "synthetic step exception",
+        "pipeline_name": "synthetic-completion-exception",
+        "status": "failed"
+      },
+      "subscribers": [
+        "45210000-0000-4000-8000-000000000120",
+        "45210000-0000-4000-8000-000000000121"
+      ]
+    },
+    "steps": [
+      {
+        "error": "synthetic step exception",
+        "output": null,
+        "status": "failed",
+        "step_id": "produce"
+      }
+    ],
+    "subscribers": {
+      "child": {
+        "messages": [
+          {
+            "content": "Completion available",
+            "delivered_at": null,
+            "from_session": "45210000-0000-4000-8000-000000000121",
+            "id": "<message-4>",
+            "message_type": "completion_notification",
+            "metadata": {
+              "completion_id": "<execution-2>",
+              "completion_message": "",
+              "error": "synthetic step exception",
+              "pipeline_name": "synthetic-completion-exception",
+              "status": "failed"
+            },
+            "priority": "normal",
+            "sent_at": "<timestamp>",
+            "to_session": "45210000-0000-4000-8000-000000000121"
+          }
+        ],
+        "session_id": "45210000-0000-4000-8000-000000000121",
+        "wakes": [
+          {
+            "message": "",
+            "result": {
+              "completion_id": "<execution-2>",
+              "error": "synthetic step exception",
+              "pipeline_name": "synthetic-completion-exception",
+              "status": "failed"
+            },
+            "returned": {
+              "decline_reason": "session_active",
+              "delivered": false,
+              "ism_persisted": true,
+              "method": "next_call_context",
+              "session_id": "45210000-0000-4000-8000-000000000121",
+              "skipped": "session_active"
+            },
+            "session_id": "45210000-0000-4000-8000-000000000121"
+          }
+        ]
+      },
+      "parent": {
+        "messages": [
+          {
+            "content": "Completion available",
+            "delivered_at": null,
+            "from_session": "45210000-0000-4000-8000-000000000120",
+            "id": "<message-3>",
+            "message_type": "completion_notification",
+            "metadata": {
+              "completion_id": "<execution-2>",
+              "completion_message": "",
+              "error": "synthetic step exception",
+              "pipeline_name": "synthetic-completion-exception",
+              "status": "failed"
+            },
+            "priority": "normal",
+            "sent_at": "<timestamp>",
+            "to_session": "45210000-0000-4000-8000-000000000120"
+          }
+        ],
+        "session_id": "45210000-0000-4000-8000-000000000120",
+        "wakes": [
+          {
+            "message": "",
+            "result": {
+              "completion_id": "<execution-2>",
+              "error": "synthetic step exception",
+              "pipeline_name": "synthetic-completion-exception",
+              "status": "failed"
+            },
+            "returned": {
+              "decline_reason": "session_active",
+              "delivered": false,
+              "ism_persisted": true,
+              "method": "next_call_context",
+              "session_id": "45210000-0000-4000-8000-000000000120",
+              "skipped": "session_active"
+            },
+            "session_id": "45210000-0000-4000-8000-000000000120"
+          }
+        ]
+      }
+    }
+  },
+  "failed_step": {
+    "durable_subscribers": [
+      "45210000-0000-4000-8000-000000000130",
+      "45210000-0000-4000-8000-000000000131"
+    ],
+    "execution": {
+      "continuation_prompt": null,
+      "outputs": {
+        "first": "synthetic first",
+        "second": "synthetic second"
+      },
+      "session_id": "45210000-0000-4000-8000-000000000131",
+      "status": "failed"
+    },
+    "other_wakes": [],
+    "registry": {
+      "continuation_prompt": null,
+      "registered": true,
+      "result": {
+        "error": "Pipeline has failed steps: first",
+        "pipeline_name": "synthetic-completion-failed-step",
+        "status": "failed"
+      },
+      "subscribers": [
+        "45210000-0000-4000-8000-000000000130",
+        "45210000-0000-4000-8000-000000000131"
+      ]
+    },
+    "steps": [
+      {
+        "error": "synthetic step marked failed",
+        "output": {
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "synthetic first"
+        },
+        "status": "failed",
+        "step_id": "first"
+      },
+      {
+        "error": null,
+        "output": {
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "synthetic second"
+        },
+        "status": "completed",
+        "step_id": "second"
+      }
+    ],
+    "subscribers": {
+      "child": {
+        "messages": [
+          {
+            "content": "Completion available",
+            "delivered_at": null,
+            "from_session": "45210000-0000-4000-8000-000000000131",
+            "id": "<message-6>",
+            "message_type": "completion_notification",
+            "metadata": {
+              "completion_id": "<execution-3>",
+              "completion_message": "",
+              "error": "Pipeline has failed steps: first",
+              "pipeline_name": "synthetic-completion-failed-step",
+              "status": "failed"
+            },
+            "priority": "normal",
+            "sent_at": "<timestamp>",
+            "to_session": "45210000-0000-4000-8000-000000000131"
+          }
+        ],
+        "session_id": "45210000-0000-4000-8000-000000000131",
+        "wakes": [
+          {
+            "message": "",
+            "result": {
+              "completion_id": "<execution-3>",
+              "error": "Pipeline has failed steps: first",
+              "pipeline_name": "synthetic-completion-failed-step",
+              "status": "failed"
+            },
+            "returned": {
+              "decline_reason": "session_active",
+              "delivered": false,
+              "ism_persisted": true,
+              "method": "next_call_context",
+              "session_id": "45210000-0000-4000-8000-000000000131",
+              "skipped": "session_active"
+            },
+            "session_id": "45210000-0000-4000-8000-000000000131"
+          }
+        ]
+      },
+      "parent": {
+        "messages": [
+          {
+            "content": "Completion available",
+            "delivered_at": null,
+            "from_session": "45210000-0000-4000-8000-000000000130",
+            "id": "<message-5>",
+            "message_type": "completion_notification",
+            "metadata": {
+              "completion_id": "<execution-3>",
+              "completion_message": "",
+              "error": "Pipeline has failed steps: first",
+              "pipeline_name": "synthetic-completion-failed-step",
+              "status": "failed"
+            },
+            "priority": "normal",
+            "sent_at": "<timestamp>",
+            "to_session": "45210000-0000-4000-8000-000000000130"
+          }
+        ],
+        "session_id": "45210000-0000-4000-8000-000000000130",
+        "wakes": [
+          {
+            "message": "",
+            "result": {
+              "completion_id": "<execution-3>",
+              "error": "Pipeline has failed steps: first",
+              "pipeline_name": "synthetic-completion-failed-step",
+              "status": "failed"
+            },
+            "returned": {
+              "decline_reason": "session_active",
+              "delivered": false,
+              "ism_persisted": true,
+              "method": "next_call_context",
+              "session_id": "45210000-0000-4000-8000-000000000130",
+              "skipped": "session_active"
+            },
+            "session_id": "45210000-0000-4000-8000-000000000130"
+          }
+        ]
+      }
+    }
+  },
+  "failed_then_resumed": {
+    "failed": {
+      "durable_subscribers": [
+        "45210000-0000-4000-8000-000000000140",
+        "45210000-0000-4000-8000-000000000141"
+      ],
+      "execution": {
+        "continuation_prompt": null,
+        "outputs": {
+          "error": "Step 'produce' failed with exit code 7: synthetic resume failure"
+        },
+        "session_id": "45210000-0000-4000-8000-000000000141",
+        "status": "failed"
+      },
+      "other_wakes": [],
+      "registry": {
+        "continuation_prompt": null,
+        "registered": true,
+        "result": {
+          "error": "Step 'produce' failed with exit code 7: synthetic resume failure",
+          "pipeline_name": "synthetic-completion-resume",
+          "status": "failed"
+        },
+        "subscribers": [
+          "45210000-0000-4000-8000-000000000140",
+          "45210000-0000-4000-8000-000000000141"
+        ]
+      },
+      "steps": [
+        {
+          "error": "Step 'produce' failed with exit code 7: synthetic resume failure",
+          "output": {
+            "exit_code": 7,
+            "stderr": "synthetic resume failure",
+            "stdout": ""
+          },
+          "status": "failed",
+          "step_id": "produce"
+        }
+      ],
+      "subscribers": {
+        "child": {
+          "messages": [
+            {
+              "content": "Completion available",
+              "delivered_at": null,
+              "from_session": "45210000-0000-4000-8000-000000000141",
+              "id": "<message-8>",
+              "message_type": "completion_notification",
+              "metadata": {
+                "completion_id": "<execution-4>",
+                "completion_message": "",
+                "error": "Step 'produce' failed with exit code 7: synthetic resume failure",
+                "pipeline_name": "synthetic-completion-resume",
+                "status": "failed"
+              },
+              "priority": "normal",
+              "sent_at": "<timestamp>",
+              "to_session": "45210000-0000-4000-8000-000000000141"
+            }
+          ],
+          "session_id": "45210000-0000-4000-8000-000000000141",
+          "wakes": [
+            {
+              "message": "",
+              "result": {
+                "completion_id": "<execution-4>",
+                "error": "Step 'produce' failed with exit code 7: synthetic resume failure",
+                "pipeline_name": "synthetic-completion-resume",
+                "status": "failed"
+              },
+              "returned": {
+                "decline_reason": "session_active",
+                "delivered": false,
+                "ism_persisted": true,
+                "method": "next_call_context",
+                "session_id": "45210000-0000-4000-8000-000000000141",
+                "skipped": "session_active"
+              },
+              "session_id": "45210000-0000-4000-8000-000000000141"
+            }
+          ]
+        },
+        "parent": {
+          "messages": [
+            {
+              "content": "Completion available",
+              "delivered_at": null,
+              "from_session": "45210000-0000-4000-8000-000000000140",
+              "id": "<message-7>",
+              "message_type": "completion_notification",
+              "metadata": {
+                "completion_id": "<execution-4>",
+                "completion_message": "",
+                "error": "Step 'produce' failed with exit code 7: synthetic resume failure",
+                "pipeline_name": "synthetic-completion-resume",
+                "status": "failed"
+              },
+              "priority": "normal",
+              "sent_at": "<timestamp>",
+              "to_session": "45210000-0000-4000-8000-000000000140"
+            }
+          ],
+          "session_id": "45210000-0000-4000-8000-000000000140",
+          "wakes": [
+            {
+              "message": "",
+              "result": {
+                "completion_id": "<execution-4>",
+                "error": "Step 'produce' failed with exit code 7: synthetic resume failure",
+                "pipeline_name": "synthetic-completion-resume",
+                "status": "failed"
+              },
+              "returned": {
+                "decline_reason": "session_active",
+                "delivered": false,
+                "ism_persisted": true,
+                "method": "next_call_context",
+                "session_id": "45210000-0000-4000-8000-000000000140",
+                "skipped": "session_active"
+              },
+              "session_id": "45210000-0000-4000-8000-000000000140"
+            }
+          ]
+        }
+      }
+    },
+    "resume_reply": {
+      "execution_id": "<execution-4>",
+      "message": "Pipeline 'synthetic-completion-resume' resuming from step 'produce' (1 step(s) reset). You will be notified when it completes.",
+      "reset_from_step": "produce",
+      "status": "resuming",
+      "steps_reset": 1,
+      "success": true
+    },
+    "resumed": {
+      "durable_subscribers": [
+        "45210000-0000-4000-8000-000000000140",
+        "45210000-0000-4000-8000-000000000141"
+      ],
+      "execution": {
+        "continuation_prompt": null,
+        "outputs": {
+          "result": "synthetic resumed result"
+        },
+        "session_id": "45210000-0000-4000-8000-000000000141",
+        "status": "completed"
+      },
+      "other_wakes": [],
+      "registry": {
+        "continuation_prompt": null,
+        "registered": true,
+        "result": {
+          "error": "Step 'produce' failed with exit code 7: synthetic resume failure",
+          "pipeline_name": "synthetic-completion-resume",
+          "status": "failed"
+        },
+        "subscribers": [
+          "45210000-0000-4000-8000-000000000140",
+          "45210000-0000-4000-8000-000000000141"
+        ]
+      },
+      "steps": [
+        {
+          "error": null,
+          "output": {
+            "exit_code": 0,
+            "stderr": "",
+            "stdout": "synthetic resumed result"
+          },
+          "status": "completed",
+          "step_id": "produce"
+        }
+      ],
+      "subscribers": {
+        "child": {
+          "messages": [
+            {
+              "content": "Completion available",
+              "delivered_at": null,
+              "from_session": "45210000-0000-4000-8000-000000000141",
+              "id": "<message-8>",
+              "message_type": "completion_notification",
+              "metadata": {
+                "completion_id": "<execution-4>",
+                "completion_message": "",
+                "error": "Step 'produce' failed with exit code 7: synthetic resume failure",
+                "pipeline_name": "synthetic-completion-resume",
+                "status": "failed"
+              },
+              "priority": "normal",
+              "sent_at": "<timestamp>",
+              "to_session": "45210000-0000-4000-8000-000000000141"
+            }
+          ],
+          "session_id": "45210000-0000-4000-8000-000000000141",
+          "wakes": []
+        },
+        "parent": {
+          "messages": [
+            {
+              "content": "Completion available",
+              "delivered_at": null,
+              "from_session": "45210000-0000-4000-8000-000000000140",
+              "id": "<message-7>",
+              "message_type": "completion_notification",
+              "metadata": {
+                "completion_id": "<execution-4>",
+                "completion_message": "",
+                "error": "Step 'produce' failed with exit code 7: synthetic resume failure",
+                "pipeline_name": "synthetic-completion-resume",
+                "status": "failed"
+              },
+              "priority": "normal",
+              "sent_at": "<timestamp>",
+              "to_session": "45210000-0000-4000-8000-000000000140"
+            }
+          ],
+          "session_id": "45210000-0000-4000-8000-000000000140",
+          "wakes": []
+        }
+      }
+    }
+  },
+  "missing_subscriber_session": {
+    "durable_subscribers": [
+      "45210000-0000-4000-8000-000000000160",
+      "45210000-0000-4000-8000-000000000169"
+    ],
+    "execution": {
+      "continuation_prompt": null,
+      "outputs": {
+        "result": "synthetic result"
+      },
+      "session_id": "45210000-0000-4000-8000-000000000160",
+      "status": "completed"
+    },
+    "other_wakes": [],
+    "registry": {
+      "continuation_prompt": null,
+      "registered": true,
+      "result": {
+        "outputs": {
+          "result": "synthetic result"
+        },
+        "pipeline_name": "synthetic-completion-delivery",
+        "status": "completed"
+      },
+      "subscribers": [
+        "45210000-0000-4000-8000-000000000160",
+        "45210000-0000-4000-8000-000000000169"
+      ]
+    },
+    "steps": [
+      {
+        "error": null,
+        "output": {
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "synthetic result"
+        },
+        "status": "completed",
+        "step_id": "produce"
+      }
+    ],
+    "subscribers": {
+      "missing": {
+        "messages": [],
+        "session_id": "45210000-0000-4000-8000-000000000169",
+        "wakes": [
+          {
+            "message": "",
+            "result": {
+              "completion_id": "<execution-6>",
+              "outputs": {
+                "result": "synthetic result"
+              },
+              "pipeline_name": "synthetic-completion-delivery",
+              "status": "completed"
+            },
+            "returned": {
+              "delivered": false,
+              "error": "session_not_found",
+              "error_code": "session_not_found",
+              "error_message": "Session not found",
+              "ism_persisted": false,
+              "method": null,
+              "session_id": "45210000-0000-4000-8000-000000000169"
+            },
+            "session_id": "45210000-0000-4000-8000-000000000169"
+          }
+        ]
+      },
+      "present": {
+        "messages": [
+          {
+            "content": "Completion available",
+            "delivered_at": null,
+            "from_session": "45210000-0000-4000-8000-000000000160",
+            "id": "<message-11>",
+            "message_type": "completion_notification",
+            "metadata": {
+              "completion_id": "<execution-6>",
+              "completion_message": "",
+              "outputs": {
+                "result": "synthetic result"
+              },
+              "pipeline_name": "synthetic-completion-delivery",
+              "status": "completed"
+            },
+            "priority": "normal",
+            "sent_at": "<timestamp>",
+            "to_session": "45210000-0000-4000-8000-000000000160"
+          }
+        ],
+        "session_id": "45210000-0000-4000-8000-000000000160",
+        "wakes": [
+          {
+            "message": "",
+            "result": {
+              "completion_id": "<execution-6>",
+              "outputs": {
+                "result": "synthetic result"
+              },
+              "pipeline_name": "synthetic-completion-delivery",
+              "status": "completed"
+            },
+            "returned": {
+              "decline_reason": "session_active",
+              "delivered": false,
+              "ism_persisted": true,
+              "method": "next_call_context",
+              "session_id": "45210000-0000-4000-8000-000000000160",
+              "skipped": "session_active"
+            },
+            "session_id": "45210000-0000-4000-8000-000000000160"
+          }
+        ]
+      }
+    }
+  },
+  "python_sha": "5cc2152ebfeca0c9c6c5102ed394a6256559584a",
+  "rendered_commands": [
+    "synthetic produce",
+    "synthetic raise",
+    "synthetic first",
+    "synthetic second",
+    "synthetic retry",
+    "synthetic retry",
+    "synthetic produce",
+    "synthetic produce"
+  ],
+  "version": 1
+}

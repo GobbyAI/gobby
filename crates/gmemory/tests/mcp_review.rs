@@ -4,7 +4,10 @@ use super::{PROJECT, context, database, execute, pool};
 use gobby_core::{bootstrap::RouteBackend, route_family::RouteFamily};
 use gobby_memory::{
     MEMORY, MemoryFamily,
-    mcp::review_tools::{list_check_keys_descriptor, recall_by_class_descriptor},
+    mcp::{
+        review_files::recall_for_files_descriptor,
+        review_tools::{list_check_keys_descriptor, recall_by_class_descriptor},
+    },
 };
 use serde_json::{Value, json};
 
@@ -19,6 +22,9 @@ const FAULT_SEED: &str =
 const RECALL_DESCRIPTOR: &str = include_str!(
     "../../../tests/contracts/v3/memory_mcp_schema_recall_review_lessons_by_class.json"
 );
+const FILES_DESCRIPTOR: &str = include_str!(
+    "../../../tests/contracts/v3/memory_mcp_schema_recall_review_lessons_for_files.json"
+);
 const RECALL_SUCCESS: &str =
     include_str!("../../../tests/contracts/v3/memory_mcp_recall_review_lessons_by_class_ok.json");
 const RECALL_NO_TYPES: &str = include_str!(
@@ -29,6 +35,13 @@ const RECALL_FAULT_SEED: &str = include_str!(
 );
 /// Synthetic rows with the answers Python's tool gave over them.
 const RECALL_ORACLE: &str = include_str!("fixtures/mem4/recall_by_class.json");
+const FILES_SUCCESS: &str =
+    include_str!("../../../tests/contracts/v3/memory_mcp_recall_review_lessons_for_files_ok.json");
+const FILES_FAULT_SEED: &str = include_str!(
+    "../../../tests/contracts/v3/seeds/memory_mcp_recall_review_lessons_for_files_internal_error.sql"
+);
+/// Synthetic rows and file layout with the answers Python's tool gave over them.
+const FILES_ORACLE: &str = include_str!("fixtures/mem4/recall_for_files.json");
 
 #[test]
 fn list_check_keys_descriptor_matches_python() {
@@ -183,6 +196,16 @@ fn recall_by_class_descriptor_matches_python() {
     assert_eq!(descriptor.input_schema, expected["inputSchema"]);
 }
 
+#[test]
+fn recall_for_files_descriptor_matches_python() {
+    let recording: Value = serde_json::from_str(FILES_DESCRIPTOR).expect("recorded schema");
+    let expected = &recording["response"]["result"]["structuredContent"]["tool"];
+    let descriptor = recall_for_files_descriptor();
+    assert_eq!(descriptor.name, expected["name"]);
+    assert_eq!(descriptor.description, expected["description"]);
+    assert_eq!(descriptor.input_schema, expected["inputSchema"]);
+}
+
 #[tokio::test]
 async fn recall_review_lessons_by_class_matches_python() {
     const TOOL: &str = "recall_review_lessons_by_class";
@@ -313,6 +336,132 @@ async fn recall_review_lessons_by_class_matches_python() {
     assert!(
         differences.is_empty(),
         "class recall oracle mismatches: {differences:?}"
+    );
+}
+
+/// Builds the file layout the oracle was recorded over, outside every project checkout.
+fn touched_file_layout() -> std::path::PathBuf {
+    use std::{fs, os::unix::fs::symlink};
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("review-files-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(root.join("proj/.gobby")).expect("project marker folder");
+    fs::create_dir_all(root.join("proj/src")).expect("project source folder");
+    fs::create_dir_all(root.join("outside/src")).expect("outside folder");
+    fs::write(root.join("proj/.gobby/project.json"), "{}").expect("project marker");
+    symlink("proj", root.join("link")).expect("relative link");
+    symlink("loop", root.join("proj/loop")).expect("self link");
+    symlink(root.join("proj/src"), root.join("proj/abs")).expect("absolute link");
+    symlink("..", root.join("proj/up")).expect("parent link");
+    root
+}
+
+#[tokio::test]
+async fn recall_review_lessons_for_files_matches_python() {
+    const TOOL: &str = "recall_review_lessons_for_files";
+    const FOREIGN: &str = "00000000-0000-0000-0000-000000000b02";
+    const FAULT_PROJECT: &str = "1403990b-0245-5b98-9764-b786fdecda11";
+    let root = touched_file_layout();
+    let db = database(true).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .expect("bind isolated review-learning fixture");
+    let mut observations = Vec::new();
+
+    let recording: Value = serde_json::from_str(FILES_SUCCESS).expect("recorded Python case");
+    let mut expected = recording["response"].clone();
+    let fields = expected.as_object_mut().expect("recorded response object");
+    if let Some(result) = fields.remove("result") {
+        fields.extend(result.as_object().expect("recorded result object").clone());
+    }
+    observations.push((
+        recording["name"].clone(),
+        family
+            .read_tool_fixture(
+                TOOL,
+                Some(PROJECT),
+                recording["invocation"]["arguments"].clone(),
+            )
+            .await,
+        expected,
+    ));
+
+    // The recorded paths name the layout root by a placeholder; its text needs no escaping.
+    let root_text = root.to_str().expect("utf-8 temp root");
+    assert!(
+        root_text
+            .chars()
+            .all(|c| c.is_ascii_graphic() && c != '"' && c != '\\')
+    );
+    let oracle: Value = serde_json::from_str(&FILES_ORACLE.replace("@ROOT@", root_text))
+        .expect("recorded files oracle");
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES
+                ('{FOREIGN}', 'foreign lesson fixture'),
+                ('{FAULT_PROJECT}', 'Recorded fault fixture');
+             INSERT INTO memories (id, project_id, memory_type, content, tags, is_global,
+                    deleted_at, created_at, updated_at)
+                SELECT id, CASE project WHEN 'PROJECT' THEN '{PROJECT}'::uuid ELSE '{FOREIGN}' END,
+                    memory_type, content, tags, is_global, CASE WHEN hidden THEN now() END,
+                    created_at, updated_at
+                FROM jsonb_to_recordset($rows${}$rows$::jsonb) AS seeded(
+                    id uuid, project text, memory_type text, content text, tags jsonb,
+                    is_global boolean, hidden boolean, created_at timestamptz,
+                    updated_at timestamptz);
+             {FILES_FAULT_SEED}",
+            oracle["rows"]
+        ),
+    )
+    .await;
+
+    for case in oracle["cases"].as_array().expect("recorded files cases") {
+        let actual = family
+            .read_tool_fixture(TOOL, Some(PROJECT), case["arguments"].clone())
+            .await;
+        let mut expected = case["expected"].clone();
+        // Python lets a TypeError escape the tool; the port answers its text as a refusal.
+        if expected.get("raises").is_some() {
+            expected = json!({"success": false, "error": expected["error"]});
+        }
+        observations.push((case["name"].clone(), actual, expected));
+    }
+
+    let redacted = json!({"success": false, "error": "Internal server error"});
+    let synthetic = json!({"file_paths": ["src/synthetic.py"]});
+    observations.push((
+        json!("unreadable timestamp"),
+        family
+            .read_tool_fixture(TOOL, Some(FAULT_PROJECT), synthetic.clone())
+            .await,
+        redacted.clone(),
+    ));
+    execute(
+        &db,
+        "ALTER TABLE memories RENAME TO review_files_fault_sentinel".to_owned(),
+    )
+    .await;
+    observations.push((
+        json!("missing table"),
+        family
+            .read_tool_fixture(TOOL, Some(PROJECT), synthetic)
+            .await,
+        redacted,
+    ));
+    std::fs::remove_dir_all(&root).expect("remove the file layout");
+
+    let differences: Vec<_> = observations
+        .into_iter()
+        .filter(|(_, actual, expected)| actual.as_ref() != Some(expected))
+        .collect();
+    assert!(
+        differences.is_empty(),
+        "{} file recall oracle mismatches: {differences:?}",
+        differences.len()
     );
 }
 

@@ -163,6 +163,9 @@ mod heartbeat;
 #[path = "hook_agent_instructions.rs"]
 mod hook_agent_instructions;
 
+#[path = "hook_agent_prompts.rs"]
+mod hook_agent_prompts;
+
 #[path = "hook_deferred_activation.rs"]
 mod hook_deferred_activation;
 
@@ -438,6 +441,12 @@ mod pane_detection_warnings;
 
 #[path = "pid_file_golden.rs"]
 mod pid_file_golden;
+
+#[path = "pipeline_completions.rs"]
+mod pipeline_completions;
+
+#[path = "pipeline_wait_host.rs"]
+mod pipeline_wait_host;
 
 #[path = "pool_budget.rs"]
 mod pool_budget;

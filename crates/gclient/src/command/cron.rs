@@ -185,7 +185,8 @@ async fn list(
 
 /// Python's message for an unknown project. Every other resolver error keeps its own, escaped.
 fn project_error(error: CommandError, reference: &str) -> CommandError {
-    if error.message == format!("unknown project: {reference}") {
+    // The resolver escapes the reference in its message.
+    if error.message == format!("unknown project: {}", escape_terminal_text(reference)) {
         return CommandError {
             code: 1,
             message: format!("Project not found: {}", escape_terminal_text(reference)),
