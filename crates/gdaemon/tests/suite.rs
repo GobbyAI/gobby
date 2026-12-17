@@ -163,6 +163,9 @@ mod heartbeat;
 #[path = "hook_agent_instructions.rs"]
 mod hook_agent_instructions;
 
+#[path = "hook_agent_prompts.rs"]
+mod hook_agent_prompts;
+
 #[path = "hook_deferred_activation.rs"]
 mod hook_deferred_activation;
 

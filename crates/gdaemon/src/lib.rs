@@ -27,6 +27,7 @@ pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;
 pub mod hook_activation_reconcile;
+pub mod hook_agent_prompts;
 pub mod hook_clear_seat;
 pub mod hook_cli_claim_store;
 pub mod hook_deferred_activation;

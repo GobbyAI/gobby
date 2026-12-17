@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::seams::HandlerError;
 
 mod catalog;
+pub mod prompt;
 
 pub use catalog::load_catalog;
 
