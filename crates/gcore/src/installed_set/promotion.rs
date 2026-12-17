@@ -1,6 +1,8 @@
 //! Preflight checks and release receipts for binary promotion.
 
+pub mod generations;
 pub mod release;
+pub mod stage;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

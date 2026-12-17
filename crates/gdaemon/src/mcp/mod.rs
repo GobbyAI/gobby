@@ -84,6 +84,7 @@ pub mod proxy_backend;
 mod py_text;
 pub mod registry;
 pub mod registry_hook;
+mod request_budget;
 pub mod rest;
 pub(crate) mod rest_shapes;
 pub mod routing;
