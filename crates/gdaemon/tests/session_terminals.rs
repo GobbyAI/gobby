@@ -194,7 +194,7 @@ fn session_terminals_leave_tracked_terminals_unavailable() -> anyhow::Result<()>
     runtime.block_on(async {
         let terminals = SessionTerminals::new(Arc::clone(&pool));
         let error = terminals
-            .terminate_tracked(LIVE)
+            .terminate_tracked(SESSION, LIVE)
             .await
             .expect_err("tracked termination is unavailable");
         assert_eq!(error.class(), DomainErrorClass::Unavailable);

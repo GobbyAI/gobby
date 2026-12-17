@@ -1,11 +1,182 @@
 use std::time::Duration;
 
 use super::common::{Hub, terminal};
-use gobby_terminals::host::{EpochAuthority, HostOptions, HostSupervisor};
+use gobby_terminals::host::{EpochAuthority, EpochSnapshot, HostOptions, HostSupervisor};
 use gobby_terminals::reconcile::{self, Effects, Observation, Options, ProcessStatus};
 use gobby_terminals::repository::{self, State, Terminal};
 use serde_json::json;
 use uuid::Uuid;
+
+fn claim_inventory_fixture() -> (Terminal, EpochSnapshot, gobby_terminals::control::Inventory) {
+    let mut row = live(terminal(), "epoch-E");
+    row.locator = Some(json!({"host_terminal_id": "slot-1"}));
+    row.locator_key = Some("native:epoch-E:slot-1".into());
+    row.process = Some(json!({"host_terminal_id": "slot-1", "pgid": 1234, "start_time": 123.25}));
+    let epochs = EpochSnapshot {
+        machine_id: row.machine_id,
+        current_epoch: row.host_epoch.clone(),
+        exited_epochs: Default::default(),
+    };
+    let inventory = inventory(&row, "committed");
+    (row, epochs, inventory)
+}
+
+#[test]
+fn reconciled_claim_inventory_matches_complete_durable_child() {
+    let (row, epochs, inventory) = claim_inventory_fixture();
+    let matched = reconcile::match_reconciled_inventory(
+        row.machine_id,
+        &epochs,
+        Observation::Accepted(&inventory),
+        std::slice::from_ref(&row),
+    )
+    .expect("complete authenticated inventory should match");
+    assert_eq!(matched, [&row]);
+}
+
+#[test]
+fn reconciled_claim_inventory_accepts_a_proven_empty_host() {
+    let (row, epochs, mut inventory) = claim_inventory_fixture();
+    inventory.terminals.clear();
+    let matched = reconcile::match_reconciled_inventory(
+        row.machine_id,
+        &epochs,
+        Observation::Accepted(&inventory),
+        &[],
+    )
+    .expect("complete authenticated empty inventory should match");
+    assert!(matched.is_empty());
+}
+
+#[test]
+fn reconciled_claim_inventory_retains_prepared_workspace_and_terminal_children() {
+    let (mut workspace, epochs, _) = claim_inventory_fixture();
+    workspace.state = State::Pending;
+    workspace.spawn_key = Some(format!("workspace:{}:{}", Uuid::new_v4(), Uuid::new_v4()));
+    let mut ordinary = workspace.clone();
+    ordinary.id = Uuid::new_v4();
+    ordinary.spawn_key = Some(ordinary.id.to_string());
+    ordinary.locator = Some(json!({"host_terminal_id": "slot-2"}));
+    ordinary.locator_key = Some("native:epoch-E:slot-2".into());
+    ordinary.process =
+        Some(json!({"host_terminal_id": "slot-2", "pgid": 1235, "start_time": 125.25}));
+    let mut first = inventory(&workspace, "prepared");
+    let mut second = inventory(&ordinary, "prepared");
+    second.terminals[0]["host_terminal_id"] = json!("slot-2");
+    second.terminals[0]["pgid"] = json!(1235);
+    second.terminals[0]["start_time"] = json!(125.25);
+    first.terminals.extend(second.terminals);
+
+    let rows = [workspace, ordinary];
+    let matched = reconcile::match_reconciled_inventory(
+        epochs.machine_id,
+        &epochs,
+        Observation::Accepted(&first),
+        &rows,
+    )
+    .expect("prepared processes with complete durable identity must be available for claims");
+    assert_eq!(
+        matched
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<std::collections::BTreeSet<_>>(),
+        rows.iter().map(|row| row.id).collect()
+    );
+}
+
+#[test]
+fn reconciled_claim_inventory_refuses_uncertain_coverage() {
+    let (row, epochs, inventory) = claim_inventory_fixture();
+    let rows = std::slice::from_ref(&row);
+    let verify = |observation, durable| {
+        reconcile::match_reconciled_inventory(row.machine_id, &epochs, observation, durable)
+    };
+    assert!(verify(Observation::Refused, rows).is_err());
+    assert!(verify(Observation::Accepted(&inventory), &[]).is_err());
+
+    let mut stale = inventory.clone();
+    stale.epoch = "stale".into();
+    assert!(verify(Observation::Accepted(&stale), rows).is_err());
+
+    let mut missing_child = inventory.clone();
+    missing_child.terminals.clear();
+    assert!(verify(Observation::Accepted(&missing_child), rows).is_err());
+
+    let mut duplicate = inventory.clone();
+    duplicate.terminals.extend(inventory.terminals.clone());
+    assert!(verify(Observation::Accepted(&duplicate), rows).is_err());
+
+    let mut wrong_process = inventory.clone();
+    wrong_process.terminals[0]["start_time"] = json!(124.0);
+    assert!(verify(Observation::Accepted(&wrong_process), rows).is_err());
+
+    let mut missing_commit = inventory.clone();
+    missing_commit.terminals[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("commit_state");
+    assert!(verify(Observation::Accepted(&missing_commit), rows).is_err());
+}
+
+#[test]
+fn reconciled_claim_inventory_distinguishes_prepared_from_undispatched_placement() {
+    let (mut prepared, epochs, _) = claim_inventory_fixture();
+    prepared.state = State::Pending;
+    prepared.host_epoch = None;
+    prepared.locator = None;
+    prepared.locator_key = None;
+    let mut undispatched = prepared.clone();
+    undispatched.id = Uuid::new_v4();
+    undispatched.spawn_key = Some(format!("workspace:{}:{}", Uuid::new_v4(), Uuid::new_v4()));
+    undispatched.process = None;
+    let inventory = inventory(&prepared, "prepared");
+    let mut rows = [prepared, undispatched];
+    let matched = reconcile::match_reconciled_inventory(
+        epochs.machine_id,
+        &epochs,
+        Observation::Accepted(&inventory),
+        &rows,
+    )
+    .expect("the durable restore covers the placement that never reached the host");
+    assert_eq!(matched, [&rows[0]]);
+
+    rows[1].process = rows[0].process.clone();
+    assert!(
+        reconcile::match_reconciled_inventory(
+            epochs.machine_id,
+            &epochs,
+            Observation::Accepted(&inventory),
+            &rows,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn reconciled_claim_inventory_respects_the_persisted_start_time_precision() {
+    let (mut row, epochs, inventory) = claim_inventory_fixture();
+    let verify = |row: &Terminal| {
+        reconcile::match_reconciled_inventory(
+            row.machine_id,
+            &epochs,
+            Observation::Accepted(&inventory),
+            std::slice::from_ref(row),
+        )
+        .is_ok()
+    };
+
+    row.process.as_mut().unwrap()["start_time"] = json!(123);
+    assert!(verify(&row));
+
+    row.process.as_mut().unwrap()["pgid"] = json!(1235);
+    assert!(!verify(&row));
+    row.process.as_mut().unwrap()["pgid"] = json!(1234);
+
+    row.process.as_mut().unwrap()["start_time"] = json!(122);
+    assert!(!verify(&row));
+    row.process.as_mut().unwrap()["start_time"] = json!(123.75);
+    assert!(!verify(&row));
+}
 
 #[tokio::test]
 async fn terminal_row_round_trips_all_runtime_fields() -> anyhow::Result<()> {

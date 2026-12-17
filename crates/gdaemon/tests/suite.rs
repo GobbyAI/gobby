@@ -202,6 +202,9 @@ mod http_contracts;
 mod sandbox_reaper;
 
 #[cfg(unix)]
+mod session_terminal_expiry;
+
+#[cfg(unix)]
 mod session_terminals;
 
 #[cfg(unix)]
@@ -253,6 +256,11 @@ mod mcp_caller_sessions;
 
 #[path = "mcp_cancel.rs"]
 mod mcp_cancel;
+
+// The pool tests drive the `gdaemon-mcp-fixture` binary, which only this feature builds.
+#[cfg(all(unix, feature = "mcp-fixture"))]
+#[path = "mcp_client.rs"]
+mod mcp_client;
 
 #[path = "mcp_compat_client.rs"]
 mod mcp_compat_client;

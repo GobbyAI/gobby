@@ -17,6 +17,7 @@ use super::crud::WriteWithCloseError;
 use super::{WriteError, column};
 use crate::close::close_vacated_parent;
 use crate::closure::ClosureEvaluator;
+use crate::targets::{TargetCheck, checkout, missing};
 
 /// `MAX_TASK_HIERARCHY_DEPTH` (src/gobby/storage/tasks/_path_cache.py:14).
 const MAX_DEPTH: i32 = 100;
@@ -57,6 +58,8 @@ pub struct Updated {
     /// hands it to the closure walk after this commit; a closed task never
     /// yields one.
     pub closure_intent: Option<String>,
+    /// The checked targets absent from the checkout, sorted; empty without a target check.
+    pub targets_not_found: Vec<String>,
 }
 
 /// The caller's checks. The MCP mutation policy (`task_mutation_error`) judges `session`; HTTP
@@ -71,6 +74,9 @@ pub struct UpdateCheck {
     /// The one project a confined HTTP caller reaches. A new parent outside it is neither
     /// locked nor read, and is refused as a parent that does not exist.
     pub confined_project: Option<String>,
+    /// The MCP call's declared targets, judged after the parent checks, where `_crud.py:597-609`
+    /// judges them.
+    pub targets: Option<TargetCheck>,
 }
 
 /// Update the task, then evaluate the former parent when an open task moves out.
@@ -141,7 +147,8 @@ pub async fn update_checked(
         .await?;
         let origin = tx
             .query_opt(
-                "SELECT parent_task_id::text, closed_at IS NOT NULL, COALESCE(is_escalated, FALSE)
+                "SELECT parent_task_id::text, closed_at IS NOT NULL, COALESCE(is_escalated, FALSE),
+                        claimed_by_session_id::text, project_id::text
                  FROM tasks WHERE id = $1::text::uuid",
                 &[&task_id],
             )
@@ -150,6 +157,8 @@ pub async fn update_checked(
         let moved_from: Option<String> = column(&origin, 0)?;
         let closed: bool = column(&origin, 1)?;
         let escalated: bool = column(&origin, 2)?;
+        let holder: Option<String> = column(&origin, 3)?;
+        let project: String = column(&origin, 4)?;
         // _crud.py:524-556: the task's policy, the escalation rule, the parent reference, then
         // the new parent's policy.
         if let Some(session) = check.session {
@@ -168,6 +177,21 @@ pub async fn update_checked(
         {
             mutation_policy(tx, session, parent).await?;
         }
+        // _crud.py:597-609: the declared targets, judged in the checkout of the locked task's
+        // claim holder, else of the caller, read only now that the task's own checks passed.
+        let targets_not_found = match &check.targets {
+            None => Vec::new(),
+            Some(TargetCheck {
+                targets,
+                current_machine,
+            }) => {
+                let session = holder.or_else(|| check.session.map(|id| id.to_string()));
+                match checkout(tx, &project, session.as_deref(), *current_machine).await? {
+                    Ok(root) => missing(&root, targets),
+                    Err(refusal) => return Err(WriteError::Checkout(refusal)),
+                }
+            }
+        };
         // _updates.py:122-196: the fields, then the parent, then the write.
         let fields = validated(patch)?;
         // A parent that is no UUID fails its cast here, where Python's storage read fails it.
@@ -204,6 +228,7 @@ pub async fn update_checked(
         Ok(Updated {
             task_id: task_id.to_owned(),
             closure_intent,
+            targets_not_found,
         })
     })
     .await
