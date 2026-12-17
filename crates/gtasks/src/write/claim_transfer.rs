@@ -36,6 +36,7 @@
 
 mod checkout_binding;
 pub(crate) mod edit_adoption;
+mod holder_evidence;
 
 use std::collections::BTreeSet;
 
@@ -53,6 +54,7 @@ use super::claims::{
 use super::{WriteError, column, task_json};
 
 pub use edit_adoption::{Fingerprint, FingerprintRead};
+pub use holder_evidence::HolderEvidence;
 
 /// The declared task scope of the acting session's definition (`AgentTaskScope`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -105,6 +107,15 @@ impl<'a> Authority<'a> {
         match self {
             Self::Declared(_) => None,
             Self::Installed { project, .. } => Some(*project),
+        }
+    }
+
+    fn local_machine_id(&self) -> &'a str {
+        match self {
+            Self::Declared(acting) => acting.local_machine_id,
+            Self::Installed {
+                local_machine_id, ..
+            } => local_machine_id,
         }
     }
 
@@ -209,11 +220,9 @@ pub enum CheckoutState {
 /// checkout for the content of its pending pre-claim edits. The claimant, named `recipient`
 /// here, is a hand-off's recipient or the session `claim_task` or `create_task` claims for.
 pub trait CheckoutProbe: Send + Sync {
-    fn holder_checkout<'a>(
-        &'a self,
-        holder: &'a str,
-        task_id: &'a str,
-    ) -> BoxFut<'a, CheckoutState>;
+    /// The holder checkout's state, judged from `evidence` alone: the probe reads no rows. The
+    /// transfer compares the same evidence again under its lock.
+    fn holder_checkout<'a>(&'a self, evidence: &'a HolderEvidence) -> BoxFut<'a, CheckoutState>;
 
     /// The absolute checkout root trusted code binds the `recipient` session to, spelled as
     /// the edit ledger stores roots. Never derived from the recipient's ledger. It must be the
@@ -271,6 +280,9 @@ pub enum TransferRefusal {
     Uncommitted(Vec<String>),
     /// The recipient's pending edits changed between the fingerprint read and the lock.
     RecipientEditsChanged,
+    /// The holder's checkout evidence changed between the probe and the lock, or a row of it
+    /// was locked by another writer.
+    HolderCheckoutChanged,
 }
 
 #[derive(Debug)]
@@ -372,7 +384,14 @@ pub(crate) async fn release_claim_as(
         Ok(())
     })
     .await?;
-    inspect(probe, release.holder, release.task_id).await?;
+    inspect(
+        pool,
+        probe,
+        authority.local_machine_id(),
+        release.holder,
+        release.task_id,
+    )
+    .await?;
     pool.transaction(Some(&ClaimedTransition), async |tx| {
         let (mut parties, _) =
             locked_parties(tx, &authority, caller_id, holder_id, None, task_id).await?;
@@ -444,7 +463,14 @@ pub(crate) async fn hand_off_claim_as(
         }
     })
     .await?;
-    inspect(probe, hand_off.holder, hand_off.task_id).await?;
+    inspect(
+        pool,
+        probe,
+        authority.local_machine_id(),
+        hand_off.holder,
+        hand_off.task_id,
+    )
+    .await?;
     let observed = edit_adoption::observe(pool, recipient_id, hand_off.task_id, probe).await?;
     let recipient_lock = AgentTaskClaimMutation(hand_off.recipient);
     let lock: &dyn LockTarget = &recipient_lock;
@@ -520,20 +546,23 @@ fn task_id(task_id: &str) -> Result<Uuid, TransferRefusal> {
     Uuid::parse_str(task_id).map_err(|_| TransferRefusal::TaskNotFound)
 }
 
-/// Ask the probe about the holder's checkout; with none bound, refuse.
+/// Ask the probe about the holder's checkout from its stored evidence; with none bound, refuse.
 async fn inspect(
+    pool: &Pool,
     probe: Option<&dyn CheckoutProbe>,
+    machine: &str,
     holder: &str,
     task_id: &str,
-) -> Result<(), TransferRefusal> {
+) -> Result<(), TransferError> {
     let Some(probe) = probe else {
-        return Err(TransferRefusal::CheckoutUnresolved);
+        return Err(TransferRefusal::CheckoutUnresolved.into());
     };
-    match probe.holder_checkout(holder, task_id).await {
+    let evidence = HolderEvidence::read(pool, machine, holder, task_id).await?;
+    match probe.holder_checkout(&evidence).await {
         CheckoutState::Clean => Ok(()),
         CheckoutState::Dirty(paths) if paths.is_empty() => Ok(()),
-        CheckoutState::Dirty(paths) => Err(TransferRefusal::Uncommitted(paths)),
-        CheckoutState::Unresolved => Err(TransferRefusal::CheckoutUnresolved),
+        CheckoutState::Dirty(paths) => Err(TransferRefusal::Uncommitted(paths).into()),
+        CheckoutState::Unresolved => Err(TransferRefusal::CheckoutUnresolved.into()),
     }
 }
 

@@ -23,7 +23,7 @@ use gobby_core::write_fence::WriteFence;
 use gobby_daemon::task_checkout_probe::GitCheckoutProbe;
 use gobby_tasks::write::claim_transfer::{
     ActingAuthority, CheckoutProbe, CheckoutState, ClaimHandOff, ClaimScope, Fingerprint,
-    FingerprintRead, hand_off_claim,
+    FingerprintRead, HolderEvidence, hand_off_claim,
 };
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
@@ -211,7 +211,15 @@ impl Fixture {
     }
 
     async fn holder(&self) -> CheckoutState {
-        self.probe.holder_checkout(HOLDER, TASK).await
+        self.inspect(HOLDER).await
+    }
+
+    /// The probe's answer on `holder`'s evidence for TASK, read as the transfer reads it.
+    async fn inspect(&self, holder: &str) -> CheckoutState {
+        let evidence = HolderEvidence::read(&self.pool, MACHINE, holder, TASK)
+            .await
+            .expect("the holder's evidence");
+        self.probe.holder_checkout(&evidence).await
     }
 }
 
@@ -538,10 +546,7 @@ async fn only_a_holder_on_this_machine_is_inspected() -> Result<()> {
     let fixture = Fixture::open().await?;
     assert_eq!(fixture.holder().await, CheckoutState::Clean);
     for holder in ["not-a-session", "30000000-0000-4000-8000-000000026799"] {
-        assert_eq!(
-            fixture.probe.holder_checkout(holder, TASK).await,
-            CheckoutState::Unresolved
-        );
+        assert_eq!(fixture.inspect(holder).await, CheckoutState::Unresolved);
     }
     fixture
         .sql(&format!(

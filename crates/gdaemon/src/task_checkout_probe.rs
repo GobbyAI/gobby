@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gobby_core::daemon_git::DaemonGit;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use gobby_tasks::write::claim_transfer::{CheckoutProbe, CheckoutState};
+use gobby_tasks::write::claim_transfer::{CheckoutProbe, CheckoutState, HolderEvidence};
 use uuid::Uuid;
 
 /// Reads checkouts registered on one machine.
@@ -21,11 +21,7 @@ impl GitCheckoutProbe {
 }
 
 impl CheckoutProbe for GitCheckoutProbe {
-    fn holder_checkout<'a>(
-        &'a self,
-        _holder: &'a str,
-        _task_id: &'a str,
-    ) -> BoxFut<'a, CheckoutState> {
+    fn holder_checkout<'a>(&'a self, _evidence: &'a HolderEvidence) -> BoxFut<'a, CheckoutState> {
         Box::pin(async { CheckoutState::Unresolved })
     }
 }

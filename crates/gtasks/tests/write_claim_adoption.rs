@@ -15,8 +15,8 @@ use gobby_core::write_fence::WriteFence;
 use gobby_tasks::write::WriteError;
 use gobby_tasks::write::claim_transfer::{
     ActingAuthority, CheckoutProbe, CheckoutState, ClaimHandOff, ClaimRelease, ClaimScope,
-    Fingerprint, FingerprintRead, TransferError, TransferRefusal, Transferred, hand_off_claim,
-    release_claim,
+    Fingerprint, FingerprintRead, HolderEvidence, TransferError, TransferRefusal, Transferred,
+    hand_off_claim, release_claim,
 };
 use serde_json::{Value, json};
 use tokio_postgres::Client;
@@ -76,11 +76,7 @@ fn with_hand_offs(test: impl AsyncFnOnce(Arc<Client>, Pool) -> Result<()>) -> Re
 struct Unbound;
 
 impl CheckoutProbe for Unbound {
-    fn holder_checkout<'a>(
-        &'a self,
-        _holder: &'a str,
-        _task_id: &'a str,
-    ) -> BoxFut<'a, CheckoutState> {
+    fn holder_checkout<'a>(&'a self, _evidence: &'a HolderEvidence) -> BoxFut<'a, CheckoutState> {
         Box::pin(async { CheckoutState::Clean })
     }
 }
@@ -135,11 +131,7 @@ impl Scripted {
 }
 
 impl CheckoutProbe for Scripted {
-    fn holder_checkout<'a>(
-        &'a self,
-        _holder: &'a str,
-        _task_id: &'a str,
-    ) -> BoxFut<'a, CheckoutState> {
+    fn holder_checkout<'a>(&'a self, _evidence: &'a HolderEvidence) -> BoxFut<'a, CheckoutState> {
         Box::pin(async { CheckoutState::Clean })
     }
 
