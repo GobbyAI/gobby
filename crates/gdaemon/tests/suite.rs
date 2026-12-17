@@ -264,6 +264,10 @@ mod mcp_cancel;
 #[path = "mcp_client.rs"]
 mod mcp_client;
 
+#[cfg(all(unix, feature = "mcp-fixture"))]
+#[path = "mcp_client_stdio.rs"]
+mod mcp_client_stdio;
+
 #[path = "mcp_compat_client.rs"]
 mod mcp_compat_client;
 
@@ -363,6 +367,9 @@ mod node_agents;
 
 #[path = "node_checkouts.rs"]
 mod node_checkouts;
+
+#[path = "node_code_index_warning.rs"]
+mod node_code_index_warning;
 
 #[path = "node_command_corpus.rs"]
 mod node_command_corpus;
