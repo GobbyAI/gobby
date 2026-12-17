@@ -1420,6 +1420,52 @@ async fn rules_browser_lists_filter_and_detail_keep_global() -> Result<()> {
 }
 
 #[tokio::test]
+async fn rule_detail_route_reads_rules_named_like_the_facets() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    for name in [PROBE, "groups", "tags"] {
+        for (project, group) in [(None, "visible-global"), (Some(CLAIM), "visible-project")] {
+            seed(&fixture, name, project, true, group, &definition(group)).await?;
+        }
+    }
+    let cookie = fixture.confined_cookie(&CLAIM.to_string());
+    let read = async |uri: String| {
+        fixture
+            .send(Method::GET, &uri, &Value::Null, Some(&cookie))
+            .await
+    };
+    for name in [PROBE, "groups", "tags"] {
+        let uri = format!("{RULES}/{name}/detail");
+        for (suffix, group) in [
+            (String::new(), "visible-global"),
+            (format!("?project_id={CLAIM}"), "visible-project"),
+        ] {
+            let reply = read(format!("{uri}{suffix}")).await?;
+            status(&reply, 200, &uri);
+            assert_eq!(reply.body["rule"]["name"], name, "{uri}{suffix}");
+            assert_eq!(reply.body["rule"]["group"], group, "{uri}{suffix}");
+        }
+        let reply = read(format!("{uri}?project_id={FOREIGN}")).await?;
+        status(&reply, 403, "foreign selector");
+        assert!(reply.body.to_string().contains("Browser project mismatch"));
+    }
+    let detail = read(format!("{DETAIL}/detail")).await?;
+    assert_eq!(detail.body, read(DETAIL.to_owned()).await?.body);
+    let missing = read(format!("{RULES}/synthetic-absent/detail")).await?;
+    status(&missing, 404, "absent rule");
+    assert_eq!(
+        missing.body,
+        json!({"detail": "Rule 'synthetic-absent' not found"})
+    );
+    for facet in ["groups", "tags"] {
+        let reply = read(format!("{RULES}/{facet}")).await?;
+        status(&reply, 200, facet);
+        assert!(reply.body[facet].is_array(), "{facet}: {}", reply.body);
+    }
+    assert_eq!(fixture.relays(), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn rules_browser_write_and_mcp_rows_refuse_at_door() -> Result<()> {
     let fixture = Fixture::open().await?;
     let cookie = fixture.confined_cookie(&CLAIM.to_string());
