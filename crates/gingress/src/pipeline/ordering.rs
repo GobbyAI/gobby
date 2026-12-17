@@ -209,6 +209,7 @@ impl HookManager {
                 return Ok(HookResponse::default());
             }
             let mut replayed_context = Vec::new();
+            let mut replayed_startup = StagedEffects::default();
             for mut replay in route.replays {
                 // The replay cannot spend the current delivery's receipt identity.
                 let effect = match (replay.event_type, verified_post) {
@@ -225,6 +226,7 @@ impl HookManager {
                     deadline,
                     admission,
                     effect,
+                    StartupCarry::Replay(&mut replayed_startup),
                 )
                 .await
                 {
@@ -245,24 +247,36 @@ impl HookManager {
                 .map_or(RoutedEffect::None, |(owner, id)| {
                     RoutedEffect::Receipt(owner, id)
                 });
-            let (mut response, prepared) =
-                match dispatch_routed(ports, event, scope, project, deadline, admission, effect)
-                    .await
-                {
-                    Err(DispatchError::Handler(HandlerError::Ingress { reason })) => (
-                        HookResponse {
-                            decision: HookDecision::Block,
-                            reason: Some(reason),
-                            ..Default::default()
-                        },
-                        None,
-                    ),
-                    Ok((mut response, prepared)) => {
-                        response.add_context(replayed_context, true);
-                        (response, prepared)
-                    }
-                    Err(error) => return Err(error),
-                };
+            let (mut response, prepared) = match dispatch_routed(
+                ports,
+                event,
+                scope,
+                project,
+                deadline,
+                admission,
+                effect,
+                StartupCarry::Delivery(&mut replayed_startup),
+            )
+            .await
+            {
+                Err(DispatchError::Handler(HandlerError::Ingress { reason })) => {
+                    let response = HookResponse {
+                        decision: HookDecision::Block,
+                        reason: Some(reason),
+                        ..Default::default()
+                    };
+                    // The refused delivery still settles what it carried, or refuses.
+                    let prepared =
+                        settle_startup(event, &response, scope, effect, &mut replayed_startup)
+                            .await?;
+                    (response, prepared)
+                }
+                Ok((mut response, prepared)) => {
+                    response.add_context(replayed_context, true);
+                    (response, prepared)
+                }
+                Err(error) => return Err(error),
+            };
             if self.receipt_preparation.is_some() {
                 response.metadata.remove("_gobby_delivery_receipt");
                 response.metadata.remove(FORCE_CONTINUE_BUDGET);
@@ -297,12 +311,22 @@ impl HookManager {
     }
 }
 
+#[derive(Clone, Copy)]
 enum RoutedEffect<'a> {
     None,
     Receipt(&'a dyn ReceiptPreparation, &'a str),
     PostCompact(VerifiedPostCompact),
 }
 
+/// Where a routed event's unsettled startup staged effects go: a delivery carries the held
+/// replays' effects in and settles them under its own receipt; a replay, which cannot spend the
+/// delivery's receipt identity, hands its effects on to the delivery.
+enum StartupCarry<'a> {
+    Delivery(&'a mut StagedEffects),
+    Replay(&'a mut StagedEffects),
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_routed(
     ports: &DispatchPorts<'_>,
     event: &mut HookEvent,
@@ -311,6 +335,98 @@ async fn dispatch_routed(
     deadline: Instant,
     admission: &mut dyn AdmissionRelease,
     effect: RoutedEffect<'_>,
+    carry: StartupCarry<'_>,
+) -> Result<(HookResponse, Option<PreparedReceipt>), DispatchError> {
+    match carry {
+        StartupCarry::Replay(handed_on) => {
+            let mut startup = StagedEffects::default();
+            let result = route_unsettled(
+                ports,
+                event,
+                scope,
+                admitted_project,
+                deadline,
+                admission,
+                effect,
+                &mut startup,
+                true,
+            )
+            .await;
+            // Hand on before any failure is reported: the replay's startup pass still ran.
+            *handed_on = handed_on.merge(&startup);
+            result
+        }
+        StartupCarry::Delivery(startup) => {
+            // Unsettled effects stay in `startup` on every exit, a failed one included.
+            let (response, prepared) = route_unsettled(
+                ports,
+                event,
+                scope,
+                admitted_project,
+                deadline,
+                admission,
+                effect,
+                startup,
+                false,
+            )
+            .await?;
+            let settled = settle_startup(event, &response, scope, effect, startup).await?;
+            Ok((response, prepared.or(settled)))
+        }
+    }
+}
+
+/// Settle the startup staged effects a delivery left unsettled under its own receipt, or refuse.
+async fn settle_startup(
+    event: &HookEvent,
+    response: &HookResponse,
+    scope: EpochScope,
+    effect: RoutedEffect<'_>,
+    startup: &mut StagedEffects,
+) -> Result<Option<PreparedReceipt>, DispatchError> {
+    if *startup == StagedEffects::default() {
+        return Ok(None);
+    }
+    let session = session_id(event)
+        .map(str::parse::<Uuid>)
+        .transpose()
+        .map_err(|_| DispatchError::Rule(DriverError::InputUnavailable))?
+        .map(|session| session.to_string());
+    let prepared = match (effect, session) {
+        (RoutedEffect::Receipt(owner, envelope_id), Some(session_id)) => {
+            owner
+                .prepare(receipt_request(
+                    event,
+                    response,
+                    scope,
+                    &session_id,
+                    envelope_id,
+                    startup,
+                ))
+                .await?
+        }
+        _ => None,
+    };
+    if prepared.is_none() {
+        return Err(DispatchError::Rule(DriverError::SeamUnavailable));
+    }
+    *startup = StagedEffects::default();
+    Ok(prepared)
+}
+
+/// Route one event. Startup staged effects it does not settle under the delivery's own receipt
+/// are left in `startup` for the caller.
+#[allow(clippy::too_many_arguments)]
+async fn route_unsettled(
+    ports: &DispatchPorts<'_>,
+    event: &mut HookEvent,
+    scope: EpochScope,
+    admitted_project: Option<Uuid>,
+    deadline: Instant,
+    admission: &mut dyn AdmissionRelease,
+    effect: RoutedEffect<'_>,
+    startup: &mut StagedEffects,
+    replay: bool,
 ) -> Result<(HookResponse, Option<PreparedReceipt>), DispatchError> {
     // Only the in-process deferred activation may leave startup effects for the receipt.
     event.metadata.remove(STARTUP_STAGED_EFFECTS);
@@ -339,7 +455,6 @@ async fn dispatch_routed(
     if project.source == ProjectSource::Skipped {
         return Ok((HookResponse::default(), None));
     }
-    let mut startup = StagedEffects::default();
     if !start {
         if let Some(response) = ports
             .sessions
@@ -350,38 +465,12 @@ async fn dispatch_routed(
         }
         let activated =
             flush_deferred_session_materialization(ports.deferred, event, deadline, ports.grok)
-                .await
-                .map_err(DispatchError::Handler)?;
-        startup = take_startup_staged_effects(event)?;
-        if let Some(response) = activated {
-            if startup == StagedEffects::default() {
-                return Ok((response, None));
-            }
-            // A blocked start still records what its pass staged, under the delivery.
-            let session = session_id(event)
-                .map(str::parse::<Uuid>)
-                .transpose()
-                .map_err(|_| DispatchError::Rule(DriverError::InputUnavailable))?
-                .map(|session| session.to_string());
-            let prepared = match (effect, session) {
-                (RoutedEffect::Receipt(owner, envelope_id), Some(session_id)) => {
-                    owner
-                        .prepare(receipt_request(
-                            event,
-                            &response,
-                            scope,
-                            &session_id,
-                            envelope_id,
-                            &startup,
-                        ))
-                        .await?
-                }
-                _ => None,
-            };
-            if prepared.is_none() {
-                return Err(DispatchError::Rule(DriverError::SeamUnavailable));
-            }
-            return Ok((response, prepared));
+                .await;
+        // Take what the pass staged before any activation failure propagates.
+        *startup = startup.merge(&take_startup_staged_effects(event)?);
+        if let Some(response) = activated.map_err(DispatchError::Handler)? {
+            // A blocked start still records what its pass staged: the caller settles it.
+            return Ok((response, None));
         }
     }
     if let Some(response) = ports.sessions.post_activation(event, scope).await? {
@@ -445,8 +534,14 @@ async fn dispatch_routed(
     } else {
         Vec::new()
     };
-    // The startup pass staged first; the delivery's own effects win.
-    let staged_effects = startup.merge(&staged_effects);
+    // The startup pass staged first; the delivery's own effects win. A replay hands its
+    // startup effects on instead, since it has no receipt of its own. `startup` keeps them
+    // until the receipt is prepared.
+    let staged_effects = if replay {
+        staged_effects
+    } else {
+        startup.merge(&staged_effects)
+    };
     let has_staged_effects = staged_effects != StagedEffects::default();
     if receipt.is_none() && (has_eager_changes || has_staged_effects) {
         return Err(DispatchError::Rule(DriverError::SeamUnavailable));
@@ -502,6 +597,9 @@ async fn dispatch_routed(
     };
     if has_staged_effects && prepared.is_none() {
         return Err(DispatchError::Rule(DriverError::SeamUnavailable));
+    }
+    if prepared.is_some() {
+        *startup = StagedEffects::default();
     }
 
     response.add_context(discovery_context, false);

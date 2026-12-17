@@ -1761,8 +1761,11 @@ fn a_delivery_without_a_handler_keeps_startup_staged_effects_in_the_receipt() {
     script.startup_staged = Some(started());
     let mut delivery = event(HookEventType::BeforeAgent);
     let (result, staged) = startup_delivery(&script, &mut delivery, true);
-    assert_eq!(result, Ok(HookResponse::default()));
+    let response = result.unwrap();
     script.finished();
+    assert_eq!(response.decision, HookDecision::Allow);
+    assert_eq!(response.reason, None);
+    assert!(response.metadata.contains_key("_gobby_delivery_receipt"));
     let staged = staged.expect("a handlerless delivery prepares its receipt");
     assert_eq!(staged.session_variables, Some(json!({"started": true})));
 }
