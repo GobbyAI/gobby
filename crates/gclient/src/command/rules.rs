@@ -368,6 +368,7 @@ async fn toggle(
     match reply.status {
         StatusCode::OK => {
             let done = if enabled { "Enabled" } else { "Disabled" };
+            let name = escape_terminal_text(name);
             Ok(printed(format!("{done} rule: {name}\n")))
         }
         StatusCode::NOT_FOUND => Err(not_found(name)),
@@ -388,7 +389,7 @@ async fn toggle(
 fn not_found(name: &str) -> CommandError {
     CommandError {
         code: 1,
-        message: format!("Rule not found: {name}"),
+        message: format!("Rule not found: {}", escape_terminal_text(name)),
     }
 }
 
@@ -399,14 +400,14 @@ fn pick(rule: &Value, fields: &[&str]) -> Value {
         .collect()
 }
 
-/// A stored value as Python's `str` prints it.
+/// A stored value as Python's `str` prints it, escaped for the terminal.
 fn text(value: &Value) -> String {
     match value {
         Value::Null => "None".into(),
         Value::Bool(true) => "True".into(),
         Value::Bool(false) => "False".into(),
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
+        Value::String(text) => escape_terminal_text(text).into_owned(),
+        other => escape_terminal_text(&other.to_string()).into_owned(),
     }
 }
 
@@ -449,6 +450,7 @@ fn misused(help: &str, message: &str) -> OperatorOutput {
         .split(" [OPTIONS]")
         .next()
         .unwrap_or_default();
+    let message = escape_terminal_text(message);
     refused(format!(
         "{usage}\nTry '{command} --help' for help.\n\nError: {message}\n"
     ))

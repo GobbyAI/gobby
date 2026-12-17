@@ -346,3 +346,141 @@ async fn json_prints_only_the_fields_the_python_cli_prints() {
         assert_eq!(printed, expected, "{arguments:?}");
     }
 }
+
+/// `label` followed by a terminal control and a bidi override.
+fn raw(label: &str) -> String {
+    format!("{label}\u{1b}\u{202e}")
+}
+
+/// `raw(label)` as a terminal may show it.
+fn shown(label: &str) -> String {
+    format!(r"{label}\u{{1b}}\u{{202e}}")
+}
+
+#[tokio::test]
+async fn list_escapes_daemon_text() {
+    let mut row = rule();
+    for field in ["name", "group", "event"] {
+        row[field] = json!(raw(field));
+    }
+    row["description"] = json!(raw("text") + "\n  on   forged");
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue(
+        "GET",
+        "/api/rules",
+        200,
+        json!({"count": 1, "rules": [row]}),
+    );
+    let (name, group) = (shown("name"), shown("group"));
+    let (event, text) = (shown("event"), shown("text"));
+    assert_eq!(
+        run_in(&daemon, &["list"]).await,
+        OperatorOutput {
+            exit: 0,
+            stdout: format!("  on   {name} [{group}]  ({event}) - {text}\\n  on   forged\n"),
+            stderr: String::new(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn show_escapes_daemon_text() {
+    let mut row = rule();
+    for field in ["name", "event", "group", "source", "when"] {
+        row[field] = json!(raw(field));
+    }
+    row["description"] = json!(raw("text") + "\nEnabled: False");
+    row["priority"] = json!([raw("priority")]);
+    row["tags"] = json!([raw("first"), raw("second")]);
+    row["effects"] = json!([{"reason": raw("reason")}]);
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue("GET", "/api/rules/", 200, json!({"rule": row}));
+    let expected = [
+        format!("Name: {}", shown("name")),
+        format!("Description: {}\\nEnabled: False", shown("text")),
+        format!("Event: {}", shown("event")),
+        format!("Group: {}", shown("group")),
+        "Enabled: True".into(),
+        r#"Priority: ["priority\u001b\u{202e}"]"#.into(),
+        format!("Source: {}", shown("source")),
+        format!("When: {}", shown("when")),
+        format!("Tags: {}, {}", shown("first"), shown("second")),
+        "Effects: [\n  {\n    \"reason\": \"reason\\u001b\\u202e\"\n  }\n]\n".into(),
+    ];
+    assert_eq!(
+        run_in(&daemon, &["show", "cli-v5a-rule"]).await,
+        OperatorOutput {
+            exit: 0,
+            stdout: expected.join("\n"),
+            stderr: String::new(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn named_rules_are_escaped_in_every_answer() {
+    let (name, reason) = (shown("rule"), shown("reason"));
+    let missing = format!("Rule not found: {name}\n");
+    let refusal = format!("Error toggling rule: HTTP 403: {reason}\n");
+    for (verb, method, status, exit, stdout, stderr) in [
+        (
+            "enable",
+            "PUT",
+            200,
+            0,
+            format!("Enabled rule: {name}\n"),
+            "",
+        ),
+        (
+            "disable",
+            "PUT",
+            200,
+            0,
+            format!("Disabled rule: {name}\n"),
+            "",
+        ),
+        ("show", "GET", 404, 1, String::new(), missing.as_str()),
+        ("enable", "PUT", 404, 1, String::new(), &missing),
+        ("disable", "PUT", 403, 1, String::new(), &refusal),
+    ] {
+        let daemon = MockDaemon::start("operator").await;
+        let reply = json!({"detail": raw("reason")});
+        daemon.enqueue(method, "/api/rules/", status, reply);
+        let stderr = stderr.to_owned();
+        assert_eq!(
+            run_in(&daemon, &[verb, &raw("rule")]).await,
+            OperatorOutput {
+                exit,
+                stdout,
+                stderr
+            },
+            "{verb} {status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn usage_errors_escape_the_words_they_repeat() {
+    let (word, option) = (raw("word"), raw("--option"));
+    let (shown_word, shown_option) = (shown("word"), shown("--option"));
+    let no_option = format!("No such option '{shown_option}'.");
+    for (arguments, message) in [
+        (
+            &[word.as_str()][..],
+            format!("No such command '{shown_word}'."),
+        ),
+        (&[&option], no_option.clone()),
+        (&["list", &option], no_option),
+        (
+            &["show", "cli-v5a-rule", &word],
+            format!("Got unexpected extra argument ({shown_word})"),
+        ),
+    ] {
+        let daemon = MockDaemon::start("operator").await;
+        let output = run_in(&daemon, arguments).await;
+        assert_eq!((output.exit, output.stdout.as_str()), (2, ""));
+        let printed = output.stderr.split_once("\n\n").map(|(_, error)| error);
+        assert_eq!(printed, Some(format!("Error: {message}\n").as_str()));
+        assert!(daemon.requests().is_empty());
+    }
+}
