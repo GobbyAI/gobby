@@ -582,7 +582,6 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             }));
         if let Some(id) = session_id
             && outcome.response.decision == HookDecision::Block
-            && (!runner.gates.is_empty() || runner.refused_rule.is_some())
         {
             let step = outcome
                 .eager_changes
