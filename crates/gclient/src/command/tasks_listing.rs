@@ -126,7 +126,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
         let mut value = || {
             attached
                 .or_else(|| arguments.next())
-                .ok_or_else(|| usage(&format!("Option '{flag}' requires an argument.")))
+                .ok_or_else(|| click_error(&format!("Option '{flag}' requires an argument.")))
         };
         match flag {
             "--state" => {
@@ -164,12 +164,14 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
                     "--json" => &mut options.json,
                     "--help" if attached.is_none() => return Err(help()),
                     _ if flag.starts_with('-') => {
-                        return Err(usage(&format!("No such option: {flag}")))
+                        return Err(usage(&format!("No such option '{flag}'.")))
                     }
                     _ => return Err(usage(&format!("Got unexpected extra argument ({flag})"))),
                 };
                 if attached.is_some() {
-                    return Err(usage(&format!("Option '{flag}' does not take a value.")));
+                    return Err(click_error(&format!(
+                        "Option '{flag}' does not take a value."
+                    )));
                 }
                 *target = true;
             }
@@ -199,7 +201,7 @@ fn parse_ready(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
         let mut value = || {
             attached
                 .or_else(|| arguments.next())
-                .ok_or_else(|| ready_usage(&format!("Option '{flag}' requires an argument.")))
+                .ok_or_else(|| click_error(&format!("Option '{flag}' requires an argument.")))
         };
         match flag {
             "--limit" | "-n" => {
@@ -224,12 +226,12 @@ fn parse_ready(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             "--flat" if attached.is_none() => options.flat = true,
             "--help" if attached.is_none() => return Err(ready_help()),
             "--json" | "--flat" | "--help" => {
-                return Err(ready_usage(&format!(
+                return Err(click_error(&format!(
                     "Option '{flag}' does not take a value."
                 )));
             }
             _ if flag.starts_with('-') => {
-                return Err(ready_usage(&format!("No such option: {flag}")));
+                return Err(ready_usage(&format!("No such option '{flag}'.")));
             }
             _ => {
                 return Err(ready_usage(&format!(
@@ -241,7 +243,10 @@ fn parse_ready(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
     Ok(options)
 }
 
-fn split_option<'a>(argument: &'a str, short_flags: &[&'a str]) -> (&'a str, Option<&'a str>) {
+pub(super) fn split_option<'a>(
+    argument: &'a str,
+    short_flags: &[&'a str],
+) -> (&'a str, Option<&'a str>) {
     if argument.starts_with("--") {
         return argument
             .split_once('=')
@@ -311,20 +316,30 @@ fn invalid_choice(flag: &str, value: &str, choices: &[&str]) -> OperatorOutput {
 }
 
 fn usage(message: &str) -> OperatorOutput {
+    click_usage("list", message)
+}
+
+fn ready_usage(message: &str) -> OperatorOutput {
+    click_usage("ready", message)
+}
+
+/// A Click usage error: the usage header, then the escaped error line.
+pub(super) fn click_usage(verb: &str, message: &str) -> OperatorOutput {
     OperatorOutput {
         exit: 2,
-        stderr: format!("Usage: gobby tasks list [OPTIONS]\nTry 'gobby tasks list --help' for help.\n\nError: {message}\n"),
+        stderr: format!(
+            "Usage: gobby tasks {verb} [OPTIONS]\nTry 'gobby tasks {verb} --help' for help.\n\nError: {}\n",
+            escape_terminal_text(message)
+        ),
         ..OperatorOutput::default()
     }
 }
 
-fn ready_usage(message: &str) -> OperatorOutput {
+/// A Click option-value error, which Click prints without the usage header.
+pub(super) fn click_error(message: &str) -> OperatorOutput {
     OperatorOutput {
         exit: 2,
-        stderr: format!(
-            "Usage: gobby tasks ready [OPTIONS]\nTry 'gobby tasks ready --help' for help.\n\nError: {}\n",
-            escape_terminal_text(message)
-        ),
+        stderr: format!("Error: {}\n", escape_terminal_text(message)),
         ..OperatorOutput::default()
     }
 }
