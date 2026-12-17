@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::{Reader, Reference, failure, pluck};
 
 /// The fields Python's `Worktree.to_dict` answers, in its order.
-const ROW: &[&str] = &[
+pub(crate) const ROW: &[&str] = &[
     "id",
     "project_id",
     "machine_id",

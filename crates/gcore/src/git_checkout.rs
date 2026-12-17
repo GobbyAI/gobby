@@ -72,23 +72,7 @@ impl Checkout {
     /// `git status --porcelain`. Unavailable when the index holds a gitlink, whose submodule
     /// the read does not enter.
     pub async fn has_uncommitted(&self) -> Result<bool, Unavailable> {
-        if self.holds_gitlink {
-            return Err(Unavailable);
-        }
-        let output = self
-            .run(
-                &[
-                    "status",
-                    "--porcelain=v1",
-                    "-z",
-                    "--untracked-files=no",
-                    "--no-renames",
-                    "--ignore-submodules=all",
-                ],
-                STATUS_TIMEOUT,
-            )
-            .await?;
-        let stdout = success(output)?;
+        let stdout = self.porcelain_status("--untracked-files=no").await?;
         Ok(stdout
             .split(|&byte| byte == 0)
             .filter(|record| !record.is_empty())
@@ -97,6 +81,51 @@ impl Checkout {
                     .get(1)
                     .is_some_and(|&column| column != b' ' && column != b'?')
             }))
+    }
+
+    /// Hold the checkout used to observe repository-relative paths with pending changes.
+    pub async fn dirty_paths(&self) -> Result<(File, Vec<String>), Unavailable> {
+        let stdout = self.porcelain_status("--untracked-files=all").await?;
+        let root = self.root.try_clone().map_err(|_| Unavailable)?;
+        if stdout.is_empty() {
+            return Ok((root, Vec::new()));
+        }
+        let paths = stdout
+            .strip_suffix(b"\0")
+            .ok_or(Unavailable)?
+            .split(|&byte| byte == 0)
+            .map(|record| {
+                let path = record
+                    .get(3..)
+                    .filter(|path| !path.is_empty())
+                    .ok_or(Unavailable)?;
+                if record[2] != b' ' {
+                    return Err(Unavailable);
+                }
+                String::from_utf8(path.to_vec()).map_err(|_| Unavailable)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok((root, paths))
+    }
+
+    async fn porcelain_status(&self, untracked: &str) -> Result<Vec<u8>, Unavailable> {
+        if self.holds_gitlink {
+            return Err(Unavailable);
+        }
+        success(
+            self.run(
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    untracked,
+                    "--no-renames",
+                    "--ignore-submodules=all",
+                ],
+                STATUS_TIMEOUT,
+            )
+            .await?,
+        )
     }
 
     /// `git rev-list --count --left-right reference...HEAD`.

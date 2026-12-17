@@ -56,12 +56,13 @@ const CLAIMED_GETS: &[&str] = &[
 /// The trace a confined caller owns, at the path the owed detail gap case requests.
 const OWN_TRACE: &str = "0b5e0000000000000000000000000d01";
 
-/// The metric and retained trace reads OBS claims natively.
+/// The metric, retained trace and unmodeled observation reads OBS claims natively.
 const CLAIMED_READS: &[&str] = &[
     "/api/metrics/current",
     "/api/metrics/snapshots",
     "/api/traces",
     "/api/traces/0b5e0000000000000000000000000d01",
+    "/api/observations/unmodeled",
 ];
 
 /// Recorded metric and trace cases that need no rows, or no spans.
@@ -127,7 +128,7 @@ async fn answer(door: &FrontDoor, uri: &str) -> (StatusCode, HeaderMap, Bytes) {
 }
 
 #[tokio::test]
-async fn obs_claims_only_the_eight_reads_with_project_scope() {
+async fn obs_claims_only_the_nine_reads_with_their_browser_scope() {
     let obs = FAMILIES
         .iter()
         .find(|family| family.name() == "obs")
@@ -151,9 +152,16 @@ async fn obs_claims_only_the_eight_reads_with_project_scope() {
             "GET {path} claim"
         );
         if claimed {
+            // Unmodeled observations carry no project, so a confined browser is refused
+            // there (coordinator ruling 3a6863d1); every other read is project-scoped.
+            let expected = if path == UNMODELED {
+                ObjectScope::Refuse
+            } else {
+                ObjectScope::ProjectSelector
+            };
             assert_eq!(
                 scope.object_scope(&Method::GET, path),
-                Some(ObjectScope::ProjectSelector),
+                Some(expected),
                 "GET {path} scope"
             );
             for method in [Method::POST, Method::PUT, Method::DELETE] {
@@ -965,5 +973,204 @@ async fn metric_trace_reads_serve_confined_callers() -> Result<()> {
         .await?
         .get(0);
     assert_eq!(spans, 7, "the reads write no span");
+    Ok(())
+}
+
+/// The recorded unmodeled observation cases; their seeds use distinct sources.
+const OBSERVATION_CASES: &[&str] = &[
+    "obs_observations_none",
+    "obs_observations_limit_zero",
+    "obs_observations_source",
+    "obs_observations_source_kind",
+];
+
+const UNMODELED: &str = "/api/observations/unmodeled";
+
+/// Two observations under a source of this test only, at fixed instants: one last seen with
+/// microseconds and one on a whole second, so both `isoformat()` shapes are pinned.
+async fn seed_native_observations(db: &TestDb) -> Result<()> {
+    db.client
+        .batch_execute(
+            r#"INSERT INTO unmodeled_observations (source, kind, name, server_name, tool_type,
+                 count, first_seen_at, last_seen_at, example_session_id, sample_keys,
+                 sample_hash)
+             VALUES
+               ('obs-unmodeled-native', 'payload_key', 'synthetic_key_delta', '', '', 9,
+                '2026-08-01 10:00:00+00', '2026-08-01 12:00:00.123456+00',
+                '0b5e0000-0000-4000-8000-000000000e02', '["delta"]', 'synthetic-hash-delta'),
+               ('obs-unmodeled-native', 'tool_field', 'synthetic_field_epsilon',
+                'synthetic-server', 'mcp', 3, '2026-08-01 08:00:00+00',
+                '2026-08-01 09:30:00+00', NULL, '[]', 'synthetic-hash-epsilon');"#,
+        )
+        .await?;
+    Ok(())
+}
+
+/// The single item of Python's 422 for one failed query parameter.
+fn one_detail(reply: &Reply, label: &str) -> Result<Value> {
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{label}: status"
+    );
+    let body = reply.json()?;
+    let detail = body["detail"].as_array().context("422 detail list")?;
+    assert_eq!(detail.len(), 1, "{label}: one failed parameter");
+    Ok(detail[0].clone())
+}
+
+#[tokio::test]
+async fn unmodeled_observations_match_python() -> Result<()> {
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    let mut cases = Vec::new();
+    for name in OBSERVATION_CASES {
+        cases.push(Case::load((*name).to_owned())?);
+    }
+    for case in &cases {
+        seed_case(&db, case).await?;
+    }
+    seed_native_observations(&db).await?;
+    let door = ObsDoor::new(&db).await?;
+    for case in &cases {
+        assert_case(&door, case).await?;
+    }
+
+    let operator = format!("gobby_session={TOKEN}");
+    let operator = Some(operator.as_str());
+    let native = format!("{UNMODELED}?source=obs-unmodeled-native");
+    let reply = door.get(&native, operator).await?;
+    assert_eq!(reply.status, StatusCode::OK, "native source: status");
+    assert_eq!(
+        reply
+            .headers
+            .get("content-type")
+            .map(|value| value.as_bytes()),
+        Some(&b"application/json"[..]),
+        "native source: content type"
+    );
+    let delta = json!({
+        "source": "obs-unmodeled-native",
+        "kind": "payload_key",
+        "name": "synthetic_key_delta",
+        "server_name": "",
+        "tool_type": "",
+        "count": 9,
+        "first_seen_at": "2026-08-01T10:00:00+00:00",
+        "last_seen_at": "2026-08-01T12:00:00.123456+00:00",
+        "example_session_id": "0b5e0000-0000-4000-8000-000000000e02",
+        "sample_keys": ["delta"],
+        "sample_hash": "synthetic-hash-delta",
+    });
+    let epsilon = json!({
+        "source": "obs-unmodeled-native",
+        "kind": "tool_field",
+        "name": "synthetic_field_epsilon",
+        "server_name": "synthetic-server",
+        "tool_type": "mcp",
+        "count": 3,
+        "first_seen_at": "2026-08-01T08:00:00+00:00",
+        "last_seen_at": "2026-08-01T09:30:00+00:00",
+        "example_session_id": null,
+        "sample_keys": [],
+        "sample_hash": "synthetic-hash-epsilon",
+    });
+    assert_eq!(
+        reply.json()?,
+        json!({
+            "count_semantics": gobby_obs::observations::COUNT_SEMANTICS,
+            "observations": [delta, epsilon],
+        }),
+        "native source: Python's row projection, highest count first"
+    );
+
+    // The limit truncates the ordered worklist.
+    let first = door.get(&format!("{native}&limit=1"), operator).await?;
+    assert_eq!(first.status, StatusCode::OK, "limit=1: status");
+    assert_eq!(
+        first.json()?["observations"],
+        json!([delta]),
+        "limit=1: the highest count only"
+    );
+
+    // FastAPI bounds the limit to 1..=500 and refuses a non-integer.
+    let over = door
+        .get(&format!("{UNMODELED}?limit=501"), operator)
+        .await?;
+    assert_eq!(
+        one_detail(&over, "limit=501")?,
+        json!({
+            "type": "less_than_equal",
+            "loc": ["query", "limit"],
+            "msg": "Input should be less than or equal to 500",
+            "input": "501",
+            "ctx": {"le": 500},
+        }),
+        "limit=501"
+    );
+    let word = door
+        .get(&format!("{UNMODELED}?limit=abc"), operator)
+        .await?;
+    assert_eq!(
+        one_detail(&word, "limit=abc")?,
+        json!({
+            "type": "int_parsing",
+            "loc": ["query", "limit"],
+            "msg": "Input should be a valid integer, unable to parse string as an integer",
+            "input": "abc",
+        }),
+        "limit=abc"
+    );
+    let edge = door.get(&format!("{native}&limit=500"), operator).await?;
+    assert_eq!(edge.status, StatusCode::OK, "limit=500 is admitted");
+
+    // Python reads an empty filter as no filter.
+    let absent = door
+        .get(&format!("{UNMODELED}?kind=payload_key&limit=500"), operator)
+        .await?;
+    assert_eq!(absent.status, StatusCode::OK, "kind only: status");
+    let absent = absent.json()?;
+    let sources: std::collections::BTreeSet<&str> = absent["observations"]
+        .as_array()
+        .context("observations list")?
+        .iter()
+        .filter_map(|row| row["source"].as_str())
+        .collect();
+    assert!(
+        sources.contains("obs-unmodeled-native") && sources.contains("obs-observations-source"),
+        "a kind filter alone spans sources: {sources:?}"
+    );
+    let empty = door
+        .get(
+            &format!("{UNMODELED}?source=&kind=payload_key&limit=500"),
+            operator,
+        )
+        .await?;
+    assert_eq!(empty.status, StatusCode::OK, "empty source: status");
+    assert_eq!(
+        empty.json()?,
+        absent,
+        "an empty source equals an absent one"
+    );
+
+    // Documented difference (coordinator ruling 3a6863d1, under ruling 50): Python serves a
+    // confined browser every observation, because the rows carry no project and its
+    // middleware checks only the request's selectors. Natively a confined browser is
+    // refused, with or without its own project selector.
+    let cookie = door.confined_cookie(db.project);
+    let own_selector = format!("{native}&project_id={}", db.project);
+    for uri in [native.as_str(), own_selector.as_str()] {
+        let confined = door.get(uri, Some(cookie.as_str())).await?;
+        assert_eq!(
+            confined.status,
+            StatusCode::FORBIDDEN,
+            "confined {uri}: status"
+        );
+        assert_eq!(
+            confined.json()?,
+            json!({"error": "Request rejected", "code": "browser_route_forbidden"}),
+            "confined {uri}: Python's refusal body"
+        );
+    }
     Ok(())
 }

@@ -45,6 +45,8 @@ mod host_binding;
 mod release;
 #[path = "termination/retry_selection.rs"]
 mod retry_selection;
+#[path = "termination/spawned_clear.rs"]
+mod spawned_clear;
 #[path = "termination/stop_lock.rs"]
 mod stop_lock;
 

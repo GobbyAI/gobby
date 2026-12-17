@@ -6,6 +6,8 @@ use gobby_ingress::seams::HandlerError;
 use gobby_workflows::event::{HookDecision, HookEvent, HookResponse};
 use uuid::Uuid;
 
+pub mod setup;
+
 /// Scope from verified ingress facts.
 #[derive(Clone, Copy)]
 pub enum HookScope {
@@ -407,3 +409,6 @@ async fn remove_checkout(
 #[cfg(test)]
 #[path = "worktree/tests.rs"]
 mod tests;
+
+#[path = "worktree/native.rs"]
+pub mod native;
