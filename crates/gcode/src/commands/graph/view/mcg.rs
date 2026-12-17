@@ -95,7 +95,7 @@ pub(super) fn label_communities(
                 id: NodeKey::community(community.community_id.to_string()).canonical(),
                 label: community.label.clone(),
                 size: community.member_count,
-                cohesion: community.cohesion,
+                cohesion: Some(community.cohesion),
                 label_source: community.label_source.as_str().to_string(),
                 label_stale: community.label_stale,
                 nodes: view_nodes,

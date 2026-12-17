@@ -5,6 +5,7 @@ use super::unavailable;
 
 pub mod admission;
 pub mod materialize;
+pub mod terminal_owner;
 
 pub async fn session_start(_event: &mut HookEvent) -> Result<HookResponse, HandlerError> {
     Err(unavailable(HookEventType::SessionStart))

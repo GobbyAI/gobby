@@ -8,6 +8,9 @@
 mod birth;
 pub mod table;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use birth::signal_verified_unix_process;
+
 pub use birth::{
     ProcessBirthIdentity, process_birth_identity, process_matches_record,
     recorded_process_is_alive, terminate_matching_process,
