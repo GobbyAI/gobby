@@ -19,9 +19,52 @@ fn git(checkout: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn prepare_checkout(checkout: &Path, detached: bool) -> Result<()> {
+    git(checkout, &["init", "-q", "-b", "main"])?;
+    git(
+        checkout,
+        &[
+            "-c",
+            "user.name=Hook Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        ],
+    )?;
+    if detached {
+        git(checkout, &["switch", "--detach", "-q", "HEAD"])?;
+    }
+    Ok(())
+}
+
+pub(super) async fn register_checkout(pool: &Pool, checkout: &Path) -> Result<()> {
+    let root = checkout.to_str().context("UTF-8 fixture checkout")?;
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+            &[&HUB, &PROJECT, &root],
+        )
+        .await?;
+    Ok(())
+}
+
+enum CheckoutCase {
+    Attached,
+    Detached,
+    OutsideDetached,
+}
+
 #[test]
 fn hook_3_worktree_create_blocks_detached_head() -> Result<()> {
-    let (response, rendered) = dispatch_worktree_create(true)?;
+    let (response, rendered) = dispatch_worktree_create(CheckoutCase::Detached)?;
     assert_eq!(response.decision, HookDecision::Block);
     assert_eq!(response.reason.as_deref(), Some(DETACHED_REASON));
     assert_eq!(
@@ -33,13 +76,21 @@ fn hook_3_worktree_create_blocks_detached_head() -> Result<()> {
 
 #[test]
 fn hook_3_worktree_create_allows_attached_head() -> Result<()> {
-    let (response, _) = dispatch_worktree_create(false)?;
+    let (response, _) = dispatch_worktree_create(CheckoutCase::Attached)?;
     assert_eq!(response.decision, HookDecision::Allow);
     assert_eq!(response.reason, None);
     Ok(())
 }
 
-fn dispatch_worktree_create(detached: bool) -> Result<(HookResponse, Value)> {
+#[test]
+fn hook_3_worktree_create_does_not_probe_outside_checkout() -> Result<()> {
+    let (response, _) = dispatch_worktree_create(CheckoutCase::OutsideDetached)?;
+    assert_eq!(response.decision, HookDecision::Allow);
+    assert_eq!(response.reason, None);
+    Ok(())
+}
+
+fn dispatch_worktree_create(case: CheckoutCase) -> Result<(HookResponse, Value)> {
     let row = json!({
         "source": "claude",
         "hook_type": "worktree-create",
@@ -51,26 +102,13 @@ fn dispatch_worktree_create(detached: bool) -> Result<(HookResponse, Value)> {
         },
     });
     with_replay(&row, async |composition, _, checkout| {
-        git(checkout, &["init", "-q", "-b", "main"])?;
-        git(
-            checkout,
-            &[
-                "-c",
-                "user.name=Hook Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "-c",
-                "commit.gpgSign=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "commit",
-                "--allow-empty",
-                "-qm",
-                "fixture",
-            ],
-        )?;
-        if detached {
-            git(checkout, &["switch", "--detach", "-q", "HEAD"])?;
+        prepare_checkout(checkout, !matches!(case, CheckoutCase::Attached))?;
+        let registered = tempfile::tempdir()?;
+        if matches!(case, CheckoutCase::OutsideDetached) {
+            prepare_checkout(registered.path(), false)?;
+            register_checkout(composition.pool, registered.path()).await?;
+        } else {
+            register_checkout(composition.pool, checkout).await?;
         }
         let mut event = normalized_event(&row, row["payload"].clone(), LOCAL_SESSION, checkout)?;
         let response = dispatch(composition, &mut HookManager::default(), &mut event).await?;

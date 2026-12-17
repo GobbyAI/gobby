@@ -1,5 +1,7 @@
 //! Dormant assembly of the owners used by the hook manager.
 
+mod worktree_create;
+
 use std::path::Path;
 
 use gobby_agents::runs::store::HubRuns;
@@ -194,6 +196,14 @@ impl HookDispatchComposition<'_> {
                 pool: self.pool,
                 registry,
             });
+            let handlers = worktree_create::WorktreeCreateHandlers {
+                inner: self.handlers,
+                scope: delivery.scope,
+                project: self.project,
+                hub_machine: self.hub_machine,
+                pool: self.pool,
+                deadline,
+            };
             let ports = DispatchPorts {
                 project_reads: &project_reads,
                 hub_machine: &hub_machine,
@@ -201,7 +211,7 @@ impl HookDispatchComposition<'_> {
                 transcript: self.transcript,
                 sessions: &sessions,
                 deferred: self.deferred,
-                handlers: self.handlers,
+                handlers: &handlers,
                 grok: &grok,
                 rules,
                 discovery: discovery.as_ref().map(|owner| owner as &dyn HookDiscovery),
