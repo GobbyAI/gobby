@@ -13,7 +13,7 @@ mod purge;
 mod related;
 mod report;
 mod revert;
-mod service;
+pub(crate) mod service;
 mod store;
 
 pub use apply::{AppliedAction, DreamApplyError};

@@ -4,6 +4,43 @@ use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::project::PERSONAL_PROJECT_ID;
 use uuid::Uuid;
 
+pub(super) struct HubProject {
+    pub id: String,
+    pub name: String,
+    pub task_count: i64,
+    pub session_count: i64,
+}
+
+/// The hub counts all tasks and sessions, unlike the HTTP inventory's live and open counts.
+pub(super) async fn hub_projects(pool: &Pool) -> Result<Vec<HubProject>, TransactionError> {
+    let rows = pool
+        .transaction(None, async |tx| {
+            tx.query(
+                "SELECT p.id::text, p.name, COALESCE(t.task_count, 0), COALESCE(s.session_count, 0)
+                 FROM projects p
+                 LEFT JOIN (SELECT project_id, COUNT(*) AS task_count
+                     FROM tasks GROUP BY project_id) t ON t.project_id = p.id
+                 LEFT JOIN (SELECT project_id, COUNT(*) AS session_count
+                     FROM sessions GROUP BY project_id) s ON s.project_id = p.id
+                 WHERE p.deleted_at IS NULL
+                 ORDER BY p.name",
+                &[],
+            )
+            .await
+        })
+        .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(HubProject {
+                id: row.try_get(0)?,
+                name: row.try_get(1)?,
+                task_count: row.try_get(2)?,
+                session_count: row.try_get(3)?,
+            })
+        })
+        .collect()
+}
+
 /// Archive a project whose row the caller has locked, releasing its checkouts.
 pub(super) async fn archive_project(
     tx: &Transaction<'_>,
