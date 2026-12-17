@@ -43,8 +43,10 @@ fn definition(name: &str) -> Value {
 fn yaml_and_json_normalize_to_the_same_model() {
     let yaml = parse_yaml(
         r#"
-name: describe
-version: 2
+defaults: &defaults
+  name: describe
+  version: 2
+<<: *defaults
 enabled: "yes"
 extra_metadata: discarded
 steps:
