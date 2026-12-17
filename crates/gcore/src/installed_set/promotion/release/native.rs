@@ -40,10 +40,15 @@ pub fn admit_binary_release(request: AdmissionRequest<'_>) -> Result<ReleaseIden
 
 /// Admit a candidate from a workspace, deriving source identity when unspecified.
 pub fn admit_workspace_binary_release(
-    _root: &Path,
+    root: &Path,
     request: AdmissionRequest<'_>,
 ) -> Result<ReleaseIdentity, String> {
-    admit_binary_release(request)
+    admit_with_root(
+        request,
+        Some(root),
+        probe_native_version,
+        same_legacy_executable,
+    )
 }
 
 /// Read the reported numeric version with a bounded native process probe.
@@ -82,6 +87,15 @@ fn admit_with(
     probe: impl Fn(&Path) -> Option<String>,
     same_legacy: impl FnOnce(&Path, &Path) -> bool,
 ) -> Result<ReleaseIdentity, String> {
+    admit_with_root(request, None, probe, same_legacy)
+}
+
+fn admit_with_root(
+    request: AdmissionRequest<'_>,
+    workspace_root: Option<&Path>,
+    probe: impl Fn(&Path) -> Option<String>,
+    same_legacy: impl FnOnce(&Path, &Path) -> bool,
+) -> Result<ReleaseIdentity, String> {
     let AdmissionRequest {
         name,
         candidate,
@@ -103,6 +117,7 @@ fn admit_with(
             candidate,
             bin_dir,
             workspace,
+            workspace_root,
             source_identity,
         },
         version,

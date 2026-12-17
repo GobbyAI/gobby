@@ -279,6 +279,38 @@ fn hashes_git_visible_symlinks_to_regular_files() {
 
 #[cfg(unix)]
 #[test]
+fn refuses_a_git_visible_symlink_to_a_non_regular_target() {
+    let root = workspace();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(
+        outside.path(),
+        root.path().join("crates/gdaemon/src/directory.rs"),
+    )
+    .unwrap();
+    let error = workspace_source_identity(root.path(), "gdaemon").unwrap_err();
+    assert_eq!(
+        error,
+        "crates/gdaemon/src/directory.rs: release input is not a regular file"
+    );
+}
+
+#[test]
+fn hashes_reachable_lock_packages_with_python_json_bytes() {
+    let root = workspace();
+    write(
+        root.path(),
+        "Cargo.lock",
+        "[[package]]\nname = \"gdaemon\"\nversion = \"1.0.0\"\ndependencies = [\"dep 1.0.0\"]\n\
+         [[package]]\nversion = \"1.0.0\"\nname = \"dep\"\nsource = \"git+https://example.invalid/café🎵\"\n",
+    );
+    assert_eq!(
+        workspace_source_identity(root.path(), "gdaemon").as_deref(),
+        Ok("f2b20747f3d5a3ca745e79acb45b5a837b591058284946ea5cdf3068fa903c60"),
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn derives_the_workspace_identity_during_release_admission() {
     use std::os::unix::fs::PermissionsExt;
     use std::time::SystemTime;
