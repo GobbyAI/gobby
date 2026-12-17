@@ -29,15 +29,17 @@ use gobby_core::{
         FamilyContext,
         lifecycle::{Activation, FamilyMode, HookError},
     },
+    mcp::{ToolContext, ToolError},
     route_family::{BoxFut, RouteFamily},
 };
 use projection_repair::Gate;
+use serde_json::Value;
 use store::MemoryStore;
 
 /// Memory's lifecycle supplies the store after the front door builds its router.
 pub struct MemoryFamily {
     state: OnceLock<Arc<OnceLock<MemoryStore>>>,
-    dream: OnceLock<dream_http::DreamBinding>,
+    dream: OnceLock<dream::service::DreamBinding>,
     records_bound: bool,
     /// Set by the record fixture's first start. Without it the family admits nothing.
     gate: OnceLock<Gate>,
@@ -109,16 +111,19 @@ impl MemoryFamily {
         self.dream_binding().set(service).is_ok()
     }
 
+    /// Return shadow eligibility for a recognized dream selector.
+    pub fn dream_tool_read_only(tool: &str) -> Option<bool> {
+        mcp::dream_tools::DreamTool::from_name(tool).map(mcp::dream_tools::DreamTool::read_only)
+    }
+
+    /// Invoke a dream selector with the context supplied by the MCP gateway.
     pub async fn dispatch_dream_tool(
         &self,
-        _tool: &str,
-        _context: &gobby_core::mcp::ToolContext,
-        _arguments: serde_json::Value,
-    ) -> Result<serde_json::Value, gobby_core::mcp::ToolError> {
-        Ok(serde_json::json!({
-            "success": false,
-            "error": "memory dream coordinator is unavailable",
-        }))
+        tool: &str,
+        context: &ToolContext,
+        arguments: Value,
+    ) -> Result<Value, ToolError> {
+        mcp::dream_tools::dispatch(self.dream_binding(), tool, context, arguments).await
     }
 
     #[doc(hidden)]
@@ -132,7 +137,7 @@ impl MemoryFamily {
         <Self as RouteFamily<()>>::router(&family)
     }
 
-    fn dream_binding(&self) -> &dream_http::DreamBinding {
+    fn dream_binding(&self) -> &dream::service::DreamBinding {
         self.dream.get_or_init(Arc::default)
     }
 
