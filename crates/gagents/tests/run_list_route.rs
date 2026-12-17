@@ -1,8 +1,7 @@
 //! `GET /api/agents/runs` against Python's `list_agent_runs` and `load_agent_runs`
 //! (src/gobby/servers/routes/agents.py:641-711) and its list query
-//! (src/gobby/storage/agents/_selectors.py:30-165, 209-226). The liveness keys, the sandbox
-//! record and the nearest live parent are later pairs, so these tests pin only the keys
-//! they name.
+//! (src/gobby/storage/agents/_selectors.py:30-165, 209-226). These tests pin only the keys
+//! they name; tests/run_list_parent.rs pins the listed nearest live parent.
 
 use std::time::Duration;
 

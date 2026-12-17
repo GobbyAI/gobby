@@ -426,6 +426,7 @@ fn d78_only_finalizes_matching_provisional_runs_and_retries_worker_failures() ->
 
             seed_provisional_run(&pool).await?;
             assert_preparation(&pool).await;
+            assert_hub_run_metadata(&pool).await?;
 
             let timeout_rig = rig([Answer::Wedged]);
             let (_current, attached) = watch::channel(Some(timeout_rig.ops.clone()));
@@ -468,5 +469,58 @@ fn d78_only_finalizes_matching_provisional_runs_and_retries_worker_failures() ->
         "timeout elapsed {elapsed:?}"
     );
     assert_eq!(timeout_frames, vec![finalize]);
+    Ok(())
+}
+
+async fn assert_hub_run_metadata(pool: &Pool) -> anyhow::Result<()> {
+    let worker_rig = rig([Answer::Reply(Value::Null), Answer::Reply(Value::Null)]);
+    let (_current, attached) = watch::channel(Some(worker_rig.ops.clone()));
+    let worker = WorkerOps::new(attached);
+    let managed = ManagedResumeOwner::new(pool, &HubRuns, &worker);
+    let run_id = Uuid::parse_str(RUN)?;
+    let client = pool.get().await?;
+
+    for phase in ["runtime_persisted", "launch_requested"] {
+        let metadata = json!({
+            "daemon_stop_resume_phase": phase,
+            "resumed_from_run_id": ORIGINAL,
+        });
+        client
+            .execute(
+                "UPDATE agent_runs SET resume_metadata_json = $2 WHERE id = $1",
+                &[&run_id, &metadata],
+            )
+            .await?;
+        assert_eq!(
+            gate(&managed, RUN).await,
+            Ok(ManagedDisposition::ContinueManaged),
+            "the stored run's {phase} phase must finalize"
+        );
+    }
+
+    for metadata in [
+        json!({"daemon_stop_resume_phase": "launch_requested"}),
+        json!({
+            "daemon_stop_resume_phase": "runtime_persisted",
+            "resumed_from_run_id": "malformed"
+        }),
+    ] {
+        client
+            .execute(
+                "UPDATE agent_runs SET resume_metadata_json = $2 WHERE id = $1",
+                &[&run_id, &metadata],
+            )
+            .await?;
+        assert_eq!(
+            gate(&managed, RUN).await,
+            Err(DispatchError::ManagedRunRetryable {
+                reason: "provisional resume is missing its original run identity".into()
+            })
+        );
+    }
+    assert_eq!(
+        worker_rig.worker.frames(),
+        [finalize_frame(), finalize_frame()]
+    );
     Ok(())
 }

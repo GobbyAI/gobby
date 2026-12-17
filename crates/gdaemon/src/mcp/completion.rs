@@ -208,6 +208,23 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
             })
             .ok()
     }
+
+    async fn prepare_reply(&self, input: &CompletionInput<'_>) -> Option<Value> {
+        let failed = classify_raw_tool_result(&input.result).status == ToolOutcomeStatus::Failed;
+        let offloaded = if input.offload && !failed {
+            self.offload(input).await
+        } else {
+            None
+        };
+        if let Some(budget) = &input.context.request_budget {
+            if let Some(envelope) = &offloaded {
+                budget.publish_reply(envelope, false);
+            } else {
+                publish_inline_reply(budget, &input.result, input.form);
+            }
+        }
+        offloaded
+    }
 }
 
 /// The failure a call answers when its dispatch ran with a pair other than the authorized
@@ -255,18 +272,33 @@ impl<C: WorkerChannel + Send + 'static> PostDispatch for Completion<C> {
                 );
                 return scope_mismatch(input.fin);
             }
-            if input.enforce {
-                self.after_phase(&input).await;
+            let budget = input.context.request_budget.as_ref();
+            if let Some(budget) = budget {
+                budget.result_known();
             }
-            let failed =
-                classify_raw_tool_result(&input.result).status == ToolOutcomeStatus::Failed;
-            if input.offload
-                && !failed
-                && let Some(envelope) = self.offload(&input).await
-            {
-                return envelope;
-            }
-            input.result
+            let offloaded = if input.enforce {
+                let after = self.after_phase(&input);
+                if let Some(prepare_at) = budget.and_then(|budget| budget.prepare_reply_at()) {
+                    // Keep normal after-before-offload ordering while there is time to do so.
+                    // If after is still blocked, prepare the verified reply and resume the
+                    // same future. The detached dispatch still owns both operations.
+                    tokio::pin!(after);
+                    tokio::select! {
+                        biased;
+                        () = &mut after => self.prepare_reply(&input).await,
+                        () = tokio::time::sleep_until(prepare_at) => {
+                            let (reply, ()) = tokio::join!(self.prepare_reply(&input), after);
+                            reply
+                        }
+                    }
+                } else {
+                    after.await;
+                    self.prepare_reply(&input).await
+                }
+            } else {
+                self.prepare_reply(&input).await
+            };
+            offloaded.unwrap_or(input.result)
         })
     }
 }
@@ -310,4 +342,15 @@ pub async fn finish(hook: &dyn PostDispatch, finish: Finish<'_>, result: Value) 
         form: finish.form,
     })
     .await
+}
+
+pub(super) fn publish_inline_reply(
+    budget: &super::request_budget::RequestBudget,
+    result: &Value,
+    form: ResultForm,
+) {
+    let tool_result = matches!(form, ResultForm::CallToolResult)
+        && result.get("content").is_some_and(Value::is_array)
+        && result.get("error_code").is_none();
+    budget.publish_reply(result, tool_result);
 }
