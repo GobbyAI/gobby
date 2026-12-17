@@ -2,9 +2,10 @@
 //! any read, a failed rule pass denies the call with one audit row, and a rewrite whose arguments
 //! are not an object is refused (result_handling.py:174-201, :218-229).
 
+use std::process::Command;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_daemon::front_door::hook_runtime::policy::rule_pass;
 use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome};
@@ -203,8 +204,17 @@ fn gateway_uses_only_a_registered_local_overlay_as_working_directory() -> Result
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let primary = tempfile::tempdir()?;
     let overlay = tempfile::tempdir()?;
+    let init = Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(overlay.path())
+        .status()?;
+    ensure!(
+        init.success(),
+        "git init of the fixture overlay failed: {init}"
+    );
+    let overlay_root = overlay.path().canonicalize()?;
     let primary = primary.path().to_str().expect("UTF-8 fixture checkout");
-    let overlay = overlay.path().to_str().expect("UTF-8 fixture overlay");
+    let overlay = overlay_root.to_str().expect("UTF-8 fixture overlay");
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     admin.execute(
         "INSERT INTO project_checkouts (machine_id, project_id, root_path)
