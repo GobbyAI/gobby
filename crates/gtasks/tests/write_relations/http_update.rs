@@ -560,7 +560,10 @@ fn patch_removes_security_review_for_every_admitted_caller() -> Result<()> {
         ];
         for (name, admission) in callers {
             for (body, kept) in [
-                (json!({"labels": ["synthetic-red"]}), json!(["synthetic-red"])),
+                (
+                    json!({"labels": ["synthetic-red"]}),
+                    json!(["synthetic-red"]),
+                ),
                 (json!({"labels": null}), json!([])),
             ] {
                 set_labels(&client, &task, &json!(["security-review", "synthetic-red"])).await?;

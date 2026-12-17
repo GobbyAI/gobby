@@ -149,7 +149,10 @@ fn with_recorded_labels(
         .cloned()
         .unwrap_or_default();
     for change in changed {
-        assert_eq!(change["column"], "labels", "only label changes are recorded");
+        assert_eq!(
+            change["column"], "labels",
+            "only label changes are recorded"
+        );
         let id = change["key"]["id"].as_str().expect("changed id");
         let row = expected
             .iter_mut()
@@ -265,7 +268,10 @@ fn label_descriptors_match_python_listing() -> Result<()> {
             .find(|entry| entry["name"] == tool)
             .expect("the tool in the recorded listing");
         let registered = registry.tool(TASKS, tool);
-        assert!(registered.is_some(), "{tool} is not in the update candidate");
+        assert!(
+            registered.is_some(),
+            "{tool} is not in the update candidate"
+        );
         let Some(registered) = registered else {
             continue;
         };
