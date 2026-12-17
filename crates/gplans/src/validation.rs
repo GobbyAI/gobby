@@ -30,15 +30,24 @@ pub struct PlanStructure<'a> {
 #[derive(Debug)]
 pub enum PlanStructureError<'a> {
     Decode(PlanDecodingError),
-    UnclosedFence { line: usize },
+    UnclosedFence {
+        line: usize,
+    },
     Identity(PlanIdentityError<'a>),
     Outline(PlanOutlineError<'a>),
     Detail(PlanSectionDetailError<'a>),
     Manifest(PlanManifestError),
     ManifestInvariant(PlanManifestInvariantError),
-    MissingPlanId { line: usize },
+    MissingPlanId {
+        line: usize,
+    },
     NoDeliverables,
     NoPhases,
+    InvalidTestArtifact {
+        line: usize,
+        item_id: &'a str,
+        reference: String,
+    },
 }
 
 /// Run the structural stage of implementation plan draft validation on supplied bytes.

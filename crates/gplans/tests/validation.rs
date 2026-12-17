@@ -100,6 +100,72 @@ fn structure_requires_deliverables_and_canonical_phases() {
     ));
 }
 
+#[test]
+fn manifestless_draft_reports_first_invalid_test_artifact() {
+    for reference in ["tests/suite.rs", "::case", "tests/suite.rs::"] {
+        let draft = format!(
+            "## P1 Check\nkind: framing\n### A1 Cover cases\nkind: deliverable\n**Acceptance:**\n\
+             - A1.1 - file: tests/suite.rs\n- A1.2 - test: {reference}\n- A1.3 - test: other.rs\n"
+        );
+        let errors = validate(draft.as_bytes()).expect_err("incomplete test reference");
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [PlanStructureError::InvalidTestArtifact { line: 7, item_id: "A1.2", reference: actual }]
+                if actual == reference
+            ),
+            "unexpected diagnostics for {reference:?}: {errors:#?}"
+        );
+    }
+}
+
+#[test]
+fn manifest_bearing_draft_rejects_empty_quoted_test_symbol() {
+    let draft = br#"## P1 Check
+kind: framing
+### A1 Cover cases
+kind: deliverable
+**Acceptance:**
+- A1.1 - test: `tests/suite.rs::" "`
+## M1 Manifest
+kind: manifest
+```yaml
+- title: Cover cases
+  category: docs
+  task_type: task
+  validation_criteria: Verify the contract
+  source_section: A1
+  tdd: false
+  labels: ["covers:7:A1:A1.1"]
+```
+"#;
+    let errors = validate(draft).expect_err("blank quoted test symbol");
+    assert!(
+        matches!(
+            errors.as_slice(),
+            [PlanStructureError::InvalidTestArtifact { line: 6, item_id: "A1.1", reference }]
+            if reference == r#"tests/suite.rs::" ""#
+        ),
+        "unexpected diagnostics: {errors:#?}"
+    );
+}
+
+#[test]
+fn qualified_test_and_non_test_artifacts_pass() {
+    let draft = br#"## P1 Check
+kind: framing
+### A1 Cover cases
+kind: deliverable
+**Acceptance:**
+- A1.1 - test: tests/suite.rs::parser::case
+- A1.2 - test: `tests/suite.rs :: 'accepts a draft'`
+- A1.3 - test: `tests/suite.rs::"reports a failure"`
+- A1.4 - file: tests/suite.rs
+"#;
+    let structure = validate(draft).expect("qualified and non-test references are valid");
+    assert_eq!(structure.deliverable_count, 1);
+}
+
 fn validate(bytes: &[u8]) -> Result<PlanStructure<'_>, Vec<PlanStructureError<'_>>> {
     validate_implementation_structure(Path::new("task-7.md"), bytes, None)
 }
