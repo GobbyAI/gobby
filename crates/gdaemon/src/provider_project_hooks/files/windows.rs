@@ -64,8 +64,22 @@ impl Held {
     }
 
     pub(super) fn open_file(&self, name: &OsStr) -> io::Result<File> {
-        let file = OpenOptions::new()
-            .read(true)
+        self.open_entry(name, OpenOptions::new().read(true))
+    }
+
+    pub(super) fn open_append(&self, name: &OsStr) -> io::Result<File> {
+        self.open_entry(
+            name,
+            OpenOptions::new().read(true).append(true).create(true),
+        )
+    }
+
+    pub(super) fn symlink(&self, target: &Path, name: &OsStr) -> io::Result<()> {
+        std::os::windows::fs::symlink_dir(target, self.path.join(name))
+    }
+
+    fn open_entry(&self, name: &OsStr, options: &mut OpenOptions) -> io::Result<File> {
+        let file = options
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(self.path.join(name))?;
         if reparse_point(&file.metadata()?) {

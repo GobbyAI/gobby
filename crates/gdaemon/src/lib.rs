@@ -17,6 +17,7 @@ pub mod ai_transport;
 mod ai_transport_tests;
 pub mod auth_family;
 mod casefold;
+pub mod checkout_create_effects;
 pub mod closure_evaluator;
 pub mod codex_thread_credential;
 pub mod codex_thread_hosts;

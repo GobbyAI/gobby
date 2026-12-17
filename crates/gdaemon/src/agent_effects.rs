@@ -31,7 +31,7 @@ use uuid::Uuid;
 mod adoption;
 
 #[path = "agent_effects/cargo_target.rs"]
-mod cargo_target;
+pub(crate) mod cargo_target;
 
 /// Uses the same hub node registry as the listener and the same local per-tree lock as the node.
 pub struct AgentEffects {
