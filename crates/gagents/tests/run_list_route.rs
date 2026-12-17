@@ -382,7 +382,7 @@ async fn a_project_id_that_is_not_a_uuid_is_refused() -> TestResult {
 }
 
 #[test]
-fn the_agents_family_claims_get_on_the_run_list_only() {
+fn the_agents_family_claims_get_on_the_run_and_running_lists_only() {
     let claims = <AgentsFamily as RouteFamily<()>>::route_claims(&AGENTS);
     let claimed = |method: &Method, path: &str| {
         claims
@@ -392,7 +392,9 @@ fn the_agents_family_claims_get_on_the_run_list_only() {
     assert!(claimed(&Method::GET, "/api/agents/runs"));
     assert!(!claimed(&Method::POST, "/api/agents/runs"));
     assert!(!claimed(&Method::GET, "/api/agents/runs/one"));
-    assert!(!claimed(&Method::GET, "/api/agents/running"));
+    assert!(claimed(&Method::GET, "/api/agents/running"));
+    assert!(!claimed(&Method::POST, "/api/agents/running"));
+    assert!(!claimed(&Method::GET, "/api/agents/running/one"));
 }
 
 #[tokio::test]

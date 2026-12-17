@@ -63,7 +63,7 @@ pub(crate) fn sandbox_list_record(
         })
         .flatten();
     let (count, truncated) = match log {
-        Some(log) => {
+        Some((_, log)) => {
             let (count, truncated) = count_violation_lines(log.get(), budget);
             (Value::from(count), truncated)
         }
@@ -75,6 +75,66 @@ pub(crate) fn sandbox_list_record(
             // Historical terminal rows may predate frozen counts; unknown is honest.
             None if active => (Value::from(0), false),
             None => (Value::Null, false),
+        },
+    };
+    record.insert("violation_count".into(), count);
+    if truncated {
+        record.insert("violation_count_truncated".into(), Value::Bool(true));
+    }
+    Value::Object(record)
+}
+
+/// A trusted violation file: its resolved path and the file opened beneath its held root.
+type TrustedLog = (PathBuf, Admitted<File>);
+
+/// The `sandbox` record of a run's full projection, Python's `sandbox_record` without its
+/// event bodies (src/gobby/storage/agents/_sandbox_records.py:72-127): the summary's four
+/// stored keys, each trusted retained file and live log named by its resolved path, and the
+/// nonblank lines of the live log, else of the retained log, else the frozen count, else zero.
+/// `raw` is the run's stored `resume_metadata_json -> 'sandbox'`; a log read spends `budget`.
+pub(crate) fn sandbox_detail_record(
+    raw: Option<&Value>,
+    gobby_home: &Path,
+    budget: &mut u64,
+) -> Value {
+    let Some(Value::Object(raw)) = raw else {
+        return Value::Null;
+    };
+    let mut record = Map::new();
+    let stored = |key: &str| raw.get(key).cloned().unwrap_or(Value::Null);
+    record.insert("backend".into(), stored("backend"));
+    record.insert(
+        "enforced".into(),
+        Value::Bool(raw.get("enforced").is_some_and(truthy)),
+    );
+    record.insert("runtime_version".into(), stored("runtime_version"));
+    record.insert("policy_hash".into(), stored("policy_hash"));
+    let retention = resolve(&gobby_home.join("logs").join("sandbox-violations"));
+    let retained_log = trusted_log(raw.get("retained_violation_path"), &retention, |_| true);
+    let retained_settings = trusted_log(raw.get("retained_settings_path"), &retention, |_| true);
+    let live_log = trusted_live_violation_log(raw.get("violation_path"), gobby_home);
+    for (key, trusted) in [
+        ("retained_violation_path", &retained_log),
+        ("retained_settings_path", &retained_settings),
+        ("violation_path", &live_log),
+    ] {
+        if let Some((path, _)) = trusted {
+            let path = path.to_string_lossy().into_owned();
+            record.insert(key.into(), Value::String(path));
+        }
+    }
+    let (count, truncated) = match live_log.or(retained_log) {
+        Some((_, log)) => {
+            let (count, truncated) = count_violation_lines(log.get(), budget);
+            (Value::from(count), truncated)
+        }
+        // The terminal transition freezes the count before retention replaces the live log.
+        None => match raw.get("violation_count").and_then(Value::as_u64) {
+            Some(count) => (
+                Value::from(count),
+                raw.get("violation_count_truncated") == Some(&Value::Bool(true)),
+            ),
+            None => (Value::from(0), false),
         },
     };
     record.insert("violation_count".into(), count);
@@ -98,7 +158,7 @@ fn truthy(value: &Value) -> bool {
 
 /// `trusted_live_violation_path`: `<run>/logs/violations.jsonl` under the managed-execution
 /// root, or under the legacy sandbox root, which also accepts `<run>/violations.jsonl`.
-fn trusted_live_violation_log(raw: Option<&Value>, gobby_home: &Path) -> Option<Admitted<File>> {
+fn trusted_live_violation_log(raw: Option<&Value>, gobby_home: &Path) -> Option<TrustedLog> {
     let roots = [
         (gobby_home.join("runtime").join("managed-executions"), false),
         (gobby_home.join("run").join("sandbox"), true),
@@ -114,12 +174,12 @@ fn trusted_live_violation_log(raw: Option<&Value>, gobby_home: &Path) -> Option<
 
 /// `_trusted_path`: a nonempty string path that resolves to a regular file under `root`
 /// (already resolved) and is not itself a symlink, whose components below `root` satisfy
-/// `shape`. The file is then opened beneath the held root.
+/// `shape`. The file is then opened beneath the held root, and returned with its resolved path.
 fn trusted_log(
     raw: Option<&Value>,
     root: &Path,
     shape: impl Fn(&[&str]) -> bool,
-) -> Option<Admitted<File>> {
+) -> Option<TrustedLog> {
     let Some(Value::String(raw)) = raw else {
         return None;
     };
@@ -145,7 +205,8 @@ fn trusted_log(
         return None;
     }
     let held = ReadOnlyFilesHome::hold_readable(root).ok()?;
-    held.open_read(&RelPath::new(&parts.join("/")).ok()?).ok()
+    let file = held.open_read(&RelPath::new(&parts.join("/")).ok()?).ok()?;
+    Some((resolved, file))
 }
 
 /// `Path.expanduser` for `~` and `~/...`; any other path is taken as written.
@@ -247,9 +308,10 @@ pub fn retained_violation_count(gobby_home: &Path, retained_path: &str) -> Sandb
     let root = resolve(&gobby_home.join("logs").join("sandbox-violations"));
     let raw = Value::String(retained_path.to_owned());
     let mut budget = LISTING_READ_BUDGET_BYTES;
-    let (count, truncated) = trusted_log(Some(&raw), &root, |_| true).map_or((0, false), |log| {
-        count_violation_lines(log.get(), &mut budget)
-    });
+    let (count, truncated) = trusted_log(Some(&raw), &root, |_| true)
+        .map_or((0, false), |(_, log)| {
+            count_violation_lines(log.get(), &mut budget)
+        });
     SandboxViolations {
         count: u32::try_from(count).unwrap_or(u32::MAX),
         truncated,

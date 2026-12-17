@@ -1,0 +1,458 @@
+//! Dormant swap and settlement for staged workspace binaries.
+
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use super::generations::{GenerationLock, promotion_refusal};
+use super::release::{ReleaseIdentity, open_regular, write_release_identity};
+use super::stage::{StagedCandidate, StagingDirectory};
+use crate::installed_set::{SET_MEMBERS, native_bin_name};
+use crate::version_pins::MANAGED_BIN_VERSION_PINS;
+
+#[cfg(test)]
+mod tests;
+
+/// A staged workspace member with its original artifact receipt and source commit.
+pub struct SwapMember<'a> {
+    pub staged: &'a StagedCandidate,
+    pub receipt: Option<&'a ReleaseIdentity>,
+    pub source_commit: Option<&'a str>,
+}
+
+/// The staged members must belong to this bin directory.
+pub struct SwapRequest<'a> {
+    pub bin_dir: &'a Path,
+    pub members: &'a [SwapMember<'a>],
+    pub hold_token: Option<&'a str>,
+}
+
+#[derive(Debug, Default)]
+#[must_use]
+pub struct SwapReport {
+    /// Members whose staged executable was installed, in workspace set order.
+    pub promoted: Vec<&'static str>,
+    /// Best-effort receipt or provenance write failures.
+    pub warnings: Vec<String>,
+    pub failure: Option<SwapFailure>,
+}
+
+impl SwapReport {
+    pub(super) fn preparation_failed(cause: io::Error) -> Self {
+        Self {
+            failure: Some(SwapFailure::Preparation(cause)),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum SwapFailure {
+    Preparation(io::Error),
+    Swap {
+        member: &'static str,
+        cause: io::Error,
+    },
+    Settlement {
+        unsettled: Vec<&'static str>,
+        cause: io::Error,
+        earlier_swap: Option<(&'static str, io::Error)>,
+    },
+    Finalization {
+        cause: io::Error,
+        earlier_settlement: Option<Box<SwapFailure>>,
+    },
+}
+
+impl fmt::Display for SwapFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Preparation(cause) => write!(formatter, "cannot prepare binary swap: {cause}"),
+            Self::Swap { member, cause } => write!(formatter, "{member} swap failed: {cause}"),
+            Self::Finalization {
+                cause,
+                earlier_settlement,
+            } => {
+                write!(formatter, "workspace stamps unsettled: {cause}")?;
+                if let Some(earlier) = earlier_settlement {
+                    write!(formatter, " (settlement failed first: {earlier})")?;
+                }
+                Ok(())
+            }
+            Self::Settlement {
+                unsettled,
+                cause,
+                earlier_swap,
+            } => {
+                write!(
+                    formatter,
+                    "stamps unsettled for {}: {cause}",
+                    unsettled.join(", ")
+                )?;
+                if let Some((member, error)) = earlier_swap {
+                    write!(
+                        formatter,
+                        "; set failed first: {member} swap failed: {error}"
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for SwapFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Preparation(cause)
+            | Self::Finalization { cause, .. }
+            | Self::Swap { cause, .. }
+            | Self::Settlement { cause, .. } => Some(cause),
+        }
+    }
+}
+
+/// Install signed staged copies by rename, then settle members already installed.
+///
+/// Retention, swaps, settlement and provenance share the generation lock.
+/// Settlement runs in set order and must not reacquire that lock. Its failure
+/// preserves new executables and identifies the members whose settling stopped.
+pub fn swap_staged(
+    request: SwapRequest<'_>,
+    mut settle: impl FnMut(&str, &StagedCandidate) -> io::Result<()>,
+) -> SwapReport {
+    match PreparedSwap::new(request) {
+        Ok(prepared) => swap_prepared(
+            prepared,
+            |_, name, staged| settle(name, staged),
+            |_, _| Ok(()),
+        ),
+        Err(cause) => SwapReport::preparation_failed(cause),
+    }
+}
+
+#[cfg(test)]
+fn swap_with(
+    request: SwapRequest<'_>,
+    mut settle: impl FnMut(&str, &StagedCandidate) -> io::Result<()>,
+    rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+    write_receipt: impl FnMut(&Path, &str, &ReleaseIdentity) -> io::Result<()>,
+) -> SwapReport {
+    match PreparedSwap::new(request) {
+        Ok(prepared) => swap_prepared_with(
+            prepared,
+            |_, name, staged| settle(name, staged),
+            |_, _| Ok(()),
+            rename,
+            write_receipt,
+        ),
+        Err(cause) => SwapReport::preparation_failed(cause),
+    }
+}
+
+pub(super) fn swap_prepared(
+    prepared: PreparedSwap<'_>,
+    settle: impl FnMut(&Path, &str, &StagedCandidate) -> io::Result<()>,
+    finish: impl FnOnce(&Path, bool) -> io::Result<()>,
+) -> SwapReport {
+    swap_prepared_with(
+        prepared,
+        settle,
+        finish,
+        |from, to| fs::rename(from, to),
+        write_release_identity,
+    )
+}
+
+fn swap_prepared_with(
+    prepared: PreparedSwap<'_>,
+    mut settle: impl FnMut(&Path, &str, &StagedCandidate) -> io::Result<()>,
+    finish: impl FnOnce(&Path, bool) -> io::Result<()>,
+    mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+    mut write_receipt: impl FnMut(&Path, &str, &ReleaseIdentity) -> io::Result<()>,
+) -> SwapReport {
+    let PreparedSwap {
+        bin_dir,
+        ordered,
+        hold_token,
+    } = prepared;
+    let mut report = SwapReport::default();
+    let mut progress = match PromotionProgress::retain(&bin_dir, ordered.len()) {
+        Ok(progress) => progress,
+        Err(cause) => return SwapReport::preparation_failed(cause),
+    };
+    for (entry, _) in &ordered {
+        if let Err(cause) = admit(&bin_dir, entry.staged, hold_token) {
+            report.failure = Some(SwapFailure::Swap {
+                member: entry.staged.member,
+                cause,
+            });
+            return report;
+        }
+    }
+
+    let mut earlier_swap = None;
+    for (entry, source) in &ordered {
+        let name = entry.staged.member;
+        let result = admit(&bin_dir, entry.staged, hold_token)
+            .and_then(|()| replace_binary(&bin_dir, name, source, &mut rename));
+        if let Err(cause) = result {
+            earlier_swap = Some((name, cause));
+            break;
+        }
+        progress.promoted.push(name);
+        progress.source_commits.push((name, entry.source_commit));
+        if let Some(receipt) = entry.receipt
+            && let Err(error) = write_receipt(&bin_dir, name, receipt)
+        {
+            report.warnings.push(format!(
+                "{name}: could not write new release receipt: {error}"
+            ));
+        }
+    }
+
+    let mut finalizer = FinishAfterSwap {
+        bin_dir: &bin_dir,
+        action: earlier_swap.is_none().then_some(finish),
+    };
+    for (index, (entry, _)) in ordered[..progress.promoted.len()].iter().enumerate() {
+        if let Err(cause) = settle(&bin_dir, entry.staged.member, entry.staged) {
+            report.failure = Some(SwapFailure::Settlement {
+                unsettled: progress.promoted[index..].to_vec(),
+                cause,
+                earlier_swap: earlier_swap.take(),
+            });
+            break;
+        }
+    }
+    if let Some((member, cause)) = earlier_swap {
+        report.failure = Some(SwapFailure::Swap { member, cause });
+    }
+    if let Some(action) = finalizer.action.take()
+        && let Err(cause) = action(&bin_dir, report.failure.is_none())
+    {
+        report.failure = Some(SwapFailure::Finalization {
+            cause,
+            earlier_settlement: report.failure.take().map(Box::new),
+        });
+    }
+    if let Err(error) = progress.record() {
+        report
+            .warnings
+            .push(format!("could not record binary promotion: {error}"));
+    }
+    report.promoted = std::mem::take(&mut progress.promoted);
+    report
+}
+
+type OrderedMembers<'a> = Vec<(&'a SwapMember<'a>, PathBuf)>;
+
+pub(super) struct PreparedSwap<'a> {
+    bin_dir: PathBuf,
+    ordered: OrderedMembers<'a>,
+    hold_token: Option<&'a str>,
+}
+
+impl<'a> PreparedSwap<'a> {
+    pub(super) fn new(request: SwapRequest<'a>) -> io::Result<Self> {
+        let bin_dir = request.bin_dir.canonicalize()?;
+        let mut ordered = Vec::with_capacity(SET_MEMBERS.len());
+        for name in SET_MEMBERS {
+            let mut entries = request
+                .members
+                .iter()
+                .filter(|entry| entry.staged.member == name);
+            if let Some(entry) = entries.next() {
+                if entries.next().is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("duplicate staged member: {name}"),
+                    ));
+                }
+                let staged = entry.staged;
+                if let Some(receipt) = entry.receipt
+                    && (receipt.version != staged.version
+                        || receipt.artifact_sha256 != staged.artifact_sha256)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{name} release receipt does not match the staged artifact"),
+                    ));
+                }
+                let directory = staged
+                    .path()
+                    .parent()
+                    .ok_or_else(|| io::Error::other("staged member has no private directory"))?
+                    .canonicalize()?;
+                if directory.parent() != Some(bin_dir.as_path()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{name} is staged outside the target bin directory"),
+                    ));
+                }
+                ordered.push((entry, directory.join(native_bin_name(name))));
+            }
+        }
+        if ordered.is_empty() || ordered.len() != request.members.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "provide staged workspace members",
+            ));
+        }
+
+        Ok(Self {
+            bin_dir,
+            ordered,
+            hold_token: request.hold_token,
+        })
+    }
+
+    pub(super) fn members(&self) -> impl ExactSizeIterator<Item = (&'a StagedCandidate, &Path)> {
+        self.ordered
+            .iter()
+            .map(|(entry, path)| (entry.staged, path.as_path()))
+    }
+}
+
+struct FinishAfterSwap<'a, F: FnOnce(&Path, bool) -> io::Result<()>> {
+    bin_dir: &'a Path,
+    action: Option<F>,
+}
+
+impl<F: FnOnce(&Path, bool) -> io::Result<()>> Drop for FinishAfterSwap<'_, F> {
+    fn drop(&mut self) {
+        // The requested renames completed. Refresh the runtime stamp even when a
+        // member callback unwinds, before the promotion record releases the lock.
+        if let Some(action) = self.action.take()
+            && let Err(error) = action(self.bin_dir, false)
+        {
+            log::warn!("could not finish workspace stamps during unwind: {error}");
+        }
+    }
+}
+
+fn admit(bin_dir: &Path, staged: &StagedCandidate, hold_token: Option<&str>) -> io::Result<()> {
+    if let Some(reason) = promotion_refusal(
+        bin_dir,
+        staged.member,
+        Some(&staged.version),
+        hold_token,
+        SystemTime::now(),
+    ) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+    }
+    Ok(())
+}
+
+fn replace_binary(
+    bin_dir: &Path,
+    member: &str,
+    staged: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    require_regular_stage(staged)?;
+    let receipt = bin_dir.join(format!(".{member}-release-identity.json"));
+    let backup = save_outgoing_receipt(bin_dir, &receipt)?;
+    match fs::remove_file(&receipt) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+
+    if let Err(replace) = rename(staged, &bin_dir.join(native_bin_name(member))) {
+        if let Some(backup) = backup
+            && let Err(restore) = fs::rename(backup.path().join("receipt"), &receipt)
+        {
+            return Err(io::Error::new(
+                replace.kind(),
+                format!("{replace}; could not restore outgoing release receipt: {restore}"),
+            ));
+        }
+        return Err(replace);
+    }
+    Ok(())
+}
+
+pub(super) fn require_regular_stage(staged: &Path) -> io::Result<()> {
+    if !staged.symlink_metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "staged executable must be a regular file",
+        ));
+    }
+    Ok(())
+}
+
+fn save_outgoing_receipt(bin_dir: &Path, receipt: &Path) -> io::Result<Option<StagingDirectory>> {
+    let mut source = match open_regular(receipt) {
+        Ok(file) => file,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    // Stream the exact bytes before removing the live receipt. A private sibling
+    // permits atomic restoration and keeps malformed or large receipts opaque.
+    let backup = StagingDirectory::create(bin_dir, "release-receipt-backup")?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut copy = options.open(backup.path().join("receipt"))?;
+    io::copy(&mut source, &mut copy)?;
+    copy.sync_all()?;
+    Ok(Some(backup))
+}
+
+struct PromotionProgress<'a> {
+    lock: GenerationLock,
+    promoted: Vec<&'static str>,
+    source_commits: Vec<(&'static str, Option<&'a str>)>,
+}
+
+impl PromotionProgress<'_> {
+    fn retain(bin_dir: &Path, member_count: usize) -> io::Result<Self> {
+        let mut lock = GenerationLock::acquire(bin_dir)?;
+        let managed: Vec<&str> = MANAGED_BIN_VERSION_PINS
+            .iter()
+            .map(|pin| pin.name)
+            .collect();
+        lock.retain_outgoing(&managed, SystemTime::now())?;
+        Ok(Self {
+            lock,
+            promoted: Vec::with_capacity(member_count),
+            source_commits: Vec::with_capacity(member_count),
+        })
+    }
+
+    fn record(&mut self) -> io::Result<()> {
+        self.lock.record_promotion(
+            &self.promoted,
+            None,
+            &self.source_commits,
+            SystemTime::now(),
+        )
+    }
+}
+
+impl Drop for PromotionProgress<'_> {
+    fn drop(&mut self) {
+        // A settlement callback can unwind after an irreversible rename.
+        // On normal return the report has already taken the recorded members.
+        if !self.promoted.is_empty()
+            && let Err(error) = self.record()
+        {
+            log::warn!("could not record binary promotion during unwind: {error}");
+        }
+    }
+}

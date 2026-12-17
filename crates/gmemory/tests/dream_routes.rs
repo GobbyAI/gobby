@@ -7,6 +7,7 @@ use axum::{
 };
 use gobby_core::{
     admission::{Admission as HttpAdmission, AgentClaims, Caller, Confinement, Refusal},
+    mcp::{ToolCaller, ToolContext, ToolError},
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
     schema::{SchemaRunner, schema_identity},
@@ -54,6 +55,188 @@ VALUES ('29dd00aa-3014-4e59-8bbb-73000ce26552', '29dd00aa-3014-4e59-8bbb-73000ca
 "#;
 
 struct Planner;
+
+fn mcp_context(project: Option<Uuid>) -> ToolContext {
+    ToolContext {
+        project_id: project.map(|id| id.to_string()),
+        caller: Some(ToolCaller::ApiKey {
+            user_id: "fixture-user".into(),
+        }),
+        ..ToolContext::default()
+    }
+}
+
+#[tokio::test]
+async fn mcp_dream_trigger_uses_bound_project() {
+    let (_db, service) = setup().await;
+    let admission = service
+        .admit(&DreamRunRequest {
+            project_id: Some(PROJECT),
+            ..DreamRunRequest::default()
+        })
+        .await
+        .expect("admit a scoped fixture run");
+    let Admission::Admitted(run_id) = admission else {
+        panic!("fresh database must admit the fixture run");
+    };
+    let family = MemoryFamily::record_fixture();
+    assert!(family.bind_dream_http(service));
+    let context = mcp_context(Some(PROJECT));
+    let body = family
+        .dispatch_dream_tool("memory_dream", &context, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(body["run_id"], json!(run_id));
+    assert_eq!(body["coalesced"], true);
+    assert_eq!(body["active"]["run_id"], json!(run_id));
+    let forged = family
+        .dispatch_dream_tool("memory_dream", &context, json!({"project_id": UNKNOWN}))
+        .await;
+    assert!(matches!(forged, Err(ToolError::InvalidArguments(_))));
+    let unverified = family
+        .dispatch_dream_tool("memory_dream", &ToolContext::default(), json!({}))
+        .await;
+    assert!(matches!(unverified, Err(ToolError::Failed { code, .. }) if code == "FORBIDDEN"));
+    let conflict = family
+        .dispatch_dream_tool("memory_dream", &context, json!({"dry_run": true}))
+        .await
+        .unwrap();
+    assert_eq!(conflict["error_code"], "dream_run_conflict");
+    assert_eq!(conflict["conflict"]["run_id"], json!(run_id));
+}
+
+#[tokio::test]
+async fn mcp_dream_trigger_without_project_starts_an_aggregate() {
+    let (_db, service) = setup().await;
+    let family = MemoryFamily::record_fixture();
+    assert!(family.bind_dream_http(Arc::clone(&service)));
+    let body = family
+        .dispatch_dream_tool("memory_dream", &mcp_context(None), json!({"dry_run": true}))
+        .await
+        .unwrap();
+    assert_eq!(body["success"], true);
+    assert_eq!(body["coalesced"], false);
+    let run_id: Uuid = serde_json::from_value(body["run_id"].clone()).expect("return the run ID");
+    let run = service
+        .status(run_id)
+        .await
+        .unwrap()
+        .expect("persist aggregate run");
+    assert_eq!(run.project_id, None);
+    assert_eq!(run.options["aggregate"], true);
+    assert!(run.dry_run);
+    service
+        .shutdown()
+        .await
+        .expect("join background fixture work");
+}
+
+#[tokio::test]
+async fn mcp_dream_status_matches_python() {
+    let (_db, service) = setup().await;
+    let family = MemoryFamily::record_fixture();
+    assert!(family.bind_dream_http(service));
+    let context = mcp_context(Some(PROJECT));
+    let body = family
+        .dispatch_dream_tool(
+            "memory_dream_status",
+            &context,
+            json!({"run_id": COMPLETED}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(body["success"], true);
+    assert_eq!(body["run"]["id"], json!(COMPLETED));
+    assert_eq!(body["run"]["status"], "completed");
+    assert!(body["run"].get("checkpoint").is_some());
+    assert!(body["run"].get("summary").is_some());
+    let missing = family
+        .dispatch_dream_tool("memory_dream_status", &context, json!({"run_id": UNKNOWN}))
+        .await
+        .unwrap();
+    assert_eq!(
+        missing,
+        json!({"success": false, "error": format!("Dream run not found: {UNKNOWN}")})
+    );
+}
+
+#[tokio::test]
+async fn mcp_dream_decisions_match_python() {
+    let (_db, service) = setup().await;
+    let family = MemoryFamily::record_fixture();
+    assert!(family.bind_dream_http(service));
+    let context = mcp_context(Some(PROJECT));
+    let page = family
+        .dispatch_dream_tool(
+            "memory_dream_decisions",
+            &context,
+            json!({"run_id": REVERT_FAILURE}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page["run_id"], json!(REVERT_FAILURE));
+    assert_eq!(page["decisions"], json!([]));
+    assert_eq!(page["historical_rationale_missing"], true);
+    assert_eq!(page["snapshots"][0]["action"], "keep");
+    assert_eq!(page["next_offset"], Value::Null);
+    let end = family
+        .dispatch_dream_tool(
+            "memory_dream_decisions",
+            &context,
+            json!({"run_id": REVERT_FAILURE, "offset": 1, "limit": 1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(end["snapshots"], json!([]));
+    let invalid = family
+        .dispatch_dream_tool(
+            "memory_dream_decisions",
+            &context,
+            json!({"run_id": REVERT_FAILURE, "limit": 101}),
+        )
+        .await;
+    assert!(matches!(invalid, Err(ToolError::InvalidArguments(_))));
+}
+
+#[tokio::test]
+async fn mcp_dream_revert_matches_python() {
+    let (_db, service) = setup().await;
+    let family = MemoryFamily::record_fixture();
+    assert!(family.bind_dream_http(service));
+    let context = mcp_context(Some(PROJECT));
+    let body = family
+        .dispatch_dream_tool(
+            "memory_dream_revert",
+            &context,
+            json!({"run_id": REVERT_FAILURE}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(body["success"], false);
+    assert_eq!(body["status"], "revert_failed");
+    assert_eq!(body["error"], "Failed to revert 1 memory dream snapshot(s)");
+    let body = family
+        .dispatch_dream_tool(
+            "memory_dream_revert",
+            &context,
+            json!({"run_id": COMPLETED}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(body["success"], true);
+    let body = family
+        .dispatch_dream_tool(
+            "memory_dream_revert",
+            &context,
+            json!({"run_id": COMPLETED}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        body,
+        json!({"success": true, "run_id": COMPLETED, "already_reverted": true})
+    );
+}
 
 impl DreamPlanner for Planner {
     async fn generate(&self, _request: DreamPlannerRequest) -> Result<Value, String> {
@@ -230,7 +413,7 @@ async fn unsupported_dream_prompt_status_is_waived() {
         .await
         .expect("execute the run with the fixture prompt override");
     assert_eq!(run.error.as_deref(), Some("invalid dream prompt"));
-    let router = MemoryFamily::dream_http_fixture(Some(service));
+    let router = MemoryFamily::dream_http_fixture(Some(Arc::clone(&service)));
     let (status, body) = request(
         &router,
         Method::GET,
@@ -239,6 +422,19 @@ async fn unsupported_dream_prompt_status_is_waived() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["run"]["status"], "failed");
+    assert_eq!(body["run"]["error"], "invalid dream prompt: memory/dream");
+
+    let family = MemoryFamily::record_fixture();
+    assert!(family.bind_dream_http(service));
+    let body = family
+        .dispatch_dream_tool(
+            "memory_dream_status",
+            &mcp_context(Some(PROJECT)),
+            json!({"run_id": run.id}),
+        )
+        .await
+        .expect("get refused prompt status via MCP");
     assert_eq!(body["run"]["status"], "failed");
     assert_eq!(body["run"]["error"], "invalid dream prompt: memory/dream");
 }
