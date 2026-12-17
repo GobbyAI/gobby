@@ -135,9 +135,8 @@ async fn run_submit(
     Ok((result, script))
 }
 
-async fn submit(final_frame: ComposerState, expected: VerifiedSubmitOutcome) -> anyhow::Result<()> {
+async fn submit(final_frame: ComposerState) -> anyhow::Result<VerifiedSubmitOutcome> {
     let (result, script) = run_submit(ComposerState::Empty, final_frame).await?;
-    assert_eq!(result, expected);
 
     let events = script.events.lock().unwrap();
     let [
@@ -158,55 +157,92 @@ async fn submit(final_frame: ComposerState, expected: VerifiedSubmitOutcome) -> 
     assert!(entered_at.duration_since(*typed_at) >= Duration::from_millis(1_500));
     assert!(!rest.is_empty());
     assert!(rest.iter().all(|event| matches!(event, Event::Probe)));
+    Ok(result)
+}
+
+#[tokio::test]
+async fn verified_submit_lease_excludes_other_composer_writers_until_drop() -> anyhow::Result<()> {
+    let hub = Hub::new().await?;
+    let (registry, _events) = Registry::new(16);
+    let registry = Arc::new(registry);
+    let coordinator = Coordinator::new(
+        hub.coordinator_pool()?,
+        Arc::clone(&registry),
+        Runtimes { native: None },
+    );
+    let terminal_id = Uuid::new_v4();
+    {
+        let _lease = coordinator.lock_verified_submit(terminal_id).await;
+
+        assert!(
+            timeout(Duration::ZERO, registry.lock(terminal_id))
+                .await
+                .is_err()
+        );
+        let other_terminal = timeout(Duration::ZERO, registry.lock(Uuid::new_v4())).await;
+        assert!(other_terminal.is_ok());
+    }
+
+    assert!(
+        timeout(Duration::ZERO, registry.lock(terminal_id))
+            .await
+            .is_ok()
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn empty_composer_after_separate_enter_verifies_submission() -> anyhow::Result<()> {
-    submit(ComposerState::Empty, VerifiedSubmitOutcome::Verified).await
-}
-
-#[tokio::test]
-async fn changed_composer_after_enter_stays_unverified() -> anyhow::Result<()> {
-    submit(
-        ComposerState::Draft("different draft".into()),
-        VerifiedSubmitOutcome::Unverified,
-    )
-    .await
-}
-
-#[tokio::test]
-async fn unreadable_composer_after_enter_stays_unverified() -> anyhow::Result<()> {
-    submit(ComposerState::Unreadable, VerifiedSubmitOutcome::Unverified).await
-}
-
-async fn assert_refused(
-    initial_frame: ComposerState,
-    expected: VerifiedSubmitOutcome,
-) -> anyhow::Result<()> {
-    let (result, script) = run_submit(initial_frame, ComposerState::Empty).await?;
-    assert_eq!(result, expected);
-    let events = script.events.lock().unwrap();
-    assert!(matches!(events.as_slice(), [Event::Probe]), "{events:?}");
+    assert_eq!(
+        submit(ComposerState::Empty).await?,
+        VerifiedSubmitOutcome::Verified
+    );
     Ok(())
 }
 
 #[tokio::test]
+async fn changed_composer_after_enter_stays_unverified() -> anyhow::Result<()> {
+    assert_eq!(
+        submit(ComposerState::Draft("different draft".into())).await?,
+        VerifiedSubmitOutcome::Unverified,
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreadable_composer_after_enter_stays_unverified() -> anyhow::Result<()> {
+    assert_eq!(
+        submit(ComposerState::Unreadable).await?,
+        VerifiedSubmitOutcome::Unverified
+    );
+    Ok(())
+}
+
+async fn probe_without_write(
+    initial_frame: ComposerState,
+) -> anyhow::Result<VerifiedSubmitOutcome> {
+    let (result, script) = run_submit(initial_frame, ComposerState::Empty).await?;
+    let events = script.events.lock().unwrap();
+    assert!(matches!(events.as_slice(), [Event::Probe]), "{events:?}");
+    Ok(result)
+}
+
+#[tokio::test]
 async fn occupied_composer_refuses_fresh_submit_without_writing() -> anyhow::Result<()> {
-    assert_refused(
-        ComposerState::Draft("operator draft".into()),
+    assert_eq!(
+        probe_without_write(ComposerState::Draft("operator draft".into())).await?,
         VerifiedSubmitOutcome::ComposerOccupied,
-    )
-    .await
+    );
+    Ok(())
 }
 
 #[tokio::test]
 async fn unreadable_composer_refuses_fresh_submit_without_writing() -> anyhow::Result<()> {
-    assert_refused(
-        ComposerState::Unreadable,
+    assert_eq!(
+        probe_without_write(ComposerState::Unreadable).await?,
         VerifiedSubmitOutcome::ComposerUnknown,
-    )
-    .await
+    );
+    Ok(())
 }
 
 struct RetryProbe<'a> {

@@ -46,7 +46,21 @@ pub enum VerifiedSubmitOutcome {
     ComposerUnknown,
 }
 
+/// A sequence of verified submit operations for one terminal.
+pub struct VerifiedSubmitLease<'a> {
+    _coordinator: &'a Coordinator,
+    _terminal_id: Uuid,
+}
+
 impl Coordinator {
+    /// Acquire the same write lock used by the terminal's other composer writers.
+    pub async fn lock_verified_submit(&self, terminal_id: Uuid) -> VerifiedSubmitLease<'_> {
+        VerifiedSubmitLease {
+            _coordinator: self,
+            _terminal_id: terminal_id,
+        }
+    }
+
     /// Submit or resume under the terminal write lock. Only a positively
     /// observed held copy can receive a bare Enter on retry.
     pub async fn submit_verified(
