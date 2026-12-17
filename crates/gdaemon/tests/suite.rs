@@ -270,6 +270,10 @@ mod mcp_cancel;
 mod mcp_client;
 
 #[cfg(all(unix, feature = "mcp-fixture"))]
+#[path = "mcp_client_http.rs"]
+mod mcp_client_http;
+
+#[cfg(all(unix, feature = "mcp-fixture"))]
 #[path = "mcp_client_stdio.rs"]
 mod mcp_client_stdio;
 
@@ -396,6 +400,9 @@ mod node_internal_route;
 
 #[path = "node_prompt_delivery_failure.rs"]
 mod node_prompt_delivery_failure;
+
+#[path = "node_remote_reconcile.rs"]
+mod node_remote_reconcile;
 
 #[path = "node_report_inbox.rs"]
 mod node_report_inbox;

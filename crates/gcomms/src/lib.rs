@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod family;
 mod http;
+pub mod inbound_access;
 pub mod mcp;
 pub mod model;
 pub mod polling;

@@ -266,7 +266,43 @@ async fn joint_workspace_routes_share_the_restored_read_service() -> Result<()> 
     assert_eq!(ws["panes"], mcp["panes"]);
     assert_eq!(ws["snapshot"], lease.inventory_snapshot());
     assert!(ws["snapshot"]["seq"].as_u64().is_some_and(|seq| seq > 0));
-    assert_label_event(&broker, &read, &ws).await
+    assert_label_event(&broker, &read, &ws).await?;
+    assert_locked_read_frees_the_fence(&fixture, &read, &connection, &sender).await
+}
+
+/// While another session keeps the workspace rows locked, a sweeping snapshot answers with an
+/// error, and a publication waiting on the same fence goes out.
+async fn assert_locked_read_frees_the_fence(
+    fixture: &Fixture,
+    read: &gobby_terminals::WorkspaceRead,
+    connection: &gobby_core::family::websocket::WsConnection,
+    sender: &SnapshotSocket,
+) -> Result<()> {
+    let holder = fixture.pool.get().await?;
+    holder
+        .batch_execute("BEGIN; LOCK TABLE workspaces IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let request =
+        json!({"type": "workspace_snapshot", "request_id": "locked", "workspace": WORKSPACE});
+    let workspace = WORKSPACE.to_string();
+    let freed = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(
+            read.handle(connection, &request),
+            read.publish(
+                &workspace,
+                gobby_terminals::WorkspaceEventScope::Global,
+                json!({"type": "workspace_event", "kind": "marker"}),
+            ),
+        )
+    })
+    .await;
+    holder.batch_execute("ROLLBACK").await?;
+    let (answered, ()) = freed.context("a locked snapshot read must free the fence")?;
+    answered.map_err(|_| anyhow::anyhow!("the refusal was not delivered"))?;
+    let frame = sender.0.lock().unwrap().take().context("refusal frame")?;
+    assert_eq!(frame["type"], "workspace_error");
+    assert_eq!(frame["code"], "terminal_failed");
+    Ok(())
 }
 
 /// The served reader announces a pane's own row under the next lease sequence. A client
