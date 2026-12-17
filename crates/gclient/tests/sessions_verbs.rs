@@ -69,6 +69,7 @@ async fn list_seeded_matches_recorded_cli() {
     let mut row = session();
     row["project_name"] = json!("E2E Test Project");
     row["worktree_id"] = Value::Null;
+    row["stored_parent_session_id"] = Value::Null;
     daemon.enqueue(
         "GET",
         LIST_PATH,
@@ -85,6 +86,35 @@ async fn list_seeded_matches_recorded_cli() {
     let query: std::collections::BTreeMap<_, _> = target.query_pairs().collect();
     assert_eq!(query.get("project_id").map(AsRef::as_ref), Some(PROJECT));
     assert_eq!(query.get("limit").map(AsRef::as_ref), Some("20"));
+}
+
+#[tokio::test]
+async fn list_json_uses_stored_parent_and_omits_transport_field() {
+    let daemon = MockDaemon::start("operator").await;
+    let direct = "a3120000-0000-4000-8000-000000000002";
+    let live = "a3130000-0000-4000-8000-000000000003";
+    let mut child = session();
+    child["parent_session_id"] = json!(live);
+    child["stored_parent_session_id"] = json!(direct);
+    let mut root = session();
+    root["id"] = json!(live);
+    root["stored_parent_session_id"] = Value::Null;
+    daemon.enqueue(
+        "GET",
+        LIST_PATH,
+        200,
+        json!({"sessions": [child, root], "count": 2, "next_cursor": null}),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = sessions::run(&["list".into(), "--json".into()], cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    let rows: Vec<Value> = serde_json::from_str(&output.stdout).expect("sessions JSON");
+    assert_eq!(rows[0]["parent_session_id"], direct);
+    assert_eq!(rows[1].get("parent_session_id"), Some(&Value::Null));
+    assert!(rows
+        .iter()
+        .all(|row| row.get("stored_parent_session_id").is_none()));
 }
 
 #[tokio::test]
