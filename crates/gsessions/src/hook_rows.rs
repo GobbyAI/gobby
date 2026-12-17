@@ -7,7 +7,9 @@ mod registration;
 mod transcript;
 
 pub use compact_recovery::CompactRecovery;
-pub use launch_binding::{HookLaunchBinding, HookLaunchRowKind};
+pub use launch_binding::{
+    HookCacheRefresh, HookLaunchBinding, HookLaunchRotation, HookLaunchRowKind,
+};
 pub use preparation_reads::CompactSelection;
 
 use std::collections::HashMap;
