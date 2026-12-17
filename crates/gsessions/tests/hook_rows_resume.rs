@@ -224,6 +224,37 @@ fn an_eligible_resume_rebinds_the_runtime_and_moves_the_project() -> Result<()> 
 }
 
 #[test]
+fn a_project_move_replaces_the_old_projects_mapping() -> Result<()> {
+    with_session("active", async |pool| {
+        let target = add_project(&pool).await?;
+        let (sink, _effects) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        assert_eq!(
+            rows.lookup_session_id(terminal_mapping(PROJECT)).await?,
+            Some(SESSION)
+        );
+        let context = context();
+
+        rows.rebind_resumed_terminal(resume(target, Some(&context)))
+            .await?
+            .expect("eligible resume");
+
+        assert!(
+            rows.cached_session_row(terminal_mapping(PROJECT))
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            rows.cached_session_row(terminal_mapping(target))
+                .await?
+                .map(|row| row.id),
+            Some(SESSION)
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn a_resume_from_another_machine_is_refused() -> Result<()> {
     with_session("active", async |pool| {
         let target = add_project(&pool).await?;
