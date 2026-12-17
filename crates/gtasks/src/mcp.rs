@@ -216,8 +216,9 @@ pub fn backup_candidate_fragment(pool: Arc<Pool>) -> Fragment {
 /// The dormant claim candidate, separate from the production registry until activation.
 /// `publisher` carries the `task_progress` frames an escalation or de-escalation sends.
 /// `probe` inspects a claim holder's checkout before a release or hand-off; without one, both
-/// refuse as an unresolved checkout. `activity` marks the calling session active before
-/// `claim_task` claims; without one, no session can be, and the claim is refused.
+/// refuse as an unresolved checkout. It also reads the edits a session made before `claim_task`;
+/// without one, a session that has any is refused. `activity` marks the calling session active
+/// before `claim_task` claims; without one, no session can be, and the claim is refused.
 pub fn claim_candidate_fragments(
     pool: Arc<Pool>,
     current_machine: Uuid,
@@ -338,12 +339,14 @@ impl ToolFamily for UpdateCandidate {
 /// its `create_task` replaces the waiting one of [`write_fragments`]. `show_result_on_create` is
 /// the admitted `gobby-tasks.show_result_on_create`: the whole task answers instead of its ids.
 /// `activity` marks the calling session active before `claim=true` claims; without one, no
-/// session can be, and the task is created unclaimed.
+/// session can be, and the task is created unclaimed. `probe` reads the edits the session
+/// made before such a claim.
 pub fn create_candidate_fragment(
     pool: Arc<Pool>,
     current_machine: Uuid,
     show_result_on_create: bool,
     activity: Option<Arc<dyn SessionActivity>>,
+    probe: Option<Arc<dyn CheckoutProbe>>,
 ) -> Fragment {
     Fragment {
         slot: Slot::TasksCrud,
@@ -352,6 +355,7 @@ pub fn create_candidate_fragment(
             current_machine,
             show_result_on_create,
             activity,
+            probe,
         }),
     }
 }
@@ -361,6 +365,7 @@ struct CreateCandidate {
     current_machine: Uuid,
     show_result_on_create: bool,
     activity: Option<Arc<dyn SessionActivity>>,
+    probe: Option<Arc<dyn CheckoutProbe>>,
 }
 
 impl ToolFamily for CreateCandidate {
@@ -373,6 +378,7 @@ impl ToolFamily for CreateCandidate {
                 self.current_machine,
                 self.show_result_on_create,
                 self.activity.clone(),
+                self.probe.clone(),
             ),
         )
     }

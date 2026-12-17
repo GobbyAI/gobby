@@ -282,7 +282,7 @@ pub async fn registered_overlay_in(
 }
 
 /// The canonical spelling of `overlay_path`, then its raw spelling when that differs.
-fn overlay_spellings(overlay_path: &str) -> Vec<String> {
+pub(crate) fn overlay_spellings(overlay_path: &str) -> Vec<String> {
     let mut candidates = Vec::new();
     if let Ok(canonical) = std::fs::canonicalize(lexical_normal(Path::new(overlay_path)))
         && let Some(text) = canonical.to_str()
