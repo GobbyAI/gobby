@@ -212,11 +212,38 @@ async fn reset_refills_and_remove_returns_the_channel_to_the_defaults() {
     assert_eq!(drain(&limiter, channel), 5);
 
     assert_eq!(limiter.configure_channel(channel, 60, 1), Ok(()));
-    assert_eq!(drain(&limiter, channel), 1);
+    assert_eq!(
+        drain(&limiter, channel),
+        0,
+        "reconfiguring keeps the drained bucket's tokens"
+    );
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        drain(&limiter, channel),
+        1,
+        "at 60 a minute one token accrues each second, up to the burst of 1"
+    );
     limiter.remove_channel(channel);
     assert_eq!(
         drain(&limiter, channel),
         5,
         "removed, it starts again from the defaults"
     );
+}
+
+/// A backoff or maximum wait too long for the clock does not panic: it holds the channel
+/// for the foreseeable future.
+#[tokio::test(start_paused = true)]
+async fn an_unbounded_backoff_or_wait_holds_without_overflow() {
+    let limiter = TokenBucketRateLimiter::new(30, 1, Duration::MAX)
+        .unwrap_or_else(|error| panic!("valid limits: {error}"));
+    let channel = Uuid::new_v4();
+    assert!(limiter.check(channel));
+    let started = Instant::now();
+    assert_eq!(limiter.wait_if_needed(channel).await, Ok(()));
+    assert_eq!(started.elapsed(), Duration::from_secs(2));
+
+    limiter.set_backoff(channel, Duration::MAX);
+    assert!(!limiter.check(channel));
+    assert!(limiter.backoff_remaining(channel) > Duration::from_secs(365 * 24 * 60 * 60));
 }

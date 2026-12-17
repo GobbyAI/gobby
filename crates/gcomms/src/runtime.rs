@@ -353,8 +353,9 @@ impl ChannelRuntime {
     }
 
     /// Disconnect the channel and clear its runtime state, cancelling and draining a pending
-    /// retry and stopping its poll (Python's `deactivate_channel`). Passing the channel supersedes any activation
-    /// still connecting it; a pending retry's activation is superseded either way.
+    /// retry and stopping its poll (Python's `deactivate_channel`). Passing the channel
+    /// supersedes any activation still connecting it; a pending retry's activation is
+    /// superseded either way.
     pub async fn deactivate(&self, name: &str, channel: Option<&ChannelConfig>) {
         let (retry, active) = {
             let mut state = self.state();

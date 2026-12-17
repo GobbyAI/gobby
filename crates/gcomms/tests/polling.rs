@@ -14,7 +14,9 @@ use gobby_comms::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, InboundAttachment, InboundDelivery, InboundMessage,
     OutboundMessage, SecretLookup,
 };
-use gobby_comms::polling::{DEFAULT_POLL_INTERVAL, InboundSink, PollingManager, SinkError};
+use gobby_comms::polling::{
+    DEFAULT_POLL_INTERVAL, InboundSink, MIN_POLL_INTERVAL, PollingManager, SinkError,
+};
 use gobby_comms::runtime::RetryPolicy;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
@@ -367,6 +369,27 @@ async fn a_channel_interval_replaces_the_default() {
         .map(|pair| seconds(pair[1] - pair[0]))
         .collect();
     assert_eq!(gaps, vec![7, 7]);
+    h.manager.stop_all().await;
+}
+
+/// A zero interval cannot poll without pause: it is raised to one second.
+#[tokio::test(start_paused = true)]
+async fn a_zero_interval_polls_once_a_second() {
+    assert_eq!(MIN_POLL_INTERVAL, Duration::from_secs(1));
+    let mut h = Harness::new(true, 0);
+    let adapter = h.adapter("alerts", Vec::new());
+    assert!(
+        h.manager
+            .start_polling("alerts", adapter, Some(Duration::ZERO))
+    );
+
+    let mut polls = Vec::new();
+    for _ in 0..3 {
+        polls.push(h.next_poll().await);
+    }
+    let polls: Vec<Instant> = polls.into_iter().flatten().collect();
+    let gaps: Vec<Duration> = polls.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert_eq!(gaps, vec![MIN_POLL_INTERVAL, MIN_POLL_INTERVAL]);
     h.manager.stop_all().await;
 }
 
