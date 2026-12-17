@@ -506,3 +506,154 @@ fn refresh_rechecks_machine_after_waiting_on_the_owner() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn recovery_lists_only_local_undelivered_waits() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        let waiting = waits
+            .register(request(WaitCondition::Key("pending")))
+            .await?;
+        let terminal = waits
+            .register(request(WaitCondition::Key("terminal")))
+            .await?;
+        waits.cancel(&terminal.id, WAITER).await?;
+        let delivered = waits
+            .register(request(WaitCondition::Key("delivered")))
+            .await?;
+        waits.cancel(&delivered.id, WAITER).await?;
+        let foreign = waits
+            .register(WaitRequest {
+                waiter: OWNER,
+                owner: WAITER,
+                ..request(WaitCondition::Key("foreign"))
+            })
+            .await?;
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+                &[&FOREIGN, &USER],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+                &[&FOREIGN, &OWNER],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE coordination_waits SET delivered_at = clock_timestamp() WHERE id = $1",
+                &[&delivered.id],
+            )
+            .await?;
+
+        let mut expected_local = [waiting.id, terminal.id];
+        expected_local.sort_unstable();
+        let mut local = waits.pending_ids(MACHINE).await?;
+        local.sort_unstable();
+        assert_eq!(local, expected_local);
+        assert_eq!(waits.pending_ids(FOREIGN).await?, [foreign.id]);
+        Ok(())
+    })
+}
+
+#[test]
+fn only_local_terminal_wait_can_be_acknowledged_and_only_once() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        let wait = waits.register(request(WaitCondition::Key("ack"))).await?;
+        assert!(!waits.mark_delivered(&wait.id, MACHINE).await?);
+        waits.cancel(&wait.id, WAITER).await?;
+        assert!(!waits.mark_delivered(&wait.id, FOREIGN).await?);
+        assert!(!waits.mark_delivered("missing-wait", MACHINE).await?);
+
+        let client = pool.get().await?;
+        let before: DateTime<Utc> = client
+            .query_one("SELECT clock_timestamp()", &[])
+            .await?
+            .get(0);
+        assert!(waits.mark_delivered(&wait.id, MACHINE).await?);
+        let after: DateTime<Utc> = client
+            .query_one("SELECT clock_timestamp()", &[])
+            .await?
+            .get(0);
+        let first: DateTime<Utc> = client
+            .query_one(
+                "SELECT delivered_at FROM coordination_waits WHERE id = $1",
+                &[&wait.id],
+            )
+            .await?
+            .get(0);
+        assert!((before..=after).contains(&first));
+
+        assert!(!waits.mark_delivered(&wait.id, MACHINE).await?);
+        let repeated: DateTime<Utc> = client
+            .query_one(
+                "SELECT delivered_at FROM coordination_waits WHERE id = $1",
+                &[&wait.id],
+            )
+            .await?
+            .get(0);
+        assert_eq!(repeated, first);
+        Ok(())
+    })
+}
+
+#[test]
+fn acknowledgment_rechecks_machine_after_waiting_on_the_waiter() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        let wait = waits
+            .register(request(WaitCondition::Key("moved-ack")))
+            .await?;
+        waits.cancel(&wait.id, WAITER).await?;
+        let mut mover = pool.get().await?;
+        mover
+            .execute(
+                "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+                &[&FOREIGN, &USER],
+            )
+            .await?;
+        let tx = mover.transaction().await?;
+        let mover_backend: i32 = tx.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+        tx.execute(
+            "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+            &[&FOREIGN, &WAITER],
+        )
+        .await?;
+        let observer = pool.get().await?;
+        let mut acknowledge = std::pin::pin!(waits.mark_delivered(&wait.id, MACHINE));
+        let waiter_lock_contended = async {
+            loop {
+                let blocked: bool = observer
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                        &[&mover_backend],
+                    )
+                    .await?
+                    .get(0);
+                if blocked {
+                    break Ok::<(), tokio_postgres::Error>(());
+                }
+            }
+        };
+        tokio::select! {
+            result = &mut acknowledge => panic!("acknowledgment returned while the waiter was locked: {result:?}"),
+            blocked = tokio::time::timeout(Duration::from_secs(5), waiter_lock_contended) => blocked??,
+        }
+        tx.commit().await?;
+        assert!(!acknowledge.await?);
+        let delivered_at: Option<DateTime<Utc>> = observer
+            .query_one(
+                "SELECT delivered_at FROM coordination_waits WHERE id = $1",
+                &[&wait.id],
+            )
+            .await?
+            .get(0);
+        assert_eq!(delivered_at, None);
+        Ok(())
+    })
+}
