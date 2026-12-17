@@ -21,6 +21,9 @@ use uuid::Uuid;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
+#[path = "skills_delivery/registry_mutations.rs"]
+mod registry_mutations;
+
 const SERVER: &str = "gobby-skills";
 const TOOL: &str = "get_skill";
 const GET_FILE: &str = "get_skill_file";
