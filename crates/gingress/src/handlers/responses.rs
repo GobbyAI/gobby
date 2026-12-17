@@ -1,6 +1,6 @@
-//! Pure session-start response composition, independent of session storage.
+//! Pure hook response composition, independent of session storage.
 
-use gobby_workflows::event::HookResponse;
+use gobby_workflows::event::{HookEventType, HookResponse};
 use serde_json::{Map, Value};
 
 /// Resolved session identifiers and context supplied by the lifecycle flow.
@@ -20,6 +20,12 @@ pub struct SessionStartResponseInput<'a> {
 fn optional_string(value: Option<&str>) -> Value {
     value.map(Value::from).unwrap_or(Value::Null)
 }
+
+/// Finalize diagnostic context for an eligible handler response.
+pub fn apply_debug_echo(_event: HookEventType, _enabled: bool, _response: &mut HookResponse) {}
+
+#[cfg(test)]
+mod debug_echo_tests;
 
 pub fn compose_session_response(input: SessionStartResponseInput<'_>) -> HookResponse {
     let session_ref = input.session_ref.or(input.session_id);
