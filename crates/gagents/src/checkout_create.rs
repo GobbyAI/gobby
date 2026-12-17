@@ -11,7 +11,10 @@
 //! Declared differences from Python: a late failure deletes the branch only when this call
 //! created it and its tip is still the fork commit (Python ran `branch -D` on a reused
 //! branch); fetch failure text has URL userinfo redacted; the managed root follows the Gobby
-//! home rather than `Path.home()`.
+//! home rather than `Path.home()`; a browser confined to its project may not create; a
+//! supplied `project_path` must be a registered checkout or worktree of its project on this
+//! machine, and a worktree supplies only the default base, from its recorded branch, while
+//! Git runs in the project's checkout.
 
 mod git;
 mod http;
@@ -19,6 +22,7 @@ mod http;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gobby_core::admission::Caller;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::family::FamilyContext;
 use gobby_core::postgres_pool::Pool;
@@ -108,6 +112,12 @@ pub(crate) async fn mcp(
     if let Some(invalid) = invalid_arguments(arguments) {
         return Ok(invalid);
     }
+    if matches!(principal, Principal::Route(Caller::BrowserConfined(_))) {
+        return Err(DomainError::new(
+            DomainErrorClass::Forbidden,
+            "Checkout create is not permitted",
+        ));
+    }
     // Python's hub guard checks this machine's ownership first (`remote_workspaces.py:270-361`).
     let (pool, gate) = match admit(context, default.unwrap_or_default(), principal) {
         Ok(admitted) => admitted,
@@ -132,9 +142,36 @@ pub(crate) async fn mcp(
     {
         return Ok(refused);
     }
+    // A registered worktree's recorded branch, the base when the caller names none.
+    let mut recorded_base = None;
     let (project, repo) = match text("project_path").filter(|path| !path.is_empty()) {
         Some(path) => match project_root_at(path).await.map_err(DomainError::internal)? {
-            Ok(found) => found,
+            Ok((project, root)) => match registered(&pool, gate.local, project, root).await? {
+                Some((repo, Registered::Checkout)) => (project, repo),
+                Some((repo, Registered::Worktree(branch))) => {
+                    if text("base_branch").is_none() {
+                        let Some(branch) = branch else {
+                            return Ok(json!({
+                                "success": false,
+                                "error": git::DETACHED_HEAD,
+                                "error_code": git::DETACHED_HEAD_CODE,
+                            }));
+                        };
+                        let name = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
+                        recorded_base = Some(format!("refs/heads/{name}"));
+                    }
+                    (project, repo)
+                }
+                None => {
+                    return Ok(json!({
+                        "success": false,
+                        "error": format!(
+                            "Project path is not a registered checkout on this machine: {path}"
+                        ),
+                        "error_code": "project_path_not_registered",
+                    }));
+                }
+            },
             Err(refused) => return Ok(refused),
         },
         None => match default {
@@ -156,7 +193,7 @@ pub(crate) async fn mcp(
         project,
         repo,
         branch,
-        base: text("base_branch"),
+        base: text("base_branch").or(recorded_base.as_deref()),
         worktree_path: text("worktree_path"),
         create_branch: arguments
             .get("create_branch")
@@ -267,6 +304,51 @@ async fn checkout_root(
         .await
         .map_err(DomainError::internal)?
         .map(|row| PathBuf::from(row.get::<_, String>(0))))
+}
+
+/// What a supplied `project_path` is registered as on this machine.
+enum Registered {
+    Checkout,
+    /// A worktree, with the branch its row records.
+    Worktree(Option<String>),
+}
+
+/// This machine's checkout of `project`, when `root` is that checkout or one of the
+/// project's worktrees here. An agent can rewrite its worktree's `.git` to name another
+/// repository, so Git never runs in a worktree `root`: only its row is used.
+async fn registered(
+    pool: &Pool,
+    local: Uuid,
+    project: Uuid,
+    root: PathBuf,
+) -> Result<Option<(PathBuf, Registered)>, DomainError> {
+    let Some(checkout) = checkout_root(pool, local, project).await? else {
+        return Ok(None);
+    };
+    let conn = pool.get().await.map_err(DomainError::internal)?;
+    let worktrees: Vec<(String, Option<String>)> = conn
+        .query(
+            "SELECT worktree_path, branch_name FROM worktrees WHERE machine_id=$1 AND project_id=$2",
+            &[&local, &project],
+        )
+        .await
+        .map_err(DomainError::internal)?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    drop(conn);
+    blocking(move || {
+        let root = root.canonicalize().ok()?;
+        let same = |path: &Path| path.canonicalize().is_ok_and(|path| path == root);
+        if same(&checkout) {
+            return Some((checkout, Registered::Checkout));
+        }
+        let (_, branch) = worktrees
+            .into_iter()
+            .find(|(path, _)| same(Path::new(path)))?;
+        Some((checkout, Registered::Worktree(branch)))
+    })
+    .await
 }
 
 /// The `worktree_created` event Python emits.

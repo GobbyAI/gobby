@@ -11,7 +11,7 @@ use crate::nodes::agents::repair::{
     shell_quote,
 };
 
-mod files;
+pub(crate) mod files;
 mod support;
 
 use files::ProjectFiles;
