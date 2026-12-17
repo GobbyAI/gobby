@@ -6,10 +6,11 @@ use gobby_daemon::node_commands::{
 };
 use gobby_daemon::nodes::remote_reconcile::{
     AbsentSettlement, DeadRunState, ExitRunState, ExitSettlement, ExitTerminal, ExitTerminalState,
-    ExitTransition, ReconcilableTerminal, ReconcileDecision, RemoteReconcile, TerminalKey,
-    TerminalState, fence_proves_stop, select_absent_settlement, select_dead_cleanup,
-    select_unlaunched_exit,
+    ExitTransition, ReconcilableTerminal, ReconcileDecision, RemoteReconcile, RemoteSweep,
+    SWEEP_CLEANUP_REASON, SweepRun, TerminalKey, TerminalState, fence_proves_stop,
+    select_absent_settlement, select_dead_cleanup, select_unlaunched_exit,
 };
+use gobby_terminals::repository::State as RowState;
 use serde_json::json;
 
 fn report(revision: u64, agents: &[(&str, &str)]) -> ReportBody {
@@ -476,4 +477,117 @@ fn dead_cleanup_needs_a_present_nonterminal_run_and_a_dead_reason() {
         select_dead_cleanup(DeadRunState::Terminal, Some("remote host lost run")),
         None
     );
+}
+
+const SETTLED: &[RowState] = &[RowState::Exited, RowState::Exited];
+
+fn sweep_run<'a>(run_id: &'a str, terminals: &'a [RowState]) -> SweepRun<'a> {
+    SweepRun {
+        run_id,
+        recovery_protected: false,
+        has_child_session: true,
+        terminals,
+    }
+}
+
+#[test]
+fn second_consecutive_settled_pass_sweeps_the_run() {
+    let mut sweep = RemoteSweep::default();
+    let runs = [sweep_run("run", SETTLED)];
+
+    assert!(sweep.pass("node", &runs).is_empty());
+    assert_eq!(sweep.pass("node", &runs), ["run"]);
+    assert_eq!(sweep.pass("node", &runs), ["run"]);
+}
+
+#[test]
+fn only_runs_settled_on_both_passes_sweep() {
+    let mut sweep = RemoteSweep::default();
+    let protected = SweepRun {
+        recovery_protected: true,
+        ..sweep_run("protected", SETTLED)
+    };
+    let childless = SweepRun {
+        has_child_session: false,
+        ..sweep_run("childless", SETTLED)
+    };
+    let runs = [
+        sweep_run("settled", SETTLED),
+        sweep_run("pending", &[RowState::Exited, RowState::Pending]),
+        sweep_run("live", &[RowState::Live, RowState::Exited]),
+        sweep_run("orphaned", &[RowState::Orphaned]),
+        sweep_run("no-terminals", &[]),
+        protected,
+        childless,
+    ];
+
+    assert!(sweep.pass("node", &runs).is_empty());
+    assert_eq!(sweep.pass("node", &runs), ["settled"]);
+}
+
+#[test]
+fn sweep_history_is_isolated_by_machine() {
+    let mut sweep = RemoteSweep::default();
+    let runs = [sweep_run("run", SETTLED)];
+
+    assert!(sweep.pass("node-a", &runs).is_empty());
+    assert!(sweep.pass("node-b", &runs).is_empty());
+    assert_eq!(sweep.pass("node-a", &runs), ["run"]);
+}
+
+#[test]
+fn a_pass_without_the_settled_run_resets_its_sequence() {
+    let settled = [sweep_run("run", SETTLED)];
+    let live = [sweep_run("run", &[RowState::Exited, RowState::Live])];
+    let protected = [SweepRun {
+        recovery_protected: true,
+        ..sweep_run("run", SETTLED)
+    }];
+    let childless = [SweepRun {
+        has_child_session: false,
+        ..sweep_run("run", SETTLED)
+    }];
+    for interruption in [&live[..], &protected[..], &childless[..], &[]] {
+        let mut sweep = RemoteSweep::default();
+        assert!(sweep.pass("node", &settled).is_empty());
+        assert!(sweep.pass("node", interruption).is_empty());
+        assert!(sweep.pass("node", &settled).is_empty());
+    }
+}
+
+#[test]
+fn protected_or_childless_runs_never_sweep() {
+    let mut sweep = RemoteSweep::default();
+    let runs = [
+        SweepRun {
+            recovery_protected: true,
+            ..sweep_run("protected", SETTLED)
+        },
+        SweepRun {
+            has_child_session: false,
+            ..sweep_run("childless", SETTLED)
+        },
+    ];
+
+    for _ in 0..3 {
+        assert!(sweep.pass("node", &runs).is_empty());
+    }
+}
+
+#[test]
+fn sweep_reread_cleans_only_a_still_active_run_with_the_fixed_reason() {
+    assert_eq!(
+        SWEEP_CLEANUP_REASON,
+        "remote terminal exited before its run settled"
+    );
+    assert_eq!(
+        select_dead_cleanup(DeadRunState::Active, Some(SWEEP_CLEANUP_REASON)),
+        Some("remote terminal exited before its run settled")
+    );
+    for reread in [DeadRunState::Missing, DeadRunState::Terminal] {
+        assert_eq!(
+            select_dead_cleanup(reread, Some(SWEEP_CLEANUP_REASON)),
+            None
+        );
+    }
 }

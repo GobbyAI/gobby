@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_agents::effects::EffectFailure;
+use gobby_terminals::repository::State as TerminalRowState;
 
 use crate::node_commands::{
     CancelPayload, CancelSignal, ReplyResult, ReportAgent, ReportBody, ReportExit, StoppedResult,
@@ -242,5 +243,27 @@ pub fn select_dead_cleanup(run: DeadRunState, dead_reason: Option<&str>) -> Opti
     match run {
         DeadRunState::Active => dead_reason,
         DeadRunState::Missing | DeadRunState::Terminal => None,
+    }
+}
+
+pub const SWEEP_CLEANUP_REASON: &str = "remote terminal exited before its run settled";
+
+#[derive(Debug, Clone, Copy)]
+pub struct SweepRun<'a> {
+    pub run_id: &'a str,
+    pub recovery_protected: bool,
+    pub has_child_session: bool,
+    pub terminals: &'a [TerminalRowState],
+}
+
+#[derive(Default)]
+pub struct RemoteSweep {
+    swept_by_machine: HashMap<String, HashSet<String>>,
+}
+
+impl RemoteSweep {
+    pub fn pass<'a>(&mut self, _machine_id: &str, _runs: &[SweepRun<'a>]) -> Vec<&'a str> {
+        let _ = &self.swept_by_machine;
+        Vec::new()
     }
 }
