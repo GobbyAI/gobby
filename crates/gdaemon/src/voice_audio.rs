@@ -10,27 +10,35 @@ use gobby_core::bootstrap::{RouteBackend, RunMode};
 use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::postgres_pool::Pool;
 use gobby_runtime::config::{ActiveState, active_state};
+use gobby_voice::VoiceSttProbe;
 use gobby_voice::audio_config::{AudioConfig, AudioConfigError, WhisperAvailability as Readiness};
 use gobby_voice::stt::whisper_engine;
 use serde_json::Value;
 
 /// Bind the dormant Voice readiness service in the route service bag.
 pub fn bind_voice_probe(
-    _services: &mut Extensions,
-    _mode: RunMode,
-    _backend: RouteBackend,
-    _home: &Path,
-    _search_path: &[PathBuf],
+    services: &mut Extensions,
+    mode: RunMode,
+    backend: RouteBackend,
+    home: &Path,
+    search_path: &[PathBuf],
 ) {
+    if backend == RouteBackend::Native && matches!(mode, RunMode::Hub | RunMode::Standalone) {
+        services.insert(VoiceSttProbe::new(home, search_path));
+    }
 }
 
 /// Project AI status with the Voice readiness service selected in the family context.
 pub fn composed_llm_status(
-    _ctx: &FamilyContext,
+    ctx: &FamilyContext,
     ai: &AiState,
-    _active: Option<&ActiveState>,
+    active: Option<&ActiveState>,
 ) -> Result<Value, AudioConfigError> {
-    Ok(llm_status(ai, &VoiceAudioStatus::default()))
+    let voice = match ctx.extension::<VoiceSttProbe>() {
+        Some(probe) => project_voice_audio_status(active, &|| probe.is_available())?,
+        None => VoiceAudioStatus::default(),
+    };
+    Ok(llm_status(ai, &voice))
 }
 
 /// Read Voice audio status for the active deployment. The local availability
@@ -44,14 +52,21 @@ pub async fn active_voice_audio_status(
     let active = active_state(pool, deployment_token)
         .await
         .map_err(|_| AudioConfigError::Unavailable)?;
+    let probe = || whisper_engine(home, search_path).is_ok_and(|engine| engine.is_available());
+    project_voice_audio_status(active.as_ref(), &probe)
+}
+
+fn project_voice_audio_status(
+    active: Option<&ActiveState>,
+    probe: &dyn Fn() -> bool,
+) -> Result<VoiceAudioStatus, AudioConfigError> {
     let Some(active) = active else {
         return Ok(VoiceAudioStatus::default());
     };
-    let Some(config) = AudioConfig::from_active(&active)? else {
+    let Some(config) = AudioConfig::from_active(active)? else {
         return Ok(VoiceAudioStatus::default());
     };
-    let probe = || whisper_engine(home, search_path).is_ok_and(|engine| engine.is_available());
-    let availability = match config.whisper_availability(Some(&probe)) {
+    let availability = match config.whisper_availability(Some(probe)) {
         Readiness::VoiceDisabled => WhisperAvailability::VoiceDisabled,
         Readiness::SttDisabled => WhisperAvailability::SttDisabled,
         Readiness::RuntimeUnavailable => WhisperAvailability::RuntimeUnavailable,
