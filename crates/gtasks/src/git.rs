@@ -9,7 +9,8 @@ use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use tokio_postgres::{Client, Error};
+use gobby_core::postgres_pool::{Transaction, TransactionError};
+use tokio_postgres::{Client, Error, Row};
 
 /// `CHECKOUT_FREE_PROJECT_IDS` (`storage/projects.py:20-31`).
 pub const CHECKOUT_FREE_PROJECT_IDS: [&str; 4] = [
@@ -186,32 +187,64 @@ pub enum RootError {
     NotFound,
 }
 
-/// `require_root`: the primary checkout of `project` on `machine`.
-pub async fn require_root(
-    client: &Client,
-    project: &str,
-    machine: &str,
-) -> Result<Result<String, RootError>, Error> {
-    if CHECKOUT_FREE_PROJECT_IDS.contains(&project) {
-        return Ok(Err(RootError::Sentinel(format!(
+/// The primary checkout of a machine and project, bound as `$1` and `$2`.
+const ROOT_SQL: &str = "SELECT root_path FROM project_checkouts
+                        WHERE machine_id::text = $1 AND project_id::text = $2";
+
+/// A worktree or clone of a machine and project registered under one of the `$3` spellings.
+const OVERLAY_SQL: &str = "SELECT worktree_path AS path FROM worktrees
+     WHERE machine_id::text = $1 AND project_id::text = $2 AND worktree_path = ANY($3)
+     UNION ALL
+     SELECT clone_path AS path FROM clones
+     WHERE machine_id::text = $1 AND project_id::text = $2 AND clone_path = ANY($3)
+     LIMIT 1";
+
+/// `_reject_checkout_sentinel`.
+fn sentinel(project: &str) -> Option<RootError> {
+    CHECKOUT_FREE_PROJECT_IDS.contains(&project).then(|| {
+        RootError::Sentinel(format!(
             "checkout-free sentinel project {project} cannot own a checkout"
-        ))));
-    }
-    let row = client
-        .query_opt(
-            "SELECT root_path FROM project_checkouts
-             WHERE machine_id::text = $1 AND project_id::text = $2",
-            &[&machine, &project],
-        )
-        .await?;
+        ))
+    })
+}
+
+fn root_of(row: Option<Row>) -> Result<Result<String, RootError>, Error> {
     Ok(match row {
         Some(row) => Ok(row.try_get(0)?),
         None => Err(RootError::NotFound),
     })
 }
 
+/// `require_root`: the primary checkout of `project` on `machine`.
+pub async fn require_root(
+    client: &Client,
+    project: &str,
+    machine: &str,
+) -> Result<Result<String, RootError>, Error> {
+    if let Some(refusal) = sentinel(project) {
+        return Ok(Err(refusal));
+    }
+    root_of(client.query_opt(ROOT_SQL, &[&machine, &project]).await?)
+}
+
+/// [`require_root`] read inside `tx`.
+pub async fn require_root_in(
+    tx: &Transaction<'_>,
+    project: &str,
+    machine: &str,
+) -> Result<Result<String, RootError>, TransactionError> {
+    if let Some(refusal) = sentinel(project) {
+        return Ok(Err(refusal));
+    }
+    Ok(root_of(
+        tx.query_opt(ROOT_SQL, &[&machine, &project]).await?,
+    )?)
+}
+
 impl RootError {
-    fn message(self, project: &str, machine: &str) -> String {
+    /// Python's message for this refusal.
+    #[must_use]
+    pub fn message(self, project: &str, machine: &str) -> String {
         match self {
             Self::Sentinel(message) => message,
             Self::NotFound => format!("no checkout for machine {machine} project {project}"),
@@ -227,6 +260,29 @@ pub async fn registered_overlay(
     project: &str,
     overlay_path: &str,
 ) -> Result<Option<String>, Error> {
+    let candidates = overlay_spellings(overlay_path);
+    let row = client
+        .query_opt(OVERLAY_SQL, &[&machine, &project, &candidates])
+        .await?;
+    row.map(|row| row.try_get(0)).transpose()
+}
+
+/// [`registered_overlay`] read inside `tx`.
+pub async fn registered_overlay_in(
+    tx: &Transaction<'_>,
+    machine: &str,
+    project: &str,
+    overlay_path: &str,
+) -> Result<Option<String>, TransactionError> {
+    let candidates = overlay_spellings(overlay_path);
+    let row = tx
+        .query_opt(OVERLAY_SQL, &[&machine, &project, &candidates])
+        .await?;
+    Ok(row.map(|row| row.try_get(0)).transpose()?)
+}
+
+/// The canonical spelling of `overlay_path`, then its raw spelling when that differs.
+fn overlay_spellings(overlay_path: &str) -> Vec<String> {
     let mut candidates = Vec::new();
     if let Ok(canonical) = std::fs::canonicalize(lexical_normal(Path::new(overlay_path)))
         && let Some(text) = canonical.to_str()
@@ -236,18 +292,7 @@ pub async fn registered_overlay(
     if !candidates.iter().any(|text| text == overlay_path) {
         candidates.push(overlay_path.to_owned());
     }
-    let row = client
-        .query_opt(
-            "SELECT worktree_path AS path FROM worktrees
-             WHERE machine_id::text = $1 AND project_id::text = $2 AND worktree_path = ANY($3)
-             UNION ALL
-             SELECT clone_path AS path FROM clones
-             WHERE machine_id::text = $1 AND project_id::text = $2 AND clone_path = ANY($3)
-             LIMIT 1",
-            &[&machine, &project, &candidates],
-        )
-        .await?;
-    row.map(|row| row.try_get(0)).transpose()
+    candidates
 }
 
 /// `_task_allowed_roots` after the primary checkout: artifact worktrees and clones of the

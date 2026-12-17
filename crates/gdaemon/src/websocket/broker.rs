@@ -301,11 +301,15 @@ impl Link {
     }
 }
 
+mod hook_events;
+pub use hook_events::HookEventPublisher;
+
 struct Entry {
     confined: bool,
     broadcast_ready: bool,
     state: SubscriptionState,
     workspace_subscriptions: Vec<WorkspaceSubscription>,
+    hook_observation: Option<hook_events::HookObservationScope>,
     link: Arc<Link>,
 }
 
@@ -426,6 +430,7 @@ impl BroadcastBroker {
                     broadcast_ready,
                     state: SubscriptionState::new(entry),
                     workspace_subscriptions: Vec::new(),
+                    hook_observation: None,
                     link: Arc::clone(&registration.link),
                 });
             }

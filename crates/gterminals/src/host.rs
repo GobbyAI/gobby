@@ -19,6 +19,8 @@ use tokio::time::timeout;
 
 use crate::control::{ControlClient, ControlError};
 pub(crate) use connect::{CONNECT_RETRY, dial_control, open_control};
+
+mod recovery;
 use connect::{adopt_or_spawn, connect, handshake, read_pid, verify_pid};
 use process::{process_is_host, process_start_fingerprint};
 

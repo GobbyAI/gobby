@@ -70,7 +70,9 @@ use crate::{
 
 mod admitted_activation;
 mod dormant_assembly;
+mod manager_start;
 mod post_compact;
+mod project_reads;
 mod recorded_receipt;
 mod summary;
 mod typed_stop;
@@ -92,6 +94,7 @@ enum Seen {
 #[derive(Default)]
 struct Fixture {
     seen: Mutex<Vec<Seen>>,
+    active_project_read: Option<Result<Option<ProjectSession>, DispatchError>>,
     receipt_variable: Option<&'static str>,
     end_processor: Option<Processor>,
     block_end: AtomicBool,
@@ -253,7 +256,11 @@ impl ProjectReads for Fixture {
         &'a self,
         _: &'a HookEvent,
     ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
-        panic!("project is admitted")
+        Box::pin(async {
+            self.active_project_read
+                .clone()
+                .expect("project is admitted")
+        })
     }
     fn recover_session<'a>(
         &'a self,
@@ -569,6 +576,73 @@ fn dormant_hook_dispatch_runs_the_admitted_session_and_refuses_the_foreign_row()
                     Seen::Rule(Some(LOCAL_SESSION), PassProject::Project(PROJECT)),
                     Seen::Handler(json!(LOCAL_SESSION))
                 ]
+            );
+            let other_project = Uuid::new_v4();
+            let other_session = Uuid::new_v4();
+            {
+                let client = pool.get().await?;
+                client
+                    .execute(
+                        "UPDATE sessions SET seq_num = 908 WHERE id = $1",
+                        &[&FOREIGN_SESSION],
+                    )
+                    .await?;
+                client
+                    .execute(
+                        "INSERT INTO projects (id, name) VALUES ($1, 'outside-dispatch-fixture')",
+                        &[&other_project],
+                    )
+                    .await?;
+                client
+                    .execute(
+                        "INSERT INTO sessions
+                         (id, external_id, machine_id, source, project_id, status, seq_num)
+                         VALUES ($1, $2, $3, 'claude', $4, 'active', 908)",
+                        &[
+                            &other_session,
+                            &other_session.to_string(),
+                            &HUB,
+                            &other_project,
+                        ],
+                    )
+                    .await?;
+            }
+            let mut tool = event(LOCAL_SESSION);
+            tool.event_type = HookEventType::BeforeTool;
+            tool.data = serde_json::from_value(json!({
+                "tool_name": "mcp__gobby__call_tool",
+                "tool_input": {
+                    "session_id": "outside-dispatch-fixture#908",
+                    "arguments": {"session_id": "#908"}
+                }
+            }))?;
+            let response = deliver_event(&composition, &mut manager, &mut tool).await?;
+            assert_eq!(
+                tool.data["tool_input"]["arguments"]["session_id"],
+                json!(FOREIGN_SESSION)
+            );
+            assert_eq!(response.decision, HookDecision::Block);
+            assert!(response.reason.as_deref().is_some_and(|reason| {
+                reason.starts_with(
+                    "session_id 'outside-dispatch-fixture#908' does not name this session",
+                )
+            }));
+            assert_eq!(fixture.seen.lock().unwrap().len(), 2);
+
+            let mut tool = event(LOCAL_SESSION);
+            tool.event_type = HookEventType::BeforeTool;
+            tool.data = serde_json::from_value(json!({
+                "tool_name": "mcp__gobby__call_tool",
+                "tool_input": {
+                    "session_id": LOCAL_SESSION,
+                    "arguments": {"session_id": "outside-dispatch-fixture#908"}
+                }
+            }))?;
+            let response = deliver_event(&composition, &mut manager, &mut tool).await?;
+            assert_eq!(response.decision, HookDecision::Allow);
+            assert_eq!(
+                tool.data["tool_input"]["arguments"]["session_id"],
+                json!(other_session)
             );
             Ok(())
         })

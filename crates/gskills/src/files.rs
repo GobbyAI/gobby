@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::registry::{Failure, Registry};
+use crate::repo;
 
 /// Python `MAX_MANIFEST_FILE_ENTRIES`.
 const MAX_FILE_ENTRIES: i64 = 100;
@@ -130,8 +131,19 @@ impl Registry {
     /// after a path, of one type, within the response byte budget.
     pub async fn file_page(
         &self,
-        _project: Option<Uuid>,
+        project: Option<Uuid>,
         skill_id: Uuid,
+        query: FileQuery<'_>,
+    ) -> Result<Option<Value>, DomainError> {
+        self.file_page_for_lookup(project, Some(skill_id), None, query)
+            .await
+    }
+
+    pub(crate) async fn file_page_for_lookup(
+        &self,
+        project: Option<Uuid>,
+        skill_id: Option<Uuid>,
+        name: Option<&str>,
         query: FileQuery<'_>,
     ) -> Result<Option<Value>, DomainError> {
         let pattern = format!("{}%", like_escape(query.path_prefix.unwrap_or("")));
@@ -153,24 +165,36 @@ impl Registry {
                        FROM (SELECT * FROM eligible ORDER BY path LIMIT $5) page)
                FROM skill"
         );
-        let rows = self
+        let resolved = self
             .pool()
-            .transaction(None, async |tx| -> Result<_, Failure> {
-                Ok(tx
-                    .query(
+            .read_snapshot(async |tx| -> Result<_, Failure> {
+                let page = async |id: Uuid| {
+                    tx.query_opt(
                         &sql,
                         &[
-                            &skill_id,
+                            &id,
                             &pattern,
                             &query.file_type,
                             &query.after_path,
                             &MAX_FILE_ENTRIES,
                         ],
                     )
-                    .await?)
+                    .await
+                };
+                if let Some(id) = skill_id
+                    && let Some(row) = page(id).await?
+                {
+                    return Ok(Some((id, row)));
+                }
+                if let Some(name) = name
+                    && let Some(skill) = repo::by_name(tx, project, name).await?
+                {
+                    return Ok(page(skill.id).await?.map(|row| (skill.id, row)));
+                }
+                Ok(None)
             })
             .await?;
-        let Some(row) = rows.into_iter().next() else {
+        let Some((skill_id, row)) = resolved else {
             return Ok(None);
         };
         let oversized: i64 = row.get(2);
@@ -234,6 +258,36 @@ impl Registry {
             })
         }))
     }
+}
+
+pub(crate) struct ReferenceMetadata {
+    pub(crate) file_type: String,
+    pub(crate) size_bytes: i32,
+    pub(crate) content_hash: String,
+}
+
+pub(crate) async fn delivery_companion(
+    tx: &Transaction<'_>,
+    skill_id: Uuid,
+    path: &str,
+) -> Result<Option<(String, ReferenceMetadata)>, TransactionError> {
+    let row = tx
+        .query_opt(
+            "SELECT content, file_type, size_bytes, content_hash FROM skill_files
+          WHERE skill_id = $1 AND path = $2 AND deleted_at IS NULL",
+            &[&skill_id, &path],
+        )
+        .await?;
+    Ok(row.map(|row| {
+        (
+            row.get(0),
+            ReferenceMetadata {
+                file_type: row.get(1),
+                size_bytes: row.get(2),
+                content_hash: row.get(3),
+            },
+        )
+    }))
 }
 
 /// Read complete companion bytes for an owner selected in this snapshot.

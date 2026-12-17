@@ -14,6 +14,8 @@ mod misc;
 mod urls;
 mod validation_detection;
 
+pub use urls::validate_endpoint_url;
+
 use num_bigint::BigInt;
 
 use super::interpret::as_f64;

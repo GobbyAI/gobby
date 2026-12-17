@@ -12,6 +12,9 @@ use crate::durable_file::durable_replace;
 use crate::installed_set::native_bin_name;
 use crate::version_pins::MANAGED_BIN_VERSION_PINS;
 
+pub mod native;
+pub mod workspace;
+
 #[cfg(test)]
 mod tests;
 
@@ -49,14 +52,58 @@ pub fn check_binary_release(
     require_managed_binary(name).map_err(|error| error.to_string())?;
     let version = probe_version(candidate)
         .ok_or_else(|| format!("{name}: candidate did not report a version; rebuild it"))?;
+    check_reported_release(
+        ReleaseCandidate {
+            name,
+            candidate,
+            bin_dir,
+            workspace,
+            workspace_root: None,
+            source_identity,
+        },
+        version,
+        probe_version,
+        same_legacy_executable,
+    )
+}
+
+struct ReleaseCandidate<'a> {
+    name: &'a str,
+    candidate: &'a Path,
+    bin_dir: &'a Path,
+    workspace: bool,
+    workspace_root: Option<&'a Path>,
+    source_identity: Option<&'a str>,
+}
+
+fn check_reported_release(
+    candidate: ReleaseCandidate<'_>,
+    version: String,
+    probe_version: impl Fn(&Path) -> Option<String>,
+    same_legacy_executable: impl FnOnce(&Path, &Path) -> bool,
+) -> Result<ReleaseIdentity, String> {
+    let ReleaseCandidate {
+        name,
+        candidate,
+        bin_dir,
+        workspace,
+        workspace_root,
+        source_identity,
+    } = candidate;
+    let workspace = workspace || workspace_root.is_some();
     let source_identity = source_identity.filter(|source| !source.is_empty());
-    if workspace && source_identity.is_none() {
+    if workspace && source_identity.is_none() && workspace_root.is_none() {
         return Err(format!(
             "{name}: workspace source identity cannot be verified"
         ));
     }
     let artifact_sha256 = file_digest(candidate)
         .map_err(|error| format!("{name}: cannot hash candidate binary: {error}"))?;
+    let computed_source = match (source_identity, workspace_root) {
+        (None, Some(root)) => Some(workspace::workspace_source_identity(root, name)?),
+        _ => None,
+    };
+    let source_identity = source_identity.or(computed_source.as_deref());
     let artifact_source = format!("artifact:{artifact_sha256}");
     let mut identity = ReleaseIdentity {
         version,
@@ -194,7 +241,10 @@ fn file_digest(path: &Path) -> io::Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    let digest = hasher.finalize();
+    digest_hex(hasher.finalize().into())
+}
+
+fn digest_hex(digest: [u8; 32]) -> io::Result<String> {
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
         write!(&mut hex, "{byte:02x}").map_err(io::Error::other)?;

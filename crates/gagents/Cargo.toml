@@ -12,12 +12,14 @@ description = "Workspace-private gdaemon agents and checkouts families"
 workspace = true
 
 [dependencies]
+anyhow = "1"
 axum = { version = "0.8", default-features = false }
 form_urlencoded = "1"
 gobby-ai = { path = "../gai" }
 gobby-core = { path = "../gcore", features = ["child-process", "route-family", "postgres-pool"] }
 gobby-runtime = { path = "../gruntime" }
 gobby-sessions = { path = "../gsessions" }
+gobby-tasks = { path = "../gtasks" }
 gobby-templates = { path = "../gtpl" }
 gobby-terminals = { path = "../gterminals" }
 gobby-workflows = { path = "../gworkflows" }
@@ -30,7 +32,6 @@ tracing = "0.1.44"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
 [dev-dependencies]
-anyhow = "1"
 gobby-test-support = { path = "../gtest-support" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }

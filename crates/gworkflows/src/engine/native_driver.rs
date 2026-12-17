@@ -17,15 +17,15 @@ use super::PassError;
 use super::compiled::{CompiledRuleSource, CompiledRules, rule_functions};
 use super::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
-    RuleAuditRecord, RuleDriver, RuleResult, StopAnalysisHost,
+    RuleDriver, StopAnalysisHost,
 };
 use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
 use super::lifecycle::tool_identity;
 use super::mcp_injection_cache::InlineMcp;
 pub use super::pass::PassMode;
 use super::pass::{
-    AllowEvaluation, BlockGate, CheckoutHelpers, GATE_HEADER, HelperContext, HelperHost, LoopScope,
-    Outcome, PassDriver, PassInput, PassOutcome,
+    BlockGate, CheckoutHelpers, GATE_HEADER, HelperContext, HelperHost, LoopScope, Outcome,
+    PassDriver, PassInput, PassObservations, PassOutcome,
 };
 use super::receipt_effects::StepTransitionNotice;
 use super::tool_class::ToolClassPolicy;
@@ -186,6 +186,17 @@ pub trait PassRunner: Send {
         Box::pin(async { Ok(()) })
     }
 
+    /// The gates of the before-tool retry-limit lane ([`PassMode::RetryLimit`]). None by default.
+    fn retry_limit<'a>(
+        &'a mut self,
+        _triggers: &'a [RuleTriggerEvent],
+        _data: &'a Map<String, Value>,
+        _variables: &'a Map<String, Value>,
+        _facts: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<Vec<BlockGate>, DriverError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     fn evaluate<'a>(
         &'a mut self,
         triggers: &'a [RuleTriggerEvent],
@@ -305,6 +316,17 @@ pub trait DriverStore: Send + Sync {
         tool_name: &'a str,
         rows: &'a [BlockAuditRow<'a>],
     ) -> BoxFut<'a, ()>;
+    /// Record the independent allow audit for suppressed turn-end gates.
+    fn audit_suppression<'a>(
+        &'a self,
+        _session_id: Uuid,
+        _step: &'a str,
+        _tool_name: &'a str,
+        _rule_name: &'a str,
+        _reason: &'a str,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Opens a separate mutable definition reader for each pass.
@@ -528,7 +550,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             is_spawned_agent,
             can_rewrite_input,
             aggregate_blocks: config.aggregate_blocks,
-            allow_evaluations: Vec::new(),
+            observations: PassObservations::default(),
             gates: Vec::new(),
             blocked_tool: String::new(),
             audit_step: None,
@@ -544,34 +566,12 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
-        let audit_session = session_id.map(|id| id.to_string()).unwrap_or_default();
-        outcome
-            .audit_records
-            .extend(
-                runner
-                    .allow_evaluations
-                    .drain(..)
-                    .map(|evaluation| RuleAuditRecord {
-                        rule_name: evaluation.rule_name,
-                        result: RuleResult::Allow,
-                        event: wire.to_owned(),
-                        session_id: audit_session.clone(),
-                        latency_ms: evaluation.latency_ms,
-                    }),
-            );
         let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-        outcome
-            .audit_records
-            .extend(runner.gates.iter().map(|gate| RuleAuditRecord {
-                rule_name: gate.rule_name.clone(),
-                result: RuleResult::Block,
-                event: wire.to_owned(),
-                session_id: audit_session.clone(),
-                latency_ms,
-            }));
+        runner
+            .record_rule_audits(&mut outcome, event, session_id, latency_ms)
+            .await;
         if let Some(id) = session_id
             && outcome.response.decision == HookDecision::Block
-            && (!runner.gates.is_empty() || runner.refused_rule.is_some())
         {
             let step = outcome
                 .eager_changes
@@ -678,7 +678,7 @@ struct Runner<'d, S, T> {
     is_spawned_agent: bool,
     can_rewrite_input: bool,
     aggregate_blocks: bool,
-    allow_evaluations: Vec<AllowEvaluation>,
+    observations: PassObservations,
     gates: Vec<BlockGate>,
     blocked_tool: String,
     /// The step at the full pass, or at a refusal.
@@ -789,6 +789,19 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         mode: PassMode,
     ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
         Box::pin(self.run_pass(triggers, data, variables, facts, mode))
+    }
+
+    fn retry_limit<'a>(
+        &'a mut self,
+        triggers: &'a [RuleTriggerEvent],
+        data: &'a Map<String, Value>,
+        variables: &'a Map<String, Value>,
+        facts: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<Vec<BlockGate>, DriverError>> {
+        Box::pin(async move {
+            let lane = self.run_pass(triggers, data, variables, facts, PassMode::RetryLimit);
+            Ok(lane.await?.gates)
+        })
     }
 }
 

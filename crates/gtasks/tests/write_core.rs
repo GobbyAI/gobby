@@ -545,6 +545,7 @@ fn assert_seam_reparent(origin_closed: bool) -> Result<()> {
         let expected = Updated {
             task_id: CHILD.to_owned(),
             closure_intent: (!origin_closed).then(|| ROOT.to_owned()),
+            targets_not_found: Vec::new(),
         };
         assert!(
             matches!(&result, Ok(updated) if updated == &expected),

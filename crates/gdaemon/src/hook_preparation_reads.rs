@@ -134,7 +134,7 @@ pub async fn read_preparation_selection(
                     SelectedSession::Candidate(cached.candidate.clone())
                 }));
         }
-        Selection::Mapping | Selection::Exact | Selection::Recover
+        Selection::Mapping | Selection::Exact | Selection::Recover | Selection::AcpParent
             if event.session_id.is_empty() =>
         {
             return Ok(SelectedSession::Miss);
@@ -151,6 +151,26 @@ pub async fn read_preparation_selection(
             };
             rows.native_child_owner(machine, project, query, context)
                 .await
+        }
+        Selection::NamedLiveGit => {
+            let Ok(id) = Uuid::parse_str(&event.session_id) else {
+                return Ok(SelectedSession::Miss);
+            };
+            rows.get(id).await
+        }
+        Selection::AcpParent => {
+            if context
+                .and_then(|context| context.get("gobby_acp_child"))
+                .and_then(Value::as_str)
+                != Some("1")
+            {
+                return Ok(SelectedSession::Miss);
+            }
+            rows.find_by_external_id(HookExternalSession {
+                session_type: Some("web_chat"),
+                ..query
+            })
+            .await
         }
         Selection::Compact => {
             let Some(context) = context else {
@@ -172,15 +192,17 @@ pub async fn read_preparation_selection(
                 }
             }
         }
-        _ => return Err(DispatchError::SeamUnavailable),
     }
     .map_err(|_| DispatchError::SeamUnavailable)?;
     let Some(row) = row.filter(|row| row.machine_id == machine && row.project_id == project) else {
         return Ok(SelectedSession::Miss);
     };
-    // Exact lookup follows Sessions' registration-cache eligibility. Explicit IDs
-    // may name a retired row because the preparation owner can later revive it.
-    if selection == Selection::Exact && matches!(row.status.as_deref(), Some("expired" | "deleted"))
+    // Exact lookup follows registration-cache eligibility, and Git names only live rows.
+    if matches!(selection, Selection::Exact | Selection::NamedLiveGit)
+        && row
+            .status
+            .as_deref()
+            .is_some_and(|status| gobby_sessions::lineage::TERMINAL_STATUSES.contains(&status))
     {
         return Ok(SelectedSession::Miss);
     }
