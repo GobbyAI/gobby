@@ -59,14 +59,12 @@ pub trait PurgeGrants: Sync {
     type Lease: PurgeLease;
 
     /// Decide, inside the transaction that soft-deletes the project, whether this attempt may
-    /// proceed; a refusal leaves the project live. The default admits.
+    /// proceed; a refusal leaves the project live. Required, so no grant admits by omission.
     fn admits(
         &self,
-        _tx: &Transaction<'_>,
-        _project: Uuid,
-    ) -> impl Future<Output = Result<bool, TransactionError>> + Send {
-        async { Ok(true) }
-    }
+        tx: &Transaction<'_>,
+        project: Uuid,
+    ) -> impl Future<Output = Result<bool, TransactionError>> + Send;
 
     fn issue(
         &self,

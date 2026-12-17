@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use gobby_core::postgres_pool::TransactionError;
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_projects::projects::purge::{PurgeCleanup, PurgeGrants, PurgeLease, PurgeOutcome, purge};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -41,6 +41,10 @@ struct Lease;
 
 impl PurgeGrants for PausedCleanup {
     type Lease = Lease;
+
+    async fn admits(&self, _: &Transaction<'_>, _: Uuid) -> Result<bool, TransactionError> {
+        Ok(true)
+    }
 
     async fn issue(&self, _: Uuid) -> Result<Self::Lease, &'static str> {
         Ok(Lease)
