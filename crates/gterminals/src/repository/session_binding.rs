@@ -1,12 +1,12 @@
 //! Terminal rows bound to CLI sessions, ported from Python's `storage/terminals.py`
-//! (`get_live_for_session` and `bind_session`).
+//! (`get_live_for_session` and `bind_session`), and the expiry fence bind refuses.
 
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::RepositoryError;
+use super::{RepositoryError, Terminal};
 
 /// The session that holds a terminal another session asks to bind.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -127,4 +127,71 @@ pub async fn bind_session(
     )
     .await?;
     Ok(BindOutcome::Bound { cleared_pane })
+}
+
+/// The newest orphaned terminal bound to `session_id` that no agent run owns: a row an
+/// earlier expiry fenced, or one Python could not kill. Expiry treats it as tracked, so a
+/// retry refuses it instead of signalling the recorded CLI process.
+pub async fn orphaned_for_session(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Option<Uuid>, RepositoryError> {
+    tx.query_opt(
+        "SELECT to_jsonb(id)::text FROM terminals
+         WHERE session_id = $1::text::uuid AND state = 'orphaned' AND agent_run_id IS NULL
+         ORDER BY updated_at DESC
+         LIMIT 1",
+        &[&session_id.to_string()],
+    )
+    .await?
+    .map(|row| {
+        let encoded: String = row.try_get(0).map_err(TransactionError::from)?;
+        Ok(serde_json::from_str(&encoded)?)
+    })
+    .transpose()
+}
+
+/// Fence a live terminal `session_id` holds for expiry: live becomes orphaned, which every
+/// bind refuses, on the attempt the caller read. True when this row changed.
+pub async fn fence_expiry(
+    tx: &Transaction<'_>,
+    terminal: &Terminal,
+    session_id: Uuid,
+) -> Result<bool, RepositoryError> {
+    Ok(tx
+        .execute(
+            "UPDATE terminals SET state = 'orphaned', updated_at = now()
+             WHERE id = $1::text::uuid AND state = 'live' AND session_id = $2::text::uuid
+               AND agent_run_id IS NULL AND backend = 'native'
+               AND host_epoch IS NOT DISTINCT FROM $3 AND attempt_generation = $4",
+            &[
+                &terminal.id.to_string(),
+                &session_id.to_string(),
+                &terminal.host_epoch,
+                &terminal.attempt_generation,
+            ],
+        )
+        .await?
+        == 1)
+}
+
+/// Settle a fenced terminal exited after its kill was proven: orphaned becomes exited on
+/// the attempt [`fence_expiry`] fenced. False when it was already settled.
+pub async fn settle_fenced_expiry(
+    tx: &Transaction<'_>,
+    terminal: &Terminal,
+) -> Result<bool, RepositoryError> {
+    Ok(tx
+        .execute(
+            "UPDATE terminals SET state = 'exited', updated_at = now()
+             WHERE id = $1::text::uuid AND state = 'orphaned' AND backend = 'native'
+               AND host_epoch IS NOT DISTINCT FROM $2 AND attempt_generation = $3",
+            &[
+                &terminal.id.to_string(),
+                &terminal.host_epoch,
+                &terminal.attempt_generation,
+            ],
+        )
+        .await?
+        == 1)
 }

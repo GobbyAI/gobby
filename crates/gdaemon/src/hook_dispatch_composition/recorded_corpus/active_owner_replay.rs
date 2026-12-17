@@ -1,8 +1,13 @@
+mod webhook;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_ingress::adapters::codex::CodexAdapter;
+use gobby_ingress::sessions::startup_deferral::{
+    record_deferred_startup, session_start_should_defer,
+};
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_workflows::engine::{
@@ -10,6 +15,7 @@ use gobby_workflows::engine::{
 };
 use tokio::sync::Semaphore;
 
+use self::webhook::NativeReplayWebhook;
 use super::*;
 use crate::{
     agent_workspaces::AgentWorkspaceBinding,
@@ -23,6 +29,7 @@ use crate::{
     },
     hook_dispatch_composition::DormantHookOwners,
     hook_preparation_composition::test_processor,
+    hook_startup_registration::HookStartupRegistration,
     nodes::hooks::codex_observations::SessionCodexObservations,
 };
 
@@ -36,6 +43,7 @@ macro_rules! corpus_file {
     };
 }
 
+mod collaborator_faults;
 mod target_witnesses;
 
 const RETIRED: [&str; 2] = ["codex-pre-model-request", "codex-post-model-request"];
@@ -99,6 +107,25 @@ fn dormant_dispatch_replays_all_active_pipeline_cases() -> Result<()> {
 
 #[test]
 fn replay_accounts_for_consumed_fixture_startup_mark() -> Result<()> {
+    let details = replay_first_prompt(true)?;
+    assert!(
+        details.contains("native mark indices=[], fixture mark indices=[0]"),
+        "{details}"
+    );
+    Ok(())
+}
+
+#[test]
+fn replay_accounts_for_consumed_native_startup_mark() -> Result<()> {
+    let details = replay_first_prompt(false)?;
+    assert!(
+        details.contains("native mark indices=[0], fixture mark indices=[]"),
+        "{details}"
+    );
+    Ok(())
+}
+
+fn replay_first_prompt(seed_fixture_startup_mark: bool) -> Result<String> {
     let manifest: Value = serde_json::from_str(corpus_file!("manifest.json"))?;
     let corpus: Value = serde_json::from_str(corpus_file!("cases/edge.json"))?;
     let case = corpus["cases"]
@@ -107,14 +134,48 @@ fn replay_accounts_for_consumed_fixture_startup_mark() -> Result<()> {
         .iter()
         .find(|case| case["id"] == "claude-first-prompt-activates-deferred-session")
         .context("recorded first prompt case")?;
-    let (_, _, details) = replay(case, &manifest, true)?;
+    let (_, _, details) = replay(case, &manifest, seed_fixture_startup_mark)?;
     assert!(
         !details.contains("first stop for full proof: native session binding missing"),
-        "the target consumed the fixture mark and bound the session: {details}"
+        "the target consumed the startup mark and bound the session: {details}"
     );
     assert!(
         details.contains("1 deferred setup"),
         "account for the deferred setup separately from bound deliveries: {details}"
+    );
+    Ok(details)
+}
+
+#[test]
+fn hook_3_blocking_webhook_reaches_native_owner_and_renders_block() -> Result<()> {
+    let manifest: Value = serde_json::from_str(corpus_file!("manifest.json"))?;
+    let corpus: Value = serde_json::from_str(corpus_file!("cases/edge.json"))?;
+    let case = super::recorded_case(&corpus, "claude-blocking-webhook-denies-tool")?;
+    let (_, _, details) = replay(case, &manifest, false)?;
+    assert!(
+        details.contains("rendered dispatch output (fixture boundaries may contribute) = agree"),
+        "the provider must receive the recorded block response: {details}"
+    );
+    assert!(
+        details.contains("native blocking webhook requests=1"),
+        "a real webhook endpoint must receive the blocking delivery: {details}"
+    );
+    assert!(details.contains("BlockingWebhook(BeforeTool)"));
+    assert!(details.contains("WebhookDispatch(Block"));
+    assert!(!details.contains("EventHandler(BeforeTool)"));
+    Ok(())
+}
+
+#[test]
+fn hook_3_recorded_worktree_create_renders_detached_block() -> Result<()> {
+    let manifest: Value = serde_json::from_str(corpus_file!("manifest.json"))?;
+    let corpus: Value = serde_json::from_str(corpus_file!("cases/handlers.json"))?;
+    let case = super::recorded_case(&corpus, "claude-worktree-create")?;
+    let (owner, _, details) = replay(case, &manifest, false)?;
+    assert_eq!(owner, "native worktree create preflight");
+    assert!(
+        details.contains("rendered dispatch output (fixture boundaries may contribute) = agree"),
+        "the provider must receive the recorded block response: {details}"
     );
     Ok(())
 }
@@ -204,6 +265,7 @@ fn replay(
                     },
                 )),
                 pulse: ActivityPulse::default(),
+                seed_fixture_startup_mark,
             };
             let ports = Arc::new(UnboundRulePorts);
             let lifecycle = NativeLifecycle::new(
@@ -246,11 +308,24 @@ fn replay(
                 decisions: Mutex::new(Vec::new()),
             };
             let handlers = ObservedHandlerBoundary(&fixture.steps);
+            let native_webhook = match row.get("webhook") {
+                Some(spec) => Some(NativeReplayWebhook::start(spec, &fixture.steps).await?),
+                None => None,
+            };
+            let webhooks: &dyn Webhooks = match &native_webhook {
+                Some(webhook) => webhook,
+                None => activation_ports.as_ref(),
+            };
+            let detached_checkout = row["checkout_head"] == "detached";
+            if detached_checkout {
+                super::decision_parity::prepare_checkout(&checkout, true)?;
+                super::decision_parity::register_checkout(pool, &checkout).await?;
+            }
             let composition = HookDispatchComposition {
                 handlers: &handlers,
                 rules: &rules,
                 deferred: &deferred,
-                webhooks: activation_ports.as_ref(),
+                webhooks,
                 ..*composition
             };
             let mut manager = HookManager::default().with_receipt_preparation(Arc::new(
@@ -326,6 +401,9 @@ fn replay(
                 );
             }
             let trace = std::mem::take(&mut *fixture.steps.lock().unwrap());
+            let native_webhook_requests = native_webhook
+                .as_ref()
+                .map_or(0, NativeReplayWebhook::blocking_requests);
             let rule_decision = rules
                 .decisions
                 .lock()
@@ -340,7 +418,11 @@ fn replay(
                 )
             });
             let expected = row.get("correct").unwrap_or(&row["expect"]);
-            let owner = if rule_decision.is_some() {
+            let owner = if native_webhook_requests != 0 {
+                "native blocking webhook"
+            } else if detached_checkout && observed.event_type == HookEventType::WorktreeCreate {
+                "native worktree create preflight"
+            } else if rule_decision.is_some() {
                 "native rule driver"
             } else if observed.activity_pulse {
                 "native activity pulse"
@@ -379,7 +461,11 @@ fn replay(
             );
             let wrong_error = expected["raised"].is_string() != observed.error.is_some();
             let expected_decision = expected["response"]["decision"].as_str().unwrap_or("allow");
-            let rule_agrees = rule_decision.map(|decision| decision.as_str() == expected_decision);
+            let rule_agrees = rule_decision
+                .filter(|_| {
+                    native_webhook.is_none() && observed.event_type != HookEventType::WorktreeCreate
+                })
+                .map(|decision| decision.as_str() == expected_decision);
             let output_agrees = rule_decision
                 .filter(|_| row.get("event").is_none())
                 .map(|_| expected["native_output"] == observed.output);
@@ -407,6 +493,13 @@ fn replay(
                     format!("{name} is unreachable in Python; healthy native trace still required")
                 }
                 Some(name) => format!("fault owner {name} lacks an isolated native injection"),
+                None if native_webhook_requests != 0 => {
+                    "native webhook dispatched; full collaborator trace remains unproved".into()
+                }
+                None if detached_checkout => {
+                    "native worktree decision evaluated; full collaborator trace remains unproved"
+                        .into()
+                }
                 None if rule_decision.is_some() => {
                     "native rule answered; full collaborator trace remains unproved".into()
                 }
@@ -425,7 +518,7 @@ fn replay(
                 owner,
                 verdict,
                 format!(
-                    "first stop for full proof: {first_stop}; owner gap: {gap}; {setup_bound}/{} setup deliveries bound to native session; {setup_deferred} deferred setup deliveries followed by native materialization (native mark indices={:?}, fixture mark indices={:?}); setup errors={setup_errors:?}; native activity pulse={}; expected trace steps={trace_len} from {required_collaborators:?}; observed dispatch order (Pass and RuleError native, other entries fixture)={trace:?}; partial agreement: native rule decision {:?} vs recorded final decision {expected_decision} = {}; rendered dispatch output (fixture boundaries may contribute) = {}; differences event={wrong_event}, response fields={response_fields:?}, metadata fields={metadata_fields:?}, raised={wrong_error}, handler_order={wrong_handler_order}; dispatch error={:?}",
+                    "first stop for full proof: {first_stop}; owner gap: {gap}; {setup_bound}/{} setup deliveries bound to native session; {setup_deferred} deferred setup deliveries followed by native materialization (native mark indices={:?}, fixture mark indices={:?}); setup errors={setup_errors:?}; native activity pulse={}; native blocking webhook requests={native_webhook_requests}; expected trace steps={trace_len} from {required_collaborators:?}; observed dispatch order (includes native and fixture boundaries)={trace:?}; partial agreement: native rule decision {:?} vs recorded final decision {expected_decision} = {}; rendered dispatch output (fixture boundaries may contribute) = {}; differences event={wrong_event}, response fields={response_fields:?}, metadata fields={metadata_fields:?}, raised={wrong_error}, handler_order={wrong_handler_order}; dispatch error={:?}",
                     setup.len(),
                     deferrals.native,
                     deferrals.fixture,
@@ -632,6 +725,7 @@ fn replay_requires_matching_startup_mark_consumption() {
 struct ReplayOwners {
     bindings: Arc<ComposedObserverReads>,
     pulse: ActivityPulse,
+    seed_fixture_startup_mark: bool,
 }
 
 async fn deliver(
@@ -793,7 +887,35 @@ async fn deliver(
         )
         .await;
     let activity_pulse = session.as_deref().and_then(|id| owners.pulse.last(id)) != previous_pulse;
-    let after = delivery_state(composition, source, external).await?;
+    let mut after = delivery_state(composition, source, external).await?;
+    let reported_source = event.data.get("source").and_then(Value::as_str);
+    // Bind the dormant writer only after the admitted startup succeeded without a row.
+    if !owners.seed_fixture_startup_mark
+        && event_type == HookEventType::SessionStart
+        && after.session.is_none()
+        && response
+            .as_ref()
+            .is_ok_and(|reply| reply.decision == HookDecision::Allow)
+        && session_start_should_defer(
+            &event,
+            EpochScope::Local,
+            before.session.is_some(),
+            reported_source,
+            reported_source,
+        )
+        .await
+    {
+        let writer = HookStartupRegistration::new(composition.pool, composition.rows);
+        record_deferred_startup(
+            &writer,
+            &event,
+            EpochScope::Local,
+            &HUB.to_string(),
+            reported_source,
+        )
+        .await;
+        after = delivery_state(composition, source, external).await?;
+    }
     let session_bound = event
         .metadata
         .get("_platform_session_id")
