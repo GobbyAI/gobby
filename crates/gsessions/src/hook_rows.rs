@@ -3,6 +3,7 @@
 mod compact_recovery;
 mod preparation_reads;
 mod registration;
+pub mod resume;
 mod transcript;
 
 pub use compact_recovery::CompactRecovery;
