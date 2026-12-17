@@ -4,11 +4,20 @@ use super::{
     Request, SESSION, Step, ToolContext, ToolError, ToolKey, ToolRegistry, Worker, after_ran,
     connect_readwrite_without_grant, json,
 };
+use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_skills::{mcp::DeliveryFamily, registry::Registry as SkillsRegistry};
+use gobby_skills::{
+    mcp::{DeliveryFamily, DiscoveryExclusions},
+    registry::Registry as SkillsRegistry,
+};
+use gobby_workflows::matching::selectors::{SkillFacts, resolve_excluded_skills_for_agent};
+use std::collections::BTreeSet;
+use std::future::Future;
 use std::io::{self, Write};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use uuid::Uuid;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
@@ -136,7 +145,13 @@ fn routed_registry_recording(tool: &str, fixture: &str, sql: &str) -> (Json, Jso
     let (reply, phases) = hub
         .runtime
         .block_on(selected_tool(&skills, tool, arguments));
-    (reply, recording["response"].clone(), phases)
+    let mut expected = recording["response"]
+        .as_object()
+        .expect("the recorded handler response")
+        .clone();
+    // The Python proxy removes the handler's legacy success marker on this route.
+    assert_eq!(expected.shift_remove("success"), Some(json!(true)));
+    (reply, Json::Object(expected), phases)
 }
 
 #[test]
@@ -182,6 +197,198 @@ fn routed_registry_embedding_fallback_matches_python() {
     assert_eq!(phases, ["before"]);
 }
 
+#[tokio::test]
+async fn routed_registry_invalid_filters_match_python() {
+    let skills = descriptor_fixture("postgresql://fixture@127.0.0.1:1/fixture");
+    for (tool, fixture) in [
+        (
+            LIST,
+            include_str!(
+                "../../../../tests/contracts/v3/catalog_skills_mcp_list_skills_invalid_filter.json"
+            ),
+        ),
+        (
+            SEARCH,
+            include_str!(
+                "../../../../tests/contracts/v3/catalog_skills_mcp_search_skills_invalid_mode.json"
+            ),
+        ),
+    ] {
+        let recording: Json = serde_json::from_str(fixture).expect("recorded invalid filter");
+        let arguments = recording["invocation"]["arguments"]
+            .as_object()
+            .expect("recorded invalid arguments")
+            .clone();
+        let (reply, _) = selected_tool(&skills, tool, arguments).await;
+        assert_eq!(
+            reply, recording["response"],
+            "{tool} validates before reading Skills"
+        );
+    }
+}
+
+const DISCOVERY_OTHER_SESSION: &str = "4e000000-0000-4000-8000-000000000088";
+const INTERNAL: &str = "fixture-a-internal";
+
+#[derive(Default)]
+struct FixtureDiscoveryExclusions {
+    calls: Mutex<Vec<(Option<Uuid>, Uuid)>>,
+}
+
+impl DiscoveryExclusions for FixtureDiscoveryExclusions {
+    fn excluded_names(
+        &self,
+        project: Option<Uuid>,
+        session: Uuid,
+    ) -> Pin<Box<dyn Future<Output = Result<BTreeSet<String>, DomainError>> + Send + '_>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .expect("record discovery scope")
+                .push((project, session));
+            let definition = json!({"workflows":{"skill_selectors":{"exclude":[SECOND]}}});
+            let metadata = json!({});
+            let skills = [NAME, SECOND, INTERNAL].map(|name| SkillFacts {
+                name,
+                source_type: "local",
+                metadata: &metadata,
+            });
+            resolve_excluded_skills_for_agent(&definition, &skills).map_err(DomainError::internal)
+        })
+    }
+}
+
+fn seed_discovery(db: &mut postgres::Client) {
+    seed_observer(db);
+    db.batch_execute(&format!(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+         VALUES ('{DISCOVERY_OTHER_SESSION}', 'discovery-other',
+                 '4e000000-0000-4000-8000-000000000002', 'codex', '{DISPATCH_PROJECT}');
+         INSERT INTO session_skills (session_id, skill_name, created_at)
+         VALUES ('{SESSION}', '{NAME}', '2026-02-02T03:04:05Z'),
+                ('{DISCOVERY_OTHER_SESSION}', '{NAME}', '2026-02-03T04:05:06.120000Z');"
+    ))
+    .expect("seed same-name usage across projects");
+    db.execute(
+        "UPDATE skills SET description = 'Lantern observation', metadata = $1
+         WHERE project_id = $2::text::uuid AND name IN ($3, $4)",
+        &[
+            &json!({"skillport":{"category":"field","tags":["lantern","field"]}}),
+            &DISPATCH_PROJECT,
+            &NAME,
+            &SECOND,
+        ],
+    )
+    .expect("seed projected metadata and ranking candidates");
+    db.execute(
+        "INSERT INTO skills (id, project_id, name, description, content, source, enabled, metadata)
+         VALUES ('4e000000-0000-4000-8000-00000000009a', $1::text::uuid, $2,
+                 'Lantern methodology', 'Fixture bytes.', 'project', true, $3),
+                ('4e000000-0000-4000-8000-00000000009b', $1::text::uuid, 'fixture-a-disabled',
+                 'Lantern disabled', 'Fixture bytes.', 'project', false, $4)",
+        &[
+            &DISPATCH_PROJECT,
+            &INTERNAL,
+            &json!({"gobby":{"internal":true},"skillport":{"category":"field"}}),
+            &json!({"skillport":{"category":"field"}}),
+        ],
+    )
+    .expect("seed internal and disabled skills");
+    db.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2), ($3::text::uuid, $4)",
+        &[
+            &SESSION,
+            &json!({"_active_skill_names":[NAME,INTERNAL]}),
+            &DISCOVERY_OTHER_SESSION,
+            &json!({"_active_skill_names":[SECOND]}),
+        ],
+    )
+    .expect("seed different active skills for each session");
+}
+
+#[test]
+fn routed_registry_list_applies_definition_exclusions_and_usage() {
+    let hub = Hub::start();
+    let mut db = connect_readwrite_without_grant(hub.run.url()).expect("connect the run database");
+    seed_discovery(&mut db);
+    let before = completion_state(&mut db);
+    let skills = descriptor_fixture(hub.run.url());
+    let exclusions = Arc::new(FixtureDiscoveryExclusions::default());
+    let tools = ToolRegistry::new(vec![Box::new(
+        DeliveryFamily::new(skills).with_discovery_exclusions(exclusions.clone()),
+    )])
+    .expect("the registry discovery family composes");
+    let (reply, phases) = hub.runtime.block_on(selected_registered_tool(
+        tools,
+        LIST,
+        Map::from_iter([
+            ("category".into(), json!("field")),
+            ("enabled".into(), json!(true)),
+            ("limit".into(), json!(1)),
+            ("session_id".into(), json!(DISCOVERY_OTHER_SESSION)),
+        ]),
+    ));
+    assert_eq!(
+        reply,
+        json!({"result": {"count": 1, "skills": [{
+            "id": "4e000000-0000-4000-8000-000000000011", "name": NAME,
+            "description": "Lantern observation", "category": "field", "tags": ["lantern", "field"],
+            "enabled": true, "source": "project", "loads": 2, "last_used": "2026-02-03T04:05:06.120000+00:00"
+        }]}})
+    );
+    assert_eq!(phases, ["before"]);
+    assert_eq!(
+        *exclusions.calls.lock().expect("read discovery scope"),
+        [(
+            Some(Uuid::parse_str(DISPATCH_PROJECT).expect("dispatch project fixture")),
+            Uuid::parse_str(SESSION).expect("effective session fixture"),
+        )]
+    );
+    assert_eq!(completion_state(&mut db), before);
+}
+
+#[test]
+fn routed_registry_search_uses_verified_active_names_and_preflight() {
+    let hub = Hub::start();
+    let mut db = connect_readwrite_without_grant(hub.run.url()).expect("connect the run database");
+    seed_discovery(&mut db);
+    let before = completion_state(&mut db);
+    let skills = descriptor_fixture(hub.run.url());
+    let arguments = Map::from_iter([
+        ("query".into(), json!("lantern")),
+        ("category".into(), json!("field")),
+        ("tags_any".into(), json!(["field", "other"])),
+        ("tags_all".into(), json!(["lantern", "field"])),
+        ("session_id".into(), json!(DISCOVERY_OTHER_SESSION)),
+    ]);
+    let (reply, phases) = hub
+        .runtime
+        .block_on(selected_tool(&skills, SEARCH, arguments.clone()));
+    assert_eq!(reply["result"]["count"], 1);
+    assert_eq!(reply["result"]["results"][0]["skill_name"], NAME);
+    assert_eq!(
+        reply["result"]["results"][0]["tags"],
+        json!(["lantern", "field"])
+    );
+    assert_eq!(phases, ["before"]);
+
+    let refusal = json!({"success":false,"error":"fixture policy refused registry search"});
+    let (reply, phases) = hub.runtime.block_on(async {
+        let denied = Worker::new([Step::Result(json!({"decision":"deny","payload":refusal}))]);
+        let tools = NativeTools::new(
+            registry(&skills),
+            selected(&denied, SEARCH),
+            Arc::new(FixtureSessions),
+        );
+        let reply = call_on(tools, SEARCH, arguments).await;
+        (reply, denied.script.phases())
+    });
+    assert_eq!(reply, refusal);
+    assert_eq!(phases, ["before"]);
+    assert_eq!(completion_state(&mut db), before);
+}
+
 #[test]
 fn routed_get_skill_descriptor_matches_python() {
     let skills = descriptor_fixture("postgresql://fixture@127.0.0.1:1/fixture");
@@ -212,13 +419,21 @@ async fn selected_tool(
     tool: &str,
     arguments: Map<String, Json>,
 ) -> (Json, Vec<String>) {
+    selected_registered_tool(registry(skills), tool, arguments).await
+}
+
+async fn selected_registered_tool(
+    registry: ToolRegistry,
+    tool: &str,
+    arguments: Map<String, Json>,
+) -> (Json, Vec<String>) {
     let allowed = Worker::new([Step::Result(json!({
         "decision": "allow", "server_name": SERVER, "tool_name": tool,
         "arguments": arguments, "effective_session_id": SESSION, "project_id": PROJECT,
         "dispatch_project_id": DISPATCH_PROJECT, "outcome_class": "allowed",
     }))]);
     let tools = NativeTools::new(
-        registry(skills),
+        registry,
         selected(&allowed, tool),
         Arc::new(FixtureSessions),
     );
@@ -632,6 +847,8 @@ fn selected_skill_delivery_uses_verified_dispatch_project() {
                 (&ToolKey::new(SERVER, TOOL), Backend::Proxy),
                 (&ToolKey::new(SERVER, GET_FILE), Backend::Proxy),
                 (&ToolKey::new(SERVER, GET_FILES), Backend::Proxy),
+                (&ToolKey::new(SERVER, LIST), Backend::Proxy),
+                (&ToolKey::new(SERVER, SEARCH), Backend::Proxy),
             ]
         );
         assert_eq!(

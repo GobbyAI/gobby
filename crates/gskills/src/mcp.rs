@@ -1,6 +1,9 @@
 //! Dormant MCP delivery family, composed only when explicitly selected.
 
 mod companions;
+mod registry_reads;
+
+pub use registry_reads::DiscoveryExclusions;
 
 use std::sync::Arc;
 
@@ -16,11 +19,21 @@ use crate::registry::Registry;
 /// Explicitly composed delivery entry for the native gateway.
 pub struct DeliveryFamily {
     registry: Arc<Registry>,
+    exclusions: Option<Arc<dyn DiscoveryExclusions>>,
 }
 
 impl DeliveryFamily {
     pub fn new(registry: Arc<Registry>) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            exclusions: None,
+        }
+    }
+
+    /// Bind current-definition discovery exclusions for admitted sessions.
+    pub fn with_discovery_exclusions(mut self, exclusions: Arc<dyn DiscoveryExclusions>) -> Self {
+        self.exclusions = Some(exclusions);
+        self
     }
 }
 
@@ -54,6 +67,10 @@ impl ToolFamily for DeliveryFamily {
             },
         )];
         tools.extend(companions::tools(&self.registry));
+        tools.extend(registry_reads::tools(
+            &self.registry,
+            self.exclusions.clone(),
+        ));
         ToolServer::new("gobby-skills", "Skills registry and delivery", tools)
     }
 }
