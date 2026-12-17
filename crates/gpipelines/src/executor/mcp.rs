@@ -5,12 +5,14 @@
 
 use std::fmt;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::Run;
+use super::context::{python_str, truthy};
 use super::host::{BoxFuture, ExecError};
 use super::steps::step_id;
+use crate::model;
 
 /// One tool call of a step.
 ///
@@ -129,9 +131,10 @@ impl fmt::Debug for ToolCallFailure {
 /// same unless a step output they read has changed. A tool that must not act twice needs a key
 /// in its arguments; `invocation_id` in the step context is the same on every resume.
 ///
-/// **Identity is context.** As in Python, no scope restriction is applied: a step may call any
-/// tool, with arguments that name any project. The ids in [`ToolCall`] say who calls. No answer
-/// may depend on the project, and no failure may be answered because of it.
+/// **Identity is context.** The ids in [`ToolCall`] say who calls. As in Python, the executor
+/// adds no filter on the caller's project, and an implementation must not add one: a step may
+/// call any tool, with arguments that name any project. The host still resolves the call in its
+/// project, and the authorization that applies to every caller of a tool applies here too.
 /// [`ToolCallFailure::CallerUnresolved`] is about an unknown session only, and the host alone
 /// decides which calls need a known one. A session lookup that fails is
 /// [`ToolCallFailure::Failed`], not an unknown session.
@@ -162,13 +165,79 @@ pub(super) async fn run_mcp_step(
     rendered: &Value,
     run: &Run<'_>,
 ) -> Result<Value, ExecError> {
-    if host.is_none() {
+    let Some(host) = host else {
         return Err(ExecError::Runtime(format!(
             "MCP step {} requires tool_proxy_getter but none configured",
             step_id(rendered)
         )));
+    };
+    // Python's definition is typed, so it refuses a malformed block when it loads.
+    let block = model::mcp(rendered["mcp"].clone())
+        .map_err(|error| ExecError::Invalid(error.to_string()))?;
+    let text = |field: &str| block[field].as_str().unwrap_or_default().to_owned();
+    let (server, tool) = (text("server"), text("tool"));
+    let failed = |error: &str| {
+        ExecError::StepFailed(format!(
+            "MCP step {} failed: {server}:{tool} returned error: {error}",
+            step_id(rendered)
+        ))
+    };
+    let call = ToolCall {
+        server: server.clone(),
+        tool: tool.clone(),
+        arguments: block["arguments"].as_object().cloned().unwrap_or_default(),
+        project_id: run.execution.project_id,
+        execution_id: run.execution.id,
+        step_execution_id: run.running_step,
+        session_id: run.sessions.pipeline,
+    };
+    let reply = host.call(call).await.map_err(|failure| match failure {
+        ToolCallFailure::CallerUnresolved => ExecError::Runtime(
+            "spawnable_agents: pipeline caller session cannot be resolved".to_owned(),
+        ),
+        ToolCallFailure::Unavailable => {
+            ExecError::Runtime("tool_proxy_getter returned None".to_owned())
+        }
+        ToolCallFailure::Failed(text) => ExecError::Host(text),
+    })?;
+    let mut fields = match reply {
+        ToolReply::Sdk(reply) => return sdk_output(reply).map_err(|text| failed(&text)),
+        ToolReply::Value(Value::Object(fields)) => fields,
+        ToolReply::Value(other) => return Ok(other),
+    };
+    // Only the booleans count: `0` is not a false `success`, and `1` is not a true one.
+    let success = fields.get("success").and_then(Value::as_bool);
+    let error = fields.get("error").unwrap_or(&Value::Null);
+    if success == Some(false) || (!error.is_null() && success != Some(true)) {
+        let error = if truthy(error) {
+            error.clone()
+        } else {
+            json!("Unknown MCP tool error")
+        };
+        if block["on_refused"] == "record"
+            && fields.get("code").is_some_and(|code| code == "forbidden")
+        {
+            return Ok(json!({"refused": {"code": "forbidden", "error": error}}));
+        }
+        return Err(failed(&python_str(&error)));
     }
-    // RED: the host is never asked.
-    let _ = run;
-    Err(ExecError::Host("mcp step placeholder".to_owned()))
+    // `remove` would move the last key into the gap.
+    fields.shift_remove("success");
+    Ok(Value::Object(fields))
+}
+
+/// The step output of an SDK result, or its text when it is an error (`handlers.py:116-126`).
+fn sdk_output(reply: SdkReply) -> Result<Value, String> {
+    let text = reply.text.join("\n");
+    if reply.is_error {
+        return Err(text);
+    }
+    let mut output = json!({"result": text});
+    if let Some(content) = reply
+        .structured_content
+        .filter(|content| !content.is_null())
+    {
+        output["structured_content"] = content;
+    }
+    Ok(output)
 }
