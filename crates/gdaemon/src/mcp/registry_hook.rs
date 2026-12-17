@@ -140,9 +140,13 @@ fn production_families_with_broker(
     // One terminal owner serves the Sessions routes, through the extensions, and the tools.
     #[cfg(unix)]
     {
-        let terminals = gobby_sessions::ports::SessionTerminalsPort(Arc::new(
-            crate::session_terminals::SessionTerminals::new(Arc::clone(&deps.pool)),
-        ));
+        use crate::session_terminals::SessionTerminals;
+        let pool = Arc::clone(&deps.pool);
+        let owner = match deps.services.get::<TemplatesHome>() {
+            Some(home) => SessionTerminals::for_home(pool, &home.0),
+            None => SessionTerminals::new(pool),
+        };
+        let terminals = gobby_sessions::ports::SessionTerminalsPort(Arc::new(owner));
         deps.services.insert(terminals.clone());
         tools = tools.with_terminals(terminals);
     }

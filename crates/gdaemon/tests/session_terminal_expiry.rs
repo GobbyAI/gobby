@@ -11,18 +11,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gobby_core::domain_error::DomainErrorClass;
+use gobby_core::admission::Caller;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::session_terminals::{ExpiryControl, ExpiryHost, SessionTerminals};
-use gobby_sessions::terminal_kill::ExpiryTerminal;
+use gobby_sessions::events::StatusEffects;
+use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::terminal_kill::{ExpiryTerminal, expire_session};
 use gobby_terminals::control::{ControlClient, ControlError};
 use gobby_terminals::repository::RepositoryError;
 use gobby_terminals::repository::session_binding::{self, BindOutcome};
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
@@ -182,6 +185,8 @@ struct FakeHost {
     /// When set, each open tries the row lock without waiting and records whether it got it.
     probe_lock: bool,
     lock_free_at_open: Mutex<Vec<bool>>,
+    /// When set, each open rebinds the row to this session before expiry takes its lock.
+    rebind_at_open: Option<Uuid>,
 }
 
 impl FakeHost {
@@ -201,7 +206,20 @@ impl FakeHost {
             opens: AtomicUsize::new(0),
             probe_lock: false,
             lock_free_at_open: Mutex::new(Vec::new()),
+            rebind_at_open: None,
         }
+    }
+
+    /// Rebinds the row to `session` in one autocommit statement on a separate connection.
+    async fn rebind(&self, session: Uuid) {
+        let client = self.observer.get().await.expect("rebind connection");
+        client
+            .execute(
+                "UPDATE terminals SET session_id = $2::text::uuid WHERE id = $1::text::uuid",
+                &[&self.terminal.to_string(), &session.to_string()],
+            )
+            .await
+            .expect("rebind the row");
     }
 
     fn opens(&self) -> usize {
@@ -322,6 +340,9 @@ impl ExpiryHost for HostHandle {
                     .lock()
                     .expect("probe lock")
                     .push(free);
+            }
+            if let Some(session) = self.0.rebind_at_open {
+                self.0.rebind(session).await;
             }
             let (client_side, host_side) = tokio::io::duplex(64 * 1024);
             tokio::spawn(Arc::clone(&self.0).serve(host_side));
@@ -1022,6 +1043,124 @@ fn expiry_opens_the_host_before_taking_the_row_lock() -> anyhow::Result<()> {
         assert!(matches!(killed, Ok(true)), "{killed:?}");
         assert_eq!(host.lock_free_at_open(), vec![true], "one open, lock free");
         assert_eq!(host.states_at_kill(), vec!["orphaned"]);
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// A row rebound while the host opens, outside the row lock, is refused under the lock.
+#[test]
+fn expiry_rechecks_the_holder_under_the_row_lock() -> anyhow::Result<()> {
+    const TERMINAL: Uuid = Uuid::from_u128(0x26589300_0000_4000_8000_000000000004);
+    let (database, mut client) = database()?;
+    client.batch_execute(&live_terminal_sql(TERMINAL, HOLDER, None))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        let mut host = FakeHost::new(&other, TERMINAL, Kill::Proven);
+        host.rebind_at_open = Some(RIVAL);
+        let host = Arc::new(host);
+        let killed = terminals(&daemon, &host)
+            .terminate_tracked(HOLDER, TERMINAL)
+            .await;
+        assert!(matches!(killed, Ok(false)), "{killed:?}");
+        assert_eq!(
+            (host.opens(), host.lists(), host.kills()),
+            (1, 0, 0),
+            "opened, then refused before any read or kill"
+        );
+        assert_eq!(
+            row(&other, TERMINAL).await,
+            ("live".to_owned(), Some(RIVAL))
+        );
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// The production owner over a real tracked row, recording the untracked kill instead of
+/// sending it.
+struct NoUntrackedKill {
+    owner: SessionTerminals,
+    untracked: AtomicUsize,
+}
+
+impl ExpiryTerminal for NoUntrackedKill {
+    fn find_tracked(&self, session_id: Uuid) -> BoxFut<'_, Result<Option<Uuid>, DomainError>> {
+        self.owner.find_tracked(session_id)
+    }
+
+    fn terminate_tracked(
+        &self,
+        session_id: Uuid,
+        terminal_id: Uuid,
+    ) -> BoxFut<'_, Result<bool, DomainError>> {
+        self.owner.terminate_tracked(session_id, terminal_id)
+    }
+
+    fn verify_and_terminate_untracked<'a>(
+        &'a self,
+        _context: &'a Map<String, Value>,
+    ) -> BoxFut<'a, bool> {
+        self.untracked.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { false })
+    }
+
+    fn clear_trackers(&self, session_id: Uuid) {
+        self.owner.clear_trackers(session_id);
+    }
+}
+
+/// A real tracked row whose kill the owner refuses never falls back to the untracked
+/// kill, though the session records a process that kill could reach.
+#[test]
+fn expiry_never_falls_back_to_the_untracked_kill_for_a_tracked_row() -> anyhow::Result<()> {
+    const TERMINAL: Uuid = Uuid::from_u128(0x26589300_0000_4000_8000_000000000005);
+    const ELSEWHERE: Uuid = Uuid::from_u128(0x26589000_0000_4000_8000_000000000009);
+    let (database, mut client) = database()?;
+    client.batch_execute(&live_terminal_sql(TERMINAL, HOLDER, None))?;
+    client.batch_execute(&format!(
+        "UPDATE sessions
+             SET terminal_context = '{{\"parent_pid\": 4242, \"parent_name\": \"agent-cli\"}}'::jsonb
+         WHERE id = '{HOLDER}';"
+    ))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        let mut host = FakeHost::new(&other, TERMINAL, Kill::Proven);
+        host.machine = ELSEWHERE;
+        let host = Arc::new(host);
+        let terminal = NoUntrackedKill {
+            owner: terminals(&daemon, &host),
+            untracked: AtomicUsize::new(0),
+        };
+        let caller = Caller::ApiKey {
+            user_id: USER.to_string(),
+            machine_id: MACHINE.to_string(),
+            key_id: "synthetic-expiry-caller".into(),
+        };
+        let sink: StatusSink = Arc::new(|_: StatusEffects| {});
+        let answer = expire_session(Some(&daemon), &caller, HOLDER, &terminal, sink)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert_eq!(
+            answer,
+            json!({"status": "expired", "session_id": HOLDER, "terminal_killed": false})
+        );
+        assert_eq!(
+            terminal.untracked.load(Ordering::SeqCst),
+            0,
+            "no untracked kill"
+        );
+        assert_eq!((host.opens(), host.kills()), (0, 0));
+        assert_eq!(
+            row(&other, TERMINAL).await,
+            ("live".to_owned(), Some(HOLDER))
+        );
         anyhow::Ok(())
     })?;
     drop((daemon, client));
