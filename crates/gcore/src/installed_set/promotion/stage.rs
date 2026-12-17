@@ -97,7 +97,7 @@ pub fn stage_candidate(
     stage_with(request, ad_hoc_sign, probe_runtime_stamp, prepare)
 }
 
-fn stage_with(
+pub(super) fn stage_with(
     request: StageRequest<'_>,
     sign: impl FnOnce(&Path) -> Result<(), String>,
     probe_stamp: impl FnOnce(&Path) -> Result<(i32, Vec<u8>), String>,
