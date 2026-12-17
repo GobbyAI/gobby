@@ -3514,6 +3514,314 @@ mod agy {
         );
         Ok(())
     }
+
+    /// The second admitted AGY session on the hub, with its own conversation.
+    const SECOND: &str = "22222222-3333-4444-8555-666666666666";
+    const SECOND_EXTERNAL: &str = "agy-second-conversation";
+
+    /// The hub's own receipt store, reading the wall clock as `at` on every delivery, so
+    /// no receipt it prepares falls out of the redelivery grace unless a test moves `at`.
+    fn hub_store(hub: &Hub, at: chrono::DateTime<chrono::Utc>) -> Arc<dyn ReceiptPreparation> {
+        Arc::new(HubReceiptPreparation::new(
+            Arc::clone(&hub.pool),
+            Arc::new(move || at),
+        ))
+    }
+
+    /// A denied PostInvocation of `execution` on `envelope`, answered through `store`.
+    fn turn_end(
+        hub: &Hub,
+        delivery: Delivery,
+        envelope: &str,
+        store: &Arc<dyn ReceiptPreparation>,
+    ) -> Result<Value> {
+        let delivery = delivery.envelope(envelope);
+        let (answer, _, _) = run_passes(hub, &delivery, (allow, deny), Some(Arc::clone(store)))?;
+        let (response, _) = answer.map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        Ok(response)
+    }
+
+    fn forces(response: &Value) -> bool {
+        response["terminationBehavior"] == json!("force_continue")
+    }
+
+    /// `(session, execution, count)` for every budget, in key order.
+    fn budgets(hub: &Hub) -> Result<Vec<(String, i32, i32)>> {
+        let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+        let rows = admin.query(
+            "SELECT session_id::text, execution_num, count FROM hook_force_continue_budgets
+             ORDER BY session_id, execution_num",
+            &[],
+        )?;
+        Ok(rows
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect())
+    }
+
+    /// `(receipt, original envelope, current envelope, session, generation)` in creation order.
+    fn receipt_rows(hub: &Hub) -> Result<Vec<(String, String, String, String, i32)>> {
+        let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+        let rows = admin.query(
+            "SELECT receipt_id::text, original_envelope_id, current_envelope_id,
+                    session_id::text, delivery_generation
+             FROM hook_receipt_effects ORDER BY created_at, receipt_id",
+            &[],
+        )?;
+        Ok(rows
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)))
+            .collect())
+    }
+
+    /// The receipt the door attached: its id, original envelope and generation.
+    fn attached(response: &Value) -> (Value, Value, Value) {
+        let receipt = &response["_gobby_delivery_receipt"];
+        (
+            receipt["receipt_id"].clone(),
+            receipt["original_envelope_id"].clone(),
+            receipt["delivery_generation"].clone(),
+        )
+    }
+
+    /// Row 9050 (a), hook_receipts.py:96-118: a redelivered envelope finds its receipt and
+    /// reads its execution's count without spending it, also at the budget's edge and when a
+    /// lost delivery carries onto a newer envelope (receipt_redelivery.py:117-122).
+    #[test]
+    fn a_redelivered_envelope_keeps_its_receipt_and_spends_nothing() -> Result<()> {
+        let hub = agy_hub()?;
+        let at = chrono::Utc::now();
+        let store = hub_store(&hub, at);
+        let seven = || agy(&hub, "PostInvocation", json!({"executionNum": 7}));
+
+        let first = turn_end(&hub, seven(), "n-1767225600000-agy-1", &store)?;
+        let again = turn_end(&hub, seven(), "n-1767225600000-agy-1", &store)?;
+        assert!(forces(&first) && forces(&again), "{first} / {again}");
+        assert_eq!(attached(&again), attached(&first));
+        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 7, 1)]);
+        assert_eq!(receipt_rows(&hub)?.len(), 1);
+
+        for turn in 2..=10 {
+            turn_end(
+                &hub,
+                seven(),
+                &format!("n-1767225600000-agy-{turn}"),
+                &store,
+            )?;
+        }
+        let tenth = turn_end(&hub, seven(), "n-1767225600000-agy-10", &store)?;
+        assert!(
+            forces(&tenth),
+            "a redelivered tenth still continues: {tenth}"
+        );
+        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 7, 10)]);
+
+        let eleventh = turn_end(&hub, seven(), "n-1767225600000-agy-11", &store)?;
+        let again = turn_end(&hub, seven(), "n-1767225600000-agy-11", &store)?;
+        assert!(
+            !forces(&eleventh) && !forces(&again),
+            "{eleventh} / {again}"
+        );
+        assert_eq!(attached(&again), attached(&eleventh));
+        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 7, 11)]);
+        assert_eq!(receipt_rows(&hub)?.len(), 11);
+
+        // A delivery lost past the grace moves onto the next envelope as its next generation.
+        let hub = agy_hub()?;
+        let seven = || agy(&hub, "PostInvocation", json!({"executionNum": 7}));
+        let lost = turn_end(
+            &hub,
+            seven(),
+            "n-1767225600000-agy-lost",
+            &hub_store(&hub, at),
+        )?;
+        let later = hub_store(&hub, at + chrono::TimeDelta::seconds(16));
+        let carried = turn_end(&hub, seven(), "n-1767225600000-agy-next", &later)?;
+        assert!(forces(&lost) && forces(&carried), "{lost} / {carried}");
+        let (receipt, original, _) = attached(&lost);
+        assert_eq!(attached(&carried), (receipt.clone(), original, json!(2)));
+        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 7, 1)]);
+        assert_eq!(
+            receipt_rows(&hub)?,
+            [(
+                receipt.as_str().unwrap_or_default().to_owned(),
+                "n-1767225600000-agy-lost".to_owned(),
+                "n-1767225600000-agy-next".to_owned(),
+                SESSION.to_owned(),
+                2,
+            )]
+        );
+        Ok(())
+    }
+
+    /// Row 9050 (b), hook_receipts.py:93-143: the budget counts inside the receipt's own
+    /// transaction, so a receipt that fails after the count leaves no count behind, and the
+    /// door answers as with a failed store (receipt_redelivery.py:138-144).
+    #[test]
+    fn a_failed_receipt_spends_no_budget() -> Result<()> {
+        let hub = agy_hub()?;
+        let store = hub_store(&hub, chrono::Utc::now());
+        let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+        // Only this test's own run database carries the trigger.
+        admin.batch_execute(
+            "CREATE FUNCTION synthetic_receipt_failure() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE EXCEPTION 'synthetic receipt failure'; END $$;
+             CREATE TRIGGER synthetic_receipt_failure BEFORE INSERT ON hook_receipt_effects
+                 FOR EACH ROW EXECUTE FUNCTION synthetic_receipt_failure();",
+        )?;
+        let seven = || agy(&hub, "PostInvocation", json!({"executionNum": 7}));
+
+        let failed = turn_end(&hub, seven(), "n-1767225600000-agy-1", &store)?;
+        assert_eq!(failed, unforced());
+        assert_eq!(budgets(&hub)?, []);
+        assert_eq!(receipt_rows(&hub)?, []);
+
+        admin.batch_execute("DROP TRIGGER synthetic_receipt_failure ON hook_receipt_effects;")?;
+        let delivered = turn_end(&hub, seven(), "n-1767225600000-agy-1", &store)?;
+        assert!(forces(&delivered), "{delivered}");
+        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 7, 1)]);
+        Ok(())
+    }
+
+    /// Row 9050 (c), hook_receipts.py:334-349: each admitted session counts each execution on
+    /// its own, whatever session the payload names. The same envelope under another admitted
+    /// session gets that session's own receipt: native never shares a receipt across sessions,
+    /// where Python's lookup (hook_receipts.py:96-101) reads the envelope alone (intended).
+    #[test]
+    fn budgets_belong_to_the_admitted_session_and_execution() -> Result<()> {
+        let hub = agy_hub()?;
+        hub.session(SECOND, SECOND_EXTERNAL, HUB, "agy", PROJECT)?;
+        let store = hub_store(&hub, chrono::Utc::now());
+        let first =
+            |execution: i64| agy(&hub, "PostInvocation", json!({"executionNum": execution}));
+        let second = |execution: i64| {
+            let mut delivery =
+                agy(&hub, "PostInvocation", json!({"executionNum": execution})).header(SECOND);
+            delivery.input["conversationId"] = json!(SECOND_EXTERNAL);
+            delivery
+        };
+
+        let mut forced = Vec::new();
+        for (delivery, envelope) in [
+            (first(7), "n-1767225600000-agy-1"),
+            (first(7), "n-1767225600000-agy-2"),
+            (second(7), "n-1767225600000-agy-3"),
+            (first(8), "n-1767225600000-agy-4"),
+            (second(7), "n-1767225600000-agy-2"),
+        ] {
+            forced.push(forces(&turn_end(&hub, delivery, envelope, &store)?));
+        }
+        // A receipt session hint Python reads (receipt_redelivery.py:52) that names no CLI session.
+        let mut hinted = first(7);
+        hinted.input["conversation_id"] = json!(SECOND);
+        let hinted = turn_end(&hub, hinted, "n-1767225600000-agy-5", &store)?;
+        forced.push(forces(&hinted));
+
+        assert_eq!(forced, [true; 6]);
+        assert_eq!(
+            budgets(&hub)?,
+            [
+                (SESSION.to_owned(), 7, 3),
+                (SESSION.to_owned(), 8, 1),
+                (SECOND.to_owned(), 7, 2),
+            ]
+        );
+        // One fixed clock gives both rows the same created_at: order them by session.
+        let mut shared: Vec<_> = receipt_rows(&hub)?
+            .into_iter()
+            .filter(|row| row.2 == "n-1767225600000-agy-2")
+            .map(|(receipt, original, _, session, generation)| {
+                (receipt.is_empty(), original, session, generation)
+            })
+            .collect();
+        shared.sort_by(|left, right| left.2.cmp(&right.2));
+        let envelope = "n-1767225600000-agy-2".to_owned();
+        assert_eq!(
+            shared,
+            [
+                (false, envelope.clone(), SESSION.to_owned(), 1),
+                (false, envelope, SECOND.to_owned(), 1),
+            ]
+        );
+        let ids: std::collections::HashSet<_> =
+            receipt_rows(&hub)?.into_iter().map(|row| row.0).collect();
+        assert_eq!(ids.len(), 6, "every delivery has its own receipt");
+        Ok(())
+    }
+
+    /// Row 9050 (d): no admitted session, no forced continuation, or no readable execution
+    /// number spends no budget (hooks.py:282-284, receipt_redelivery.py:113-114). Without an
+    /// admitted session nothing is prepared at all, where Python would key a payload session
+    /// hint (receipt_redelivery.py:35-60; recorded in record.md as unbound receipt authority).
+    #[test]
+    fn unadmitted_or_missing_inputs_allocate_no_budget() -> Result<()> {
+        let hub = agy_hub()?;
+        hub.session(SECOND, SECOND_EXTERNAL, HUB, "agy", PROJECT)?;
+        let store = hub_store(&hub, chrono::Utc::now());
+        let seven = json!({"executionNum": 7});
+        let unknown = "99999999-8888-4777-8666-555555555555";
+        let rows: [(&str, Option<&str>, Value, Reply, (usize, usize)); 8] = [
+            ("no header", None, seven.clone(), deny, (0, 0)),
+            (
+                "unknown session",
+                Some(unknown),
+                seven.clone(),
+                deny,
+                (0, 0),
+            ),
+            (
+                "another conversation's session",
+                Some(SECOND),
+                seven.clone(),
+                deny,
+                (0, 0),
+            ),
+            (
+                "a label for a session",
+                Some(EXTERNAL),
+                seven.clone(),
+                deny,
+                (0, 0),
+            ),
+            ("allowed", Some(SESSION), seven.clone(), allow, (1, 0)),
+            (
+                "no execution number",
+                Some(SESSION),
+                json!({}),
+                deny,
+                (1, 0),
+            ),
+            (
+                "a word",
+                Some(SESSION),
+                json!({"executionNum": "seven"}),
+                deny,
+                (1, 0),
+            ),
+            ("control", Some(SESSION), seven, deny, (1, 1)),
+        ];
+        let mut wrong = Vec::new();
+        for (turn, (name, header, fields, reply, added)) in rows.into_iter().enumerate() {
+            let mut delivery = agy(&hub, "PostInvocation", fields)
+                .envelope(&format!("n-1767225600000-agy-{turn}"));
+            delivery.header = header.map(str::to_owned);
+            let before = (receipt_rows(&hub)?.len(), budgets(&hub)?.len());
+            let (answer, _, _) =
+                run_passes(&hub, &delivery, (allow, reply), Some(Arc::clone(&store)))?;
+            let after = (receipt_rows(&hub)?.len(), budgets(&hub)?.len());
+            let observed = (
+                answer.as_ref().map(|(response, _)| forces(response)).ok(),
+                (after.0 - before.0, after.1 - before.1),
+            );
+            let forced = name == "control";
+            if observed != (Some(forced), added) {
+                wrong.push((name, observed, (Some(forced), added)));
+            }
+        }
+        assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 7, 1)]);
+        Ok(())
+    }
 }
 
 #[test]
