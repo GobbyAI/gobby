@@ -265,7 +265,7 @@ fn capture_writes_a_python_generation_with_detached_binary_and_matching_provenan
     .unwrap();
     store(root, serde_json::json!({"hold": hold(FUTURE)}).to_string());
 
-    let lock = GenerationLock::acquire(root).unwrap();
+    let mut lock = GenerationLock::acquire(root).unwrap();
     lock.record_promotion(&["gclient"], Some("synthetic commit"), &[], now())
         .unwrap();
     let id = lock
@@ -319,7 +319,7 @@ fn records_member_commits_and_preserves_existing_state() {
     install_fixture(root, "gcode", b"installed code");
     let prior = serde_json::json!({"next_seq": 9, "installed": {"ghook": {"version": "8"}}, "external": ["preserve"]});
     store(root, prior.to_string());
-    let lock = GenerationLock::acquire(root).unwrap();
+    let mut lock = GenerationLock::acquire(root).unwrap();
     lock.record_promotion(
         &["gcode", "gdaemon", "unmanaged"],
         Some("shared"),
@@ -368,7 +368,7 @@ fn generation_capture_can_skip_a_contended_store_when_installed_bytes_are_alread
     assert_eq!(retain_outgoing(root, &["gcode"], now()).unwrap(), None);
     assert!(!root.join("generations").exists());
     install_fixture(root, "gcode", b"same installed bytes");
-    let lock = GenerationLock::acquire(root).unwrap();
+    let mut lock = GenerationLock::acquire(root).unwrap();
     let captured = lock.retain_outgoing(&["gcode"], now()).unwrap();
     assert!(captured.is_some());
     assert_eq!(retain_outgoing(root, &["gcode"], now()).unwrap(), None);
@@ -386,12 +386,37 @@ fn generation_preflight_reports_invalid_state_without_publishing_a_capture() {
             .as_deref()
             .is_some_and(|error| error.contains("next_seq"))
     );
-    let lock = GenerationLock::acquire(root).unwrap();
+    let mut lock = GenerationLock::acquire(root).unwrap();
     assert!(lock.retain_outgoing(&["gcode"], now()).is_err());
     assert_eq!(
         std::fs::read_dir(root.join("generations")).unwrap().count(),
         1
     );
+}
+
+#[test]
+fn malformed_pin_refuses_capture_without_pruning_its_generation() {
+    let bin = tempfile::tempdir().unwrap();
+    let root = bin.path();
+    let id = |seq| format!("{seq:06}-20291231T000000Z");
+    let state = json!({"pins": {(id(1)): {"until": "invalid"}}});
+    store(root, state.to_string());
+    for seq in 1..=4 {
+        let directory = root.join("generations").join(id(seq));
+        fs::create_dir(&directory).unwrap();
+        let manifest = json!({"format": 1, "seq": seq, "members": {"gcode": {}}});
+        fs::write(directory.join("manifest.json"), manifest.to_string()).unwrap();
+    }
+    install_fixture(root, "gcode", b"outgoing code");
+
+    let refusal = retention_refusal(root, now()).unwrap();
+    assert!(refusal.contains("invalid time in a pin"));
+    let error = retain_outgoing(root, &["gcode"], now()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    let generations = root.join("generations");
+    assert!(generations.join(id(1)).join("manifest.json").is_file());
+    assert_eq!(fs::read_dir(&generations).unwrap().count(), 5);
+    assert_eq!(read_fixture_json(&generations.join("state.json")), state);
 }
 
 #[test]
@@ -451,4 +476,73 @@ fn capture_recovers_sequence_and_prunes_only_unprotected_generations() {
         read_fixture_json(&generations.join("state.json"))["next_seq"],
         12
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn retains_symlinked_installed_bytes_and_mode_in_a_detached_file() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+    let bin = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let target = source.path().join("source");
+    fs::write(&target, b"installed by link").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o751)).unwrap();
+    symlink(&target, bin.path().join("gcode")).unwrap();
+
+    let id = retain_outgoing(bin.path(), &["gcode"], now())
+        .unwrap()
+        .unwrap();
+    let output = bin.path().join("generations").join(id).join("gcode");
+    let metadata = output.symlink_metadata().unwrap();
+    assert!(metadata.is_file());
+    assert_ne!(metadata.ino(), target.metadata().unwrap().ino());
+    assert_eq!(metadata.mode() & 0o777, 0o751);
+    assert_eq!(fs::read(output).unwrap(), b"installed by link");
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_linked_lock_carrier_and_lock_file() {
+    use std::os::unix::fs::symlink;
+
+    let bin = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = bin.path();
+    let lock_dir = root.join(".locks");
+    symlink(outside.path(), &lock_dir).unwrap();
+    assert!(GenerationLock::acquire(root).is_err());
+    assert!(!outside.path().join("generations.lock").exists());
+
+    fs::remove_file(&lock_dir).unwrap();
+    fs::create_dir(&lock_dir).unwrap();
+    let target = outside.path().join("target");
+    fs::write(&target, b"outside").unwrap();
+    symlink(&target, lock_dir.join("generations.lock")).unwrap();
+    assert!(GenerationLock::acquire(root).is_err());
+    assert_eq!(fs::read(target).unwrap(), b"outside");
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_skips_linked_generations_and_keeps_external_prune_targets_intact() {
+    use std::os::unix::fs::symlink;
+
+    let bin = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let store = bin.path().join("generations");
+    fs::create_dir(&store).unwrap();
+    let manifest = outside.path().join("manifest.json");
+    fs::write(&manifest, br#"{"format":1,"seq":999,"members":{}}"#).unwrap();
+    symlink(outside.path(), store.join("000999-20291231T000000Z")).unwrap();
+    symlink(outside.path(), store.join(".incomplete-capture")).unwrap();
+    install_fixture(bin.path(), "gcode", b"installed");
+
+    assert_eq!(
+        retain_outgoing(bin.path(), &["gcode"], now())
+            .unwrap()
+            .as_deref(),
+        Some("000001-20300101T000000Z")
+    );
+    assert!(manifest.is_file());
 }
