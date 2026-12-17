@@ -684,6 +684,66 @@ fn block_rows(
     }))
 }
 
+#[test]
+fn isolated_failed_block_audit_preserves_the_rule_decision() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let session = Uuid::from_u128(703);
+    seed_step_fixture(db.url(), session);
+    let pool = fixture_pool(db.url());
+    let id = session.to_string();
+    let driver = subject_with_store(
+        vec![block_rule(1, "fixture-block", None, None, "Fixture decline")],
+        Arc::new(Probe::default()),
+        Arc::new(before_tool_pass()),
+        HubDriverStore::new(&pool),
+    );
+    fixture_runtime().block_on(async {
+        let client = pool.get().await.expect("fixture audit reader");
+        let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+        for reject_insert in [false, true] {
+            if reject_insert {
+                client
+                    .batch_execute(
+                        "RESET ROLE; ALTER TABLE workflow_audit_log ADD CONSTRAINT \
+                         fixture_reject_block CHECK (result <> 'block') NOT VALID",
+                    )
+                    .await
+                    .expect("reject future block inserts in the isolated database");
+            }
+            let mut hook = event(SessionSource::Codex);
+            hook.event_type = HookEventType::BeforeTool;
+            hook.data.insert("tool_name".into(), json!("fixture_tool"));
+            let mut admission = Admission(0);
+            let outcome = driver
+                .evaluate(input(&mut hook, Some(session), &classes, &mut admission))
+                .await
+                .expect("the blocking pass completes despite an audit write failure");
+            assert_eq!(outcome.response.decision, HookDecision::Block);
+            assert!(
+                outcome
+                    .response
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("Fixture decline")),
+                "the rule's reason remains visible: {:?}",
+                outcome.response.reason,
+            );
+            let rows: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM workflow_audit_log \
+                     WHERE session_id = $1::text::uuid AND result = 'block'",
+                    &[&id],
+                )
+                .await
+                .expect("read the committed block audit rows")
+                .get(0);
+            assert_eq!(rows, 1, "only the successful audit insert commits");
+        }
+    });
+}
+
 // block_audit.py:18-31: the rule and effect conditions combine, and the row holds them as
 // compact, key-sorted, ASCII-escaped JSON, or "-" when there is none. Every reason is the same,
 // so Python builds no aggregate (evaluation.py:176-185) and adds no row for one.
