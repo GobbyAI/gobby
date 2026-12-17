@@ -82,7 +82,7 @@ async fn shared_sweep_preserves_both_reservations_after_native_owner_restore() -
                 Arc::clone(&pool),
                 CoexistingOwners {
                     python: PythonReservation,
-                    _native: Arc::clone(&native)
+                    native: Arc::clone(&native)
                 },
                 ws,
                 mcp,
@@ -99,7 +99,7 @@ async fn shared_sweep_preserves_both_reservations_after_native_owner_restore() -
         Arc::clone(&pool),
         CoexistingOwners {
             python: PythonReservation,
-            _native: native,
+            native,
         },
         true,
         true,
@@ -112,4 +112,292 @@ async fn shared_sweep_preserves_both_reservations_after_native_owner_restore() -
     assert_eq!(visible_panes(&pool).await?, [ATTEMPT.pane_id, PYTHON_PANE]);
     assert_eq!(read_attempt(&pool).await?.state, State::Pending);
     Ok(())
+}
+
+#[tokio::test]
+async fn joint_workspace_routes_share_the_restored_read_service() -> Result<()> {
+    use gobby_core::admission::Caller;
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::family::Extensions;
+    use gobby_core::family::websocket::{WsConnection, WsConnectionId};
+    use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
+    use gobby_terminals::ws::{TerminalHandle, TerminalLease};
+    use gobby_terminals::{WorkspaceMcp, WorkspaceOps, WorkspaceRead, WorkspaceReadStore};
+
+    use crate::websocket::broker::BroadcastBroker;
+    use crate::workspace_effects::{composition::WorkspaceRoutes, read_service::ReadService};
+
+    let fixture = Fixture::new().await?;
+    fixture.seed_attempt(State::Pending).await?;
+    add_python_reservation_and_dead_pane(&fixture.pool).await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE workspaces SET name = 'default' WHERE id = $1",
+            &[&WORKSPACE],
+        )
+        .await?;
+    let pool = Arc::new(Fixture::connect(&fixture.db)?);
+    let native = Arc::new(SpawnOccupancy::default());
+    restore(&pool, MACHINE, &native, ready(Ok(Vec::new()))).await?;
+
+    let terminal = Arc::new(TerminalHandle::default());
+    let lease = TerminalLease::new(Arc::new(NoHost));
+    terminal.bind(lease.clone());
+    let broker = BroadcastBroker::default();
+    let install = |routes: WorkspaceRoutes| {
+        let mut extensions = Extensions::new();
+        routes.install(
+            &mut extensions,
+            Arc::clone(&pool),
+            CoexistingOwners {
+                python: PythonReservation,
+                native: Arc::clone(&native),
+            },
+            |sweeper, fence| {
+                Some(Arc::new(ReadService {
+                    store: WorkspaceReadStore::new(Arc::clone(&pool), MACHINE),
+                    sweeper,
+                    terminal: Arc::clone(&terminal),
+                    broker: broker.clone(),
+                    fence,
+                }))
+            },
+        );
+        extensions
+    };
+    use RouteBackend::{Native, Proxy};
+    for routes in [
+        WorkspaceRoutes::default(),
+        WorkspaceRoutes {
+            ws: Native,
+            mcp: Proxy,
+        },
+        WorkspaceRoutes {
+            ws: Proxy,
+            mcp: Native,
+        },
+    ] {
+        let extensions = install(routes);
+        assert!(extensions.get::<WorkspaceRead>().is_none());
+        assert!(extensions.get::<WorkspaceOps>().is_none());
+    }
+    assert_eq!(
+        visible_panes(&pool).await?,
+        [ATTEMPT.pane_id, PYTHON_PANE, DEAD_PANE]
+    );
+
+    let extensions = install(WorkspaceRoutes {
+        ws: Native,
+        mcp: Native,
+    });
+    let ops = extensions.get::<WorkspaceOps>().context("MCP operations")?;
+    let read = extensions.get::<WorkspaceRead>().context("WS read port")?;
+    assert_confined_targets_are_opaque(&pool, &read).await?;
+    let tool_registry = ToolRegistry::new(vec![Box::new(WorkspaceMcp::new(Some(ops)))])?;
+    let context = ToolContext {
+        caller: Some(ToolCaller::ApiKey {
+            user_id: USER.to_string(),
+        }),
+        ..ToolContext::default()
+    };
+    for (tool, arguments) in [
+        ("get_workspace", json!({})),
+        ("get_workspace", json!({"workspace": null})),
+        ("get_workspace", json!({"workspace": 7})),
+        ("get_workspace", json!({"workspace": WORKSPACE, "node": 7})),
+        ("list_workspaces", json!({"node": 7})),
+    ] {
+        let result = tool_registry
+            .call("gobby-workspaces", tool, context.clone(), arguments)
+            .await;
+        assert!(
+            matches!(result, Err(ToolError::InvalidArguments(_))),
+            "{result:?}"
+        );
+    }
+    let blank = tool_registry
+        .call(
+            "gobby-workspaces",
+            "get_workspace",
+            context.clone(),
+            json!({"workspace": " "}),
+        )
+        .await?;
+    assert_eq!(blank["success"], false);
+    assert_eq!(blank["code"], "invalid_op");
+    assert_eq!(
+        visible_panes(&pool).await?,
+        [ATTEMPT.pane_id, PYTHON_PANE, DEAD_PANE]
+    );
+    let mcp = tool_registry
+        .call(
+            "gobby-workspaces",
+            "get_workspace",
+            context,
+            json!({"workspace": WORKSPACE}),
+        )
+        .await?;
+    assert_eq!(mcp["success"], true);
+    assert_eq!(visible_panes(&pool).await?, [ATTEMPT.pane_id, PYTHON_PANE]);
+
+    let sender = Arc::new(SnapshotSocket::default());
+    let connection = WsConnection {
+        id: WsConnectionId::new(1),
+        caller: Caller::ApiKey {
+            user_id: USER.to_string(),
+            machine_id: MACHINE.to_string(),
+            key_id: "fixture".into(),
+        },
+        sender: sender.clone(),
+    };
+    read.handle(
+        &connection,
+        &json!({"type": "workspace_snapshot", "request_id": "shared", "workspace": WORKSPACE}),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("snapshot was not delivered"))?;
+    let ws = sender.0.lock().unwrap().take().context("snapshot frame")?;
+    assert_eq!(ws["type"], "workspace_snapshot");
+    assert_eq!(ws["workspace"], mcp["workspace"]);
+    assert_eq!(ws["tabs"], mcp["tabs"]);
+    assert_eq!(ws["panes"], mcp["panes"]);
+    assert_eq!(ws["snapshot"], lease.inventory_snapshot());
+    assert!(ws["snapshot"]["seq"].as_u64().is_some_and(|seq| seq > 0));
+    Ok(())
+}
+
+async fn assert_confined_targets_are_opaque(
+    pool: &Pool,
+    read: &gobby_terminals::WorkspaceRead,
+) -> Result<()> {
+    use gobby_core::admission::{Caller, Confinement};
+    use gobby_core::family::websocket::{WsConnection, WsConnectionId};
+
+    let remote_machine = Uuid::from_u128(81);
+    let remote_workspace = Uuid::from_u128(82);
+    let absent_workspace = Uuid::from_u128(83);
+    let caller_project = Uuid::from_u128(84);
+    let db = pool.get().await?;
+    db.execute(
+        "INSERT INTO machines (id, ref, hostname, owner_user_id) VALUES ($1, 9, 'remote', $2)",
+        &[&remote_machine, &USER],
+    )
+    .await?;
+    db.execute(
+        "INSERT INTO workspaces (id, machine_id, ref, name) VALUES ($1, $2, 1, 'Remote')",
+        &[&remote_workspace, &remote_machine],
+    )
+    .await?;
+    drop(db);
+
+    let sender = Arc::new(SnapshotSocket::default());
+    let connection = WsConnection {
+        id: WsConnectionId::new(2),
+        caller: Caller::BrowserConfined(Confinement {
+            user_id: USER.to_string(),
+            project_id: caller_project.to_string(),
+            session_id: None,
+            run_id: None,
+            expires_at: i64::MAX,
+        }),
+        sender: sender.clone(),
+    };
+    for kind in ["workspace_snapshot", "workspace_attach"] {
+        for (target, node) in [
+            (absent_workspace.to_string(), None),
+            (WORKSPACE.to_string(), None),
+            (remote_workspace.to_string(), None),
+            ("9:1".into(), None),
+            (WORKSPACE.to_string(), Some(remote_machine.to_string())),
+        ] {
+            let mut request = json!({"type": kind, "request_id": "opaque", "workspace": target});
+            if let Some(node) = node {
+                request["node"] = json!(node);
+            }
+            read.handle(&connection, &request)
+                .await
+                .map_err(|_| anyhow::anyhow!("workspace refusal was not delivered"))?;
+            let reply = sender
+                .0
+                .lock()
+                .unwrap()
+                .take()
+                .context("workspace refusal")?;
+            assert_eq!(
+                reply,
+                json!({
+                    "type": "workspace_error", "request_id": "opaque",
+                    "code": "not_found", "reason": "Workspace not found",
+                })
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct SnapshotSocket(std::sync::Mutex<Option<serde_json::Value>>);
+
+impl gobby_core::family::websocket::WsSender for SnapshotSocket {
+    fn subscribe_workspace(&self, _: &str, _: Option<&str>) -> Result<(), WsSendRefused> {
+        panic!("a snapshot or rejected attach must not subscribe")
+    }
+
+    fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        let WsFrame::Text(text) = frame else {
+            panic!("expected a JSON snapshot")
+        };
+        *self.0.lock().unwrap() = Some(serde_json::from_str(&text).unwrap());
+        Box::pin(ready(Ok(())))
+    }
+
+    fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        panic!("workspace snapshot must not close the socket")
+    }
+}
+
+use gobby_core::family::websocket::{WsFrame, WsSendRefused};
+use gobby_core::route_family::BoxFut;
+use gobby_terminals::control::Snapshot;
+use gobby_terminals::frames::RenderEncoding;
+use gobby_terminals::write::BoxFuture;
+use gobby_terminals::ws::{
+    AttachFailure, CreateOutcome, CreateTerminal, EffectUnavailable, FrameStream, Locator,
+    TerminalEffects,
+};
+
+struct NoHost;
+
+impl TerminalEffects for NoHost {
+    fn terminal(&self, _: Uuid) -> BoxFuture<'_, Result<Option<Terminal>, EffectUnavailable>> {
+        panic!("workspace row read must not fetch a host terminal")
+    }
+    fn machine_owner(&self, _: Uuid) -> BoxFuture<'_, Result<Option<Uuid>, EffectUnavailable>> {
+        panic!("workspace row read uses its admitted machine")
+    }
+    fn locate<'a>(&'a self, _: &'a Terminal) -> BoxFuture<'a, Result<Locator, AttachFailure>> {
+        panic!("workspace row read must not locate a host terminal")
+    }
+    fn open<'a>(
+        &'a self,
+        _: &'a Locator,
+        _: RenderEncoding,
+    ) -> BoxFuture<'a, Result<Box<dyn FrameStream>, AttachFailure>> {
+        panic!("workspace row read must not open a host terminal")
+    }
+    fn history<'a>(
+        &'a self,
+        _: &'a Terminal,
+    ) -> BoxFuture<'a, Result<Snapshot, EffectUnavailable>> {
+        panic!("workspace row read must not fetch terminal history")
+    }
+    fn create(&self, _: CreateTerminal) -> BoxFuture<'_, CreateOutcome> {
+        panic!("workspace row read must not create a host terminal")
+    }
+    fn kill<'a>(&'a self, _: &'a Terminal) -> BoxFuture<'a, Result<bool, String>> {
+        panic!("workspace sweep may remove dead rows, not invoke the host")
+    }
 }

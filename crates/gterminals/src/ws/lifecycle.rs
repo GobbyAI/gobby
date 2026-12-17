@@ -263,7 +263,7 @@ impl TerminalLease {
 impl TerminalLease {
     /// Number `event` and hand it to `enqueue` before any later event is numbered.
     /// `enqueue` must queue the message for every recipient before it returns.
-    pub(super) fn publish<R>(&self, mut event: Value, enqueue: impl FnOnce(Value) -> R) -> R {
+    pub fn publish<R>(&self, mut event: Value, enqueue: impl FnOnce(Value) -> R) -> R {
         let mut stamp = locked(&self.wire);
         if stamp.seq >= TERMINAL_WS_SAFE_INTEGER_MAX {
             *stamp = Stamp::new(Uuid::new_v4());

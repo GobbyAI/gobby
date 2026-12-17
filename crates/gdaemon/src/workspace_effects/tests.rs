@@ -45,7 +45,7 @@ async fn coexistence_probes_preserve_reservations_from_both_owners() -> anyhow::
     ])?;
     let owners = CoexistingOwners {
         python: attached(&rig),
-        _native: native,
+        native,
     };
     let mut panes = owners
         .workspace_spawns_in_flight(&[uuid(PANE), uuid(OTHER_PANE)])
@@ -68,7 +68,7 @@ async fn coexistence_probe_cannot_treat_uninitialized_native_owner_as_empty() {
     let rig = rig([Answer::Reply(json!([]))]);
     let owners = CoexistingOwners {
         python: attached(&rig),
-        _native: Arc::new(SpawnOccupancy::default()),
+        native: Arc::new(SpawnOccupancy::default()),
     };
     assert!(
         owners
