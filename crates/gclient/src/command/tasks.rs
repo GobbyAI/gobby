@@ -15,6 +15,9 @@ const RESOLVE_PATH: &[&str] = &["api", "operator", "tasks", "resolve"];
 #[path = "tasks_listing.rs"]
 mod listing;
 
+#[path = "tasks_blocked.rs"]
+mod blocked;
+
 #[cfg(test)]
 #[path = "../../tests/tasks_ready_verb.rs"]
 mod ready_tests;
@@ -60,6 +63,9 @@ async fn run_in_terminal(
         };
         if let Some(verb) = listing {
             return listing::run(verb, rest, cwd, client, terminal).await;
+        }
+        if verb == "blocked" {
+            return blocked::run(rest, cwd, client).await;
         }
     }
     let reference = match arguments {
