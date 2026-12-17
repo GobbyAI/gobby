@@ -4,6 +4,7 @@
 //! by server id, and owns connect retry, the circuit, idle close and the `call_id` registry.
 //! Nothing activates it yet. `docs/contracts/mcp-multiplexer.md` states its contract.
 
+pub mod launch_env;
 mod stdio;
 pub mod wire;
 

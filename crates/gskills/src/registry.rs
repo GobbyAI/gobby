@@ -13,6 +13,7 @@ use crate::parser::validate_runtime_metadata;
 use crate::repo::{self, Changes};
 
 pub(crate) mod http;
+pub(crate) mod mutations;
 
 /// PostgreSQL `unique_violation`, raised by migration 499's live-name slot.
 const UNIQUE_VIOLATION: &str = "23505";

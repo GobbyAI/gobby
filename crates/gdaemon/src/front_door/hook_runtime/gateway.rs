@@ -9,6 +9,9 @@ use std::time::Instant;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::pending_tool_context::{
+    ContextScope, PendingMatch, PendingToolContexts as IngressPendingContexts,
+};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
@@ -42,6 +45,7 @@ pub(super) struct GatewayPolicy {
     pub(super) driver: Arc<dyn RuleDriver>,
     pub(super) tool_classes: ToolClassPolicy,
     pub(super) pending: Arc<dyn PendingToolContexts>,
+    pub(super) provider_contexts: Arc<IngressPendingContexts>,
     pub(super) activation: Arc<dyn SessionActivation>,
     pub(super) pool: Arc<Pool>,
     pub(super) hub: Uuid,
@@ -100,22 +104,47 @@ impl GatewayPolicy {
 
         // A pending context of the hook that already saw this call marks it a duplicate; a
         // failed check is only logged (result_handling.py:152-169).
-        match self
-            .pending
-            .has_pending(event.source, session_id, &event.data)
-            .await
-        {
-            Ok(true) => {
-                event
-                    .metadata
-                    .insert("_mcp_proxy_duplicate_before_tool".to_owned(), json!(true));
+        let pending = row
+            .as_ref()
+            .filter(|row| project == Some(row.project_id))
+            .map_or(PendingMatch::Absent, |row| {
+                self.provider_contexts.lookup(
+                    ContextScope {
+                        machine: row.machine_id,
+                        project: row.project_id,
+                        session: row.id,
+                        source: event.source,
+                    },
+                    &event.data,
+                )
+            });
+        let duplicate = match pending {
+            PendingMatch::Unique { agent_id } => {
+                if let Some(agent_id) = agent_id {
+                    event
+                        .data
+                        .insert("agent_id".into(), Value::String(agent_id));
+                }
+                true
             }
-            Ok(false) => {}
-            Err(error) => tracing::debug!(
-                "Failed to check pending tool context for {}/{}: {error:?}",
-                call.server,
-                call.tool
-            ),
+            PendingMatch::Ambiguous => false,
+            PendingMatch::Absent => self
+                .pending
+                .has_pending(event.source, session_id, &event.data)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::debug!(
+                        "Failed to check pending tool context for {}/{}: {error:?}",
+                        call.server,
+                        call.tool
+                    );
+                    false
+                }),
+        };
+        if duplicate {
+            event
+                .metadata
+                .insert("_mcp_proxy_duplicate_before_tool".to_owned(), json!(true));
         }
 
         let pass_project = match project {

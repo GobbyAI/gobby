@@ -2,7 +2,8 @@
 
 The daemon's client for external MCP servers. `crates/gdaemon/src/mcp_client/` owns it:
 `mod.rs` holds the connection `Pool`, `wire.rs` the serde types it shares with its callers and,
-later, node commands, and `stdio.rs` the stdio launch. Nothing activates the pool yet; the hub
+later, node commands, `launch_env.rs` a stdio server's launch environment, and `stdio.rs` the
+stdio launch. Nothing activates the pool yet; the hub
 backend and the node commands that use it arrive in later steps of
 `.gobby/plans/external-mcp-transport-multiplexer.md`.
 
@@ -100,10 +101,48 @@ URL or URI. They never print a header value, an env value, an argument value, a 
 
 ## Stdio children
 
-`stdio.rs` launches the spec's `command` and `args` through `gobby_core::child::OwnedChild`.
-The environment is exactly `spec.env`: nothing is inherited from the daemon. Stderr goes to
+`stdio.rs` launches the command, args and environment that `launch_env::prepare` gives (see
+[Launch environment](#launch-environment)) through `gobby_core::child::OwnedChild`. No daemon
+variable reaches the child beyond the inherited ones listed there. Stderr goes to
 the null device, and stopping runs the graceful ladder: SIGTERM with 5 seconds to exit, then SIGKILL with 5
 seconds to be reaped. A launch failure carries no detail, because launch errors can name spec
 values. Until the
 supervision step adds the `gdaemon mcp-child` wrapper, a child launches with
 `OwnerLoss::Survive`, so the pool's `disconnect` and `shutdown` are what stop it.
+
+## Launch environment
+
+`launch_env.rs` ports Python's stdio transport (`src/gobby/mcp_proxy/transports/stdio.py`). Its
+public items are `Host` (the environment, home and filesystem root a launch reads), `expand`,
+`runtime_args` and `prepare`. `stdio.rs` calls `prepare` with `Host::current()`, off the async
+workers. The launch runs in this order:
+
+1. The runtime hook runs first, on the literal args. `chrome_executable_path` removes every
+   `--executable-path` flag, as `--executable-path value` or `--executable-path=value`, then
+   appends `--executable-path=<chrome>` when it finds a browser. `loopback_browser` is refused
+   with `io::ErrorKind::Unsupported`, before any process starts, so a browser never runs without
+   its loopback confinement. Its config becomes declared data in the server definition, owned by
+   the server registry; native code names no server package and embeds no example config (AGENTS.md
+   rule 16, ruling 47). Any other hook, or none, leaves the args unchanged.
+2. `${VAR}` and `${VAR:-default}` expand once in every arg and every spec env value, as
+   `utils/env.py::expand_env_variables` does. An empty value counts as unset. An unset variable
+   with a default takes the default; with no default it stays literal. Names match
+   `[A-Za-z_][A-Za-z0-9_]*`. The command is never expanded.
+3. The child's environment holds the MCP SDK's inherited variables `HOME`, `LOGNAME`, `PATH`,
+   `SHELL`, `TERM` and `USER` from the daemon, skipping any whose value starts with `()`. The
+   expanded spec env is applied over them.
+4. When the command is exactly `npx`, `npm_config_prefer_offline=true` is set unless the spec
+   env already sets it.
+
+Chrome lookup follows Python's `resolve_chrome_devtools_executable_path`, and the first
+existing candidate wins:
+
+1. The variables `GOBBY_CHROME_EXECUTABLE_PATH`, `CHROME_EXECUTABLE_PATH` and
+   `PUPPETEER_EXECUTABLE_PATH`, with `~` expanded to the home.
+2. On `PATH`, the commands `google-chrome`, `google-chrome-stable`, `chromium`,
+   `chromium-browser`, `chrome` and `msedge`.
+3. The platform's fixed install paths.
+4. The platform's Puppeteer and Playwright cache globs under the home, newest name first.
+
+`prepare` fails only when the command is missing or the hook is refused. A failure is a failed
+connect (`connect_failed`), with no detail, and starts no process.
