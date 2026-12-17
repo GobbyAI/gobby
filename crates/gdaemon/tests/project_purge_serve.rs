@@ -38,6 +38,14 @@ fn seed_purge(context: &SeedContext<'_>) -> Result<String, String> {
             &[&PROJECT, &SIBLING],
         )
         .map_err(|error| format!("seed the purge and sibling projects: {error}"))?;
+    // Pin the Python fallback's documented code-index-disabled class (record.md, PROJ-2
+    // purge debt): without a maintenance launch its purge answers 500 after the soft delete.
+    database
+        .execute(
+            "INSERT INTO config_store (key, value) VALUES ('code_index.enabled', 'false')",
+            &[],
+        )
+        .map_err(|error| format!("disable code indexing in the isolated run: {error}"))?;
     let status = Command::new(context.python)
         .arg("-c")
         .arg(NATIVE_PROJECTS)
