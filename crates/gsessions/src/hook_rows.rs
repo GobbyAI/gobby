@@ -5,6 +5,7 @@ mod launch_binding;
 mod preparation_reads;
 mod registration;
 pub mod resume;
+pub mod start_refresh;
 mod transcript;
 
 pub use compact_recovery::CompactRecovery;
@@ -12,6 +13,7 @@ pub use launch_binding::{
     HookCacheRefresh, HookLaunchBinding, HookLaunchRotation, HookLaunchRowKind,
 };
 pub use preparation_reads::CompactSelection;
+pub use start_refresh::{HookStartRefresh, StartRefreshKind};
 
 use std::collections::HashMap;
 use std::sync::Mutex;
