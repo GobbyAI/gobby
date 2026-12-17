@@ -80,6 +80,9 @@ pub struct Pool {
     tls: Option<postgres_openssl::MakeTlsConnector>,
     acquire_timeout: Duration,
     endpoint: String,
+    listen_config: Arc<tokio_postgres::Config>,
+    listen_session: SessionHook,
+
     /// What this pool's guarded transactions are bound to.
     fence: Arc<fence::FenceSlot>,
     #[cfg(test)]
@@ -141,6 +144,8 @@ impl Pool {
             tls,
             acquire_timeout: settings.acquire_timeout,
             endpoint: target.endpoint,
+            listen_config: Arc::new(target.config),
+            listen_session: SessionHook::new(name),
             fence: Arc::default(),
             #[cfg(test)]
             create_stall,

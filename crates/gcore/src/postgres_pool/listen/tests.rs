@@ -129,5 +129,9 @@ async fn malformed_notification_channel_is_refused() -> Result<()> {
         pool.listen("bad\"; SELECT 1").await,
         Err(ListenError::InvalidChannel)
     ));
+    assert!(matches!(
+        pool.listen(&"a".repeat(64)).await,
+        Err(ListenError::InvalidChannel)
+    ));
     Ok(())
 }
