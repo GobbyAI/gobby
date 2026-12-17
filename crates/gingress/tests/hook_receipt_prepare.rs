@@ -399,6 +399,9 @@ fn receipt_delivery_rejects_unadmitted_carriers_and_mismatched_identity() -> Res
     let event = receipt_delivery_event();
     let missing_carrier = admitted_receipt_delivery(&parts, None, None)?;
     let own_delivery = admitted_receipt_delivery(&parts, Some("n-1767225600000-good"), None)?;
+    let mut other_provider_session =
+        admitted_receipt_delivery(&parts, Some("n-1767225600000-other-session"), None)?;
+    other_provider_session.envelope.input_data["session_id"] = json!("other-cli");
     let mut remote = admitted_receipt_delivery(&parts, Some("n-1767225600000-remote"), None)?;
     remote.scope = EpochScope::Remote(Uuid::nil());
     let wrong_provider = HookEvent {
@@ -412,6 +415,7 @@ fn receipt_delivery_rejects_unadmitted_carriers_and_mismatched_identity() -> Res
     for (delivery, supplied_parts, observed_event) in [
         (&missing_carrier, &parts, &event),
         (&remote, &parts, &event),
+        (&other_provider_session, &parts, &event),
         (&own_delivery, &wrong_parts, &event),
         (&own_delivery, &parts, &wrong_provider),
         (&own_delivery, &parts, &wrong_external),
