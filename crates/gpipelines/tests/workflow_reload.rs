@@ -65,6 +65,9 @@ fn write(root: &Path, path: &str, content: &str) {
 fn git(root: &Path, args: &[&str]) {
     let output = Command::new("git")
         .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .args([
             "-c",
             "user.email=reload@example.test",
@@ -222,11 +225,34 @@ fn reloads_the_main_checkout_and_defers_retirement_until_every_kind_succeeds() {
             .map(|row| row.get(0))
             .collect()
         };
+        assert_eq!(
+            live_names(db),
+            [
+                "reload-agent",
+                "reload-pipeline",
+                "reload-rule",
+                "reload-variable",
+            ]
+        );
+        db.execute(
+            "INSERT INTO pipeline_definitions (id, name, project_id, definition_json, tags)
+             VALUES (gen_random_uuid(), 'retained-bundle', $1, '{}', '[\"gobby\"]')",
+            &[&PROJECT],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_variable_defaults (id, name, project_id, source)
+             VALUES (gen_random_uuid(), 'retained-db-only', $1, 'installed')",
+            &[&PROJECT],
+        )
+        .unwrap();
         let existing = [
             "reload-agent",
             "reload-pipeline",
             "reload-rule",
             "reload-variable",
+            "retained-bundle",
+            "retained-db-only",
         ];
         assert_eq!(live_names(db), existing);
         for (path, _) in FILES {
@@ -236,7 +262,7 @@ fn reloads_the_main_checkout_and_defers_retirement_until_every_kind_succeeds() {
         write(
             &workflows,
             "rules/rejected.yml",
-            "group: fixture-group\nrules:\n  invalid-rule:\n    event: before_tool\n    effect:\n      type: missing\n",
+            "group: fixture-group\nrules:\n  invalid-rule:\n    event: before_tool\n    priority: invalid\n",
         );
         let rejected = reload();
         assert_eq!(rejected.orphaned, 0);
@@ -251,6 +277,16 @@ fn reloads_the_main_checkout_and_defers_retirement_until_every_kind_succeeds() {
         assert_eq!(live_names(db), existing);
 
         fs::remove_file(workflows.join("rules/malformed.yml")).unwrap();
+        let pointer = fs::read_to_string(linked.join(".git")).unwrap();
+        let backlink = linked
+            .join(pointer.trim().strip_prefix("gitdir: ").unwrap())
+            .join("gitdir");
+        let original_backlink = fs::read(&backlink).unwrap();
+        fs::write(&backlink, main.0.join(".git").to_str().unwrap()).unwrap();
+        assert_eq!(reload().orphaned, 0);
+        assert_eq!(live_names(db), existing);
+        fs::write(backlink, original_backlink).unwrap();
+
         let config = main.0.join(".gobby");
         let offline = main.0.join(".gobby-offline");
         fs::rename(&config, &offline).unwrap();
@@ -261,7 +297,7 @@ fn reloads_the_main_checkout_and_defers_retirement_until_every_kind_succeeds() {
         let complete = reload();
         assert_eq!(complete.orphaned, 4);
         assert!(complete.errors.is_empty());
-        assert!(live_names(db).is_empty());
+        assert_eq!(live_names(db), ["retained-bundle", "retained-db-only"]);
         assert_eq!(reload().orphaned, 0);
         let global_live: bool = db
             .query_one(
@@ -274,5 +310,19 @@ fn reloads_the_main_checkout_and_defers_retirement_until_every_kind_succeeds() {
             .unwrap()
             .get(0);
         assert!(global_live);
+
+        #[cfg(unix)]
+        {
+            let marker = linked.join(".git");
+            fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink(main.0.join(".git"), marker).unwrap();
+            let directory_link = reload();
+            assert_eq!(directory_link.synced, 1);
+            assert!(directory_link.errors.is_empty());
+            assert_eq!(
+                live_names(db),
+                ["overlay-pipeline", "retained-bundle", "retained-db-only"]
+            );
+        }
     });
 }

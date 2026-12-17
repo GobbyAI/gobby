@@ -1,17 +1,36 @@
 //! Reload of landed workflow files from registered checkouts.
 
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
 
-use gobby_core::domain_error::DomainError;
+use gobby_core::checkout_paths::Target;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::Pool;
+use gobby_templates::landed_import::{
+    retire_landed_agents, retire_landed_rules, retire_landed_variables, upsert_landed_agent,
+    upsert_landed_rule_file, upsert_landed_variable,
+};
+use gobby_workflows::condition::regex_specs::cap_patterns;
 use uuid::Uuid;
 
-use crate::store::PipelineStore;
+use crate::import::{ImportKind, ImportPlan, ScanState, scan_landed};
+use crate::store::{PipelineStore, landed_import};
+
+const CHECKOUT_FREE: [Uuid; 4] = [
+    Uuid::nil(),
+    Uuid::from_u128(1),
+    Uuid::from_u128(2),
+    Uuid::from_u128(0x60887),
+];
+const GIT_POINTER_LIMIT: u64 = 8192;
 
 /// A checkout selected from the local machine's registered projects.
 #[derive(Debug)]
 pub struct RegisteredCheckout {
     project_id: Uuid,
+    root: PathBuf,
 }
 
 impl RegisteredCheckout {
@@ -21,7 +40,7 @@ impl RegisteredCheckout {
 }
 
 /// A scan of the global workflow files and any selected project checkouts.
-pub struct ReloadPlan;
+pub struct ReloadPlan(Vec<ImportPlan>);
 
 #[derive(Debug, Default)]
 pub struct ReloadReport {
@@ -32,22 +51,167 @@ pub struct ReloadReport {
 
 /// Select local registered roots. A supplied project has already been admitted by the caller.
 pub async fn registered_checkouts(
-    _pool: &Pool,
-    _machine_id: Uuid,
-    _project_id: Option<Uuid>,
+    pool: &Pool,
+    machine_id: Uuid,
+    project_id: Option<Uuid>,
 ) -> Result<Vec<RegisteredCheckout>, DomainError> {
-    Ok(Vec::new())
+    let client = pool.get().await.map_err(DomainError::internal)?;
+    let rows = client
+        .query(
+            "SELECT c.project_id, c.root_path
+             FROM project_checkouts c JOIN projects p ON p.id = c.project_id
+             WHERE c.machine_id = $1 AND p.deleted_at IS NULL
+               AND ($2::uuid IS NULL OR c.project_id = $2)
+               AND NOT (c.project_id = ANY($3::uuid[]))
+             ORDER BY c.project_id",
+            &[&machine_id, &project_id, &CHECKOUT_FREE.as_slice()],
+        )
+        .await
+        .map_err(DomainError::internal)?;
+    rows.iter()
+        .map(|row| {
+            Ok(RegisteredCheckout {
+                project_id: row.try_get(0)?,
+                root: PathBuf::from(row.try_get::<_, &str>(1)?),
+            })
+        })
+        .collect::<Result<_, tokio_postgres::Error>>()
+        .map_err(DomainError::internal)
 }
 
 /// Read the workflow files under the daemon home and the selected checkout roots.
-pub fn plan_reload(_home: &Path, _checkouts: &[RegisteredCheckout]) -> ReloadPlan {
-    ReloadPlan
+///
+/// This reads the filesystem synchronously. An async adapter should run it off the runtime.
+pub fn plan_reload(home: &Path, checkouts: &[RegisteredCheckout]) -> ReloadPlan {
+    let mut plans = vec![scan_landed(home, None)];
+    plans.extend(checkouts.iter().filter_map(|checkout| {
+        let main = main_checkout(&checkout.root)?;
+        Some(scan_landed(&main, Some(checkout.project_id)))
+    }));
+    ReloadPlan(plans)
+}
+
+fn main_checkout(registered: &Path) -> Option<PathBuf> {
+    if !registered.is_absolute() {
+        return None;
+    }
+    let root = registered.canonicalize().ok()?;
+    if !root.is_dir() {
+        return None;
+    }
+    for ancestor in root.ancestors() {
+        let marker = ancestor.join(".git");
+        match fs::symlink_metadata(&marker) {
+            Ok(entry) if entry.is_dir() || (entry.is_symlink() && marker.is_dir()) => break,
+            Ok(entry) if entry.is_file() => {
+                let pointer = git_pointer(ancestor, ".git")?;
+                let git_dir = ancestor
+                    .join(pointer.trim().strip_prefix("gitdir:")?.trim())
+                    .canonicalize()
+                    .ok()?;
+                let worktrees = git_dir.parent()?;
+                let git = worktrees.parent()?;
+                if worktrees
+                    .file_name()
+                    .is_some_and(|name| name == "worktrees")
+                    && git.file_name().is_some_and(|name| name == ".git")
+                {
+                    let backlink = git_pointer(&git_dir, "gitdir")?;
+                    if git_dir.join(backlink.trim()).canonicalize().ok()? != marker {
+                        return None;
+                    }
+                    return git.parent().map(Path::to_path_buf);
+                }
+                break;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            _ => return None,
+        }
+    }
+    Some(root)
+}
+
+fn git_pointer(root: &Path, name: &str) -> Option<String> {
+    let file = Target::resolve(root, name).ok()?.open_file().ok()?;
+    let mut pointer = String::new();
+    let read = file
+        .take(GIT_POINTER_LIMIT + 1)
+        .read_to_string(&mut pointer)
+        .ok()?;
+    (read as u64 <= GIT_POINTER_LIMIT).then_some(pointer)
 }
 
 /// Publish a scan, allowing project retirement only after a complete and successful import.
 pub async fn apply_reload(
-    _store: &PipelineStore,
-    _plan: &ReloadPlan,
+    store: &PipelineStore,
+    plan: &ReloadPlan,
 ) -> Result<ReloadReport, DomainError> {
-    Ok(ReloadReport::default())
+    let mut report = ReloadReport::default();
+    for scan in &plan.0 {
+        apply_scan(store, scan, &mut report).await?;
+    }
+    Ok(report)
+}
+
+async fn apply_scan(
+    store: &PipelineStore,
+    scan: &ImportPlan,
+    report: &mut ReloadReport,
+) -> Result<(), DomainError> {
+    let scope = scan.project_id().map(|project| project.to_string());
+    let pool = store.landed_import_pool();
+    let mut complete = scan.state() == ScanState::Complete;
+    let mut inventory = BTreeMap::<ImportKind, BTreeSet<String>>::new();
+    report.errors.extend_from_slice(scan.issues());
+    for file in scan.files() {
+        let write = match file.kind {
+            ImportKind::Agent => {
+                upsert_landed_agent(pool, scope.as_deref(), file.body.clone(), cap_patterns).await
+            }
+            ImportKind::Rule => {
+                upsert_landed_rule_file(pool, scope.as_deref(), file.body.clone(), cap_patterns)
+                    .await
+            }
+            ImportKind::Variable => {
+                upsert_landed_variable(pool, scope.as_deref(), file.body.clone(), cap_patterns)
+                    .await
+            }
+            ImportKind::Pipeline => landed_import::upsert(store, scan.project_id(), file).await,
+        };
+        match write {
+            Ok(()) => {
+                report.synced += 1;
+                inventory
+                    .entry(file.kind)
+                    .or_default()
+                    .extend(file.names.iter().cloned());
+            }
+            Err(error) => {
+                complete = false;
+                report.errors.push(crate::import::ImportIssue {
+                    path: file.path.clone(),
+                    message: match error.class() {
+                        DomainErrorClass::Validation => "Invalid landed workflow definition",
+                        DomainErrorClass::Conflict | DomainErrorClass::Forbidden => {
+                            "Landed workflow definition conflicts with existing ownership"
+                        }
+                        _ => "Could not write landed workflow definition",
+                    }
+                    .into(),
+                });
+            }
+        }
+    }
+
+    if let (true, Some(project), Some(scope)) = (complete, scan.project_id(), scope.as_deref()) {
+        let empty = BTreeSet::new();
+        let names = |kind| inventory.get(&kind).unwrap_or(&empty);
+        report.orphaned += retire_landed_agents(pool, scope, names(ImportKind::Agent)).await?;
+        report.orphaned += retire_landed_rules(pool, scope, names(ImportKind::Rule)).await?;
+        report.orphaned +=
+            retire_landed_variables(pool, scope, names(ImportKind::Variable)).await?;
+        let pipelines: Vec<_> = names(ImportKind::Pipeline).iter().cloned().collect();
+        report.orphaned += landed_import::retire(store, project, &pipelines).await? as u64;
+    }
+    Ok(())
 }
