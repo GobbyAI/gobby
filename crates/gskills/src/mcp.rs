@@ -1,6 +1,7 @@
 //! Dormant MCP delivery family, composed only when explicitly selected.
 
 mod companions;
+mod hubs;
 mod registry_reads;
 
 pub use registry_reads::DiscoveryExclusions;
@@ -14,12 +15,14 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::delivery::{Completion, DeliveryRequest, DeliverySnapshot, DeliveryTool};
+use crate::hubs::HubReads;
 use crate::registry::Registry;
 
 /// Explicitly composed delivery entry for the native gateway.
 pub struct DeliveryFamily {
     registry: Arc<Registry>,
     exclusions: Option<Arc<dyn DiscoveryExclusions>>,
+    hubs: Option<Arc<HubReads>>,
 }
 
 impl DeliveryFamily {
@@ -27,12 +30,19 @@ impl DeliveryFamily {
         Self {
             registry,
             exclusions: None,
+            hubs: None,
         }
     }
 
     /// Bind current-definition discovery exclusions for admitted sessions.
     pub fn with_discovery_exclusions(mut self, exclusions: Arc<dyn DiscoveryExclusions>) -> Self {
         self.exclusions = Some(exclusions);
+        self
+    }
+
+    /// Bind hub reads supplied by a trusted MCP composition.
+    pub fn with_hub_reads(mut self, hubs: Arc<HubReads>) -> Self {
+        self.hubs = Some(hubs);
         self
     }
 }
@@ -71,6 +81,9 @@ impl ToolFamily for DeliveryFamily {
             &self.registry,
             self.exclusions.clone(),
         ));
+        if let Some(hubs) = &self.hubs {
+            tools.extend(hubs::tools(hubs));
+        }
         ToolServer::new("gobby-skills", "Skills registry and delivery", tools)
     }
 }

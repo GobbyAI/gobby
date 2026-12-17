@@ -6,6 +6,9 @@ use std::sync::Mutex;
 
 use uuid::Uuid;
 
+mod recovery;
+pub use recovery::ReconciledSpawnClaims;
+
 /// The workspace and terminal registries use independent ID spaces.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum SpawnResource {

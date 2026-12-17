@@ -625,6 +625,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         self.mutating("kill", fields).await.map(drop)
     }
 
+    /// A TERM kill that returns the host's `killed` field: true only once the host proved
+    /// the group gone, false when it held no such slot.
+    pub async fn kill_reporting(
+        &mut self,
+        host_terminal_id: &str,
+        grace_ms: u64,
+    ) -> Result<bool, ControlError> {
+        let fields = json!({
+            "host_terminal_id": host_terminal_id,
+            "grace_ms": grace_ms,
+            "signal": KillSignal::Term.as_str(),
+        });
+        self.mutating("kill", fields)
+            .await?
+            .get("killed")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| ControlError::Malformed("killed".into()))
+    }
+
     pub async fn resize(
         &mut self,
         host_terminal_id: &str,

@@ -18,7 +18,7 @@ use crate::condition::rule_queries::TaskQueries;
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
 use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent, ToolScope};
-use crate::event::{ContextPart, HookDecision, HookResponse};
+use crate::event::{ContextPart, HookDecision, HookEventType, HookResponse};
 use crate::matching::selectors::Selection;
 use crate::normalize::normalize_tool_fields;
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
@@ -230,6 +230,37 @@ pub(super) struct AllowEvaluation {
     pub(super) latency_ms: f64,
 }
 
+#[derive(Default)]
+pub(super) struct PassObservations {
+    pub(super) allows: Vec<AllowEvaluation>,
+    pub(super) suppressions: Vec<SuppressedTurnEnd>,
+}
+
+pub(super) struct SuppressedTurnEnd {
+    pub(super) rule_name: &'static str,
+    pub(super) cause: &'static str,
+    pub(super) gate_count: usize,
+    pub(super) blocked_rules: Vec<String>,
+    pub(super) step: Option<String>,
+}
+
+// evaluation.py:546-555 uses the raw hook kind and the initial trusted session variables.
+fn turn_end_suppression(input: &PassInput<'_>) -> Option<(&'static str, &'static str)> {
+    if !matches!(
+        HookEventType::from_wire(input.event_type),
+        Some(HookEventType::Stop | HookEventType::AfterAgent | HookEventType::StopFailure)
+    ) {
+        return None;
+    }
+    if input.variables.get("_handoff_turn_end_pending") == Some(&Json::Bool(true)) {
+        Some(("pending-handoff-delivery", "pending handoff delivery"))
+    } else if input.variables.get("turn_interrupt_initiated") == Some(&Json::Bool(true)) {
+        Some(("interrupt-initiated-turn", "interrupt-initiated turn"))
+    } else {
+        None
+    }
+}
+
 /// Which effects one rule loop runs. The post-rewrite replay runs block effects only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassMode {
@@ -307,8 +338,9 @@ impl PassDriver {
         facts: &Map<String, Json>,
         reads: &mut CheckoutReads<'_, B>,
         scope: LoopScope<'_, '_>,
-        mut allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
+        mut observations: Option<&mut PassObservations>,
     ) -> Result<PassOutcome, PassError> {
+        let suppression = turn_end_suppression(input);
         let load = self.load(source, input.triggers, input.project_id).await?;
         let mut run = Run {
             rules: &self.rules,
@@ -329,6 +361,7 @@ impl PassDriver {
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
+        let mut blocked_rules = Vec::new();
         let lane = scope.mode == PassMode::RetryLimit;
         // core.py:296-304: retry_limit rules run only in their own lane, never in the full pass
         // or its replay (core.py:783 replays the filtered rules).
@@ -337,16 +370,41 @@ impl PassDriver {
             .iter()
             .filter(|rule| rule.body.retry_limit == lane)
         {
+            let previous_gates = gates.len();
+            let allows = observations
+                .as_mut()
+                .map(|observations| &mut observations.allows);
             if run
-                .rule_applies(rule, &mut gates, allow_evaluations.as_deref_mut())
+                .rule_applies(rule, &mut gates, suppression.is_some(), allows)
                 .await?
             {
                 matched.push(rule.id);
             }
             // evaluation.py:831-835.
-            if !scope.aggregate_blocks && !gates.is_empty() {
+            if !scope.aggregate_blocks && suppression.is_none() && !gates.is_empty() {
                 break;
             }
+            if suppression.is_some() && observations.is_some() && gates.len() > previous_gates {
+                blocked_rules.push(rule.name.clone());
+            }
+        }
+        if let Some((rule_name, cause)) = suppression
+            && !gates.is_empty()
+        {
+            if let Some(observations) = observations {
+                observations.suppressions.push(SuppressedTurnEnd {
+                    rule_name,
+                    cause,
+                    gate_count: gates.len(),
+                    blocked_rules,
+                    step: run
+                        .variables
+                        .get("current_step")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned),
+                });
+            }
+            gates.clear();
         }
         Ok(run.finish(gates, matched))
     }
@@ -377,6 +435,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
         &mut self,
         rule: &CompiledRule,
         gates: &mut Vec<BlockGate>,
+        suppress_turn_end_blocks: bool,
         allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
     ) -> Result<bool, PassError> {
         let data = self.input.data;
@@ -399,7 +458,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
         }
         // The replay and the retry-limit lane run block effects only.
         let replay = self.mode != PassMode::Full;
-        if replay || !gates.is_empty() {
+        if replay || (!suppress_turn_end_blocks && !gates.is_empty()) {
             for effect in rule.effects.iter().filter(|effect| is_block(effect)) {
                 if effect_matches_event(effect, data)
                     && self.condition(effect.when.as_ref(), true).await?

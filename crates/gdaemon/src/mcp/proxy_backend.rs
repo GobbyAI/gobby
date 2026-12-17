@@ -589,6 +589,8 @@ pub enum RestForm {
     InternalError,
     /// The compatibility endpoint was unreachable before dispatch.
     BackendUnavailable,
+    /// The HTTP owner's deadline elapsed before the gateway admitted dispatch.
+    DeadlineElapsed,
 }
 
 impl RestAnswer {

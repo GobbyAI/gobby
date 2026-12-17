@@ -12,7 +12,7 @@ pub(super) struct Template {
     pub enabled: bool,
     pub override_bundled: bool,
     version: Value,
-    description: String,
+    pub(super) description: String,
     config: Config,
     pub params: Vec<Param>,
     require_one_of: Vec<Vec<String>>,
@@ -40,8 +40,9 @@ struct RequireWhen {
     requires: Vec<String>,
 }
 
+/// Expanded MCP transport fields, with credential references still unresolved.
 #[derive(Clone, PartialEq)]
-pub(super) struct Config {
+pub struct Config {
     pub transport: String,
     pub url: Option<String>,
     pub command: Option<String>,
