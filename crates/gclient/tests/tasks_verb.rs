@@ -1,15 +1,12 @@
-#[path = "support/cli_golden.rs"]
-mod cli_golden;
-
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
+use super::cli_golden::CliGolden;
 use super::{tasks, OperatorClient, OperatorOutput, OperatorReply};
 use crate::mock_daemon::MockDaemon;
-use cli_golden::CliGolden;
 
 const PROJECT: &str = "77ca7f5b-46b1-4ce0-ac98-e3d97afa022c";
 const TASK_ID: &str = "69b61d36-6f54-4af4-b6a5-d502013a64b1";
@@ -60,6 +57,9 @@ async fn replay_show(case_name: &str, response: Value) {
         requests[0].body,
         Some(json!({"task_id": arguments[1], "brief": true}))
     );
+    let missing_argument = tasks::run(&["show".into()], cwd.path(), &client).await;
+    assert_eq!(missing_argument.exit, 2);
+    assert_eq!(daemon.requests().len(), 1, "usage error sent no request");
 }
 
 #[tokio::test]
@@ -136,6 +136,14 @@ async fn operator_resolves_local_explicit_and_named_projects() {
         Some(PROJECT)
     );
     assert_eq!(daemon.requests().len(), 1);
+
+    daemon.enqueue("GET", "/api/projects", 200, json!([]));
+    let error = client
+        .resolve_project(&nested, Some("unknown-project"))
+        .await
+        .expect_err("explicit misses do not fall back to the local project");
+    assert_eq!(error.code, 2);
+    assert_eq!(daemon.requests().len(), 2);
 }
 
 #[tokio::test]
@@ -188,6 +196,15 @@ async fn operator_preserves_project_header_and_does_not_follow_redirect() {
     assert_eq!(headers[0], "get /probe/%232?view=read http/1.1\r\n");
     assert!(headers.contains(&format!("x-gobby-project-id: {PROJECT}\r\n")));
     assert!(headers.contains(&"authorization: bearer operator\r\n".into()));
+    for segment in [".", ".."] {
+        let request = client
+            .request(Method::GET, &["probe", segment], &[], None, None)
+            .await;
+        assert_eq!(
+            request.err().expect("refuse normalized dot segments").code,
+            2
+        );
+    }
 }
 
 #[test]
@@ -215,6 +232,12 @@ fn operator_error_and_json_exit_contract() {
     assert_eq!(output.exit, 0);
     assert_eq!(output.stdout, "{\n  \"ready\": true\n}\n");
     assert!(output.stderr.is_empty());
+    let output =
+        OperatorOutput::json(&json!({"z": "é🚀", "a": true})).expect("ordered JSON output");
+    assert_eq!(
+        output.stdout,
+        "{\n  \"z\": \"\\u00e9\\ud83d\\ude80\",\n  \"a\": true\n}\n"
+    );
 }
 
 #[test]
