@@ -215,6 +215,9 @@ pub(crate) use tests::test_processor;
 mod activity_machine_tests;
 
 #[cfg(test)]
+mod compact_recovery_tests;
+
+#[cfg(test)]
 mod native_bindings_tests;
 
 #[cfg(test)]
