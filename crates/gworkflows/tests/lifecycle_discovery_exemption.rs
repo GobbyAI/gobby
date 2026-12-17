@@ -12,7 +12,7 @@ use std::sync::Arc;
 use gobby_core::route_family::BoxFut;
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::pass::CheckoutHelpers;
-use gobby_workflows::event::{HookDecision, HookEventType, SessionSource};
+use gobby_workflows::event::{HookDecision, HookEventType, HookResponse, SessionSource};
 use lifecycle_fixtures::{NoteGate, ScriptedPass, hook, run_case};
 use lifecycle_rewrite::{
     DenialRecord, EnforcementDenial, EnforcementInput, Seams, StepVerdict, ToolEnforcement, object,
@@ -37,7 +37,7 @@ fn gated_pass() -> ScriptedPass {
     pass
 }
 
-async fn assert_discovery_allowed(source: SessionSource, tool: &str) {
+async fn discovery_response(source: SessionSource, tool: &str) -> HookResponse {
     let mut event = hook(HookEventType::BeforeTool);
     event.source = source;
     event.data = object(json!({"tool_name": tool, "tool_input": {}}));
@@ -48,28 +48,35 @@ async fn assert_discovery_allowed(source: SessionSource, tool: &str) {
 
     assert_eq!(pass.reads.len(), 1, "discovery runs the ordinary pass");
     assert_eq!(result.response.context.as_deref(), Some(NOTE));
-    assert_eq!(result.response.decision, HookDecision::Allow, "{tool}");
-    assert_eq!(result.response.reason, None);
+    result.response
 }
 
 #[tokio::test]
 async fn claude_catalog_loader_survives_a_rule_block() {
-    assert_discovery_allowed(SessionSource::Claude, "ToolSearch").await;
+    let response = discovery_response(SessionSource::Claude, "ToolSearch").await;
+    assert_eq!(response.decision, HookDecision::Allow);
+    assert_eq!(response.reason, None);
 }
 
 #[tokio::test]
 async fn grok_catalog_search_survives_a_rule_block() {
-    assert_discovery_allowed(SessionSource::Grok, "search_tool").await;
+    let response = discovery_response(SessionSource::Grok, "search_tool").await;
+    assert_eq!(response.decision, HookDecision::Allow);
+    assert_eq!(response.reason, None);
 }
 
 #[tokio::test]
 async fn gobby_schema_lookup_survives_a_rule_block() {
-    assert_discovery_allowed(SessionSource::Codex, "mcp__gobby__get_tool_schema").await;
+    let response = discovery_response(SessionSource::Codex, "mcp__gobby__get_tool_schema").await;
+    assert_eq!(response.decision, HookDecision::Allow);
+    assert_eq!(response.reason, None);
 }
 
 #[tokio::test]
 async fn gobby_tool_inventory_survives_a_rule_block() {
-    assert_discovery_allowed(SessionSource::Codex, "mcp__gobby__list_tools").await;
+    let response = discovery_response(SessionSource::Codex, "mcp__gobby__list_tools").await;
+    assert_eq!(response.decision, HookDecision::Allow);
+    assert_eq!(response.reason, None);
 }
 
 #[tokio::test]
@@ -104,6 +111,56 @@ async fn ordinary_and_untrusted_tool_identities_keep_the_rule_block() {
                 .reason
                 .as_deref()
                 .is_some_and(|reason| reason.contains(RULE_REASON))
+        );
+    }
+}
+
+#[tokio::test]
+async fn qualified_gobby_discovery_requires_a_bound_tool_identity() {
+    const LIST: &str = "mcp__gobby__list_tools";
+    const SCHEMA: &str = "mcp__gobby__get_tool_schema";
+    let cases = [
+        (
+            SessionSource::Grok,
+            LIST,
+            Some("mcp_gobby_list_tools"),
+            HookDecision::Allow,
+        ),
+        (
+            SessionSource::Grok,
+            LIST,
+            Some("list_tools"),
+            HookDecision::Block,
+        ),
+        (SessionSource::Grok, LIST, Some(SCHEMA), HookDecision::Block),
+        (SessionSource::Grok, LIST, None, HookDecision::Block),
+        (SessionSource::Agy, LIST, Some(SCHEMA), HookDecision::Block),
+        (
+            SessionSource::Codex,
+            "FixtureOrdinaryTool",
+            Some(LIST),
+            HookDecision::Block,
+        ),
+    ];
+    for (source, tool, original, expected) in cases {
+        let mut event = hook(HookEventType::BeforeTool);
+        event.source = source;
+        event.data = object(json!({"tool_name": tool, "tool_input": {}}));
+        if let Some(original) = original {
+            event
+                .metadata
+                .insert("original_tool_name".into(), json!(original));
+        }
+        let mut pass = gated_pass();
+        let result = run_case(&subject(Seams::default()), &event, &Map::new(), &mut pass)
+            .await
+            .expect("evaluate original tool identity fixture");
+
+        assert_eq!(pass.reads.len(), 1, "{source:?}: {tool} from {original:?}");
+        assert_eq!(result.response.context.as_deref(), Some(NOTE));
+        assert_eq!(
+            result.response.decision, expected,
+            "{source:?}: {tool} from {original:?}"
         );
     }
 }
