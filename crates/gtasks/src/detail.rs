@@ -9,13 +9,16 @@ use std::fmt;
 
 use gobby_core::admission::py_strip;
 use gobby_core::postgres_pool::{Transaction, TransactionError};
-use gobby_core::session_ref::{py_int, py_isdigit};
+use gobby_core::session_ref::py_isdigit;
 use serde_json::{Map, Value, json};
 use tokio_postgres::{Client, Error, GenericClient, Row};
 use uuid::Uuid;
 
 use crate::model::{task_projections, timestamp};
 use crate::query::{BLOCKER, projected_state};
+use crate::refs::python_int;
+pub use crate::refs::resolve_mcp_task_reference;
+pub(crate) use crate::refs::{is_scoped_reference, scoped_reference};
 
 /// Why a detail read produced no payload.
 #[derive(Debug)]
@@ -57,151 +60,6 @@ impl From<Error> for ReadError {
     fn from(error: Error) -> Self {
         Self::Database(error)
     }
-}
-
-/// Python `int(text)` for the text after a reference's `#`: surrounding whitespace, an
-/// optional sign and single underscores between digits of any script.
-fn python_int(text: &str) -> Option<i64> {
-    let text = text.trim();
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    if !digits.split('_').all(py_isdigit) {
-        return None;
-    }
-    let magnitude = saturated(&py_int(&digits.replace('_', "")).ok()?);
-    Some(if negative { -magnitude } else { magnitude })
-}
-
-/// The value of [`py_int`]'s decimal text. One beyond `i64` saturates, which no stored
-/// sequence number reaches.
-fn saturated(decimal: &str) -> i64 {
-    decimal.parse().unwrap_or(i64::MAX)
-}
-
-/// `_is_path_format` (`mcp_proxy/tools/tasks/_helpers.py:19-24`).
-fn is_path_format(reference: &str) -> bool {
-    reference.contains('.') && reference.split('.').all(py_isdigit)
-}
-
-/// Whether [`resolve_mcp_task_reference`] resolves `reference` inside a given project. Its
-/// refusals there are Python's `TaskNotFoundError`; every other refusal is a `ValueError`.
-pub(crate) fn is_scoped_reference(reference: &str) -> bool {
-    reference.contains('#') || is_path_format(reference) || py_isdigit(reference)
-}
-
-/// `resolve_task_id_for_mcp` (`mcp_proxy/tools/tasks/_resolution.py:12-55`).
-///
-/// `#N`, `<project>#N`, bare `N` and dotted paths resolve inside `project`. Any other text is looked up
-/// by UUID without project scope, so callers outside confinement can read any task (H1).
-/// The inner error is Python's `str(exc)`.
-pub async fn resolve_mcp_task_reference(
-    client: &Client,
-    reference: &str,
-    project: Option<&str>,
-) -> Result<Result<String, String>, Error> {
-    if let Some(project) = project.filter(|project| !project.is_empty())
-        && is_scoped_reference(reference)
-    {
-        return if py_isdigit(reference) {
-            scoped_reference(client, &format!("#{reference}"), project).await
-        } else {
-            scoped_reference(client, reference, project).await
-        };
-    }
-    // Storage `get_task` without a project (storage/tasks/_read.py:19-51). Its
-    // ValueError answers before the resolver's own "Task with UUID" text.
-    if reference.contains('#') || py_isdigit(reference) {
-        return Ok(Err(format!(
-            "Task {reference} requires project_id for seq_num lookup"
-        )));
-    }
-    let Ok(id) = Uuid::parse_str(reference) else {
-        return Ok(Err(format!("Task {reference} not found")));
-    };
-    let found = client
-        .query_opt("SELECT 1 FROM tasks WHERE id = $1", &[&id])
-        .await?;
-    Ok(match found {
-        Some(_) => Ok(reference.to_owned()),
-        None => Err(format!("Task {reference} not found")),
-    })
-}
-
-/// `resolve_task_reference` for `#N`, `<project>#N` and path forms
-/// (`storage/tasks/_id.py:36-99`). The reference splits at its first `#`; the qualifier before
-/// it is checked against the scoped project's name only once the sequence is valid.
-pub(crate) async fn scoped_reference(
-    client: &Client,
-    reference: &str,
-    project: &str,
-) -> Result<Result<String, String>, Error> {
-    if reference.is_empty() {
-        return Ok(Err("Empty task reference".to_owned()));
-    }
-    let sequence = match reference.split_once('#') {
-        Some((qualifier, rest)) => match python_int(rest) {
-            Some(sequence) => Some((qualifier, sequence)),
-            None => return Ok(Err(format!("Invalid seq_num format: {reference}"))),
-        },
-        // Python does not catch `int()`'s own `ValueError` for a bare number.
-        None if py_isdigit(reference) => match py_int(reference) {
-            Ok(decimal) => Some(("", saturated(&decimal))),
-            Err(error) => return Ok(Err(error.to_string())),
-        },
-        None => None,
-    };
-    if let Some((qualifier, sequence)) = sequence {
-        if sequence <= 0 {
-            return Ok(Err(format!(
-                "Invalid seq_num: {reference} (must be positive)"
-            )));
-        }
-        if !qualifier.is_empty() {
-            let name = client
-                .query_opt(
-                    "SELECT name FROM projects WHERE id = $1::text::uuid",
-                    &[&project],
-                )
-                .await?
-                .map(|row| row.try_get::<_, String>(0))
-                .transpose()?;
-            match name {
-                None => {
-                    return Ok(Err(format!(
-                        "Task reference '{reference}' has no scoped project"
-                    )));
-                }
-                Some(name) if name != qualifier => {
-                    return Ok(Err(format!(
-                        "Task reference '{reference}' does not match scoped project '{name}'"
-                    )));
-                }
-                Some(_) => {}
-            }
-        }
-        let row = client
-            .query_opt(
-                "SELECT id::text FROM tasks WHERE project_id = $1::text::uuid AND seq_num = $2::bigint",
-                &[&project, &sequence],
-            )
-            .await?;
-        return Ok(match row {
-            Some(row) => Ok(row.try_get(0)?),
-            None => Err(format!("Task {reference} not found in project")),
-        });
-    }
-    let row = client
-        .query_opt(
-            "SELECT id::text FROM tasks WHERE project_id = $1::text::uuid AND path_cache = $2",
-            &[&project, &reference],
-        )
-        .await?;
-    Ok(match row {
-        Some(row) => Ok(row.try_get(0)?),
-        None => Err(format!("Task with path '{reference}' not found in project")),
-    })
 }
 
 /// Load `Task.to_dict()` with its projected blocking state (`model::task_projections`).

@@ -365,7 +365,7 @@ pub(crate) async fn replace_declared_in(
 
 /// Python's `set_files`: replace `source`'s rows with `files`, keeping a path another source
 /// holds (or a repeat in `files`) as it is and out of the answer.
-async fn set_source_files_in(
+pub(super) async fn set_source_files_in(
     tx: &Transaction<'_>,
     task_id: &str,
     files: &[String],

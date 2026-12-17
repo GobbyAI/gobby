@@ -11,6 +11,7 @@
 
 mod claim_transfer;
 mod closure;
+mod create;
 mod delegate;
 mod delete;
 mod descriptors;
@@ -335,16 +336,29 @@ pub fn create_candidate_fragment(
     current_machine: Uuid,
     show_result_on_create: bool,
 ) -> Fragment {
-    // The waiting tool until the create lands (order 4315).
-    let _ = (current_machine, show_result_on_create);
     Fragment {
         slot: Slot::TasksCrud,
-        family: Box::new(Reads {
-            server: TASKS_SERVER,
-            description: TASKS_DESCRIPTION,
+        family: Box::new(CreateCandidate {
             pool,
-            build: write::crud,
+            current_machine,
+            show_result_on_create,
         }),
+    }
+}
+
+struct CreateCandidate {
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    show_result_on_create: bool,
+}
+
+impl ToolFamily for CreateCandidate {
+    fn server(&self) -> ToolServer {
+        ToolServer::new(
+            TASKS_SERVER,
+            TASKS_DESCRIPTION,
+            create::tools(&self.pool, self.current_machine, self.show_result_on_create),
+        )
     }
 }
 
