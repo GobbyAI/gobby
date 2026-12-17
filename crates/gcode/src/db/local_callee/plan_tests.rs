@@ -35,18 +35,24 @@ const FIXTURE: &str = "
     ANALYZE code_indexed_file_states;
     ANALYZE code_overlay_pins;";
 
-fn query_plan(sql: &str, params: &[&(dyn ToSql + Sync)]) -> String {
+fn with_fixture<T>(check: impl FnOnce(&mut postgres::Transaction<'_>) -> T) -> T {
     let url = crate::test_env::postgres_test_database_url("overlay callee query plans");
     let mut conn = crate::db::connect_readwrite(&url).expect("connect isolated plan database");
     let mut tx = conn.transaction().expect("start isolated plan transaction");
     tx.batch_execute(FIXTURE)
         .expect("seed temporary callee tables");
-    tx.query(&format!("EXPLAIN (COSTS OFF) {sql}"), params)
-        .expect("explain production callee query")
-        .into_iter()
-        .map(|row| row.get::<_, String>(0))
-        .collect::<Vec<_>>()
-        .join("\n")
+    check(&mut tx)
+}
+
+fn query_plan(sql: &str, params: &[&(dyn ToSql + Sync)]) -> String {
+    with_fixture(|tx| {
+        tx.query(&format!("EXPLAIN (COSTS OFF) {sql}"), params)
+            .expect("explain production callee query")
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
 }
 
 #[test]
@@ -88,7 +94,7 @@ fn prefix_callee_plan_probes_symbols_by_visible_file() {
     let names: Vec<_> = slots.iter().map(|f| format!("callee{}", f % 50)).collect();
     let kinds = ["function", "class", "type"];
     let plan = query_plan(
-        &prefix_callee_query(),
+        prefix_callee_query(),
         &[&1, &3, &slots, &paths, &names, &kinds.as_slice()],
     );
     let symbol_scans: Vec<_> = plan
@@ -104,4 +110,83 @@ fn prefix_callee_plan_probes_symbols_by_visible_file() {
                 && condition.contains("file_path = f")),
         "prefix requests must probe symbols by visible file:\n{plan}"
     );
+}
+
+#[test]
+#[serial_test::serial(serial_db)]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+fn callee_queries_preserve_pinned_and_shadowed_versions() {
+    with_fixture(|tx| {
+        tx.batch_execute(
+            "
+            INSERT INTO code_symbols VALUES
+              (-1, 1, 'pkg_%#/provider.rs', 'pinned', 'target', 'function', NULL),
+              (-2, 1, 'pkg_%#/provider.rs', 'current', 'target', 'function', NULL),
+              (-3, 1, 'pkg_%#/shadow.rs', 'pinned', 'target', 'function', NULL),
+              (-4, 3, 'pkg_%#/shadow.rs', 'inactive', 'target', 'function', NULL),
+              (-5, 1, 'pkg_%#/remote.rs', 'remote', 'target', 'function', NULL),
+              (-6, 1, 'pkg_AX#/neighbor.rs', 'neighbor', 'target', 'function', NULL),
+              (-7, 3, 'pkg_%#/active.rs', 'active', 'target', 'function', NULL);
+            INSERT INTO code_indexed_file_states VALUES
+              (1, 3, 'pkg_%#/shadow.rs', 'tombstone'),
+              (1, 3, 'pkg_%#/active.rs', 'active');
+            INSERT INTO code_overlay_pins VALUES
+              (1, 3, 'pkg_%#/provider.rs', 1, 'pinned'),
+              (1, 3, 'pkg_%#/shadow.rs', 1, 'pinned'),
+              (2, 3, 'pkg_%#/remote.rs', 1, 'remote'),
+              (1, 4, 'pkg_%#/remote.rs', 1, 'remote'),
+              (1, 3, 'pkg_AX#/neighbor.rs', 1, 'neighbor');
+        ",
+        )
+        .expect("seed pinned, shadowed, and active file versions");
+
+        let candidates = |rows: Vec<postgres::Row>| {
+            let mut result: Vec<(i64, i64)> =
+                rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+            result.sort_unstable();
+            result
+        };
+        let exact = tx
+            .query(
+                &exact_callee_query(),
+                &[
+                    &1,
+                    &3,
+                    &[0_i64, 0, 1, 2, 3].as_slice(),
+                    &[
+                        "pkg_%#/provider.rs",
+                        "pkg_%#/provider.rs",
+                        "pkg_%#/shadow.rs",
+                        "pkg_%#/remote.rs",
+                        "pkg_%#/active.rs",
+                    ]
+                    .as_slice(),
+                    &["target"; 5].as_slice(),
+                ],
+            )
+            .expect("query exact candidates");
+        assert_eq!(candidates(exact), [(0, -1), (3, -7)]);
+
+        let prefix = super::like_prefix("pkg_%#");
+        let prefix_rows = tx
+            .query(
+                prefix_callee_query(),
+                &[
+                    &1,
+                    &3,
+                    &[0_i64, 0, 1].as_slice(),
+                    &[prefix.as_str(); 3].as_slice(),
+                    &["target"; 3].as_slice(),
+                    &["function", "class", "type"].as_slice(),
+                ],
+            )
+            .expect("query prefix candidates");
+        assert_eq!(
+            candidates(prefix_rows),
+            [(0, -7), (0, -1), (1, -7), (1, -1)]
+        );
+    });
 }
