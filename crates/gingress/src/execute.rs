@@ -9,7 +9,7 @@
 //! preflight, hold-open and web-chat approval, and delivery receipts) stay on the commit 26
 //! readiness list.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -524,7 +524,68 @@ struct Session {
     /// The abandoned worker still running, if any. While one runs the current holder is
     /// never abandoned, so one session cannot take every worker.
     abandoned: Option<u64>,
-    released: Arc<Notify>,
+    waiters: VecDeque<Arc<Waiter>>,
+}
+
+impl Session {
+    fn is_idle(&self) -> bool {
+        self.holder.is_none() && self.abandoned.is_none() && self.waiters.is_empty()
+    }
+
+    fn wake_next(&mut self, now: Instant) {
+        if self.holder.is_some() {
+            return;
+        }
+        while self
+            .waiters
+            .front()
+            .is_some_and(|head| head.deadline <= now)
+        {
+            self.waiters.pop_front();
+        }
+        if let Some(head) = self.waiters.front() {
+            head.ready.notify_one();
+        }
+    }
+}
+
+struct Waiter {
+    deadline: Instant,
+    ready: Notify,
+}
+
+/// Owns a queue entry even if the request is dropped after notification.
+struct Waiting<'a> {
+    admission: &'a Admission,
+    session: &'a str,
+    waiter: Option<Arc<Waiter>>,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let Some(waiter) = &self.waiter else {
+            return;
+        };
+        let mut sessions = self
+            .admission
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = sessions.by_id.get_mut(self.session) else {
+            return;
+        };
+        let was_head = entry
+            .waiters
+            .front()
+            .is_some_and(|head| Arc::ptr_eq(head, waiter));
+        entry.waiters.retain(|queued| !Arc::ptr_eq(queued, waiter));
+        if was_head {
+            entry.wake_next(Instant::now());
+        }
+        if entry.is_idle() {
+            sessions.by_id.remove(self.session);
+        }
+    }
 }
 
 struct Holder {
@@ -562,25 +623,7 @@ impl AdmissionRelease for AdmissionHandle {
         let Some((admission, session, generation)) = self.0.take() else {
             return;
         };
-        let mut sessions = admission
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(entry) = sessions.by_id.get_mut(&session) else {
-            return;
-        };
-        if !entry
-            .holder
-            .as_ref()
-            .is_some_and(|holder| holder.generation == generation)
-        {
-            return;
-        }
-        entry.holder = None;
-        entry.released.notify_waiters();
-        if entry.abandoned.is_none() && Arc::strong_count(&entry.released) == 1 {
-            sessions.by_id.remove(&session);
-        }
+        admission.release_slot(&session, generation, false);
     }
 }
 
@@ -594,12 +637,19 @@ impl Admission {
         timeout: Duration,
         deadline: Instant,
     ) -> Option<Slot> {
+        let mut waiting = Waiting {
+            admission: self,
+            session,
+            waiter: None,
+        };
         loop {
-            let released = {
-                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                let sessions = &mut *guard;
+            let waiter = {
+                let mut sessions = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 let generation = sessions.next_generation;
                 let now = Instant::now();
+                if now >= deadline {
+                    return None;
+                }
                 let entry = sessions.by_id.entry(session.to_owned()).or_default();
                 if let Some(holder) = &entry.holder
                     && entry.abandoned.is_none()
@@ -609,7 +659,16 @@ impl Admission {
                     entry.abandoned = Some(holder.generation);
                     entry.holder = None;
                 }
-                if entry.holder.is_none() {
+                entry.wake_next(now);
+                let first = match (entry.waiters.front(), &waiting.waiter) {
+                    (None, None) => true,
+                    (Some(head), Some(waiter)) => Arc::ptr_eq(head, waiter),
+                    _ => false,
+                };
+                if entry.holder.is_none() && first {
+                    if waiting.waiter.take().is_some() {
+                        entry.waiters.pop_front();
+                    }
                     entry.holder = Some(Holder {
                         generation,
                         abandon_at: now + timeout * ABANDON_TIMEOUTS,
@@ -621,43 +680,49 @@ impl Admission {
                         generation,
                     });
                 }
-                let mut released = Box::pin(Arc::clone(&entry.released).notified_owned());
-                released.as_mut().enable();
-                released
+                Arc::clone(waiting.waiter.get_or_insert_with(|| {
+                    let waiter = Arc::new(Waiter {
+                        deadline,
+                        ready: Notify::new(),
+                    });
+                    entry.waiters.push_back(Arc::clone(&waiter));
+                    waiter
+                }))
             };
-            if tokio::time::timeout_at(deadline, released).await.is_err() {
+            if tokio::time::timeout_at(deadline, waiter.ready.notified())
+                .await
+                .is_err()
+            {
                 return None;
             }
+        }
+    }
+
+    fn release_slot(&self, session: &str, generation: u64, worker_exited: bool) {
+        let mut sessions = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = sessions.by_id.get_mut(session) else {
+            return;
+        };
+        if entry
+            .holder
+            .as_ref()
+            .is_some_and(|holder| holder.generation == generation)
+        {
+            entry.holder = None;
+            entry.wake_next(Instant::now());
+        } else if worker_exited && entry.abandoned == Some(generation) {
+            entry.abandoned = None;
+        }
+        if entry.is_idle() {
+            sessions.by_id.remove(session);
         }
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut sessions = self
-            .admission
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(entry) = sessions.by_id.get_mut(&self.session) else {
-            return;
-        };
-        if entry
-            .holder
-            .as_ref()
-            .is_some_and(|holder| holder.generation == self.generation)
-        {
-            entry.holder = None;
-            entry.released.notify_waiters();
-        } else if entry.abandoned == Some(self.generation) {
-            entry.abandoned = None;
-        }
-        if entry.holder.is_none()
-            && entry.abandoned.is_none()
-            && Arc::strong_count(&entry.released) == 1
-        {
-            sessions.by_id.remove(&self.session);
-        }
+        self.admission
+            .release_slot(&self.session, self.generation, true);
     }
 }
 

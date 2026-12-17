@@ -5,7 +5,7 @@
 //! Every guard call runs on a worker thread under a 15 s watchdog, and every child process is
 //! killed and reaped on drop, so a regression to a blocking open or lock fails instead of hanging.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
@@ -20,12 +20,12 @@ use gobby_core::durable_file::{durable_replace, exclusive_file_lock};
 use gobby_core::project_metadata::{
     MAX_LOCK_WAIT, Metadata, MetadataGuard, MetadataRefusal, lock, read,
 };
+use gobby_test_support::full_daemon::checkout_python;
 use serde_json::{Value, json};
 
 const WATCHDOG: Duration = Duration::from_secs(15);
 const CHILD_WAIT: Duration = Duration::from_secs(10);
-/// The publisher child imports `gobby.utils.project_init` through `uv run`, which took 9-11 s
-/// cold on the gate host; it still reports well inside its own 30 s self-exit.
+/// The publisher must reach its pause before its own 30 s self-exit.
 const PUBLISHER_START_WAIT: Duration = Duration::from_secs(25);
 const HOLDER_ENV: &str = "GOBBY_TEST_METADATA_HOLDER";
 const PROBE_ENV: &str = "GOBBY_TEST_METADATA_PROBE";
@@ -153,6 +153,50 @@ fn marker_temps(project: &Project) -> Vec<String> {
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn primary_checkout_python(repo: &Path) -> Option<PathBuf> {
+    let worktrees = Command::new("git")
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .current_dir(repo)
+        .output()
+        .ok()?;
+    if !worktrees.status.success() {
+        return None;
+    }
+    let path = worktrees
+        .stdout
+        .split(|byte| *byte == 0)
+        .next()?
+        .strip_prefix(b"worktree ")?;
+    Some(checkout_python(Path::new(OsStr::from_bytes(path))))
+}
+
+fn publisher_python(repo: &Path) -> Command {
+    let command = |python: &Path| {
+        let mut command = Command::new(python);
+        command
+            .arg("-B")
+            .current_dir(repo)
+            .env("PYTHONPATH", repo.join("src"));
+        command
+    };
+    let candidates = std::iter::once(checkout_python(repo))
+        .chain(primary_checkout_python(repo))
+        .chain([PathBuf::from("python3")]);
+    for python in candidates {
+        let probe = command(&python)
+            .args(["-c", "from gobby.utils import project_init"])
+            .output();
+        if probe.is_ok_and(|output| output.status.success()) {
+            return command(&python);
+        }
+    }
+    panic!(
+        "No existing Python interpreter can import gobby.utils.project_init. \
+         Run `uv sync --frozen` in this checkout or the primary worktree, \
+         or activate a Python environment with Gobby's dependencies."
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1022,11 +1066,8 @@ fn repeat_reads_sweep_independently() {
 #[test]
 fn python_publish_tolerates_the_sweep() {
     let project = Project::new();
-    let mut command = Command::new("uv");
-    command
-        .args(["run", "--no-sync", "python", "-c", PYTHON_PUBLISHER])
-        .arg(&project.root)
-        .current_dir(repo_root());
+    let mut command = publisher_python(&repo_root());
+    command.args(["-c", PYTHON_PUBLISHER]).arg(&project.root);
     let mut publisher = ChildProcess::spawn(command);
     publisher.wait_for_within("linked", PUBLISHER_START_WAIT);
     assert_eq!(

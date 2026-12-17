@@ -3,25 +3,30 @@
 //!
 //! Dormant: the Sessions family keeps its unbound ports until activation.
 //!
-//! Tracked termination shares bind's exclusion boundary, the terminals row lock. Under
-//! it expiry checks the holder and the host's identity of the slot on one control
-//! connection, then commits an `orphaned` fence that every bind refuses. Only after that
+//! Tracked termination shares bind's exclusion boundary, the terminals row lock. Before
+//! taking it, expiry refuses another machine's row and opens one control connection to
+//! the host. Under it expiry rechecks the row's machine and holder, reads the host's
+//! identity of the slot on that connection, then commits an `orphaned` fence that every
+//! bind refuses. Only after that
 //! commit is the kill sent, on the same connection. A kill the host proves, by its
 //! `killed` field and a fresh, well-formed inventory in which no entry claims the slot
 //! or the terminal, settles the fenced row
 //! `exited`; any other outcome leaves the fence for the host health reconciliation.
 //! Python's `terminal_event` broadcast does not follow this settle (an activation item).
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::ports::{TerminalBinding, recorded_cli_runs, terminate_untracked};
 use gobby_sessions::terminal_kill::ExpiryTerminal;
 use gobby_terminals::control::{ControlClient, ControlError, Inventory};
+use gobby_terminals::host::{HostOptions, open_control};
 use gobby_terminals::repository::{self, RepositoryError, State, Terminal, session_binding};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -39,6 +44,8 @@ const KILL_DEADLINE: Duration = Duration::from_secs(10);
 /// The gterm host as expiry reaches it: each tracked kill opens one authenticated
 /// control connection, so the identity read and the kill reach the same host epoch.
 pub trait ExpiryHost: Send + Sync {
+    /// The machine this host runs on: expiry refuses another machine's row unopened.
+    fn machine(&self) -> Uuid;
     fn open(&self) -> BoxFut<'_, Result<Box<dyn ExpiryControl>, ControlError>>;
 }
 
@@ -73,7 +80,38 @@ where
     }
 }
 
+/// The production host: the gterm host `home`'s stored configuration names, dialed and
+/// authenticated for each tracked kill and never spawned.
+struct HostExpiry {
+    pool: Arc<Pool>,
+    home: PathBuf,
+    machine: Uuid,
+}
+
+impl ExpiryHost for HostExpiry {
+    fn machine(&self) -> Uuid {
+        self.machine
+    }
+
+    fn open(&self) -> BoxFut<'_, Result<Box<dyn ExpiryControl>, ControlError>> {
+        // A refusal names its kind only, never a configured value or path.
+        let refused = |kind: &'static str| ControlError::Io(std::io::Error::other(kind));
+        Box::pin(async move {
+            let Ok(Some(options)) =
+                HostOptions::from_pool(&self.pool, &self.home, self.machine.to_string()).await
+            else {
+                return Err(refused("terminal host is not configured"));
+            };
+            let (client, _host) = open_control(&options)
+                .await
+                .map_err(|_| refused("terminal host connection failed"))?;
+            Ok(Box::new(client) as Box<dyn ExpiryControl>)
+        })
+    }
+}
+
 /// The process a live row records, as the host must still list it.
+#[derive(PartialEq)]
 struct SlotIdentity {
     epoch: String,
     slot: String,
@@ -202,18 +240,33 @@ async fn terminate_fenced(
     session_id: Uuid,
     terminal_id: Uuid,
 ) -> Result<bool, DomainError> {
-    let mut connection = None;
+    // Another machine's row, or a slot the session does not hold, is refused unopened.
+    let seen = pool
+        .transaction(None, async |tx| -> Result<_, RepositoryError> {
+            repository::get(tx, terminal_id).await
+        })
+        .await
+        .map_err(DomainError::internal)?;
+    let Some(identity) = seen
+        .filter(|row| row.machine_id == host.machine())
+        .and_then(|row| SlotIdentity::of(&row, session_id))
+    else {
+        return Ok(false);
+    };
+    // The host opens before the row lock, so its handshake never holds a bind waiting.
+    let Ok(Ok(mut control)) = timeout(HOST_REPLY_DEADLINE, host.open()).await else {
+        return Ok(false);
+    };
     let fenced = pool
         .transaction(None, async |tx| -> Result<_, RepositoryError> {
             let Some(row) = repository::get_for_update(tx, terminal_id).await? else {
                 return Ok(None);
             };
-            let Some(identity) = SlotIdentity::of(&row, session_id) else {
+            if row.machine_id != host.machine()
+                || SlotIdentity::of(&row, session_id).as_ref() != Some(&identity)
+            {
                 return Ok(None);
-            };
-            let Ok(Ok(mut control)) = timeout(HOST_REPLY_DEADLINE, host.open()).await else {
-                return Ok(None);
-            };
+            }
             let Ok(Ok(inventory)) = timeout(HOST_REPLY_DEADLINE, control.list()).await else {
                 return Ok(None);
             };
@@ -222,13 +275,12 @@ async fn terminate_fenced(
             {
                 return Ok(None);
             }
-            connection = Some(control);
-            Ok(Some((row, identity)))
+            Ok(Some(row))
         })
         .await
         .map_err(DomainError::internal)?;
     // No kill byte is sent unless the fence committed.
-    let (Some((row, identity)), Some(mut control)) = (fenced, connection) else {
+    let Some(row) = fenced else {
         return Ok(false);
     };
     let killed = timeout(
@@ -273,6 +325,23 @@ impl SessionTerminals {
             pool,
             host: Some(host),
         }
+    }
+
+    /// Tracked termination through the gterm host `home` configures, on the machine its
+    /// `machine_id` names. A missing or non-UUID machine id binds no host.
+    pub fn for_home(pool: Arc<Pool>, home: &Path) -> Self {
+        let machine = read_machine_id_from_home(home)
+            .ok()
+            .and_then(|machine| Uuid::parse_str(&machine).ok());
+        let Some(machine) = machine else {
+            return Self::new(pool);
+        };
+        let host = HostExpiry {
+            pool: Arc::clone(&pool),
+            home: home.to_owned(),
+            machine,
+        };
+        Self::with_host(pool, Arc::new(host))
     }
 }
 

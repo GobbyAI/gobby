@@ -15,6 +15,8 @@ workspace = true
 chrono = "0.4"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool"] }
 regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = { package = "yaml_serde", version = "0.10.4" }
 sha2 = "0.11"
 thiserror = "2"
 tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4"] }

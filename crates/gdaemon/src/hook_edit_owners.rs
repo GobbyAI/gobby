@@ -1,0 +1,571 @@
+//! Dormant owners for admitted hook edits.
+
+use std::collections::{BTreeSet, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail, ensure};
+use gobby_core::git_child::GitExit;
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres_pool::{LockTarget, Pool, Transaction};
+use gobby_core::session_variables::{SessionVariableMutation, SessionVariableTransfer, mutate_in};
+use gobby_sessions::variables::full_layered_variables;
+use gobby_workflows::engine::FactReads;
+use gobby_workflows::engine::observers::Read;
+use gobby_workflows::event::HookEvent;
+use gobby_workflows::normalize::is_shell_tool;
+use gobby_workflows::seams::{CheckoutReads, LocalCheckout, NodeCheckoutBackend};
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::hook_fact_reads::HookFactReads;
+use ledger::{CALLS, EDIT_KEYS};
+
+mod ledger;
+
+const SEQUENCER_REFUSAL: &str = "Sequencer recovery outside the seat's own checkout is blocked.";
+const GIT_BUDGET: Duration = Duration::from_secs(3);
+
+/// The identity and checkout epoch fixed by ingress admission.
+#[derive(Clone, Copy)]
+pub struct HookEditScope {
+    pub session: Uuid,
+    pub project: Uuid,
+    pub machine: Uuid,
+    pub epoch: EpochScope,
+    pub deadline: Instant,
+}
+
+#[derive(Debug)]
+pub enum EditReservationError {
+    Refused(String),
+    Host(anyhow::Error),
+}
+
+impl fmt::Display for EditReservationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(reason) => formatter.write_str(reason),
+            Self::Host(error) => fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for EditReservationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Refused(_) => None,
+            Self::Host(error) => Some(error.as_ref()),
+        }
+    }
+}
+
+impl From<anyhow::Error> for EditReservationError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Host(error)
+    }
+}
+
+type IndexNotification<'a> = &'a (dyn Fn(Uuid, &str, &str) + Sync);
+
+/// Owner API for a future hook composer.
+pub struct HookEditOwner<'a, B> {
+    pool: Arc<Pool>,
+    open_node: Arc<dyn Fn() -> B + Send + Sync>,
+    notify_index: Option<IndexNotification<'a>>,
+}
+
+impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
+    pub fn new(
+        pool: Arc<Pool>,
+        open_node: impl Fn() -> B + Send + Sync + 'static,
+        notify_index: Option<IndexNotification<'a>>,
+    ) -> Self {
+        Self {
+            pool,
+            open_node: Arc::new(open_node),
+            notify_index,
+        }
+    }
+
+    pub async fn reserve_edit_path(
+        &self,
+        scope: HookEditScope,
+        event: &HookEvent,
+    ) -> Result<(), EditReservationError> {
+        let workspace = self
+            .pool
+            .read_snapshot(async |tx| admitted_workspace(tx, scope, event, false).await)
+            .await?;
+        let reads = self.reads(scope);
+        if let Some(sequencer) = event
+            .data
+            .get("canonical_git_sequencer_scope_paths")
+            .and_then(Value::as_array)
+        {
+            let edits = ledger::canonical_paths(event);
+            let cwd = event
+                .cwd
+                .as_deref()
+                .filter(|cwd| Path::new(cwd).is_absolute());
+            let own = workspace.as_deref().or(cwd).ok_or_else(sequencer_refusal)?;
+            let own_root = match reads.checkout_root(own).await {
+                Read::Available(root) => root,
+                Read::Missing => own.to_owned(),
+                _ => return Err(sequencer_refusal()),
+            };
+            for path in sequencer {
+                if edits.is_some_and(|edits| edits.contains(path)) {
+                    continue;
+                }
+                let raw = path.as_str().ok_or_else(sequencer_refusal)?;
+                let Some((root, _)) = resolve_target(&reads, scope, raw, cwd).await else {
+                    return Err(sequencer_refusal());
+                };
+                if root != own_root {
+                    return Err(sequencer_refusal());
+                }
+            }
+        }
+        let canonical = ledger::canonical_edit(event);
+        let tool = ledger::tool_name(event);
+        if !ledger::is_named_edit(tool) && !canonical {
+            return Ok(());
+        }
+        let id = ledger::execution_id(event).filter(|_| !tool.eq_ignore_ascii_case("Bash"));
+        let paths = self.targets(&reads, scope, event, true).await;
+        let legacy_targets =
+            if id.is_some() && !canonical && ledger::canonical_paths(event).is_some() {
+                Some(self.targets(&reads, scope, event, false).await)
+            } else {
+                None
+            };
+        let reservation_targets = legacy_targets.as_ref().unwrap_or(&paths);
+        if paths.is_empty() && reservation_targets.is_empty() {
+            return Ok(());
+        }
+        let now = ledger::epoch(OffsetDateTime::now_utc());
+        let lock = EditCallsLock(scope);
+        let refusal = self
+            .pool
+            .transaction(Some(&lock), async |tx| -> anyhow::Result<_> {
+                let members = lock_call_members(tx, scope).await?;
+                admitted_workspace(tx, scope, event, true).await?;
+                let variables = full_layered_variables(tx, scope.session).await?;
+                let event_time = ledger::epoch(event.timestamp);
+                for (root, files) in &paths {
+                    let task = ledger::checkout_task(&variables, root, event_time);
+                    if let Some(reason) = ledger::conflicts(&variables, task, root, files) {
+                        return Ok(Some(reason));
+                    }
+                }
+                let Some(id) = id else { return Ok(None) };
+                let roots = registered_roots(tx, scope, reservation_targets).await?;
+                if !roots.is_empty() {
+                    let overlaps = mark_other_calls(tx, scope, &members, &roots, now).await?;
+                    mutate_in(tx, scope.session, &[CALLS], false, |variables| {
+                        ledger::register_calls(variables, id, &roots, &overlaps, now);
+                        ((), true)
+                    })
+                    .await?;
+                }
+                Ok(None)
+            })
+            .await?;
+        if let Some(reason) = refusal {
+            return Err(EditReservationError::Refused(reason));
+        }
+        Ok(())
+    }
+
+    pub async fn release_edit_path(
+        &self,
+        scope: HookEditScope,
+        event: &HookEvent,
+    ) -> anyhow::Result<()> {
+        self.release_worktree_edit_calls(scope, event).await
+    }
+
+    pub async fn release_worktree_edit_calls(
+        &self,
+        scope: HookEditScope,
+        event: &HookEvent,
+    ) -> anyhow::Result<()> {
+        let Some(id) = ledger::execution_id(event) else {
+            return Ok(());
+        };
+        let lock = EditCallsLock(scope);
+        self.pool
+            .transaction(Some(&lock), async |tx| {
+                let members = lock_call_members(tx, scope).await?;
+                admitted_workspace(tx, scope, event, true).await?;
+                let variables = full_layered_variables(tx, scope.session).await?;
+                let roots = ledger::release_roots(&variables, id);
+                if !roots.is_empty() {
+                    mark_other_calls(
+                        tx,
+                        scope,
+                        &members,
+                        &roots,
+                        ledger::epoch(OffsetDateTime::now_utc()),
+                    )
+                    .await?;
+                    mutate_in(tx, scope.session, &[CALLS], false, |variables| {
+                        ((), ledger::remove_calls(variables, id, &roots))
+                    })
+                    .await?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn record_file_mutation(
+        &self,
+        scope: HookEditScope,
+        event: &HookEvent,
+        is_canonical_edit: bool,
+    ) -> anyhow::Result<()> {
+        if event.metadata.get("is_failure") == Some(&json!(true))
+            || event.data.get("_verification_pending") == Some(&json!(true))
+        {
+            return Ok(());
+        }
+        self.pool
+            .read_snapshot(async |tx| admitted_workspace(tx, scope, event, false).await)
+            .await?;
+        let reads = self.reads(scope);
+        let targets = self.targets(&reads, scope, event, is_canonical_edit).await;
+        if targets.is_empty() {
+            if event.data.get("canonical_structured_mutation") == Some(&json!(true))
+                && ledger::edit_paths(event, is_canonical_edit).is_empty()
+            {
+                tracing::warn!(session_id = %scope.session, "successful structured mutation had no attributable paths");
+            }
+            return Ok(());
+        }
+        let structured = !is_shell_tool(ledger::tool_name(event));
+        let edited_at = ledger::epoch(event.timestamp);
+        let lock = SessionVariableMutation {
+            session_id: scope.session,
+        };
+        self.pool.transaction(Some(&lock), async |tx| -> anyhow::Result<()> {
+            admitted_workspace(tx, scope, event, true).await?;
+            let variables = full_layered_variables(tx, scope.session).await?;
+            let started = ledger::tool_start(&variables, event);
+            if started.is_none() {
+                tracing::warn!(session_id = %scope.session, "edit has no proven tool-start task binding");
+            }
+            let mut edits = Vec::new();
+            for (root, named) in &targets {
+                let mut paths = named.clone();
+                if !structured {
+                    let overlap = ledger::overlap_paths(&variables, root).collect::<HashSet<_>>();
+                    paths.retain(|path| !overlap.contains(path.as_str()));
+                }
+                let task = match started.and_then(|time| ledger::checkout_task(&variables, root, time)) {
+                    Some(task) if claim_is_current(tx, scope, task).await? => Some(task),
+                    _ => None,
+                };
+                if let Some(task) = task {
+                    let mut eligible = Vec::new();
+                    for path in paths {
+                        if ledger::already_attributed(&variables, task, root, &path)
+                            || !committed_after(&reads, root, &path, edited_at).await
+                        {
+                            eligible.push(path);
+                        }
+                    }
+                    paths = eligible;
+                    if let Some(reason) = ledger::conflicts(&variables, Some(task), root, &paths) {
+                        bail!("{reason}");
+                    }
+                }
+                // Read the content while the same session-variable lock used for persistence is held.
+                let requested = paths.iter().cloned().collect();
+                let digests = reads.file_fingerprints(root, &requested).await.into_iter().filter_map(|(path, digest)| {
+                    match digest {
+                        Read::Available(digest) => Some((path, json!(digest))),
+                        Read::Missing => Some((path, Value::Null)),
+                        _ => None,
+                    }
+                }).collect::<Map<_, _>>();
+                edits.push((root, named, task, paths, digests));
+            }
+            let now = ledger::epoch(OffsetDateTime::now_utc());
+            mutate_in(tx, scope.session, EDIT_KEYS, false, |variables| {
+                let original = variables.clone();
+                for (root, named, task, paths, digests) in &edits {
+                    if structured {
+                        ledger::clear_overlaps(variables, root, named);
+                    }
+                    if !paths.is_empty() {
+                        ledger::record_paths(variables, *task, root, paths, digests, edited_at, now);
+                    }
+                }
+                ((), *variables != original)
+            }).await?;
+            tx.execute(
+                "UPDATE sessions SET had_edits = true WHERE id = $1 AND had_edits IS DISTINCT FROM true
+                 AND EXISTS (SELECT 1 FROM tasks WHERE claimed_by_session_id = $1
+                             AND project_id = $2 AND closed_at IS NULL)",
+                &[&scope.session, &scope.project],
+            ).await?;
+            Ok(())
+        }).await?;
+        // The paths came from this checkout epoch. Publish only after the locked
+        // admission check and ledger transaction have both succeeded.
+        if matches!(scope.epoch, EpochScope::Local)
+            && let Some(notify) = self.notify_index
+        {
+            let mut seen = HashSet::new();
+            for (root, paths) in &targets {
+                for path in paths {
+                    if seen.insert(path) {
+                        notify(scope.project, root, path);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reads(&self, scope: HookEditScope) -> HookFactReads<B> {
+        let open_node = Arc::clone(&self.open_node);
+        HookFactReads::new(
+            Arc::clone(&self.pool),
+            scope.epoch,
+            scope.project,
+            scope.session,
+            matches!(scope.epoch, EpochScope::Local).then_some(scope.machine),
+            scope.deadline,
+            move || open_node(),
+        )
+    }
+
+    async fn effective_cwd(&self, scope: HookEditScope, event: &HookEvent) -> Option<PathBuf> {
+        let base = event.cwd.as_deref();
+        let override_path = ledger::cwd_override(event);
+        if !base
+            .into_iter()
+            .chain(override_path)
+            .any(|cwd| cwd.starts_with('~'))
+        {
+            return ledger::effective_cwd(base, override_path, |_| None);
+        }
+        let base = base.map(str::to_owned);
+        let override_path = override_path.map(str::to_owned);
+        let open_node = Arc::clone(&self.open_node);
+        let deadline = scope.deadline;
+        let work = tokio::task::spawn_blocking(move || {
+            if deadline <= Instant::now() {
+                return None;
+            }
+            let local = LocalCheckout::default();
+            let mut node = open_node();
+            let origin = base.as_deref().filter(|cwd| Path::new(cwd).is_absolute());
+            if matches!(scope.epoch, EpochScope::Remote(_)) && origin.is_none() {
+                return None;
+            }
+            let mut checkout =
+                CheckoutReads::new(scope.epoch, origin.unwrap_or_default(), &local, &mut node);
+            ledger::effective_cwd(base.as_deref(), override_path.as_deref(), |raw| {
+                checkout.resolve_tool_path(raw, None).ok().flatten()
+            })
+        });
+        tokio::time::timeout_at(deadline.into(), work)
+            .await
+            .ok()?
+            .ok()?
+    }
+
+    async fn targets(
+        &self,
+        reads: &HookFactReads<B>,
+        scope: HookEditScope,
+        event: &HookEvent,
+        canonical: bool,
+    ) -> Vec<(String, Vec<String>)> {
+        let cwd = self.effective_cwd(scope, event).await;
+        let mut targets: Vec<(String, Vec<String>)> = Vec::new();
+        for raw in ledger::edit_paths(event, canonical) {
+            if let Some((root, path)) =
+                resolve_target(reads, scope, raw, cwd.as_deref().and_then(Path::to_str)).await
+            {
+                if let Some((_, paths)) = targets.iter_mut().find(|(checkout, _)| *checkout == root)
+                {
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                } else {
+                    targets.push((root, vec![path]));
+                }
+            }
+        }
+        targets
+    }
+}
+
+struct EditCallsLock(HookEditScope);
+
+impl LockTarget for EditCallsLock {
+    fn priority(&self) -> i32 {
+        940
+    }
+
+    fn keys(&self) -> Vec<String> {
+        vec![format!(
+            "hook_edit_calls:{}:{}",
+            self.0.project, self.0.machine
+        )]
+    }
+}
+
+fn sequencer_refusal() -> EditReservationError {
+    EditReservationError::Refused(SEQUENCER_REFUSAL.into())
+}
+
+async fn admitted_workspace(
+    tx: &Transaction<'_>,
+    scope: HookEditScope,
+    event: &HookEvent,
+    lock: bool,
+) -> anyhow::Result<Option<String>> {
+    ensure!(
+        !scope.session.is_nil() && !scope.project.is_nil() && !scope.machine.is_nil(),
+        "edit admission is incomplete"
+    );
+    ensure!(
+        !matches!(scope.epoch, EpochScope::Remote(machine) if machine != scope.machine),
+        "edit admission machine disagrees with checkout epoch"
+    );
+    let query = if lock {
+        "SELECT workspace_path FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3 AND source = $4 FOR UPDATE"
+    } else {
+        "SELECT workspace_path FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3 AND source = $4"
+    };
+    let row = tx
+        .query_opt(
+            query,
+            &[
+                &scope.session,
+                &scope.project,
+                &scope.machine,
+                &event.source.as_str(),
+            ],
+        )
+        .await?
+        .context("edit session does not match admission")?;
+    Ok(row.try_get(0)?)
+}
+
+async fn resolve_target(
+    reads: &dyn FactReads,
+    scope: HookEditScope,
+    raw: &str,
+    cwd: Option<&str>,
+) -> Option<(String, String)> {
+    reads
+        .resolve_edit_target(raw, cwd, &scope.project.to_string())
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn lock_call_members(
+    tx: &Transaction<'_>,
+    scope: HookEditScope,
+) -> anyhow::Result<Vec<Uuid>> {
+    let rows = tx
+        .query(
+            "SELECT s.id FROM sessions s JOIN session_variables v ON v.session_id = s.id
+         WHERE s.project_id = $1 AND s.machine_id = $2 AND v.variables ? 'worktree_shell_calls'",
+            &[&scope.project, &scope.machine],
+        )
+        .await?;
+    let members =
+        SessionVariableTransfer::new(rows.iter().map(|row| row.get(0)).chain([scope.session]));
+    tx.acquire_lock(&members).await?;
+    Ok(members.session_ids().to_vec())
+}
+
+async fn mark_other_calls(
+    tx: &Transaction<'_>,
+    scope: HookEditScope,
+    members: &[Uuid],
+    roots: &BTreeSet<String>,
+    now: f64,
+) -> anyhow::Result<BTreeSet<String>> {
+    let mut overlaps = BTreeSet::new();
+    for &session in members.iter().filter(|&&session| session != scope.session) {
+        let scoped = tx.query_opt(
+            "SELECT id FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3 FOR UPDATE",
+            &[&session, &scope.project, &scope.machine],
+        ).await?.is_some();
+        if scoped {
+            overlaps.extend(
+                mutate_in(tx, session, &[CALLS], false, |variables| {
+                    ledger::mark_overlaps(variables, roots, now)
+                })
+                .await?,
+            );
+        }
+    }
+    Ok(overlaps)
+}
+
+async fn registered_roots(
+    tx: &Transaction<'_>,
+    scope: HookEditScope,
+    targets: &[(String, Vec<String>)],
+) -> anyhow::Result<BTreeSet<String>> {
+    let roots: Vec<_> = targets.iter().map(|(root, _)| root.as_str()).collect();
+    let rows = tx.query(
+        "SELECT worktree_path AS root FROM worktrees
+         WHERE project_id = $1 AND machine_id = $2 AND worktree_path = ANY($3) AND status <> 'deleting'
+         UNION
+         SELECT clone_path AS root FROM clones
+         WHERE project_id = $1 AND machine_id = $2 AND clone_path = ANY($3) AND status <> 'cleanup'",
+        &[&scope.project, &scope.machine, &roots],
+    ).await?;
+    Ok(rows.into_iter().map(|row| row.get("root")).collect())
+}
+
+async fn claim_is_current(
+    tx: &Transaction<'_>,
+    scope: HookEditScope,
+    task: &str,
+) -> anyhow::Result<bool> {
+    let Ok(task) = Uuid::parse_str(task) else {
+        return Ok(false);
+    };
+    Ok(tx.query_opt(
+        "SELECT id FROM tasks WHERE id = $1 AND project_id = $2 AND claimed_by_session_id = $3 AND closed_at IS NULL",
+        &[&task, &scope.project, &scope.session],
+    ).await?.is_some())
+}
+
+async fn committed_after(reads: &dyn FactReads, root: &str, path: &str, event_time: f64) -> bool {
+    let args = [
+        "--literal-pathspecs",
+        "log",
+        "-1",
+        "--format=%ct",
+        "--",
+        path,
+    ];
+    let Ok(result) = reads.git(root, &args, GIT_BUDGET).await else {
+        return false;
+    };
+    result.status == GitExit::Code(0)
+        && std::str::from_utf8(&result.stdout)
+            .ok()
+            .and_then(|timestamp| timestamp.trim().parse::<f64>().ok())
+            .is_some_and(|timestamp| timestamp > event_time)
+}
+
+#[cfg(test)]
+mod tests;

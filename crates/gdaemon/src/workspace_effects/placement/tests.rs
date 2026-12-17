@@ -17,6 +17,9 @@ use super::*;
 
 #[path = "tests/coexistence.rs"]
 mod coexistence;
+#[cfg(unix)]
+#[path = "tests/startup_restore.rs"]
+mod startup_restore;
 
 const USER: Uuid = Uuid::from_u128(1);
 const MACHINE: Uuid = Uuid::from_u128(2);

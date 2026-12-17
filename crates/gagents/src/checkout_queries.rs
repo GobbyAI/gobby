@@ -1,7 +1,7 @@
 //! Shared queries for the dormant checkout read handlers.
 
 mod detail;
-pub(crate) use detail::qualified;
+pub(crate) use detail::{ROW as WORKTREE_ROW, qualified};
 
 use std::{
     path::{Path, PathBuf},
@@ -325,7 +325,7 @@ fn machine_refused(code: &str) -> DomainError {
         .with_detail(json!({"error_code":code,"stage":"none"}))
 }
 
-fn pluck(row: &Value, keys: &[&str]) -> Value {
+pub(crate) fn pluck(row: &Value, keys: &[&str]) -> Value {
     Value::Object(
         keys.iter()
             .map(|&key| (key.to_owned(), row[key].clone()))

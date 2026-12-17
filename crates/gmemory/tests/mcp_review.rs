@@ -2,13 +2,27 @@
 
 use super::{PROJECT, context, database, execute, pool};
 use gobby_core::{bootstrap::RouteBackend, route_family::RouteFamily};
-use gobby_memory::{MEMORY, MemoryFamily};
+use gobby_memory::{MEMORY, MemoryFamily, mcp::review_tools::list_check_keys_descriptor};
 use serde_json::{Value, json};
 
 const SUCCESS: &str =
     include_str!("../../../tests/contracts/v3/memory_mcp_list_check_keys_ok.json");
 const INVALID_DOMAIN: &str =
     include_str!("../../../tests/contracts/v3/memory_mcp_list_check_keys_invalid_domain.json");
+const DESCRIPTOR: &str =
+    include_str!("../../../tests/contracts/v3/memory_mcp_schema_list_check_keys.json");
+const FAULT_SEED: &str =
+    include_str!("../../../tests/contracts/v3/seeds/memory_mcp_list_check_keys_internal_error.sql");
+
+#[test]
+fn list_check_keys_descriptor_matches_python() {
+    let recording: Value = serde_json::from_str(DESCRIPTOR).expect("recorded schema");
+    let expected = &recording["response"]["result"]["structuredContent"]["tool"];
+    let descriptor = list_check_keys_descriptor();
+    assert_eq!(descriptor.name, expected["name"]);
+    assert_eq!(descriptor.description, expected["description"]);
+    assert_eq!(descriptor.input_schema, expected["inputSchema"]);
+}
 
 #[tokio::test]
 async fn list_check_keys_matches_python() {
@@ -74,14 +88,49 @@ async fn list_check_keys_matches_python() {
 
     let args = json!({
         "lesson_domain": "code",
-        "lesson_type": "Synthetic",
-        "category": "Some Category"
+        "lesson_type": "Synthetic\0",
+        "category": "Some\0Category"
     });
     observations.push((
         family
             .read_tool_fixture("list_check_keys", Some(PROJECT), args.clone())
             .await,
         Some(json!({"success": true, "count": 2, "check_keys": ["alpha", "zeta"]})),
+    ));
+
+    const FAULT_PROJECT: &str = "87caa952-ebbc-5c65-bc79-c04c309479aa";
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES ('{FAULT_PROJECT}', 'Recorded fault fixture');
+             {FAULT_SEED}
+             INSERT INTO memories (id, project_id, memory_type, content, tags) VALUES
+                (md5('bounded-check-key')::uuid, '{PROJECT}', 'pattern', 'Bounded class fixture',
+                 jsonb_build_array('review-lesson', 'confirmed', 'lesson-domain:plan',
+                    'lesson-type:' || repeat('a', 27) || '-4280317440f1',
+                    'check-key:bounded', 'check-key:ignored-second-tag'));"
+        ),
+    )
+    .await;
+    observations.push((
+        family
+            .read_tool_fixture(
+                "list_check_keys",
+                Some(PROJECT),
+                json!({"lesson_domain": "plan", "lesson_type": format!("{}\0", "A".repeat(41))}),
+            )
+            .await,
+        Some(json!({"success": true, "count": 1, "check_keys": ["bounded"]})),
+    ));
+    observations.push((
+        family
+            .read_tool_fixture(
+                "list_check_keys",
+                Some(FAULT_PROJECT),
+                json!({"lesson_domain": "code", "lesson_type": "synthetic"}),
+            )
+            .await,
+        Some(json!({"success": false, "error": "Internal server error"})),
     ));
 
     execute(

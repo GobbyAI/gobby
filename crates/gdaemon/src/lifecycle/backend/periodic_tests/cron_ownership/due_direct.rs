@@ -17,17 +17,70 @@ use crate::lifecycle::worker_handshake::RunnerMode;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::ActivationEntry;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::recovery_step::RecoverySlot;
 use gobby_core::route_family::RouteFamily;
+use gobby_cron::executor::ActionResult;
 use gobby_cron::family::CRON;
-use gobby_cron::scheduler::SchedulerConfig;
+use gobby_cron::model::RunStatus;
+use gobby_cron::scheduler::{RunOutcome, SchedulerConfig};
+use gobby_memory::dream::{
+    DreamPlanner, DreamPlannerRequest, DreamServiceConfig, MemoryDreamService,
+};
 use std::sync::Arc;
 
 const PYTHON_HANDLER: &str = "probe-python-handler";
+const NIGHTLY_HANDLER: &str = "memory.dream";
+const SYNTHETIC_KEYS: &[OwnerKey] = &[
+    OwnerKey::CronHandler(HANDLER),
+    OwnerKey::Start(StartEntry::ExpansionCleanup),
+];
+const NIGHTLY_KEYS: &[OwnerKey] = &[
+    OwnerKey::CronHandler(NIGHTLY_HANDLER),
+    OwnerKey::Start(StartEntry::ExpansionCleanup),
+];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn synthetic_due_and_direct_owners_stay_exclusive_after_respawn() -> Result<()> {
-    hub_case(async |hub| due_and_direct_case(hub).await).await
+    hub_case(async |hub| {
+        let observed = due_and_direct_case(hub, HANDLER).await?;
+        assert_eq!(observed.python_runs, 2, "each worker completed its due job");
+        assert!(observed.nightly_output.is_none());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nightly_dream_owner_runs_only_native_body() -> Result<()> {
+    hub_case(async |hub| {
+        let observed = due_and_direct_case(hub, NIGHTLY_HANDLER).await?;
+        assert_eq!(
+            observed.python_runs, 2,
+            "both workers served the Python control"
+        );
+        assert_eq!(
+            observed.nightly_output.as_deref(),
+            Some("memory dream: 0 target(s), 0 mutation(s) total; 0 noops, 0 skipped, 0 errors")
+        );
+        assert_eq!(observed.nightly_runs, [(String::from("completed"), false)]);
+        Ok(())
+    })
+    .await
+}
+
+struct OwnershipResult {
+    python_runs: i64,
+    nightly_output: Option<String>,
+    nightly_runs: Vec<(String, bool)>,
+}
+
+struct EmptyDreamPlanner;
+
+impl DreamPlanner for EmptyDreamPlanner {
+    async fn generate(&self, _request: DreamPlannerRequest) -> Result<Value, String> {
+        Err("empty isolated fixture should not ask the planner".into())
+    }
 }
 
 struct Jobs {
@@ -39,7 +92,7 @@ struct Jobs {
 }
 
 impl Jobs {
-    async fn seed(db: &cron_fixture::TestDb) -> Result<Self> {
+    async fn seed(db: &cron_fixture::TestDb, native_handler: &str) -> Result<Self> {
         let jobs = Self {
             due: Uuid::new_v4(),
             manual: Uuid::new_v4(),
@@ -48,10 +101,10 @@ impl Jobs {
             direct_python: Uuid::new_v4(),
         };
         for (job, handler, due_now) in [
-            (jobs.due, HANDLER, true),
-            (jobs.manual, HANDLER, false),
+            (jobs.due, native_handler, true),
+            (jobs.manual, native_handler, false),
             (jobs.python, PYTHON_HANDLER, true),
-            (jobs.direct_native, HANDLER, false),
+            (jobs.direct_native, native_handler, false),
             (jobs.direct_python, PYTHON_HANDLER, false),
         ] {
             cron_fixture::seed_job(
@@ -63,12 +116,16 @@ impl Jobs {
                 Utc::now(),
             )
             .await?;
+            let mut action_config = json!({"handler": handler});
+            if handler == NIGHTLY_HANDLER {
+                action_config["restart_protected"] = json!(true);
+            }
             db.client
                 .execute(
                     "UPDATE cron_jobs SET action_type = 'handler', action_config = $2,
                  next_run_at = CASE WHEN $3 THEN now() - interval '1 second'
                                     ELSE now() + interval '1 hour' END WHERE id = $1",
-                    &[&job, &json!({"handler": handler}), &due_now],
+                    &[&job, &action_config, &due_now],
                 )
                 .await?;
         }
@@ -90,7 +147,12 @@ impl Jobs {
     }
 }
 
-async fn seed_claims(db: &cron_fixture::TestDb, jobs: &Jobs, machine: Uuid) -> Result<Vec<Value>> {
+async fn seed_claims(
+    db: &cron_fixture::TestDb,
+    jobs: &Jobs,
+    machine: Uuid,
+    native_handler: &str,
+) -> Result<Vec<Value>> {
     let user = Uuid::new_v4();
     // The direct claims belong to a second machine. The supervisor's local
     // startup reconciliation must leave them pending for the action checks.
@@ -111,7 +173,7 @@ async fn seed_claims(db: &cron_fixture::TestDb, jobs: &Jobs, machine: Uuid) -> R
     let owner = Uuid::new_v4();
     let mut claims = Vec::new();
     for (job, handler) in [
-        (jobs.direct_native, HANDLER),
+        (jobs.direct_native, native_handler),
         (jobs.direct_python, PYTHON_HANDLER),
     ] {
         let run = Uuid::new_v4();
@@ -129,20 +191,39 @@ async fn seed_claims(db: &cron_fixture::TestDb, jobs: &Jobs, machine: Uuid) -> R
     Ok(claims)
 }
 
-async fn due_and_direct_case(hub: &Hub) -> Result<()> {
+async fn due_and_direct_case(hub: &Hub, native_handler: &'static str) -> Result<OwnershipResult> {
     let db = cron_fixture::TestDb::open()
         .await?
         .context("the Cron rows require an isolated test database")?;
     let machine = Uuid::new_v4();
-    let jobs = Jobs::seed(&db).await?;
-    let direct_claims = seed_claims(&db, &jobs, machine).await?;
+    let jobs = Jobs::seed(&db, native_handler).await?;
+    let direct_claims = seed_claims(&db, &jobs, machine, native_handler).await?;
     let before = jobs.snapshot(&db.client).await?;
     let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
         db.url().parse()?,
         tokio_postgres::NoTls,
     ))
     .build()?;
+    let nightly = if native_handler == NIGHTLY_HANDLER {
+        let pool = Pool::build(
+            db.url(),
+            PoolSettings {
+                max_size: 3,
+                application_name: "gobby-gdaemon-fixture-nightly-dream-owner".into(),
+                acquire_timeout: ADMIT_WAIT,
+            },
+        )?;
+        Some(Arc::new(MemoryDreamService::new(
+            Arc::new(pool),
+            EmptyDreamPlanner,
+            DreamServiceConfig::default(),
+        )))
+    } else {
+        None
+    };
     let (dispatch, mut dispatched) = tokio::sync::mpsc::unbounded_channel();
+    let (finish, mut finished) = tokio::sync::mpsc::unbounded_channel();
+    let protection_pool = pool.clone();
     let binding = CronBinding::new(
         pool,
         || {
@@ -154,10 +235,57 @@ async fn due_and_direct_case(hub: &Hub) -> Result<()> {
             })
         },
         move |claim, _, _| {
-            let _ = dispatch.send((claim.job.id, claim.run.id));
-            async { None }
+            let dispatch = dispatch.clone();
+            let nightly = nightly.clone();
+            let pool = protection_pool.clone();
+            async move {
+                let result = if let Some(service) = nightly {
+                    let result = async {
+                        let db = pool.get().await?;
+                        let owner = claim
+                            .run
+                            .scheduler_owner
+                            .as_deref()
+                            .context("cron owner")?
+                            .parse()?;
+                        let protected = gobby_cron::protection::list(
+                            &**db,
+                            machine,
+                            owner,
+                            Utc::now(),
+                            Duration::from_secs(60),
+                        )
+                        .await?;
+                        ensure!(
+                            protected
+                                .iter()
+                                .any(|run| run.run_id.to_string() == claim.run.id),
+                            "active nightly cron row must protect restart"
+                        );
+                        drop(db);
+                        Ok::<_, anyhow::Error>(service.run_nightly().await?)
+                    }
+                    .await
+                    .map_err(|error| error.to_string());
+                    Some(result)
+                } else {
+                    None
+                };
+                let _ = dispatch.send((claim.job.id, claim.run.id, result.clone()));
+                result.map(|result| match result {
+                    Ok(output) => RunOutcome::Action(ActionResult {
+                        status: RunStatus::Completed,
+                        output: Some(output),
+                        error: None,
+                    }),
+                    Err(error) => RunOutcome::Failed(error),
+                })
+            }
         },
-        |_| async {},
+        move |run| {
+            let _ = finish.send(run);
+            async {}
+        },
     );
     let home = hub.home.path();
     let checkout = home.join("cron-project");
@@ -173,7 +301,7 @@ async fn due_and_direct_case(hub: &Hub) -> Result<()> {
         .await?;
     std::fs::write(home.join("machine_id"), machine.to_string())?;
     let script = json!({
-        "cron_ownership_probe": {"handlers": [HANDLER, PYTHON_HANDLER], "manual_job": jobs.manual,
+        "cron_ownership_probe": {"handlers": [native_handler, PYTHON_HANDLER], "manual_job": jobs.manual,
                                  "direct_claims": direct_claims},
         "by_spawn": {
             "1": {"services.start.embedding_check": {"op_failed": "fixture failure"}},
@@ -199,10 +327,11 @@ async fn due_and_direct_case(hub: &Hub) -> Result<()> {
         cut: |_| true,
     };
     let handler = OwnerRow {
-        keys: &[
-            OwnerKey::CronHandler(HANDLER),
-            OwnerKey::Start(StartEntry::ExpansionCleanup),
-        ],
+        keys: if native_handler == NIGHTLY_HANDLER {
+            NIGHTLY_KEYS
+        } else {
+            SYNTHETIC_KEYS
+        },
         family: HANDLER_FAMILY.0,
         cut: |_| true,
     };
@@ -268,6 +397,12 @@ async fn due_and_direct_case(hub: &Hub) -> Result<()> {
             .await
             .with_context(|| format!("native due job did not dispatch: {:?}", records(home)))?
             .context("native dispatch channel stayed open")?;
+        if native_handler == NIGHTLY_HANDLER {
+            let complete = tokio::time::timeout(ADMIT_WAIT, finished.recv())
+                .await?
+                .context("native nightly cron run did not finish")?;
+            assert_eq!(complete.to_string(), admitted.1);
+        }
         Ok::<_, anyhow::Error>((first, parked?, admitted))
     })
     .await?;
@@ -331,9 +466,16 @@ async fn due_and_direct_case(hub: &Hub) -> Result<()> {
         "SELECT count(*) FROM cron_runs WHERE cron_job_id = $1 AND machine_id = $2 AND status = 'completed'",
         &[&jobs.python, &machine],
     ).await?.get(0);
-    assert_eq!(
-        python_runs, 2,
-        "each worker completed its Python-owned due job"
-    );
-    Ok(())
+    let nightly_runs = if native_handler == NIGHTLY_HANDLER {
+        db.client.query(
+            "SELECT status, dry_run FROM memory_dream_runs WHERE options->>'aggregate' = 'true'", &[],
+        ).await?.iter().map(|row| (row.get(0), row.get(1))).collect()
+    } else {
+        Vec::new()
+    };
+    Ok(OwnershipResult {
+        python_runs,
+        nightly_output: admitted.2.transpose().map_err(anyhow::Error::msg)?,
+        nightly_runs,
+    })
 }

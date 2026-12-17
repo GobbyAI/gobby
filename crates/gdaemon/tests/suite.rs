@@ -76,6 +76,8 @@ mod ag4_checkouts_delete;
 mod ag4_checkouts_attribution;
 #[path = "ag4_checkouts_mcp_callers.rs"]
 mod ag4_checkouts_mcp_callers;
+#[path = "ag4_checkouts_create.rs"]
+mod ag4_checkouts_create;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
 #[path = "ag4_checkouts_status.rs"]
@@ -389,10 +391,16 @@ mod node_hub_ingress;
 #[path = "node_internal_route.rs"]
 mod node_internal_route;
 
+#[path = "node_prompt_delivery_failure.rs"]
+mod node_prompt_delivery_failure;
+
 #[path = "node_report_inbox.rs"]
 mod node_report_inbox;
 #[path = "node_reported_panes.rs"]
 mod node_reported_panes;
+
+#[path = "node_terminate_verdict.rs"]
+mod node_terminate_verdict;
 
 #[path = "nodes.rs"]
 mod nodes;

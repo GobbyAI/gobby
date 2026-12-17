@@ -1,6 +1,6 @@
 name: playwright
 description: Loopback-only Playwright MCP with a fresh browser profile
-version: 2
+version: 3
 enabled: true
 transport: stdio
 command: npx
@@ -16,3 +16,12 @@ args:
   - "--proxy-bypass=<-loopback>,127.0.0.1,[::1],localhost"
   - "--allowed-origins=127.0.0.1:*;localhost:*;[::1]:*"
 runtime_hook: loopback_browser
+runtime_launch:
+  config_file:
+    argument: --config
+    content:
+      browser:
+        launchOptions:
+          args:
+            - "--disable-quic"
+            - "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"

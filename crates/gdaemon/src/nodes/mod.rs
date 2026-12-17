@@ -11,11 +11,13 @@ pub mod internal_api;
 pub mod machines_api;
 #[cfg(all(test, unix))]
 pub(crate) mod mid_spawn;
+pub mod prompt_delivery_failure;
 pub mod registry;
 pub mod report_inbox;
 pub mod reported_panes;
 #[cfg(unix)]
 pub mod skills;
+pub mod terminate_verdict;
 
 use channel::ChannelTiming;
 use gobby_core::postgres_pool::Pool;

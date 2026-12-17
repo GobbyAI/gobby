@@ -16,8 +16,9 @@ use crate::control::ControlClient;
 /// The pause between tries at a host that is not ready yet.
 pub(crate) const CONNECT_RETRY: Duration = Duration::from_millis(25);
 
-/// [`dial_control`] within `READY_DEADLINE`.
-pub(crate) async fn open_control(
+/// Dial and authenticate a running host's control socket within `READY_DEADLINE`.
+/// It never spawns a host.
+pub async fn open_control(
     options: &HostOptions,
 ) -> Result<(ControlClient<UnixStream>, HostInfo), HostFailure> {
     timeout(READY_DEADLINE, dial_control(options))

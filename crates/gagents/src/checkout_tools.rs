@@ -6,7 +6,7 @@
 //! scope gives it, then runs as the routes do; a tool with no native handler, or a call
 //! Python's route must answer, fails closed as unavailable.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
@@ -23,15 +23,14 @@ use uuid::Uuid;
 use crate::checkout_gate::{Principal, admit, route_refusal};
 
 /// The recorded tools that have no native handler.
-const UNHANDLED: [&str; 5] = [
-    "create_worktree",
+const UNHANDLED: [&str; 4] = [
     "merge_worktree",
     "push_branch",
     "create_clone",
     "merge_clone",
 ];
 
-const NO_PROJECT: &str =
+pub(crate) const NO_PROJECT: &str =
     "No project_path provided and no project context available. Pass project_path parameter.";
 
 const SERVERS: [(&str, &str); 2] = [
@@ -59,6 +58,17 @@ static DESCRIPTORS: LazyLock<Vec<Descriptor>> = LazyLock::new(|| {
         .expect("the bundled checkout tool descriptors are JSON");
     entries.into_iter().map(descriptor).collect()
 });
+
+/// Python's input schema of `create_worktree`, as its argument check answers it.
+pub(crate) fn create_input_schema() -> Value {
+    DESCRIPTORS
+        .iter()
+        .find(|descriptor| {
+            descriptor.server == "gobby-worktrees" && descriptor.name == "create_worktree"
+        })
+        .map(|descriptor| descriptor.input_schema.clone())
+        .unwrap_or(Value::Null)
+}
 
 fn descriptor(mut entry: Value) -> Descriptor {
     let text = |entry: &Value, key: &str| {
@@ -210,6 +220,16 @@ async fn serve(
         .project_id
         .as_ref()
         .or(claims.map(|(_, project, _)| project));
+    // A create checks this machine's ownership, then the frozen workspace, before it reads
+    // a `project_path` (`_create.py`), so it resolves its own project.
+    if tool == "create_worktree" {
+        let default = default
+            .map(|project| project.parse().map_err(|_| not_active()))
+            .transpose()?;
+        return crate::checkout_create::mcp(context, default, &principal, session, &arguments)
+            .await
+            .map_err(failed);
+    }
     let path = arguments
         .get("project_path")
         .and_then(Value::as_str)
@@ -307,10 +327,21 @@ fn resolves_project(tool: &str, arguments: &Value) -> bool {
 
 /// The project `.gobby/project.json` names at or above `project_path`, or Python's refusal.
 async fn project_at(project_path: Option<&str>) -> Result<Result<Uuid, Value>, ToolError> {
-    let Some(path) = project_path.map(str::to_owned) else {
+    let Some(path) = project_path else {
         return Ok(Err(refusal(NO_PROJECT)));
     };
-    let requested = path.clone();
+    Ok(project_root_at(path)
+        .await
+        .map_err(|error| failed(DomainError::internal(error)))?
+        .map(|(project, _)| project))
+}
+
+/// The project `.gobby/project.json` names at or above `path`, with the directory holding
+/// that marker, or Python's refusal (`worktrees/_helpers.py:79-95`).
+pub(crate) async fn project_root_at(
+    path: &str,
+) -> Result<Result<(Uuid, PathBuf), Value>, tokio::task::JoinError> {
+    let requested = path.to_owned();
     // `None` when the path does not exist; `Some(None)` when no project marker names an id.
     let found = tokio::task::spawn_blocking(move || {
         let requested = Path::new(&requested);
@@ -319,13 +350,13 @@ async fn project_at(project_path: Option<&str>) -> Result<Result<Uuid, Value>, T
             let metadata = project_metadata::read(&root, project_metadata::MAX_LOCK_WAIT)
                 .ok()
                 .flatten()?;
-            metadata.get("id")?.as_str()?.trim().parse::<Uuid>().ok()
+            let project = metadata.get("id")?.as_str()?.trim().parse::<Uuid>().ok()?;
+            Some((project, root))
         })
     })
-    .await
-    .map_err(|error| failed(DomainError::internal(error)))?;
+    .await?;
     Ok(match found {
-        Some(Some(project)) => Ok(project),
+        Some(Some(found)) => Ok(found),
         Some(None) => Err(refusal(format!("No .gobby/project.json found in {path}"))),
         None => Err(refusal(format!("Project path does not exist: {path}"))),
     })
