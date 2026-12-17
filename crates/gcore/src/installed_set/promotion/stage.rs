@@ -1,4 +1,4 @@
-//! Private staging for workspace binary promotion.
+//! Private staging for managed binary promotion.
 
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -15,7 +15,7 @@ use crate::installed_set::{
     OUTPUT_LIMIT, PROBE_TIMEOUT, ProbeError, SET_MEMBERS, capture_probe, exit_code, native_bin_name,
 };
 
-use super::release::file_digest;
+use super::release::{ReleaseIdentity, file_digest, native::probe_native_version};
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +27,14 @@ pub struct StageRequest<'a> {
     pub bin_dir: &'a Path,
     pub version: &'a str,
     pub allow_unstamped_ghook: bool,
+}
+
+/// A local companion component and its admitted unsigned release identity.
+pub struct ComponentStageRequest<'a> {
+    pub member: &'a str,
+    pub source: &'a Path,
+    pub bin_dir: &'a Path,
+    pub identity: &'a ReleaseIdentity,
 }
 
 /// Owns a private staging directory until the caller swaps or drops the copy.
@@ -102,6 +110,42 @@ pub fn stage_candidate(
     stage_with(request, ad_hoc_sign, probe_runtime_stamp, prepare)
 }
 
+/// Prepare one companion component in an owning private directory.
+pub fn stage_component_candidate(
+    request: ComponentStageRequest<'_>,
+) -> Result<StagedCandidate, String> {
+    stage_component_with(request, ad_hoc_sign, probe_native_version)
+}
+
+fn stage_component_with(
+    request: ComponentStageRequest<'_>,
+    sign: impl FnOnce(&Path) -> Result<(), String>,
+    probe_version: impl FnOnce(&Path) -> Option<String>,
+) -> Result<StagedCandidate, String> {
+    let member = ["gclient", "gmcp", "gterm"]
+        .into_iter()
+        .find(|member| *member == request.member)
+        .ok_or_else(|| format!("unknown companion component: {}", request.member))?;
+    let identity = request.identity;
+    let staged = copy_candidate(member, request.source, request.bin_dir, &identity.version)?;
+    if staged.artifact_sha256 != identity.artifact_sha256 {
+        return Err(format!(
+            "{member}: staged executable differs from its admitted sha256"
+        ));
+    }
+
+    sign(staged.path())?;
+    let observed = probe_version(staged.path());
+    if observed.as_deref() != Some(identity.version.as_str()) {
+        return Err(format!(
+            "{member}: staged executable reports version {}, expected {}",
+            observed.as_deref().unwrap_or("unavailable"),
+            identity.version,
+        ));
+    }
+    Ok(staged)
+}
+
 pub(super) fn stage_with(
     request: StageRequest<'_>,
     sign: impl FnOnce(&Path) -> Result<(), String>,
@@ -112,24 +156,7 @@ pub(super) fn stage_with(
         .into_iter()
         .find(|member| *member == request.member)
         .ok_or_else(|| format!("unknown workspace binary set member: {}", request.member))?;
-    let staged_io = |error| format!("{member} binary staging failed: {error}");
-    let bin_dir = std::path::absolute(request.bin_dir).map_err(staged_io)?;
-    fs::create_dir_all(&bin_dir).map_err(staged_io)?;
-    let name = native_bin_name(member);
-    let directory =
-        StagingDirectory::create(&bin_dir, &format!("{name}-staging")).map_err(staged_io)?;
-    let path = directory.path().join(name);
-    copy_executable(request.source, &path).map_err(staged_io)?;
-    let artifact_sha256 = file_digest(&path).map_err(staged_io)?;
-
-    let mut staged = StagedCandidate {
-        path,
-        _directory: directory,
-        runtime_stamp: None,
-        member,
-        version: request.version.to_owned(),
-        artifact_sha256,
-    };
+    let mut staged = copy_candidate(member, request.source, request.bin_dir, request.version)?;
     sign(staged.path())?;
     if member == "ghook" {
         let (code, payload) = probe_stamp(staged.path())?;
@@ -142,6 +169,32 @@ pub(super) fn stage_with(
     }
     prepare(staged.path())?;
     Ok(staged)
+}
+
+fn copy_candidate(
+    member: &'static str,
+    source: &Path,
+    bin_dir: &Path,
+    version: &str,
+) -> Result<StagedCandidate, String> {
+    let staged_io = |error| format!("{member} binary staging failed: {error}");
+    let bin_dir = std::path::absolute(bin_dir).map_err(staged_io)?;
+    fs::create_dir_all(&bin_dir).map_err(staged_io)?;
+    let name = native_bin_name(member);
+    let directory =
+        StagingDirectory::create(&bin_dir, &format!("{name}-staging")).map_err(staged_io)?;
+    let path = directory.path().join(name);
+    copy_executable(source, &path).map_err(staged_io)?;
+    let artifact_sha256 = file_digest(&path).map_err(staged_io)?;
+
+    Ok(StagedCandidate {
+        path,
+        _directory: directory,
+        runtime_stamp: None,
+        member,
+        version: version.to_owned(),
+        artifact_sha256,
+    })
 }
 
 fn copy_executable(source: &Path, destination: &Path) -> io::Result<()> {

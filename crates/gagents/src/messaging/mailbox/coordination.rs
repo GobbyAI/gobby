@@ -4,7 +4,7 @@ use gobby_core::postgres_pool::TransactionError;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{Mailbox, insert_in, queued_self_message};
+use super::{Mailbox, Message, insert_in, queued_self_message};
 
 impl Mailbox {
     /// Persist the completion for an unacknowledged terminal wait owned by the
@@ -96,5 +96,51 @@ impl Mailbox {
             )
             .await
             .map_err(DomainError::internal)
+    }
+}
+
+impl Mailbox {
+    /// Persist the coordination notice, then wake the current local waiter if
+    /// that exact notice is still unread. Success confirms durable delivery.
+    /// The owning worker acknowledges the wait separately.
+    pub async fn deliver_coordination_completion(
+        &self,
+        wait_id: &str,
+        waiter: Uuid,
+        machine: Uuid,
+    ) -> Result<bool, DomainError> {
+        let Some(id) = self
+            .write_coordination_completion(wait_id, waiter, machine)
+            .await?
+        else {
+            return Ok(false);
+        };
+
+        let unread = self
+            .pool
+            .transaction(None, async |tx| {
+                tx.query_opt_as::<Message>(
+                    "SELECT message.* FROM inter_session_messages message
+                     JOIN sessions recipient ON recipient.id = message.to_session
+                     WHERE message.id = $1 AND recipient.id = $2 AND recipient.machine_id = $3
+                       AND message.delivered_at IS NULL",
+                    &[&id, &waiter, &machine],
+                )
+                .await
+            })
+            .await
+            .map_err(DomainError::internal)?;
+
+        if let Some(message) = unread
+            && let Err(error) = self.dispatcher.dispatch(&[message]).await
+        {
+            tracing::warn!(
+                target: "gobby",
+                %waiter,
+                error_class = error.class().as_str(),
+                "Live wake failed after the coordination notice was persisted"
+            );
+        }
+        Ok(true)
     }
 }

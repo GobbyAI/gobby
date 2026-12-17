@@ -36,14 +36,14 @@ use crate::front_door::auth::AuthState;
 use crate::front_door::auth::{KeyResolver, PostgresKeyResolver};
 use crate::front_door::compare::CompareLog;
 use crate::front_door::health::BackendState;
-use crate::front_door::routes::{FAMILIES, RouteTable};
 #[cfg(unix)]
-use crate::front_door::routes::{terminal_route_latch, unimplemented_families};
+use crate::front_door::internal_call::InternalCaller;
+#[cfg(unix)]
+use crate::front_door::routes::terminal_route_latch;
+use crate::front_door::routes::{FAMILIES, RouteTable};
 #[cfg(unix)]
 use crate::front_door::tls;
 use crate::front_door::{FrontDoor, FrontDoorState};
-#[cfg(unix)]
-use crate::front_door::{internal_call::InternalCaller, registry::selectable};
 #[cfg(unix)]
 use crate::lifecycle::pid_file::{InheritedClaimInput, adopt_inherited_claim};
 #[cfg(unix)]
@@ -252,21 +252,8 @@ where
             .map(|pool| Arc::new(PostgresKeyResolver::new(pool)) as Arc<dyn KeyResolver>);
         let auth = Arc::new(AuthState::new(secret.clone(), resolver, path.clone())?);
         let ports = backend_ports(bootstrap.daemon_port, bootstrap.websocket_port)?;
-        let home = path.parent().context("bootstrap has no parent directory")?;
-        // The one family list of the process: routes, activation and start all read it.
-        let families: &'static [&'static dyn RouteFamily<FrontDoorState>] = Box::leak(
-            mount
-                .families(&selectable(pool.as_ref(), home))
-                .into_boxed_slice(),
-        );
-        for name in unimplemented_families(families, &bootstrap.front_door.routes) {
-            tracing::warn!(
-                target: TARGET,
-                "gdaemon serve: front_door.routes.{name} requests a native backend gdaemon does not implement; proxying"
-            );
-        }
         let terminals = terminal_route_latch(&bootstrap.front_door.routes)?;
-        Some((secret, auth, ports, pool, terminals, families))
+        Some((secret, auth, ports, pool, terminals))
     };
     let tls = tls::load(&bootstrap.front_door.tls, &bootstrap.bind_host)?;
     if let Some(loaded) = &tls {
@@ -287,7 +274,7 @@ where
     let mut stop_control = None;
     let result = runtime.block_on(async {
         let home = path.parent().context("bootstrap has no parent directory")?;
-        let Some((secret, auth, (backend_http, _), pool, terminals, families)) = native else {
+        let Some((secret, auth, (backend_http, _), pool, terminals)) = native else {
             let Some((node, claim)) =
                 crate::state::NodeServices::prepare_claimed(&bootstrap, &path, home, adopted)?
             else {
@@ -549,7 +536,19 @@ where
             ),
         );
         extensions.insert(supervisor.worker_ops());
-        let epoch_source = ai::install(&mut extensions, &pool, home);
+        let epoch_source = if bootstrap.front_door.routes.get("ai") == Some(&RouteBackend::Native) {
+            ai::install_native(&mut extensions, &pool, home, machine_id.as_deref().ok())?
+        } else {
+            ai::install(&mut extensions, &pool, home)
+        };
+        let families = ai::bind_routes(
+            &mut extensions,
+            &pool,
+            home,
+            machine_id.as_deref().ok(),
+            &bootstrap,
+            mount,
+        )?;
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {

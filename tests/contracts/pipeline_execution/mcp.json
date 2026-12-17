@@ -1,0 +1,1127 @@
+{
+  "cases": {
+    "error_list": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: ['synthetic error']"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: ['synthetic error']",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: ['synthetic error']",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "error": [
+          "synthetic error"
+        ]
+      },
+      "reply_kind": "dict"
+    },
+    "error_object": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: {'detail': 'synthetic error'}"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: {'detail': 'synthetic error'}",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: {'detail': 'synthetic error'}",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "error": {
+          "detail": "synthetic error"
+        }
+      },
+      "reply_kind": "dict"
+    },
+    "failure_error_empty": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: Unknown MCP tool error"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: Unknown MCP tool error",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: Unknown MCP tool error",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "error": "",
+        "success": false
+      },
+      "reply_kind": "dict"
+    },
+    "failure_error_false": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: Unknown MCP tool error"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: Unknown MCP tool error",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: Unknown MCP tool error",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "error": false,
+        "success": false
+      },
+      "reply_kind": "dict"
+    },
+    "failure_error_list": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: Unknown MCP tool error"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: Unknown MCP tool error",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: Unknown MCP tool error",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "error": [],
+        "success": false
+      },
+      "reply_kind": "dict"
+    },
+    "failure_error_null": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: Unknown MCP tool error"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: Unknown MCP tool error",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: Unknown MCP tool error",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "error": null,
+        "success": false
+      },
+      "reply_kind": "dict"
+    },
+    "failure_error_zero": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: Unknown MCP tool error"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: Unknown MCP tool error",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: Unknown MCP tool error",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "error": 0,
+        "success": false
+      },
+      "reply_kind": "dict"
+    },
+    "record_error_code_only": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic refusal"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic refusal",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "record",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic refusal",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "error": "synthetic refusal",
+        "error_code": "forbidden",
+        "success": false
+      },
+      "reply_kind": "dict"
+    },
+    "record_forbidden": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "reply": {
+            "refused": {
+              "code": "forbidden",
+              "error": "synthetic refusal"
+            }
+          }
+        },
+        "status": "completed",
+        "steps": [
+          {
+            "error": null,
+            "output": {
+              "refused": {
+                "code": "forbidden",
+                "error": "synthetic refusal"
+              }
+            },
+            "status": "completed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "record",
+      "outcome": {
+        "status": "completed"
+      },
+      "reply": {
+        "code": "forbidden",
+        "error": "synthetic refusal",
+        "success": false
+      },
+      "reply_kind": "dict"
+    },
+    "record_other_code": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic refusal"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic refusal",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "record",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic refusal",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "code": "other",
+        "error": "synthetic refusal",
+        "success": false
+      },
+      "reply_kind": "dict"
+    },
+    "record_success": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "reply": {
+            "code": "forbidden",
+            "value": 7
+          }
+        },
+        "status": "completed",
+        "steps": [
+          {
+            "error": null,
+            "output": {
+              "code": "forbidden",
+              "value": 7
+            },
+            "status": "completed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "record",
+      "outcome": {
+        "status": "completed"
+      },
+      "reply": {
+        "code": "forbidden",
+        "success": true,
+        "value": 7
+      },
+      "reply_kind": "dict"
+    },
+    "record_success_with_error": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "Step 'receive' failed: synthetic refusal"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "Step 'receive' failed: synthetic refusal",
+            "output": {
+              "code": "forbidden",
+              "error": "synthetic refusal"
+            },
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "record",
+      "outcome": {
+        "message": "Step 'receive' failed: synthetic refusal",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "code": "forbidden",
+        "error": "synthetic refusal",
+        "success": true
+      },
+      "reply_kind": "dict"
+    },
+    "sdk_error": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "_meta": null,
+        "content": [
+          {
+            "_meta": null,
+            "annotations": null,
+            "text": "synthetic error",
+            "type": "text"
+          }
+        ],
+        "isError": true,
+        "resultType": "complete",
+        "structuredContent": null
+      },
+      "reply_kind": "sdk"
+    },
+    "sdk_error_record": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic refusal"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic refusal",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "record",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic refusal",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "_meta": null,
+        "content": [
+          {
+            "_meta": null,
+            "annotations": null,
+            "text": "synthetic refusal",
+            "type": "text"
+          }
+        ],
+        "isError": true,
+        "resultType": "complete",
+        "structuredContent": null
+      },
+      "reply_kind": "sdk"
+    },
+    "sdk_error_without_text": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: "
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: ",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: ",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "_meta": null,
+        "content": [],
+        "isError": true,
+        "resultType": "complete",
+        "structuredContent": null
+      },
+      "reply_kind": "sdk"
+    },
+    "sdk_success": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "reply": {
+            "result": "synthetic text",
+            "structured_content": {
+              "value": 7
+            }
+          }
+        },
+        "status": "completed",
+        "steps": [
+          {
+            "error": null,
+            "output": {
+              "result": "synthetic text",
+              "structured_content": {
+                "value": 7
+              }
+            },
+            "status": "completed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "status": "completed"
+      },
+      "reply": {
+        "_meta": null,
+        "content": [
+          {
+            "_meta": null,
+            "annotations": null,
+            "text": "synthetic text",
+            "type": "text"
+          }
+        ],
+        "isError": false,
+        "resultType": "complete",
+        "structuredContent": {
+          "value": 7
+        }
+      },
+      "reply_kind": "sdk"
+    },
+    "success_null_missing_error": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "reply": {
+            "value": 7
+          }
+        },
+        "status": "completed",
+        "steps": [
+          {
+            "error": null,
+            "output": {
+              "value": 7
+            },
+            "status": "completed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "status": "completed"
+      },
+      "reply": {
+        "success": null,
+        "value": 7
+      },
+      "reply_kind": "dict"
+    },
+    "success_null_with_error": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "error": "synthetic error",
+        "success": null
+      },
+      "reply_kind": "dict"
+    },
+    "success_one_missing_error": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "reply": {
+            "value": 7
+          }
+        },
+        "status": "completed",
+        "steps": [
+          {
+            "error": null,
+            "output": {
+              "value": 7
+            },
+            "status": "completed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "status": "completed"
+      },
+      "reply": {
+        "success": 1,
+        "value": 7
+      },
+      "reply_kind": "dict"
+    },
+    "success_one_with_error": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "error": "synthetic error",
+        "success": 1
+      },
+      "reply_kind": "dict"
+    },
+    "success_text_false_missing_error": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "reply": {
+            "value": 7
+          }
+        },
+        "status": "completed",
+        "steps": [
+          {
+            "error": null,
+            "output": {
+              "value": 7
+            },
+            "status": "completed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "status": "completed"
+      },
+      "reply": {
+        "success": "false",
+        "value": 7
+      },
+      "reply_kind": "dict"
+    },
+    "success_text_false_with_error": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "error": "synthetic error",
+        "success": "false"
+      },
+      "reply_kind": "dict"
+    },
+    "success_text_true_missing_error": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "reply": {
+            "value": 7
+          }
+        },
+        "status": "completed",
+        "steps": [
+          {
+            "error": null,
+            "output": {
+              "value": 7
+            },
+            "status": "completed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "status": "completed"
+      },
+      "reply": {
+        "success": "true",
+        "value": 7
+      },
+      "reply_kind": "dict"
+    },
+    "success_text_true_with_error": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "error": "synthetic error",
+        "success": "true"
+      },
+      "reply_kind": "dict"
+    },
+    "success_with_error": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "Step 'receive' failed: synthetic error"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "Step 'receive' failed: synthetic error",
+            "output": {
+              "error": "synthetic error"
+            },
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "message": "Step 'receive' failed: synthetic error",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "error": "synthetic error",
+        "success": true
+      },
+      "reply_kind": "dict"
+    },
+    "success_zero_missing_error": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "reply": {
+            "value": 7
+          }
+        },
+        "status": "completed",
+        "steps": [
+          {
+            "error": null,
+            "output": {
+              "value": 7
+            },
+            "status": "completed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "status": "completed"
+      },
+      "reply": {
+        "success": 0,
+        "value": 7
+      },
+      "reply_kind": "dict"
+    },
+    "success_zero_with_error": {
+      "calls": [
+        {
+          "arguments": {
+            "value": 7
+          },
+          "server": "synthetic-oracle",
+          "tool": "read_value"
+        }
+      ],
+      "database": {
+        "outputs": {
+          "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error",
+            "output": null,
+            "status": "failed",
+            "step_id": "receive"
+          }
+        ]
+      },
+      "on_refused": "fail",
+      "outcome": {
+        "message": "MCP step receive failed: synthetic-oracle:read_value returned error: synthetic error",
+        "type": "PipelineStepError"
+      },
+      "reply": {
+        "error": "synthetic error",
+        "success": 0
+      },
+      "reply_kind": "dict"
+    }
+  },
+  "python_sha": "81da2fca3ac9147a9304f662653f13de546ea704",
+  "resume": {
+    "first_calls": [
+      {
+        "arguments": {
+          "value": 7
+        },
+        "server": "synthetic-oracle",
+        "tool": "read_value"
+      },
+      {
+        "arguments": {},
+        "server": "synthetic-oracle",
+        "tool": "read_again"
+      }
+    ],
+    "first_run": {
+      "database": {
+        "outputs": {
+          "error": "MCP step retry failed: synthetic-oracle:read_again returned error: synthetic retry error"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "error": null,
+            "output": {
+              "value": 1
+            },
+            "status": "completed",
+            "step_id": "receive"
+          },
+          {
+            "error": "MCP step retry failed: synthetic-oracle:read_again returned error: synthetic retry error",
+            "output": null,
+            "status": "failed",
+            "step_id": "retry"
+          }
+        ]
+      },
+      "outcome": {
+        "message": "MCP step retry failed: synthetic-oracle:read_again returned error: synthetic retry error",
+        "type": "PipelineStepError"
+      }
+    },
+    "resume": {
+      "message": "Pipeline 'synthetic-mcp-replies' resuming from step 'receive' (2 step(s) reset). You will be notified when it completes.",
+      "reset_from_step": "receive",
+      "status": "resuming",
+      "steps_reset": 2,
+      "success": true
+    },
+    "resumed_calls": [
+      {
+        "arguments": {
+          "value": 7
+        },
+        "server": "synthetic-oracle",
+        "tool": "read_value"
+      },
+      {
+        "arguments": {},
+        "server": "synthetic-oracle",
+        "tool": "read_again"
+      }
+    ],
+    "resumed_database": {
+      "outputs": {
+        "reply": {
+          "value": 2
+        }
+      },
+      "status": "completed",
+      "steps": [
+        {
+          "error": null,
+          "output": {
+            "value": 2
+          },
+          "status": "completed",
+          "step_id": "receive"
+        },
+        {
+          "error": null,
+          "output": {
+            "value": 3
+          },
+          "status": "completed",
+          "step_id": "retry"
+        }
+      ]
+    }
+  },
+  "version": 1
+}

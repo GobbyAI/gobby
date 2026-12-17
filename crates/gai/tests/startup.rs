@@ -36,6 +36,69 @@ mod composition;
 const BASE: &str = "http://127.0.0.1:9/v1";
 const LMS: &str = "http://127.0.0.1:1234/v1";
 
+const AI_ROUTES: [(Method, &str, &str, bool); 6] = [
+    (Method::POST, "/api/embeddings", "embed", true),
+    (Method::GET, "/api/embeddings/status", "embed", false),
+    (Method::GET, "/api/embeddings/doctor", "embed", false),
+    (Method::GET, "/api/llm/status", "text_generate", false),
+    (Method::POST, "/api/llm/generate", "text_generate", true),
+    (Method::POST, "/api/llm/chat/completions", "tool_chat", true),
+];
+
+#[test]
+fn ai_family_declares_six_runtime_grant_rows() {
+    let family = AiFamily::new(state(None, Host::new(Health::Ready, false)));
+    let ai: &dyn RouteFamily<()> = &family;
+    let requirements = ai.grant_requirements();
+    assert_eq!(requirements.len(), AI_ROUTES.len());
+    for (method, path, capability, effectful) in AI_ROUTES {
+        let row = requirements
+            .iter()
+            .find(|row| row.method == method && row.path == path)
+            .expect("AI route declares a runtime grant");
+        assert_eq!(row.required.name, capability, "{method} {path}");
+        assert_eq!(row.required.mode, Some("daemon"), "{method} {path}");
+        assert_eq!(row.required.operation, None, "{method} {path}");
+        assert_eq!(row.effectful, effectful, "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn ai_family_claims_five_native_routes_without_voice() {
+    let host = Host::new(Health::Ready, false);
+    let family: &'static dyn RouteFamily<()> =
+        Box::leak(Box::new(AiFamily::new(state(None, host.clone()))));
+    let ctx = FamilyContext::unconfigured();
+    let budget = Duration::from_secs(1);
+    let paths: Vec<_> = AI_ROUTES
+        .into_iter()
+        .map(|(method, path, _, _)| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .expect("synthetic AI route")
+                .into_parts()
+                .0
+        })
+        .collect();
+    assert!(paths.iter().all(|parts| !family.claims(parts)));
+    let entry = [ActivationEntry {
+        family,
+        backend: RouteBackend::Native,
+    }];
+    activate_families(&entry, &ctx, budget)
+        .await
+        .expect("native activation succeeds");
+    let ownership: Vec<_> = paths.iter().map(|parts| family.claims(parts)).collect();
+    let failures = deactivate_families(&entry, StopMode::Stop, Instant::now() + budget).await;
+    assert!(failures.is_empty());
+    assert!(paths.iter().all(|parts| !family.claims(parts)));
+    assert_eq!(ownership, [true, true, true, false, true, true]);
+    assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+    assert!(host.commands.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn ai_family_owns_generation_only_during_native_activation() {
     static FAMILY: OnceLock<AiFamily> = OnceLock::new();
