@@ -5,6 +5,7 @@ pub(crate) use checkouts::check_proxied as check_checkout_proxied;
 pub mod cwd_marker_checkout;
 #[cfg(unix)]
 mod initialize;
+mod mcp;
 #[cfg(unix)]
 mod metadata_lock;
 pub mod model_policy;
@@ -17,6 +18,7 @@ pub(crate) use update::{check_proxied as check_update_proxied, check_soft_delete
 pub mod update_recovery;
 
 pub use checkouts::{CheckoutMutationError, register_admitted_checkout};
+pub use mcp::hub_tools;
 
 use std::convert::Infallible;
 use std::future::ready;
