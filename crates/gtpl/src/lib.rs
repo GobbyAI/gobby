@@ -11,6 +11,7 @@ mod definition_resolution;
 mod definition_store;
 mod definition_writes;
 pub mod http;
+pub mod landed_import;
 pub mod mcp;
 pub mod prompt_loader;
 mod python_json;
