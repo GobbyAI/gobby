@@ -274,6 +274,7 @@ mod mcp_discovery;
 
 #[path = "mcp_gateway.rs"]
 mod mcp_gateway;
+mod mem2_dispatch_gateway;
 
 #[cfg(unix)]
 mod config_patch_authorization;
@@ -364,6 +365,8 @@ mod node_hub_ingress;
 #[path = "node_internal_route.rs"]
 mod node_internal_route;
 
+#[path = "node_report_inbox.rs"]
+mod node_report_inbox;
 #[path = "node_reported_panes.rs"]
 mod node_reported_panes;
 
@@ -525,3 +528,6 @@ mod ws_golden_proxy;
 
 #[path = "write_fence_scan.rs"]
 mod write_fence_scan;
+
+#[path = "ag4_checkouts_descriptors.rs"]
+mod ag4_checkouts_descriptors;

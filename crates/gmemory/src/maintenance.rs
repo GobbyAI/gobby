@@ -446,7 +446,7 @@ pub(super) async fn fixture_tool(
             })
         }
         "reindex_embeddings" => Some(service.reindex(None).await),
-        "rebuild_knowledge_graph" => Some(service.rebuild_graph_fixture().await),
+        "rebuild_knowledge_graph" => Some(service.rebuild_graph_fixture(arguments).await),
         "densify_knowledge_graph_cooccurrence" => Some(service.densify_fixture(arguments).await),
         "recluster_knowledge_graph_entities" => Some(service.recluster_fixture(arguments).await),
         _ => None,
@@ -461,9 +461,27 @@ pub(super) async fn fixture_project_reindex(
 }
 
 impl Maintenance {
-    async fn rebuild_graph_fixture(self: &Arc<Self>) -> Value {
+    async fn rebuild_graph_fixture(self: &Arc<Self>, arguments: &Value) -> Value {
+        // Python treats an empty project as every project (rebuild.py:225-228).
+        let project = match arguments["project_id"].as_str().filter(|id| !id.is_empty()) {
+            Some(id) => match Uuid::parse_str(id) {
+                Ok(project) => Some(project),
+                Err(_) => {
+                    return json!({"success": false, "error": "Knowledge graph rebuild failed"});
+                }
+            },
+            None => None,
+        };
+        // A caller without a limit keeps the rebuild's own cap.
+        let limit = arguments["limit"].as_i64();
         let result = match self.prepare_graph().await {
-            Ok(Some(run)) => self.run_graph(run, None, None).await,
+            Ok(Some(run)) => {
+                let run = match limit {
+                    Some(limit) => run.with_limit(limit),
+                    None => run,
+                };
+                self.run_graph(run, project, None).await
+            }
             Ok(None) => {
                 return json!({"success": false, "error": "KnowledgeGraphService not initialized"});
             }

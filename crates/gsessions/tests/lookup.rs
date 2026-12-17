@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::Result;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
-use gobby_sessions::lineage::is_ancestor;
+use gobby_sessions::lineage::{is_ancestor, nearest_live_parent_ids};
 use gobby_sessions::lookup::{LookupError, find_by_terminal_context, find_current};
 use gobby_sessions::refs::{SessionReference, resolve_session_ref};
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
@@ -22,6 +23,7 @@ const CYCLE_A: &str = "a3000000-0000-0000-0000-000000000001";
 const CYCLE_B: &str = "a3000000-0000-0000-0000-000000000002";
 const SELF_LOOP: &str = "a4000000-0000-0000-0000-000000000001";
 const FOREIGN: &str = "b2000000-0000-0000-0000-000000000001";
+const MISSING: &str = "a5000000-0000-0000-0000-000000000001";
 const RUN: &str = "30000000-0000-0000-0000-000000000001";
 const MACHINE: &str = "60000000-0000-0000-0000-000000000001";
 
@@ -276,6 +278,56 @@ fn ancestor_excludes_self_and_cycles() -> Result<()> {
             assert!(!is_ancestor(tx, id(FIRST), id(CYCLE_A)).await?);
             assert!(!is_ancestor(tx, id(FIRST), Uuid::nil()).await?);
             assert!(!is_ancestor(tx, id(FOREIGN), id(CHILD)).await?);
+            Ok(())
+        })
+        .await
+    })
+}
+
+#[test]
+fn a_dead_parent_maps_to_its_nearest_live_ancestor() -> Result<()> {
+    with_fixture("", async |pool| {
+        pool.transaction(None, async |tx| -> Result<()> {
+            // Uncommitted, so only a walk inside this transaction sees CHILD as dead.
+            tx.execute(
+                "UPDATE sessions SET status = 'deleted' WHERE id = $1",
+                &[&id(CHILD)],
+            )
+            .await?;
+            let resolved =
+                nearest_live_parent_ids(tx, vec![id(CHILD), id(FIRST), id(MISSING)]).await?;
+            assert_eq!(
+                resolved,
+                HashMap::from([
+                    (id(CHILD), Some(id(FIRST))),
+                    (id(FIRST), Some(id(FIRST))),
+                    (id(MISSING), Some(id(MISSING))),
+                ]),
+                "a dead parent maps to its live parent; a live or missing row keeps its ID"
+            );
+            Ok(())
+        })
+        .await
+    })
+}
+
+#[test]
+fn another_projects_parent_still_resolves() -> Result<()> {
+    let crossing = format!(
+        "UPDATE sessions SET status = 'expired', parent_session_id = '{FOREIGN}'
+         WHERE id = '{CHILD}';"
+    );
+    with_fixture(&crossing, async |pool| {
+        pool.transaction(None, async |tx| -> Result<()> {
+            let resolved = nearest_live_parent_ids(tx, vec![id(CHILD), id(FOREIGN)]).await?;
+            assert_eq!(
+                resolved,
+                HashMap::from([
+                    (id(CHILD), Some(id(FOREIGN))),
+                    (id(FOREIGN), Some(id(FOREIGN))),
+                ]),
+                "the walk crosses into another project's live ancestor"
+            );
             Ok(())
         })
         .await

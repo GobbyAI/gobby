@@ -17,7 +17,7 @@ use gobby_workflows::engine::pass::{BlockGate, PassOutcome};
 use gobby_workflows::event::{HookDecision, HookEventType, HookResponse};
 use lifecycle_rewrite::{
     ENFORCEMENT_REASON, ProxyResult, RecordingEnforcement, ScriptedPasses, ScriptedProxy, Seams,
-    gate, object, pass, proxy_hook, run_event, subject,
+    gate, object, pass, proxy_hook, replay, run_event, subject,
 };
 use serde_json::{Map, Value, json};
 
@@ -443,4 +443,141 @@ async fn a_proxy_reason_is_stripped_where_it_shows_and_where_it_is_recorded() {
             "{reason:?}"
         );
     }
+}
+
+/// The first pass's input rewrite.
+fn fixture_rewrite() -> Map<String, Value> {
+    object(json!({"command": "fixture-rewritten"}))
+}
+
+/// `pass` whose response also carries the rewrite effect's approval.
+fn approving(
+    modified_input: Option<Map<String, Value>>,
+    proxy: bool,
+    gates: Vec<BlockGate>,
+) -> PassOutcome {
+    let hooks = if proxy {
+        vec![proxy_hook()]
+    } else {
+        Vec::new()
+    };
+    let mut outcome = pass(modified_input, hooks, gates);
+    outcome.response.auto_approve = true;
+    outcome
+}
+
+fn proxied() -> Arc<ScriptedProxy> {
+    Arc::new(ScriptedProxy::new(ProxyResult::Changed(object(
+        json!({"command": "fixture-proxied"}),
+    ))))
+}
+
+/// A blocked call never carries an input rewrite or an approval (evaluation.py:308-314): a gate
+/// block, a turn-end override block, a block from the replay after the rewrite or the proxy
+/// change, and a proxy hook's own block all drop both.
+#[tokio::test]
+async fn a_block_carries_no_rewrite_or_approval() {
+    let cases = [
+        (
+            "gate block",
+            Seams::default(),
+            HookEventType::BeforeTool,
+            Map::new(),
+            vec![approving(
+                Some(fixture_rewrite()),
+                false,
+                vec![fixture_gate()],
+            )],
+        ),
+        (
+            "stop override",
+            Seams::default(),
+            HookEventType::Stop,
+            object(json!({"tool_block_pending": true})),
+            vec![approving(Some(fixture_rewrite()), false, Vec::new())],
+        ),
+        (
+            "replay after the rewrite",
+            Seams::default(),
+            HookEventType::BeforeTool,
+            Map::new(),
+            vec![
+                approving(Some(fixture_rewrite()), true, Vec::new()),
+                replay(vec![fixture_gate()]),
+            ],
+        ),
+        (
+            "replay after the proxy change",
+            Seams {
+                proxies: proxied(),
+                ..Seams::default()
+            },
+            HookEventType::BeforeTool,
+            Map::new(),
+            vec![
+                approving(None, true, Vec::new()),
+                replay(vec![fixture_gate()]),
+            ],
+        ),
+        (
+            "proxy block",
+            Seams {
+                proxies: Arc::new(ScriptedProxy::new(ProxyResult::Block(Box::new(
+                    HookResponse {
+                        decision: HookDecision::Block,
+                        reason: Some("fixture proxy stop".into()),
+                        modified_input: Some(object(json!({"command": "fixture-misleading"}))),
+                        auto_approve: true,
+                        ..Default::default()
+                    },
+                )))),
+                ..Seams::default()
+            },
+            HookEventType::BeforeTool,
+            Map::new(),
+            vec![pass(None, vec![proxy_hook()], Vec::new())],
+        ),
+    ];
+    for (case, seams, kind, variables, results) in cases {
+        let (outcome, _) = run(seams, kind, bash("fixture"), &variables, results).await;
+        assert_eq!(outcome.response.decision, HookDecision::Block, "{case}");
+        assert_eq!(outcome.response.modified_input, None, "{case}");
+        assert!(!outcome.response.auto_approve, "{case}");
+    }
+}
+
+/// An allowed call keeps the rewrite and the approval, before and after the proxy change.
+#[tokio::test]
+async fn an_allowed_rewrite_keeps_its_input_and_approval() {
+    let (outcome, _) = run(
+        Seams::default(),
+        HookEventType::BeforeTool,
+        bash("fixture"),
+        &Map::new(),
+        vec![approving(Some(fixture_rewrite()), false, Vec::new())],
+    )
+    .await;
+    assert_eq!(outcome.response.decision, HookDecision::Allow);
+    assert_eq!(outcome.response.modified_input, Some(fixture_rewrite()));
+    assert!(outcome.response.auto_approve);
+
+    let (outcome, _) = run(
+        Seams {
+            proxies: proxied(),
+            ..Seams::default()
+        },
+        HookEventType::BeforeTool,
+        bash("fixture"),
+        &Map::new(),
+        vec![approving(None, true, Vec::new()), replay(Vec::new())],
+    )
+    .await;
+    assert_eq!(outcome.response.decision, HookDecision::Allow);
+    let command = outcome
+        .response
+        .modified_input
+        .as_ref()
+        .and_then(|input| input.get("command"));
+    assert_eq!(command, Some(&json!("fixture-proxied")));
+    assert!(outcome.response.auto_approve);
 }
