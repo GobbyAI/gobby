@@ -202,6 +202,62 @@ async fn list_matches_python() {
 }
 
 #[tokio::test]
+async fn list_filters_all_any_and_excluded_tags() {
+    let db = database(true).await;
+    let family = MemoryFamily::record_fixture();
+    let family: &dyn RouteFamily<()> = &family;
+    family.start(&context(pool(db.url()))).await.unwrap();
+    let other = "00000000-0000-0000-0000-0000000000aa";
+    execute(
+        &db,
+        format!(
+            r#"UPDATE memories SET tags = '["alpha","beta"]' WHERE id = '{MEMORY}';
+               INSERT INTO projects (id, name) VALUES ('{other}', 'other tags project');
+               INSERT INTO memories (id, project_id, memory_type, content, tags, updated_at)
+               VALUES
+                 ('00000000-0000-4000-8000-000000000001', '{PROJECT}', 'fact', 'Only alpha', '["alpha"]', '2026-02-01'),
+                 ('00000000-0000-4000-8000-000000000002', '{PROJECT}', 'fact', 'Only beta', '["beta"]', '2026-02-02'),
+                 ('00000000-0000-4000-8000-000000000003', '{PROJECT}', 'fact', 'Blocked', '["alpha","beta","blocked"]', '2026-02-03'),
+                 ('00000000-0000-4000-8000-000000000004', '{other}', 'fact', 'Other project', '["alpha","beta"]', '2026-02-04');"#
+        ),
+    )
+    .await;
+    let seed = "Corpus memory for the get ok case.";
+    let cases: [(&str, i64, &[&str]); 4] = [
+        ("tags_all=alpha%2C%20beta&limit=1&offset=1", 2, &[seed]),
+        (
+            "tags_any=beta%2Cmissing",
+            3,
+            &["Blocked", "Only beta", seed],
+        ),
+        ("tags_none=blocked", 3, &["Only beta", "Only alpha", seed]),
+        ("tags_all=alpha&tags_any=beta&tags_none=blocked", 1, &[seed]),
+    ];
+    let mut mismatches = Vec::new();
+    for (query, total, expected) in cases {
+        let (status, reply) = get(
+            family,
+            &format!("/api/memories?project_id={PROJECT}&{query}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "tag query {query}");
+        let contents: Vec<_> = reply["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["content"].as_str().unwrap())
+            .collect();
+        if reply["total_memories"] != total || contents != expected {
+            mismatches.push(format!(
+                "{query}: total {}, rows {contents:?}",
+                reply["total_memories"]
+            ));
+        }
+    }
+    assert!(mismatches.is_empty(), "tag filters: {mismatches:?}");
+}
+
+#[tokio::test]
 async fn get_matches_python() {
     let db = database(true).await;
     let family = MemoryFamily::record_fixture();
@@ -233,10 +289,67 @@ async fn get_matches_python() {
     );
     assert_eq!(
         get(family, "/api/memories/a1c532a9").await,
+        get(family, &format!("/api/memories/{MEMORY}")).await,
+    );
+}
+
+#[tokio::test]
+async fn get_prefix_distinguishes_absence_and_ambiguity() {
+    let db = database(true).await;
+    let family = MemoryFamily::record_fixture();
+    let family: &dyn RouteFamily<()> = &family;
+    family.start(&context(pool(db.url()))).await.unwrap();
+    let other = "00000000-0000-0000-0000-0000000000aa";
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES ('{other}', 'other prefix project');
+             INSERT INTO memories (id, project_id, memory_type, content, deleted_at)
+             VALUES
+               ('a1c532a9-aaaa-4000-8000-000000000001', '{other}', 'fact', 'Foreign collision', NULL),
+               ('a1c532a9-bbbb-4000-8000-000000000002', '{PROJECT}', 'fact', 'Deleted collision', now());"
+        ),
+    )
+    .await;
+    let scoped = format!("/api/memories/a1c532a9?project_id={PROJECT}");
+    let visible = get(family, &scoped).await;
+    let missing = get(
+        family,
+        &format!("/api/memories/a1c532a9-aaaa?project_id={PROJECT}"),
+    )
+    .await;
+    let deleted = get(
+        family,
+        &format!("/api/memories/a1c532a9-bbbb?project_id={PROJECT}"),
+    )
+    .await;
+    execute(
+        &db,
+        format!(
+            "INSERT INTO memories (id, project_id, memory_type, content)
+             VALUES ('a1c532a9-cccc-4000-8000-000000000003', '{PROJECT}', 'fact', 'Visible collision')"
+        ),
+    )
+    .await;
+    let ambiguous = get(family, &scoped).await;
+    assert_eq!(
         (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({"detail": "Internal server error"}),
-        )
+            visible.0,
+            visible.1["id"].clone(),
+            missing,
+            deleted,
+            ambiguous
+        ),
+        (
+            StatusCode::OK,
+            json!(MEMORY),
+            (StatusCode::NOT_FOUND, json!({"detail": "Memory not found"})),
+            (StatusCode::NOT_FOUND, json!({"detail": "Memory not found"})),
+            (
+                StatusCode::CONFLICT,
+                json!({"detail": "Memory reference is ambiguous"})
+            ),
+        ),
     );
 }
 
