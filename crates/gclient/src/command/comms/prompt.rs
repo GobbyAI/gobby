@@ -171,6 +171,28 @@ impl Console {
         }
     }
 
+    /// The rest of the input, read as Python reads text: `\r\n` and `\r` become `\n`. At most
+    /// `limit` bytes are read; `Ok(None)` when more remain.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the input cannot be read or is not UTF-8.
+    pub(super) fn rest(&mut self, limit: usize) -> io::Result<Option<String>> {
+        let reader: &mut dyn Read = match &mut self.input {
+            Input::Lines(reader) => reader,
+            Input::Terminal(file) => file,
+        };
+        let mut bytes = Vec::new();
+        let bound = u64::try_from(limit).map_or(u64::MAX, |limit| limit.saturating_add(1));
+        reader.take(bound).read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Ok(None);
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok(Some(text.replace("\r\n", "\n").replace('\r', "\n")))
+    }
+
     /// One line without its line ending, or `None` at the end of input.
     fn line(&mut self) -> Result<Option<String>, Stop> {
         let mut bytes = Vec::new();

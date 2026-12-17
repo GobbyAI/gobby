@@ -22,11 +22,11 @@ use gobby_comms::adapter::{
 };
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::polling::{DEFAULT_POLL_INTERVAL, InboundSink, PollingManager, SinkError};
-use gobby_comms::redaction::TRUNCATION_MARKER;
 use gobby_comms::runtime::{
     ActivationError, AdapterFactory, ChannelRuntime, INIT_ERROR_MAX_CHARS, RetryPolicy,
 };
 use gobby_comms::store;
+use gobby_core::redaction::TRUNCATION_MARKER;
 use gobby_core::route_family::BoxFut;
 use hub::Fixture;
 use serde_json::{Map, Value, json};

@@ -248,6 +248,30 @@ async fn attach_over_the_cap_sends_only_an_omission_note() {
     }
 }
 
+/// Standard input is read up to 16 times the cap and no further, even when redaction would
+/// have shrunk it under the cap: past that bound only the note is sent.
+#[tokio::test]
+async fn attach_reads_a_bounded_amount_of_input() {
+    let token = "y".repeat(16 * CAP);
+    let input = format!("https://api.telegram.org/bot{token}/getMe\n");
+    let written = write(&["attach", "team", "log.txt"], &input, vec![sent_message()]).await;
+    assert_eq!(written.exit, 0);
+    assert_eq!(
+        written.body(SEND_PATH),
+        &json!({"channel_name": "team", "content": OMISSION})
+    );
+
+    let input = format!(
+        "https://api.telegram.org/bot{}/getMe\n",
+        "y".repeat(2 * CAP)
+    );
+    let written = write(&["attach", "team", "log.txt"], &input, vec![attached()]).await;
+    assert_eq!(
+        written.body(ATTACHMENT_PATH)["content"],
+        json!("https://api.telegram.org/bot<redacted>/getMe\n")
+    );
+}
+
 /// Refusals follow the shared client rule: the escaped body, or the status alone for a
 /// gateway reply.
 #[tokio::test]
