@@ -620,12 +620,6 @@ impl CallEntry {
         } else {
             (canonical, Target::Proxy)
         };
-        let running = match self.cancel.admit(scope, call_id) {
-            Ok(running) => running,
-            Err(refused) => {
-                return RestAnswer::plain(refused.payload(&canonical.server, &canonical.tool));
-            }
-        };
         let bound = if matches!(&target, Target::Native) {
             let Ok(bound) = in_process::bind_native_dispatch(
                 inbound,
@@ -647,12 +641,38 @@ impl CallEntry {
         if !intercept::admits_effect(&*policy, &context) {
             return RestAnswer::plain(super::call_tool::failure("policy evaluation unavailable"));
         }
+        if context
+            .request_budget
+            .as_ref()
+            .and_then(|budget| budget.deadline())
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            // The request crossed its deadline in this poll, before taking dispatch custody.
+            return RestAnswer {
+                result: super::request_budget::pre_dispatch_reply(
+                    &self.cancel,
+                    scope.zip(call_id),
+                    &canonical.server,
+                    &canonical.tool,
+                ),
+                form: super::proxy_backend::RestForm::DeadlineElapsed,
+            };
+        }
+        let running = match self.cancel.admit(scope, call_id) {
+            Ok(running) => running,
+            Err(refused) => {
+                return RestAnswer::plain(refused.payload(&canonical.server, &canonical.tool));
+            }
+        };
         match (target, proxy) {
             (Target::Proxy, Some(proxy)) => {
                 let (tools, proxy) = (Arc::clone(&self.tools), Arc::clone(proxy));
                 let (inbound, body) = (inbound.clone(), body.clone());
                 let intent = intent.map(str::to_owned);
                 let (server, tool) = (canonical.server.clone(), canonical.tool.clone());
+                if let Some(budget) = &context.request_budget {
+                    budget.dispatched();
+                }
                 let work = async move {
                     let _running = running;
                     let leg = proxy_backend::RestLeg {
@@ -712,6 +732,9 @@ impl CallEntry {
                     intent: intent.map(str::to_owned),
                     bound,
                 };
+                if let Some(budget) = &context.request_budget {
+                    budget.dispatched();
+                }
                 RestAnswer::plain(self.native(context, leg, running).await)
             }
         }
