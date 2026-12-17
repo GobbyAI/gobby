@@ -294,6 +294,31 @@ async fn get_matches_python() {
 }
 
 #[tokio::test]
+async fn get_preserves_postgres_uuid_input_forms() {
+    let db = database(true).await;
+    let family = MemoryFamily::record_fixture();
+    let family: &dyn RouteFamily<()> = &family;
+    family.start(&context(pool(db.url()))).await.unwrap();
+    let canonical = get(family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(canonical.0, StatusCode::OK);
+    let mut mismatches = Vec::new();
+    for reference in [
+        "a1c5-32a9-91d3-55d0-8bd2-534f-4e76-7e42",
+        "%7BA1C532A9-91D355D0-8BD2-534F4E767E42%7D",
+        "a1c532a991d355d08bd2534f4e767e42",
+    ] {
+        let actual = get(family, &format!("/api/memories/{reference}")).await;
+        if actual != canonical {
+            mismatches.push((reference, actual.0));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "alternate UUID lookups: {mismatches:?}"
+    );
+}
+
+#[tokio::test]
 async fn get_prefix_distinguishes_absence_and_ambiguity() {
     let db = database(true).await;
     let family = MemoryFamily::record_fixture();
