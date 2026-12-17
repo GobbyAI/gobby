@@ -1,16 +1,18 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde_json::Value;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{Listing, Terminal};
+use crate::command::operator::escape_terminal_text;
 
 struct Row<'a> {
     task: &'a Value,
     prefix: String,
     muted: bool,
     reference: String,
-    session: &'a str,
+    session: Cow<'a, str>,
 }
 
 pub(super) fn rows(listing: &Listing, group_by_project: bool, terminal: Terminal) -> String {
@@ -23,7 +25,7 @@ pub(super) fn rows(listing: &Listing, group_by_project: bool, terminal: Terminal
         .max(6);
     let session_width = rendered
         .iter()
-        .map(|row| visual_width(row.session))
+        .map(|row| visual_width(&row.session))
         .max()
         .unwrap_or(0);
     let session_width = if session_width > 0 {
@@ -44,7 +46,7 @@ pub(super) fn rows(listing: &Listing, group_by_project: bool, terminal: Terminal
             if index > 0 {
                 output.push('\n');
             }
-            let header = format!("{project} ({})", group.len());
+            let header = format!("{} ({})", escape_terminal_text(project), group.len());
             output.push_str(&dim(header, terminal.color));
             output.push('\n');
         }
@@ -95,7 +97,10 @@ fn ordered_rows(listing: &Listing) -> Vec<Row<'_>> {
                 .as_i64()
                 .filter(|&sequence| sequence != 0)
                 .map_or_else(
-                    || id.chars().take(8).collect(),
+                    || {
+                        let short_id: String = id.chars().take(8).collect();
+                        escape_terminal_text(&short_id).into_owned()
+                    },
                     |sequence| format!("#{sequence}"),
                 );
             ordered.push(Row {
@@ -103,7 +108,7 @@ fn ordered_rows(listing: &Listing) -> Vec<Row<'_>> {
                 prefix,
                 muted: position >= listing.rows.len() || state["is_closed"] == true,
                 reference,
-                session,
+                session: escape_terminal_text(session),
             });
             let siblings = &children[position];
             for (index, child) in siblings.iter().copied().enumerate().rev() {
@@ -183,7 +188,7 @@ fn render_row(
     let title = format!(
         "{}{}",
         row.prefix,
-        row.task["title"].as_str().unwrap_or_default()
+        escape_terminal_text(row.task["title"].as_str().unwrap_or_default())
     );
     let title = truncate(&title, title_width);
     let mut line = String::new();
@@ -197,7 +202,7 @@ fn render_row(
     if session_width > 0 {
         line.push_str("  ");
         let mut session = String::new();
-        push_column(&mut session, row.session, session_width);
+        push_column(&mut session, &row.session, session_width);
         line.push_str(&dim(session, color && !row.session.is_empty()));
     }
     dim(line, color && row.muted)

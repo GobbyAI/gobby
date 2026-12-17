@@ -151,7 +151,7 @@ async fn list_rejects_unresolved_project_before_listing() {
     }
 }
 
-async fn show_replay(name: &str, result: Value) {
+async fn show_replay(name: &str, result: Value) -> usize {
     let case = golden(name);
     let daemon = MockDaemon::start("operator").await;
     daemon.enqueue(
@@ -162,29 +162,32 @@ async fn show_replay(name: &str, result: Value) {
     );
     replay(&case, &daemon).await;
     let requests = daemon.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].target, SHOW_PATH);
-    assert_eq!(requests[0].method, "POST");
+    let request = requests.first().expect("session show request");
+    assert_eq!(request.target, SHOW_PATH);
+    assert_eq!(request.method, "POST");
     assert_eq!(
-        requests[0].body,
+        request.body,
         Some(json!({"session_id": case.invocation.argv[2]}))
     );
+    requests.len()
 }
 
 #[tokio::test]
 async fn show_seeded_matches_recorded_cli() {
     let mut row = session();
     row["found"] = json!(true);
-    show_replay("cli_v3_sessions_show_seeded", row).await;
+    let requests = show_replay("cli_v3_sessions_show_seeded", row).await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
 async fn show_unknown_matches_recorded_cli() {
-    show_replay(
+    let requests = show_replay(
         "cli_v3_sessions_show_unknown",
         json!({"found": false, "error": "Session not found"}),
     )
     .await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
@@ -274,4 +277,74 @@ async fn show_delegates_short_reference_and_renders_text() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].target, SHOW_PATH);
     assert_eq!(requests[0].body, Some(json!({"session_id": "#31"})));
+}
+
+#[tokio::test]
+async fn list_escapes_terminal_references_and_attention_reasons() {
+    let daemon = MockDaemon::start("operator").await;
+    let mut row = session();
+    row["ref"] = json!("Test\nProject#31");
+    row["source"] = json!("agent\tname");
+    daemon.enqueue(
+        "GET",
+        LIST_PATH,
+        200,
+        json!({"sessions": [row], "count": 1}),
+    );
+    daemon.enqueue(
+        "GET",
+        ATTENTION_PATH,
+        200,
+        json!({"entries": [
+            {"session_id": SESSION, "attention": {"state": "blocked", "reason": "Review\rrequired"}}
+        ]}),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = sessions::run(&["list".into()], cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "Found 1 sessions:\n\n✓ Test\\nProject#31 a3110000  {:<12} {:<28} \n",
+            r"agent\tname", r"! Review\rrequired"
+        )
+    );
+}
+
+#[tokio::test]
+async fn show_escapes_terminal_branch_and_summary_and_keeps_json_values() {
+    let daemon = MockDaemon::start("operator").await;
+    let branch = "feature\u{1b}/résumé";
+    let summary = "One line\nSecond\u{85} line";
+    let mut row = session();
+    row["found"] = json!(true);
+    row["git_branch"] = json!(branch);
+    row["summary_markdown"] = json!(summary);
+    for _ in 0..2 {
+        daemon.enqueue(
+            "POST",
+            SHOW_PATH,
+            200,
+            json!({"success": true, "result": &row}),
+        );
+    }
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let args = ["show", "--json", "#31"].map(str::to_owned);
+    let output = sessions::run(&args, cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    let decoded: Value = serde_json::from_str(&output.stdout).expect("session JSON");
+    assert_eq!(decoded["git_branch"], branch);
+    assert_eq!(decoded["summary_markdown"], summary);
+
+    let args = ["show", "#31"].map(str::to_owned);
+    let output = sessions::run(&args, cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "Session: {SESSION}\nStatus: completed\nSource: codex\nProject: {PROJECT}\nBranch: feature\\u{{1b}}/résumé\nCreated: {CREATED}\nUpdated: {CREATED}\n\nSummary:\nOne line\nSecond\\u{{85}} line\n"
+        )
+    );
 }
