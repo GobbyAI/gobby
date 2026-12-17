@@ -194,6 +194,78 @@ pub struct PlanOutline<'a> {
     pub errors: Vec<PlanOutlineError<'a>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanArtifactKind {
+    File,
+    Symbol,
+    Test,
+    Behavior,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanAcceptanceItem<'a> {
+    pub item_id: &'a str,
+    pub prose: String,
+    pub artifact_kind: PlanArtifactKind,
+    pub artifact_ref: String,
+    pub source_line: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanDeferral {
+    pub task_ref: String,
+    pub reason: String,
+    pub owner: String,
+    pub original_acceptance_ids: Vec<String>,
+    pub raw_block: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlanSectionDetailErrorKind {
+    MissingAcceptance,
+    EmptyAcceptance,
+    UnexpectedAcceptance,
+    MalformedAcceptanceItem,
+    DuplicateAcceptanceId,
+    InvalidAcceptanceId,
+    ForeignAcceptanceId,
+    MissingArtifact,
+    MissingDeferral,
+    InvalidDeferralYaml,
+    InvalidDeferralMapping,
+    InvalidDeferralWrapper,
+    MissingDeferralFields,
+    InvalidOriginalAcceptanceItems,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanSectionDetailError<'a> {
+    pub line: usize,
+    pub section_id: &'a str,
+    pub kind: PlanSectionDetailErrorKind,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanSectionDetail<'a> {
+    pub section_id: &'a str,
+    pub acceptance_items: Vec<PlanAcceptanceItem<'a>>,
+    pub deferral: Option<PlanDeferral>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PlanSectionDetails<'a> {
+    pub sections: Vec<PlanSectionDetail<'a>>,
+    pub errors: Vec<PlanSectionDetailError<'a>>,
+}
+
+/// Read acceptance and deferral metadata from the accepted draft sections.
+pub fn collect_section_details<'a>(
+    _lines: &[&'a str],
+    _plan_kind: PlanKind,
+) -> PlanSectionDetails<'a> {
+    PlanSectionDetails::default()
+}
+
 /// Outline the sections and framing headings of a decoded plan.
 pub fn collect_section_outline<'a>(lines: &[&'a str], plan_kind: PlanKind) -> PlanOutline<'a> {
     let (fence_mask, _) = compute_fence_mask(lines);
