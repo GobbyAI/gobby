@@ -4,12 +4,13 @@ use tokio::sync::Semaphore;
 
 use super::{
     AdmittedDelivery, Arc, BoxFut, DispatchError, DriverError, Duration, EpochScope, FOREIGN,
-    FOREIGN_SESSION, Fixture, HUB, HookCallerScope, HookDecision, HookDispatchComposition,
-    HookEvent, HookEventType, HookManager, HookRows, HubRuleSource, Instant, LOCAL_SESSION, Mutex,
-    NativeRuleDriver, OffsetDateTime, OwnedHubDriverStore, PROJECT, PassProject, Pool,
-    PoolSettings, Release, Seen, SessionCoordinator, SessionSource, StatusSink,
-    UnboundCompactionReader, UnboundDeferredMaterialization, Uuid, WorkerOps, database,
-    deliver_event, event, hook_definition_reads, json, seed, test_processor,
+    FOREIGN_SESSION, Fixture, HUB, HandoffFixture, HookCallerScope, HookDecision,
+    HookDispatchComposition, HookEvent, HookEventType, HookManager, HookRows, HubRuleSource,
+    Instant, LOCAL_SESSION, Mutex, NativeRuleDriver, OffsetDateTime, OwnedHubDriverStore, PROJECT,
+    PassProject, Pool, PoolSettings, Release, RouteBackend, RouteLatch, Seen, SessionCoordinator,
+    SessionSource, StatusSink, UnboundCompactionReader, UnboundDeferredMaterialization, Uuid,
+    WorkerOps, WsRoutes, database, deliver_event, event, hook_definition_reads, json, seed,
+    test_processor,
 };
 use crate::{
     front_door::hook_runtime::{
@@ -109,7 +110,18 @@ fn dormant_dispatch_composes_all_opted_in_owners() -> anyhow::Result<()> {
                 transcript_permits: Arc::new(Semaphore::new(1)),
                 config,
             });
-            let activation = ActivationRecorder::default();
+            let activation = ActivationRecorder {
+                fixture: Arc::new(Fixture {
+                    handoff: Some(HandoffFixture {
+                        terminals: RouteLatch::new(RouteBackend::Proxy, WsRoutes::Registered)?,
+                        route: None,
+                        eligible_attempt: None,
+                        requested: Mutex::default(),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
             let fixture = &activation.fixture;
             let driver = NativeRuleDriver::new(
                 HubRuleSource::new(Arc::clone(&pool)),
@@ -159,10 +171,18 @@ fn dormant_dispatch_composes_all_opted_in_owners() -> anyhow::Result<()> {
             );
             fixture.seen.lock().unwrap().clear();
 
-            for session in [FOREIGN_SESSION, LOCAL_SESSION] {
+            for (session, foreign_originator) in [
+                (FOREIGN_SESSION, false),
+                (LOCAL_SESSION, true),
+                (LOCAL_SESSION, false),
+            ] {
                 let mut delivery_event = hook.clone();
                 delivery_event.session_id = session.to_string();
                 delivery_event.metadata.insert("_platform_session_id".into(), json!(session));
+                if foreign_originator {
+                    delivery_event.data.insert("tool_name".into(), json!("mcp__gobby__call_tool"));
+                    delivery_event.data.insert("tool_input".into(), json!({"session_id": FOREIGN_SESSION}));
+                }
                 let response = composition.dispatch_with_owners(
                     &mut manager,
                     AdmittedDelivery {
@@ -208,6 +228,13 @@ fn dormant_dispatch_composes_all_opted_in_owners() -> anyhow::Result<()> {
                     assert!(matches!(response, Err(DispatchError::CallerScopeRefused)));
                     assert!(fixture.seen.lock().unwrap().is_empty());
                     assert_eq!(effects, (false, "before-assembly", false, true, vec![]));
+                } else if foreign_originator {
+                    assert_eq!(response?.decision, HookDecision::Block);
+                    assert!(fixture.seen.lock().unwrap().is_empty());
+                    assert_eq!(
+                        effects, (true, "from-admitted-hook", false, true, vec![]),
+                        "originator refusal follows pulse and ingress, and precedes transcript and binding reads"
+                    );
                 } else {
                     assert_eq!(response?.decision, HookDecision::Allow);
                     assert_eq!(
@@ -222,6 +249,54 @@ fn dormant_dispatch_composes_all_opted_in_owners() -> anyhow::Result<()> {
                         effects,
                         (true, "from-admitted-hook", true, false, vec![(LOCAL_SESSION, true)]),
                         "admitted dispatch must assemble pulse, ingress, transcript, binding and activation"
+                    );
+                }
+            }
+
+            let abandoned: bool = pool.get().await?.query_one(
+                "SELECT (variables #>> '{task_tool_bindings,codex:failed,abandoned}')::boolean
+                 FROM session_variables WHERE session_id = $1",
+                &[&LOCAL_SESSION],
+            ).await?.try_get(0)?;
+            assert!(abandoned, "the first hook must retire the failed binding");
+            for (execution, abandoned) in [("ordinary", false), ("failed", true)] {
+                fixture.seen.lock().unwrap().clear();
+                let mut post = hook.clone();
+                post.event_type = HookEventType::AfterTool;
+                post.metadata.insert("_native_hook_type".into(), json!("PostToolUse"));
+                post.data.insert("verification_execution_id".into(), json!(execution));
+                let response = composition.dispatch_with_owners(
+                    &mut manager,
+                    AdmittedDelivery {
+                        event: &mut post,
+                        receipt_delivery_id: None,
+                        scope: EpochScope::Local,
+                        caller: Some(HookCallerScope::Project {
+                            caller_project: PROJECT,
+                            admitted_project: Some(PROJECT),
+                        }),
+                        received_at: OffsetDateTime::UNIX_EPOCH,
+                        deadline: Instant::now() + Duration::from_secs(5),
+                        admission: &mut Release,
+                    },
+                    DormantHookOwners {
+                        processor: &processor,
+                        activity_pulse: &pulse,
+                        native_bindings: &reads,
+                        activation: &activation,
+                    },
+                ).await?;
+                assert_eq!(response.decision, HookDecision::Allow);
+                let seen = fixture.seen.lock().unwrap();
+                if abandoned {
+                    assert!(
+                        seen.is_empty(),
+                        "an abandoned Codex post must stop before rules or handler effects: {seen:?}"
+                    );
+                } else {
+                    assert!(
+                        seen.contains(&Seen::Handler(json!(LOCAL_SESSION))),
+                        "ordinary post must reach the handler: {seen:?}"
                     );
                 }
             }
