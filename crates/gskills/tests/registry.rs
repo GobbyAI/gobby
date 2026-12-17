@@ -8,8 +8,8 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
 use gobby_skills::delivery::{Completion, DeliveryTool};
-use gobby_skills::model::{RegistryEvent, SkillUpdate};
-use gobby_skills::registry::{Registry, installed_trigger_metadata};
+use gobby_skills::model::{RegistryEvent, SkillMetadata, SkillUpdate};
+use gobby_skills::registry::{Registry, installed_trigger_metadata, visible_skill_metadata};
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
@@ -305,6 +305,109 @@ async fn installed_trigger_metadata_respects_scope_enablement_and_order() -> Res
     assert_eq!(
         installed_trigger_metadata(&pool, None).await?,
         expected("global")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn visible_skill_metadata_respects_scope_and_enablement() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let project = fixture.project("visible-project").await?;
+    let other = fixture.project("visible-other-project").await?;
+    for (name, scope, description, enabled) in [
+        ("visible-a", None, "global a", true),
+        ("visible-a", Some(project), "local a", true),
+        ("visible-b", None, "global b", true),
+        ("visible-b", Some(project), "disabled local b", false),
+        ("visible-c", None, "disabled global c", false),
+        ("visible-d", Some(other), "foreign d", true),
+        ("visible-e", None, "deleted e", true),
+    ] {
+        let id = fixture.skill(name, scope).await?;
+        fixture
+            .client
+            .execute(
+                "UPDATE skills SET description = $2, enabled = $3 WHERE id = $1",
+                &[&id, &description, &enabled],
+            )
+            .await?;
+        if name == "visible-e" {
+            fixture.retire(id).await?;
+        }
+    }
+
+    let pool = fixture.pool()?;
+    for (scope, enabled_only, expected) in [
+        (Some(project), true, vec!["local a", "global b"]),
+        (
+            Some(project),
+            false,
+            vec!["local a", "disabled local b", "disabled global c"],
+        ),
+        (None, true, vec!["global a", "global b"]),
+        (
+            None,
+            false,
+            vec!["global a", "global b", "disabled global c"],
+        ),
+    ] {
+        let descriptions: Vec<String> = visible_skill_metadata(&pool, scope, enabled_only)
+            .await?
+            .into_iter()
+            .map(|skill| skill.description)
+            .collect();
+        assert_eq!(descriptions, expected, "{scope:?} {enabled_only}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn visible_skill_metadata_returns_columns() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let nested = fixture.skill("columns-a", None).await?;
+    fixture.skill("columns-b", None).await?;
+    let bare = fixture.skill("columns-c", None).await?;
+    fixture
+        .client
+        .execute(
+            "UPDATE skills SET source_type = 'fixture',
+                    metadata = '{\"gobby\": {\"internal\": true}}' WHERE id = $1",
+            &[&nested],
+        )
+        .await?;
+    fixture
+        .client
+        .execute("UPDATE skills SET metadata = NULL WHERE id = $1", &[&bare])
+        .await?;
+
+    let skill = |name: &str, internal, source_type: Option<&str>, metadata| SkillMetadata {
+        name: name.to_owned(),
+        description: "Original".to_owned(),
+        internal,
+        source_type: source_type.map(str::to_owned),
+        metadata,
+    };
+    assert_eq!(
+        visible_skill_metadata(&fixture.pool()?, None, true).await?,
+        [
+            skill(
+                "columns-a",
+                true,
+                Some("fixture"),
+                Some(json!({"gobby": {"internal": true}})),
+            ),
+            skill(
+                "columns-b",
+                false,
+                None,
+                Some(json!({"category": "synthetic"})),
+            ),
+            skill("columns-c", false, None, None),
+        ]
     );
     Ok(())
 }

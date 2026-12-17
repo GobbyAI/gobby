@@ -2,7 +2,7 @@
 
 use std::{path::Path, process::Command};
 
-use gobby_plans::completion::has_landed_task_commit;
+use gobby_plans::completion::{has_landed_recorded_task_commit, has_landed_task_commit};
 
 #[test]
 fn one_commit_must_reach_both_heads() {
@@ -73,12 +73,75 @@ fn unavailable_checkout_or_invalid_commit_proves_nothing() {
     assert!(!prove(&shared, &shared, &[]));
 }
 
+#[test]
+fn recorded_commit_prefix_must_resolve_identically_in_both_checkouts() {
+    let runtime = runtime();
+    let prove_recorded = |shared: &Path, validated: &Path, ids: &[&str]| {
+        runtime.block_on(has_landed_recorded_task_commit(shared, validated, ids))
+    };
+    // Empty root commits with the fixed fixture identity and dates below share four hex digits.
+    for (object_format, first_subject, second_subject) in [
+        ("--object-format=sha1", "Collision 373", "Collision 379"),
+        ("--object-format=sha256", "Collision 14", "Collision 252"),
+    ] {
+        let temp = tempfile::tempdir().expect("temporary checkout parent");
+        let root = temp
+            .path()
+            .canonicalize()
+            .expect("canonical temporary path");
+        let shared = root.join("shared");
+        let validated = root.join("validated");
+        let other = root.join("other");
+        init(&shared, object_format);
+        init(&other, object_format);
+        let head = commit(&shared, first_subject);
+        let other_head = commit(&other, second_subject);
+        let prefix = &head[..4];
+        assert_ne!(head, other_head);
+        assert_eq!(
+            prefix,
+            &other_head[..4],
+            "collision fixture in {object_format}"
+        );
+        git(
+            &shared,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                validated.to_str().expect("fixture path"),
+                &head,
+            ],
+        );
+
+        assert!(
+            prove_recorded(&shared, &validated, &[prefix]),
+            "unique recorded prefix in {object_format}"
+        );
+        assert!(!prove_recorded(&shared, &other, &[prefix]));
+        assert!(!prove_recorded(
+            &shared,
+            &validated,
+            &["HEAD", &format!("{head}^{{commit}}")]
+        ));
+
+        let tree = git(&shared, &["rev-parse", "HEAD^{tree}"]);
+        let colliding = git(&shared, &["commit-tree", &tree, "-m", second_subject]);
+        assert_eq!(colliding, other_head);
+        assert!(!prove_recorded(&shared, &validated, &[prefix]));
+        assert!(prove_recorded(&shared, &validated, &[&head]));
+    }
+}
+
 fn prove(shared: &Path, validated: &Path, commits: &[&str]) -> bool {
+    runtime().block_on(has_landed_task_commit(shared, validated, commits))
+}
+
+fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("checkout read runtime")
-        .block_on(has_landed_task_commit(shared, validated, commits))
 }
 
 fn init(path: &Path, object_format: &str) {
@@ -106,6 +169,8 @@ fn git(path: &Path, args: &[&str]) -> String {
         .env("PATH", std::env::var_os("PATH").expect("fixture Git path"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
         .current_dir(path)
         .args([
             "-c",
