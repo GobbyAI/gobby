@@ -70,7 +70,7 @@ pub struct GrantContext {
 /// route answers 401 `missing_grant`, as Python answers with no grant service.
 pub trait GrantService: Send + Sync {
     /// The live signing context, or `None` when there is none.
-    fn context(&self) -> Option<GrantContext>;
+    fn context(&self) -> BoxFut<'_, Result<Option<GrantContext>, LookupError>>;
 
     /// Python's durable principal revocation callback (`_grant_principal_revoked`): whether
     /// the grant's credential generation is revoked. A grant with no generation, and a
@@ -80,6 +80,12 @@ pub trait GrantService: Send + Sync {
         &'a self,
         grant: &'a GrantBundle,
     ) -> BoxFut<'a, Result<bool, LookupError>>;
+}
+
+/// A production authority installed for one route family.
+pub struct FamilyGrantService {
+    pub family: &'static str,
+    pub service: Arc<dyn GrantService>,
 }
 
 /// One row the table binds, with the family that declared it.
@@ -291,12 +297,11 @@ pub(super) fn bound_row(
     state: &FrontDoorState,
     method: &Method,
     path: &str,
-) -> Option<&'static GrantRequirement> {
-    let bound = match state.context.extension::<GrantTable>() {
+) -> Option<(&'static str, &'static GrantRequirement)> {
+    match state.context.extension::<GrantTable>() {
         Some(table) => table.bound(method, path),
         None => GrantTable::production().bound(method, path),
-    };
-    bound.map(|(_, requirement)| requirement)
+    }
 }
 
 /// The admission of a request on the bound row `row`, after the class B decision and the
@@ -306,9 +311,9 @@ pub(super) async fn admit(
     request: &AdmissionRequest<'_>,
     key: Option<&ResolvedKey>,
     break_glass: bool,
-    row: &GrantRequirement,
+    bound: (&str, &GrantRequirement),
 ) -> Admission {
-    match admitted(state, request, key, break_glass, row).await {
+    match admitted(state, request, key, break_glass, bound).await {
         Ok(caller) => Admission::Admitted(Caller::RuntimeGrant(Box::new(caller))),
         Err(refusal) => Admission::Rejected(refusal),
     }
@@ -319,8 +324,9 @@ async fn admitted(
     request: &AdmissionRequest<'_>,
     key: Option<&ResolvedKey>,
     break_glass: bool,
-    row: &GrantRequirement,
+    bound: (&str, &GrantRequirement),
 ) -> Result<RuntimeGrantCaller, Refusal> {
+    let (family, row) = bound;
     let bearer = accepted_bearer(state, request, key, break_glass)
         .await?
         .ok_or_else(|| refused("missing_auth"))?;
@@ -330,14 +336,24 @@ async fn admitted(
         .map(latin1)
         .filter(|raw| !raw.trim_matches(is_py_space).is_empty())
         .ok_or_else(|| refused("missing_grant"))?;
-    let service = state
+    let scoped = state
         .context
-        .extension::<Arc<dyn GrantService>>()
+        .extension::<FamilyGrantService>()
+        .filter(|binding| binding.family == family);
+    let fallback = state.context.extension::<Arc<dyn GrantService>>();
+    let service = scoped
+        .as_ref()
+        .map(|binding| binding.service.as_ref())
+        .or_else(|| fallback.as_deref().map(Arc::as_ref))
         .ok_or_else(|| refused("missing_grant"))?;
-    let context = service.context().ok_or_else(|| refused("missing_grant"))?;
+    let context = service
+        .context()
+        .await
+        .map_err(|_| authority_unavailable())?
+        .ok_or_else(|| refused("missing_grant"))?;
     let grant = decode_grant_header(&raw).map_err(|_| invalid_grant())?;
     let now = unix_now();
-    present(service.as_ref().as_ref(), &context, &grant, now, None).await?;
+    present(service, &context, &grant, now, None).await?;
     let claims = match &bearer {
         GrantBearer::Agent(claims) => Some(claims),
         GrantBearer::Operator { .. } | GrantBearer::BreakGlass => None,
@@ -351,14 +367,7 @@ async fn admitted(
     {
         return Err(refused("forged_identity"));
     }
-    present(
-        service.as_ref().as_ref(),
-        &context,
-        &grant,
-        now,
-        Some(&row.required),
-    )
-    .await?;
+    present(service, &context, &grant, now, Some(&row.required)).await?;
     Ok(RuntimeGrantCaller {
         principal: grant.principal.clone(),
         grant,
