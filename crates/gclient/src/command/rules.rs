@@ -228,7 +228,7 @@ async fn list(words: &Words, client: &OperatorClient) -> Result<OperatorOutput, 
         .ok_or_else(|| CommandError::connection("invalid rule listing"))?;
     if words.json {
         let rules: Vec<Value> = rules.iter().map(|rule| pick(rule, SUMMARY)).collect();
-        return OperatorOutput::json(&json!({"count": rules.len(), "rules": rules}));
+        return OperatorOutput::json(&json!({"rules": rules, "count": rules.len()}));
     }
     if rules.is_empty() {
         return Ok(printed("No rules found.\n".into()));
@@ -277,7 +277,9 @@ async fn show(
             message: format!("Rule not found: {}", words.name),
         });
     }
-    let body = reply.into_json()?;
+    let mut body = reply.into_json()?;
+    // Python's storage hands every stored object on with sorted keys.
+    body.sort_all_objects();
     let rule = &body["rule"];
     if !rule.is_object() {
         return Err(CommandError::connection("invalid rule in daemon response"));
