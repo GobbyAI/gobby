@@ -11,11 +11,14 @@ use tokio::sync::Semaphore;
 
 use super::*;
 use crate::{
+    agent_workspaces::AgentWorkspaceBinding,
     front_door::hook_runtime::{
         observer_host::{ComposedObserverReads, ObserverHost},
         policy::UnboundActivation,
     },
-    hook_deferred_activation::{HubDeferredMaterialization, HubTranscriptRederive, UnboundStep},
+    hook_deferred_activation::{
+        HubDeferredMaterialization, HubMaterializedActivation, HubTranscriptRederive, UnboundStep,
+    },
     hook_dispatch_composition::DormantHookOwners,
     hook_preparation_composition::test_processor,
     nodes::hooks::codex_observations::SessionCodexObservations,
@@ -193,7 +196,11 @@ fn replay(row: &Value, manifest: &Value) -> Result<(&'static str, Verdict, Strin
                 rules: Arc::clone(&driver),
                 webhooks: activation_ports.clone(),
                 help: activation_ports.clone(),
-                body: unbound.clone(),
+                body: Arc::new(HubMaterializedActivation::new(
+                    Arc::clone(pool),
+                    AgentWorkspaceBinding::new(checkout.join("agent-workspaces")),
+                    HUB,
+                )),
                 transcript: Arc::new(HubTranscriptRederive::new(
                     Arc::clone(pool),
                     Arc::new(|_| {}),

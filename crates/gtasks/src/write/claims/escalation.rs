@@ -75,10 +75,10 @@ async fn lock_task(
             &format!(
                 "SELECT t.claimed_by_session_id, t.seq_num, ({}), t.created_in_session_id,
                         t.delegated_by_session_id
-                 FROM tasks t WHERE t.id = $1 AND t.project_id = $2 FOR UPDATE OF t",
+                 FROM tasks t WHERE t.id = $1 FOR UPDATE OF t",
                 projected_state()
             ),
-            &[&escalation.task_id, &escalation.project_id],
+            &[&escalation.task_id],
         )
         .await?
     else {

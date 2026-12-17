@@ -55,7 +55,7 @@ fn webhook_base_url(value: &Json) -> Result<Json, String> {
 }
 
 /// `validate_endpoint_url(value, field_name=field)` with the http/https schemes.
-fn validate_endpoint_url(value: &str, field: &str) -> Result<String, String> {
+pub fn validate_endpoint_url(value: &str, field: &str) -> Result<String, String> {
     let normalized = strip(value);
     if normalized.is_empty() {
         return Err(format!("{field} must not be empty"));

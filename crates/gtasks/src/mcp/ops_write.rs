@@ -1,10 +1,10 @@
 //! The dormant `gobby-tasks-ops` annotation writes (`tasks/_affected_files.py:186-241`,
 //! `tasks/_artifacts.py:104-290`).
 //!
-//! Each tool resolves the task in the caller's project and gives that connection back, then
-//! writes in one transaction whose first step is Python's claim authority rule. A task of
-//! another project answers as a task that does not exist (a declared difference: Python
-//! resolves a UUID in any project).
+//! Each tool resolves the task as Python does (`#N` and paths in the caller's project, a UUID
+//! in any project) and gives that connection back, then writes in one transaction whose first
+//! step is Python's claim authority rule. A `manage_task_claims` grant counts only in the
+//! caller's own project.
 
 mod descriptors;
 
@@ -267,8 +267,8 @@ fn writer(context: &ToolContext) -> Result<(&str, Option<&str>), ToolError> {
     }
 }
 
-/// Resolve `reference` in the caller's project on a connection given back before the write.
-/// A refusal is the tool's answer.
+/// Resolve `reference` as Python does (a UUID in any project) on a connection given back
+/// before the write. A refusal is the tool's answer.
 async fn target(
     pool: &Pool,
     current_machine: Uuid,
@@ -286,10 +286,7 @@ async fn target(
     };
     let task_id = Uuid::parse_str(&id).map_err(raised)?;
     let row = client
-        .query_opt(
-            "SELECT seq_num FROM tasks WHERE id = $1 AND project_id = $2",
-            &[&task_id, &project_id],
-        )
+        .query_opt("SELECT seq_num FROM tasks WHERE id = $1", &[&task_id])
         .await
         .map_err(raised)?;
     let Some(row) = row else {
