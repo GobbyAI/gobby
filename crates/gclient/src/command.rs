@@ -6,6 +6,7 @@ pub mod operator;
 mod refs;
 pub mod rules;
 pub mod sessions;
+pub mod skills;
 mod verbs;
 
 use std::collections::{BTreeMap, BTreeSet};
