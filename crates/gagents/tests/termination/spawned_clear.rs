@@ -88,7 +88,7 @@ fn an_unchanged_spawned_session_records_one_cancel_intent() {
     fixture.seed_run(RUN, "running", None);
     let session_external = external(RUN);
     let (outcome, stored) = runtime().block_on(async {
-        let pool = fixture.armed_pool("gobby-gagents-spawned-clear");
+        let pool = fixture.armed_pool("gobby-gdaemon-spawned-clear");
         let outcome = schedule_spawned_clear(&pool, &cleared(session_for(RUN), &session_external))
             .await
             .map_err(|error| error.to_string());
@@ -148,7 +148,7 @@ fn a_changed_or_missing_session_schedules_nothing() {
         },
     ];
     let (outcomes, missing, stored) = runtime().block_on(async {
-        let pool = fixture.armed_pool("gobby-gagents-spawned-clear-changed");
+        let pool = fixture.armed_pool("gobby-gdaemon-spawned-clear-changed");
         let mut outcomes = Vec::new();
         for session in &changed {
             outcomes.push(schedule_spawned_clear(&pool, session).await);
@@ -184,7 +184,7 @@ fn an_unmanaged_session_is_kept() {
     seed_unbound(&fixture, EMPTY_SPAWNER, 0, Some(""));
     let empty_external = format!("spawned-clear-{EMPTY_SPAWNER}");
     let outcomes = runtime().block_on(async {
-        let pool = fixture.armed_pool("gobby-gagents-spawned-clear-unmanaged");
+        let pool = fixture.armed_pool("gobby-gdaemon-spawned-clear-unmanaged");
         [
             schedule_spawned_clear(&pool, &cleared(PARENT, "ended-run-parent")).await,
             schedule_spawned_clear(&pool, &cleared(EMPTY_SPAWNER, &empty_external)).await,
@@ -206,7 +206,7 @@ fn a_spawned_session_without_a_run_is_unavailable() {
     seed_unbound(&fixture, SPAWNER_ONLY, 0, Some("synthetic-spawner"));
     let externals = [DEPTH_ONLY, SPAWNER_ONLY].map(|id| format!("spawned-clear-{id}"));
     let outcomes = runtime().block_on(async {
-        let pool = fixture.armed_pool("gobby-gagents-spawned-clear-unbound");
+        let pool = fixture.armed_pool("gobby-gdaemon-spawned-clear-unbound");
         let mut outcomes = Vec::new();
         for (id, external_id) in [DEPTH_ONLY, SPAWNER_ONLY].iter().zip(&externals) {
             outcomes.push(schedule_spawned_clear(&pool, &cleared(*id, external_id)).await);
@@ -229,7 +229,7 @@ fn an_ended_run_is_left_as_it_is() {
     fixture.seed_run(ENDED_RUN, "success", None);
     let session_external = external(ENDED_RUN);
     let (outcome, stored) = runtime().block_on(async {
-        let pool = fixture.armed_pool("gobby-gagents-spawned-clear-ended");
+        let pool = fixture.armed_pool("gobby-gdaemon-spawned-clear-ended");
         let outcome =
             schedule_spawned_clear(&pool, &cleared(session_for(ENDED_RUN), &session_external))
                 .await
