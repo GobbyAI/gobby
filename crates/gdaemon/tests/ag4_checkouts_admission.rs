@@ -531,6 +531,22 @@ fn checkout_routes_admit_only_the_verified_class() {
                 peer: PeerRule::Any,
                 kind: ClaimKind::Any,
             },
+            RouteClaim {
+                method: Some(Method::POST),
+                path: PathMatch::Template("/api/source-control/worktrees/{}/sync"),
+                gate: Gate::AfterRefusal,
+                credential: Credential::AfterAuthenticate,
+                peer: PeerRule::Any,
+                kind: ClaimKind::Any,
+            },
+            RouteClaim {
+                method: Some(Method::POST),
+                path: PathMatch::Template("/api/source-control/clones/{}/sync"),
+                gate: Gate::AfterRefusal,
+                credential: Credential::AfterAuthenticate,
+                peer: PeerRule::Any,
+                kind: ClaimKind::Any,
+            },
         ]
     );
 

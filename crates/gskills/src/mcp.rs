@@ -1,25 +1,14 @@
 //! Dormant MCP delivery family, composed only when explicitly selected.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
-use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::delivery::{Completion, DeliveryTool};
+use crate::delivery::{Completion, DeliveryRequest, DeliveryTool};
 use crate::registry::Registry;
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct DeliveryRequest {
-    name: Option<String>,
-    names: Option<Vec<String>>,
-    levels: Option<BTreeMap<String, String>>,
-    cursor: Option<String>,
-}
 
 /// Explicitly composed delivery entry for the native gateway.
 pub struct DeliveryFamily {
@@ -38,9 +27,27 @@ impl ToolFamily for DeliveryFamily {
         ToolServer::new(
             "gobby-skills",
             "Skills registry and delivery",
-            vec![ToolDefinition::new(
+            vec![ToolDefinition::from_input_schema(
                 "get_skill",
-                "Get exact skill instructions.",
+                "Get exact skill instructions using a brief projection by default. \
+                 Follow next_cursor until null before treating the skill as loaded. \
+                 names=[...] loads several skills and skill:references/<path>.md references in one call, in order; \
+                 levels maps a leveled skill to its level. \
+                 Each batch page lists in page.completed the identities whose final bytes it delivered.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "skill_id": {"type": "string"},
+                        "session_id": {"type": "string"},
+                        "level": {"type": "string"},
+                        "cursor": {"type": "string"},
+                        "brief": {"type": "boolean", "default": true},
+                        "names": {"type": "array"},
+                        "levels": {"type": "object"},
+                    },
+                    "required": [],
+                }),
                 move |context, request| {
                     let registry = Arc::clone(&registry);
                     async move { deliver_entry(&registry, context, request).await }
@@ -53,8 +60,10 @@ impl ToolFamily for DeliveryFamily {
 async fn deliver_entry(
     registry: &Registry,
     context: ToolContext,
-    request: DeliveryRequest,
+    request: Value,
 ) -> Result<Value, ToolError> {
+    let lookup = DeliveryRequest::deserialize(&request)
+        .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
     match context.caller.as_ref() {
         Some(
             ToolCaller::ApiKey { .. }
@@ -74,12 +83,7 @@ async fn deliver_entry(
     // The gateway supplies the dispatch project in ToolContext. The caller's
     // verified identity does not select a registry project.
     let snapshot = registry
-        .delivery_entry_snapshot(
-            &context,
-            request.name.as_deref(),
-            request.names.as_deref(),
-            request.cursor.as_deref(),
-        )
+        .delivery_entry_snapshot(&context, &lookup)
         .await
         .map_err(|error| ToolError::Failed {
             code: error.class().as_str().to_ascii_uppercase(),
@@ -88,10 +92,7 @@ async fn deliver_entry(
     let mut completed = Vec::new();
     let result = snapshot.deliver(
         DeliveryTool::Entry,
-        &json!({
-            "name": request.name, "names": request.names,
-            "levels": request.levels, "cursor": request.cursor,
-        }),
+        &request,
         |page| {
             completed.extend(
                 page.iter()
