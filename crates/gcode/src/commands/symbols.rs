@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::commands::{scope, token_budget};
+use crate::commands::{indexed_paths, scope, token_budget};
 use crate::config::Context;
 use crate::db;
 use crate::index::languages;
@@ -33,7 +33,8 @@ pub fn outline(
     let file = file.to_string();
     let symbols = visibility::visible_symbols_for_file(&mut conn, ctx, &file)?;
 
-    if symbols.is_empty() && !ctx.quiet {
+    // A held checkout is answered from the index alone; the diagnostic stats pathnames.
+    if symbols.is_empty() && !ctx.quiet && crate::config::anchored::current().is_none() {
         eprintln!("{}", outline_missing_diagnostic(&mut conn, ctx, &file));
     }
 
@@ -267,32 +268,36 @@ pub fn symbol(ctx: &Context, id: &str, format: Format) -> anyhow::Result<()> {
     let mut conn = db::connect_readonly(&ctx.database_url)?;
     let sym = visibility::visible_symbol_by_id(&mut conn, ctx, id)?;
 
-    match sym {
+    let read = match sym {
         Some(s) => {
-            if let Some(source) = read_symbol_source(&ctx.project_root, &s)? {
-                match format {
-                    Format::Json => {
-                        let mut result = serde_json::to_value(&s)?;
-                        result["source"] = serde_json::Value::String(source.text);
-                        output::print_json(&result)
-                    }
-                    Format::Text => {
-                        println!("{}", source.text);
-                        Ok(())
-                    }
-                }
-            } else {
-                match format {
-                    Format::Json => output::print_json(&s),
-                    Format::Text => {
-                        println!("{}: file not found on disk", s.file_path);
-                        Ok(())
-                    }
-                }
-            }
+            let source = read_symbol_source(&ctx.project_root, &s)?;
+            // A held checkout answers for a symbol it cannot read as for one that does not exist.
+            (source.is_some() || crate::config::anchored::current().is_none())
+                .then_some((s, source))
         }
-        None => anyhow::bail!("Symbol not found in current project: {id}"),
-    }
+        None => None,
+    };
+    let Some((s, source)) = read else {
+        anyhow::bail!("Symbol not found in current project: {id}");
+    };
+    let printed = match (source, format) {
+        (Some(source), Format::Json) => {
+            let mut result = serde_json::to_value(&s)?;
+            result["source"] = serde_json::Value::String(source.text);
+            output::print_json(&result)
+        }
+        (Some(source), Format::Text) => {
+            println!("{}", source.text);
+            Ok(())
+        }
+        (None, Format::Json) => output::print_json(&s),
+        (None, Format::Text) => {
+            println!("{}: file not found on disk", s.file_path);
+            Ok(())
+        }
+    };
+    crate::config::anchored::print_notes(ctx.quiet);
+    printed
 }
 
 #[derive(Debug)]
@@ -300,14 +305,23 @@ pub(crate) struct ReadSymbolSource {
     pub(crate) text: String,
 }
 
+/// The symbol's source, or `None` when its file is gone. A held checkout gives `None` for every file
+/// it does not reach, and leaves out the reason, which would name the indexed path.
 pub(crate) fn read_symbol_source(
     root: &Path,
     symbol: &Symbol,
 ) -> anyhow::Result<Option<ReadSymbolSource>> {
-    let source = match std::fs::read(root.join(&symbol.file_path)) {
-        Ok(source) => source,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let source = if let Some(anchor) = crate::config::anchored::current() {
+        match anchor.read(&symbol.file_path) {
+            Ok(source) => source,
+            Err(_) => return Ok(None),
+        }
+    } else {
+        match std::fs::read(root.join(&symbol.file_path)) {
+            Ok(source) => source,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
     };
     let end = symbol.byte_end.min(source.len());
     let start = symbol.byte_start.min(end);
@@ -325,7 +339,18 @@ pub fn kinds(
     format: Format,
 ) -> anyhow::Result<()> {
     let mut conn = db::connect_readonly(&ctx.database_url)?;
-    let kinds = visibility::visible_kinds(&mut conn, ctx)?;
+    let kinds = if crate::config::anchored::current().is_some() {
+        // A held checkout lists only the kinds declared in files it still reaches.
+        let declared = visibility::visible_kind_files(&mut conn, ctx)?;
+        indexed_paths::retain_held(declared, |(_, file_path)| file_path.as_str())
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        visibility::visible_kinds(&mut conn, ctx)?
+    };
     let (total, limit, kinds) = token_budget::window(kinds, offset, limit);
     let meta = token_budget::CollectionPageMeta {
         project_id: &ctx.project_id,
@@ -358,7 +383,9 @@ pub fn tree(
             })
         })
         .collect();
-    let files = filter_tree_files(files, paths)?;
+    let files = indexed_paths::retain_held(filter_tree_files(files, paths)?, |file| {
+        file["file_path"].as_str().unwrap_or_default()
+    });
 
     let groups = tree_groups(&files);
     let (total, limit, groups) = token_budget::window(groups, offset, limit);

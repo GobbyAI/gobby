@@ -253,7 +253,9 @@ pub(super) fn empty_diagnostic_for(
     total: usize,
     hint: Option<&str>,
 ) -> Option<String> {
-    let has_identity = crate::project::has_identity_file(view.project_root());
+    // A held checkout was admitted on its identity file, which is never looked up again by name.
+    let has_identity = crate::config::anchored::current().is_some()
+        || crate::project::has_identity_file(view.project_root());
     empty_diagnostic_text(is_empty, view.quiet(), has_identity, offset, total, hint)
 }
 

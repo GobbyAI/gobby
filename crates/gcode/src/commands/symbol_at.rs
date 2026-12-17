@@ -87,16 +87,34 @@ pub(crate) fn symbol_at_repo(
     line: Option<usize>,
 ) -> anyhow::Result<SymbolAtResult> {
     let request = parse_location(location, line)?;
-    let requested_file =
-        scope::resolve_path_input(ctx, cwd, scope::ScopedPathInput::ExactFile(&request.file))?;
+    // A held checkout is opened through its descriptor before anything is looked up by name.
+    let anchored = match crate::config::anchored::current() {
+        Some(anchor) => {
+            let file = crate::config::anchored::spelled(&request.file)?;
+            let source = anchor.read(&file)?;
+            Some((file, source))
+        }
+        None => None,
+    };
+    let requested_file = match &anchored {
+        Some((file, _)) => file.clone(),
+        None => {
+            scope::resolve_path_input(ctx, cwd, scope::ScopedPathInput::ExactFile(&request.file))?
+        }
+    };
     let symbols = visibility::visible_symbols_for_file(conn, ctx, &requested_file)?;
     if symbols.is_empty() {
         bail!("No visible symbols found for file: {requested_file}");
     }
 
-    let source_path = ctx.project_root.join(&requested_file);
-    let source = std::fs::read(&source_path)
-        .with_context(|| format!("failed to read {}", source_path.display()))?;
+    let source = match anchored {
+        Some((_, source)) => source,
+        None => {
+            let source_path = ctx.project_root.join(&requested_file);
+            std::fs::read(&source_path)
+                .with_context(|| format!("failed to read {}", source_path.display()))?
+        }
+    };
     let symbols = current_symbols(ctx, &requested_file, symbols, &source)?;
     if symbols.is_empty() {
         bail!("No visible symbols found for file: {requested_file}");
@@ -146,6 +164,11 @@ fn current_symbols(
     if first.file_content_hash == hasher::content_hash(source) {
         return Ok(served);
     }
+    if crate::config::anchored::current().is_some() {
+        // The bytes came through the held checkout; the parse names the file without resolving it.
+        let parsed = parser::parse_source_named(file, &ctx.project_id, source.to_vec())?;
+        return Ok(parsed.map(|parsed| parsed.symbols).unwrap_or_default());
+    }
     let parsed = parser::parse_source_with_semantic(
         &ctx.project_root.join(file),
         &ctx.project_id,
@@ -166,6 +189,7 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let mut conn = db::connect_readonly(&ctx.database_url)?;
     let result = symbol_at_repo(ctx, &mut conn, cwd, location, line)?;
+    crate::config::anchored::print_notes(ctx.quiet);
 
     if let Some(diagnostic) = fallback_diagnostic(&result.symbol, &result.lookup, ctx.quiet) {
         eprintln!("{diagnostic}");

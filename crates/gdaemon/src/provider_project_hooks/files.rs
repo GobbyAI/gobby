@@ -7,17 +7,16 @@ use chrono::Utc;
 
 mod directory;
 
-use directory::Directory;
-pub(super) use directory::Kind;
+pub(crate) use directory::{Directory, Kind};
 
-pub(super) struct ProjectFiles<'a> {
+pub(crate) struct ProjectFiles<'a> {
     root: Directory,
     requested_root: &'a Path,
     pub(super) written: Vec<PathBuf>,
 }
 
 impl<'a> ProjectFiles<'a> {
-    pub(super) fn new(root: &'a Path) -> Result<Self> {
+    pub(crate) fn new(root: &'a Path) -> Result<Self> {
         let canonical = root.canonicalize().context("resolve project root")?;
         let held = Directory::hold(&canonical).context("hold project root")?;
         Ok(Self {
@@ -107,16 +106,45 @@ impl<'a> ProjectFiles<'a> {
         Ok((target, name.to_os_string()))
     }
 
+    /// The folder at `relative`, made if absent. Every component must be a real folder: a
+    /// link is refused even when it stays inside the project.
+    pub(crate) fn real_directory(&self, relative: &Path) -> Result<Directory> {
+        let mut held = self.root.duplicate()?;
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                bail!("folder path must be relative to the project");
+            };
+            if held.kind(name).context("inspect folder")?.is_none()
+                && let Err(error) = held.mkdir(name)
+                && error.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(error).context("create folder");
+            }
+            // Opened without following a link.
+            held = held.child(name).context("hold folder")?;
+        }
+        Ok(held)
+    }
+
     pub(super) fn read(&self, relative: &Path) -> Result<Option<Vec<u8>>> {
+        self.read_bounded(relative, u64::MAX)
+    }
+
+    /// [`Self::read`] of a file of at most `max` bytes.
+    pub(crate) fn read_bounded(&self, relative: &Path, max: u64) -> Result<Option<Vec<u8>>> {
         let Some((directory, name)) = self.destination(relative, false)? else {
             return Ok(None);
         };
         match directory.kind(name)? {
-            Some(Kind::File) => Ok(Some(directory.read(name).context("read provider file")?)),
+            Some(Kind::File) => Ok(Some(
+                directory.read(name, max).context("read provider file")?,
+            )),
             Some(Kind::Link) => {
                 let (target, name) = self.linked_file(&directory, name)?;
                 Ok(Some(
-                    target.read(&name).context("read linked provider file")?,
+                    target
+                        .read(&name, max)
+                        .context("read linked provider file")?,
                 ))
             }
             None => Ok(None),

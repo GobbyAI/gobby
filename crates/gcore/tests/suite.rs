@@ -30,6 +30,9 @@ mod domain_error_internal;
 #[path = "domain_error_python.rs"]
 mod domain_error_python;
 
+#[path = "invisible_unicode.rs"]
+mod invisible_unicode;
+
 #[path = "json_depth.rs"]
 mod json_depth;
 

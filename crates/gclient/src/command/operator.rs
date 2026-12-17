@@ -12,12 +12,18 @@ use uuid::Uuid;
 
 use super::CommandError;
 
+#[path = "projects.rs"]
+pub mod projects;
 #[path = "tasks.rs"]
 pub mod tasks;
 
 #[cfg(test)]
 #[path = "../../tests/support/cli_golden.rs"]
 pub(crate) mod cli_golden;
+
+#[cfg(test)]
+#[path = "../../tests/projects_verb.rs"]
+mod projects_tests;
 
 #[cfg(test)]
 #[path = "../../tests/tasks_verb.rs"]
@@ -91,8 +97,25 @@ impl OperatorClient {
         project: Option<&str>,
         body: Option<&Value>,
     ) -> Result<OperatorReply, CommandError> {
-        // URL parsers normalize literal dot segments rather than carrying them as data.
-        if path.iter().any(|segment| matches!(*segment, "." | "..")) {
+        self.request_with_deadline(method, path, query, project, body, DEADLINE)
+            .await
+    }
+
+    /// Set the total timeout for one request, including its response body.
+    pub(crate) async fn request_with_deadline(
+        &self,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, &str)],
+        project: Option<&str>,
+        body: Option<&Value>,
+        deadline: Duration,
+    ) -> Result<OperatorReply, CommandError> {
+        // URL parsing can normalize dot segments and discard tabs and newlines.
+        if path
+            .iter()
+            .any(|segment| matches!(*segment, "." | "..") || segment.contains(['\t', '\r', '\n']))
+        {
             return Err(CommandError::usage("invalid daemon path segment"));
         }
         let mut url = self.base_url.clone();
@@ -100,7 +123,7 @@ impl OperatorClient {
             .map_err(|_| CommandError::connection("invalid daemon address"))?
             .pop_if_empty()
             .extend(path);
-        let mut request = self.http.request(method, url);
+        let mut request = self.http.request(method, url).timeout(deadline);
         if let Some(authorization) = &self.authorization {
             request = request.header(AUTHORIZATION, authorization.clone());
         }

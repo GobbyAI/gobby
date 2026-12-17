@@ -1,6 +1,7 @@
 //! Filesystem operations relative to an already admitted directory.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -13,15 +14,15 @@ mod platform;
 #[path = "windows.rs"]
 mod platform;
 
-pub(in crate::provider_project_hooks) enum Kind {
+pub(crate) enum Kind {
     Directory,
     Link,
     File,
     Other,
 }
 
-pub(super) struct Directory {
-    pub(super) path: PathBuf,
+pub(crate) struct Directory {
+    pub(crate) path: PathBuf,
     held: platform::Held,
 }
 
@@ -50,7 +51,7 @@ impl Directory {
         self.held.mkdir(name)
     }
 
-    pub(super) fn kind(&self, name: &OsStr) -> io::Result<Option<Kind>> {
+    pub(crate) fn kind(&self, name: &OsStr) -> io::Result<Option<Kind>> {
         match self.held.kind(name) {
             Ok(kind) => Ok(Some(kind)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -58,20 +59,37 @@ impl Directory {
         }
     }
 
-    pub(super) fn read(&self, name: &OsStr) -> io::Result<Vec<u8>> {
-        let mut file = self.held.open_file(name)?;
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "provider file is not regular",
-            ));
-        }
-        let mut data = Vec::new();
-        file.read_to_end(&mut data)?;
-        Ok(data)
+    /// Read a regular file of at most `max` bytes, never through a link.
+    pub(crate) fn read(&self, name: &OsStr, max: u64) -> io::Result<Vec<u8>> {
+        read_regular(&mut self.held.open_file(name)?, max)
     }
 
-    pub(super) fn replace(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+    /// Create the link `name` to `target`. It fails when anything is already at `name`.
+    pub(crate) fn symlink(&self, target: &Path, name: &OsStr) -> io::Result<()> {
+        self.held.symlink(target, name)
+    }
+
+    /// Append `line` to the file `name`, made if absent, unless it already holds that line.
+    /// The file must be regular, at most `max` bytes, and not a link.
+    pub(crate) fn append_line(&self, name: &OsStr, line: &str, max: u64) -> io::Result<()> {
+        let mut file = self.held.open_append(name)?;
+        let data = read_regular(&mut file, max)?;
+        if data
+            .split(|byte| *byte == b'\n')
+            .any(|held| held.trim_ascii() == line.as_bytes())
+        {
+            return Ok(());
+        }
+        let separator = if data.is_empty() || data.ends_with(b"\n") {
+            ""
+        } else {
+            "\n"
+        };
+        // One write, so a concurrent appender's line is never split.
+        file.write_all(format!("{separator}{line}\n").as_bytes())
+    }
+
+    pub(crate) fn replace(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
         let temp = self.write_unique(OsStr::new(".gobby-"), ".tmp", bytes)?;
         self.rename_reserved(&temp, name)
     }
@@ -123,6 +141,24 @@ impl Directory {
             result => result,
         }
     }
+}
+
+fn read_regular(file: &mut File, max: u64) -> io::Result<Vec<u8>> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "provider file is not regular",
+        ));
+    }
+    let mut data = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut data)?;
+    if data.len() as u64 > max {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "provider file is too large",
+        ));
+    }
+    Ok(data)
 }
 
 #[cfg(all(test, unix))]

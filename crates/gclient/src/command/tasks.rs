@@ -4,14 +4,52 @@ use std::path::Path;
 
 use reqwest::Method;
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 use super::{OperatorClient, OperatorOutput};
 use crate::command::CommandError;
 
 const TASK_TOOL: &[&str] = &["api", "mcp", "gobby-tasks", "tools", "get_task"];
+const RESOLVE_PATH: &[&str] = &["api", "operator", "tasks", "resolve"];
+
+#[path = "tasks_listing.rs"]
+mod listing;
 
 /// Run the dormant tasks group using arguments after `tasks`.
 pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
+    run_in_terminal(arguments, cwd, client, None).await
+}
+
+#[cfg(test)]
+pub(crate) async fn run_recorded(
+    arguments: &[String],
+    cwd: &Path,
+    client: &OperatorClient,
+) -> OperatorOutput {
+    run_in_terminal(
+        arguments,
+        cwd,
+        client,
+        Some(listing::Terminal {
+            width: 80,
+            color: false,
+        }),
+    )
+    .await
+}
+
+async fn run_in_terminal(
+    arguments: &[String],
+    cwd: &Path,
+    client: &OperatorClient,
+    terminal: Option<listing::Terminal>,
+) -> OperatorOutput {
+    if let Some((_, rest)) = arguments
+        .split_first()
+        .filter(|(verb, _)| verb.as_str() == "list")
+    {
+        return listing::run(rest, cwd, client, terminal).await;
+    }
     let reference = match arguments {
         [verb, reference] if verb == "show" && !reference.starts_with('-') => reference,
         [verb, separator, reference] if verb == "show" && separator == "--" => reference,
@@ -38,16 +76,23 @@ async fn show(
     }
     let project = client.resolve_project(cwd, None).await?;
     let numeric = reference.bytes().all(|byte| byte.is_ascii_digit());
-    let scoped = reference.starts_with('#')
-        || numeric
-        || (reference.contains('.')
-            && reference
-                .split('.')
-                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())));
-    if scoped && project.is_none() {
-        return Ok(not_found(format!("Task '{reference}' not found")));
-    }
-    let normalized = numeric.then(|| format!("#{reference}"));
+    let scoped = project.is_some()
+        && (reference.starts_with('#')
+            || numeric
+            || (reference.contains('.')
+                && reference.split('.').all(|part| {
+                    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                })));
+    let normalized = if scoped && numeric {
+        Some(format!("#{reference}"))
+    } else if !scoped && Uuid::parse_str(reference).is_err() {
+        match resolve_prefix(client, reference).await? {
+            PrefixOutcome::Found(id) => Some(id),
+            PrefixOutcome::Unresolved(output) => return Ok(output),
+        }
+    } else {
+        None
+    };
     let reference = normalized.as_deref().unwrap_or(reference);
     let task = match get_task(client, project.as_deref(), reference, true).await? {
         TaskLookup::Found(task) => task,
@@ -74,6 +119,56 @@ async fn show(
         None
     };
     render_show(&task, lifecycle.as_ref())
+}
+
+enum PrefixOutcome {
+    Found(String),
+    Unresolved(OperatorOutput),
+}
+
+async fn resolve_prefix(
+    client: &OperatorClient,
+    prefix: &str,
+) -> Result<PrefixOutcome, CommandError> {
+    let reply = client
+        .request(
+            Method::POST,
+            RESOLVE_PATH,
+            &[],
+            None,
+            Some(&json!({"prefix": prefix})),
+        )
+        .await?
+        .into_json()?;
+    let invalid = || CommandError::connection("invalid task prefix response");
+    let count = reply["count"].as_u64().ok_or_else(invalid)?;
+    let matches = reply["matches"].as_array().ok_or_else(invalid)?;
+    if u64::try_from(matches.len()).ok() != Some(count.min(5)) {
+        return Err(invalid());
+    }
+    if count == 0 {
+        return Ok(PrefixOutcome::Unresolved(not_found(format!(
+            "Task '{prefix}' not found"
+        ))));
+    }
+    if count == 1 {
+        let id = required_text(&matches[0], "id")?;
+        return Ok(PrefixOutcome::Found(
+            Uuid::parse_str(id).map_err(|_| invalid())?.to_string(),
+        ));
+    }
+    let mut lines = vec![format!(
+        "Ambiguous task ID '{prefix}' matches {count} tasks:"
+    )];
+    for row in matches {
+        let id = required_text(row, "id")?;
+        let title = required_text(row, "title")?;
+        lines.push(format!("  {id}: {title}"));
+    }
+    if count > 5 {
+        lines.push(format!("  ... and {} more", count - 5));
+    }
+    Ok(PrefixOutcome::Unresolved(not_found(lines.join("\n"))))
 }
 
 enum TaskLookup {

@@ -198,6 +198,9 @@ pub struct McpSession {
 pub struct HttpSession {
     #[serde(flatten)]
     pub session: McpSession,
+    /// Included on operator lists. A parentless session serializes this field as null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stored_parent_session_id: Option<Option<Uuid>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_line: Option<Option<String>>,
     /// Joined for `ref`; Python's reply does not carry it.
