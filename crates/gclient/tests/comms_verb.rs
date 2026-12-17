@@ -230,6 +230,53 @@ async fn refused_reads_print_the_escaped_body_and_fail() {
     }
 }
 
+/// The daemon's own 502 and 503 replies can quote the backend's last output line or a runtime
+/// error, so the reads print none of their text.
+#[tokio::test]
+async fn backend_failures_print_a_fixed_error_without_the_daemon_text() {
+    const LEAK: &str = "synthetic backend output";
+    for arguments in READS {
+        let subject = if arguments == READS[0] {
+            "channel status"
+        } else {
+            "channels"
+        };
+        for (status, reply) in [
+            (
+                503,
+                json!({
+                    "error": "backend_refused", "status": "unavailable",
+                    "backend": {"state": "refused", "refusal": LEAK, "target": "127.0.0.1:1"}
+                }),
+            ),
+            (
+                503,
+                json!({
+                    "status": "unavailable",
+                    "backend": {"state": "starting", "wait": LEAK, "target": "127.0.0.1:1"}
+                }),
+            ),
+            (
+                502,
+                json!({
+                    "status": "bad_gateway", "error": LEAK,
+                    "backend": {"target": "127.0.0.1:1"}
+                }),
+            ),
+        ] {
+            let output = run_words(arguments, Some((status, reply))).await;
+            assert_eq!(output.exit, 1, "{arguments:?} {status}");
+            assert_eq!(
+                output.stdout,
+                format!(
+                    "Error: Failed to fetch {subject}: daemon backend unavailable (HTTP {status})\n"
+                )
+            );
+            assert_eq!(output.stderr, "", "{arguments:?} {status}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn malformed_replies_are_not_printed_as_channels() {
     for arguments in READS {
