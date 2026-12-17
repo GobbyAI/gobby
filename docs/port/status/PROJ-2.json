@@ -1,0 +1,130 @@
+{
+  "chunk": "PROJ-2",
+  "rows": [
+    {
+      "row": "HTTP DELETE /api/chat/attachments/{attachment_id}",
+      "status": "done",
+      "evidence": "red 211e6588b518ff5df7988e430de9e1ee925e2821 green e04ab332f850944e34a19fce081aa1ccef0336d8 test cargo nextest run -p gobby-projects --test suite -E 'test(attachment_content_delete::delete_matches_python)'. 3320 S3 and 3871 cover successful unbound removals, already-missing bytes and refusals. Compare skips successful DELETE after its row and locator are gone."
+    },
+    {
+      "row": "HTTP DELETE /api/projects/{project_id}",
+      "status": "done",
+      "evidence": "red f1bb072833c2612f900657fe4abf1bd81831d239 green f57cc575ece10191fe14f99b049900186f97ff36 test cargo nextest run -p gobby-projects --test suite -E 'test(compare_verifies_soft_delete_without_replaying)'. 3755 verified successful proxied mutation. 3871 matched original refusals."
+    },
+    {
+      "row": "HTTP GET /api/chat/attachments/limits",
+      "status": "done",
+      "evidence": "red 62ef6e535bedccad9083aa9c7af4ca5a12346189 green 032dd54010d0dd29a2b390e65f678ce6fa86babe test cargo nextest run -p gobby-daemon --test suite -E 'test(limits_read_the_active_revision_and_fall_back_when_unset)'. 3806 matched the configured reply on stored and active revision 2, limit 16. 3755 matched default and unauthenticated replies."
+    },
+    {
+      "row": "HTTP GET /api/chat/attachments/{attachment_id}/content",
+      "status": "done",
+      "evidence": "red 211e6588b518ff5df7988e430de9e1ee925e2821 green e04ab332f850944e34a19fce081aa1ccef0336d8 test cargo nextest run -p gobby-projects --test suite -E 'test(attachment_content_delete::content_matches_python)'. 3320 S3 proved canonical headers, bytes and ranges. 2844 S5 proved linked-storage refusal. 3871 covers recorded replies, with braced UUID repaired and replayed exactly in 3889 (813439fd). Native valid URN 200 versus legacy 500 accepted in 9bfec111."
+    },
+    {
+      "row": "HTTP GET /api/files/git-diff",
+      "status": "done",
+      "evidence": "red 3679bd49f668195bff15c15649bb687832f5b7fc green a3fd7282dd2011d5bc4b0f50f7d11c0887eccd7d test cargo nextest run -p gobby-projects --test suite -E 'test(checkout_git::diff_matches_python)'. 3755 matched the recorded Compare cases."
+    },
+    {
+      "row": "HTTP GET /api/files/git-status",
+      "status": "done",
+      "evidence": "red 3679bd49f668195bff15c15649bb687832f5b7fc green a3fd7282dd2011d5bc4b0f50f7d11c0887eccd7d test cargo nextest run -p gobby-projects --test suite -E 'test(checkout_git::status_matches_python)'. 3755 matched the recorded Compare cases with the raw Git-name difference accepted in 62b9c914."
+    },
+    {
+      "row": "HTTP GET /api/files/image",
+      "status": "done",
+      "evidence": "red 5d5061e38dd5746a640bc7ce5bf7cbc53711ae44 green e413886cf8141f26be76112b901f02aaab86ee3a test cargo nextest run -p gobby-projects --test suite -E 'test(checkout_reads::image_matches_python)'. 3755 matched the recorded Compare cases."
+    },
+    {
+      "row": "HTTP GET /api/files/projects",
+      "status": "done",
+      "evidence": "red 9f6d5c9483e7395b4690efeed2f4ff191b68f9f5 green 1313ab0a0851d980e350aa35c292c6ed583655a1 test cargo nextest run -p gobby-projects --test suite -E 'test(project_reads::file_inventory_matches_python)'. 3755 matched the recorded Compare cases."
+    },
+    {
+      "row": "HTTP GET /api/files/read",
+      "status": "done",
+      "evidence": "red 5d5061e38dd5746a640bc7ce5bf7cbc53711ae44 green e413886cf8141f26be76112b901f02aaab86ee3a test cargo nextest run -p gobby-projects --test suite -E 'test(checkout_reads::read_matches_python)'. 3755 matched the recorded Compare cases with generic unreadable-file detail accepted in 62b9c914."
+    },
+    {
+      "row": "HTTP GET /api/files/tree",
+      "status": "done",
+      "evidence": "red 5d5061e38dd5746a640bc7ce5bf7cbc53711ae44 green e413886cf8141f26be76112b901f02aaab86ee3a test cargo nextest run -p gobby-projects --test suite -E 'test(checkout_reads::tree_matches_python)'. 3755 matched the recorded Compare cases."
+    },
+    {
+      "row": "HTTP GET /api/files/user-md",
+      "status": "done",
+      "evidence": "red 8ee6e8697399dc3575849f987b9f14704151b7af green f30f8b3c28aed5a43be2d2811d04b7c86246352b test cargo nextest run -p gobby-projects --test suite -E 'test(user_document::get_matches_python)'. 3838 matched the three original Native replies using the corrected private recorder directory. The unauthenticated Compare reply matched in 3755."
+    },
+    {
+      "row": "HTTP GET /api/projects",
+      "status": "done",
+      "evidence": "red 9f6d5c9483e7395b4690efeed2f4ff191b68f9f5 green 1313ab0a0851d980e350aa35c292c6ed583655a1 test cargo nextest run -p gobby-projects --test suite -E 'test(project_reads::list_matches_python)'. 3755 matched the recorded Compare cases."
+    },
+    {
+      "row": "HTTP GET /api/projects/{project_id}",
+      "status": "done",
+      "evidence": "red 9f6d5c9483e7395b4690efeed2f4ff191b68f9f5 green 1313ab0a0851d980e350aa35c292c6ed583655a1 test cargo nextest run -p gobby-projects --test suite -E 'test(project_reads::detail_matches_python)'. 3755 matched the recorded Compare cases."
+    },
+    {
+      "row": "HTTP GET /api/projects/{project_id}/checkouts",
+      "status": "done",
+      "evidence": "red 9f6d5c9483e7395b4690efeed2f4ff191b68f9f5 green 1313ab0a0851d980e350aa35c292c6ed583655a1 test cargo nextest run -p gobby-projects --test suite -E 'test(project_reads::checkout_matches_python)'. 3755 matched the recorded Compare cases."
+    },
+    {
+      "row": "HTTP PATCH /api/projects/{project_id}",
+      "status": "done",
+      "evidence": "red 9f6ace196f2976a86ba4c04a16b6fd53a2689a39 green 972c4939a4768ff53757afc8e4c4c2e110c6882a test cargo nextest run -p gobby-projects --test suite -E 'test(compare_verifies_project_updates_without_replaying)'. 3755 verified successful mutations and 3871 matched original refusals."
+    },
+    {
+      "row": "HTTP POST /api/chat/attachments",
+      "status": "done",
+      "evidence": "red 4b3b73ad72cadd1105356792a1036c55100b51d0 green 032dd54010d0dd29a2b390e65f678ce6fa86babe test cargo nextest run -p gobby-projects --test suite -E 'test(attachment_upload::upload_matches_python)'. 3866 verified four published rows, locators and stored lengths after exact response replay. 3871 matched original refusals. Bounded isolated proof covers large uploads outside live Compare capture."
+    },
+    {
+      "row": "HTTP POST /api/files/write",
+      "status": "done",
+      "evidence": "red 3679bd49f668195bff15c15649bb687832f5b7fc green a3fd7282dd2011d5bc4b0f50f7d11c0887eccd7d test cargo nextest run -p gobby-projects --test suite -E 'test(checkout_write::write_matches_python)'. 3755 verified successful Compare write effects. 3871 matched original refusals with generic directory-target 500 detail accepted in 9bfec111."
+    },
+    {
+      "row": "HTTP POST /api/projects/init",
+      "status": "done",
+      "evidence": "red 1fc5043590b8b285cb1b6eb29ac8d612e30090fd green ad41ca8eb9f28a4077800b21553561a9c76d086c test cargo nextest run -p gobby-projects --test suite -E 'test(project_checkouts::rest_init_matches_python)'. 3755 and 3871 cover the original success and refusals. 3721/3722 prove marker discrepancy. Independent-root observation is Compare-only; a Native write caller needs a marker read bound to its held checkout."
+    },
+    {
+      "row": "HTTP POST /api/projects/{project_id}/checkouts",
+      "status": "done",
+      "evidence": "red 1fc5043590b8b285cb1b6eb29ac8d612e30090fd green ad41ca8eb9f28a4077800b21553561a9c76d086c test cargo nextest run -p gobby-projects --test suite -E 'test(project_checkouts::register_is_idempotent)'. 3755 verified persisted project, machine and root after one proxied write. 3871 matched original refusals."
+    },
+    {
+      "row": "HTTP POST /api/projects/{project_id}/checkouts/{machine_id}/rebind",
+      "status": "done",
+      "evidence": "red 1fc5043590b8b285cb1b6eb29ac8d612e30090fd green ad41ca8eb9f28a4077800b21553561a9c76d086c test cargo nextest run -p gobby-projects --test suite -E 'test(project_checkouts::rebind_preserves_guards_and_resets_index)'. 3755 verified persisted project, machine and root after one proxied write. Isolated proof covers index reset and events. 3871 matched original refusals."
+    },
+    {
+      "row": "HTTP POST /api/projects/{project_id}/purge",
+      "status": "done",
+      "evidence": "red 4e0f37e15c79382a6c47423cf1b7bb06377701e9 green c79c559fbe76f3673fe3bc0a9fd005d3e3e8ec25 test cargo nextest run -p gobby-daemon --test suite -E 'test(project_purge_serve::)'. 4031/4032 prove the eligible hub-only correction: production 200 with durable cleanup, 401/403/404 and external-data refusal before soft-delete. Historical corpus 500 records Python code-index authority debt. Landed merge 0c79f30dca3708afb95fa5003ad249f1e91c40aa carries evidence forward. Activation gates remain."
+    },
+    {
+      "row": "HTTP PUT /api/files/user-md",
+      "status": "done",
+      "evidence": "red 8ee6e8697399dc3575849f987b9f14704151b7af green f30f8b3c28aed5a43be2d2811d04b7c86246352b test cargo nextest run -p gobby-projects --test suite -E 'test(user_document::put_matches_python)'. 3860 verified all three original successful writes. 3871 and 3320 S3 cover the original refusals and preservation of prior bytes."
+    },
+    {
+      "row": "HTTP PUT /api/projects/{project_id}",
+      "status": "done",
+      "evidence": "red 9f6ace196f2976a86ba4c04a16b6fd53a2689a39 green 972c4939a4768ff53757afc8e4c4c2e110c6882a test cargo nextest run -p gobby-projects --test suite -E 'test(compare_verifies_project_updates_without_replaying)'. 3755 verified successful mutations. 3871 matched original refusals with the parser-detail difference at HTTP 400 accepted in 9bfec111."
+    },
+    {
+      "row": "MCP gobby-hub:list_all_projects",
+      "status": "partial",
+      "evidence": "Order 4030 matched the original default, include_system and unknown-argument operator REST replies with zero skips (1574cca9, gobby#23367/60893), at 5e989bbb82c5e7dc4bea84f0f69c4c06e6308ad2 / 280c8a68a0f4090f0148cec20b14705ce60efbff. Static 881d2ed6 and security 94e21670 verified the compiled Native REST mount without an override. The receipt has no tool-specific failing-first pair, independent runtime mount marker or downstream owner trace."
+    },
+    {
+      "row": "MCP stdio gobby:init_project",
+      "status": "done",
+      "evidence": "red 4959374b09474d07d8dcf5da7fcd55604c91f968 green 655f219454b6374e134b35bc2eda261dfd11c3e9 test cargo nextest run -p gobby-daemon --test suite -E 'test(mcp_gw2_stdio::)'. GW-2 receipt 66105ff1 passed 15/15 including exact missing-name and named CLI-required replies. Order 2797 proves the named refusal sends no init request and creates no checkout marker."
+    }
+  ]
+}

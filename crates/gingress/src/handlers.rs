@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod enrichment;
 pub mod misc;
 pub mod plan;
 pub mod processor;

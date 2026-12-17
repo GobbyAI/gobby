@@ -17,8 +17,12 @@ mod closure;
 mod delete_claims;
 #[path = "mcp/foreign_uuids.rs"]
 mod foreign_uuids;
+#[path = "mcp/labels.rs"]
+mod labels;
 #[path = "mcp/update.rs"]
 mod update;
+#[path = "mcp/update_targets.rs"]
+mod update_targets;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

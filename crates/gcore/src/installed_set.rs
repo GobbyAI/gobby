@@ -270,7 +270,15 @@ enum ProbeError {
     OutputTimedOut,
 }
 
-fn capture_probe(mut command: Command, timeout: Duration) -> Result<Output, ProbeError> {
+fn capture_probe(command: Command, timeout: Duration) -> Result<Output, ProbeError> {
+    capture_probe_with_stdout_limit(command, timeout, OUTPUT_LIMIT)
+}
+
+fn capture_probe_with_stdout_limit(
+    mut command: Command,
+    timeout: Duration,
+    stdout_limit: usize,
+) -> Result<Output, ProbeError> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -278,8 +286,8 @@ fn capture_probe(mut command: Command, timeout: Duration) -> Result<Output, Prob
         .spawn()
         .map_err(ProbeError::Launch)?;
     let deadline = Instant::now() + timeout;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
+    let stdout = drain(child.stdout.take(), stdout_limit);
+    let stderr = drain(child.stderr.take(), OUTPUT_LIMIT);
     let status = wait_until(&mut child, deadline)
         .map_err(|error| error.map_or(ProbeError::TimedOut, ProbeError::Wait))?;
     let remaining = || deadline.saturating_duration_since(Instant::now());
@@ -317,9 +325,9 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, Option
     }
 }
 
-/// Reads a pipe to its end on its own thread, keeping the first [`OUTPUT_LIMIT`] bytes and
+/// Reads a pipe to its end on its own thread, keeping the first `limit` bytes and
 /// discarding the rest, so a chatty child never blocks on a full pipe.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+fn drain(pipe: Option<impl Read + Send + 'static>, limit: usize) -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let mut kept = Vec::new();
@@ -329,11 +337,11 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
                 match pipe.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(read) => {
-                        let room = OUTPUT_LIMIT.saturating_sub(kept.len());
+                        let room = limit.saturating_sub(kept.len());
                         kept.extend_from_slice(&buffer[..read.min(room)]);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
+                    Err(_) => return,
                 }
             }
         }

@@ -1,0 +1,876 @@
+//! Expiry's tracked kill under the exclusion boundary bind already takes, the terminals
+//! row lock (`servers/routes/sessions/lifecycle.py:368-398`, `storage/terminals.py:468-529`).
+//!
+//! Under that lock expiry checks the holder and the host's identity of the slot, then
+//! commits a bind-refusing `orphaned` fence before the first kill byte. A kill proven by
+//! the host's `killed` field and a fresh inventory settles the fenced row `exited`; any
+//! other outcome leaves the fence for the host health reconciliation. The host here is a
+//! scripted gterm control peer behind a real `ControlClient`.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::session_terminals::{ExpiryControl, ExpiryHost, SessionTerminals};
+use gobby_sessions::terminal_kill::ExpiryTerminal;
+use gobby_terminals::control::{ControlClient, ControlError};
+use gobby_terminals::repository::RepositoryError;
+use gobby_terminals::repository::session_binding::{self, BindOutcome};
+use gobby_test_support::database::RunDatabase;
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::sync::Notify;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+use super::fixture_database::migrated_database;
+
+const PROJECT: Uuid = Uuid::from_u128(0x26354000_0000_4000_8000_000000000001);
+const USER: Uuid = Uuid::from_u128(0x26354000_0000_4000_8000_000000000002);
+const MACHINE: Uuid = Uuid::from_u128(0x26354000_0000_4000_8000_000000000003);
+const HOLDER: Uuid = Uuid::from_u128(0x26354100_0000_4000_8000_000000000001);
+const RIVAL: Uuid = Uuid::from_u128(0x26354100_0000_4000_8000_000000000002);
+const RUN: Uuid = Uuid::from_u128(0x26354200_0000_4000_8000_000000000001);
+const EPOCH: &str = "epoch-expiry";
+const PGID: i64 = 4242;
+const BORN: i64 = 1_700_000_000;
+/// The host reports birth as an f64; the row keeps Python's integer seconds.
+const HOST_BORN: f64 = 1_700_000_000.73;
+/// Long enough to show a waiter is blocked, short enough for the suite.
+const BLOCKED: Duration = Duration::from_millis(300);
+const DEADLINE: Duration = Duration::from_secs(10);
+
+fn database() -> anyhow::Result<(RunDatabase, postgres::Client)> {
+    let url = database_url_for_tests().expect("DATABASE_URL names the isolated hub");
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = migrated_database(&guard)?;
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    client.batch_execute(&format!(
+        "INSERT INTO users (id, email, name, password_hash)
+             VALUES ('{USER}', 'terminal-expiry@example.test', 'Synthetic', 'synthetic');
+         INSERT INTO machines (id, hostname, owner_user_id)
+             VALUES ('{MACHINE}', 'terminal-expiry', '{USER}');
+         INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'terminal-expiry');
+         INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+             session_type, status)
+         VALUES ('{HOLDER}', 'external-holder', '{MACHINE}', 'claude', '{PROJECT}', 1,
+                 'terminal', 'active'),
+                ('{RIVAL}', 'external-rival', '{MACHINE}', 'claude', '{PROJECT}', 2,
+                 'terminal', 'active');
+         INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt, status)
+             VALUES ('{RUN}', '{MACHINE}', '{HOLDER}', 'claude', 'fixture', 'running');"
+    ))?;
+    Ok((database, client))
+}
+
+fn pool(database: &RunDatabase, name: &str, size: usize) -> anyhow::Result<Arc<Pool>> {
+    Ok(Arc::new(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: size,
+            application_name: name.into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?))
+}
+
+fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?)
+}
+
+/// The slot name a terminal's fixture row and host entry share.
+fn slot(terminal: Uuid) -> String {
+    format!("ht-{}", terminal.as_u128() & 0xffff)
+}
+
+/// A native gobby row the way Python records a committed spawn
+/// (`spawn_executor_runtime.py:380-392`).
+fn live_terminal_sql(terminal: Uuid, session: Uuid, agent_run: Option<Uuid>) -> String {
+    let slot = slot(terminal);
+    let run = agent_run.map_or("NULL".to_owned(), |run| format!("'{run}'"));
+    format!(
+        "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+             project_id, session_id, agent_run_id, locator, locator_key, host_epoch, process)
+         VALUES ('{terminal}', 'native', 'gobby', 'live', 'spawn-{terminal}', '{MACHINE}',
+             '{PROJECT}', '{session}', {run}, '{{\"host_terminal_id\": \"{slot}\"}}'::jsonb,
+             'native:{EPOCH}:{slot}', '{EPOCH}',
+             '{{\"host_terminal_id\": \"{slot}\", \"pgid\": {PGID}, \"start_time\": {BORN}}}'::jsonb);"
+    )
+}
+
+fn pending_terminal_sql(terminal: Uuid, session: Uuid) -> String {
+    format!(
+        "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+             project_id, session_id)
+         VALUES ('{terminal}', 'native', 'gobby', 'pending', 'spawn-{terminal}', '{MACHINE}',
+             '{PROJECT}', '{session}');"
+    )
+}
+
+/// The host's inventory entry for a committed slot that matches the row.
+fn entry(terminal: Uuid) -> Value {
+    json!({
+        "host_terminal_id": slot(terminal),
+        "terminal_id": terminal,
+        "spawn_key": format!("spawn-{terminal}"),
+        "pgid": PGID,
+        "start_time": HOST_BORN,
+        "commit_state": "committed",
+    })
+}
+
+/// What the scripted host answers to `kill`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kill {
+    /// `killed: true`, and the slot leaves the inventory.
+    Proven,
+    /// `killed: true`, but the slot is still listed afterwards.
+    StillListed,
+    /// `killed: false`.
+    NotKilled,
+    /// The host's `kill_unproven` refusal.
+    Unproven,
+    /// The connection closes after the host reads the kill, with no reply.
+    Dropped,
+    /// `killed: true`, and the slot leaves, but the fresh inventory holds an entry with
+    /// no slot id, so it cannot prove the terminal absent.
+    MalformedAfter,
+    /// `killed: true`, and the slot leaves, but the fresh inventory holds an entry whose
+    /// slot and terminal ids are both empty, so nothing identifies it.
+    BlankAfter,
+}
+
+/// A point where the host stops until the test releases it.
+#[derive(Default)]
+struct Gate {
+    entered: Notify,
+    release: Notify,
+}
+
+impl Gate {
+    async fn hold(&self) {
+        self.entered.notify_one();
+        self.release.notified().await;
+    }
+}
+
+struct FakeHost {
+    epoch: String,
+    slots: Mutex<Vec<Value>>,
+    kill: Kill,
+    lists: AtomicUsize,
+    kills: AtomicUsize,
+    /// The row's state as a separate connection reads it when the kill arrives.
+    state_at_kill: Mutex<Vec<String>>,
+    observer: Arc<Pool>,
+    terminal: Uuid,
+    /// Holds the first `list` reply: expiry's identity read inside its transaction.
+    list_gate: Option<Gate>,
+    /// Holds the `kill` reply.
+    kill_gate: Option<Gate>,
+}
+
+impl FakeHost {
+    fn new(observer: &Arc<Pool>, terminal: Uuid, kill: Kill) -> Self {
+        Self {
+            epoch: EPOCH.to_owned(),
+            slots: Mutex::new(vec![entry(terminal)]),
+            kill,
+            lists: AtomicUsize::new(0),
+            kills: AtomicUsize::new(0),
+            state_at_kill: Mutex::new(Vec::new()),
+            observer: Arc::clone(observer),
+            terminal,
+            list_gate: None,
+            kill_gate: None,
+        }
+    }
+
+    fn lists(&self) -> usize {
+        self.lists.load(Ordering::SeqCst)
+    }
+
+    fn kills(&self) -> usize {
+        self.kills.load(Ordering::SeqCst)
+    }
+
+    fn states_at_kill(&self) -> Vec<String> {
+        self.state_at_kill.lock().expect("state lock").clone()
+    }
+
+    async fn serve(self: Arc<Self>, stream: DuplexStream) {
+        let (reader, mut writer) = tokio::io::split(stream);
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let request: Value = serde_json::from_str(&line).expect("one JSON request a line");
+            let mut reply = match request["method"].as_str() {
+                Some("hello") => json!({
+                    "ok": true,
+                    "host_epoch": self.epoch,
+                    "version": "0.1.0",
+                    "protocol_version": 1,
+                    "capabilities": [],
+                }),
+                Some("list") => {
+                    if self.lists.fetch_add(1, Ordering::SeqCst) == 0
+                        && let Some(gate) = &self.list_gate
+                    {
+                        gate.hold().await;
+                    }
+                    let terminals = self.slots.lock().expect("slot lock").clone();
+                    json!({"ok": true, "epoch": self.epoch, "seq": 1, "terminals": terminals})
+                }
+                Some("kill") => {
+                    self.kills.fetch_add(1, Ordering::SeqCst);
+                    let state = row(&self.observer, self.terminal).await.0;
+                    self.state_at_kill.lock().expect("state lock").push(state);
+                    if let Some(gate) = &self.kill_gate {
+                        gate.hold().await;
+                    }
+                    match self.kill {
+                        Kill::Proven => {
+                            self.slots.lock().expect("slot lock").clear();
+                            json!({"ok": true, "killed": true})
+                        }
+                        Kill::StillListed => json!({"ok": true, "killed": true}),
+                        Kill::NotKilled => json!({"ok": true, "killed": false}),
+                        Kill::Unproven => json!({"ok": false, "error": "kill_unproven"}),
+                        Kill::Dropped => return,
+                        Kill::MalformedAfter => {
+                            *self.slots.lock().expect("slot lock") =
+                                vec![json!({"terminal_id": self.terminal, "pgid": PGID})];
+                            json!({"ok": true, "killed": true})
+                        }
+                        Kill::BlankAfter => {
+                            *self.slots.lock().expect("slot lock") = vec![
+                                json!({"host_terminal_id": "", "terminal_id": "", "pgid": PGID}),
+                            ];
+                            json!({"ok": true, "killed": true})
+                        }
+                    }
+                }
+                other => panic!("the expiry host serves no {other:?}"),
+            };
+            reply["id"] = request["id"].clone();
+            if writer
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
+/// Changes one field of the host's identity of the slot.
+type Mismatch = fn(&mut FakeHost);
+
+struct HostHandle(Arc<FakeHost>);
+
+impl ExpiryHost for HostHandle {
+    fn open(&self) -> BoxFut<'_, Result<Box<dyn ExpiryControl>, ControlError>> {
+        Box::pin(async move {
+            let (client_side, host_side) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(Arc::clone(&self.0).serve(host_side));
+            let mut client = ControlClient::new(client_side);
+            client.hello("token").await?;
+            Ok(Box::new(client) as Box<dyn ExpiryControl>)
+        })
+    }
+}
+
+fn terminals(pool: &Arc<Pool>, host: &Arc<FakeHost>) -> SessionTerminals {
+    SessionTerminals::with_host(Arc::clone(pool), Arc::new(HostHandle(Arc::clone(host))))
+}
+
+/// The row's state and holder, read on its own connection.
+async fn row(pool: &Pool, terminal: Uuid) -> (String, Option<Uuid>) {
+    let client = pool.get().await.expect("observer connection");
+    let row = client
+        .query_one(
+            "SELECT state, session_id::text FROM terminals WHERE id = $1::text::uuid",
+            &[&terminal.to_string()],
+        )
+        .await
+        .expect("the terminal row");
+    let holder: Option<String> = row.get(1);
+    (
+        row.get(0),
+        holder.map(|holder| holder.parse().expect("uuid holder")),
+    )
+}
+
+/// The bind route's guarded rebind of `terminal` to `session` away from `previous`.
+async fn bind(pool: &Pool, terminal: Uuid, session: Uuid, previous: Option<Uuid>) -> BindOutcome {
+    pool.transaction(None, async |tx| -> Result<_, RepositoryError> {
+        session_binding::bind_session(tx, terminal, session, PROJECT, previous).await
+    })
+    .await
+    .expect("bind runs")
+}
+
+/// Python's exit settlement CAS (`terminal_settlement.py:553-596`): live or orphaned
+/// becomes exited.
+async fn python_mark_exited(pool: &Pool, terminal: Uuid) -> u64 {
+    let client = pool.get().await.expect("worker connection");
+    client
+        .execute(
+            "UPDATE terminals SET state = 'exited', updated_at = now()
+             WHERE id = $1::text::uuid AND state IN ('live', 'orphaned')",
+            &[&terminal.to_string()],
+        )
+        .await
+        .expect("mark exited runs")
+}
+
+/// A proven kill settles the fenced row exited, still bound to the expiring session,
+/// and the fence was committed before the kill reached the host.
+#[test]
+fn expiry_kills_and_settles_the_bound_live_terminal() -> anyhow::Result<()> {
+    const TERMINAL: Uuid = Uuid::from_u128(0x26354300_0000_4000_8000_000000000001);
+    let (database, mut client) = database()?;
+    client.batch_execute(&live_terminal_sql(TERMINAL, HOLDER, None))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        let host = Arc::new(FakeHost::new(&other, TERMINAL, Kill::Proven));
+        let killed = terminals(&daemon, &host)
+            .terminate_tracked(HOLDER, TERMINAL)
+            .await;
+        assert!(matches!(killed, Ok(true)), "{killed:?}");
+        assert_eq!(host.kills(), 1, "one kill");
+        assert_eq!(
+            host.states_at_kill(),
+            vec!["orphaned"],
+            "the fence precedes the kill"
+        );
+        assert_eq!(host.lists(), 2, "the identity read and the proof read");
+        assert_eq!(
+            row(&other, TERMINAL).await,
+            ("exited".to_owned(), Some(HOLDER))
+        );
+        assert_eq!(
+            bind(&other, TERMINAL, RIVAL, Some(HOLDER)).await,
+            BindOutcome::Refused
+        );
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// The row guards refuse before any kill: another holder, a managed agent run's
+/// terminal, a pending row. Each answers `Ok(false)` and leaves the row as it was.
+#[test]
+fn expiry_refuses_rows_the_session_does_not_hold_alone() -> anyhow::Result<()> {
+    const REBOUND: Uuid = Uuid::from_u128(0x26354300_0000_4000_8000_000000000011);
+    const MANAGED: Uuid = Uuid::from_u128(0x26354300_0000_4000_8000_000000000012);
+    const PENDING: Uuid = Uuid::from_u128(0x26354300_0000_4000_8000_000000000013);
+    let (database, mut client) = database()?;
+    client.batch_execute(&format!(
+        "{}{}{}",
+        live_terminal_sql(REBOUND, RIVAL, None),
+        live_terminal_sql(MANAGED, HOLDER, Some(RUN)),
+        pending_terminal_sql(PENDING, HOLDER),
+    ))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        for (terminal, state, holder) in [
+            (REBOUND, "live", RIVAL),
+            (MANAGED, "live", HOLDER),
+            (PENDING, "pending", HOLDER),
+        ] {
+            let host = Arc::new(FakeHost::new(&other, terminal, Kill::Proven));
+            let killed = terminals(&daemon, &host)
+                .terminate_tracked(HOLDER, terminal)
+                .await;
+            assert!(matches!(killed, Ok(false)), "{terminal}: {killed:?}");
+            assert_eq!(host.kills(), 0, "{terminal}: no kill");
+            assert_eq!(
+                row(&other, terminal).await,
+                (state.to_owned(), Some(holder)),
+                "{terminal}: unchanged"
+            );
+        }
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// The host's identity of the slot must match the row on the one connection that would
+/// kill it: epoch, terminal, process group, integer birth second and a committed spawn.
+/// Any mismatch reads the inventory, sends no kill and leaves the row live.
+#[test]
+fn expiry_refuses_a_slot_whose_identity_differs() -> anyhow::Result<()> {
+    const TERMINAL: Uuid = Uuid::from_u128(0x26354300_0000_4000_8000_000000000021);
+    let (database, mut client) = database()?;
+    client.batch_execute(&live_terminal_sql(TERMINAL, HOLDER, None))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    let mismatches: [(&str, Mismatch); 10] = [
+        ("epoch", |host| host.epoch = "epoch-other".to_owned()),
+        ("terminal", |host| {
+            host.slots.get_mut().expect("slots")[0]["terminal_id"] = json!(Uuid::nil());
+        }),
+        ("pgid", |host| {
+            host.slots.get_mut().expect("slots")[0]["pgid"] = json!(PGID + 1);
+        }),
+        ("birth", |host| {
+            host.slots.get_mut().expect("slots")[0]["start_time"] = json!(HOST_BORN + 1.0);
+        }),
+        ("uncommitted", |host| {
+            host.slots.get_mut().expect("slots")[0]["commit_state"] = json!("prepared");
+        }),
+        ("absent", |host| {
+            host.slots.get_mut().expect("slots").clear()
+        }),
+        ("unreadable birth", |host| {
+            host.slots.get_mut().expect("slots")[0]["start_time"] = json!("soon");
+        }),
+        ("ambiguous", |host| {
+            let slots = host.slots.get_mut().expect("slots");
+            let mut twin = slots[0].clone();
+            twin["host_terminal_id"] = json!("slot-twin");
+            slots.push(twin);
+        }),
+        ("unnamed entry", |host| {
+            host.slots
+                .get_mut()
+                .expect("slots")
+                .push(json!({"terminal_id": Uuid::nil(), "pgid": PGID + 1}));
+        }),
+        ("blank entry", |host| {
+            host.slots
+                .get_mut()
+                .expect("slots")
+                .push(json!({"host_terminal_id": "", "terminal_id": "", "pgid": PGID + 1}));
+        }),
+    ];
+    runtime()?.block_on(async {
+        for (name, mismatch) in &mismatches {
+            let mut host = FakeHost::new(&other, TERMINAL, Kill::Proven);
+            mismatch(&mut host);
+            let host = Arc::new(host);
+            let killed = terminals(&daemon, &host)
+                .terminate_tracked(HOLDER, TERMINAL)
+                .await;
+            assert!(matches!(killed, Ok(false)), "{name}: {killed:?}");
+            assert_eq!(
+                host.lists(),
+                1,
+                "{name}: the identity was read from the host"
+            );
+            assert_eq!(host.kills(), 0, "{name}: no kill");
+            assert_eq!(
+                row(&other, TERMINAL).await,
+                ("live".to_owned(), Some(HOLDER)),
+                "{name}: unchanged"
+            );
+        }
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// A kill that reached the host but is not proven leaves the committed fence: the row
+/// stays orphaned, bound to the expiring session, and no bind can take it. That covers
+/// a `killed` reply whose slot is still listed, `killed: false`, the host's
+/// `kill_unproven`, and a connection lost after the host accepted the kill.
+#[test]
+fn an_unproven_kill_leaves_the_fence() -> anyhow::Result<()> {
+    let (database, mut client) = database()?;
+    let cases = [
+        (
+            Uuid::from_u128(0x26354300_0000_4000_8000_000000000031),
+            Kill::StillListed,
+        ),
+        (
+            Uuid::from_u128(0x26354300_0000_4000_8000_000000000032),
+            Kill::NotKilled,
+        ),
+        (
+            Uuid::from_u128(0x26354300_0000_4000_8000_000000000033),
+            Kill::Unproven,
+        ),
+        (
+            Uuid::from_u128(0x26354300_0000_4000_8000_000000000034),
+            Kill::Dropped,
+        ),
+        (
+            Uuid::from_u128(0x26354300_0000_4000_8000_000000000035),
+            Kill::MalformedAfter,
+        ),
+        (
+            Uuid::from_u128(0x26354300_0000_4000_8000_000000000036),
+            Kill::BlankAfter,
+        ),
+    ];
+    for (terminal, _) in cases {
+        client.batch_execute(&live_terminal_sql(terminal, HOLDER, None))?;
+    }
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        for (terminal, kill) in cases {
+            let host = Arc::new(FakeHost::new(&other, terminal, kill));
+            let killed = timeout(
+                DEADLINE,
+                terminals(&daemon, &host).terminate_tracked(HOLDER, terminal),
+            )
+            .await
+            .expect("expiry returns within its deadline");
+            assert!(matches!(killed, Ok(false)), "{kill:?}: {killed:?}");
+            assert_eq!(host.kills(), 1, "{kill:?}: one kill");
+            assert_eq!(
+                host.states_at_kill(),
+                vec!["orphaned"],
+                "{kill:?}: fenced first"
+            );
+            assert_eq!(
+                row(&other, terminal).await,
+                ("orphaned".to_owned(), Some(HOLDER)),
+                "{kill:?}: the fence stands"
+            );
+            for (session, previous) in [(RIVAL, Some(HOLDER)), (HOLDER, None)] {
+                assert_eq!(
+                    bind(&other, terminal, session, previous).await,
+                    BindOutcome::Refused,
+                    "{kill:?}: no bind takes a fenced row"
+                );
+            }
+        }
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// A retried expiry still tracks the fenced row, so it refuses it with no second kill and
+/// never reaches the untracked fallback that signals the recorded process.
+#[test]
+fn a_retried_expiry_tracks_and_refuses_the_fence() -> anyhow::Result<()> {
+    const TERMINAL: Uuid = Uuid::from_u128(0x26354300_0000_4000_8000_000000000091);
+    let (database, mut client) = database()?;
+    client.batch_execute(&live_terminal_sql(TERMINAL, HOLDER, None))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        let first = Arc::new(FakeHost::new(&other, TERMINAL, Kill::NotKilled));
+        let killed = terminals(&daemon, &first)
+            .terminate_tracked(HOLDER, TERMINAL)
+            .await;
+        assert!(matches!(killed, Ok(false)), "{killed:?}");
+        assert_eq!(
+            row(&other, TERMINAL).await,
+            ("orphaned".to_owned(), Some(HOLDER))
+        );
+
+        let retry = Arc::new(FakeHost::new(&other, TERMINAL, Kill::Proven));
+        let ports = terminals(&daemon, &retry);
+        let tracked = ports.find_tracked(HOLDER).await;
+        assert!(matches!(tracked, Ok(Some(TERMINAL))), "{tracked:?}");
+        let killed = ports.terminate_tracked(HOLDER, TERMINAL).await;
+        assert!(matches!(killed, Ok(false)), "{killed:?}");
+        assert_eq!(retry.kills(), 0, "no second kill");
+        assert_eq!(
+            row(&other, TERMINAL).await,
+            ("orphaned".to_owned(), Some(HOLDER))
+        );
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// A durable birth with a fraction matches the host's birth exactly: another fraction in
+/// the same second is a different process, refused with no kill, and the exact one kills.
+#[test]
+fn a_fractional_birth_matches_at_full_precision() -> anyhow::Result<()> {
+    let (database, mut client) = database()?;
+    let cases = [
+        (
+            Uuid::from_u128(0x26354300_0000_4000_8000_0000000000a1),
+            BORN as f64 + 0.25,
+            false,
+        ),
+        (
+            Uuid::from_u128(0x26354300_0000_4000_8000_0000000000a2),
+            HOST_BORN,
+            true,
+        ),
+    ];
+    for (terminal, born, _) in cases {
+        client.batch_execute(&live_terminal_sql(terminal, HOLDER, None))?;
+        client.batch_execute(&format!(
+            "UPDATE terminals SET process = jsonb_set(process, '{{start_time}}', '{born}'::jsonb)
+             WHERE id = '{terminal}';"
+        ))?;
+    }
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        for (terminal, born, kills) in cases {
+            let host = Arc::new(FakeHost::new(&other, terminal, Kill::Proven));
+            let killed = terminals(&daemon, &host)
+                .terminate_tracked(HOLDER, terminal)
+                .await;
+            assert!(
+                matches!(killed, Ok(outcome) if outcome == kills),
+                "{born}: {killed:?}"
+            );
+            assert_eq!(host.kills(), usize::from(kills), "{born}: kills");
+            let state = if kills { "exited" } else { "live" };
+            assert_eq!(
+                row(&other, terminal).await,
+                (state.to_owned(), Some(HOLDER)),
+                "{born}: row"
+            );
+        }
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// Dropping the expiry caller while the host holds the kill keeps the committed fence:
+/// the row is orphaned and refuses a bind whether or not the settlement ever runs.
+#[test]
+fn a_dropped_caller_keeps_the_fence() -> anyhow::Result<()> {
+    const TERMINAL: Uuid = Uuid::from_u128(0x26354300_0000_4000_8000_000000000041);
+    let (database, mut client) = database()?;
+    client.batch_execute(&live_terminal_sql(TERMINAL, HOLDER, None))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        let mut host = FakeHost::new(&other, TERMINAL, Kill::Proven);
+        host.kill_gate = Some(Gate::default());
+        let host = Arc::new(host);
+        let ports = Arc::new(terminals(&daemon, &host));
+        let caller = tokio::spawn({
+            let ports = Arc::clone(&ports);
+            async move { ports.terminate_tracked(HOLDER, TERMINAL).await }
+        });
+        let gate = host.kill_gate.as_ref().expect("kill gate");
+        timeout(DEADLINE, gate.entered.notified())
+            .await
+            .expect("the kill reaches the host");
+        caller.abort();
+        assert!(caller.await.is_err_and(|error| error.is_cancelled()));
+        assert_eq!(
+            row(&other, TERMINAL).await,
+            ("orphaned".to_owned(), Some(HOLDER))
+        );
+        assert_eq!(
+            bind(&other, TERMINAL, RIVAL, Some(HOLDER)).await,
+            BindOutcome::Refused
+        );
+        gate.release.notify_one();
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// When the fence cannot be committed, no kill is sent and the row stays live. The
+/// failure is raised at COMMIT by a deferred trigger in this run's own database.
+#[test]
+fn a_failed_fence_commit_sends_no_kill() -> anyhow::Result<()> {
+    const TERMINAL: Uuid = Uuid::from_u128(0x26354300_0000_4000_8000_000000000051);
+    let (database, mut client) = database()?;
+    client.batch_execute(&format!(
+        "{}
+         CREATE FUNCTION refuse_terminal_fence() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'synthetic fence commit failure'; END $$;
+         CREATE CONSTRAINT TRIGGER refuse_terminal_fence AFTER UPDATE ON terminals
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+             WHEN (NEW.state = 'orphaned') EXECUTE FUNCTION refuse_terminal_fence();",
+        live_terminal_sql(TERMINAL, HOLDER, None)
+    ))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        let host = Arc::new(FakeHost::new(&other, TERMINAL, Kill::Proven));
+        let killed = terminals(&daemon, &host)
+            .terminate_tracked(HOLDER, TERMINAL)
+            .await;
+        assert!(!matches!(killed, Ok(true)), "{killed:?}");
+        assert_eq!(host.lists(), 1, "the identity was read before the fence");
+        assert_eq!(host.kills(), 0, "no kill without a committed fence");
+        assert_eq!(
+            row(&other, TERMINAL).await,
+            ("live".to_owned(), Some(HOLDER))
+        );
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// A bind that reaches the row while expiry holds it (here, while the host answers the
+/// identity read) waits on the row lock, then finds the fence and is refused. The row
+/// ends exited and still bound to the expiring session.
+#[test]
+fn a_bind_waiting_on_the_row_finds_the_fence() -> anyhow::Result<()> {
+    const TERMINAL: Uuid = Uuid::from_u128(0x26354300_0000_4000_8000_000000000061);
+    let (database, mut client) = database()?;
+    client.batch_execute(&live_terminal_sql(TERMINAL, HOLDER, None))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        let mut host = FakeHost::new(&other, TERMINAL, Kill::Proven);
+        host.list_gate = Some(Gate::default());
+        let host = Arc::new(host);
+        let ports = Arc::new(terminals(&daemon, &host));
+        let expiry = tokio::spawn({
+            let ports = Arc::clone(&ports);
+            async move { ports.terminate_tracked(HOLDER, TERMINAL).await }
+        });
+        let gate = host.list_gate.as_ref().expect("list gate");
+        timeout(DEADLINE, gate.entered.notified())
+            .await
+            .expect("expiry reads the identity");
+        let rebind = tokio::spawn({
+            let other = Arc::clone(&other);
+            async move { bind(&other, TERMINAL, RIVAL, Some(HOLDER)).await }
+        });
+        tokio::time::sleep(BLOCKED).await;
+        assert!(
+            !rebind.is_finished(),
+            "the bind waits on the row expiry holds"
+        );
+        gate.release.notify_one();
+        let killed = timeout(DEADLINE, expiry).await.expect("expiry ends")?;
+        assert!(matches!(killed, Ok(true)), "{killed:?}");
+        let outcome = timeout(DEADLINE, rebind).await.expect("the bind ends")?;
+        assert_eq!(outcome, BindOutcome::Refused);
+        assert_eq!(
+            row(&other, TERMINAL).await,
+            ("exited".to_owned(), Some(HOLDER))
+        );
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// No row lock is held across the kill: a bind arriving while the host holds the kill
+/// is refused at once by the committed fence.
+#[test]
+fn a_bind_during_the_kill_is_refused_without_waiting() -> anyhow::Result<()> {
+    const TERMINAL: Uuid = Uuid::from_u128(0x26354300_0000_4000_8000_000000000071);
+    let (database, mut client) = database()?;
+    client.batch_execute(&live_terminal_sql(TERMINAL, HOLDER, None))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        let mut host = FakeHost::new(&other, TERMINAL, Kill::Proven);
+        host.kill_gate = Some(Gate::default());
+        let host = Arc::new(host);
+        let ports = Arc::new(terminals(&daemon, &host));
+        let expiry = tokio::spawn({
+            let ports = Arc::clone(&ports);
+            async move { ports.terminate_tracked(HOLDER, TERMINAL).await }
+        });
+        let gate = host.kill_gate.as_ref().expect("kill gate");
+        timeout(DEADLINE, gate.entered.notified())
+            .await
+            .expect("the kill reaches the host");
+        let outcome = timeout(BLOCKED * 3, bind(&other, TERMINAL, RIVAL, Some(HOLDER)))
+            .await
+            .expect("the bind does not wait on the kill");
+        assert_eq!(outcome, BindOutcome::Refused);
+        gate.release.notify_one();
+        let killed = timeout(DEADLINE, expiry).await.expect("expiry ends")?;
+        assert!(matches!(killed, Ok(true)), "{killed:?}");
+        assert_eq!(
+            row(&other, TERMINAL).await,
+            ("exited".to_owned(), Some(HOLDER))
+        );
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// Python's exit settlement never deadlocks against expiry. While expiry holds the row
+/// it waits, then settles the committed fence itself; expiry's own settlement finds
+/// nothing left to change and still reports the proven kill.
+#[test]
+fn python_exit_settlement_waits_on_the_row_without_deadlock() -> anyhow::Result<()> {
+    const TERMINAL: Uuid = Uuid::from_u128(0x26354300_0000_4000_8000_000000000081);
+    let (database, mut client) = database()?;
+    client.batch_execute(&live_terminal_sql(TERMINAL, HOLDER, None))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        let mut host = FakeHost::new(&other, TERMINAL, Kill::Proven);
+        host.list_gate = Some(Gate::default());
+        host.kill_gate = Some(Gate::default());
+        let host = Arc::new(host);
+        let ports = Arc::new(terminals(&daemon, &host));
+        let expiry = tokio::spawn({
+            let ports = Arc::clone(&ports);
+            async move { ports.terminate_tracked(HOLDER, TERMINAL).await }
+        });
+        let list_gate = host.list_gate.as_ref().expect("list gate");
+        timeout(DEADLINE, list_gate.entered.notified())
+            .await
+            .expect("expiry reads the identity");
+        let settle = tokio::spawn({
+            let other = Arc::clone(&other);
+            async move { python_mark_exited(&other, TERMINAL).await }
+        });
+        tokio::time::sleep(BLOCKED).await;
+        assert!(
+            !settle.is_finished(),
+            "the settlement waits on the row expiry holds"
+        );
+        list_gate.release.notify_one();
+
+        let kill_gate = host.kill_gate.as_ref().expect("kill gate");
+        timeout(DEADLINE, kill_gate.entered.notified())
+            .await
+            .expect("the kill reaches the host");
+        let settled = timeout(DEADLINE, settle)
+            .await
+            .expect("the settlement ends")?;
+        assert_eq!(
+            settled, 1,
+            "Python settles the fenced row while the host kills"
+        );
+        kill_gate.release.notify_one();
+
+        let killed = timeout(DEADLINE, expiry).await.expect("expiry ends")?;
+        assert!(matches!(killed, Ok(true)), "{killed:?}");
+        assert_eq!(host.kills(), 1);
+        assert_eq!(
+            row(&other, TERMINAL).await,
+            ("exited".to_owned(), Some(HOLDER))
+        );
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}

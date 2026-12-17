@@ -1,6 +1,6 @@
 //! Byte decoding and Markdown structure for plan documents.
 
-use std::sync::LazyLock;
+use std::{collections::HashSet, path::Path, sync::LazyLock};
 
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -14,10 +14,134 @@ static CANONICAL_HEADING: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid canonical plan heading grammar")
 });
 
+static SECTION_KIND_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^`?[\s\x1c-\x1f]*kind:[\s\x1c-\x1f]*([a-z_]+)[\s\x1c-\x1f]*`?\z")
+        .expect("valid plan section kind grammar")
+});
+
+static EMBEDDED_PLAN_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^[\s\x1c-\x1f]*>?[\s\x1c-\x1f]*\*\*Plan ID:\*\*[\s\x1c-\x1f]*(.+?)[\s\x1c-\x1f]*\z",
+    )
+    .expect("valid embedded plan ID grammar")
+});
+
+static TASK_PLAN_FILENAME: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+    // The ID is Unicode decimal text. The descriptive suffix can hold non-UTF-8 filename bytes.
+    regex::bytes::Regex::new(r"^task-(\d+)(?:[-_](?-u:.*))?\n?\z")
+        .expect("valid task plan filename grammar")
+});
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct PlanSource<'a> {
     pub source_hash: String,
     pub lines: Vec<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanKind {
+    Implementation,
+    Strategy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanIdentitySource {
+    Override,
+    Embedded,
+    Filename,
+    Missing,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlanIdentityError<'a> {
+    BlankOverride,
+    OverrideMismatch {
+        line: usize,
+        embedded: &'a str,
+        override_id: &'a str,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanIdentity<'a> {
+    pub plan_id: Option<&'a str>,
+    pub source_line: usize,
+    pub source: PlanIdentitySource,
+    pub error: Option<PlanIdentityError<'a>>,
+    pub missing_implementation_id: bool,
+}
+
+/// Resolve the identity of a decoded plan and preserve source lines for diagnostics.
+pub fn resolve_plan_identity<'a>(
+    path: &'a Path,
+    lines: &[&'a str],
+    plan_id_override: Option<&'a str>,
+    plan_kind: PlanKind,
+) -> PlanIdentity<'a> {
+    let (fence_mask, _) = compute_fence_mask(lines);
+    let embedded = lines
+        .iter()
+        .zip(fence_mask)
+        .enumerate()
+        .find_map(|(index, (line, fenced))| {
+            if fenced {
+                return None;
+            }
+            let value = EMBEDDED_PLAN_ID.captures(line)?.get(1)?.as_str();
+            Some((clean_reference(value), index + 1))
+        });
+    let (plan_id, source_line, source, error) = match plan_id_override.map(clean_reference) {
+        Some("") => (
+            None,
+            1,
+            PlanIdentitySource::Override,
+            Some(PlanIdentityError::BlankOverride),
+        ),
+        Some(override_id) => {
+            let error = embedded
+                .filter(|(embedded_id, _)| *embedded_id != override_id)
+                .map(|(embedded, line)| PlanIdentityError::OverrideMismatch {
+                    line,
+                    embedded,
+                    override_id,
+                });
+            (Some(override_id), 1, PlanIdentitySource::Override, error)
+        }
+        None => {
+            if let Some((id, line)) = embedded {
+                (Some(id), line, PlanIdentitySource::Embedded, None)
+            } else if let Some(id) = filename_plan_id(path) {
+                (Some(id), 1, PlanIdentitySource::Filename, None)
+            } else {
+                (None, 1, PlanIdentitySource::Missing, None)
+            }
+        }
+    };
+    PlanIdentity {
+        plan_id,
+        source_line,
+        source,
+        error,
+        missing_implementation_id: plan_kind == PlanKind::Implementation
+            && matches!(plan_id, None | Some("" | "unknown")),
+    }
+}
+
+fn clean_reference(value: &str) -> &str {
+    let value = value
+        .trim_matches(is_plan_whitespace)
+        .trim_end_matches(['.', ';', ',']);
+    let unquoted = match value.as_bytes() {
+        [first @ (b'`' | b'"' | b'\''), .., last] if first == last => &value[1..value.len() - 1],
+        _ => value,
+    };
+    unquoted.trim_matches(is_plan_whitespace)
+}
+
+fn filename_plan_id(path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.as_encoded_bytes();
+    let seq = TASK_PLAN_FILENAME.captures(stem)?.get(1)?.as_bytes();
+    std::str::from_utf8(seq).ok()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,11 +153,137 @@ pub struct PlanHeading<'a> {
     pub title: &'a str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanSectionKind {
+    Deliverable,
+    Framing,
+    Verification,
+    Deferred,
+    Manifest,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanSection<'a> {
+    pub section_id: &'a str,
+    pub parent_id: Option<&'a str>,
+    pub heading_level: usize,
+    pub title: &'a str,
+    pub kind: PlanSectionKind,
+    /// One-based inclusive lines of the heading and its own body.
+    pub source_span: (usize, usize),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanFramingHeading<'a> {
+    pub line: usize,
+    pub raw: &'a str,
+    pub heading_level: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlanOutlineError<'a> {
+    NoncanonicalHeading { line: usize },
+    MissingKind { line: usize },
+    DuplicateSectionId { line: usize, section_id: &'a str },
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PlanOutline<'a> {
+    pub sections: Vec<PlanSection<'a>>,
+    pub framing_headings: Vec<PlanFramingHeading<'a>>,
+    pub errors: Vec<PlanOutlineError<'a>>,
+}
+
+/// Outline the sections and framing headings of a decoded plan.
+pub fn collect_section_outline<'a>(lines: &[&'a str], plan_kind: PlanKind) -> PlanOutline<'a> {
+    let (fence_mask, _) = compute_fence_mask(lines);
+    let headings = collect_unfenced_headings(lines, &fence_mask);
+    let strategy = plan_kind == PlanKind::Strategy;
+    let mut outline = PlanOutline::default();
+    let mut seen_ids = HashSet::new();
+    let mut parents: Vec<(usize, &str)> = Vec::new();
+
+    for (index, heading) in headings.iter().enumerate() {
+        let line = heading.line_index + 1;
+        // The next heading bounds the body even if the outline rejects it.
+        let end = headings
+            .get(index + 1)
+            .map_or(lines.len(), |next| next.line_index);
+        let kind = first_section_kind(&lines[line..end], &fence_mask[line..end])
+            .or(strategy.then_some(PlanSectionKind::Framing));
+
+        let Some(section_id) = heading.section_id else {
+            if kind == Some(PlanSectionKind::Framing) {
+                outline.framing_headings.push(PlanFramingHeading {
+                    line,
+                    raw: heading.raw,
+                    heading_level: heading.level,
+                });
+            } else {
+                outline
+                    .errors
+                    .push(PlanOutlineError::NoncanonicalHeading { line });
+            }
+            continue;
+        };
+        let Some(kind) = kind else {
+            outline.errors.push(PlanOutlineError::MissingKind { line });
+            continue;
+        };
+        if !seen_ids.insert(section_id) {
+            outline
+                .errors
+                .push(PlanOutlineError::DuplicateSectionId { line, section_id });
+            continue;
+        }
+
+        while parents
+            .last()
+            .is_some_and(|&(level, _)| level >= heading.level)
+        {
+            parents.pop();
+        }
+        let parent_id = parents.last().map(|&(_, id)| id);
+        parents.push((heading.level, section_id));
+        outline.sections.push(PlanSection {
+            section_id,
+            parent_id,
+            heading_level: heading.level,
+            title: heading.title,
+            kind,
+            source_span: (line, end),
+        });
+    }
+    outline
+}
+
+fn first_section_kind(lines: &[&str], fence_mask: &[bool]) -> Option<PlanSectionKind> {
+    let line = lines
+        .iter()
+        .zip(fence_mask)
+        .filter(|&(_, &fenced)| !fenced)
+        .map(|(line, _)| line.trim_matches(is_plan_whitespace))
+        .find(|line| !line.is_empty())?;
+    let kind = SECTION_KIND_LINE.captures(line)?.get(1)?.as_str();
+    match kind {
+        "deliverable" => Some(PlanSectionKind::Deliverable),
+        "framing" => Some(PlanSectionKind::Framing),
+        "verification" => Some(PlanSectionKind::Verification),
+        "deferred" => Some(PlanSectionKind::Deferred),
+        "manifest" => Some(PlanSectionKind::Manifest),
+        _ => None,
+    }
+}
+
 /// Collect headings from decoded source lines outside fences.
 pub fn collect_headings<'a>(lines: &[&'a str]) -> Vec<PlanHeading<'a>> {
     let (fence_mask, _) = compute_fence_mask(lines);
+    collect_unfenced_headings(lines, &fence_mask)
+}
+
+fn collect_unfenced_headings<'a>(lines: &[&'a str], fence_mask: &[bool]) -> Vec<PlanHeading<'a>> {
     let mut headings = Vec::new();
-    for (line_index, (&raw, fenced)) in lines.iter().zip(fence_mask).enumerate() {
+    for (line_index, (&raw, &fenced)) in lines.iter().zip(fence_mask).enumerate() {
         if fenced {
             continue;
         }

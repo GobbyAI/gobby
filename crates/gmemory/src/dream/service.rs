@@ -1,0 +1,369 @@
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use gobby_core::postgres_pool::Pool;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::{sync::Mutex, task::JoinSet};
+use uuid::Uuid;
+
+use super::{
+    Admission, DreamApplyError, DreamPlanner, DreamRun, DreamScope, DreamStore, DreamStoreError,
+    DreamSweep, DreamSweepConfig, DreamSweepError, DreamSweepMode, DreamSweepOptions,
+    DreamSweepResult, RunEnding, aggregate, report,
+};
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DreamRunRequest {
+    pub project_id: Option<Uuid>,
+    pub global_only: bool,
+    pub include_global: Option<bool>,
+    pub dry_run: bool,
+    pub skip_consolidation: bool,
+    pub memory_type: Option<String>,
+    pub full_sweep: bool,
+}
+
+impl DreamRunRequest {
+    pub(super) fn sweep_options(&self) -> DreamSweepOptions {
+        let scope = match self.project_id {
+            Some(id) if self.include_global == Some(true) => DreamScope::ProjectAndGlobal(id),
+            Some(id) => DreamScope::Project(id),
+            None if self.global_only => DreamScope::Global,
+            None => DreamScope::All,
+        };
+        let mode = if self.skip_consolidation {
+            DreamSweepMode::Inventory
+        } else if self.dry_run {
+            DreamSweepMode::DryRun
+        } else {
+            DreamSweepMode::Apply
+        };
+        DreamSweepOptions {
+            scope,
+            mode,
+            memory_type: self.memory_type.clone(),
+            skip_consolidation: self.skip_consolidation,
+        }
+    }
+}
+
+pub struct DreamServiceConfig {
+    pub enabled: bool,
+    pub include_global_memories: bool,
+    pub sweep: DreamSweepConfig,
+    pub report_roots: BTreeMap<Uuid, PathBuf>,
+    pub current_project_id: Option<Uuid>,
+    pub platform_truth_digest_hash: Option<String>,
+}
+
+impl Default for DreamServiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            include_global_memories: true,
+            sweep: DreamSweepConfig::default(),
+            report_roots: BTreeMap::new(),
+            current_project_id: None,
+            platform_truth_digest_hash: None,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DreamServiceError {
+    #[error(transparent)]
+    Store(#[from] DreamStoreError),
+    #[error("memory dream is disabled")]
+    Disabled,
+    #[error("global_only and project_id are mutually exclusive")]
+    ConflictingScope,
+    #[error("an all-due dream cannot specify a project or global-only scope")]
+    InvalidAggregateScope,
+    #[error("another memory dream run is active: {0}")]
+    Conflict(Uuid),
+    #[error("memory dream service is shutting down")]
+    ShuttingDown,
+}
+
+#[derive(Default)]
+struct Background {
+    closing: bool,
+    jobs: JoinSet<()>,
+}
+
+pub struct MemoryDreamService<P> {
+    store: DreamStore,
+    planner: P,
+    config: DreamServiceConfig,
+    execution: Mutex<()>,
+    background: Mutex<Background>,
+}
+
+impl<P: DreamPlanner> MemoryDreamService<P> {
+    pub fn new(pool: Arc<Pool>, planner: P, mut config: DreamServiceConfig) -> Self {
+        config.sweep.dry_run_max_candidates.get_or_insert(1000);
+        Self {
+            store: DreamStore::new(pool),
+            planner,
+            config,
+            execution: Mutex::new(()),
+            background: Mutex::new(Background::default()),
+        }
+    }
+
+    pub async fn admit(&self, request: &DreamRunRequest) -> Result<Admission, DreamServiceError> {
+        self.admit_request(request, false).await
+    }
+
+    pub async fn admit_all_due_projects(
+        &self,
+        request: &DreamRunRequest,
+    ) -> Result<Admission, DreamServiceError> {
+        self.admit_request(request, true).await
+    }
+
+    async fn admit_request(
+        &self,
+        request: &DreamRunRequest,
+        all_due: bool,
+    ) -> Result<Admission, DreamServiceError> {
+        if !self.config.enabled {
+            return Err(DreamServiceError::Disabled);
+        }
+        if request.global_only && request.project_id.is_some() {
+            return Err(DreamServiceError::ConflictingScope);
+        }
+        if all_due && (request.project_id.is_some() || request.global_only) {
+            return Err(DreamServiceError::InvalidAggregateScope);
+        }
+        let mut options = json!(request);
+        if request.project_id.is_some() {
+            options["include_global"] = json!(
+                request
+                    .include_global
+                    .unwrap_or(self.config.include_global_memories)
+            );
+        }
+        if all_due || (request.project_id.is_none() && !request.global_only) {
+            options["aggregate"] = json!(true);
+        }
+        Ok(self
+            .store
+            .admit(request.project_id, request.dry_run, &options)
+            .await?)
+    }
+
+    pub async fn status(&self, id: Uuid) -> Result<Option<DreamRun>, DreamStoreError> {
+        self.store.get(id).await
+    }
+
+    pub async fn reconcile_interrupted_dream_runs(&self) -> Result<Vec<Uuid>, DreamStoreError> {
+        let _execution = self.execution.lock().await;
+        self.store.reconcile_interrupted_runs().await
+    }
+
+    pub async fn revert(&self, id: Uuid) -> Result<Value, DreamApplyError> {
+        let _execution = self.execution.lock().await;
+        self.store.revert_run(id, SystemTime::now()).await
+    }
+
+    pub async fn run(&self, request: &DreamRunRequest) -> Result<DreamRun, DreamServiceError> {
+        self.execute_admission(self.admit(request).await?).await
+    }
+
+    pub async fn run_all_due_projects(
+        &self,
+        request: &DreamRunRequest,
+    ) -> Result<DreamRun, DreamServiceError> {
+        self.execute_admission(self.admit_all_due_projects(request).await?)
+            .await
+    }
+
+    async fn execute_admission(&self, admission: Admission) -> Result<DreamRun, DreamServiceError> {
+        match admission {
+            Admission::Admitted(id) | Admission::Resumed(id) => Ok(self.execute_run(id).await?),
+            Admission::Coalesced(active) => Ok(self
+                .status(active.run_id)
+                .await?
+                .ok_or(DreamStoreError::UnknownRun(active.run_id))?),
+            Admission::Conflict(active) => Err(DreamServiceError::Conflict(active.run_id)),
+        }
+    }
+
+    pub async fn execute_run(&self, id: Uuid) -> Result<DreamRun, DreamStoreError> {
+        let _execution = self.execution.lock().await;
+        let run = self
+            .status(id)
+            .await?
+            .ok_or(DreamStoreError::UnknownRun(id))?;
+        if run.status != "running" {
+            return Ok(run);
+        }
+        let mut request: DreamRunRequest = serde_json::from_value(run.options.clone())?;
+        request.project_id = run.project_id;
+        request.dry_run = run.dry_run;
+        let sweep = DreamSweep::new(&self.store, &self.planner);
+        let mut config = self.config.sweep.clone();
+        if request.full_sweep {
+            config.redream_after = Duration::ZERO;
+        }
+        if run.options["aggregate"] == true {
+            return match aggregate::execute(
+                &self.store,
+                &sweep,
+                &run,
+                &request,
+                &config,
+                &self.config,
+            )
+            .await
+            {
+                Ok(run) => Ok(run),
+                Err(error) => fail_scope(&self.store, id, &DreamSweepError::Store(error)).await,
+            };
+        }
+        if !request.global_only
+            && (request.project_id.is_none()
+                || request.project_id != self.config.current_project_id)
+        {
+            config.truth_digest = None;
+        }
+        let options = request.sweep_options();
+        let result = async {
+            let narrative = report::previous_narrative(&self.store, &run).await;
+            let mut state = sweep
+                .begin_for_service(&run, &options, &config, narrative)
+                .await?;
+            while sweep.run_unit(&mut state).await? {}
+            sweep.finalize_for_service(state).await
+        }
+        .await;
+        let mut finished = match result {
+            Ok(result) => complete_scope(&self.store, id, result, false).await,
+            Err(error) => fail_scope(&self.store, id, &error).await,
+        }?;
+        report::publish(&self.store, &mut finished, &self.config.report_roots).await;
+        Ok(finished)
+    }
+
+    pub async fn render_report(&self, id: Uuid) -> Result<String, DreamStoreError> {
+        let run = self
+            .status(id)
+            .await?
+            .ok_or(DreamStoreError::UnknownRun(id))?;
+        report::render(&self.store, &run).await
+    }
+}
+
+impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
+    pub async fn start(
+        self: &Arc<Self>,
+        request: &DreamRunRequest,
+    ) -> Result<Admission, DreamServiceError> {
+        self.launch(request, false).await
+    }
+
+    pub async fn start_all_due_projects(
+        self: &Arc<Self>,
+        request: &DreamRunRequest,
+    ) -> Result<Admission, DreamServiceError> {
+        self.launch(request, true).await
+    }
+
+    async fn launch(
+        self: &Arc<Self>,
+        request: &DreamRunRequest,
+        aggregate: bool,
+    ) -> Result<Admission, DreamServiceError> {
+        let mut background = self.background.lock().await;
+        if background.closing {
+            return Err(DreamServiceError::ShuttingDown);
+        }
+        while background.jobs.try_join_next().is_some() {}
+        let admission = self.admit_request(request, aggregate).await?;
+        if let Admission::Admitted(id) | Admission::Resumed(id) = admission {
+            let service = Arc::clone(self);
+            background.jobs.spawn(async move {
+                if let Err(error) = service.execute_run(id).await {
+                    let error = DreamSweepError::Store(error);
+                    if fail_scope(&service.store, id, &error).await.is_err() {
+                        log::warn!(target: "gobby.memory", "Could not persist memory dream run failure for {id}");
+                    }
+                }
+            });
+        }
+        Ok(admission)
+    }
+
+    pub async fn shutdown(&self) -> Result<Vec<Uuid>, DreamStoreError> {
+        let mut background = self.background.lock().await;
+        background.closing = true;
+        background.jobs.shutdown().await;
+        self.reconcile_interrupted_dream_runs().await
+    }
+}
+
+pub(super) async fn complete_scope(
+    store: &DreamStore,
+    id: Uuid,
+    mut result: DreamSweepResult,
+    partial: bool,
+) -> Result<DreamRun, DreamStoreError> {
+    let run = store
+        .get(id)
+        .await?
+        .ok_or(DreamStoreError::UnknownRun(id))?;
+    let ending = if partial
+        || run
+            .checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| checkpoint["stop_reason"] == "window_exhausted")
+    {
+        RunEnding::Partial
+    } else {
+        RunEnding::Completed
+    };
+    if result.summary["narrative"]
+        .as_str()
+        .is_none_or(str::is_empty)
+        && let Some(narrative) = report::previous_narrative(store, &run).await
+    {
+        result.summary["narrative"] = json!(narrative);
+    }
+    store
+        .finish_run_with_plan(id, ending, &result.summary, Some(&result.plan), None)
+        .await?
+        .ok_or(DreamStoreError::UnknownRun(id))
+}
+
+pub(super) async fn fail_scope(
+    store: &DreamStore,
+    id: Uuid,
+    error: &DreamSweepError,
+) -> Result<DreamRun, DreamStoreError> {
+    let run = store
+        .get(id)
+        .await?
+        .ok_or(DreamStoreError::UnknownRun(id))?;
+    if !matches!(run.status.as_str(), "running" | "started") {
+        return Ok(run);
+    }
+    let reason = match error {
+        DreamSweepError::Prompt(_) => "invalid dream prompt",
+        DreamSweepError::Planner(_) => "dream planner failed",
+        DreamSweepError::Evidence(_) => "dream evidence lookup failed",
+        DreamSweepError::WorkUnitTimeout => "dream work unit timed out",
+        DreamSweepError::InactiveRun => "dream sweep does not match the active run",
+        DreamSweepError::Store(_) => "dream storage request failed",
+    };
+    store
+        .finish_run(id, RunEnding::Failed, &json!({}), Some(reason))
+        .await?
+        .ok_or(DreamStoreError::UnknownRun(id))
+}

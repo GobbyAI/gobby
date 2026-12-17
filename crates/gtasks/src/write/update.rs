@@ -12,21 +12,24 @@ use uuid::Uuid;
 
 use super::annotations::replace_declared_in;
 use super::claims::session_role;
+use super::claims::{ClaimedTransition, require_claim_authority_locked};
 use super::create::{validate_category, validate_domain, validate_task_type};
 use super::crud::WriteWithCloseError;
+use super::labels::{LabelActor, LabelRefusal, storage_rule, stored_labels, tool_rule};
 use super::{WriteError, column};
 use crate::close::close_vacated_parent;
 use crate::closure::ClosureEvaluator;
+use crate::targets::{TargetCheck, checkout, missing};
 
 /// `MAX_TASK_HIERARCHY_DEPTH` (src/gobby/storage/tasks/_path_cache.py:14).
 const MAX_DEPTH: i32 = 100;
 
 /// The system definition an unseated operator terminal runs (`is_operator_session`).
-const OPERATOR_DEFINITION: &str = "default";
+pub(super) const OPERATOR_DEFINITION: &str = "default";
 
 /// A typed partial update. `None` leaves a column alone; `Some(None)` writes NULL where
 /// the column allows it. Wire presence is the shared S10 rule's and is decided before this
-/// type is built. Labels are not here: both bindings refuse them until the labels pair.
+/// type is built.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskPatch {
     pub title: Option<String>,
@@ -47,6 +50,9 @@ pub struct TaskPatch {
     pub escalation_reason: Option<String>,
     /// The replacement declared file scope (`replace_declared_files`); empty clears it.
     pub affected_files: Option<Vec<String>>,
+    /// The replacement labels; empty clears them. Removing `security-review` passes storage's
+    /// removal rule ([`UpdateCheck::label_actor`]).
+    pub labels: Option<Vec<String>>,
 }
 
 /// A committed update.
@@ -57,6 +63,8 @@ pub struct Updated {
     /// hands it to the closure walk after this commit; a closed task never
     /// yields one.
     pub closure_intent: Option<String>,
+    /// The checked targets absent from the checkout, sorted; empty without a target check.
+    pub targets_not_found: Vec<String>,
 }
 
 /// The caller's checks. The MCP mutation policy (`task_mutation_error`) judges `session`; HTTP
@@ -71,6 +79,19 @@ pub struct UpdateCheck {
     /// The one project a confined HTTP caller reaches. A new parent outside it is neither
     /// locked nor read, and is refused as a parent that does not exist.
     pub confined_project: Option<String>,
+    /// The MCP call's declared targets, judged after the parent checks, where `_crud.py:597-609`
+    /// judges them.
+    pub targets: Option<TargetCheck>,
+    /// The MCP tool's label rules, run on this machine: with labels in the patch, the caller's
+    /// claim authority and the live-session and security-review rules, after the parent checks
+    /// and before the targets (`_crud.py:566-588`). HTTP PATCH runs neither, as in Python.
+    pub label_tool: Option<Uuid>,
+    /// The verified caller's own project, in which the label tool's claim authority judges the
+    /// caller's claim grant; the task's project when the call has none.
+    pub caller_project: Option<Uuid>,
+    /// Who storage's security-review removal rule judges; [`LabelActor::Session`] of
+    /// [`Self::session`] when none is given.
+    pub label_actor: Option<LabelActor>,
 }
 
 /// Update the task, then evaluate the former parent when an open task moves out.
@@ -125,6 +146,10 @@ pub async fn update_checked(
     // HTTP passes the body's parent through unresolved; MCP passes a stored id.
     let given = patch.parent_task_id.clone().flatten();
     pool.transaction(None, async |tx| {
+        // Labels run the claim authority check, whose transition lock comes before every other.
+        if patch.labels.is_some() {
+            tx.acquire_lock(&ClaimedTransition).await?;
+        }
         let new_parent = match given.as_deref() {
             Some(given) => typed_parent(tx, given).await?,
             None => None,
@@ -132,24 +157,41 @@ pub async fn update_checked(
         let locked: Vec<&str> = std::iter::once(task_id)
             .chain(new_parent.as_deref())
             .collect();
-        tx.query(
-            "SELECT id FROM tasks WHERE id = ANY($1::text[]::uuid[])
-               AND ($2::text IS NULL OR project_id = $2::text::uuid)
-             ORDER BY id FOR UPDATE",
-            &[&locked, &check.confined_project],
-        )
-        .await?;
+        let acquired = tx
+            .query(
+                "SELECT id FROM tasks WHERE id = ANY($1::text[]::uuid[])
+                   AND ($2::text IS NULL OR project_id = $2::text::uuid)
+                 ORDER BY id FOR UPDATE",
+                &[&locked, &check.confined_project],
+            )
+            .await?;
+        // The target row must be among the rows locked: a missing task, or a confined caller's
+        // task outside its project, is answered as missing and nothing is read or written.
+        let target = uuid(task_id)?;
+        let mut target_locked = false;
+        for row in &acquired {
+            target_locked |= column::<Uuid>(row, 0)? == target;
+        }
+        if !target_locked {
+            return Err(WriteError::NotFound(task_id.to_owned()));
+        }
         let origin = tx
             .query_opt(
-                "SELECT parent_task_id::text, closed_at IS NOT NULL, COALESCE(is_escalated, FALSE)
-                 FROM tasks WHERE id = $1::text::uuid",
-                &[&task_id],
+                "SELECT parent_task_id::text, closed_at IS NOT NULL, COALESCE(is_escalated, FALSE),
+                        claimed_by_session_id::text, project_id::text, labels, seq_num
+                 FROM tasks WHERE id = $1::text::uuid
+                   AND ($2::text IS NULL OR project_id = $2::text::uuid)",
+                &[&task_id, &check.confined_project],
             )
             .await?
             .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
         let moved_from: Option<String> = column(&origin, 0)?;
         let closed: bool = column(&origin, 1)?;
         let escalated: bool = column(&origin, 2)?;
+        let holder: Option<String> = column(&origin, 3)?;
+        let project: String = column(&origin, 4)?;
+        let previous_labels = stored_labels(column(&origin, 5)?);
+        let seq: Option<i32> = column(&origin, 6)?;
         // _crud.py:524-556: the task's policy, the escalation rule, the parent reference, then
         // the new parent's policy.
         if let Some(session) = check.session {
@@ -168,8 +210,50 @@ pub async fn update_checked(
         {
             mutation_policy(tx, session, parent).await?;
         }
-        // _updates.py:122-196: the fields, then the parent, then the write.
+        if let (Some(labels), Some(current_machine)) = (&patch.labels, check.label_tool) {
+            let task_ref = seq.map_or_else(|| task_id.to_owned(), |seq| format!("#{seq}"));
+            // The claim grant is judged in the caller's own project, as Python's
+            // `is_operator_coordinator` judges it; the task's stands in only without one.
+            let project = match check.caller_project {
+                Some(project) => project,
+                None => uuid(&project)?,
+            };
+            let task = uuid(task_id)?;
+            require_claim_authority_locked(tx, project, task, check.session, current_machine)
+                .await?
+                .map_err(|refusal| WriteError::Label(LabelRefusal::claim(refusal, task_ref)))?;
+            if let Some(refusal) = tool_rule(tx, check.session, &previous_labels, labels).await? {
+                return Err(WriteError::Label(refusal));
+            }
+        }
+        // _crud.py:597-609: the declared targets, judged in the checkout of the locked task's
+        // claim holder, else of the caller, read only now that the task's own checks passed.
+        let targets_not_found = match &check.targets {
+            None => Vec::new(),
+            Some(TargetCheck {
+                targets,
+                current_machine,
+            }) => {
+                let session = holder.or_else(|| check.session.map(|id| id.to_string()));
+                match checkout(tx, &project, session.as_deref(), *current_machine).await? {
+                    Ok(root) => missing(&root, targets),
+                    Err(refusal) => return Err(WriteError::Checkout(refusal)),
+                }
+            }
+        };
+        // _updates.py:122-196 and :263: the fields, the label removal rule, then the parent,
+        // then the write.
         let fields = validated(patch)?;
+        if let Some(labels) = &patch.labels {
+            let actor = check
+                .label_actor
+                .unwrap_or(LabelActor::Session(check.session));
+            if let Some(message) =
+                storage_rule(tx, uuid(&project)?, actor, &previous_labels, labels).await?
+            {
+                return Err(WriteError::Label(LabelRefusal::Storage(message)));
+            }
+        }
         // A parent that is no UUID fails its cast here, where Python's storage read fails it.
         if let (Some(given), None) = (given.as_deref(), new_parent.as_deref()) {
             tx.query_one("SELECT $1::text::uuid", &[&given]).await?;
@@ -188,6 +272,15 @@ pub async fn update_checked(
         // The parent column takes the converted id, or NULL when the patch clears it.
         let parent_column = patch.parent_task_id.as_ref().map(|_| new_parent.as_deref());
         let written = write_columns(tx, task_id, patch, parent_column, &fields).await?;
+        if let Some(labels) = &patch.labels {
+            let labels = json!(labels).to_string();
+            tx.execute(
+                "UPDATE tasks SET labels = $2::text::jsonb, updated_at = now()
+                 WHERE id = $1::text::uuid",
+                &[&task_id, &labels],
+            )
+            .await?;
+        }
         if let Some(files) = &patch.affected_files {
             replace_declared_in(tx, task_id, files).await?;
         }
@@ -204,9 +297,14 @@ pub async fn update_checked(
         Ok(Updated {
             task_id: task_id.to_owned(),
             closure_intent,
+            targets_not_found,
         })
     })
     .await
+}
+
+fn uuid(text: &str) -> Result<Uuid, WriteError> {
+    Uuid::parse_str(text).map_err(|error| WriteError::Invalid(error.to_string()))
 }
 
 /// The parent named by `given`, converted once by PostgreSQL: its canonical text when `given` is

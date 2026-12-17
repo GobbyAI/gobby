@@ -297,6 +297,9 @@ pub(super) fn after_tool(
     );
     if outcome.status == ToolOutcomeStatus::Failed {
         state.scope_set(TOOL_BLOCK_PENDING, json!(true));
+        if is_catastrophic_failure(data.get("tool_output")) {
+            state.set("force_allow_stop", json!(true));
+        }
         return;
     }
     let had_pending_failure = truthy(state.scope_get(TOOL_BLOCK_PENDING));
@@ -307,6 +310,22 @@ pub(super) fn after_tool(
     {
         clear_edit_write(state);
     }
+}
+
+fn is_catastrophic_failure(output: Option<&Value>) -> bool {
+    let Ok(output) = super::super::agent_tools::python_text(output, "") else {
+        return false;
+    };
+    let output = gobby_runtime::pystr::lower(&output);
+    [
+        "out of usage",
+        "rate limit",
+        "quota exceeded",
+        "billing",
+        "account suspended",
+    ]
+    .into_iter()
+    .any(|phrase| output.contains(phrase))
 }
 
 /// `_get_tool_identity` (event_utils.py:29-54).

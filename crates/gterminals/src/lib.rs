@@ -37,6 +37,7 @@ pub use workspace::occupancy::{OWNER_PROBE_BOUND, SpawnOwners, Uncertain};
 pub use workspace::pane_io as workspace_pane_io;
 pub use workspace::pane_labels::clear_pane_label;
 pub use workspace::placement as workspace_placement;
+pub use workspace::read_store::{WorkspaceReadStore, WorkspaceRows};
 pub use workspace::read_sweep::WorkspaceReadSweeper;
 pub use workspace::read_ws::{
     WorkspaceEventScope, WorkspaceRead, WorkspaceReadPorts, WorkspaceReadSelection,

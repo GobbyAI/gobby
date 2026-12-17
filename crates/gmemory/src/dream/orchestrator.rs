@@ -13,8 +13,8 @@ use uuid::Uuid;
 use crate::graph::GraphQueue;
 
 use super::{
-    DecisionDraft, DecisionStatus, DreamAction, DreamPlanner, DreamStore, DreamStoreError,
-    DreamVectors, PlannedAction,
+    DecisionDraft, DecisionStatus, DreamAction, DreamPlanner, DreamRun, DreamStore,
+    DreamStoreError, DreamVectors, PlannedAction,
     options::truthy,
     planner::{self, Plan},
     related,
@@ -81,6 +81,7 @@ pub enum DreamSweepMode {
     Inventory,
 }
 
+#[derive(Clone)]
 pub struct DreamSweepOptions {
     pub scope: DreamScope,
     pub mode: DreamSweepMode,
@@ -88,6 +89,7 @@ pub struct DreamSweepOptions {
     pub skip_consolidation: bool,
 }
 
+#[derive(Clone)]
 pub struct DreamSweepConfig {
     pub redream_after: Duration,
     pub batch_size: usize,
@@ -110,6 +112,10 @@ pub struct DreamSweepConfig {
     pub reconcile_after_apply: bool,
 }
 
+impl DreamSweepConfig {
+    pub(crate) const DEFAULT_PROMPT_KEY: &'static str = "memory/dream";
+}
+
 impl Default for DreamSweepConfig {
     fn default() -> Self {
         Self {
@@ -117,7 +123,7 @@ impl Default for DreamSweepConfig {
             batch_size: 25,
             batch_max_chars: 100_000,
             dry_run_max_candidates: Some(1000),
-            prompt_path: String::from("memory/dream"),
+            prompt_path: Self::DEFAULT_PROMPT_KEY.to_owned(),
             truth_digest: None,
             max_tokens: Some(8192),
             min_action_confidence: 0.72,
@@ -162,7 +168,7 @@ pub struct DreamSweepResult {
 /// from several scopes before finalizing each sweep.
 pub struct DreamSweepState<'a> {
     run_id: Uuid,
-    selection: Selection<'a>,
+    selection: Selection,
     config: &'a DreamSweepConfig,
     progress: SweepProgress,
     queue: SweepQueue,
@@ -220,7 +226,7 @@ impl<'a, P: DreamPlanner> DreamSweep<'a, P> {
     pub async fn begin<'b>(
         &self,
         run_id: Uuid,
-        options: &'b DreamSweepOptions,
+        options: &DreamSweepOptions,
         config: &'b DreamSweepConfig,
     ) -> Result<DreamSweepState<'b>, DreamSweepError> {
         let window = Instant::now();
@@ -240,7 +246,7 @@ impl<'a, P: DreamPlanner> DreamSweep<'a, P> {
         }
         let started = run.started_at.unwrap_or(run.created_at);
         let selection = Selection {
-            options,
+            options: options.clone(),
             started,
             cutoff: started
                 .checked_sub(config.redream_after)
@@ -278,6 +284,26 @@ impl<'a, P: DreamPlanner> DreamSweep<'a, P> {
             window,
             finished: inventory,
         })
+    }
+
+    pub(super) async fn begin_for_service<'b>(
+        &self,
+        run: &DreamRun,
+        options: &DreamSweepOptions,
+        config: &'b DreamSweepConfig,
+        previous_narrative: Option<String>,
+    ) -> Result<DreamSweepState<'b>, DreamSweepError> {
+        let mut state = self.begin(run.id, options, config).await?;
+        state.progress.service_resume = true;
+        if let Some(narrative) = previous_narrative {
+            state.progress.narrative = narrative;
+        }
+        if matches!(state.queue, SweepQueue::Due)
+            && let Some(checkpoint) = &run.checkpoint
+        {
+            state.progress.restore(checkpoint);
+        }
+        Ok(state)
     }
 
     /// Execute at most one unit. Return whether another unit may be admitted.
@@ -324,6 +350,21 @@ impl<'a, P: DreamPlanner> DreamSweep<'a, P> {
         &self,
         state: DreamSweepState<'_>,
     ) -> Result<DreamSweepResult, DreamSweepError> {
+        self.finalize(state, true).await
+    }
+
+    pub(super) async fn finalize_for_service(
+        &self,
+        state: DreamSweepState<'_>,
+    ) -> Result<DreamSweepResult, DreamSweepError> {
+        self.finalize(state, false).await
+    }
+
+    async fn finalize(
+        &self,
+        state: DreamSweepState<'_>,
+        persist_plan: bool,
+    ) -> Result<DreamSweepResult, DreamSweepError> {
         let dry_run = match state.queue {
             SweepQueue::Inventory(result) => return Ok(result),
             SweepQueue::Snapshot { .. } => true,
@@ -335,7 +376,7 @@ impl<'a, P: DreamPlanner> DreamSweep<'a, P> {
         self.persist(
             state.run_id,
             &state.progress.checkpoint(state.selection.options.scope, 0),
-            Some(&result.plan),
+            persist_plan.then_some(&result.plan),
         )
         .await?;
         if state.progress.mutations > 0
@@ -352,7 +393,7 @@ impl<'a, P: DreamPlanner> DreamSweep<'a, P> {
     async fn execute_unit(
         &self,
         run_id: Uuid,
-        selection: &Selection<'_>,
+        selection: &Selection,
         config: &DreamSweepConfig,
         page: Page<'_>,
         sweep: &mut SweepProgress,
@@ -561,13 +602,13 @@ enum Page<'a> {
     Snapshot(&'a [Uuid]),
 }
 
-struct Selection<'a> {
-    options: &'a DreamSweepOptions,
+struct Selection {
+    options: DreamSweepOptions,
     started: SystemTime,
     cutoff: SystemTime,
 }
 
-impl Selection<'_> {
+impl Selection {
     async fn ids(
         &self,
         store: &DreamStore,
@@ -757,6 +798,7 @@ fn inventory_plan(candidates: &[Uuid], dry_run: bool) -> DreamSweepResult {
 }
 
 struct SweepProgress {
+    service_resume: bool,
     previous_ids: Option<BTreeSet<Uuid>>,
     candidates: usize,
     pages: usize,
@@ -780,6 +822,7 @@ struct SweepProgress {
 impl Default for SweepProgress {
     fn default() -> Self {
         Self {
+            service_resume: false,
             previous_ids: None,
             candidates: 0,
             pages: 0,
@@ -803,6 +846,46 @@ impl Default for SweepProgress {
 }
 
 impl SweepProgress {
+    fn restore(&mut self, checkpoint: &Value) {
+        let totals = &checkpoint["totals"];
+        let count = |key: &str, fallback: &Value| {
+            totals[key]
+                .as_u64()
+                .or_else(|| fallback.as_u64())
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or_default()
+        };
+        self.candidates = count("candidates_reviewed", &checkpoint["completed"]);
+        self.pages = count("pages", &checkpoint["batch_number"]);
+        self.planned = count("planned", &checkpoint["planned"]);
+        self.executed = count("executed", &checkpoint["actions"]);
+        self.mutations = count("mutations", &checkpoint["mutations"]);
+        self.skipped = count("skipped", &checkpoint["skipped_fence"]);
+        self.snapshots = count("snapshots", &Value::Null);
+        self.noops = count("noops", &Value::Null);
+        self.errors = count("errors", &Value::Null);
+        if let Some(narrative) = totals["narrative"].as_str().filter(|text| !text.is_empty()) {
+            self.narrative = narrative.to_owned();
+        }
+        self.actions = serde_json::from_value(totals["actions"].clone()).unwrap_or_default();
+        self.proposed =
+            serde_json::from_value(totals["proposed_actions"].clone()).unwrap_or_default();
+        self.sample = totals["action_sample"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(SAMPLE)
+            .cloned()
+            .collect();
+        self.error_details = totals["error_details"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(SAMPLE)
+            .cloned()
+            .collect();
+    }
+
     fn out_of_time(&mut self, started: Instant, config: &DreamSweepConfig) -> bool {
         if config
             .max_runtime
@@ -838,10 +921,20 @@ impl SweepProgress {
     }
 
     fn checkpoint(&self, scope: DreamScope, selected: usize) -> Value {
-        json!({"phase": "sweep", "scope": scope.key(), "pass_number": 1, "batch_number": self.pages,
+        let mut checkpoint = json!({"phase": "sweep", "scope": scope.key(), "pass_number": 1, "batch_number": self.pages,
             "selected": selected, "completed": self.candidates, "planned": self.planned,
             "actions": self.executed, "mutations": self.mutations, "skipped_fence": self.skipped,
             "remaining": null, "channels": {}, "backlog": {},
-            "stop_reason": (selected == 0).then_some(self.stop_reason), "last_dependency_failure": self.dependency_error})
+            "stop_reason": (selected == 0).then_some(self.stop_reason), "last_dependency_failure": self.dependency_error});
+        if self.service_resume {
+            checkpoint["totals"] = json!({
+                "candidates_reviewed": self.candidates, "pages": self.pages, "planned": self.planned,
+                "executed": self.executed, "mutations": self.mutations, "snapshots": self.snapshots,
+                "noops": self.noops, "skipped": self.skipped, "errors": self.errors,
+                "actions": self.actions, "proposed_actions": self.proposed, "narrative": self.narrative,
+                "action_sample": &self.sample[..self.sample.len().min(SAMPLE)], "error_details": self.error_details,
+            });
+        }
+        checkpoint
     }
 }

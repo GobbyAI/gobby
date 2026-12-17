@@ -814,8 +814,16 @@ impl ExpiryTerminal for TerminalFixture<'_> {
         })
     }
 
-    fn terminate_tracked(&self, terminal_id: Uuid) -> BoxFut<'_, Result<bool, DomainError>> {
+    fn terminate_tracked(
+        &self,
+        session_id: Uuid,
+        terminal_id: Uuid,
+    ) -> BoxFut<'_, Result<bool, DomainError>> {
         Box::pin(async move {
+            assert_eq!(
+                session_id, SESSION,
+                "the expiring session is the expected holder"
+            );
             assert_eq!(terminal_id, DEPENDENT);
             assert_eq!(status_and_marker(self.pool).await.unwrap().0, "active");
             self.actions.lock().unwrap().push("terminate tracked");

@@ -29,7 +29,7 @@ pub struct StageRequest<'a> {
 
 /// Owns a private staging directory until the caller swaps or drops the copy.
 pub struct StagedCandidate {
-    directory: PathBuf,
+    _directory: StagingDirectory,
     path: PathBuf,
     runtime_stamp: Option<Vec<u8>>,
 }
@@ -53,14 +53,34 @@ impl fmt::Debug for StagedCandidate {
     }
 }
 
-impl Drop for StagedCandidate {
+pub(super) struct StagingDirectory(PathBuf);
+
+impl StagingDirectory {
+    pub(super) fn create(parent: &Path, prefix: &str) -> io::Result<Self> {
+        let directory = parent.join(format!(".{prefix}-{}", uuid::Uuid::new_v4().simple()));
+        let mut create = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            create.mode(0o700);
+        }
+        create.create(&directory)?;
+        Ok(Self(directory))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StagingDirectory {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.directory)
+        if let Err(error) = fs::remove_dir_all(&self.0)
             && error.kind() != io::ErrorKind::NotFound
         {
             log::warn!(
                 "could not clean up binary staging directory {}: {error}",
-                self.directory.display()
+                self.0.display()
             );
         }
     }
@@ -91,18 +111,12 @@ fn stage_with(
     let bin_dir = std::path::absolute(request.bin_dir).map_err(staged_io)?;
     fs::create_dir_all(&bin_dir).map_err(staged_io)?;
     let name = native_bin_name(member);
-    let directory = bin_dir.join(format!(".{name}-staging-{}", uuid::Uuid::new_v4().simple()));
-    let mut create = DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        create.mode(0o700);
-    }
-    create.create(&directory).map_err(staged_io)?;
+    let directory =
+        StagingDirectory::create(&bin_dir, &format!("{name}-staging")).map_err(staged_io)?;
 
     let mut staged = StagedCandidate {
-        path: directory.join(name),
-        directory,
+        path: directory.path().join(name),
+        _directory: directory,
         runtime_stamp: None,
     };
     copy_executable(request.source, staged.path()).map_err(staged_io)?;
