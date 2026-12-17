@@ -82,5 +82,13 @@ name = "dream_sweep"
 path = "tests/dream_sweep.rs"
 
 [[test]]
+name = "dream_service"
+path = "tests/dream_service.rs"
+
+[[test]]
 name = "mem2_dispatch"
 path = "tests/mem2_dispatch.rs"
+
+[[test]]
+name = "dream_routes"
+path = "tests/dream_routes.rs"

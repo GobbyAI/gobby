@@ -8,6 +8,7 @@ pub(super) struct Snapshot {
     pub(super) workspace: Workspace,
     pub(super) tabs: Vec<Tab>,
     pub(super) panes: Vec<Pane>,
+    pub(super) node_ref: Option<i32>,
 }
 
 /// Read an already-resolved local workspace and its ordered children in one statement.
@@ -28,8 +29,8 @@ pub(super) async fn read(
                                          '[]'::jsonb)::text
                          FROM workspace_panes p
                          JOIN workspace_tabs t ON t.id = p.tab_id
-                         WHERE t.workspace_id = w.id)
-                 FROM workspaces w
+                         WHERE t.workspace_id = w.id), m.ref
+                 FROM workspaces w JOIN machines m ON m.id = w.machine_id
                  WHERE w.id = $1 AND w.machine_id = $2",
                 &[&workspace_id, &local_machine],
             )
@@ -42,6 +43,7 @@ pub(super) async fn read(
             workspace: serde_json::from_str(row.get(0))?,
             tabs: serde_json::from_str(row.get(1))?,
             panes: serde_json::from_str(row.get(2))?,
+            node_ref: row.get(3),
         })
     })
     .await

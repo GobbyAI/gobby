@@ -26,10 +26,12 @@ use gobby_core::{
         ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
         PublishRefused, config_channel,
     },
+    mcp::{ToolCaller, ToolContext},
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
     schema::{SchemaRunner, schema_identity},
 };
+use gobby_memory::mcp::mem2_tools::Mem2Tools;
 use gobby_test_support::{
     database::{RunDatabase, start_migrated_run_database},
     hub_guard::{check_test_hub, database_url_for_tests},
@@ -589,6 +591,46 @@ async fn reconcile_and_reindex_match_python() {
     let skipped = successful_report(&configured, REINDEX_PATH).await;
     assert_eq!(skipped["skipped"], true);
     assert_eq!(skipped["skip_reason"], "source_snapshot_unchanged");
+}
+
+#[tokio::test]
+async fn native_mcp_reindex_writes_live_memory() {
+    let db = Arc::new(database().await);
+    let vectors = Vectors::start(Arc::clone(&db), &[]).await;
+    let (_, family) = fixture(&db, Some(&vectors)).await;
+    let memory = Mem2Tools::new(family);
+    let caller = ToolContext {
+        project_id: Some(PROJECT.into()),
+        caller: Some(ToolCaller::ApiKey {
+            user_id: "fixture-user".into(),
+        }),
+        ..ToolContext::default()
+    };
+    let recording: Value = serde_json::from_str(MCP_REINDEX).expect("Python MCP reindex recording");
+    let tool = recording["invocation"]["tool"].as_str().expect("tool name");
+    let arguments = &recording["invocation"]["arguments"];
+    let mut expected = recording["response"]["result"].clone();
+    expected["success"] = recording["response"]["success"].clone();
+
+    let empty = timeout(BUDGET, memory.invoke(tool, &caller, arguments.clone()))
+        .await
+        .expect("empty MCP reindex deadline")
+        .expect("empty MCP reindex");
+    assert_eq!(empty, expected);
+    assert!(vectors.state.lock().expect("mock state").points.is_empty());
+
+    execute(&db, SEED).await;
+    let indexed = timeout(BUDGET, memory.invoke(tool, &caller, arguments.clone()))
+        .await
+        .expect("seeded MCP reindex deadline")
+        .expect("seeded MCP reindex");
+    expected["total_memories"] = json!(1);
+    expected["embeddings_generated"] = json!(1);
+    assert_eq!(indexed, expected);
+
+    let state = vectors.state.lock().expect("mock state");
+    assert_eq!(state.embedding_calls, 1);
+    assert_eq!(state.points, BTreeSet::from([LIVE.to_owned()]));
 }
 
 async fn successful_report(router: &Router, path: &str) -> Value {

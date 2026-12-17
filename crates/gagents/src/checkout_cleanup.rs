@@ -1,6 +1,7 @@
 //! Dormant cleanup for registrations belonging to this machine.
 
 use crate::{
+    checkout_gate::Principal,
     deletion::{self, CLEANUP_TASK_CLOSED, Cleanup, Kind, Options, Outcome},
     effects::MachineEffects,
 };
@@ -120,7 +121,11 @@ impl LocalRegistry {
         Ok(Self { pool, machine })
     }
 
-    async fn authorize(&self, project: Uuid, caller: &Caller) -> Result<Option<Uuid>, DomainError> {
+    async fn authorize(
+        &self,
+        project: Uuid,
+        caller: &Principal,
+    ) -> Result<Option<Uuid>, DomainError> {
         let conn = self.pool.get().await.map_err(DomainError::internal)?;
         let owner = conn
             .query_opt(
@@ -131,17 +136,22 @@ impl LocalRegistry {
             .map_err(DomainError::internal)?
             .ok_or_else(|| machine_refused("machine_not_found"))?
             .get(0);
-        if matches!(caller, Caller::BrowserConfined(_)) {
+        if matches!(caller, Principal::Route(Caller::BrowserConfined(_))) {
             return Err(forbidden());
         }
         if !deletion::authorized(caller, project, owner) {
             return Err(machine_refused("machine_not_owned"));
         }
-        Ok(if matches!(caller, Caller::BreakGlass) {
-            None
-        } else {
-            owner
-        })
+        Ok(
+            if matches!(
+                caller,
+                Principal::Route(Caller::BreakGlass) | Principal::Unbound
+            ) {
+                None
+            } else {
+                owner
+            },
+        )
     }
 
     async fn project_at(&self, path: &str) -> Result<Option<Uuid>, DomainError> {
@@ -170,7 +180,7 @@ impl LocalRegistry {
 
     async fn resolve_project(
         &self,
-        caller: &Caller,
+        caller: &Principal,
         default: Uuid,
         path: Option<&str>,
     ) -> Result<(Uuid, Option<Uuid>), DomainError> {
@@ -331,7 +341,9 @@ pub(crate) async fn http(
     }
     let project = project.parse().map_err(|_| invalid("Invalid project ID"))?;
     let registry = LocalRegistry::new(ctx)?;
-    let owner = registry.authorize(project, caller).await?;
+    let owner = registry
+        .authorize(project, &Principal::Route(caller.clone()))
+        .await?;
     let rows = registry
         .stale(Kind::Worktree, project, owner, cutoff(hours)?, dry_run)
         .await?;
@@ -361,7 +373,7 @@ struct Request {
 pub(crate) async fn mcp(
     ctx: &FamilyContext,
     project: Uuid,
-    caller: &Caller,
+    caller: &Principal,
     server: &str,
     tool: &str,
     arguments: &Value,
@@ -417,7 +429,7 @@ pub(crate) async fn mcp(
 async fn run_mcp(
     ctx: &FamilyContext,
     registry: &LocalRegistry,
-    caller: &Caller,
+    caller: &Principal,
     request: &Request,
 ) -> Result<Value, DomainError> {
     let stale = registry
@@ -482,7 +494,7 @@ fn worktree_entry(candidate: &Candidate, expired: bool, marked_abandoned: bool) 
 
 async fn apply_removal(
     ctx: &FamilyContext,
-    caller: &Caller,
+    caller: &Principal,
     request: &Request,
     candidate: &Candidate,
     cleanup: Cleanup<'_>,

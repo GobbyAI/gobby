@@ -1,17 +1,28 @@
 //! The dormant gobby-worktrees and gobby-clones descriptors match the frozen Python contract,
-//! malformed arguments reach no handler, and every valid call fails closed until activation
-//! (agents-family 9.2.18 and 9.3.14). Their absence from the production gateway is pinned by
+//! malformed arguments reach no handler, and every valid call to a tool without a native
+//! handler fails closed (agents-family 9.2.18 and 9.3.14). The handled tools' caller mapping
+//! is pinned by `ag4_checkouts_mcp_callers`. Their absence from the production gateway is pinned by
 //! `mcp_registry_hook::the_production_hook_contributes_task_session_and_rule_tools_on_proxy`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use gobby_agents::checkout_tools::families;
+use gobby_core::family::FamilyContext;
 use gobby_core::json::{Json, RAW_CANONICAL, dumps};
 use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolError, ToolRegistry};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const CONTRACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contracts/");
+
+/// The recorded tools with no native handler yet.
+const UNHANDLED: &[&str] = &[
+    "create_worktree",
+    "merge_worktree",
+    "push_branch",
+    "create_clone",
+    "merge_clone",
+];
 
 /// The tools Python registers with `read_only=True`; every other tool mutates.
 const READ_ONLY: &[&str] = &[
@@ -39,7 +50,8 @@ fn sha256(definition: &Value) -> String {
 
 #[tokio::test]
 async fn catalog_and_validation_match_python() {
-    let registry = ToolRegistry::new(families()).expect("descriptors register");
+    let registry =
+        ToolRegistry::new(families(FamilyContext::unconfigured())).expect("descriptors register");
 
     let servers: BTreeMap<&str, &str> = registry.servers().collect();
     assert_eq!(
@@ -119,14 +131,14 @@ async fn catalog_and_validation_match_python() {
                 "{key} malformed: {refused:?}"
             );
 
-            // Until activation decides the caller mapping, every schema-valid call fails
-            // closed as unavailable, whoever the caller is.
+            // A tool without a native handler fails closed as unavailable, whoever the
+            // caller is.
             let arguments = valid_arguments(tool.input_schema());
             assert!(
                 registry.check(&server, name, &arguments).is_ok(),
                 "{key} arguments {arguments} pass the schema"
             );
-            for context in contexts() {
+            for context in contexts().into_iter().filter(|_| UNHANDLED.contains(&name)) {
                 let answer = registry
                     .call(&server, name, context.clone(), arguments.clone())
                     .await;

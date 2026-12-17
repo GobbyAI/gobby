@@ -22,6 +22,7 @@ use std::time::Instant;
 
 use postgres::{Client, GenericClient};
 
+use super::IndexTimings;
 use crate::db;
 use crate::index::api;
 use crate::models::{CallRelation, CallTargetKind, InheritanceRelation};
@@ -49,7 +50,12 @@ pub(super) fn resolve_local_import_calls(
     file_paths: &[String],
     deadline: Option<Instant>,
 ) -> anyhow::Result<usize> {
-    let pending = db::read_local_import_calls(conn, project_id, file_paths)?;
+    if file_paths.is_empty() {
+        return Ok(0);
+    }
+    let pending = IndexTimings::sql("local_import_calls.pending", || {
+        db::read_local_import_calls(conn, project_id, file_paths)
+    })?;
     Ok(
         resolve_pending_local_import_calls(conn, project_id, machine_id, pending, deadline)?
             .resolved,
@@ -65,7 +71,9 @@ pub(crate) fn resolve_project_local_import_calls(
     machine_id: &str,
     deadline: Option<Instant>,
 ) -> anyhow::Result<LocalImportRepair> {
-    let pending = db::read_project_local_import_calls(conn, project_id)?;
+    let pending = IndexTimings::sql("local_import_calls.pending", || {
+        db::read_project_local_import_calls(conn, project_id)
+    })?;
     resolve_pending_local_import_calls(conn, project_id, machine_id, pending, deadline)
 }
 
@@ -119,7 +127,12 @@ pub(super) fn resolve_pending_in_chunks(
         if stop() {
             break;
         }
-        let mut tx = conn.transaction()?;
+        let mut tx = {
+            let mut timings = IndexTimings::counted("local_import_calls.begin");
+            let tx = conn.transaction()?;
+            timings.statement_completed();
+            tx
+        };
         repair.lookups +=
             resolve_chunk_lookups(&mut tx, project_id, machine_id, chunk, &mut answers)?;
         let mut replacements = Vec::with_capacity(chunk.len());
@@ -137,10 +150,14 @@ pub(super) fn resolve_pending_in_chunks(
         api::promote_local_import_calls(&mut tx, project_id, chunk, &replacements)?;
         // The new CALLS edges reach the graph only when the owner syncs again; the
         // dirty commits with its chunk, so a later failure cannot strand it.
-        for (file_path, content_hash) in promoted_owners {
-            db::dirty_graph_sync_for_file(&mut tx, project_id, file_path, content_hash)?;
+        {
+            let mut timings = IndexTimings::counted("local_import_calls.graph_dirty");
+            for (file_path, content_hash) in promoted_owners {
+                db::dirty_graph_sync_for_file(&mut tx, project_id, file_path, content_hash)?;
+                timings.statement_completed();
+            }
         }
-        tx.commit()?;
+        IndexTimings::sql("local_import_calls.commit", || tx.commit())?;
         repair.pending += chunk.len();
         owners.extend(pending_call_owners(chunk));
     }

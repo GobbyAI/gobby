@@ -68,6 +68,7 @@ use super::metrics::Recorder;
 use super::preflight::Served;
 use super::proxy_backend::{self, McpAnswer, McpLeg, ProxyBackend, ProxyCall};
 use super::py_text;
+use super::request_budget::{self, DispatchPhase, NativeCallMetrics};
 use super::routing::{Backend, BackendTable, Dispatch};
 use super::runtime::NativeRuntime;
 use super::session::{
@@ -757,7 +758,7 @@ async fn dispatch(
             &call.tool,
             tool_context,
             arguments,
-            metrics_pool.map(Arc::as_ref),
+            metrics_pool.map(Arc::as_ref).into(),
             direct,
         )
         .await;
@@ -775,7 +776,7 @@ async fn dispatch(
                 &tool,
                 tool_context,
                 arguments,
-                metrics_pool.as_deref(),
+                metrics_pool.as_deref().into(),
                 direct,
             )
             .await
@@ -810,20 +811,20 @@ pub(super) async fn invoke(
         tool,
         context,
         arguments,
-        metrics_pool,
+        metrics_pool.into(),
         false,
     )
     .await
     .0
 }
 
-async fn invoke_with_result_shape(
+pub(super) async fn invoke_with_result_shape(
     registry: &ToolRegistry,
     server: &str,
     tool: &str,
     context: ToolContext,
     mut arguments: Value,
-    metrics_pool: Option<&Pool>,
+    metrics: NativeCallMetrics<'_>,
     direct: bool,
 ) -> (Invoked, bool) {
     if let (Some(registered), Value::Object(map)) = (registry.tool(server, tool), &mut arguments) {
@@ -840,16 +841,8 @@ async fn invoke_with_result_shape(
             return (Invoked::Refused(refusal), false);
         }
     }
-    let (result, handler_reply) = dispatched(
-        registry,
-        server,
-        tool,
-        context,
-        arguments,
-        metrics_pool,
-        direct,
-    )
-    .await;
+    let (result, handler_reply) =
+        dispatched(registry, server, tool, context, arguments, metrics, direct).await;
     (Invoked::Dispatched(result), handler_reply)
 }
 
@@ -860,14 +853,13 @@ async fn dispatched(
     tool: &str,
     context: ToolContext,
     arguments: Value,
-    metrics_pool: Option<&Pool>,
+    metrics: NativeCallMetrics<'_>,
     direct: bool,
 ) -> (Value, bool) {
-    let recorder = metrics_pool.and_then(|pool| Recorder::new(pool, &context));
+    let recorder = metrics.pool.and_then(|pool| Recorder::new(pool, &context));
     let started = Instant::now();
-    let result = AssertUnwindSafe(registry.call(server, tool, context, arguments))
-        .catch_unwind()
-        .await;
+    let call = AssertUnwindSafe(registry.call(server, tool, context, arguments)).catch_unwind();
+    let result = request_budget::observe(metrics.budget, DispatchPhase::NativeHandler, call).await;
     let handler_reply = result.as_ref().is_ok_and(Result::is_ok);
     if let Some(recorder) = recorder {
         recorder

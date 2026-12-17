@@ -2,14 +2,190 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::db;
 use crate::models::{
-    CODE_INDEX_UUID_NAMESPACE, CallRelation, CallTargetKind, HeritageKind, ImportRelation,
-    IndexedFile, IndexedProject, InheritanceRelation, Symbol,
+    CODE_INDEX_UUID_NAMESPACE, CallRelation, CallTargetKind, ContentChunk, HeritageKind,
+    ImportRelation, IndexedFile, IndexedProject, InheritanceRelation, Symbol,
 };
 
 use super::api;
 
 mod serial_db {
     use super::*;
+
+    fn fact_insert_fixture(conn: &mut postgres::Client) -> postgres::Transaction<'_> {
+        let mut tx = conn
+            .transaction()
+            .expect("start isolated fact-write transaction");
+        tx.batch_execute(
+            "CREATE TEMP TABLE code_imports (
+                 LIKE public.code_imports INCLUDING IDENTITY,
+                 UNIQUE (project_id, source_file, content_hash, target_module)
+             ) ON COMMIT DROP;
+             CREATE TEMP TABLE code_content_chunks (
+                 LIKE public.code_content_chunks INCLUDING DEFAULTS,
+                 PRIMARY KEY (id),
+                 UNIQUE (project_id, file_path, content_hash, chunk_index)
+             ) ON COMMIT DROP;
+             CREATE TEMP TABLE fact_insert_statements (table_name text NOT NULL) ON COMMIT DROP;
+             CREATE FUNCTION pg_temp.count_fact_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 INSERT INTO fact_insert_statements VALUES (TG_TABLE_NAME);
+                 RETURN NULL;
+             END;
+             $$;
+             CREATE TRIGGER count_import_insert AFTER INSERT ON code_imports
+                 FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.count_fact_insert();
+             CREATE TRIGGER count_chunk_insert AFTER INSERT ON code_content_chunks
+                 FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.count_fact_insert();",
+        )
+        .expect("create transaction-local fact tables with statement counters");
+        tx
+    }
+
+    fn content_chunk(project_id: &str, chunk_index: usize) -> ContentChunk {
+        let file_path = "src/lib.rs";
+        let content_hash = "file-hash";
+        ContentChunk {
+            id: ContentChunk::make_id(project_id, file_path, content_hash, chunk_index),
+            project_id: project_id.to_string(),
+            file_path: file_path.to_string(),
+            content_hash: content_hash.to_string(),
+            chunk_index,
+            line_start: chunk_index + 1,
+            line_end: chunk_index + 1,
+            content: format!("chunk {chunk_index}"),
+            language: "rust".to_string(),
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    fn api_import_inserts_are_bounded_batches() {
+        let (mut conn, _) = connect_test_db();
+        let mut tx = fact_insert_fixture(&mut conn);
+        let project_id = unique_test_project_id("gcode-api-import-batches");
+        let file_path = "src/lib.rs";
+        let mut imports: Vec<_> = (0..513)
+            .map(|index| ImportRelation {
+                file_path: file_path.to_string(),
+                module_name: format!("module_{index}"),
+            })
+            .collect();
+        imports.push(imports[0].clone());
+
+        let old_import = ImportRelation {
+            file_path: file_path.to_string(),
+            module_name: "stale".to_string(),
+        };
+        for hash in ["old-hash", "file-hash"] {
+            api::upsert_imports(
+                &mut tx,
+                &project_id,
+                file_path,
+                hash,
+                std::slice::from_ref(&old_import),
+            )
+            .expect("seed old and current versions");
+        }
+        tx.batch_execute("TRUNCATE fact_insert_statements")
+            .expect("reset insert counter after fixture writes");
+
+        let inserted = api::upsert_imports(&mut tx, &project_id, file_path, "file-hash", &imports)
+            .expect("replace imports with multiple batches and a duplicate");
+        assert_eq!(inserted, 513, "count each distinct imported module once");
+        let stored: (i64, i64) = {
+            let row = tx.query_one(
+                "SELECT COUNT(*) FILTER (WHERE content_hash = 'old-hash' AND target_module = 'stale'),
+                        COUNT(*) FILTER (WHERE content_hash = 'file-hash' AND target_module = 'stale')
+                 FROM code_imports", &[],
+            ).expect("inspect version replacement");
+            (row.get(0), row.get(1))
+        };
+        assert_eq!(stored, (1, 0), "replace only the current file version");
+        let statements: i64 = tx
+            .query_one("SELECT COUNT(*) FROM fact_insert_statements", &[])
+            .expect("count import INSERT statements")
+            .get(0);
+        assert_eq!(
+            statements, 3,
+            "514 imports should use three bounded INSERT statements"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    fn api_content_chunk_inserts_are_bounded_batches() {
+        let (mut conn, _) = connect_test_db();
+        let mut tx = fact_insert_fixture(&mut conn);
+        let project_id = unique_test_project_id("gcode-api-chunk-batches");
+        let chunks: Vec<_> = (0..513)
+            .map(|index| content_chunk(&project_id, index))
+            .collect();
+
+        let written = api::upsert_content_chunks(&mut tx, &chunks).expect("write chunk batches");
+        assert_eq!(written, chunks.len());
+        let (stored, statements): (i64, i64) = {
+            let row = tx
+                .query_one(
+                    "SELECT (SELECT COUNT(*) FROM code_content_chunks), COUNT(*)
+                 FROM fact_insert_statements",
+                    &[],
+                )
+                .expect("count stored chunks and INSERT statements");
+            (row.get(0), row.get(1))
+        };
+        assert_eq!(stored, 513);
+        assert_eq!(
+            statements, 3,
+            "513 chunks should use three bounded INSERT statements"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    fn api_content_chunk_duplicate_ids_keep_input_order() {
+        let (mut conn, _) = connect_test_db();
+        let mut tx = fact_insert_fixture(&mut conn);
+        let project_id = unique_test_project_id("gcode-api-chunk-conflicts");
+        let first = content_chunk(&project_id, 0);
+        let mut second = first.clone();
+        second.content = "second occurrence".to_string();
+        second.line_start = 10;
+        second.line_end = 20;
+        second.language = "python".to_string();
+
+        let mut chunks = vec![first, second];
+        chunks.extend((1..256).map(|index| content_chunk(&project_id, index)));
+        let mut last = chunks[1].clone();
+        last.content = "final occurrence".to_string();
+        last.line_start = 30;
+        last.line_end = 40;
+        chunks.push(last);
+
+        let written = api::upsert_content_chunks(&mut tx, &chunks).expect("upsert repeated IDs");
+        assert_eq!(written, chunks.len(), "replacements count as writes");
+        let row = tx.query_one(
+            "SELECT content, line_start, line_end, language FROM code_content_chunks WHERE id = $1",
+            &[&db::id_param(&chunks[0].id).expect("test chunk id is a uuid")],
+        ).expect("read stored duplicate chunk");
+        let stored: (String, i32, i32, String) = (row.get(0), row.get(1), row.get(2), row.get(3));
+        assert_eq!(
+            stored,
+            ("final occurrence".to_string(), 30, 40, "rust".to_string())
+        );
+    }
 
     #[test]
     #[serial_test::serial(serial_db)]

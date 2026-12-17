@@ -64,7 +64,9 @@ pub struct ProxyCall<'a> {
 impl ProxyCall<'_> {
     /// Whether the call arrived on a REST route and no policy pass decided it.
     pub(super) fn undecided(&self) -> bool {
-        matches!(self.surface, Surface::Rest { .. }) && self.context.policy_stamp.get().is_none()
+        matches!(self.surface, Surface::Rest { .. })
+            && self.context.policy_stamp.get().is_none()
+            && self.context.native_rewrite_stamp().is_none()
     }
 }
 
@@ -128,7 +130,12 @@ impl ProxyBackend {
 
     /// Sends `request`, built for `call`, to the endpoint once.
     async fn send(&self, call: ProxyCall<'_>, request: CallReq) -> Result<Proxied, CompatError> {
-        let mut reply = self.client.call(call.inbound, request).await?;
+        let mut reply = super::request_budget::observe(
+            call.context.request_budget.as_deref(),
+            super::request_budget::DispatchPhase::ProxyResponse,
+            self.client.call(call.inbound, request),
+        )
+        .await?;
         let body = std::mem::take(&mut reply.reply);
         read_reply(&call, body, reply)
     }

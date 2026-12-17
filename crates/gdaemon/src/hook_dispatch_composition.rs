@@ -1,5 +1,7 @@
 //! Dormant assembly of the owners used by the hook manager.
 
+mod worktree_create;
+
 use std::path::Path;
 
 use gobby_agents::runs::store::HubRuns;
@@ -25,12 +27,13 @@ use gobby_ingress::{
         coordinator::{LiveTranscript, SessionCoordinator, TranscriptRegistration},
         lookup::TerminalChecks,
         preparation::{CoordinatedPreparation, PreparationOwner},
-        refs::SessionRefResolver,
+        refs::{RefResolutionError, RefUsage, SessionRefResolver},
     },
 };
 use gobby_sessions::{
     hook_rows::{HookList, HookRows},
     processor::Processor,
+    refs::{SessionReference, resolve_session_ref, resolve_session_ref_in_project},
 };
 use gobby_workflows::{
     engine::driver::{
@@ -73,17 +76,16 @@ pub struct HookDispatchComposition<'a> {
     pub webhooks: &'a dyn Webhooks,
 }
 
-#[cfg(test)]
-struct DormantHookOwners<'a> {
-    processor: &'a Processor,
-    activity_pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
-    native_bindings: &'a crate::front_door::hook_runtime::observer_host::ComposedObserverReads,
-    activation: &'a dyn SessionActivation,
+/// Owner dependencies for explicit opt-in to the dormant dispatcher.
+pub struct DormantHookOwners<'a> {
+    pub processor: &'a Processor,
+    pub activity_pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
+    pub native_bindings: &'a crate::front_door::hook_runtime::observer_host::ComposedObserverReads,
+    pub activation: &'a dyn SessionActivation,
 }
 
 impl HookDispatchComposition<'_> {
-    #[cfg(test)]
-    fn dispatch_with_owners<'a>(
+    pub fn dispatch_with_owners<'a>(
         &'a self,
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
@@ -123,13 +125,7 @@ impl HookDispatchComposition<'_> {
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        self.dispatch_inner(
-            manager,
-            delivery,
-            None,
-            #[cfg(test)]
-            None,
-        )
+        self.dispatch_inner(manager, delivery, None, None)
     }
 
     fn dispatch_inner<'a>(
@@ -137,7 +133,7 @@ impl HookDispatchComposition<'_> {
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
         activation: Option<&'a dyn SessionActivation>,
-        #[cfg(test)] owners: Option<DormantHookOwners<'a>>,
+        owners: Option<DormantHookOwners<'a>>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
         let before_tool = delivery.event.event_type == HookEventType::BeforeTool;
         let deadline = delivery.deadline;
@@ -157,7 +153,6 @@ impl HookDispatchComposition<'_> {
                 self.remaining_preparation,
             )
             .with_receipt_inbox(self.receipt_inbox);
-            #[cfg(test)]
             let owner = match owners {
                 Some(owners) => owner
                     .with_processor(owners.processor)
@@ -167,13 +162,21 @@ impl HookDispatchComposition<'_> {
                 None => owner,
             };
             let managed = ManagedResumeOwner::new(self.pool, &HubRuns, self.worker);
+            let hub_refs = HookSessionRefs {
+                pool: self.pool,
+                project: self.project,
+            };
+            let refs: &dyn SessionRefResolver = match self.refs {
+                Some(refs) => refs,
+                None => &hub_refs,
+            };
             let sessions = CoordinatedPreparation {
                 coordinator: self.coordinator,
                 hub_machine: &hub_machine,
                 owner: &owner,
                 terminal: self.terminal,
                 managed: &managed,
-                refs: self.refs,
+                refs: Some(refs),
             };
             let grok = GrokPendingOwner::new(self.pool);
             let project_reads = crate::hook_preparation_reads::PreparationProjectReads {
@@ -194,6 +197,14 @@ impl HookDispatchComposition<'_> {
                 pool: self.pool,
                 registry,
             });
+            let handlers = worktree_create::WorktreeCreateHandlers {
+                inner: self.handlers,
+                scope: delivery.scope,
+                project: self.project,
+                hub_machine: self.hub_machine,
+                pool: self.pool,
+                deadline,
+            };
             let ports = DispatchPorts {
                 project_reads: &project_reads,
                 hub_machine: &hub_machine,
@@ -201,7 +212,7 @@ impl HookDispatchComposition<'_> {
                 transcript: self.transcript,
                 sessions: &sessions,
                 deferred: self.deferred,
-                handlers: self.handlers,
+                handlers: &handlers,
                 grok: &grok,
                 rules,
                 discovery: discovery.as_ref().map(|owner| owner as &dyn HookDiscovery),
@@ -266,6 +277,44 @@ impl HookDispatchComposition<'_> {
             return Err(DispatchError::CallerScopeRefused);
         }
         Ok(())
+    }
+}
+
+struct HookSessionRefs<'a> {
+    pool: &'a Pool,
+    project: PassProject,
+}
+
+impl SessionRefResolver for HookSessionRefs<'_> {
+    fn resolve<'a>(
+        &'a self,
+        reference: &'a str,
+        _project_id: Option<&'a str>,
+        usage: RefUsage,
+    ) -> BoxFut<'a, Result<String, RefResolutionError>> {
+        Box::pin(async move {
+            let project = match self.project {
+                PassProject::Project(project) => Some(project),
+                PassProject::GlobalOnly => None,
+            };
+            let resolved = self
+                .pool
+                .transaction(None, async |tx| match usage {
+                    RefUsage::Originator => match project {
+                        Some(project) => {
+                            resolve_session_ref_in_project(tx, reference, project).await
+                        }
+                        None => Ok(SessionReference::ProjectRequired),
+                    },
+                    RefUsage::Target => resolve_session_ref(tx, reference, project).await,
+                })
+                .await
+                .map_err(|_| RefResolutionError::Unavailable)?;
+            match resolved {
+                SessionReference::Found(id) => Ok(id.to_string()),
+                _ => Err(RefResolutionError::NotResolved),
+            }
+        })
     }
 }
 
