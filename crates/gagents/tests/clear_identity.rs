@@ -1,4 +1,5 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
+use chrono::DateTime;
 use gobby_agents::clear_identity::{
     OperatorIdentityResetError, OperatorIdentityResetScope, reset_operator_identity,
 };
@@ -81,7 +82,14 @@ fn clear_identity_resets_owned_values_and_keeps_runtime_state() -> Result<()> {
             "task_edited_files": {"fixture": ["src/lib.rs"]},
             "task_claimed": true, "claimed_tasks": ["fixture"], "active_task_id": "fixture"
         });
-        assert_eq!(stored_variables(&pool).await?, after);
+        let actual = stored_variables(&pool).await?;
+        // The shared variable writer backfills selection history for this legacy row.
+        let epoch = actual["task_selection_history"][0]["epoch"]
+            .as_str()
+            .context("timestamp for the initial task-selection entry")?;
+        DateTime::parse_from_rfc3339(epoch)?;
+        after["task_selection_history"] = json!([{"epoch": epoch, "task_id": "fixture"}]);
+        assert_eq!(actual, after);
         assert_eq!(step_sessions(&pool).await?, [OTHER]);
 
         after["_persona_after_clear"] = json!("synthetic");
