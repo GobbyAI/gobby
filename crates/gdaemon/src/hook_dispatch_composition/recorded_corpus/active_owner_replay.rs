@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_ingress::adapters::codex::CodexAdapter;
+use gobby_ingress::pipeline::project::resolve_project;
 use gobby_ingress::sessions::startup_deferral::{
     record_deferred_startup, session_start_should_defer,
 };
@@ -15,7 +16,7 @@ use gobby_workflows::engine::{
 };
 use tokio::sync::Semaphore;
 
-use self::webhook::NativeReplayWebhook;
+use self::{target_witnesses::ProjectResolverFault, webhook::NativeReplayWebhook};
 use super::*;
 use crate::{
     agent_workspaces::AgentWorkspaceBinding,
@@ -180,6 +181,32 @@ fn hook_3_recorded_worktree_create_renders_detached_block() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn hook_3_recorded_resolver_failure_propagates_from_the_native_resolver() -> Result<()> {
+    let manifest: Value = serde_json::from_str(corpus_file!("manifest.json"))?;
+    let corpus: Value = serde_json::from_str(corpus_file!("cases/failures.json"))?;
+    let case = super::recorded_case(&corpus, "failing-resolve-project-id")?;
+    let (owner, verdict, details) = replay(case, &manifest, false)?;
+    assert_eq!(owner, "native project resolver", "{details}");
+    assert!(matches!(verdict, Verdict::Match), "{details}");
+    assert!(
+        details.starts_with(
+            "first stop for full proof: none: native resolve_project_id fault propagated \
+             before dispatch;"
+        ),
+        "{details}"
+    );
+    assert!(
+        details.contains("synthetic resolve_project_id outage"),
+        "{details}"
+    );
+    assert!(
+        details.contains("observed dispatch order (includes native and fixture boundaries)=[];"),
+        "nothing dispatches after the resolver fault: {details}"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum Verdict {
     Match,
@@ -233,7 +260,10 @@ fn replay(
         return Ok((
             "none",
             Verdict::NoNativeOwner,
-            "node front-door session lookup precedes this admitted composition".into(),
+            "node front-door session lookup precedes this admitted composition; owner witnessed \
+             at the door by a_claude_node_tool_with_no_session_row_is_refused_before_the_pass \
+             in crates/gdaemon/tests/hook_execution.rs"
+                .into(),
         ));
     }
     let target_key = identity(row)?;
@@ -418,7 +448,10 @@ fn replay(
                 )
             });
             let expected = row.get("correct").unwrap_or(&row["expect"]);
-            let owner = if native_webhook_requests != 0 {
+            let native_fault = injects_resolver_fault(row) && observed.error.is_some();
+            let owner = if native_fault {
+                "native project resolver"
+            } else if native_webhook_requests != 0 {
                 "native blocking webhook"
             } else if detached_checkout && observed.event_type == HookEventType::WorktreeCreate {
                 "native worktree create preflight"
@@ -485,12 +518,23 @@ fn replay(
             } else if trace_proved && setup_proved && native_rule_block && observed.error.is_none()
             {
                 Verdict::Match
+            } else if native_fault
+                && trace.is_empty()
+                && setup_proved
+                && !wrong_response
+                && !wrong_error
+            {
+                // The resolver fault is the whole recorded trace: nothing dispatches after it.
+                Verdict::Match
             } else {
                 Verdict::NoNativeOwner
             };
             let gap = match failure {
                 Some(name) if unread => {
                     format!("{name} is unreachable in Python; healthy native trace still required")
+                }
+                Some(name) if native_fault => {
+                    format!("none: native {name} fault propagated before dispatch")
                 }
                 Some(name) => format!("fault owner {name} lacks an isolated native injection"),
                 None if native_webhook_requests != 0 => {
@@ -507,7 +551,7 @@ fn replay(
             };
             let first_stop = if let Some(error) = setup_errors.first() {
                 format!("setup delivery {error}")
-            } else if let Some(error) = observed.error.as_ref() {
+            } else if let Some(error) = observed.error.as_ref().filter(|_| !native_fault) {
                 format!("target delivery: {error}")
             } else if !setup_proved {
                 "native session binding missing from setup evidence".into()
@@ -817,6 +861,38 @@ async fn deliver(
     };
 
     let event_type = event.event_type;
+    if injects_resolver_fault(row) {
+        let reason = row["failure"]["error"]
+            .as_str()
+            .context("recorded resolver failure")?;
+        let fault = ProjectResolverFault {
+            cwd: root,
+            calls: AtomicUsize::new(0),
+            error: DispatchError::ProjectUnavailable {
+                reason: reason.to_owned(),
+            },
+        };
+        let resolved =
+            resolve_project(&mut event, EpochScope::Local, &HUB.to_string(), &fault).await;
+        anyhow::ensure!(
+            fault.calls.load(Ordering::Relaxed) == 1,
+            "the native resolver was not consulted"
+        );
+        if let Err(error) = resolved {
+            let after = delivery_state(composition, source, external).await?;
+            return Ok(Observation {
+                event_type,
+                response: json!({}),
+                output: Value::Null,
+                error: Some(error.to_string()),
+                activity_pulse: false,
+                session_bound: false,
+                before,
+                after,
+                fixture_mark: false,
+            });
+        }
+    }
     let compaction_root = checkout.to_path_buf();
     let compaction_roots = TranscriptRoots {
         transcript_roots: std::slice::from_ref(&compaction_root),
@@ -967,6 +1043,11 @@ async fn deliver(
         after,
         fixture_mark: false,
     })
+}
+
+/// The recorded resolver outage replays through the native resolver, ahead of dispatch.
+fn injects_resolver_fault(row: &Value) -> bool {
+    row["failing_collaborator"] == "resolve_project_id"
 }
 
 fn project_response(response: &HookResponse) -> Value {
