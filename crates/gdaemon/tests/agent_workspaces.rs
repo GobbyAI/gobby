@@ -540,3 +540,258 @@ fn workspace_refuses_unsafe_definition_names() {
         }
     });
 }
+
+async fn spawn_grants(
+    fixture: &Fixture,
+    request: &DefinitionBindingRequest,
+    extra: &[PathBuf],
+    allow_external_checkout: bool,
+    read_all_workspaces: bool,
+) -> Result<gobby_agents::workspaces::spawn_grants::SpawnWorkspaceGrants, WorkspaceUnavailable> {
+    use gobby_agents::workspaces::spawn_grants::SpawnWorkspaceRequest;
+
+    let binding = AgentWorkspaceBinding::new(fixture.root());
+    let request = SpawnWorkspaceRequest {
+        binding: request,
+        local_machine_id: "a4000000-0000-4000-8000-000000000001".parse().unwrap(),
+        allow_external_checkout,
+        read_all_workspaces,
+        allow_managed_binaries: false,
+        extra_write_paths: extra,
+    };
+    fixture
+        .pool
+        .transaction(None, async |tx| {
+            Ok::<_, TransactionError>(binding.bind_spawn(tx, &request).await)
+        })
+        .await
+        .expect("spawn workspace transaction")
+}
+
+#[test]
+fn spawn_workspace_binds_seat_and_clears_stale_epic_authority() {
+    fixture(async |fixture| {
+        let root = fixture.root();
+        let project = root.join(NAME);
+        let seat = project.join("default/session-7");
+        let stale_epic = project.join("epics/epic-11");
+        let unrelated = fixture.temp.path().join("build-cache");
+        let client = fixture.pool.get().await.expect("fixture connection");
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables)
+                 VALUES ($1::text::uuid, $2)",
+                &[
+                    &SESSION,
+                    &json!({"_agent_workspace_epic_dir": stale_epic, "keep": 1}),
+                ],
+            )
+            .await
+            .expect("seed stale workspace scope");
+        drop(client);
+
+        let grants = spawn_grants(
+            &fixture,
+            &request(),
+            &[stale_epic.clone(), unrelated.clone(), unrelated.clone()],
+            false,
+            false,
+        )
+        .await
+        .expect("an admitted fresh seat receives workspace grants");
+        assert!(seat.is_dir());
+        assert!(!stale_epic.exists());
+        assert_eq!(grants.reads, [seat.clone(), project.join("README.md")]);
+        assert_eq!(grants.writes.as_slice(), std::slice::from_ref(&seat));
+        assert_eq!(grants.extra_write_paths, [unrelated, seat.clone()]);
+        let client = fixture.pool.get().await.expect("fixture connection");
+        let row = client
+            .query_one(
+                "SELECT variables FROM session_variables WHERE session_id = $1::text::uuid",
+                &[&SESSION],
+            )
+            .await
+            .expect("read authoritative workspace binding");
+        assert_eq!(
+            row.get::<_, Value>(0),
+            json!({
+                "_agent_workspace_dir": seat,
+                "_agent_workspace_epic_dir": null,
+                "_agent_workspace_persistent": false,
+                "_agent_workspace_definition": "default",
+                "_agent_workspace_injected": false,
+                "keep": 1,
+            })
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn spawn_workspace_rejects_aliased_project_read_without_widening_writes() {
+    fixture(async |fixture| {
+        let root = fixture.root();
+        let project = root.join(NAME);
+        let request = named_request();
+        fixture
+            .bind(&root, &request)
+            .await
+            .expect("seed project workspace");
+        let outside = fixture.temp.path().join("private-readme");
+        fs::write(&outside, "outside the workspace").unwrap();
+        let readme = project.join("README.md");
+        std::os::unix::fs::symlink(&outside, &readme).unwrap();
+        assert!(
+            spawn_grants(&fixture, &request, &[], false, false)
+                .await
+                .is_err()
+        );
+        fs::remove_file(&readme).unwrap();
+
+        let grants = spawn_grants(&fixture, &request, &[], false, true)
+            .await
+            .expect("admitted broad read capability supplies only broad read scope");
+        let seat = project.join(DEFINITION).join("session-7");
+        assert_eq!(grants.reads, [root]);
+        assert_eq!(grants.writes.as_slice(), std::slice::from_ref(&seat));
+        assert_eq!(grants.extra_write_paths, [seat]);
+    });
+}
+
+#[test]
+fn spawn_workspace_grants_only_the_registered_checkout_with_external_authority() {
+    fixture(async |fixture| {
+        let checkout = fixture.temp.path().canonicalize().unwrap().join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(&checkout)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let client = fixture.pool.get().await.expect("fixture connection");
+        client
+            .batch_execute(&format!(
+                "INSERT INTO tasks (id, project_id, title, seq_num)
+                 VALUES ('a6000000-0000-4000-8000-000000000001', '{PROJECT}', 'Checkout fixture', 1);"
+            ))
+            .await
+            .expect("seed checkout task");
+        client
+            .execute(
+                "INSERT INTO worktrees (id, project_id, machine_id, task_id, worktree_path)
+                 VALUES ('a7000000-0000-4000-8000-000000000001', $1::text::uuid,
+                     'a4000000-0000-4000-8000-000000000001', 'a6000000-0000-4000-8000-000000000001', $2)",
+                &[&PROJECT, &checkout.to_str().unwrap()],
+            )
+            .await
+            .expect("seed registered checkout");
+        client
+            .batch_execute(&format!(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                     provider, prompt, task_id, worktree_id)
+                 VALUES ('a8000000-0000-4000-8000-000000000001', 'a4000000-0000-4000-8000-000000000001',
+                     '{OTHER_SESSION}', '{SESSION}', 'claude', 'fixture',
+                     'a6000000-0000-4000-8000-000000000001', 'a7000000-0000-4000-8000-000000000001');
+                 UPDATE sessions SET agent_run_id = 'a8000000-0000-4000-8000-000000000001'
+                 WHERE id = '{SESSION}';"
+            ))
+            .await
+            .expect("bind the session to the registered run checkout");
+        drop(client);
+
+        let request = request();
+        let restricted = spawn_grants(&fixture, &request, &[], false, false)
+            .await
+            .expect("bind a seat without external checkout grants");
+        assert!(!restricted.extra_write_paths.contains(&checkout));
+        let admitted = spawn_grants(&fixture, &request, &[], true, false)
+            .await
+            .expect("bind a seat with external checkout grants");
+        assert!(admitted.extra_write_paths.contains(&checkout));
+        assert!(!admitted.reads.contains(&checkout));
+        assert!(!admitted.writes.contains(&checkout));
+
+        #[cfg(unix)]
+        {
+            let alias = checkout.with_file_name("checkout-alias");
+            std::os::unix::fs::symlink(&checkout, &alias).unwrap();
+            for path in [&alias, &checkout] {
+                let connection = fixture.pool.get().await.unwrap();
+                connection
+                    .execute(
+                        "UPDATE worktrees SET worktree_path = $1 WHERE id = 'a7000000-0000-4000-8000-000000000001'",
+                        &[&path.to_str().unwrap()],
+                    )
+                    .await
+                    .unwrap();
+                drop(connection);
+                if path == &alias {
+                    let aliased = spawn_grants(&fixture, &request, &[], true, false)
+                        .await
+                        .unwrap();
+                    assert_eq!(aliased, restricted);
+                }
+            }
+        }
+
+        let connection = fixture.pool.get().await.unwrap();
+        connection
+            .batch_execute(
+                "INSERT INTO machines (id, hostname, owner_user_id)
+                 SELECT 'a4000000-0000-4000-8000-000000000002', 'foreign-workspace-fixture', owner_user_id
+                 FROM machines WHERE id = 'a4000000-0000-4000-8000-000000000001';
+                 UPDATE worktrees SET machine_id = 'a4000000-0000-4000-8000-000000000002'
+                 WHERE id = 'a7000000-0000-4000-8000-000000000001';",
+            )
+            .await
+            .unwrap();
+        drop(connection);
+        let foreign = spawn_grants(&fixture, &request, &[], true, false)
+            .await
+            .unwrap();
+        assert!(!foreign.extra_write_paths.contains(&checkout));
+
+        let connection = fixture.pool.get().await.unwrap();
+        connection
+            .execute(
+                "UPDATE worktrees SET status = 'merged', machine_id = 'a4000000-0000-4000-8000-000000000001' WHERE id = 'a7000000-0000-4000-8000-000000000001'",
+                &[],
+            )
+            .await
+            .unwrap();
+        drop(connection);
+        let stale = spawn_grants(&fixture, &request, &[], true, false)
+            .await
+            .unwrap();
+        assert!(!stale.extra_write_paths.contains(&checkout));
+    });
+}
+
+#[test]
+fn spawn_workspace_uses_the_persistent_owner_and_read_only_history() {
+    fixture(async |fixture| {
+        let mut request = named_request();
+        request.persistent = true;
+        let project = fixture.root().join(NAME);
+        let definition = project.join(DEFINITION);
+        let current = definition.join("current");
+        let history = definition.join("history");
+        fixture
+            .bind(&fixture.root(), &request)
+            .await
+            .expect("seed persistent owner via the definition binder");
+        fs::create_dir_all(&history).unwrap();
+        let grants = spawn_grants(&fixture, &request, &[], false, false)
+            .await
+            .expect("the same seat reuses its persistent owner");
+        assert_eq!(
+            grants.reads,
+            [current.clone(), project.join("README.md"), history]
+        );
+        assert_eq!(grants.writes.as_slice(), std::slice::from_ref(&current));
+        assert_eq!(grants.extra_write_paths, [current]);
+    });
+}

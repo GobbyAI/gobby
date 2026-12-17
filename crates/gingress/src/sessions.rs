@@ -9,6 +9,7 @@ pub mod refs;
 pub mod seat_search;
 pub mod startup_deferral;
 pub mod terminal_context;
+pub mod verified_identity;
 
 #[cfg(test)]
 mod test_support;

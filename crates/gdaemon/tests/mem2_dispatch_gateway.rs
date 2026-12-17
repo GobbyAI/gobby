@@ -44,6 +44,9 @@ use crate::http_replay::{
 };
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
+#[path = "mem2_dispatch_gateway/compare_effect.rs"]
+mod compare_effect;
+
 const MEMORY_CASES: [&str; 18] = [
     "memory_graph_ok",
     "memory_graph_counts_ok",

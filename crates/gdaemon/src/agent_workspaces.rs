@@ -4,12 +4,18 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use gobby_agents::workspaces::definition_binding::{
     DefinitionBindingRequest, DefinitionWorkspaceBinding, WorkspaceRebind, WorkspaceUnavailable,
 };
+use gobby_agents::workspaces::spawn_grants::{
+    SpawnWorkspaceGrants, SpawnWorkspaceRequest, local_spawn_workspace,
+};
+use gobby_core::git_child::{GitExit, run_git};
 use gobby_core::postgres_pool::Transaction;
 use gobby_core::route_family::BoxFut;
+use gobby_core::session_variables::merge_variables_in;
 use regex::Regex;
 use serde_json::{Map, Number, Value, json};
 use uuid::Uuid;
@@ -439,5 +445,206 @@ fn sync_directory(path: &Path) -> Result<(), WorkspaceUnavailable> {
 fn unavailable() -> WorkspaceUnavailable {
     WorkspaceUnavailable {
         reason: "The agent workspace is unavailable".into(),
+    }
+}
+
+impl AgentWorkspaceBinding {
+    /// Bind the admitted fresh seat and return its launch-time workspace grants.
+    /// Commit the caller's transaction before passing these grants to a launcher.
+    pub async fn bind_spawn(
+        &self,
+        tx: &Transaction<'_>,
+        request: &SpawnWorkspaceRequest<'_>,
+    ) -> Result<SpawnWorkspaceGrants, WorkspaceUnavailable> {
+        checked_absolute_path(&self.root)?;
+        let mut binding = request.binding.clone();
+        let session = Uuid::parse_str(&binding.session_id).map_err(|_| unavailable())?;
+        let project = Uuid::parse_str(&binding.project_id).map_err(|_| unavailable())?;
+        let location = local_spawn_workspace(tx, request, session, project)
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+        let definition = binding
+            .definition
+            .as_ref()
+            .map(|pin| pin.identity.name.as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("default");
+        binding.persistent &= definition != "default";
+
+        let seat = PathBuf::from(self.bind(tx, &binding).await?);
+        let project_dir = seat.ancestors().nth(2).ok_or_else(unavailable)?;
+        let root = self.root.canonicalize().map_err(|_| unavailable())?;
+        checked_workspace_path(&seat, &self.root, &root)?;
+        let mut writes = vec![seat.clone()];
+        let mut extra_write_paths = Vec::new();
+        for path in request.extra_write_paths {
+            checked_absolute_path(path)?;
+            let canonical = canonical_path(path)?;
+            if within(&canonical, &root) || within(path, &self.root) {
+                continue;
+            }
+            if within(&root, &canonical) {
+                return Err(unavailable());
+            }
+            push_unique(&mut extra_write_paths, path.clone());
+        }
+
+        let mut external_checkout = None;
+        if let Some(path) = location.checkout {
+            let checkout = tokio::task::spawn_blocking(move || verified_checkout(path))
+                .await
+                .map_err(|_| unavailable())??;
+            if let Some(checkout) = checkout {
+                if let Ok(relative) = checkout.strip_prefix(&root) {
+                    let path = self.root.join(relative);
+                    if path != seat && seat.starts_with(&path) {
+                        return Err(unavailable());
+                    }
+                    checked_workspace_path(&path, &self.root, &root)?;
+                    push_unique(&mut writes, path);
+                } else if !within(&checkout, &root)
+                    && !within(&root, &checkout)
+                    && request.allow_external_checkout
+                {
+                    external_checkout = Some(checkout);
+                }
+            }
+        }
+
+        let reads = if request.read_all_workspaces {
+            vec![self.root.clone()]
+        } else {
+            let mut reads = writes.clone();
+            let readme = project_dir.join("README.md");
+            checked_workspace_path(&readme, &self.root, &root)?;
+            reads.push(readme);
+            if binding.persistent {
+                let history = seat.with_file_name("history");
+                match fs::symlink_metadata(&history) {
+                    Ok(metadata) if metadata.is_dir() => {
+                        checked_workspace_path(&history, &self.root, &root)?;
+                        reads.push(history);
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(_) => return Err(unavailable()),
+                }
+            }
+            reads
+        };
+
+        for path in &writes {
+            push_unique(&mut extra_write_paths, path.clone());
+        }
+        if let Some(checkout) = external_checkout {
+            push_unique(&mut extra_write_paths, checkout);
+        }
+        if request.allow_managed_binaries {
+            let bins = self.root.parent().ok_or_else(unavailable)?.join("bin");
+            checked_absolute_path(&bins)?;
+            directory_exists(&bins)?;
+            fs::create_dir_all(&bins).map_err(|_| unavailable())?;
+            push_unique(&mut extra_write_paths, bins);
+        }
+
+        let delta = Map::from_iter([
+            ("_agent_workspace_dir".into(), json!(seat)),
+            ("_agent_workspace_epic_dir".into(), Value::Null),
+            (
+                "_agent_workspace_persistent".into(),
+                json!(binding.persistent),
+            ),
+            ("_agent_workspace_definition".into(), json!(definition)),
+            ("_agent_workspace_injected".into(), Value::Bool(false)),
+        ]);
+        merge_variables_in(tx, session, &delta)
+            .await
+            .map_err(|_| unavailable())?;
+        Ok(SpawnWorkspaceGrants {
+            reads,
+            writes,
+            extra_write_paths,
+        })
+    }
+}
+
+fn checked_absolute_path(path: &Path) -> Result<(), WorkspaceUnavailable> {
+    let text = path.to_str().ok_or_else(unavailable)?;
+    if !path.is_absolute()
+        || text.contains(['*', '?', '[', '{'])
+        || path.components().any(|part| part == Component::ParentDir)
+    {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
+fn canonical_path(path: &Path) -> Result<PathBuf, WorkspaceUnavailable> {
+    for ancestor in path.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let canonical = ancestor.canonicalize().map_err(|_| unavailable())?;
+                let suffix = path.strip_prefix(ancestor).map_err(|_| unavailable())?;
+                return Ok(canonical.join(suffix));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(unavailable()),
+        }
+    }
+    Err(unavailable())
+}
+
+fn checked_workspace_path(
+    path: &Path,
+    lexical_root: &Path,
+    root: &Path,
+) -> Result<(), WorkspaceUnavailable> {
+    checked_absolute_path(path)?;
+    let relative = path.strip_prefix(lexical_root).map_err(|_| unavailable())?;
+    if canonical_path(path)? != root.join(relative) {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
+fn within(path: &Path, parent: &Path) -> bool {
+    let mut parts = path.components();
+    parent.components().all(|expected| {
+        parts.next().is_some_and(|actual| {
+            crate::casefold::casefold(&actual.as_os_str().to_string_lossy())
+                == crate::casefold::casefold(&expected.as_os_str().to_string_lossy())
+        })
+    })
+}
+
+fn verified_checkout(path: PathBuf) -> Result<Option<PathBuf>, WorkspaceUnavailable> {
+    checked_absolute_path(&path)?;
+    let canonical = match path.canonicalize() {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(unavailable()),
+    };
+    if canonical != path || !fs::metadata(&path).map_err(|_| unavailable())?.is_dir() {
+        return Ok(None);
+    }
+    let result = run_git(
+        &path,
+        &["rev-parse".into(), "--show-toplevel".into()],
+        None,
+        Duration::from_secs(3),
+    )
+    .map_err(|_| unavailable())?;
+    if result.status != GitExit::Code(0) {
+        return Ok(None);
+    }
+    let toplevel = std::str::from_utf8(&result.stdout).map_err(|_| unavailable())?;
+    let toplevel = Path::new(toplevel.trim_end_matches(['\r', '\n']));
+    Ok((toplevel.canonicalize().map_err(|_| unavailable())? == path).then_some(path))
+}
+
+fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
     }
 }
