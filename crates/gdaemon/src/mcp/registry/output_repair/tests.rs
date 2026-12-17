@@ -5,7 +5,7 @@ use crate::mcp_client::{McpError, McpErrorCode};
 
 const TOOL: &str = "fetch_data";
 
-fn index(schema: Value) -> SchemaIndex {
+fn fixture_index(schema: Value) -> SchemaIndex {
     SchemaIndex::new(json!({
         "paths": {"/data": {"get": {
             "operationId": "fetch-data__get",
@@ -39,40 +39,72 @@ fn repaired(payload: Value, index: &SchemaIndex, policy: NullPolicy) -> Value {
 
 #[test]
 fn drop_policy_repairs_nested_scalars_and_reports_original_paths() {
-    let index = index(json!({
+    let index = fixture_index(json!({
         "properties": {
             "count": {"type": "integer"}, "active": {"type": "boolean"},
-            "list": {"items": {"type": "number"}}, "keep": {"type": ["string", "null"]}
+            "list": {"items": {"type": "number"}}, "large": {"type":"number"}, "keep": {"type": ["string", "null"]}
         }
     }));
     let output = repaired(
         json!({"structuredContent": {
-        "count": "42", "active": "NO", "list": [null, "1.5", "wrong"], "keep": null, "extra": "unchanged"
+        "count": " \t1_000 ",
+        "active": "NO",
+        "list": [
+            null, "1.5", "wrong", "-٤٢", "1_0.2_5e1", "1_000", "1_.0", "NaN", "1e999",
+            "-9223372036854775809", "18446744073709551615"
+        ],
+        "large": "18446744073709551616",
+        "keep": null,
+        "extra": "unchanged"
     }, "content": []}),
         &index,
         NullPolicy::Drop,
     );
     assert_eq!(
-        output["structuredContent"]["count"], 42,
+        output["structuredContent"]["count"], 1000,
         "drop policy coerces the integer"
     );
     assert_eq!(output["structuredContent"]["active"], false);
-    assert_eq!(output["structuredContent"]["list"], json!([1.5, "wrong"]));
+    assert_eq!(
+        output["structuredContent"]["list"],
+        json!([
+            1.5,
+            "wrong",
+            -42,
+            102.5,
+            1000.0,
+            "1_.0",
+            "NaN",
+            "1e999",
+            "-9223372036854775809",
+            u64::MAX
+        ])
+    );
+    assert_eq!(output["structuredContent"]["large"], "18446744073709551616");
     assert_eq!(output["structuredContent"]["keep"], Value::Null);
     assert_eq!(output["structuredContent"]["extra"], "unchanged");
     let deviations = output["structuredContent"]["schema_deviations"]
         .as_array()
         .expect("deviations");
-    assert_eq!(deviations.len(), 5);
+    assert_eq!(deviations.len(), 14);
     assert!(deviations.contains(
         &json!({"path": "$.list[0]", "expected": "number", "actual": "null", "action": "dropped"})
     ));
     assert!(deviations.contains(&json!({"path": "$.list[2]", "expected": "number", "actual": "string", "action": "unchanged"})));
+    for path in [
+        "$.large",
+        "$.list[6]",
+        "$.list[7]",
+        "$.list[8]",
+        "$.list[9]",
+    ] {
+        assert!(deviations.contains(&json!({"path": path, "expected": "number", "actual": "string", "action": "unchanged"})), "{path} retains the original string");
+    }
 }
 
 #[test]
 fn empty_policy_uses_typed_defaults_and_parses_nested_json_text() {
-    let index = index(json!({"properties": {
+    let index = fixture_index(json!({"properties": {
         "text": {"type": "string"}, "count": {"type": "integer"}, "flag": {"type": "boolean"},
         "rows": {"items": {"type": "object", "additionalProperties": {"type": "integer"}}},
         "map": {"type": "object"}
@@ -165,12 +197,12 @@ fn recursive_refs_apply_at_new_value_paths_and_union_prefers_matching_type() {
 
 #[test]
 fn mirrors_structured_and_text_without_copying_the_report_into_text() -> anyhow::Result<()> {
-    let index = index(json!({"properties":{"count":{"type":"integer"}}}));
+    let index = fixture_index(json!({"properties":{"count":{"type":"integer"}}}));
     let output = repaired(
         json!({"content": [
-        {"type":"text", "text":"{\"count\":\"2\"}", "annotations":{"priority":0.5}},
+        {"type":"text", "text":"{\"count\":\"2\",\"weight\":1.0}", "annotations":{"priority":0.5}},
         {"type":"image", "data":"fixture", "mimeType":"image/png"}
-    ], "structuredContent":{"count":"2"}, "_meta":{"key":"present"}}),
+    ], "structuredContent":{"count":"2","weight":1}, "_meta":{"key":"present"}}),
         &index,
         NullPolicy::Drop,
     );
@@ -178,7 +210,7 @@ fn mirrors_structured_and_text_without_copying_the_report_into_text() -> anyhow:
         serde_json::from_str(output["content"][0]["text"].as_str().expect("text content"))?;
     assert_eq!(
         mirrored,
-        json!({"count":2}),
+        json!({"count":2,"weight":1}),
         "matching text mirrors the repaired structured payload"
     );
     assert_eq!(output["content"][0]["annotations"]["priority"], 0.5);
@@ -190,7 +222,7 @@ fn mirrors_structured_and_text_without_copying_the_report_into_text() -> anyhow:
 
 #[test]
 fn text_only_results_append_a_capped_report_and_keep_the_original_content() -> anyhow::Result<()> {
-    let index = index(json!({"type":"array", "items":{"type":"integer"}}));
+    let index = fixture_index(json!({"type":"array", "items":{"type":"integer"}}));
     let original = serde_json::to_string([const { Value::Null }; 53].as_slice())?;
     let output = repaired(
         json!({"content":[{"type":"text", "text":"fixture note"},
@@ -221,9 +253,27 @@ fn text_only_results_append_a_capped_report_and_keep_the_original_content() -> a
 
 #[test]
 fn only_admitted_repair_calls_with_a_schema_are_changed() {
-    let index = index(json!({"type":"integer"}));
+    let index = fixture_index(json!({"type":"integer"}));
     let before = result(json!({"structuredContent":{"result":"9"}}));
     let repair = OutputValidation::Repair(NullPolicy::Drop);
+    assert_eq!(
+        OutputValidation::from_instance_values(&json!({"output_validation":"repair"})),
+        repair
+    );
+    assert_eq!(
+        OutputValidation::from_instance_values(
+            &json!({"output_validation":"repair", "repair_null_policy":"empty"})
+        ),
+        OutputValidation::Repair(NullPolicy::Empty)
+    );
+    assert_eq!(
+        OutputValidation::from_instance_values(&json!({"output_validation":"strict"})),
+        OutputValidation::Strict
+    );
+    assert_eq!(
+        OutputValidation::from_instance_values(&json!({})),
+        OutputValidation::Off
+    );
     for (op, tool, mode, index) in [
         (
             McpOp::CallTool,
@@ -258,5 +308,20 @@ fn only_admitted_repair_calls_with_a_schema_are_changed() {
         repair_reply(before.clone(), McpOp::CallTool, TOOL, repair, Some(&index)),
         before,
         "admitted repair with schema changes a mismatched result"
+    );
+
+    let bounded = fixture_index(json!({"additionalProperties":{"type":"integer"}}));
+    let long_key = "x".repeat(8_193);
+    let oversized_path = result(json!({"structuredContent":{"first":"1", (long_key):"2"}}));
+    assert_eq!(
+        repair_reply(
+            oversized_path.clone(),
+            McpOp::CallTool,
+            TOOL,
+            repair,
+            Some(&bounded)
+        ),
+        oversized_path,
+        "a repair limit preserves the entire reply"
     );
 }
