@@ -2,7 +2,7 @@ use std::{future::ready, sync::Mutex};
 
 use super::*;
 use crate::hook_handlers::test_support::event;
-use gobby_workflows::event::{HookDecision, SessionSource};
+use gobby_workflows::event::{HookDecision, HookEventType, SessionSource};
 use serde_json::json;
 
 const SESSION: Uuid = Uuid::from_u128(26579);
@@ -61,6 +61,7 @@ impl Ports {
         Self {
             admission: BeforeToolAdmission {
                 session_id: Some(SESSION),
+                project_id: Some(PROJECT.into()),
                 has_progress_tracker: true,
                 has_ownership_store: true,
                 ..Default::default()
@@ -71,6 +72,12 @@ impl Ports {
 
     fn fault(mut self, fault: Fault) -> Self {
         self.faults.push(fault);
+        self
+    }
+
+    fn with_git(mut self, execution: Option<&str>) -> Self {
+        self.admission.git_operation_roots = Some(vec![CWD.into(), "/fixture/other".into()]);
+        self.admission.execution_id = execution.map(str::to_owned);
         self
     }
 
@@ -368,15 +375,16 @@ async fn before_tool_project_fallback_and_unbound_event() {
 
 #[tokio::test]
 async fn before_tool_turn_wait_and_grok_binding_order() {
-    for grok_fault in [false, true] {
+    for turn_fault in [false, true] {
         let mut ports = Ports::bound();
         ports.admission.grok_subagent_bound = true;
-        if grok_fault {
-            ports = ports.fault(Fault::Grok).fault(Fault::Turn);
+        if turn_fault {
+            ports = ports.fault(Fault::Turn);
         }
         let mut event = tool("Read");
         event.source = SessionSource::Grok;
         event.lifecycle.wait_kind = Some(WaitKind::Approval);
+        event.lifecycle.wait_token = Some("fixture-wait".into());
         let mut trace = ordinary_trace("Read");
         trace.splice(
             1..2,
@@ -387,6 +395,17 @@ async fn before_tool_turn_wait_and_grok_binding_order() {
         );
         check(event, ports, Ok(allow()), &trace).await;
     }
+    let mut ports = Ports::bound().fault(Fault::Grok);
+    ports.admission.grok_subagent_bound = true;
+    let mut event = tool("Read");
+    event.source = SessionSource::Grok;
+    check(
+        event,
+        ports,
+        Err(effect_error(Fault::Grok)),
+        &[Call::Admission, Call::Grok],
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -437,7 +456,7 @@ async fn before_tool_wrapper_arguments_fall_back_to_input() {
     ).await;
     event.data.insert(
         "arguments".into(),
-        json!("await tools.exec_command({cmd: 'pwd'})"),
+        json!(r#"text(await tools.exec_command({cmd: "echo one"}))"#),
     );
     let input = event.data["tool_input"].clone();
     let mut trace = ordinary_trace("exec");
@@ -448,7 +467,7 @@ async fn before_tool_wrapper_arguments_fall_back_to_input() {
 #[tokio::test]
 async fn before_tool_skill_interception_preserves_full_response_and_finish_order() {
     let mut event = tool("Skill");
-    event.project_id = None;
+    event.project_id = Some("foreign-payload-project".into());
     let input = json!({"skill": "fixture", "args": "arg"})
         .as_object()
         .unwrap()
@@ -459,23 +478,23 @@ async fn before_tool_skill_interception_preserves_full_response_and_finish_order
         context_parts: vec![("fixture".into(), "fixture context".into())],
         ..block("fixture skill")
     };
-    let ports = Ports {
-        skill: Some(response.clone()),
-        ..Ports::bound()
-    };
-    check(
-        event,
-        ports,
-        Ok(response),
-        &[
+    for admitted in [true, false] {
+        let mut ports = Ports {
+            skill: Some(response.clone()),
+            ..Ports::bound()
+        };
+        let mut trace = vec![
             Call::Admission,
-            Call::Project(Some(CWD.into())),
             Call::Turn(BeforeToolTurn::Start),
-            Call::Skill(input, Some(PROJECT.into()), Some(SESSION)),
+            Call::Skill(input.clone(), Some(PROJECT.into()), Some(SESSION)),
             Call::Turn(BeforeToolTurn::Finish),
-        ],
-    )
-    .await;
+        ];
+        if !admitted {
+            ports.admission.project_id = None;
+            trace.insert(1, Call::Project(Some(CWD.into())));
+        }
+        check(event.clone(), ports, Ok(response.clone()), &trace).await;
+    }
 }
 
 #[tokio::test]
@@ -547,7 +566,7 @@ async fn before_tool_progress_failure_is_nonfatal_and_storage_is_optional() {
 }
 
 #[tokio::test]
-async fn before_tool_git_owns_filtered_roots_before_shell_receipt() {
+async fn before_tool_git_owns_admitted_roots_before_shell_receipt() {
     for (outer, expected_execution) in [
         (None, "native-execution"),
         (Some("wrapper-execution"), "wrapper-execution"),
@@ -566,7 +585,8 @@ async fn before_tool_git_owns_filtered_roots_before_shell_receipt() {
             ),
             Call::Shell,
         ]);
-        check(event, Ports::bound(), Ok(allow()), &trace).await;
+        let ports = Ports::bound().with_git(Some(expected_execution));
+        check(event, ports, Ok(allow()), &trace).await;
     }
 }
 
@@ -574,9 +594,12 @@ async fn before_tool_git_owns_filtered_roots_before_shell_receipt() {
 async fn before_tool_git_requires_a_durable_execution_id_before_binding() {
     let mut event = git_tool();
     event.lifecycle.request_id = None;
+    event
+        .data
+        .insert("verification_execution_id".into(), json!("untrusted-claim"));
     check(
         event,
-        Ports::bound(),
+        Ports::bound().with_git(None),
         Ok(block("Git operation ownership preflight failed: Git operation blocked: a durable tool execution ID is required. Retry through a tool call that provides its execution ID.")),
         &[Call::Admission, Call::Turn(BeforeToolTurn::Start), Call::Progress("Bash".into(), json!({})), Call::Release, Call::Turn(BeforeToolTurn::Finish)],
     ).await;
@@ -599,6 +622,7 @@ async fn before_tool_git_faults_cancel_release_complete_and_finish_in_order() {
         ),
     ] {
         let ports = Ports::bound()
+            .with_git(Some("native-execution"))
             .fault(fault)
             .fault(Fault::Cancel)
             .fault(Fault::Release)
@@ -629,7 +653,9 @@ async fn before_tool_git_binding_fault_cancels_without_completing_unstarted_bind
     ]);
     check(
         git_tool(),
-        Ports::bound().fault(Fault::BindingRefused),
+        Ports::bound()
+            .with_git(Some("native-execution"))
+            .fault(Fault::BindingRefused),
         Ok(block(
             "Git operation ownership preflight failed: Fixture ownership refusal",
         )),
@@ -697,15 +723,23 @@ async fn before_tool_non_git_ownership_refusal_and_unexpected_faults() {
 async fn before_tool_shell_receipt_requires_a_proven_mutating_shell() {
     let mut event = tool("Bash");
     event.data.insert("canonical_read_only".into(), json!(true));
-    check(event, Ports::bound(), Ok(allow()), &ordinary_trace("Bash")).await;
+    let mut read_only = Ports::bound();
+    read_only.admission.canonical_read_only = true;
+    check(
+        event.clone(),
+        read_only,
+        Ok(allow()),
+        &ordinary_trace("Bash"),
+    )
+    .await;
 
     let mut trace = ordinary_trace("Bash");
     trace.push(Call::Shell);
-    check(tool("Bash"), Ports::bound(), Ok(allow()), &trace).await;
+    check(event, Ports::bound(), Ok(allow()), &trace).await;
     check(
         tool("Bash"),
         Ports::bound().fault(Fault::Shell),
-        Err(effect_error(Fault::Shell)),
+        Ok(allow()),
         &trace,
     )
     .await;
@@ -744,11 +778,12 @@ async fn check_claude_body(corpus: &str, id: &str) {
         .iter()
         .find(|call| call["method"] == "record_tool_start")
         .expect("the logged Python case reached the handler body");
-    let ports = if recorded_progress["outcome"] == "failed" {
+    let mut ports = if recorded_progress["outcome"] == "failed" {
         Ports::bound().fault(Fault::Progress)
     } else {
         Ports::bound()
     };
+    ports.admission.canonical_read_only = true;
 
     // The body receives translated input. Response metadata, webhook results,
     // and broadcast failures belong to the surrounding dispatch.
