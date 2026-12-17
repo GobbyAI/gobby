@@ -142,3 +142,8 @@ pub(super) const LINK_TASK_TO_SESSION_DESCRIPTION: &str =
     "Link a task to a session. Accepts #N, N, UUID, or prefix for session_id.";
 pub(super) const LINK_TASK_TO_SESSION_BRIEF: &str = "Link a task to a session. Requires: task_id";
 pub(super) const LINK_TASK_TO_SESSION_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string","description":"Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID"},"session_id":{"type":"string","description":"Session reference (accepts #N, N, UUID, or prefix)","default":null},"action":{"type":"string","description":"Relationship type (worked_on, discovered, mentioned, closed, reviewing). Reviewing replaces the caller reviewer seat's assignment.","default":"worked_on"}},"required":["task_id"]}"#;
+
+pub(super) const DELEGATE_TASK_DESCRIPTION: &str =
+    "Delegate a task you filed to another live session.";
+pub(super) const DELEGATE_TASK_BRIEF: &str = "Delegate a task you filed to another live session. Requires: task_id, delegated_to_session_ref, r...";
+pub(super) const DELEGATE_TASK_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string"},"delegated_to_session_ref":{"type":"string"},"reason":{"type":"string"}},"required":["task_id","delegated_to_session_ref","reason"]}"#;
