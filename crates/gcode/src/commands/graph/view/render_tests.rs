@@ -36,7 +36,7 @@ fn community(community_id: i32, label: &str, nodes: &[&str]) -> ViewCommunity {
         id: NodeKey::community(community_id.to_string()).canonical(),
         label: label.to_string(),
         size: nodes.len(),
-        cohesion: 1.0,
+        cohesion: Some(1.0),
         label_source: "deterministic".to_string(),
         label_stale: false,
         nodes: nodes.iter().map(|node| (*node).to_string()).collect(),

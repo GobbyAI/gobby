@@ -11,6 +11,7 @@
 
 mod claim_transfer;
 mod closure;
+mod create;
 mod delegate;
 mod delete;
 mod descriptors;
@@ -324,6 +325,40 @@ impl ToolFamily for UpdateCandidate {
         );
         tools.extend(labels::tools(&self.pool, self.current_machine));
         ToolServer::new(TASKS_SERVER, TASKS_DESCRIPTION, tools)
+    }
+}
+
+/// The dormant create candidate, separate from the production registry until activation, where
+/// its `create_task` replaces the waiting one of [`write_fragments`]. `show_result_on_create` is
+/// the admitted `gobby-tasks.show_result_on_create`: the whole task answers instead of its ids.
+pub fn create_candidate_fragment(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    show_result_on_create: bool,
+) -> Fragment {
+    Fragment {
+        slot: Slot::TasksCrud,
+        family: Box::new(CreateCandidate {
+            pool,
+            current_machine,
+            show_result_on_create,
+        }),
+    }
+}
+
+struct CreateCandidate {
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    show_result_on_create: bool,
+}
+
+impl ToolFamily for CreateCandidate {
+    fn server(&self) -> ToolServer {
+        ToolServer::new(
+            TASKS_SERVER,
+            TASKS_DESCRIPTION,
+            create::tools(&self.pool, self.current_machine, self.show_result_on_create),
+        )
     }
 }
 

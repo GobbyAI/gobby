@@ -4,7 +4,9 @@
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use super::world::{BASE, CALLER_TIP, Call, Fixture, admitted_caller, api_key, recorded_git};
+use super::world::{
+    BASE, CALLER_TIP, Call, Fixture, PROJECT, admitted_caller, api_key, recorded_git,
+};
 
 async fn replay(shard: &str) -> Result<()> {
     let shard: Value = serde_json::from_str(shard)?;
@@ -103,6 +105,7 @@ async fn replay(shard: &str) -> Result<()> {
                     CALLER_TIP
                 };
                 let mut calls = vec![Call::Marker {
+                    project: PROJECT,
                     source: fixture.repo.clone(),
                     checkout: checkout.clone().into(),
                     base_commit: fork.to_owned(),

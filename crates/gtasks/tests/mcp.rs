@@ -13,6 +13,8 @@
 
 #[path = "mcp/closure.rs"]
 mod closure;
+#[path = "mcp/create.rs"]
+mod create;
 #[path = "mcp/delegate.rs"]
 mod delegate;
 #[path = "mcp/delete_claims.rs"]

@@ -807,6 +807,29 @@ mod serial_db {
         }
     }
 
+    /// Only a walk of the checkout finds the changed file and the files no row serves.
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn linked_worktree_allow_stale_grep_answers_from_the_index_without_a_walk() {
+        let fixture = LinkedReadFixture::new("allow-stale-grep");
+        fixture.write_unindexed_files(3);
+        let (output, completed) = fixture.read_within(
+            fixture.command(&["--allow-stale", "grep", "-F", "pub fn", "-m", "50"]),
+            Duration::from_secs(20),
+        );
+        assert!(completed && output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("pub fn free() {}"), "{stdout}");
+        assert!(
+            !stdout.contains("refresh_pending") && !stdout.contains("unindexed_"),
+            "--allow-stale must not look for changed files: {stdout}"
+        );
+    }
+
     /// Adds files `root` has not indexed, so every read sees stale paths.
     fn write_unindexed_files_in(root: &Path, count: usize) {
         for index in 0..count {

@@ -18,6 +18,24 @@ pub fn visible_kinds(conn: &mut Client, ctx: &Context) -> anyhow::Result<Vec<Str
     rows.iter().map(|row| Ok(row.try_get("kind")?)).collect()
 }
 
+/// Each visible kind with a file that declares it, for a read that keeps only some files.
+pub fn visible_kind_files(
+    conn: &mut Client,
+    ctx: &Context,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let selectors = super::visible_selectors_sql(ctx, "$1", "$2");
+    let rows = conn.query(
+        &format!("SELECT DISTINCT cs.kind, cs.file_path FROM code_symbols cs
+                  JOIN ({selectors}) visible ON visible.project_id = cs.project_id
+                   AND visible.file_path = cs.file_path AND visible.content_hash = cs.file_content_hash
+                  ORDER BY cs.kind, cs.file_path"),
+        &[&db::id_param(&ctx.machine_id)?, &db::id_param(super::scope_project_id(ctx))?],
+    )?;
+    rows.iter()
+        .map(|row| Ok((row.try_get("kind")?, row.try_get("file_path")?)))
+        .collect()
+}
+
 pub fn visible_tree(conn: &mut Client, ctx: &Context) -> anyhow::Result<Vec<VisibleFile>> {
     let selectors = super::visible_selectors_sql(ctx, "$1", "$2");
     let rows = conn.query(

@@ -853,6 +853,42 @@ fn expired_approval_steps_are_timed_out_waiting_steps_in_scope_oldest_first() {
     assert_eq!(step_ids(&foreign_only), vec![theirs]);
 }
 
+/// Diverges from Python by coordinator ruling fe695a08. `storage/pipeline_steps.py:205-240`
+/// lists a waiting step whatever its execution's status, but expiring one whose execution is
+/// terminal always rolls back (`storage/pipelines.py:69-74`), so it returns on every pass and
+/// can fill the batch. Here such a step is not listed; every other status still is.
+#[test]
+fn expired_approval_steps_exclude_terminal_executions() {
+    let Some(mut fixture) = Fixture::new() else {
+        return;
+    };
+    let mut listed = Vec::new();
+    for (status, age, terminal) in [
+        ("cancelled", 900.0, true),
+        ("completed", 800.0, true),
+        ("failed", 700.0, true),
+        ("waiting_approval", 600.0, false),
+        ("running", 500.0, false),
+        ("pending", 400.0, false),
+        ("interrupted", 300.0, false),
+    ] {
+        let execution = fixture.execution(PROJECT, "alpha-pipeline", status, None, 900.0);
+        let step = fixture.waiting_step(execution, "step-gate", &format!("token-{status}"), age, 1);
+        if !terminal {
+            listed.push(step);
+        }
+    }
+
+    let unscoped = fixture.store(None);
+    let every = fixture
+        .run(unscoped.get_expired_approval_steps(100))
+        .unwrap();
+    assert_eq!(step_ids(&every), listed);
+    let scoped = fixture.store(Some(PROJECT));
+    let first = fixture.run(scoped.get_expired_approval_steps(1)).unwrap();
+    assert_eq!(step_ids(&first), listed[..1]);
+}
+
 #[test]
 fn reset_steps_from_resets_named_and_later_steps_only() {
     let Some(mut fixture) = Fixture::new() else {

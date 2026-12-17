@@ -111,9 +111,9 @@ pub(crate) fn summarize_paths(paths: &[String]) -> String {
     }
 }
 
-/// The whole-project stale paths a `ProjectRead` pass computed, handed to grep so it
-/// does not walk the checkout again. `stale` is `None` when the pass did not compute
-/// that set; grep then computes it itself.
+/// The stale paths in scope after a freshness pass, handed to grep so it does not walk
+/// the checkout again. `stale` is `None` when the pass does not know that set; grep then
+/// computes it itself.
 pub(crate) struct ReadFreshness {
     pub(crate) status: FreshnessStatus,
     pub(crate) stale: Option<Vec<String>>,
@@ -143,7 +143,7 @@ pub(crate) fn ensure_read_fresh(
             FreshnessScope::Files(paths) => Some(paths.as_slice()),
         };
         let stale = stale_served_paths(&mut conn, ctx, files)?;
-        let known = matches!(scope, FreshnessScope::ProjectRead).then(|| stale.clone());
+        let known = Some(stale.clone());
         let status = if stale.is_empty() {
             FreshnessStatus::Checked
         } else {
@@ -160,8 +160,14 @@ pub(crate) fn ensure_read_fresh(
         FreshnessScope::Project => project_freshness(ctx)?,
         FreshnessScope::Files(paths) => files_freshness(ctx, &paths)?,
     };
-    // A busy refresh lock serves the index as it stands, so grep reads no stale path.
-    let stale = matches!(status, FreshnessStatus::SkippedBusy(_)).then(Vec::new);
+    // A completed refresh leaves nothing stale in scope, and a busy refresh lock serves the
+    // index as it stands. A degraded refresh may have stopped before changing rows, so its
+    // stale set stays unknown.
+    let stale = matches!(
+        status,
+        FreshnessStatus::Checked | FreshnessStatus::SkippedBusy(_)
+    )
+    .then(Vec::new);
     Ok(ReadFreshness { status, stale })
 }
 

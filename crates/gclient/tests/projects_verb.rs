@@ -171,3 +171,187 @@ async fn json_output_keeps_only_the_recorded_cli_keys() {
         expected
     );
 }
+
+/// The write a verb must send for `PROJECT` after its read, and the daemon's answer.
+struct Write {
+    method: &'static str,
+    body: Option<Value>,
+    status: u16,
+    reply: Value,
+}
+
+/// Run a write verb against two projects: `name` under `PROJECT`, and `cli-v5b-other`.
+async fn run_write(arguments: &[String], name: &str, write: Option<Write>) -> OperatorOutput {
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue(
+        "GET",
+        "/api/projects",
+        200,
+        json!([
+            row(
+                "c5b00000-0000-4000-8000-000000000002",
+                "cli-v5b-other",
+                None
+            ),
+            row(PROJECT, name, None),
+        ]),
+    );
+    let target = format!("/api/projects/{PROJECT}");
+    if let Some(write) = &write {
+        daemon.enqueue(write.method, &target, write.status, write.reply.clone());
+    }
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let output = projects::run(arguments, &client).await;
+    let requests = daemon.requests();
+    assert_eq!(
+        requests.len(),
+        1 + usize::from(write.is_some()),
+        "requests sent"
+    );
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, "/api/projects");
+    if let Some(write) = write {
+        assert_eq!(requests[1].method, write.method);
+        assert_eq!(requests[1].target, target);
+        assert_eq!(
+            requests[1].authorization.as_deref(),
+            Some("Bearer operator")
+        );
+        assert_eq!(requests[1].body, write.body);
+    }
+    output
+}
+
+async fn replay_write(case_name: &str, name: &str, write: Option<Write>) {
+    let golden = CliGolden::load(case_name).expect("recorded projects case");
+    let output = run_write(&golden.invocation.argv[1..], name, write).await;
+    golden.assert_output(output.exit, &output.stdout, &output.stderr);
+}
+
+fn words(arguments: &[&str]) -> Vec<String> {
+    arguments.iter().map(ToString::to_string).collect()
+}
+
+fn deletion(status: u16, reply: Value) -> Option<Write> {
+    Some(Write {
+        method: "DELETE",
+        body: None,
+        status,
+        reply,
+    })
+}
+
+#[tokio::test]
+async fn rename_matches_recorded_cli() {
+    let write = Write {
+        method: "PATCH",
+        body: Some(json!({"name": "cli-v5b-renamed"})),
+        status: 200,
+        reply: row(PROJECT, "cli-v5b-renamed", None),
+    };
+    replay_write("cli_v5b_projects_rename", "cli-v5b-rename", Some(write)).await;
+}
+
+#[tokio::test]
+async fn delete_matches_recorded_cli() {
+    let reply = json!({"status": "deleted", "id": PROJECT});
+    replay_write(
+        "cli_v5b_projects_delete",
+        "cli-v5b-delete",
+        deletion(200, reply.clone()),
+    )
+    .await;
+    let joined = words(&["delete", PROJECT, "--confirm=synthetic-project"]);
+    let output = run_write(&joined, "synthetic-project", deletion(200, reply)).await;
+    assert_eq!(output.exit, 0);
+    assert_eq!(output.stdout, "Deleted project: synthetic-project\n");
+}
+
+#[tokio::test]
+async fn refused_writes_match_recorded_cli_without_a_write() {
+    for case_name in [
+        "cli_v5b_projects_rename_taken_name",
+        "cli_v5b_projects_delete_confirmation_mismatch",
+    ] {
+        replay_write(case_name, "cli-v5b-project", None).await;
+    }
+}
+
+#[tokio::test]
+async fn protected_reserved_and_unknown_projects_send_no_write() {
+    for (arguments, name, stderr) in [
+        (
+            &["rename", "gobby", "synthetic-project"][..],
+            "gobby",
+            "Cannot rename protected project: gobby\n",
+        ),
+        (
+            &["rename", "synthetic-project", "_global"],
+            "synthetic-project",
+            "Cannot use reserved name: _global\n",
+        ),
+        (
+            &["delete", "_personal", "--confirm", "_personal"],
+            "_personal",
+            "Cannot delete protected project: _personal\n",
+        ),
+        (
+            &["delete", "absent", "--confirm", "absent"],
+            "synthetic-project",
+            "Project not found: absent\n",
+        ),
+    ] {
+        let output = run_write(&words(arguments), name, None).await;
+        assert_eq!(output.exit, 1, "{arguments:?}");
+        assert_eq!(output.stdout, "", "{arguments:?}");
+        assert_eq!(output.stderr, stderr, "{arguments:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_delete_reports_the_daemon_and_no_success() {
+    let refusal = json!({"detail": "synthetic refusal"});
+    let arguments = words(&["delete", PROJECT, "--confirm", "synthetic-project"]);
+    let output = run_write(&arguments, "synthetic-project", deletion(403, refusal)).await;
+    assert_eq!(output.exit, 1);
+    assert_eq!(output.stdout, "");
+    assert!(output.stderr.contains("synthetic refusal"));
+}
+
+#[tokio::test]
+async fn write_usage_errors_match_python_without_a_request() {
+    const RENAME: &str = "Usage: gobby projects rename [OPTIONS] PROJECT_REF NEW_NAME\n\
+                          Try 'gobby projects rename --help' for help.\n\n";
+    const DELETE: &str = "Usage: gobby projects delete [OPTIONS] PROJECT_REF\n\
+                          Try 'gobby projects delete --help' for help.\n\n";
+    for (arguments, usage, message) in [
+        (&["rename"][..], RENAME, "Missing argument 'PROJECT_REF'."),
+        (&["rename", "a"], RENAME, "Missing argument 'NEW_NAME'."),
+        (
+            &["rename", "a", "b", "c"],
+            RENAME,
+            "Got unexpected extra argument (c)",
+        ),
+        (&["delete"], DELETE, "Missing argument 'PROJECT_REF'."),
+        (&["delete", "a"], DELETE, "Missing option '--confirm'."),
+        (
+            &["delete", "a", "--confirm"],
+            "",
+            "Option '--confirm' requires an argument.",
+        ),
+        (
+            &["list", "--json=1"],
+            "",
+            "Option '--json' does not take a value.",
+        ),
+    ] {
+        let output = run(&words(arguments), None).await;
+        assert_eq!(output.exit, 2, "{arguments:?}");
+        assert_eq!(output.stdout, "", "{arguments:?}");
+        assert_eq!(
+            output.stderr,
+            format!("{usage}Error: {message}\n"),
+            "{arguments:?}"
+        );
+    }
+}

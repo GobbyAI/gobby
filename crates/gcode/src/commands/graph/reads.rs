@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
 
+use super::reachable_rows::{
+    held_import_rows, held_path, held_rows, held_suggestions, held_symbol,
+};
 use crate::commands::token_budget;
 use crate::config::Context;
 use crate::db;
@@ -234,9 +237,9 @@ pub(crate) fn read_symbol_path(
     let to = resolve(symbol_b)?;
     let max_depth = max_depth.clamp(1, code_graph::MAX_SYMBOL_PATH_DEPTH);
     let path = match (&from, &to) {
-        (Some(from), Some(to)) => {
-            code_graph::shortest_symbol_path(ctx, &from.id, &to.id, max_depth)?
-        }
+        (Some(from), Some(to)) => held_path(code_graph::shortest_symbol_path(
+            ctx, &from.id, &to.id, max_depth,
+        )?),
         _ => Vec::new(),
     };
     let found = !path.is_empty();
@@ -280,6 +283,7 @@ fn resolve_symbol_candidates(
         }
     };
     resolve_symbol_with_connection(&mut conn, &ctx.project_id, input)
+        .map(|(symbol, suggestions)| (held_symbol(symbol), suggestions))
 }
 
 fn print_symbol_resolution_failure(input: &str, suggestions: &[String]) {
@@ -288,7 +292,7 @@ fn print_symbol_resolution_failure(input: &str, suggestions: &[String]) {
     } else {
         eprintln!(
             "Ambiguous symbol '{input}'. Refine the query. Matches: {}",
-            suggestions.join(", ")
+            held_suggestions(suggestions)
         );
     }
 }
@@ -306,6 +310,18 @@ pub(super) fn resolve_symbol(
     Ok(resolved)
 }
 
+/// The external call target `lookup` finds. The project graph does not say which files call it, so
+/// a held checkout never looks: every external target is answered as an unknown one.
+fn external_call_target<T>(
+    held_checkout: bool,
+    lookup: impl FnOnce() -> anyhow::Result<(Option<T>, Vec<String>)>,
+) -> anyhow::Result<(Option<T>, Vec<String>)> {
+    if held_checkout {
+        return Ok((None, Vec::new()));
+    }
+    lookup()
+}
+
 fn resolve_blast_radius_target(
     ctx: &Context,
     input: &str,
@@ -319,7 +335,10 @@ fn resolve_blast_radius_target(
         return Ok(None);
     }
 
-    let (external, external_suggestions) = code_graph::resolve_external_call_target(ctx, input)?;
+    let (external, external_suggestions) =
+        external_call_target(crate::config::anchored::current().is_some(), || {
+            code_graph::resolve_external_call_target(ctx, input)
+        })?;
     if let Some(target) = external {
         return Ok(Some(ResolvedGraphSymbol {
             id: target.id,
@@ -378,14 +397,25 @@ fn read_paged_symbol_graph_results(
     else {
         return Ok(None);
     };
+    // A held checkout filters rows before paging, so the total and every offset count kept rows
+    // and a dropped row never shifts the next page onto rows already shown.
+    let anchored = crate::config::anchored::current().is_some();
+    let (find_offset, find_limit) = if anchored {
+        (0, total)
+    } else {
+        (offset, limit)
+    };
     let Some(results) =
         graph_read_or_empty::<Vec<GraphResult>>(ctx, offset, limit, format, || {
-            find(ctx, &symbol.id, offset, limit)
+            find(ctx, &symbol.id, find_offset, find_limit)
         })?
     else {
         return Ok(None);
     };
-
+    if !anchored {
+        return Ok(Some((symbol, total, results)));
+    }
+    let (total, _, results) = token_budget::window(held_rows(results), offset, Some(limit));
     Ok(Some((symbol, total, results)))
 }
 
@@ -565,7 +595,7 @@ pub fn imports(
     };
     let Some(results) =
         graph_read_or_empty::<Vec<crate::models::GraphResult>>(ctx, 0, 0, format, || {
-            code_graph::get_imports(ctx, file)
+            code_graph::get_imports(ctx, file).map(|rows| held_import_rows(file, rows))
         })?
     else {
         return Ok(());
@@ -659,7 +689,7 @@ pub fn blast_radius(
     };
     let Some(results) =
         graph_read_or_empty::<Vec<crate::models::GraphResult>>(ctx, 0, 0, format, || {
-            code_graph::blast_radius(ctx, &symbol.id, depth)
+            code_graph::blast_radius(ctx, &symbol.id, depth).map(held_rows)
         })?
     else {
         return Ok(());
@@ -734,6 +764,20 @@ mod tests {
             .as_nanos();
         let key = format!("graph-resolution-test:{label}:{nanos}");
         uuid::Uuid::new_v5(&crate::models::CODE_INDEX_UUID_NAMESPACE, key.as_bytes()).to_string()
+    }
+
+    #[test]
+    fn a_held_checkout_answers_an_external_target_as_unknown() {
+        let found = || Ok((Some("requests.get"), vec!["httpx.get".to_string()]));
+
+        let held = external_call_target(true, found).expect("held lookup");
+        let ordinary = external_call_target(false, found).expect("ordinary lookup");
+
+        assert_eq!(held, (None, Vec::new()));
+        assert_eq!(
+            ordinary,
+            (Some("requests.get"), vec!["httpx.get".to_string()])
+        );
     }
 
     struct GraphResolutionProjectCleanup {
