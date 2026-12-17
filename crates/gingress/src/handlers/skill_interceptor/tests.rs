@@ -24,6 +24,29 @@ const CATALOG: &str = r#"{
     }]
 }"#;
 
+#[tokio::test]
+async fn folded_skill_catalog_rejects_duplicate_keys() {
+    let catalog = CATALOG
+        .strip_suffix('}')
+        .expect("fixture ends with a JSON object");
+    let entry = r#""synthetic-legacy": "gobby:references/synthetic/layout.md""#;
+    let single_entry = format!(r#"{catalog}, "folded_skills": {{{entry}}}}}"#);
+    assert!(
+        call("gobby", "", Some(&single_entry), None)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let duplicate_entries = format!(r#"{catalog}, "folded_skills": {{{entry},{entry}}}}}"#);
+    assert_eq!(
+        call("gobby", "", Some(&duplicate_entries), None)
+            .await
+            .unwrap_err(),
+        SkillInterceptionError::Unavailable
+    );
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Read {
     Installed(Option<Uuid>, bool),
@@ -195,10 +218,12 @@ async fn installed_names_resolve_exact_prefixed_and_unique_matches() {
             call(request, "deep argument", catalog, Some(&source)).await,
             &format!("Gobby skill '{accepted}' resolved locally — fetch it with gobby-skills"),
         );
-        assert!(
-            context.contains(&format!("\"name\": \"{accepted}\""))
-                || context.contains(&format!("names=[\"{accepted}\"]"))
-        );
+        let name_separator = if accepted == "synthetic-visible" {
+            ": "
+        } else {
+            ":"
+        };
+        assert!(context.contains(&format!("\"name\"{name_separator}\"{accepted}\"")));
         assert_eq!(
             context.contains("\"level\": \"deep\""),
             accepted == "synthetic-visible"
