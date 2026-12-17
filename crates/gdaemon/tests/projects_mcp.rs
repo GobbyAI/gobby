@@ -10,15 +10,12 @@ use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_daemon::mcp::routing::{Backend, BackendTable};
 use serde_json::{Value, json};
 
-use crate::common::gw2_harness::{
-    GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_MACHINE_ID, seed_session,
-};
+use crate::common::gw2_harness::{GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP};
 
 const SERVER: &str = "gobby-hub";
 const TOOL: &str = "list_all_projects";
 const TOOL_KEY: &str = "gobby-hub:list_all_projects";
 const PATH: &str = "/api/mcp/gobby-hub/tools/list_all_projects";
-const PERSONAL_PROJECT: &str = "00000000-0000-0000-0000-000000060887";
 
 const RECORDINGS: [(&str, Option<&str>); 3] = [
     (
@@ -68,16 +65,9 @@ fn assert_dormant_registration() {
 #[test]
 fn recorded_project_listing_uses_the_native_tool_without_python_dispatch() {
     assert_dormant_registration();
+    // Daemon startup supplies the single personal session in the recording.
     let harness = GatewayHarness::start_with_native_tools(
         HarnessOptions {
-            configure: Some(Box::new(|context| {
-                seed_session(
-                    context,
-                    "450ed9f4-e89c-550f-9ab4-fc3c5dd36e10",
-                    SEED_MACHINE_ID,
-                    PERSONAL_PROJECT,
-                )
-            })),
             backend_script: Some(POLICY_PROBE_BOOTSTRAP),
             native_mount: true,
             ..HarnessOptions::default()
