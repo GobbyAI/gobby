@@ -33,7 +33,8 @@ pub fn outline(
     let file = file.to_string();
     let symbols = visibility::visible_symbols_for_file(&mut conn, ctx, &file)?;
 
-    if symbols.is_empty() && !ctx.quiet {
+    // A held checkout is answered from the index alone; the diagnostic stats pathnames.
+    if symbols.is_empty() && !ctx.quiet && crate::config::anchored::current().is_none() {
         eprintln!("{}", outline_missing_diagnostic(&mut conn, ctx, &file));
     }
 
@@ -267,7 +268,7 @@ pub fn symbol(ctx: &Context, id: &str, format: Format) -> anyhow::Result<()> {
     let mut conn = db::connect_readonly(&ctx.database_url)?;
     let sym = visibility::visible_symbol_by_id(&mut conn, ctx, id)?;
 
-    match sym {
+    let printed = match sym {
         Some(s) => {
             if let Some(source) = read_symbol_source(&ctx.project_root, &s)? {
                 match format {
@@ -292,7 +293,9 @@ pub fn symbol(ctx: &Context, id: &str, format: Format) -> anyhow::Result<()> {
             }
         }
         None => anyhow::bail!("Symbol not found in current project: {id}"),
-    }
+    };
+    crate::config::anchored::print_notes(ctx.quiet);
+    printed
 }
 
 #[derive(Debug)]
@@ -304,10 +307,14 @@ pub(crate) fn read_symbol_source(
     root: &Path,
     symbol: &Symbol,
 ) -> anyhow::Result<Option<ReadSymbolSource>> {
-    let source = match std::fs::read(root.join(&symbol.file_path)) {
-        Ok(source) => source,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let source = if let Some(anchor) = crate::config::anchored::current() {
+        anchor.read(&symbol.file_path)?
+    } else {
+        match std::fs::read(root.join(&symbol.file_path)) {
+            Ok(source) => source,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
     };
     let end = symbol.byte_end.min(source.len());
     let start = symbol.byte_start.min(end);

@@ -24,7 +24,7 @@ use crate::config::{ProjectIdentitySource, ProjectIndexScope};
 
 /// The commands that read only through the held checkout. Every other command is refused for a
 /// tool-chat principal until it does.
-const CONVERTED: &[&str] = &["symbol-at", "grep"];
+const CONVERTED: &[&str] = &["symbol-at", "grep", "symbol", "symbols", "outline"];
 
 /// What a many-file read leaves out when a row cannot be reached through the held checkout.
 const DROPPED_NOTE: &str = "not reachable through the held checkout";
@@ -130,6 +130,17 @@ pub(crate) fn reachable(anchor: &Anchor, paths: impl IntoIterator<Item = String>
         }
     }
     kept
+}
+
+/// Refuses a single-file read whose file the held checkout does not reach as a regular file.
+pub(crate) fn require(anchor: &Anchor, relative: &str) -> anyhow::Result<()> {
+    if anchor.reaches(relative) {
+        Ok(())
+    } else {
+        Err(unanchored(&format!(
+            "`{relative}` is not a regular file below the held checkout"
+        )))
+    }
 }
 
 /// Names the rows a many-file read left out, and that the index was served without a refresh.

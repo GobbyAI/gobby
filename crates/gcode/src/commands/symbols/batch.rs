@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
@@ -117,7 +117,11 @@ pub fn symbols(
 ) -> anyhow::Result<()> {
     let mut conn = db::connect_readonly(&ctx.database_url)?;
     let symbols = visibility::visible_symbols_by_ids(&mut conn, ctx, ids)?;
-    let batch = prepare_symbol_batch(&ctx.project_root, ids, symbols)?;
+    let (ids, symbols) = match crate::config::anchored::current() {
+        Some(anchor) => held_only(anchor, ids, symbols),
+        None => (ids.to_vec(), symbols),
+    };
+    let batch = prepare_symbol_batch(&ctx.project_root, &ids, symbols)?;
 
     let (total, limit, results) = token_budget::window(batch.results, offset, limit);
     let meta = token_budget::CollectionPageMeta {
@@ -164,11 +168,42 @@ pub fn symbols(
             page.next_offset,
         ),
     };
-    if rendered.is_empty() {
+    let printed = if rendered.is_empty() {
         Ok(())
     } else {
         output::print_text(&rendered)
-    }
+    };
+    crate::config::anchored::print_notes(ctx.quiet);
+    printed
+}
+
+/// Leaves out the symbols whose file the held checkout does not reach, counting each file once,
+/// and their ids, so a dropped symbol is neither read nor reported as missing.
+fn held_only(
+    anchor: &crate::config::anchored::Anchor,
+    ids: &[String],
+    symbols: Vec<Symbol>,
+) -> (Vec<String>, Vec<Symbol>) {
+    let files = symbols
+        .iter()
+        .map(|symbol| symbol.file_path.clone())
+        .collect::<BTreeSet<_>>();
+    let kept = crate::config::anchored::reachable(anchor, files)
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    let (symbols, dropped): (Vec<_>, Vec<_>) = symbols
+        .into_iter()
+        .partition(|symbol| kept.contains(&symbol.file_path));
+    let dropped = dropped
+        .into_iter()
+        .map(|symbol| symbol.id)
+        .collect::<BTreeSet<_>>();
+    let ids = ids
+        .iter()
+        .filter(|id| !dropped.contains(*id))
+        .cloned()
+        .collect();
+    (ids, symbols)
 }
 
 pub(super) fn render_symbols_text(symbols: &[RetrievedSymbol], missing_ids: &[String]) -> String {

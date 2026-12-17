@@ -186,12 +186,26 @@ pub(super) fn dispatch(
             offset,
             token_budget: _,
         } => {
-            let file = super::resolve_exact_file(ctx, cwd, file)?;
-            super::ensure_file_fresh(ctx, allow_stale, &file)?;
+            // A held checkout names its file by spelling, and refuses one it cannot reach.
+            let file = match config::anchored::current() {
+                Some(anchor) => {
+                    let file = config::anchored::spelled(file)?;
+                    config::anchored::require(anchor, &file)?;
+                    file
+                }
+                None => {
+                    let file = super::resolve_exact_file(ctx, cwd, file)?;
+                    super::ensure_file_fresh(ctx, allow_stale, &file)?;
+                    file
+                }
+            };
             commands::symbols::outline(ctx, &file, *limit, *offset, token_budget, format, verbose)?;
+            config::anchored::print_notes(ctx.quiet);
         }
         Command::Symbol { id } => {
-            super::ensure_symbol_fresh(ctx, allow_stale, id)?;
+            if config::anchored::current().is_none() {
+                super::ensure_symbol_fresh(ctx, allow_stale, id)?;
+            }
             commands::symbols::symbol(ctx, id, format)?;
         }
         Command::SymbolAt { location, line } => {
@@ -208,7 +222,9 @@ pub(super) fn dispatch(
             offset,
             token_budget: _,
         } => {
-            super::ensure_project_read_fresh(ctx, allow_stale)?;
+            if config::anchored::current().is_none() {
+                super::ensure_project_read_fresh(ctx, allow_stale)?;
+            }
             commands::symbols::symbols(ctx, ids, *limit, *offset, token_budget, format)?;
         }
         Command::Kinds {
