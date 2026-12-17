@@ -104,8 +104,8 @@ async fn delete_task(
     };
     let outcome = match crud::delete_claimed(&pool, &delete, evaluator.as_ref()).await {
         Ok(outcome) => outcome,
-        // A UUID resolves without project scope; the row lock confines it to the caller's
-        // project, so another project's task answers as a task that does not exist.
+        // A UUID resolves in any project, as Python's does; a task gone before its row lock
+        // answers as a task that does not exist.
         Err(WriteWithCloseError::Write(WriteError::NotFound(_))) => {
             return Ok(json!({"error": format!("Task {reference} not found")}));
         }
@@ -152,12 +152,6 @@ async fn delete_task(
             "error_code": "TASK_CLAIM_CONFLICT",
             "claimed_by": owner.to_string(),
             "message": SANCTIONED_PATH,
-        }),
-        // Names only the caller's own task and project: nothing of the other project.
-        DeleteOutcomeKind::OutsideProject { project } => json!({
-            "error": format!(
-                "Cannot delete_task: the cascade from task {named} reaches tasks outside project '{project}'."
-            ),
         }),
         DeleteOutcomeKind::HasChildren(message) => json!({
             "success": false,

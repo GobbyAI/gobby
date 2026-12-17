@@ -78,6 +78,8 @@ mod ag4_checkouts_attribution;
 mod ag4_checkouts_read;
 #[path = "ag4_checkouts_status.rs"]
 mod ag4_checkouts_status;
+#[path = "ag4_checkouts_sync.rs"]
+mod ag4_checkouts_sync;
 
 #[path = "ai_decisions.rs"]
 mod ai_decisions;
@@ -272,6 +274,7 @@ mod mcp_discovery;
 
 #[path = "mcp_gateway.rs"]
 mod mcp_gateway;
+mod mem2_dispatch_gateway;
 
 #[cfg(unix)]
 mod config_patch_authorization;
@@ -361,6 +364,11 @@ mod node_hub_ingress;
 
 #[path = "node_internal_route.rs"]
 mod node_internal_route;
+
+#[path = "node_report_inbox.rs"]
+mod node_report_inbox;
+#[path = "node_reported_panes.rs"]
+mod node_reported_panes;
 
 #[path = "nodes.rs"]
 mod nodes;
