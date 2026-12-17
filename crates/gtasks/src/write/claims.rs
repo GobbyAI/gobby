@@ -59,9 +59,12 @@ pub struct Claim<'a> {
 /// and depends on this one, so the daemon binds it.
 pub trait SessionActivity: Send + Sync {
     /// Python's `update_session_status(session, "active", activity_confirmed=True)`
-    /// (src/gobby/storage/sessions/_manager.py:313-358), committed before this answers. False
-    /// means the session could not be marked active, whatever the cause.
-    fn confirm(&self, session: Uuid) -> BoxFut<'_, bool>;
+    /// (src/gobby/storage/sessions/_manager.py:313-358), committed before this answers. The
+    /// write applies only while the session is in `project`, the caller's, and within the
+    /// sessions crate's revival horizon. True only when the session is active afterwards, so
+    /// one past the horizon answers false where Python's unchanged row counts as confirmed
+    /// (coordinator ruling 445eaa37).
+    fn confirm(&self, session: Uuid, project: Uuid) -> BoxFut<'_, bool>;
 }
 
 /// The session-task links written by lifecycle observers.
@@ -157,7 +160,7 @@ pub async fn link_session_task(
 }
 
 /// Python's `AgentTaskClaimMutation` (src/gobby/storage/hub/protocol.py:96-101).
-pub(super) struct AgentTaskClaimMutation<'a>(pub(super) &'a str);
+pub(crate) struct AgentTaskClaimMutation<'a>(pub(crate) &'a str);
 
 impl LockTarget for AgentTaskClaimMutation<'_> {
     fn priority(&self) -> i32 {
@@ -258,19 +261,8 @@ pub(super) async fn claim_locked(
         std::iter::once(claimant).chain(prior),
     ))
     .await?;
-    if let Some(project_id) = project_id
-        && tx
-            .query_opt(
-                "SELECT 1 FROM sessions
-                 WHERE id = $1 AND project_id = $2 AND status = 'active' FOR SHARE",
-                &[&claimant, &project_id],
-            )
-            .await?
-            .is_none()
-    {
-        return Err(WriteError::Invalid(
-            "claim_task requires an active session in the task project".to_owned(),
-        ));
+    if let Some(project_id) = project_id {
+        require_active_claimant(tx, claimant, project_id).await?;
     }
     refuse_unadopted_edits(tx, claimant, claim.session_id).await?;
 
@@ -311,6 +303,40 @@ pub(super) async fn claim_locked(
 
     record_successful_claim(tx, claim.task_id, claimant, prior, claim.handed).await?;
     task_json(tx, claim.task_id).await
+}
+
+/// Hold the claimant active in `project_id` until `tx` ends.
+async fn require_active_claimant(
+    tx: &Transaction<'_>,
+    claimant: Uuid,
+    project_id: Uuid,
+) -> Result<(), WriteError> {
+    tx.query_opt(
+        "SELECT 1 FROM sessions
+         WHERE id = $1 AND project_id = $2 AND status = 'active' FOR SHARE",
+        &[&claimant, &project_id],
+    )
+    .await?
+    .map(|_| ())
+    .ok_or_else(|| {
+        WriteError::Invalid("A claim requires an active session in the task project".to_owned())
+    })
+}
+
+/// The claimant's records of a task `tx` inserted already owned by it, under the checks
+/// [`claim_locked`] makes. It takes the session-variable lock, so it comes after `tx`'s other
+/// locks and task rows, as that lock does in a claim.
+pub(crate) async fn record_created_claim(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    claimant: Uuid,
+    project_id: Uuid,
+) -> Result<(), WriteError> {
+    tx.acquire_lock(&SessionVariableTransfer::new([claimant]))
+        .await?;
+    require_active_claimant(tx, claimant, project_id).await?;
+    refuse_unadopted_edits(tx, claimant, &claimant.to_string()).await?;
+    record_successful_claim(tx, task_id, claimant, None, false).await
 }
 
 async fn record_successful_claim(

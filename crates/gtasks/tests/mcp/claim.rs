@@ -64,7 +64,7 @@ impl Activity {
 }
 
 impl SessionActivity for Activity {
-    fn confirm(&self, session: uuid::Uuid) -> BoxFut<'_, bool> {
+    fn confirm(&self, session: uuid::Uuid, project: uuid::Uuid) -> BoxFut<'_, bool> {
         Box::pin(async move {
             self.asked
                 .lock()
@@ -76,8 +76,8 @@ impl SessionActivity for Activity {
             let client = self.pool.get().await.expect("the activity connection");
             let marked = client
                 .execute(
-                    "UPDATE sessions SET status = 'active' WHERE id = $1",
-                    &[&session],
+                    "UPDATE sessions SET status = 'active' WHERE id = $1 AND project_id = $2",
+                    &[&session, &project],
                 )
                 .await
                 .expect("the activity write");

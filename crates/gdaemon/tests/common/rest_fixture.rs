@@ -434,7 +434,7 @@ async fn python(log: Arc<Log>, script: Arc<Script>) -> SocketAddr {
 struct AlreadyActive;
 
 impl gobby_tasks::write::claims::SessionActivity for AlreadyActive {
-    fn confirm(&self, _session: uuid::Uuid) -> BoxFut<'_, bool> {
+    fn confirm(&self, _session: uuid::Uuid, _project: uuid::Uuid) -> BoxFut<'_, bool> {
         Box::pin(async { true })
     }
 }

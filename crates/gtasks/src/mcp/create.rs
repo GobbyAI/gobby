@@ -7,26 +7,28 @@
 //! documented difference). Its best-effort steps stay best effort: a failed link is dropped and
 //! a refused dependency is answered.
 //!
-//! `claim=true` in the caller's own project is refused as unavailable before any write (ruling
-//! 28e118a7): the native claim neither confirms the session's activity nor refreshes its
-//! claimed-task skill variables yet.
+//! `claim=true` in the caller's own project first marks the session active, which commits before
+//! that transaction and stays when the create is refused, as in Python. The label rule and the
+//! parent are checked before it as well as in the transaction. The claim is part of the
+//! transaction; the claimed-task skill variables are the hook observer's to write (ruling
+//! 32194f9f).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError};
-use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
 use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 use uuid::Uuid;
 
 use super::descriptors::{CREATE_TASK_BRIEF, CREATE_TASK_DESCRIPTION};
 use super::update::caller;
-use super::write::{CreateTask, task_error};
+use super::write::{CreateTask, confirm_activity, task_error};
 use super::{Arguments, pool_failure, raised, scope, tool, write_failure};
 use crate::refs::{is_scoped_reference, resolve_mcp_task_reference_with};
 use crate::targets::{checkout, declared_targets, missing};
-use crate::write::claims::SessionActivity;
+use crate::write::claims::{AgentTaskClaimMutation, SessionActivity, record_created_claim};
 use crate::write::create::{self, Extras, NewTask, TaskSeqAllocation};
 use crate::write::dependencies::{self, DependencyType, TaskDependencyMutation};
 use crate::write::labels::tool_rule;
@@ -36,8 +38,7 @@ pub(super) fn tools(
     pool: &Arc<Pool>,
     current_machine: Uuid,
     show_result: bool,
-    // Held for `claim=true`, which order 4386 implements.
-    _activity: Option<Arc<dyn SessionActivity>>,
+    activity: Option<Arc<dyn SessionActivity>>,
 ) -> Vec<ToolDefinition> {
     vec![tool::<CreateTask, _, _>(
         pool,
@@ -45,7 +46,15 @@ pub(super) fn tools(
         CREATE_TASK_DESCRIPTION,
         CREATE_TASK_BRIEF,
         move |pool, context, arguments| {
-            create_task(pool, current_machine, show_result, context, arguments)
+            let activity = activity.clone();
+            create_task(
+                pool,
+                current_machine,
+                show_result,
+                activity,
+                context,
+                arguments,
+            )
         },
     )]
 }
@@ -94,9 +103,10 @@ struct Request {
     session: Uuid,
     current_machine: Uuid,
     show_result: bool,
-    claim: bool,
-    /// Whether the task's project is the calling session's own.
-    own_project: bool,
+    /// The project to claim the task in, its own, once the session is confirmed active there.
+    claim: Option<Uuid>,
+    /// Why `claim=true` was dropped.
+    claim_warning: Option<&'static str>,
     /// `parent_task_id` as given; [`Self::task`] carries none until it resolves.
     parent: Option<String>,
     targets: BTreeSet<String>,
@@ -111,6 +121,7 @@ async fn create_task(
     pool: Arc<Pool>,
     current_machine: Uuid,
     show_result: bool,
+    activity: Option<Arc<dyn SessionActivity>>,
     context: ToolContext,
     arguments: Arguments<CreateTask>,
 ) -> Result<Value, ToolError> {
@@ -139,8 +150,8 @@ async fn create_task(
         session,
         current_machine,
         show_result,
-        claim: arguments.bool("claim").unwrap_or(false),
-        own_project,
+        claim: None,
+        claim_warning: None,
         parent: text("parent_task_id").filter(|parent| !parent.is_empty()),
         targets: declared_targets(description.as_deref(), Some(&affected_files)),
         affected_files,
@@ -160,18 +171,52 @@ async fn create_task(
         },
         extras: Extras {
             created_in_session_id: Some(session.to_string()),
+            claimed_by_session_id: None,
             additional_skills: texts("additional_skills"),
             start_date: text("start_date"),
             due_date: text("due_date"),
         },
     };
-    let created = pool
-        .transaction_with_savepoints(None, async |tx| create(tx, &mut request).await)
-        .await;
+    let claim = arguments.bool("claim").unwrap_or(false);
+    let created = async {
+        if claim && own_project {
+            confirm_claim(&pool, activity.as_deref(), &mut request).await?;
+        } else if claim {
+            request.claim_warning =
+                Some("claim=true ignored: cannot claim a task in a different project");
+        }
+        let claimant = session.to_string();
+        let agent_lock = AgentTaskClaimMutation(&claimant);
+        let lock = request.claim.map(|_| &agent_lock as &dyn LockTarget);
+        pool.transaction_with_savepoints(lock, async |tx| create(tx, &mut request).await)
+            .await
+    }
+    .await;
     match created {
         Ok(answer) | Err(Stop::Answer(answer)) => Ok(answer),
         Err(Stop::Raise(error)) => Err(error),
     }
+}
+
+/// Decide the claim in the caller's own project (`_crud.py:158-183`): once the label rule and
+/// the parent pass, the session is marked active, or the task is created unclaimed.
+async fn confirm_claim(
+    pool: &Pool,
+    activity: Option<&dyn SessionActivity>,
+    request: &mut Request,
+) -> Result<(), Stop> {
+    pool.transaction(None, async |tx| admit(tx, request).await)
+        .await?;
+    let project =
+        Uuid::parse_str(&request.task.project_id).map_err(|error| Stop::Raise(raised(error)))?;
+    if confirm_activity(activity, request.session, project).await {
+        request.claim = Some(project);
+        request.extras.claimed_by_session_id = Some(request.session.to_string());
+    } else {
+        request.claim_warning =
+            Some("claim=true ignored: current session could not be marked active");
+    }
+    Ok(())
 }
 
 /// The task's project and whether it is the calling session's own (`_crud.py:115-143`): the
@@ -230,7 +275,8 @@ async fn resolve(
     .await
 }
 
-async fn create(tx: &mut Transaction<'_>, request: &mut Request) -> Result<Value, Stop> {
+/// The label rule, then the parent reference, which resolves into the request's task.
+async fn admit(tx: &Transaction<'_>, request: &mut Request) -> Result<(), Stop> {
     if let Some(labels) = &request.task.labels
         && let Some(refusal) = tool_rule(tx, Some(request.session), &[], labels).await?
     {
@@ -246,14 +292,13 @@ async fn create(tx: &mut Transaction<'_>, request: &mut Request) -> Result<Value
             }
         }
     }
+    Ok(())
+}
+
+async fn create(tx: &mut Transaction<'_>, request: &mut Request) -> Result<Value, Stop> {
+    admit(tx, request).await?;
     let request = &*request;
     let project = request.task.project_id.as_str();
-    if request.claim && request.own_project {
-        return Err(Stop::Answer(task_error(
-            "create_task cannot claim natively yet; no task was created",
-            "TASK_CLAIM_UNAVAILABLE",
-        )));
-    }
     let session = request.session.to_string();
     let targets_not_found = if request.targets.is_empty() {
         Vec::new()
@@ -292,9 +337,11 @@ async fn create(tx: &mut Transaction<'_>, request: &mut Request) -> Result<Value
     };
     let dependency_errors = write_dependencies(tx, request, &created.id).await?;
 
-    let mut warning = request
-        .claim
-        .then(|| "claim=true ignored: cannot claim a task in a different project".to_owned());
+    if let Some(project) = request.claim {
+        record_created_claim(tx, &created.id, request.session, project).await?;
+    }
+
+    let mut warning = request.claim_warning;
     if let Some(warning) = &warning {
         answer.insert("warning".to_owned(), json!(warning));
     }
