@@ -2,6 +2,7 @@
 
 mod companions;
 mod hubs;
+mod install;
 mod registry_reads;
 
 pub use registry_reads::DiscoveryExclusions;
@@ -16,6 +17,7 @@ use uuid::Uuid;
 
 use crate::delivery::{Completion, DeliveryRequest, DeliverySnapshot, DeliveryTool};
 use crate::hubs::HubReads;
+use crate::install::InstallFixture;
 use crate::registry::Registry;
 
 /// Explicitly composed delivery entry for the native gateway.
@@ -23,14 +25,22 @@ pub struct DeliveryFamily {
     registry: Arc<Registry>,
     exclusions: Option<Arc<dyn DiscoveryExclusions>>,
     hubs: Option<Arc<HubReads>>,
+    install: Option<Arc<InstallFixture>>,
 }
 
 impl DeliveryFamily {
+    /// Select the fixture install composition.
+    pub fn with_install_fixture(mut self, install: Arc<InstallFixture>) -> Self {
+        self.install = Some(install);
+        self
+    }
+
     pub fn new(registry: Arc<Registry>) -> Self {
         Self {
             registry,
             exclusions: None,
             hubs: None,
+            install: None,
         }
     }
 
@@ -83,6 +93,9 @@ impl ToolFamily for DeliveryFamily {
         ));
         if let Some(hubs) = &self.hubs {
             tools.extend(hubs::tools(hubs));
+        }
+        if let Some(install) = &self.install {
+            tools.push(install::tool(install));
         }
         ToolServer::new("gobby-skills", "Skills registry and delivery", tools)
     }
