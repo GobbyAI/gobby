@@ -4,13 +4,14 @@ use std::process::Command;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::check_runner_cut;
+use super::{RestoreSource, check_runner_cut};
 
 const TAG: &str = "port/CP-RUNNER-CUT";
 
 pub(in crate::installed_set::promotion::restore) struct Repo {
     _root: TempDir,
     pub path: PathBuf,
+    git: PathBuf,
     pub before: String,
     pub cut: String,
     pub after: String,
@@ -33,12 +34,24 @@ impl Repo {
         let cut = commit("runner cut");
         git(&path, &["tag", TAG]);
         let after = commit("after runner cut");
+        let git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|path| path.join(crate::installed_set::native_bin_name("git")))
+            .find(|path| path.is_absolute() && path.is_file())
+            .expect("fixture Git executable on PATH");
         Self {
             _root: root,
             path,
+            git,
             before,
             cut,
             after,
+        }
+    }
+
+    pub(in crate::installed_set::promotion::restore) fn source(&self) -> RestoreSource<'_> {
+        RestoreSource {
+            checkout: &self.path,
+            git: &self.git,
         }
     }
 }
@@ -71,7 +84,7 @@ fn git(path: &Path, args: &[&str]) -> String {
 
 fn admission(repo: &Repo, records: Value, selected: &[&str]) -> Result<(), String> {
     check_runner_cut(
-        &repo.path,
+        &repo.source(),
         "test-generation",
         records.as_object().unwrap(),
         selected,
@@ -188,11 +201,45 @@ fn a_subdirectory_is_not_a_trusted_checkout_root() {
     std::fs::create_dir(&subdir).unwrap();
     let manifest = json!({"gdaemon": {"source_commit": repo.after}});
     let error = check_runner_cut(
-        &subdir,
+        &RestoreSource {
+            checkout: &subdir,
+            ..repo.source()
+        },
         "test-generation",
         manifest.as_object().unwrap(),
         &["gdaemon"],
     )
     .unwrap_err();
     assert!(error.contains("checkout"), "{error}");
+}
+
+#[test]
+fn a_full_blob_object_id_does_not_identify_a_source_commit() {
+    let repo = Repo::new();
+    std::fs::write(repo.path.join("blob"), b"not a commit").unwrap();
+    let blob = git(&repo.path, &["hash-object", "-w", "--", "blob"]);
+    let error = admission(
+        &repo,
+        json!({"gdaemon": {"source_commit": blob}}),
+        &["gdaemon"],
+    )
+    .unwrap_err();
+    assert!(error.contains("does not know as a commit"), "{error}");
+}
+
+#[test]
+fn rejects_a_nonabsolute_git_executable() {
+    let repo = Repo::new();
+    let manifest = json!({"gdaemon": {"source_commit": repo.after}});
+    let error = check_runner_cut(
+        &RestoreSource {
+            git: Path::new("git"),
+            ..repo.source()
+        },
+        "test-generation",
+        manifest.as_object().unwrap(),
+        &["gdaemon"],
+    )
+    .unwrap_err();
+    assert!(error.contains("absolute trusted Git executable"), "{error}");
 }

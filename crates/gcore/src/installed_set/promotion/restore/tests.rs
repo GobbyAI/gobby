@@ -293,7 +293,7 @@ fn runner_cut_refusal_precedes_native_probe() {
     let mut fixture = Fixture::new();
     fixture.manifest["members"]["gdaemon"]["source_commit"] = json!(repo.before);
     fixture.write_manifest();
-    let error = preflight_admitted_with_probe(fixture.request(&[]), &repo.path, |_| {
+    let error = preflight_admitted_with_probe(fixture.request(&[]), repo.source(), |_| {
         panic!("an unproven generation must never reach the native probe")
     })
     .unwrap_err();
@@ -308,7 +308,7 @@ fn retention_refusal_precedes_native_probe_and_keeps_state_intact() {
     fixture.write_manifest();
     let state = json!({"format": 1, "next_seq": 0});
     fixture.write_state(&state);
-    let error = preflight_admitted_with_probe(fixture.request(&[]), &repo.path, |_| {
+    let error = preflight_admitted_with_probe(fixture.request(&[]), repo.source(), |_| {
         panic!("retention must succeed before the native probe")
     })
     .unwrap_err();
@@ -328,7 +328,8 @@ fn admitted_restore_returns_checked_members_without_leaving_retention_probe_file
     let mut fixture = Fixture::new();
     fixture.manifest["members"]["gdaemon"]["source_commit"] = json!(repo.cut);
     fixture.write_manifest();
-    let members = preflight_admitted_with_probe(fixture.request(&[]), &repo.path, version).unwrap();
+    let members =
+        preflight_admitted_with_probe(fixture.request(&[]), repo.source(), version).unwrap();
     assert_eq!(member_names(&members), ["gdaemon"]);
     assert_eq!(
         fs::read_dir(fixture.bin.join("generations"))
