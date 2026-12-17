@@ -5,6 +5,8 @@ use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlanPathError {
+    #[error("no registered checkout applies to the plan path")]
+    MissingCheckout,
     #[error("checkout root cannot be resolved: {path}")]
     Checkout { path: PathBuf, source: io::Error },
     #[error("plan path escapes project root: {0}")]
@@ -15,6 +17,16 @@ pub enum PlanPathError {
     Unresolvable { path: PathBuf, source: io::Error },
     #[error("plan path is not a regular file: {0}")]
     NotRegularFile(PathBuf),
+}
+
+/// Select a root from the checkouts authorized for the plan's project and machine.
+pub fn select_plan_root(
+    _plan_path: &Path,
+    _caller_workspace: Option<&Path>,
+    _overlays: &[&Path],
+    _primary: Option<&Path>,
+) -> Result<PathBuf, PlanPathError> {
+    Err(PlanPathError::MissingCheckout)
 }
 
 /// Resolve an existing regular plan file within the already selected checkout.
