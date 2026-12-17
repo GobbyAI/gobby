@@ -76,3 +76,7 @@ path = "tests/mem2_admission.rs"
 [[test]]
 name = "dream_apply"
 path = "tests/dream_apply.rs"
+
+[[test]]
+name = "mem2_dispatch"
+path = "tests/mem2_dispatch.rs"

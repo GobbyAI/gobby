@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hmac
 import inspect
+import time
 from collections.abc import Callable, Coroutine, Mapping
 from pathlib import Path
 from typing import Any, cast
@@ -163,6 +164,26 @@ class WorkerFacade:
             # The first phase's reply reports the worker's install directory, whatever its status.
             payload["install_dir"] = str(get_install_dir())
         return result_response(payload, **_echo_of(request))
+
+    async def mcp_policy(
+        self, generation: int, deadline_ms: int, request: dict[str, object]
+    ) -> bytes | None:
+        """Admit one private HTTP policy pass against the worker that owns this app."""
+        from gobby.worker.mcp_policy import encode_policy_reply, run_policy
+        from gobby.worker.stop import is_stopping
+
+        runner = self._driver.runner
+        if (
+            self._generation != generation
+            or self._driver.unusable
+            or not self._driver.ready
+            or runner is None
+            or is_stopping(runner)
+            or time.time_ns() // 1_000_000 >= deadline_ms
+        ):
+            return None
+        with owner_scope(self._driver.owner):
+            return encode_policy_reply(await run_policy(request, compact_before=True))
 
     async def _invoke(self, request: Request) -> Response:
         body = parse_body(InvokeBody, request.body, **_echo_of(request))

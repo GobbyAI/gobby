@@ -9,8 +9,8 @@ use gobby_core::{
     schema::{SchemaRunner, schema_identity},
 };
 use gobby_memory::dream::{
-    ActiveRun, Admission, DecisionDraft, DecisionStatus, DreamAction, DreamApplyError, DreamStore,
-    DreamStoreError, PlannedAction, RunEnding,
+    ActiveRun, Admission, DecisionDraft, DecisionStatus, DreamAction, DreamApplyError,
+    DreamHiddenAction, DreamStore, DreamStoreError, PlannedAction, RunEnding,
 };
 use gobby_test_support::{
     database::{RunDatabase, start_migrated_run_database},
@@ -630,6 +630,9 @@ async fn action_evidence(db: RunDatabase) -> Value {
                 'snapshots', (SELECT COALESCE(jsonb_agg(to_jsonb(s) ORDER BY id), '[]')
                                 FROM memory_dream_snapshots AS s
                                 WHERE run_id = 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404'),
+                'crossrefs', (SELECT COALESCE(jsonb_agg(to_jsonb(c) ORDER BY source_id,target_id), '[]')
+                               FROM memory_crossrefs AS c
+                               WHERE source_id = '79a27cc0-c08e-4bb0-b928-eb8434264401'),
                 'ledger', (SELECT COALESCE(jsonb_agg(jsonb_build_array(source_id,is_tombstone)
                                                           ORDER BY sequence), '[]')
                              FROM embedding_projection_changes
@@ -914,4 +917,405 @@ async fn failed_decision_update_rolls_back_action_and_all_evidence() {
     assert_eq!(evidence["ledger"], json!([]));
     assert!(evidence["memory"][2]["deleted_at"].is_null());
     assert!(evidence["memory"][2]["last_dreamed_at"].is_null());
+}
+
+async fn change_fixture(db: RunDatabase, sql: &'static str) -> RunDatabase {
+    tokio::task::spawn_blocking(move || {
+        let mut connection =
+            connect_readwrite_without_grant(db.url()).expect("open private database");
+        connection
+            .batch_execute(sql)
+            .expect("change private dream fixture");
+        db
+    })
+    .await
+    .expect("finish private fixture change")
+}
+
+#[tokio::test]
+async fn revert_matches_python() {
+    let (db, store) = action_database().await;
+    let actions = [
+        planned(1, DreamAction::Keep),
+        planned(2, DreamAction::Review),
+        planned(3, DreamAction::Delete),
+        planned(
+            4,
+            DreamAction::Refresh {
+                content: "new dream content".into(),
+                tags: Some(vec!["fresh".into()]),
+            },
+        ),
+        planned(5, DreamAction::Promote),
+    ];
+    store
+        .apply_plan(PORTED_RUN, &actions, applied_at())
+        .await
+        .unwrap();
+    let db = change_fixture(db,
+        r#"UPDATE memory_dream_runs SET status = 'completed'
+            WHERE id = 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404';
+           INSERT INTO memory_dream_snapshots (run_id,memory_id,action,before_data,after_data,applied)
+           SELECT run_id,memory_id,action,after_data,
+                  after_data || '{"content":"second dream change"}',true
+             FROM memory_dream_snapshots
+            WHERE run_id = 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404' AND action = 'refresh';
+           UPDATE memories SET content = 'second dream change', rationale = 'later unrelated edit'
+            WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264404';
+           DELETE FROM memory_crossrefs WHERE source_id = '79a27cc0-c08e-4bb0-b928-eb8434264401';"#,
+    ).await;
+
+    let (result, again) = tokio::join!(
+        store.revert_run(PORTED_RUN, applied_at()),
+        store.revert_run(PORTED_RUN, applied_at()),
+    );
+    let result = result.unwrap();
+    assert_eq!(result["success"], true, "revert reports success");
+    assert_eq!(result["restored"], 6);
+    assert_eq!(result["deleted_created_memories"], 0);
+    assert_eq!(result["conflicts"], json!([]));
+    assert_eq!(
+        store.get(PORTED_RUN).await.unwrap().unwrap().status,
+        "reverted"
+    );
+    assert_eq!(
+        again.unwrap(),
+        json!({"success":true,"run_id":PORTED_RUN,"already_reverted":true})
+    );
+    let evidence = action_evidence(db).await;
+    let memory = evidence["memory"].as_array().unwrap();
+    for row in memory {
+        assert!(row["last_dreamed_at"].is_null());
+        assert!(row["deleted_at"].is_null());
+        assert!(row["dream_action"].is_null());
+        assert_eq!(row["is_global"], false);
+        assert_eq!(row["vector_needs_reindex"], true);
+    }
+    assert_eq!(memory[3]["content"], "dream action fixture 4");
+    assert_eq!(memory[3]["tags"], json!(["original"]));
+    assert_eq!(memory[3]["rationale"], "later unrelated edit");
+    assert_eq!(memory[3]["dream_due_version"], 9);
+    assert_eq!(evidence["crossrefs"][0]["target_id"], memory[1]["id"]);
+    let ledger = evidence["ledger"].as_array().unwrap();
+    assert_eq!(ledger.len(), 10);
+    assert_eq!(
+        &ledger[4..],
+        json!([
+            [memory[3]["id"], false],
+            [memory[4]["id"], false],
+            [memory[3]["id"], false],
+            [memory[2]["id"], false],
+            [memory[1]["id"], false],
+            [memory[0]["id"], false],
+        ])
+        .as_array()
+        .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn stale_plan_and_revert_fences() {
+    let (db, store) = action_database().await;
+    let actions = [
+        planned(1, DreamAction::Keep),
+        planned(2, DreamAction::Review),
+        planned(3, DreamAction::Delete),
+    ];
+    store
+        .apply_plan(PORTED_RUN, &actions, applied_at())
+        .await
+        .unwrap();
+    let db = change_fixture(
+        db,
+        r#"UPDATE memory_dream_runs SET status = 'completed'
+            WHERE id = 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404';
+           UPDATE memories SET dream_action = 'delete'
+            WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264402';
+           DELETE FROM memories WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264403';"#,
+    )
+    .await;
+    let result = store.revert_run(PORTED_RUN, applied_at()).await.unwrap();
+    assert_eq!(
+        result["restored"], 1,
+        "only the unchanged memory is restored"
+    );
+    assert_eq!(result["success"], true);
+    assert_eq!(result["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        result["conflicts"][0]["memory_id"],
+        json!(actions[1].memory_id)
+    );
+    assert_eq!(
+        result["conflicts"][0]["reason"],
+        "newer mutation owns action-restored columns"
+    );
+    let evidence = action_evidence(db).await;
+    assert_eq!(evidence["memory"].as_array().unwrap().len(), 4);
+    assert_eq!(evidence["memory"][1]["dream_action"], "delete");
+    assert_eq!(evidence["memory"][1]["dream_due_version"], 7);
+    assert_eq!(evidence["memory"][0]["dream_due_version"], 8);
+    assert_eq!(evidence["ledger"][2], json!([actions[0].memory_id, false]));
+}
+
+#[tokio::test]
+async fn revert_records_snapshot_failure_and_preserves_forfeited_run() {
+    let (db, store) = action_database().await;
+    let actions = [
+        planned(1, DreamAction::Keep),
+        planned(2, DreamAction::Review),
+        planned(3, DreamAction::Delete),
+    ];
+    store
+        .apply_plan(PORTED_RUN, &actions, applied_at())
+        .await
+        .unwrap();
+    let db = change_fixture(
+        db,
+        r#"UPDATE memory_dream_runs SET status = 'completed'
+            WHERE id = 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404';
+           INSERT INTO memory_dream_runs (id,status)
+           VALUES ('dec743b5-020e-48e5-89d2-c1418c026451','revert_forfeited');
+           UPDATE memory_dream_snapshots SET before_data = '[]'
+            WHERE run_id = 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404' AND action = 'keep';
+           CREATE FUNCTION refuse_revert_tombstone_change() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN RAISE check_violation; END $$;
+           CREATE TRIGGER refuse_revert_tombstone_change BEFORE INSERT ON embedding_projection_changes
+           FOR EACH ROW WHEN (NEW.source_id = '79a27cc0-c08e-4bb0-b928-eb8434264403')
+           EXECUTE FUNCTION refuse_revert_tombstone_change();"#,
+    )
+    .await;
+    let result = store.revert_run(PORTED_RUN, applied_at()).await.unwrap();
+    assert_eq!(
+        result["status"], "revert_failed",
+        "partial failure is durable"
+    );
+    assert_eq!(result["success"], false);
+    assert_eq!(result["restored"], 1);
+    assert_eq!(result["errors"], 2);
+    let run = store.get(PORTED_RUN).await.unwrap().unwrap();
+    assert_eq!(run.status, "revert_failed");
+    let summary = run.summary.expect("failure details saved");
+    assert_eq!(summary["error_details"], result["error_details"]);
+    assert!(summary["error_details"][0]["snapshot_id"].is_number());
+    assert!(
+        summary["error_details"][1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("lacks restorable row data")
+    );
+    let forfeited = "dec743b5-020e-48e5-89d2-c1418c026451".parse().unwrap();
+    let refused = store.revert_run(forfeited, applied_at()).await.unwrap();
+    assert_eq!(refused["success"], false);
+    assert_eq!(refused["status"], "revert_forfeited");
+    assert_eq!(
+        store.get(forfeited).await.unwrap().unwrap().status,
+        "revert_forfeited"
+    );
+    let missing = store.revert_run(Uuid::nil(), applied_at()).await.unwrap();
+    assert_eq!(
+        missing,
+        json!({"success":false,"error":format!("Dream run not found: {}", Uuid::nil())})
+    );
+    let evidence = action_evidence(db).await;
+    assert!(evidence["memory"][1]["deleted_at"].is_null());
+    assert_eq!(evidence["memory"][2]["dream_action"], "delete");
+    assert_eq!(evidence["memory"][2]["dream_due_version"], 7);
+    assert_eq!(evidence["ledger"].as_array().unwrap().len(), 3);
+}
+
+async fn legacy_creation_fixture() -> (RunDatabase, DreamStore) {
+    let (db, store) = action_database().await;
+    let db = change_fixture(
+        db,
+        r#"UPDATE memory_dream_runs SET status = 'completed'
+            WHERE id = 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404';
+           INSERT INTO memory_dream_snapshots (run_id,memory_id,action,after_data,applied)
+           SELECT 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404', id, 'keep', to_jsonb(m), true
+             FROM memories AS m WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264401';"#,
+    )
+    .await;
+    (db, store)
+}
+
+#[tokio::test]
+async fn revert_deletes_unchanged_legacy_created_memory() {
+    let (db, store) = legacy_creation_fixture().await;
+    let id = planned(1, DreamAction::Keep).memory_id;
+    let result = store.revert_run(PORTED_RUN, applied_at()).await.unwrap();
+    assert_eq!(result["deleted_created_memories"], 1);
+    assert_eq!(result["conflicts"], json!([]));
+    let evidence = action_evidence(db).await;
+    assert_eq!(evidence["memory"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        evidence["memory"][0]["id"],
+        json!(planned(2, DreamAction::Keep).memory_id)
+    );
+    assert_eq!(evidence["ledger"], json!([[id, true]]));
+    assert_eq!(evidence["crossrefs"], json!([]));
+}
+
+#[tokio::test]
+async fn revert_preserves_legacy_created_memory_with_newer_edit() {
+    let (db, store) = legacy_creation_fixture().await;
+    let db = change_fixture(db,
+        "UPDATE memories SET rationale = 'new attribution' WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264401';",
+    ).await;
+    let result = store.revert_run(PORTED_RUN, applied_at()).await.unwrap();
+    assert_eq!(result["deleted_created_memories"], 0);
+    assert_eq!(
+        result["conflicts"][0]["memory_id"],
+        json!(planned(1, DreamAction::Keep).memory_id)
+    );
+    let evidence = action_evidence(db).await;
+    assert_eq!(evidence["memory"][0]["rationale"], "new attribution");
+    assert_eq!(evidence["ledger"], json!([]));
+    assert_eq!(evidence["crossrefs"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn revert_refuses_active_and_resumable_runs() {
+    let (db, store) = action_database().await;
+    let active = store.revert_run(PORTED_RUN, applied_at()).await.unwrap();
+    assert_eq!(active["success"], false);
+    assert_eq!(active["status"], "running");
+    let db = change_fixture(db,
+        r#"UPDATE memory_dream_runs SET status = 'interrupted', options = '{"_restart_resume_pending":true}'
+            WHERE id = 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404';"#,
+    ).await;
+    let resumable = store.revert_run(PORTED_RUN, applied_at()).await.unwrap();
+    assert_eq!(resumable["success"], false);
+    assert_eq!(resumable["status"], "interrupted");
+    assert_eq!(resumable["error"], active["error"]);
+    let run = store.get(PORTED_RUN).await.unwrap().unwrap();
+    assert_eq!(run.status, "interrupted");
+    assert_eq!(run.options["_restart_resume_pending"], true);
+    let db = change_fixture(db,
+        "UPDATE memory_dream_runs SET options = '{}' WHERE id = 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404';",
+    ).await;
+    let reverted = store.revert_run(PORTED_RUN, applied_at()).await.unwrap();
+    assert_eq!(reverted["success"], true);
+    assert_eq!(
+        store.get(PORTED_RUN).await.unwrap().unwrap().status,
+        "reverted"
+    );
+    let evidence = action_evidence(db).await;
+    assert_eq!(evidence["snapshots"], json!([]));
+    assert_eq!(evidence["ledger"], json!([]));
+}
+
+#[tokio::test]
+async fn completed_and_reverted_runs_cannot_accept_pending_actions() {
+    let (db, store) = action_database().await;
+    let db = change_fixture(db,
+        "UPDATE memory_dream_runs SET status = 'started' WHERE id = 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404';",
+    ).await;
+    let result = store
+        .apply_plan(PORTED_RUN, &[planned(1, DreamAction::Keep)], applied_at())
+        .await
+        .unwrap();
+    assert!(
+        result[0].is_some(),
+        "a started run accepts selected actions"
+    );
+    let db = change_fixture(db,
+        "UPDATE memory_dream_runs SET status = 'completed' WHERE id = 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404';",
+    ).await;
+    let pending = [planned(2, DreamAction::Review)];
+    let (reverted, applied) = tokio::join!(
+        store.revert_run(PORTED_RUN, applied_at()),
+        store.apply_plan(PORTED_RUN, &pending, applied_at()),
+    );
+    assert_eq!(reverted.unwrap()["restored"], 1);
+    assert!(matches!(applied, Err(DreamApplyError::InactiveRun(id)) if id == PORTED_RUN));
+    let retry = store.apply_plan(PORTED_RUN, &pending, applied_at()).await;
+    assert!(matches!(retry, Err(DreamApplyError::InactiveRun(id)) if id == PORTED_RUN));
+    let decisions = store.decision_page(PORTED_RUN, 0, 5).await.unwrap();
+    assert_eq!(decisions["decisions"][1]["status"], "pending");
+    let evidence = action_evidence(db).await;
+    assert_eq!(evidence["snapshots"].as_array().unwrap().len(), 1);
+    assert!(evidence["memory"][1]["deleted_at"].is_null());
+    assert_eq!(
+        evidence["ledger"],
+        json!([[planned(1, DreamAction::Keep).memory_id, false]])
+    );
+}
+
+#[tokio::test]
+async fn purge_matches_python() {
+    let (db, store) = action_database().await;
+    let db = change_fixture(
+        db,
+        r#"UPDATE memories SET deleted_at = '2024-12-31 00:00:00+00', dream_action = 'review'
+            WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264401';
+           UPDATE memories SET deleted_at = '2025-01-01 00:00:00+00', dream_action = 'review'
+            WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264402';
+           UPDATE memories SET deleted_at = '2024-12-31 00:00:00+00', dream_action = 'delete'
+            WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264403';
+           UPDATE memories SET deleted_at = '2025-01-01 12:00:00+00', dream_action = 'delete'
+            WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264404';"#,
+    )
+    .await;
+    let reviewed = planned(1, DreamAction::Keep).memory_id;
+    let deleted = planned(3, DreamAction::Keep).memory_id;
+    let result = store
+        .purge_dream_hidden(DreamHiddenAction::Review, 1, applied_at())
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        vec![reviewed],
+        "purge review only beyond the cutoff"
+    );
+    let result = store
+        .purge_dream_hidden(DreamHiddenAction::Delete, 1, applied_at())
+        .await
+        .unwrap();
+    assert_eq!(result, vec![deleted]);
+    let evidence = action_evidence(db).await;
+    let survivors: Vec<_> = evidence["memory"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["id"])
+        .collect();
+    assert_eq!(
+        survivors,
+        [2, 4, 5]
+            .map(|n| json!(planned(n, DreamAction::Keep).memory_id))
+            .iter()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(evidence["crossrefs"], json!([]));
+    assert_eq!(
+        evidence["ledger"],
+        json!([[reviewed, true], [deleted, true]])
+    );
+}
+
+#[tokio::test]
+async fn purge_rolls_back_rows_and_crossrefs_on_ledger_failure() {
+    let (db, store) = action_database().await;
+    let db = change_fixture(db,
+        r#"UPDATE memories SET deleted_at = '2024-12-31 00:00:00+00', dream_action = 'delete'
+            WHERE id IN ('79a27cc0-c08e-4bb0-b928-eb8434264401','79a27cc0-c08e-4bb0-b928-eb8434264402');
+           CREATE FUNCTION refuse_purge_tombstone() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN RAISE check_violation; END $$;
+           CREATE TRIGGER refuse_purge_tombstone BEFORE INSERT ON embedding_projection_changes
+           FOR EACH ROW WHEN (NEW.source_id = '79a27cc0-c08e-4bb0-b928-eb8434264402')
+           EXECUTE FUNCTION refuse_purge_tombstone();"#,
+    ).await;
+    let result = store
+        .purge_dream_hidden(DreamHiddenAction::Delete, 1, applied_at())
+        .await;
+    assert!(
+        result.is_err(),
+        "ledger failure must refuse purge: {result:?}"
+    );
+    let evidence = action_evidence(db).await;
+    let rows = evidence["memory"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["dream_action"], "delete");
+    assert_eq!(rows[1]["dream_action"], "delete");
+    assert_eq!(evidence["crossrefs"].as_array().unwrap().len(), 1);
+    assert_eq!(evidence["ledger"], json!([]));
 }
