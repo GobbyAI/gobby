@@ -372,14 +372,14 @@ async fn toggle(
         }
         StatusCode::NOT_FOUND => Err(not_found(name)),
         status => {
-            let reason = match reply.into_json() {
-                Err(error) => error.message,
-                Ok(body) => body.to_string(),
-            };
-            Err(CommandError {
-                code: 1,
-                message: format!("Error toggling rule: HTTP {}: {reason}", status.as_u16()),
-            })
+            let mut message = format!("Error toggling rule: HTTP {}", status.as_u16());
+            if let Some(body) = &reply.body {
+                let reason = filled(&body["detail"])
+                    .or_else(|| filled(&body["error"]))
+                    .unwrap_or_else(|| body.to_string());
+                message.push_str(&format!(": {reason}"));
+            }
+            Err(CommandError { code: 1, message })
         }
     }
 }
