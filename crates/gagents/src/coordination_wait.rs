@@ -1,5 +1,7 @@
 //! Dormant storage boundary for cross-session coordination waits.
 
+pub mod worker;
+
 use std::fmt;
 
 use chrono::{DateTime, Utc};
