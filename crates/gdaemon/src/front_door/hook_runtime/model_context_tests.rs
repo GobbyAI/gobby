@@ -144,6 +144,7 @@ fn model_context_capability_reaches_the_shared_driver() -> Result<()> {
         driver: driver.clone(),
         tool_classes: Default::default(),
         pending: Arc::new(NoPending),
+        provider_contexts: Arc::default(),
         activation: Arc::new(UnboundActivation),
         pool,
         hub,

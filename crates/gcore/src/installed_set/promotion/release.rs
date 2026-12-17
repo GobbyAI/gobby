@@ -198,7 +198,7 @@ fn require_managed_binary(name: &str) -> io::Result<()> {
     }
 }
 
-fn open_regular(path: &Path) -> io::Result<File> {
+pub(super) fn open_regular(path: &Path) -> io::Result<File> {
     if !path.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -230,7 +230,7 @@ fn read_legacy_stamp(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-fn file_digest(path: &Path) -> io::Result<String> {
+pub(super) fn file_digest(path: &Path) -> io::Result<String> {
     let mut file = open_regular(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0; 8192];

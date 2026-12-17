@@ -2,7 +2,8 @@
 //!
 //! The task and a new parent are locked, checked against the caller's mutation policy and
 //! written in one transaction ([`update::update_checked_with_close`]); the parent an open task
-//! leaves is evaluated after commit. Labels are refused until the labels pair. Declared targets
+//! leaves is evaluated after commit. Labels pass the caller's claim authority and the label
+//! rules there too ([`crate::write::labels`]). Declared targets
 //! are judged in the session's checkout (`_crud.py:597-609`), resolved and probed inside the
 //! transaction after the parent checks: a refusal writes nothing, and the targets the checkout
 //! lacks are answered as `targets_not_found`.
@@ -15,11 +16,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::descriptors::{UPDATE_TASK_BRIEF, UPDATE_TASK_DESCRIPTION, UPDATE_TASK_SCHEMA};
+use super::labels::refusal_answer;
 use super::{Arguments, pool_failure, raised, recorded, scope, tool, write_failure};
 use crate::closure::ClosureEvaluator;
 use crate::targets::{TargetCheck, declared_targets};
 use crate::write::WriteError;
 use crate::write::crud::WriteWithCloseError;
+use crate::write::labels::LabelRefusal;
 use crate::write::update::{self, TaskPatch, UpdateCheck, Updated};
 
 recorded!(UpdateTask, UPDATE_TASK_SCHEMA);
@@ -47,8 +50,8 @@ pub(super) fn tools(
 /// agent caller's own. A call with no session id from no caller, an API key or an unconfined
 /// browser runs no policy, as Python's sessionless call does. A session id the caller does not
 /// verify, or a daemon-owned caller, is refused.
-fn caller(context: &ToolContext) -> Result<Option<Uuid>, ToolError> {
-    const UNVERIFIED: &str = "update_task requires the verified session and project";
+pub(super) fn caller(context: &ToolContext, tool: &str) -> Result<Option<Uuid>, ToolError> {
+    let unverified = || raised(format!("{tool} requires the verified session and project"));
     match &context.caller {
         Some(
             ToolCaller::Session {
@@ -65,7 +68,7 @@ fn caller(context: &ToolContext) -> Result<Option<Uuid>, ToolError> {
             if context.session_id.as_deref() != Some(session_id.as_str())
                 || context.project_id.as_deref() != Some(project_id.as_str())
             {
-                return Err(raised(UNVERIFIED));
+                return Err(unverified());
             }
             Uuid::parse_str(session_id).map(Some).map_err(raised)
         }
@@ -74,8 +77,17 @@ fn caller(context: &ToolContext) -> Result<Option<Uuid>, ToolError> {
         {
             Ok(None)
         }
-        _ => Err(raised(UNVERIFIED)),
+        _ => Err(unverified()),
     }
+}
+
+/// The project of the call [`caller`] verified, in which the claim authority judges the
+/// caller's claim grant (`is_operator_coordinator`), as the annotation tools pass it.
+pub(super) fn caller_project(context: &ToolContext) -> Result<Option<Uuid>, ToolError> {
+    scope::context_project(context)
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(raised)
 }
 
 fn text(arguments: &Arguments<UpdateTask>, key: &str) -> Option<String> {
@@ -95,9 +107,6 @@ async fn update_task(
     context: ToolContext,
     arguments: Arguments<UpdateTask>,
 ) -> Result<Value, ToolError> {
-    if arguments.value("labels").is_some() {
-        return Ok(json!({"error": "update_task cannot change labels yet."}));
-    }
     let reference = arguments
         .str("task_id")
         .ok_or_else(|| raised("task_id is required"))?;
@@ -124,7 +133,9 @@ async fn update_task(
         };
         (task, parent)
     };
-    check.session = caller(&context)?;
+    check.session = caller(&context, "update_task")?;
+    check.label_tool = Some(current_machine);
+    check.caller_project = caller_project(&context)?;
     let patch = TaskPatch {
         title: text(&arguments, "title"),
         description: text(&arguments, "description").map(Some),
@@ -140,6 +151,7 @@ async fn update_task(
         additional_skills: texts(&arguments, "additional_skills"),
         escalation_reason: text(&arguments, "escalation_reason"),
         affected_files: texts(&arguments, "affected_files"),
+        labels: texts(&arguments, "labels"),
     };
     let declared = declared_targets(
         patch.description.as_ref().and_then(Option::as_deref),
@@ -158,6 +170,13 @@ async fn update_task(
             targets_not_found, ..
         }) => Ok(json!({"targets_not_found": targets_not_found})),
         Err(WriteWithCloseError::Write(WriteError::Checkout(refusal))) => Ok(refusal.answer()),
+        // Storage's removal refusal is the tool's caught `ValueError` (`_crud.py:610-613`).
+        Err(WriteWithCloseError::Write(WriteError::Label(LabelRefusal::Unresolved(message)))) => {
+            Err(raised(message))
+        }
+        Err(WriteWithCloseError::Write(WriteError::Label(refusal))) => {
+            Ok(refusal_answer("update_task labels", &refusal))
+        }
         Err(WriteWithCloseError::Write(WriteError::NotFound(_))) => {
             Ok(json!({"error": format!("Task {reference} not found")}))
         }

@@ -76,17 +76,16 @@ pub struct HookDispatchComposition<'a> {
     pub webhooks: &'a dyn Webhooks,
 }
 
-#[cfg(test)]
-struct DormantHookOwners<'a> {
-    processor: &'a Processor,
-    activity_pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
-    native_bindings: &'a crate::front_door::hook_runtime::observer_host::ComposedObserverReads,
-    activation: &'a dyn SessionActivation,
+/// Owner dependencies for explicit opt-in to the dormant dispatcher.
+pub struct DormantHookOwners<'a> {
+    pub processor: &'a Processor,
+    pub activity_pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
+    pub native_bindings: &'a crate::front_door::hook_runtime::observer_host::ComposedObserverReads,
+    pub activation: &'a dyn SessionActivation,
 }
 
 impl HookDispatchComposition<'_> {
-    #[cfg(test)]
-    fn dispatch_with_owners<'a>(
+    pub fn dispatch_with_owners<'a>(
         &'a self,
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
@@ -126,13 +125,7 @@ impl HookDispatchComposition<'_> {
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        self.dispatch_inner(
-            manager,
-            delivery,
-            None,
-            #[cfg(test)]
-            None,
-        )
+        self.dispatch_inner(manager, delivery, None, None)
     }
 
     fn dispatch_inner<'a>(
@@ -140,7 +133,7 @@ impl HookDispatchComposition<'_> {
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
         activation: Option<&'a dyn SessionActivation>,
-        #[cfg(test)] owners: Option<DormantHookOwners<'a>>,
+        owners: Option<DormantHookOwners<'a>>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
         let before_tool = delivery.event.event_type == HookEventType::BeforeTool;
         let deadline = delivery.deadline;
@@ -160,7 +153,6 @@ impl HookDispatchComposition<'_> {
                 self.remaining_preparation,
             )
             .with_receipt_inbox(self.receipt_inbox);
-            #[cfg(test)]
             let owner = match owners {
                 Some(owners) => owner
                     .with_processor(owners.processor)

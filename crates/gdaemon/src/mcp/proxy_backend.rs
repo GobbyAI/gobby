@@ -130,7 +130,12 @@ impl ProxyBackend {
 
     /// Sends `request`, built for `call`, to the endpoint once.
     async fn send(&self, call: ProxyCall<'_>, request: CallReq) -> Result<Proxied, CompatError> {
-        let mut reply = self.client.call(call.inbound, request).await?;
+        let mut reply = super::request_budget::observe(
+            call.context.request_budget.as_deref(),
+            super::request_budget::DispatchPhase::ProxyResponse,
+            self.client.call(call.inbound, request),
+        )
+        .await?;
         let body = std::mem::take(&mut reply.reply);
         read_reply(&call, body, reply)
     }

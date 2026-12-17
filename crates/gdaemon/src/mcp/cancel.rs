@@ -671,7 +671,7 @@ impl CallEntry {
                 let intent = intent.map(str::to_owned);
                 let (server, tool) = (canonical.server.clone(), canonical.tool.clone());
                 if let Some(budget) = &context.request_budget {
-                    budget.dispatched();
+                    budget.dispatched(&server, &tool);
                 }
                 let work = async move {
                     let _running = running;
@@ -733,7 +733,7 @@ impl CallEntry {
                     bound,
                 };
                 if let Some(budget) = &context.request_budget {
-                    budget.dispatched();
+                    budget.dispatched(&leg.call.server, &leg.call.tool);
                 }
                 RestAnswer::plain(self.native(context, leg, running).await)
             }
@@ -763,15 +763,20 @@ impl CallEntry {
                 dispatch_authority: leg.bound.as_ref().map(|bound| bound.authority().clone()),
                 ..ToolContext::default()
             };
-            let invoked = intercept::invoke(
+            let (invoked, _) = intercept::invoke_with_result_shape(
                 tools.registry(),
                 &leg.call.server,
                 &leg.call.tool,
                 tool_context,
                 Value::Object(leg.call.arguments.clone()),
-                metrics_pool.as_deref(),
-            );
-            let result = match invoked.await {
+                super::request_budget::NativeCallMetrics {
+                    pool: metrics_pool.as_deref(),
+                    budget: context.request_budget.as_deref(),
+                },
+                false,
+            )
+            .await;
+            let result = match invoked {
                 Invoked::Dispatched(result) => {
                     let finish = Finish {
                         served: leg.served,

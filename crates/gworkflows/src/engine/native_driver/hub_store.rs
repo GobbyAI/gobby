@@ -528,15 +528,31 @@ impl DriverStore for HubDriverStore<'_> {
 pub struct OwnedHubDriverStore {
     pool: Arc<Pool>,
     machine_id: Uuid,
+    task_commit_presence_bound: bool,
 }
 
 impl OwnedHubDriverStore {
     pub fn new(pool: Arc<Pool>, machine_id: Uuid) -> Self {
-        Self { pool, machine_id }
+        Self {
+            pool,
+            machine_id,
+            task_commit_presence_bound: false,
+        }
+    }
+
+    /// Enable the admitted project's target task commit read.
+    pub fn with_task_commit_presence(mut self) -> Self {
+        self.task_commit_presence_bound = true;
+        self
     }
 
     fn store(&self) -> HubDriverStore<'_> {
-        HubDriverStore::new(&self.pool).with_machine_id(self.machine_id)
+        let store = HubDriverStore::new(&self.pool).with_machine_id(self.machine_id);
+        if self.task_commit_presence_bound {
+            store.with_task_commit_presence()
+        } else {
+            store
+        }
     }
 }
 
