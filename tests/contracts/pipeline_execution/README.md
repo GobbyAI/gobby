@@ -38,3 +38,19 @@ GOBBY_TEST_PROTECT=1 uv run --no-sync pytest \
 
 Use the same scratch recording procedure above with
 `GOBBY_PIPELINE_RUNTIME_CORPUS` as the output and replay path.
+
+## Completion waits
+
+`wait.json` records the executor's return or exception, persisted execution and
+step state, and completion registry state for three full runs. The cases cover
+a zero timeout with a stored result, an `error` status without an `error` key,
+and an unregistered synthetic ID that is not a UUID.
+
+Replay with the protected test hub configured:
+
+```sh
+GOBBY_TEST_PROTECT=1 uv run --no-sync pytest \
+  tests/contracts/test_pipeline_execution_wait.py -q
+```
+
+Use `GOBBY_PIPELINE_WAIT_CORPUS` to select the scratch recording or replay path.

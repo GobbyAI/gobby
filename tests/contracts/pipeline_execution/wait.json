@@ -1,0 +1,95 @@
+{
+  "error_status_without_error": {
+    "completion_id": "44890000-0000-4000-8000-000000000002",
+    "execution": {
+      "outputs": {
+        "status": "error"
+      },
+      "status": "completed"
+    },
+    "outcome": {
+      "status": "completed"
+    },
+    "registry_after": {
+      "registered": true,
+      "result": {
+        "status": "error"
+      }
+    },
+    "registry_before": {
+      "registered": true,
+      "result": {
+        "status": "error"
+      }
+    },
+    "step": {
+      "error": null,
+      "output": {
+        "status": "error"
+      },
+      "status": "completed",
+      "step_id": "receive"
+    },
+    "timeout": 1
+  },
+  "python_sha": "0a39a67d494e0e6bda4eabb9bf7660e5e605cd97",
+  "unregistered_non_uuid": {
+    "completion_id": "synthetic-non-uuid",
+    "execution": {
+      "outputs": {
+        "error": "\"Completion event 'synthetic-non-uuid' not registered\""
+      },
+      "status": "failed"
+    },
+    "outcome": {
+      "message": "\"Completion event 'synthetic-non-uuid' not registered\"",
+      "type": "KeyError"
+    },
+    "registry_after": {
+      "registered": false,
+      "result": null
+    },
+    "registry_before": {
+      "registered": false,
+      "result": null
+    },
+    "step": {
+      "error": "\"Completion event 'synthetic-non-uuid' not registered\"",
+      "output": null,
+      "status": "failed",
+      "step_id": "receive"
+    },
+    "timeout": 1
+  },
+  "version": 1,
+  "zero_timeout_with_result": {
+    "completion_id": "44890000-0000-4000-8000-000000000002",
+    "execution": {
+      "outputs": {
+        "error": ""
+      },
+      "status": "failed"
+    },
+    "outcome": {
+      "message": "",
+      "type": "TimeoutError"
+    },
+    "registry_after": {
+      "registered": false,
+      "result": null
+    },
+    "registry_before": {
+      "registered": true,
+      "result": {
+        "status": "completed"
+      }
+    },
+    "step": {
+      "error": "",
+      "output": null,
+      "status": "failed",
+      "step_id": "receive"
+    },
+    "timeout": 0
+  }
+}
