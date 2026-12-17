@@ -441,3 +441,15 @@ fn unavailable() -> WorkspaceUnavailable {
         reason: "The agent workspace is unavailable".into(),
     }
 }
+
+impl AgentWorkspaceBinding {
+    /// Bind the admitted fresh seat and return its launch-time workspace grants.
+    pub async fn bind_spawn(
+        &self,
+        _tx: &Transaction<'_>,
+        _request: &gobby_agents::workspaces::spawn_grants::SpawnWorkspaceRequest<'_>,
+    ) -> Result<gobby_agents::workspaces::spawn_grants::SpawnWorkspaceGrants, WorkspaceUnavailable>
+    {
+        Err(unavailable())
+    }
+}
