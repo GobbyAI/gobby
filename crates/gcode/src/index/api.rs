@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use postgres::GenericClient;
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +16,7 @@ pub use crate::index::indexer::{
 
 use super::checkout_fence;
 use super::import_resolution::UNPARSED_IMPORT_PREFIX;
+use super::indexer::IndexTimings;
 use crate::db::{id_param, id_params, opt_id_param};
 use crate::graph::code_graph::WrittenEdgeKinds;
 use crate::models::{
@@ -34,6 +37,9 @@ pub struct GraphSyncedFile {
 }
 
 const SYMBOL_UPSERT_BATCH_SIZE: usize = 500;
+// Limit the text carried by each statement, particularly for content chunks,
+// while fixed typed arrays keep the number of bind parameters constant.
+const FILE_FACT_INSERT_BATCH_SIZE: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexWriteMode {
@@ -358,30 +364,86 @@ pub fn upsert_content_chunks(
     conn: &mut impl GenericClient,
     chunks: &[ContentChunk],
 ) -> anyhow::Result<usize> {
-    for chunk in chunks {
-        conn.execute(
-            "INSERT INTO code_content_chunks (
-                id, project_id, file_path, content_hash, chunk_index,
-                line_start, line_end, content, language, created_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
-            ON CONFLICT(id) DO UPDATE SET
-                content=excluded.content,
-                line_start=excluded.line_start,
-                line_end=excluded.line_end",
-            &[
-                &id_param(&chunk.id)?,
-                &id_param(&chunk.project_id)?,
-                &chunk.file_path,
-                &chunk.content_hash,
-                &to_i32(chunk.chunk_index),
-                &to_i32(chunk.line_start),
-                &to_i32(chunk.line_end),
-                &chunk.content,
-                &chunk.language,
-            ],
-        )?;
+    for batch in chunks.chunks(FILE_FACT_INSERT_BATCH_SIZE) {
+        let ids: Vec<_> = batch
+            .iter()
+            .map(|chunk| id_param(&chunk.id))
+            .collect::<anyhow::Result<_>>()?;
+        let mut seen = HashSet::with_capacity(ids.len());
+        let mut start = 0;
+        for (index, &id) in ids.iter().enumerate() {
+            // PostgreSQL cannot update one row twice in the same INSERT.
+            // Split before a repeat so the first insert and later updates
+            // still happen in the same order as the input.
+            if !seen.insert(id) {
+                insert_content_chunk_batch(conn, &ids[start..index], &batch[start..index])?;
+                start = index;
+                seen.clear();
+                seen.insert(id);
+            }
+        }
+        insert_content_chunk_batch(conn, &ids[start..], &batch[start..])?;
     }
     Ok(chunks.len())
+}
+
+fn insert_content_chunk_batch(
+    conn: &mut impl GenericClient,
+    ids: &[uuid::Uuid],
+    chunks: &[ContentChunk],
+) -> anyhow::Result<()> {
+    let project_ids: Vec<_> = chunks
+        .iter()
+        .map(|chunk| id_param(&chunk.project_id))
+        .collect::<anyhow::Result<_>>()?;
+    let file_paths: Vec<_> = chunks
+        .iter()
+        .map(|chunk| chunk.file_path.as_str())
+        .collect();
+    let content_hashes: Vec<_> = chunks
+        .iter()
+        .map(|chunk| chunk.content_hash.as_str())
+        .collect();
+    let chunk_indices: Vec<_> = chunks
+        .iter()
+        .map(|chunk| to_i32(chunk.chunk_index))
+        .collect();
+    let line_starts: Vec<_> = chunks
+        .iter()
+        .map(|chunk| to_i32(chunk.line_start))
+        .collect();
+    let line_ends: Vec<_> = chunks.iter().map(|chunk| to_i32(chunk.line_end)).collect();
+    let contents: Vec<_> = chunks.iter().map(|chunk| chunk.content.as_str()).collect();
+    let languages: Vec<_> = chunks.iter().map(|chunk| chunk.language.as_str()).collect();
+    conn.execute(
+        "INSERT INTO code_content_chunks (
+             id, project_id, file_path, content_hash, chunk_index,
+             line_start, line_end, content, language, created_at
+         )
+         SELECT id, project_id, file_path, content_hash, chunk_index,
+                line_start, line_end, content, language, NOW()
+         FROM unnest(
+             $1::uuid[], $2::uuid[], $3::text[], $4::text[], $5::int4[],
+             $6::int4[], $7::int4[], $8::text[], $9::text[]
+         ) AS chunk(id, project_id, file_path, content_hash, chunk_index,
+                    line_start, line_end, content, language)
+         ON CONFLICT (id) DO UPDATE SET
+             content = excluded.content,
+             line_start = excluded.line_start,
+             line_end = excluded.line_end",
+        &[
+            &ids,
+            &project_ids,
+            &file_paths,
+            &content_hashes,
+            &chunk_indices,
+            &line_starts,
+            &line_ends,
+            &contents,
+            &languages,
+        ],
+    )?;
+    Ok(())
 }
 
 pub fn upsert_project_stats(
@@ -632,12 +694,21 @@ pub fn upsert_imports(
         &[&project_id, &file_path, &content_hash],
     )?;
     let mut rows_affected = 0usize;
-    for imp in imports {
+    for batch in imports.chunks(FILE_FACT_INSERT_BATCH_SIZE) {
+        let file_paths: Vec<_> = batch
+            .iter()
+            .map(|import| import.file_path.as_str())
+            .collect();
+        let modules: Vec<_> = batch
+            .iter()
+            .map(|import| import.module_name.as_str())
+            .collect();
         rows_affected += conn.execute(
             "INSERT INTO code_imports (project_id, source_file, content_hash, target_module)
-             VALUES ($1, $2, $3, $4)
+             SELECT $1, source_file, $2, target_module
+             FROM unnest($3::text[], $4::text[]) AS incoming(source_file, target_module)
              ON CONFLICT (project_id, source_file, content_hash, target_module) DO NOTHING",
-            &[&project_id, &imp.file_path, &content_hash, &imp.module_name],
+            &[&project_id, &content_hash, &file_paths, &modules],
         )? as usize;
     }
     Ok(rows_affected)
@@ -770,17 +841,20 @@ pub fn promote_local_import_calls(
         "local-import promotion needs one resolved call per pending row"
     );
     let project_uuid = id_param(project_id)?;
+    let mut timings = IndexTimings::counted("local_import_calls.promotion");
     for (pending, replacements) in originals
         .chunks(LOCAL_IMPORT_PROMOTION_BATCH_SIZE)
         .zip(resolved.chunks(LOCAL_IMPORT_PROMOTION_BATCH_SIZE))
     {
         delete_pending_local_import_calls(conn, &project_uuid, pending)?;
+        timings.statement_completed();
         let rows = pending
             .iter()
             .zip(replacements)
             .map(|(original, replacement)| (original.content_hash.as_str(), replacement))
             .collect::<Vec<_>>();
         calls::insert_call_batch(conn, &project_uuid, &rows)?;
+        timings.statement_completed();
     }
     Ok(())
 }

@@ -8,6 +8,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::Response;
 use gobby_core::family::FamilyContext;
+use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -129,14 +130,54 @@ const SLOW: Duration = Duration::from_secs(5);
 struct Phases {
     context_done: Option<Instant>,
     dispatched: Option<Instant>,
+    operation: Option<OperationTiming>,
+    dispatched_names: Option<(String, String)>,
     result_known: Option<Instant>,
     reply: Option<Value>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DispatchPhase {
+    NativeHandler,
+    ProxyResponse,
+}
+
+struct OperationTiming {
+    phase: DispatchPhase,
+    started: Instant,
+    finished: Option<Instant>,
+}
+
+pub(super) struct NativeCallMetrics<'a> {
+    pub pool: Option<&'a Pool>,
+    pub budget: Option<&'a RequestBudget>,
+}
+
+impl<'a> From<Option<&'a Pool>> for NativeCallMetrics<'a> {
+    fn from(pool: Option<&'a Pool>) -> Self {
+        Self { pool, budget: None }
+    }
+}
+
+pub(super) async fn observe<T>(
+    budget: Option<&RequestBudget>,
+    phase: DispatchPhase,
+    future: impl Future<Output = T>,
+) -> T {
+    let Some(budget) = budget else {
+        return future.await;
+    };
+    budget.operation_started(phase);
+    let result = future.await;
+    budget.operation_finished();
+    result
 }
 
 pub(super) struct RequestBudget {
     call_id: Uuid,
     start: Instant,
     deadline: Option<Instant>,
+    requested_names: (String, String),
     phases: Mutex<Phases>,
 }
 
@@ -158,11 +199,18 @@ enum Deadline {
 }
 
 impl RequestBudget {
-    pub(super) fn new(call_id: &str, start: Instant, ordinary: bool) -> Option<Self> {
+    pub(super) fn new(
+        call_id: &str,
+        start: Instant,
+        ordinary: bool,
+        server: &str,
+        tool: &str,
+    ) -> Option<Self> {
         Some(Self {
             call_id: Uuid::parse_str(call_id).ok()?,
             start,
             deadline: ordinary.then_some(start + REPLY_BUDGET),
+            requested_names: (log_name(server).to_owned(), log_name(tool).to_owned()),
             phases: Mutex::new(Phases::default()),
         })
     }
@@ -184,11 +232,29 @@ impl RequestBudget {
             .context_done = Some(Instant::now());
     }
 
-    pub(super) fn dispatched(&self) {
-        self.phases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .dispatched = Some(Instant::now());
+    pub(super) fn dispatched(&self, server: &str, tool: &str) {
+        let names = (log_name(server), log_name(tool));
+        let mut phases = self.phases.lock().unwrap_or_else(|e| e.into_inner());
+        phases.dispatched = Some(Instant::now());
+        if names.0 != self.requested_names.0 || names.1 != self.requested_names.1 {
+            phases.dispatched_names = Some((names.0.to_owned(), names.1.to_owned()));
+        }
+    }
+
+    fn operation_started(&self, phase: DispatchPhase) {
+        let mut phases = self.phases.lock().unwrap_or_else(|e| e.into_inner());
+        phases.operation = Some(OperationTiming {
+            phase,
+            started: Instant::now(),
+            finished: None,
+        });
+    }
+
+    fn operation_finished(&self) {
+        let mut phases = self.phases.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(operation) = &mut phases.operation {
+            operation.finished = Some(Instant::now());
+        }
     }
 
     pub(super) fn result_known(&self) {
@@ -268,10 +334,53 @@ impl RequestBudget {
         let dispatch_ms = phases
             .dispatched
             .map(|start| ms(start, phases.result_known.unwrap_or(now)));
+        // Queue time includes submission setup up to the first handler or exchange poll.
+        let dispatch_queue_ms = phases.dispatched.map(|start| {
+            let end = phases
+                .operation
+                .as_ref()
+                .map(|operation| operation.started)
+                .or(phases.result_known)
+                .unwrap_or(now);
+            ms(start, end.min(now))
+        });
+        let operation_ms = |phase| {
+            phases
+                .operation
+                .as_ref()
+                .filter(|operation| operation.phase == phase)
+                .map(|operation| {
+                    ms(
+                        operation.started,
+                        operation.finished.unwrap_or(now).min(now),
+                    )
+                })
+        };
+        let native_handler_ms = operation_ms(DispatchPhase::NativeHandler);
+        let proxy_response_ms = operation_ms(DispatchPhase::ProxyResponse);
         let completion_ms = phases.result_known.map(|start| ms(start, now));
+        let (server, tool) = phases
+            .dispatched_names
+            .as_ref()
+            .unwrap_or(&self.requested_names);
         tracing::info!(target: "gobby.mcp", call_id = %self.call_id, outcome, deadline,
+            server_name = %server, tool_name = %tool,
             elapsed_ms = elapsed.as_secs_f64() * 1000.0,
-            context_ms, ?before_ms, ?dispatch_ms, ?completion_ms, "MCP request timing");
+            context_ms, ?before_ms, ?dispatch_ms, ?dispatch_queue_ms,
+            ?native_handler_ms, ?proxy_response_ms, ?completion_ms, "MCP request timing");
+    }
+}
+
+fn log_name(name: &str) -> &str {
+    if !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        name
+    } else {
+        "<unavailable>"
     }
 }
 

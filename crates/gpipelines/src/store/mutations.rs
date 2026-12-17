@@ -29,6 +29,7 @@ enum UpdateOrigin {
     Store,
     Sync,
     Http,
+    Mcp,
 }
 
 impl PipelineStore {
@@ -58,6 +59,14 @@ impl PipelineStore {
         self.write_update(id, patch, UpdateOrigin::Http).await
     }
 
+    pub(crate) async fn update_from_mcp(
+        &self,
+        id: Uuid,
+        patch: DefinitionPatch,
+    ) -> Result<PipelineDefinitionRow, DomainError> {
+        self.write_update(id, patch, UpdateOrigin::Mcp).await
+    }
+
     async fn write_update(
         &self,
         id: Uuid,
@@ -76,13 +85,18 @@ impl PipelineStore {
                     if let Some(tags) = tags {
                         tags.retain(|tag| tag != Self::OWNERSHIP_TAG);
                     }
-                    if current
-                        .tags
-                        .as_ref()
-                        .is_some_and(|tags| tags.iter().any(|tag| tag == Self::OWNERSHIP_TAG))
-                    {
+                    if is_bundled(&current) {
                         tags.get_or_insert_with(Vec::new)
                             .insert(0, Self::OWNERSHIP_TAG.into());
+                    }
+                }
+                if origin == UpdateOrigin::Mcp
+                    && let Some(tags) = &mut patch.tags
+                    && is_bundled(&current)
+                {
+                    let tags = tags.get_or_insert_with(Vec::new);
+                    if !tags.iter().any(|tag| tag == Self::OWNERSHIP_TAG) {
+                        tags.push(Self::OWNERSHIP_TAG.into());
                     }
                 }
                 let name = patch.name.as_deref().unwrap_or(&current.name);
@@ -170,8 +184,32 @@ impl PipelineStore {
     }
 
     pub async fn delete(&self, id: Uuid) -> Result<bool, DomainError> {
+        self.write_delete(id, false).await
+    }
+
+    pub(crate) async fn delete_from_mcp(&self, id: Uuid, force: bool) -> Result<bool, DomainError> {
+        self.write_delete(id, !force).await
+    }
+
+    async fn write_delete(&self, id: Uuid, protect_bundled: bool) -> Result<bool, DomainError> {
         self.pool
             .transaction(None, async |txn| {
+                if protect_bundled {
+                    let current = match lock_definition(txn, id, false).await {
+                        Ok(row) => row,
+                        Err(error) if error.0.class() == DomainErrorClass::Missing => return Ok(false),
+                        Err(error) => return Err(error),
+                    };
+                    if is_bundled(&current) {
+                        return Err(WriteError(DomainError::new(
+                            DomainErrorClass::Forbidden,
+                            format!(
+                                "Definition '{}' is bundled and will be re-created on restart. Use force=True to delete anyway.",
+                                current.name
+                            ),
+                        )));
+                    }
+                }
                 let count = txn
                     .execute(
                         "UPDATE pipeline_definitions
@@ -265,6 +303,12 @@ impl PipelineStore {
         })
         .await
     }
+}
+
+fn is_bundled(row: &PipelineDefinitionRow) -> bool {
+    row.tags
+        .as_ref()
+        .is_some_and(|tags| tags.iter().any(|tag| tag == PipelineStore::OWNERSHIP_TAG))
 }
 
 async fn lock_definition(

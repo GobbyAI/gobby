@@ -294,6 +294,7 @@ pub(super) fn claim_candidate(
         ),
     ];
     tools.extend(super::claim_transfer::tools(pool, current_machine, probe));
+    tools.extend(super::delegate::tools(pool));
     tools
 }
 

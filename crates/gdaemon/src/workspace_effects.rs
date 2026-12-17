@@ -20,6 +20,7 @@ mod read_service;
     expect(dead_code, reason = "dormant until workspace placement activation")
 )]
 mod placement;
+pub(crate) use placement::restore as restore_occupancy;
 
 /// Asks one owner set within the per-call bound. Every op error, and every reply that
 /// is not a list of the asked ids, is uncertain.

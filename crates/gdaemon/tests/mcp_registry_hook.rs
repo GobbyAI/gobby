@@ -68,9 +68,9 @@ impl ToolFamily for Family {
     }
 }
 
-/// The task fragments `production_families` composes first, in listing order.
-fn task_fragments() -> Vec<(String, Vec<String>)> {
-    let expected: [(&str, &[&str]); 12] = [
+/// The task and Projects fragments `production_families` composes first, in listing order.
+fn task_and_project_fragments() -> Vec<(String, Vec<String>)> {
+    let expected: [(&str, &[&str]); 13] = [
         ("gobby-tasks", &["create_task"]),
         ("gobby-tasks", &["get_task", "list_tasks"]),
         ("gobby-tasks", &["delete_task"]),
@@ -95,6 +95,7 @@ fn task_fragments() -> Vec<(String, Vec<String>)> {
             &["get_affected_files", "find_file_overlaps"],
         ),
         ("gobby-tasks-ops", &["get_artifacts"]),
+        ("gobby-hub", &["list_all_projects"]),
         ("gobby-hub", &["list_cross_project_tasks"]),
     ];
     expected
@@ -197,7 +198,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             (server.to_owned(), tools.collect())
         })
         .collect();
-    let mut expected = task_fragments();
+    let mut expected = task_and_project_fragments();
     expected.extend(session_fragments());
     #[cfg(unix)]
     expected.push((
@@ -255,14 +256,18 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
 
     let registry = production_registry(&mut deps).expect("registry");
     assert!(registry.tool("gobby-tasks", "backup_tasks").is_none());
-    // Python declares the hub's task listing before its session listing (hub.py).
+    // Python declares the project, task and session listings in this order (hub.py).
     let hub: Vec<&str> = registry
         .tools("gobby-hub")
         .map(|tool| tool.name())
         .collect();
     assert_eq!(
         hub,
-        ["list_cross_project_tasks", "list_cross_project_sessions"]
+        [
+            "list_all_projects",
+            "list_cross_project_tasks",
+            "list_cross_project_sessions",
+        ]
     );
     let workflows: Vec<String> = registry
         .tools("gobby-workflows")
