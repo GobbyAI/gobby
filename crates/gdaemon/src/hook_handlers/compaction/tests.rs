@@ -3,7 +3,7 @@ use std::{future::ready, sync::Mutex};
 use crate::hook_handlers::test_support::event;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::sessions::lookup::{BindingOrigin, BindingRow, bind_lookup_row};
-use gobby_workflows::event::{HookDecision, SessionSource};
+use gobby_workflows::event::{HookDecision, HookEventType, SessionSource};
 use serde_json::json;
 
 use super::*;
@@ -143,8 +143,8 @@ impl Recorder {
         Ok(())
     }
 
-    fn expect(&self, expected: &[Call]) {
-        assert_eq!(*self.calls.lock().unwrap(), expected);
+    fn into_calls(self) -> Vec<Call> {
+        self.calls.into_inner().unwrap()
     }
 
     fn assert_terminal_row(&self, session: &CompactionSession) {
@@ -293,7 +293,7 @@ async fn pre_unbound_or_foreign_binding_ignores_payload_identity() {
             ports.scope.machine_id = OTHER;
         }
         assert_allow(pre_compact(&mut delivery, &ports).await);
-        recorder.expect(&[]);
+        assert_eq!(recorder.into_calls(), []);
     }
 }
 
@@ -307,7 +307,10 @@ async fn pre_manual_codex_aliases_submit_before_status_watch_and_summary() {
             ..Default::default()
         };
         assert_allow(pre_compact(&mut delivery, &recorder.ports(Some(&binding))).await);
-        recorder.expect(&[Attention, Submit, Status, Watch, Summary]);
+        assert_eq!(
+            recorder.into_calls(),
+            [Attention, Submit, Status, Watch, Summary]
+        );
     }
 }
 
@@ -323,7 +326,7 @@ async fn pre_automatic_codex_still_publishes_attention_and_schedules_summary() {
         let binding = bind(&mut delivery);
         let recorder = Recorder::default();
         assert_allow(pre_compact(&mut delivery, &recorder.ports(Some(&binding))).await);
-        recorder.expect(&[Attention, Summary]);
+        assert_eq!(recorder.into_calls(), [Attention, Summary]);
     }
 }
 
@@ -335,7 +338,7 @@ async fn pre_shutdown_skips_only_status_for_manual_codex() {
     let mut ports = recorder.ports(Some(&binding));
     ports.shutting_down = true;
     assert_allow(pre_compact(&mut delivery, &ports).await);
-    recorder.expect(&[Attention, Submit, Watch, Summary]);
+    assert_eq!(recorder.into_calls(), [Attention, Submit, Watch, Summary]);
 }
 
 #[tokio::test]
@@ -346,7 +349,7 @@ async fn pre_optional_owners_preserve_independent_effects() {
     let mut ports = recorder.ports(Some(&binding));
     ports.sessions = None;
     assert_allow(pre_compact(&mut delivery, &ports).await);
-    recorder.expect(&[Attention, Submit, Summary]);
+    assert_eq!(recorder.into_calls(), [Attention, Submit, Summary]);
 
     let recorder = Recorder::default();
     let mut ports = recorder.ports(Some(&binding));
@@ -354,21 +357,24 @@ async fn pre_optional_owners_preserve_independent_effects() {
     ports.terminal = None;
     ports.summaries = None;
     assert_allow(pre_compact(&mut delivery, &ports).await);
-    recorder.expect(&[Status]);
+    assert_eq!(recorder.into_calls(), [Status]);
 }
 
 #[tokio::test]
 async fn pre_attention_failure_prevents_later_effects() {
-    assert_pre_stops_after(Attention, &[Attention]).await;
+    assert_eq!(pre_calls_after_failure(Attention).await, [Attention]);
 }
 
 #[tokio::test]
 async fn pre_submit_and_status_failures_prevent_later_effects() {
-    assert_pre_stops_after(Submit, &[Attention, Submit]).await;
-    assert_pre_stops_after(Status, &[Attention, Submit, Status]).await;
+    assert_eq!(pre_calls_after_failure(Submit).await, [Attention, Submit]);
+    assert_eq!(
+        pre_calls_after_failure(Status).await,
+        [Attention, Submit, Status]
+    );
 }
 
-async fn assert_pre_stops_after(failed: Call, expected: &[Call]) {
+async fn pre_calls_after_failure(failed: Call) -> Vec<Call> {
     let mut delivery = pre(SessionSource::Codex, Some(json!("manual")));
     let binding = bind(&mut delivery);
     let recorder = Recorder {
@@ -381,7 +387,7 @@ async fn assert_pre_stops_after(failed: Call, expected: &[Call]) {
             .unwrap_err(),
         effect_error(failed)
     );
-    recorder.expect(expected);
+    recorder.into_calls()
 }
 
 #[tokio::test]
@@ -394,7 +400,10 @@ async fn pre_watch_and_summary_failures_allow_compaction() {
             ..Default::default()
         };
         assert_allow(pre_compact(&mut delivery, &recorder.ports(Some(&binding))).await);
-        recorder.expect(&[Attention, Submit, Status, Watch, Summary]);
+        assert_eq!(
+            recorder.into_calls(),
+            [Attention, Submit, Status, Watch, Summary]
+        );
     }
 }
 
@@ -410,7 +419,7 @@ async fn post_unbound_or_missing_session_owner_allows_without_effects() {
     let mut ports = recorder.ports(Some(&binding));
     ports.sessions = None;
     assert_allow(post_compact(&mut delivery, &ports).await);
-    recorder.expect(&[]);
+    assert_eq!(recorder.into_calls(), []);
 }
 
 #[tokio::test]
@@ -423,7 +432,7 @@ async fn post_missing_row_or_failed_lookup_stops_before_mutations() {
             ..Default::default()
         };
         assert_allow(post_compact(&mut delivery, &recorder.ports(Some(&binding))).await);
-        recorder.expect(&[Load]);
+        assert_eq!(recorder.into_calls(), [Load]);
     }
 }
 
@@ -471,7 +480,7 @@ async fn post_rechecks_persisted_identity_and_rejects_unsupported_sources() {
             ..Default::default()
         };
         assert_allow(post_compact(&mut delivery, &recorder.ports(Some(&binding))).await);
-        recorder.expect(&[Load]);
+        assert_eq!(recorder.into_calls(), [Load]);
     }
 }
 
@@ -485,7 +494,7 @@ async fn post_claude_notifies_terminal_before_resetting_usage_from_persisted_row
         ..Default::default()
     };
     assert_allow(post_compact(&mut delivery, &recorder.ports(Some(&binding))).await);
-    recorder.expect(&[Load, Boundary, Usage]);
+    assert_eq!(recorder.into_calls(), [Load, Boundary, Usage]);
 }
 
 #[tokio::test]
@@ -498,7 +507,7 @@ async fn post_grok_continues_without_a_prior_compact_notification_marker() {
         ..Default::default()
     };
     assert_allow(post_compact(&mut delivery, &recorder.ports(Some(&binding))).await);
-    recorder.expect(GROK);
+    assert_eq!(recorder.into_calls(), GROK);
 }
 
 #[tokio::test]
@@ -512,7 +521,7 @@ async fn post_grok_terminal_and_usage_failures_leave_other_effects_running() {
             ..Default::default()
         };
         assert_allow(post_compact(&mut delivery, &recorder.ports(Some(&binding))).await);
-        recorder.expect(GROK);
+        assert_eq!(recorder.into_calls(), GROK);
     }
 }
 
@@ -540,7 +549,7 @@ async fn post_grok_context_loss_failure_stops_its_group_and_still_continues() {
             ..Default::default()
         };
         assert_allow(post_compact(&mut delivery, &recorder.ports(Some(&binding))).await);
-        recorder.expect(expected);
+        assert_eq!(recorder.into_calls(), expected);
     }
 }
 
@@ -560,7 +569,10 @@ async fn post_grok_resets_usage_and_context_without_a_terminal_owner() {
     let mut ports = recorder.ports(Some(&binding));
     ports.terminal = None;
     assert_allow(post_compact(&mut delivery, &ports).await);
-    recorder.expect(&[Load, Usage, Prepare, ResetAgent, ClearQueue, RestoreTasks]);
+    assert_eq!(
+        recorder.into_calls(),
+        [Load, Usage, Prepare, ResetAgent, ClearQueue, RestoreTasks]
+    );
 }
 
 const HANDLERS: &str = include_str!(concat!(
@@ -624,7 +636,7 @@ async fn recorded_claude_pre_compact_updates_status() {
     ports.terminal = None;
     ports.summaries = None;
     assert_allow(pre_compact(&mut delivery, &ports).await);
-    recorder.expect(&[Status]);
+    assert_eq!(recorder.into_calls(), [Status]);
 }
 
 #[tokio::test]
@@ -648,7 +660,7 @@ async fn recorded_memory_manager_failure_preserves_pre_compact_status_and_allow(
     // has no memory-manager dependency.
     ports.summaries = None;
     assert_allow(pre_compact(&mut delivery, &ports).await);
-    recorder.expect(&[Status]);
+    assert_eq!(recorder.into_calls(), [Status]);
 }
 
 #[tokio::test]
@@ -676,7 +688,7 @@ async fn recorded_attention_failure_leaves_later_pre_compact_effects_untouched()
             .unwrap_err(),
         effect_error(Attention)
     );
-    recorder.expect(&[Attention]);
+    assert_eq!(recorder.into_calls(), [Attention]);
 }
 
 #[tokio::test]
@@ -693,7 +705,7 @@ async fn recorded_grok_post_compact_applies_usage_and_context_before_continuatio
         ..Default::default()
     };
     assert_allow(post_compact(&mut delivery, &recorder.ports(Some(&binding))).await);
-    recorder.expect(GROK);
+    assert_eq!(recorder.into_calls(), GROK);
 }
 
 #[tokio::test]
@@ -719,5 +731,5 @@ async fn recorded_terminal_registry_failure_still_allows_grok_post_compact() {
         ..Default::default()
     };
     assert_allow(post_compact(&mut delivery, &recorder.ports(Some(&binding))).await);
-    recorder.expect(GROK);
+    assert_eq!(recorder.into_calls(), GROK);
 }
