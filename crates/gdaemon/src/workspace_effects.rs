@@ -11,6 +11,9 @@ use uuid::Uuid;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 
+#[cfg_attr(not(test), expect(dead_code, reason = "dormant workspace composition"))]
+mod owners;
+
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "dormant until workspace placement activation")
