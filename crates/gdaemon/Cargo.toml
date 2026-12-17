@@ -65,7 +65,7 @@ gobby-source = { path = "../gsource" }
 gobby-tasks = { path = "../gtasks" }
 gobby-templates = { path = "../gtpl" }
 gobby-terminals = { path = "../gterminals" }
-gobby-voice = { path = "../gvoice" }
+gobby-voice = { path = "../gobby-voice" }
 gobby-workflows = { path = "../gworkflows" }
 http = "1"
 http-body-util = "0.1"

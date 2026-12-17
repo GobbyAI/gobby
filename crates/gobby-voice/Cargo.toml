@@ -12,6 +12,14 @@ description = "Workspace-private gdaemon voice route family and speech engines"
 name = "gobby_voice"
 path = "src/lib.rs"
 
+[[bin]]
+name = "gvoice"
+path = "src/bin/gvoice.rs"
+required-features = ["local-tts"]
+
+[features]
+local-tts = ["dep:hound"]
+
 [lints]
 workspace = true
 
@@ -24,6 +32,7 @@ futures-util = "0.3"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process", "route-family"] }
 gobby-runtime = { path = "../gruntime" }
 gobby-voice-wire = { path = "../gvoice-wire" }
+hound = { version = "=3.5.1", optional = true }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
 schemars = "1.2"
@@ -43,4 +52,4 @@ whisper-rs = { version = "=0.16.0", features = ["metal"] }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
-tokio = { version = "1", features = ["net"] }
+tokio = { version = "1", features = ["net", "process"] }
