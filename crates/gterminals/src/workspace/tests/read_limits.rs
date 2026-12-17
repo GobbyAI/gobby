@@ -62,10 +62,13 @@ async fn workspace_resolution_ends_when_the_rows_stay_locked() -> anyhow::Result
         refusal(store.resolve(&by_id, false)),
         refusal(store.resolve(&by_id, true)),
     );
-    let defaulted = refusal(store.resolve(&default, false)).await;
+    let (defaulted, listed) = tokio::join!(
+        refusal(store.resolve(&default, false)),
+        refusal(store.list(None)),
+    );
     held.release().await?;
 
-    assert_eq!([open, confined, defaulted], ["terminal_failed"; 3]);
+    assert_eq!([open, confined, defaulted, listed], ["terminal_failed"; 4]);
     assert!(store.resolve(&by_id, false).await.is_ok());
     Ok(())
 }

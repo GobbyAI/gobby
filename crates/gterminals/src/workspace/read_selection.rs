@@ -1,6 +1,7 @@
 use gobby_core::postgres_pool::Pool;
 use uuid::Uuid;
 
+use super::STATEMENT_LIMIT;
 use super::model::Error;
 
 /// Looks up the local default for an already verified project or for the node.
@@ -10,7 +11,7 @@ pub(super) async fn existing_default(
     local_machine: Uuid,
     verified_project: Option<Uuid>,
 ) -> Result<Option<Uuid>, Error> {
-    pool.transaction(None, async |tx| {
+    pool.transaction_with_local(Some(STATEMENT_LIMIT), None, async |tx| {
         let row = match verified_project {
             Some(project) => {
                 tx.query_opt(
