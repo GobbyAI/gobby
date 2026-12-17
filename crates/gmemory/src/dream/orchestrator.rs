@@ -112,6 +112,10 @@ pub struct DreamSweepConfig {
     pub reconcile_after_apply: bool,
 }
 
+impl DreamSweepConfig {
+    pub(crate) const DEFAULT_PROMPT_KEY: &'static str = "memory/dream";
+}
+
 impl Default for DreamSweepConfig {
     fn default() -> Self {
         Self {
@@ -119,7 +123,7 @@ impl Default for DreamSweepConfig {
             batch_size: 25,
             batch_max_chars: 100_000,
             dry_run_max_candidates: Some(1000),
-            prompt_path: String::from("memory/dream"),
+            prompt_path: Self::DEFAULT_PROMPT_KEY.to_owned(),
             truth_digest: None,
             max_tokens: Some(8192),
             min_action_confidence: 0.72,

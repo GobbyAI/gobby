@@ -285,6 +285,7 @@ mod mcp_discovery;
 #[path = "mcp_gateway.rs"]
 mod mcp_gateway;
 mod mem2_dispatch_gateway;
+mod memory_dream;
 
 #[cfg(unix)]
 mod config_patch_authorization;
