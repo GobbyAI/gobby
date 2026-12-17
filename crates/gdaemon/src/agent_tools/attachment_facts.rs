@@ -4,10 +4,11 @@ use gobby_agents::messaging::admission::{
     DefinitionFacts, DefinitionSource, Resolution, SeatFacts, SendFacts, Target, durable_seats,
 };
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_ref::{self, SessionRefError};
-use gobby_templates::enabled_definition;
+use gobby_templates::agent_model::AgentDefinitionBody;
+use gobby_templates::{enabled_definition, enabled_definition_in};
 use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 use uuid::Uuid;
@@ -138,13 +139,29 @@ impl DefinitionSource for MailboxFacts {
             Ok(enabled_definition(&self.0, name, project_id)
                 .await
                 .map_err(DomainError::internal)?
-                .map(|body| DefinitionFacts {
-                    capabilities: strings(&body.normalized()["capabilities"]),
-                    message_sender_capabilities: strings(
-                        &body.normalized()["message_sender_capabilities"],
-                    ),
-                }))
+                .map(|body| definition_facts(&body)))
         })
+    }
+
+    fn enabled_in<'a>(
+        &'a self,
+        tx: &'a Transaction<'_>,
+        name: &'a str,
+        project_id: Uuid,
+    ) -> BoxFut<'a, Result<Option<DefinitionFacts>, DomainError>> {
+        Box::pin(async move {
+            Ok(enabled_definition_in(tx, name, project_id)
+                .await
+                .map_err(DomainError::internal)?
+                .map(|body| definition_facts(&body)))
+        })
+    }
+}
+
+fn definition_facts(body: &AgentDefinitionBody) -> DefinitionFacts {
+    DefinitionFacts {
+        capabilities: strings(&body.normalized()["capabilities"]),
+        message_sender_capabilities: strings(&body.normalized()["message_sender_capabilities"]),
     }
 }
 
