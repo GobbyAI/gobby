@@ -9,6 +9,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_core::session_variables::SessionVariableMutation;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
@@ -147,10 +148,11 @@ impl Fixture {
                 &[&SESSION, &worktree.to_str().context("fixture path")?],
             )
             .await?;
+        // Register the checkout independently so tests can change the session machine.
         client.execute(
-            "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path, agent_session_id, status)
-             VALUES (gen_random_uuid(), $1, $2, 'topic', $3, $4, 'active')",
-            &[&PROJECT, &HUB, &worktree.to_str().context("fixture path")?, &SESSION],
+            "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path, status)
+             VALUES (gen_random_uuid(), $1, $2, 'topic', $3, 'active')",
+            &[&PROJECT, &HUB, &worktree.to_str().context("fixture path")?],
         ).await?;
         drop(client);
         Ok(Self {
@@ -230,6 +232,21 @@ fn legacy_edit(kind: HookEventType, root: &Path, call: &str, file: &str) -> Hook
         Some(call),
         json!({"tool_name": "Edit", "tool_input": {"file_path": file}}),
     )
+}
+
+fn home_relative_override(path: &Path) -> Result<String> {
+    let home = std::env::home_dir()
+        .context("test process home")?
+        .canonicalize()?;
+    let mut override_path = std::path::PathBuf::from("~");
+    for _ in home.strip_prefix("/")?.components() {
+        override_path.push("..");
+    }
+    override_path.push(path.strip_prefix("/")?);
+    override_path
+        .into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("fixture path is not UTF-8"))
 }
 
 fn call_entry(root: &str) -> Value {
@@ -330,6 +347,26 @@ async fn reservation_registers_only_admitted_worktree_edits_and_marks_overlap() 
     };
     assert!(owner.reserve_edit_path(scope, &legacy).await.is_err());
     assert_eq!(fixture.variables(SESSION).await?, stored);
+
+    let mut claimed = stored;
+    claimed["claimed_tasks"] = json!({(TASK.to_string()): "#1", (OTHER_TASK.to_string()): "#2"});
+    claimed["task_selection_history"] =
+        json!([{"epoch": "1970-01-01T00:01:40.000000", "task_id": TASK}]);
+    claimed["task_live_edit_starts"] = json!({(OTHER_TASK.to_string()): {(root): {"one.rs": 110}}});
+    fixture.seed(SESSION, &claimed).await?;
+    let hook = event(
+        HookEventType::BeforeTool,
+        &fixture.primary,
+        Some("tilde"),
+        json!({"tool_name": "Edit", "tool_input": {
+            "file_path": "one.rs", "workdir": home_relative_override(&fixture.worktree)?
+        }}),
+    );
+    let conflict = owner.reserve_edit_path(fixture.scope(), &hook).await;
+    assert!(
+        matches!(conflict, Err(EditReservationError::Refused(reason)) if reason.contains("#2"))
+    );
+    assert_eq!(fixture.variables(SESSION).await?[CALLS], claimed[CALLS]);
     Ok(())
 }
 
@@ -434,6 +471,10 @@ async fn release_settles_only_the_requested_edit_in_the_admitted_session() -> Re
         .await?;
     assert_eq!(fixture.variables(SESSION).await?, once);
     assert!(fixture.variables(SIBLING).await?[CALLS].get(&own).is_some());
+    assert_eq!(
+        fixture.variables(SIBLING).await?[CALLS][&own]["overlapped"],
+        true
+    );
 
     let rejected = legacy_edit(
         HookEventType::BeforeTool,
@@ -480,12 +521,12 @@ async fn mutation_records_frozen_task_and_deduplicates_index_notifications() -> 
     })).await?;
     let hook = event(
         HookEventType::AfterTool,
-        &fixture.worktree,
+        &fixture.primary,
         Some("call"),
         json!({
             "tool_name": "Edit", "canonical_structured_mutation": true,
             "canonical_edit_file_paths": ["one.rs", "one.rs", false, "", "two.rs"],
-            "tool_input": {"file_path": "ignore.rs"}
+            "tool_input": {"file_path": "ignore.rs", "cwd": home_relative_override(&fixture.worktree)?}
         }),
     );
     owner
@@ -540,6 +581,78 @@ async fn mutation_records_frozen_task_and_deduplicates_index_notifications() -> 
 }
 
 #[tokio::test]
+async fn mutation_does_not_notify_index_when_locked_admission_is_refused() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let notifications = Mutex::new(Vec::new());
+    let notify = |project, root: &str, path: &str| {
+        notifications
+            .lock()
+            .unwrap()
+            .push((project, root.to_owned(), path.to_owned()));
+    };
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, Some(&notify));
+    let hook = legacy_edit(
+        HookEventType::AfterTool,
+        &fixture.worktree,
+        "call",
+        "one.rs",
+    );
+    fs::write(fixture.worktree.join("one.rs"), b"one")?;
+
+    let lock = SessionVariableMutation {
+        session_id: SESSION,
+    };
+    let (held, acquired) = tokio::sync::oneshot::channel();
+    let invalidate = fixture
+        .pool
+        .transaction(Some(&lock), async |tx| -> Result<()> {
+            held.send(())
+                .map_err(|_| anyhow::anyhow!("mutation fixture stopped before admission"))?;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let waiting: bool = tx
+                        .query_one(
+                            "SELECT EXISTS (
+                         SELECT 1 FROM pg_locks locks
+                         WHERE NOT locks.granted AND locks.locktype = 'advisory'
+                           AND locks.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                     )",
+                            &[],
+                        )
+                        .await?
+                        .get(0);
+                    if waiting {
+                        return Ok::<_, gobby_core::postgres_pool::TransactionError>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await??;
+            tx.execute(
+                "UPDATE sessions SET machine_id = $2 WHERE id = $1",
+                &[&SESSION, &NODE],
+            )
+            .await?;
+            Ok(())
+        });
+    let mutation = async {
+        acquired.await?;
+        owner
+            .record_file_mutation(fixture.scope(), &hook, false)
+            .await
+    };
+    let (invalidated, result) = tokio::join!(invalidate, mutation);
+    invalidated?;
+    assert!(result.is_err_and(|error| error.to_string().contains("does not match admission")));
+    assert!(
+        notifications.lock().unwrap().is_empty(),
+        "refused scope must publish no index changes"
+    );
+    assert_eq!(fixture.variables(SESSION).await?, json!({}));
+    Ok(())
+}
+
+#[tokio::test]
 async fn mutation_keeps_unbound_legacy_edits_and_skips_shell_overlap_and_landed_paths() -> Result<()>
 {
     let fixture = Fixture::new().await?;
@@ -578,6 +691,19 @@ async fn mutation_keeps_unbound_legacy_edits_and_skips_shell_overlap_and_landed_
         .record_file_mutation(fixture.scope(), &no_paths, true)
         .await?;
     assert_eq!(fixture.variables(SESSION).await?, stored);
+    let mut pending = legacy.clone();
+    pending
+        .data
+        .insert("_verification_pending".into(), json!(true));
+    owner
+        .record_file_mutation(fixture.scope(), &pending, false)
+        .await?;
+    let mut failed = legacy.clone();
+    failed.metadata.insert("is_failure".into(), json!(true));
+    owner
+        .record_file_mutation(fixture.scope(), &failed, false)
+        .await?;
+    assert_eq!(fixture.variables(SESSION).await?, stored);
 
     fs::write(fixture.worktree.join("landed.rs"), b"landed")?;
     git(&fixture.worktree, &["add", "landed.rs"])?;
@@ -585,7 +711,8 @@ async fn mutation_keeps_unbound_legacy_edits_and_skips_shell_overlap_and_landed_
     fs::write(fixture.worktree.join("ours.rs"), b"ours")?;
     fixture.seed(SESSION, &json!({
         "claimed_tasks": {(&task): true},
-        "task_tool_bindings": {"codex:shell": {"started_at": 100, "task_id": task, "checkout_tasks": {(root): task}}},
+        "task_tool_bindings": {"codex:shell": {"started_at": 100, "task_id": task}},
+        "task_selection_history": [{"epoch": "1970-01-01T00:01:40.000000", "task_id": task}],
         (OVERLAPS): {(root): ["overlap.rs"]}
     })).await?;
     let shell = event(
