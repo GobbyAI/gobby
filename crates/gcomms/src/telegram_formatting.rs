@@ -489,7 +489,7 @@ fn py_isalnum(ch: char) -> bool {
     )
 }
 
-fn py_strip(value: &str) -> &str {
+pub(crate) fn py_strip(value: &str) -> &str {
     value.trim_matches(py_isspace)
 }
 
