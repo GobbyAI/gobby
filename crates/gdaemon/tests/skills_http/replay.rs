@@ -340,7 +340,7 @@ async fn receive(
         SkillsFamily::with_http_services(registry.clone(), scanner, None).with_bundled_assets(
             registry,
             DEFAULTS.to_vec(),
-            None,
+            || None,
         ),
     ));
     let auth = Arc::new(AuthState::new(

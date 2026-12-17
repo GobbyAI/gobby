@@ -43,12 +43,13 @@ impl SkillsFamily {
     }
 
     /// Bind the embedded assets that restoring the defaults publishes. A bundled text
-    /// above the host's configured size draws a warning.
+    /// above the host's configured size draws a warning; the host's reader supplies
+    /// that size on every request, so a changed setting applies without a rebind.
     pub fn with_bundled_assets(
         self,
         _registry: Arc<Registry>,
         _assets: Vec<(&'static str, &'static [u8])>,
-        _max_content_size: Option<usize>,
+        _max_content_size: impl Fn() -> Option<usize> + Send + Sync + 'static,
     ) -> Self {
         self
     }

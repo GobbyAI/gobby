@@ -268,6 +268,76 @@ async fn bundled_sync_reports_counts_and_retires_only_missing_bundled_rows() -> 
 }
 
 #[tokio::test]
+async fn bundled_sync_owns_only_filesystem_rows_by_marker_or_exact_path() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let [exact, shadowed, stray, installed, installed_stray] =
+        std::array::from_fn(|_| Uuid::new_v4());
+    // Unmarked rows count only at the exact embedded path. A marked row counts only
+    // when bundled or project sync wrote it, which installs and HTTP writes never do.
+    fixture
+        .client
+        .execute(
+            "INSERT INTO skills (id, name, description, content, source, source_type, source_path, metadata)
+             VALUES ($1, 'synthetic-kept', 'Old', 'Old', 'installed', 'filesystem',
+                     'gobby/install/shared/skills/synthetic-kept/SKILL.md', '{}'),
+                    ($2, 'synthetic-shadowed', 'Mine', 'Mine', 'installed', 'filesystem',
+                     '/srv/elsewhere/gobby/install/shared/skills/synthetic-shadowed/SKILL.md', '{}'),
+                    ($3, 'synthetic-stray', 'Mine', 'Mine', 'installed', 'filesystem',
+                     '/srv/elsewhere/gobby/install/shared/skills/synthetic-stray/SKILL.md', '{}'),
+                    ($4, 'synthetic-installed', 'Mine', 'Mine', 'installed', 'local',
+                     NULL, '{\"gobby\":{}}'),
+                    ($5, 'synthetic-installed-stray', 'Mine', 'Mine', 'installed', 'local',
+                     'gobby/install/shared/skills/synthetic-installed-stray/SKILL.md', '{\"gobby\":{}}')",
+            &[&exact, &shadowed, &stray, &installed, &installed_stray],
+        )
+        .await?;
+    let assets: [Asset; 3] = [
+        ("skills/synthetic-kept/SKILL.md", KEPT),
+        (
+            "skills/synthetic-shadowed/SKILL.md",
+            b"---\nname: synthetic-shadowed\ndescription: Bundled\n---\n\nBundled.\n",
+        ),
+        (
+            "skills/synthetic-installed/SKILL.md",
+            b"---\nname: synthetic-installed\ndescription: Bundled\nmetadata:\n  gobby: {}\n---\n\nBundled.\n",
+        ),
+    ];
+
+    let report = fixture
+        .registry
+        .reconcile_bundled_skills(assets, None)
+        .await?;
+    assert_eq!(
+        report,
+        BundledSyncReport {
+            updated: 1,
+            skipped: 2,
+            ..BundledSyncReport::default()
+        }
+    );
+    for (label, id, content) in [
+        ("exact", exact, "New body."),
+        ("shadowed", shadowed, "Mine"),
+        ("stray", stray, "Mine"),
+        ("installed", installed, "Mine"),
+        ("installed stray", installed_stray, "Mine"),
+    ] {
+        let row = fixture
+            .client
+            .query_one(
+                "SELECT position($2 IN content) > 0, deleted_at IS NULL FROM skills WHERE id = $1",
+                &[&id, &content],
+            )
+            .await?;
+        assert!(row.try_get::<_, bool>(0)?, "{label} content");
+        assert!(row.try_get::<_, bool>(1)?, "{label} stays live");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn bundled_sync_refuses_unusable_assets_without_writes() -> Result<()> {
     let Some(fixture) = Fixture::open().await? else {
         return Ok(());
@@ -318,9 +388,24 @@ async fn bundled_sync_warns_about_texts_over_the_supplied_limit() -> Result<()> 
     );
     let limit = document.chars().count();
     let long = "x".repeat(limit + 1);
-    let assets: [Asset; 4] = [
+    // Line endings count after translation to a single newline, so a file written
+    // with CRLF or lone CR endings measures like its LF form.
+    let lines = |length: usize| "y\n".repeat(length / 2) + &"y".repeat(length % 2);
+    let at_limit = lines(limit).replace('\n', "\r\n");
+    let over_limit = lines(limit + 1)
+        .replacen('\n', "\r", 1)
+        .replace('\n', "\r\n");
+    let assets: [Asset; 6] = [
         ("skills/synthetic-wide/SKILL.md", document.as_bytes()),
         ("skills/synthetic-wide/notes.txt", long.as_bytes()),
+        (
+            "skills/synthetic-wide/references/crlf-at.md",
+            at_limit.as_bytes(),
+        ),
+        (
+            "skills/synthetic-wide/references/crlf-over.md",
+            over_limit.as_bytes(),
+        ),
         (
             "skills/synthetic-wide/references/deep/long.md",
             long.as_bytes(),
@@ -341,6 +426,10 @@ async fn bundled_sync_warns_about_texts_over_the_supplied_limit() -> Result<()> 
         format!(
             "gobby/install/shared/skills/synthetic-wide/SKILL.md: {limit} characters, {} UTF-8 bytes; configured limit {limit}. Decompose",
             document.len()
+        ),
+        format!(
+            "gobby/install/shared/skills/synthetic-wide/references/crlf-over.md: {0} characters, {0} UTF-8 bytes; configured limit {limit}. Decompose",
+            limit + 1
         ),
         format!(
             "gobby/install/shared/skills/synthetic-wide/references/deep/long.md: {0} characters, {0} UTF-8 bytes; configured limit {limit}. Decompose",
