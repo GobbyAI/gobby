@@ -158,6 +158,112 @@ fn a_webhook_body_parses_like_the_update_it_holds() {
     }
 }
 
+/// Accepted ruling: Python reads each of these bodies, and the port refuses them.
+#[test]
+fn a_webhook_body_only_python_reads_holds_no_message() {
+    let body = hello().to_string();
+    let with = |extra: &str| body.replacen('{', &format!("{{\"extra\": {extra}, "), 1);
+    let parse =
+        |body: &[u8]| parse_telegram_webhook(body, BOT, &mut TelegramCallbackRegistry::new());
+    assert!(parse(with("1").as_bytes()).is_some());
+    let utf16: Vec<u8> = body.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let nested = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    for (name, refused) in [
+        ("byte order mark", format!("\u{feff}{body}").into_bytes()),
+        ("UTF-16", utf16),
+        ("NaN", with("NaN").into_bytes()),
+        ("Infinity", with("-Infinity").into_bytes()),
+        ("deep nesting", with(&nested).into_bytes()),
+    ] {
+        assert_eq!(parse(&refused), None, "{name}");
+    }
+}
+
+/// Accepted ruling: Python writes a list or object ID out as text.
+#[test]
+fn a_list_or_object_id_counts_as_missing() {
+    let parse =
+        |update: &Value| parse_telegram_update(update, BOT, &mut TelegramCallbackRegistry::new());
+    for id in [
+        "/message/chat/id",
+        "/message/from/id",
+        "/message/message_id",
+    ] {
+        let with = |value: Value| {
+            let mut update = hello();
+            *update.pointer_mut(id).expect("the update has the ID") = value;
+            parse(&update)
+        };
+        let missing = with(Value::Null);
+        assert!(missing.is_some(), "{id}");
+        assert_ne!(missing, parse(&hello()), "{id}");
+        assert_eq!(with(json!([1])), missing, "{id}");
+        assert_eq!(with(json!({"a": 1})), missing, "{id}");
+    }
+}
+
+/// Python keeps such IDs whole. Here they would arrive rounded, and could name another chat.
+#[test]
+fn an_update_whose_id_exceeds_64_bits_is_refused() {
+    let reaction = json!({"type": "emoji", "emoji": "a"});
+    let parse =
+        |update: &Value| parse_telegram_update(update, BOT, &mut TelegramCallbackRegistry::new());
+    for (kind, part, ids) in [
+        (
+            "message",
+            json!({
+                "chat": {"id": 1}, "message_id": 3, "from": {"id": 2}, "message_thread_id": 4,
+                "text": "hello",
+            }),
+            &["chat/id", "from/id", "message_id", "message_thread_id"][..],
+        ),
+        (
+            "message_reaction",
+            json!({
+                "chat": {"id": 1}, "message_id": 5, "user": {"id": 2}, "actor_chat": {"id": 3},
+                "new_reaction": [reaction],
+            }),
+            &["chat/id", "user/id", "actor_chat/id", "message_id"],
+        ),
+        (
+            "message_reaction_count",
+            json!({
+                "chat": {"id": 1}, "message_id": 5,
+                "reactions": [{"type": reaction, "total_count": 1}],
+            }),
+            &["chat/id", "message_id"],
+        ),
+        (
+            "callback_query",
+            json!({
+                "id": "q", "from": {"id": 2}, "data": "x",
+                "message": {"message_id": 5, "chat": {"id": 1}, "message_thread_id": 4},
+            }),
+            &[
+                "from/id",
+                "message/chat/id",
+                "message/message_id",
+                "message/message_thread_id",
+            ],
+        ),
+    ] {
+        // The usable message beside each part must not stand in for it.
+        let mut update = hello();
+        update["update_id"] = json!(9);
+        update[kind] = part;
+        assert!(parse(&update).is_some(), "{update}");
+        let ids = ids.iter().map(|id| format!("/{kind}/{id}"));
+        for id in ids.chain(["/update_id".to_owned()]) {
+            for large in ["18446744073709551616", "-9223372036854775809"] {
+                let mut update = update.clone();
+                *update.pointer_mut(&id).expect("the update has the ID") =
+                    serde_json::from_str(large).expect("a JSON number");
+                assert_eq!(parse(&update), None, "{id} {large}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_button_press_resolves_through_the_registry() {
     let mut callbacks = TelegramCallbackRegistry::new();
