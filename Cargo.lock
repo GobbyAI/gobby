@@ -2880,6 +2880,8 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing",
+ "unicode-normalization",
+ "unicode-properties",
  "uuid",
 ]
 
