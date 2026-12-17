@@ -8,10 +8,11 @@
 
 use std::fmt;
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use uuid::Uuid;
 
-use crate::runs::{RunReadError, RunStatus};
+use crate::runs::{RunReadError, RunStatus, TerminalAction};
+use crate::termination::{IntentOutcome, TerminationIntent, store_intent};
 
 /// The cleared session as the caller admitted it. Every field must still match the stored
 /// row, or nothing is scheduled.
@@ -78,14 +79,97 @@ impl From<RunReadError> for SpawnedClearUnavailable {
     }
 }
 
+impl From<TransactionError> for SpawnedClearUnavailable {
+    fn from(error: TransactionError) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
 /// Checks the cleared session under its row lock, then records its run's cancel intent in
-/// the same fenced transaction.
+/// the same fenced transaction. Like the termination retry owner, it locks the run before
+/// the session.
 pub async fn schedule_spawned_clear(
-    _pool: &Pool,
-    _session: &ClearedSession<'_>,
+    pool: &Pool,
+    session: &ClearedSession<'_>,
 ) -> Result<SpawnedClear, SpawnedClearUnavailable> {
-    // RED 4330: the owner is not ported yet.
-    Err(SpawnedClearUnavailable::Storage(RunReadError::Decode {
-        column: "agent_run_id",
-    }))
+    pool.fenced_transaction(None, async |tx| schedule_in(tx, session).await)
+        .await
+}
+
+async fn schedule_in(
+    tx: &Transaction<'_>,
+    session: &ClearedSession<'_>,
+) -> Result<SpawnedClear, SpawnedClearUnavailable> {
+    let Some(bound) = tx
+        .query_opt(
+            "SELECT agent_run_id FROM sessions WHERE id = $1",
+            &[&session.id],
+        )
+        .await?
+    else {
+        return Err(SpawnedClearUnavailable::SessionMissing);
+    };
+    let run_id: Option<Uuid> = bound.get(0);
+    // `None` when the run is gone; otherwise the run's recorded child.
+    let mut run = None;
+    if let Some(run_id) = run_id {
+        run = tx
+            .query_opt(
+                "SELECT child_session_id FROM agent_runs WHERE id = $1 FOR UPDATE",
+                &[&run_id],
+            )
+            .await?
+            .map(|row| row.get::<_, Option<Uuid>>(0));
+    }
+    let Some(row) = tx
+        .query_opt(
+            "SELECT machine_id, project_id, source, external_id, session_type, status,
+                    agent_run_id, agent_depth, spawned_by_agent_id
+             FROM sessions WHERE id = $1 FOR UPDATE",
+            &[&session.id],
+        )
+        .await?
+    else {
+        return Err(SpawnedClearUnavailable::SessionMissing);
+    };
+    // The binding is compared too, as it may have moved between the read and the lock.
+    if row.get::<_, Uuid>(0) != session.machine_id
+        || row.get::<_, Uuid>(1) != session.project_id
+        || row.get::<_, &str>(2) != session.source
+        || row.get::<_, &str>(3) != session.external_id
+        || row.get::<_, &str>(4) != session.session_type
+        || row.get::<_, Option<&str>>(5) != session.status
+        || row.get::<_, Option<Uuid>>(6) != run_id
+    {
+        return Err(SpawnedClearUnavailable::SessionChanged);
+    }
+    let Some(run_id) = run_id else {
+        let depth: Option<i32> = row.get(7);
+        let spawner: Option<&str> = row.get(8);
+        return if depth.unwrap_or(0) > 0 || spawner.is_some_and(|spawner| !spawner.is_empty()) {
+            Err(SpawnedClearUnavailable::SpawnedWithoutRun)
+        } else {
+            Ok(SpawnedClear::Unmanaged)
+        };
+    };
+    // A run with no recorded child stays bound to the session that names it, as the
+    // termination owner holds.
+    match run {
+        Some(Some(child)) if child != session.id => {
+            return Ok(SpawnedClear::RunMissing { run_id });
+        }
+        Some(_) => {}
+        None => return Ok(SpawnedClear::RunMissing { run_id }),
+    }
+    let intent = TerminationIntent {
+        run_id,
+        action: TerminalAction::Cancel,
+        reason: Some("user_cancelled"),
+        result_prefix: None,
+    };
+    Ok(match store_intent(tx, &intent).await? {
+        IntentOutcome::Recorded(_) => SpawnedClear::Scheduled { run_id },
+        IntentOutcome::NotActive { status } => SpawnedClear::RunNotActive { run_id, status },
+        IntentOutcome::NotFound => SpawnedClear::RunMissing { run_id },
+    })
 }
