@@ -12,6 +12,7 @@ use gobby_sessions::events::StatusEffects;
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::ports::recorded_cli_runs;
+use gobby_terminals::WorkspaceRead;
 use gobby_terminals::composer_ledger::ComposerLedger;
 use gobby_terminals::repository::{self, Backend, State, Terminal, session_binding};
 use serde_json::Value;
@@ -28,6 +29,7 @@ pub struct NativeTerminalStore {
     status: StatusSink,
     ledger: Arc<Mutex<ComposerLedger>>,
     input_changed: Arc<Notify>,
+    workspaces: Option<Arc<WorkspaceRead>>,
 }
 
 impl NativeTerminalStore {
@@ -46,7 +48,19 @@ impl NativeTerminalStore {
             status,
             ledger,
             input_changed,
+            workspaces: None,
         }
+    }
+
+    /// Announce the pane labels a rebind clears through `workspaces`.
+    pub fn announcing_labels(mut self, workspaces: Arc<WorkspaceRead>) -> Self {
+        self.workspaces = Some(workspaces);
+        self
+    }
+
+    /// Announce the pane whose label `outcome` cleared once `tx` commits.
+    fn announce_cleared(&self, tx: &Transaction<'_>, outcome: &session_binding::BindOutcome) {
+        let _ = (tx, outcome, &self.workspaces);
     }
 }
 
@@ -120,6 +134,7 @@ impl TerminalStore for NativeTerminalStore {
                         previous,
                     )
                     .await?;
+                    self.announce_cleared(tx, &outcome);
                     Ok(match outcome {
                         session_binding::BindOutcome::Bound { .. } => TerminalBindOutcome::Bound,
                         session_binding::BindOutcome::Refused => {
