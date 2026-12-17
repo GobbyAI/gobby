@@ -64,6 +64,7 @@ pub mod node_commands;
 pub mod nodes;
 pub mod pane_detection;
 pub mod periodic;
+pub mod pipeline_host;
 pub mod provider_project_hooks;
 mod retention;
 pub mod serve;
