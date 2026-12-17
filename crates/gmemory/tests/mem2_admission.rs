@@ -498,7 +498,7 @@ mod confined_requests_cannot_touch_foreign_memory {
     }
 
     #[tokio::test]
-    async fn confined_neighbors_require_visible_center() {
+    async fn confined_neighbors_match_python_without_exposing_other_projects() {
         assert_relayed("/api/memories/graph/entities/own/neighbors");
         let db = database().await;
         let graph = GraphFixture::seed(&db);
@@ -525,12 +525,12 @@ mod confined_requests_cannot_touch_foreign_memory {
         )
         .await;
         assert_eq!(
-            foreign_status,
-            StatusCode::NOT_FOUND,
-            "foreign centers use the same refusal as absent centers"
+            foreign_status, missing_status,
+            "foreign and absent centers must be indistinguishable"
         );
-        assert_eq!(missing_status, StatusCode::NOT_FOUND);
         assert_eq!(foreign, missing);
+        assert_eq!(missing_status, StatusCode::OK, "{missing}");
+        assert_eq!(missing, json!({"entities": [], "relationships": []}));
         let relationships = own["relationships"]
             .as_array()
             .expect("visible relationships");
@@ -1074,6 +1074,35 @@ mod internal_errors_are_safe_and_waived {
         )
         .await;
         check_public_error(case_name, &case, status.as_u16(), &body)
+    }
+
+    #[tokio::test]
+    async fn entity_graph_retains_authorized_results_when_backing_lookup_fails() {
+        const SENTINEL: &str = "MEM2_GRAPH_BACKING_READ_FAILED";
+        let db = database().await;
+        let graph = GraphFixture::seed(&db);
+        let context = context(&db, graph.settings.clone());
+        fail_select(&db, &context, ReadSource::Memories, SENTINEL).await;
+        let router = graph_router(&context).await;
+        let path = format!(
+            "/api/memories/graph/entities?project_id={PROJECT}&limit=2&relationship_limit=1"
+        );
+
+        let (status, payload) = get(&router, &path, confined_browser()).await;
+
+        assert_eq!(status, StatusCode::OK, "{payload}");
+        assert!(!payload.to_string().contains(SENTINEL));
+        let keys: Vec<_> = payload["entities"]
+            .as_array()
+            .expect("entity graph")
+            .iter()
+            .map(|entity| entity["entity_key"].as_str().expect("entity key"))
+            .collect();
+        assert_eq!(keys, ["own", "shared"]);
+        let edges = payload["relationships"].as_array().expect("graph edges");
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0]["source_key"], "own");
+        assert_eq!(edges[0]["target_key"], "shared");
     }
 
     #[tokio::test]
