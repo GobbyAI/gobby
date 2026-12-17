@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
+import functools
 import hashlib
 import inspect
 import logging
@@ -218,27 +220,67 @@ class FalkorClient:
             socket_timeout=timeout,
             decode_responses=True,
         )
-        self._db: Any = FalkorDB(
+        # FalkorDB's constructor sends a blocking INFO, so it runs on first use, in a thread.
+        self._build_db: Callable[[], Any] = functools.partial(
+            FalkorDB,
             host=host,
             port=port,
             password=password,
             socket_timeout=timeout,
             connection_pool=self._pool,
         )
-        self._graph: Any = self._db.select_graph(graph_name)
+        self._db: Any = None
+        self._graph: Any = None
+        self._connecting: asyncio.Task[None] | None = None
+        self._closing = False
+
+    async def _connected_graph(self) -> Any:
+        """The graph handle, built once; concurrent first uses share one build."""
+        if self._graph is not None:
+            return self._graph
+        if self._closing:
+            raise FalkorConnectionError("FalkorDB client is closed")
+        if self._connecting is None:
+            self._connecting = asyncio.create_task(self._build(), name="falkordb-build")
+        try:
+            # A cancelled caller leaves the build running; close() waits for it.
+            await asyncio.shield(self._connecting)
+        except redis.exceptions.TimeoutError as exc:
+            raise FalkorTimeoutError(
+                f"FalkorDB connect timed out after {self._timeout:g}s: {exc}"
+            ) from exc
+        except redis.exceptions.ConnectionError as exc:
+            raise FalkorConnectionError(f"FalkorDB connection failed: {exc}") from exc
+        except redis.exceptions.ResponseError as exc:
+            _raise_mapped_response_error(exc)
+        return self._graph
+
+    async def _build(self) -> None:
+        try:
+            db = await asyncio.to_thread(self._build_db)
+        except BaseException:
+            self._connecting = None
+            raise
+        self._db = db
+        self._graph = db.select_graph(self._graph_name)
 
     @property
     def base_url(self) -> str:
         return f"redis://{self._host}:{self._port}"
 
     async def close(self) -> None:
-        """Close the underlying FalkorDB connection."""
-        targets = (
-            getattr(self, "_db", None),
-            getattr(getattr(self, "_db", None), "connection", None),
-            getattr(self, "_client", None),
-        )
+        """Close the underlying FalkorDB connection, after any build still in flight."""
+        self._closing = True
         try:
+            if self._connecting is not None:
+                # Its failure already reached the caller that started it.
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(self._connecting)
+            targets = (
+                getattr(self, "_db", None),
+                getattr(getattr(self, "_db", None), "connection", None),
+                getattr(self, "_client", None),
+            )
             for target in targets:
                 if target is None:
                     continue
@@ -268,7 +310,8 @@ class FalkorClient:
         token = _query_trace.set(trace)
         cancelled = False
         try:
-            result = await self._graph.query(cypher, params, timeout=self._query_timeout_ms)
+            graph = await self._connected_graph()
+            result = await graph.query(cypher, params, timeout=self._query_timeout_ms)
         except asyncio.CancelledError:
             cancelled = True
             stage_timing.record("falkor_query_cancelled", 0.0)
@@ -449,6 +492,7 @@ class FalkorClient:
         await self._wait_for_unique_constraint(label, prop)
 
     async def _execute_command(self, *parts: Any) -> Any:
+        await self._connected_graph()
         targets = (
             getattr(self, "_db", None),
             getattr(getattr(self, "_db", None), "connection", None),

@@ -8,6 +8,7 @@ store are never listed, and read-only, so it never creates the graph.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import logging
 from collections.abc import Awaitable, Callable
@@ -45,7 +46,9 @@ async def list_graph_namespaces(
     """
     from falkordb.asyncio import FalkorDB
 
-    store = FalkorDB(
+    # The constructor sends a blocking INFO, so it runs in a thread, off the event loop.
+    store = await asyncio.to_thread(
+        FalkorDB,
         host=host,
         port=port,
         password=password,
