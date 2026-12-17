@@ -2,14 +2,38 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use gobby_core::git_child::GitExit;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
+use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
+use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_workflows::engine::observers::Read;
+use gobby_workflows::engine::{FactReads, read_status_paths};
 use gobby_workflows::evidence::receipt::BackgroundReceipt;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
+
+const OPERATIONS_VARIABLE: &str = "git_operation_ownership";
+const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+const STATUS_ARGS: &[&str] = &[
+    "-c",
+    "core.fsmonitor=false",
+    "--literal-pathspecs",
+    "--no-optional-locks",
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--untracked-files=all",
+];
 
 /// The stored session and machine established by hook admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,6 +78,13 @@ pub trait GitOperationHost: Send + Sync {
         change: OperationChange<'a>,
     ) -> BoxFut<'a, Result<(), GitOperationError>>;
 
+    /// An owned mutation with its own deadline, independent of the hook delivery.
+    fn rollback_entries(
+        &self,
+        scope: GitOperationScope,
+        change: OperationChange<'static>,
+    ) -> BoxFut<'static, Result<(), GitOperationError>>;
+
     fn operation_identity<'a>(
         &'a self,
         scope: GitOperationScope,
@@ -74,48 +105,507 @@ pub trait GitOperationHost: Send + Sync {
     ) -> BoxFut<'a, Result<bool, GitOperationError>>;
 }
 
+/// The hub and checkout reads for a single admitted hook delivery.
+pub struct HubGitOperationHost<'a> {
+    pool: Arc<Pool>,
+    reads: &'a dyn FactReads,
+    scope: GitOperationScope,
+    deadline: Instant,
+}
+
+impl<'a> HubGitOperationHost<'a> {
+    /// `reads` must be bound to the same admitted origin as `scope`.
+    pub fn new(
+        pool: Arc<Pool>,
+        reads: &'a dyn FactReads,
+        scope: GitOperationScope,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            pool,
+            reads,
+            scope,
+            deadline,
+        }
+    }
+
+    fn require_scope(&self, scope: GitOperationScope) -> Result<(), GitOperationError> {
+        if self.scope != scope {
+            return Err(GitOperationError::Unavailable);
+        }
+        Ok(())
+    }
+}
+
+impl GitOperationHost for HubGitOperationHost<'_> {
+    fn read_entries(
+        &self,
+        scope: GitOperationScope,
+    ) -> BoxFut<'_, Result<Map<String, Value>, GitOperationError>> {
+        Box::pin(async move {
+            self.require_scope(scope)?;
+            tokio::time::timeout_at(self.deadline.into(), async {
+                let client = self
+                    .pool
+                    .get()
+                    .await
+                    .map_err(|_| GitOperationError::Unavailable)?;
+                let row = client
+                    .query_opt(
+                        "SELECT v.variables -> $3::text FROM sessions AS s
+                     LEFT JOIN session_variables AS v ON v.session_id = s.id
+                     WHERE s.id = $1 AND s.machine_id = $2",
+                        &[&scope.session_id, &scope.machine_id, &OPERATIONS_VARIABLE],
+                    )
+                    .await
+                    .map_err(|_| GitOperationError::Unavailable)?
+                    .ok_or(GitOperationError::Unavailable)?;
+                let entries: Option<Value> =
+                    row.try_get(0).map_err(|_| GitOperationError::Unavailable)?;
+                Ok(match entries {
+                    Some(Value::Object(entries)) => entries,
+                    _ => Map::new(),
+                })
+            })
+            .await
+            .map_err(|_| GitOperationError::Unavailable)?
+        })
+    }
+
+    fn mutate_entries<'a>(
+        &'a self,
+        scope: GitOperationScope,
+        change: OperationChange<'a>,
+    ) -> BoxFut<'a, Result<(), GitOperationError>> {
+        Box::pin(async move {
+            self.require_scope(scope)?;
+            mutate_hub_entries(&self.pool, scope, self.deadline, change).await
+        })
+    }
+
+    fn rollback_entries(
+        &self,
+        scope: GitOperationScope,
+        change: OperationChange<'static>,
+    ) -> BoxFut<'static, Result<(), GitOperationError>> {
+        let admission = self.require_scope(scope);
+        let pool = Arc::clone(&self.pool);
+        Box::pin(async move {
+            admission?;
+            mutate_hub_entries(&pool, scope, Instant::now() + ROLLBACK_TIMEOUT, change).await
+        })
+    }
+
+    fn operation_identity<'a>(
+        &'a self,
+        scope: GitOperationScope,
+        root: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, GitOperationError>> {
+        Box::pin(async move {
+            self.require_scope(scope)?;
+            if !Path::new(root).is_absolute() {
+                return Err(GitOperationError::Unavailable);
+            }
+            self.reads
+                .operation_identity(root)
+                .await
+                .map_err(|_| GitOperationError::Unavailable)
+        })
+    }
+
+    fn worktree_digests<'a>(
+        &'a self,
+        scope: GitOperationScope,
+        root: &'a str,
+    ) -> BoxFut<'a, Result<Option<DirtyHashes>, GitOperationError>> {
+        Box::pin(async move {
+            self.require_scope(scope)?;
+            let timeout = self
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(10));
+            let Ok(output) = self.reads.git(root, STATUS_ARGS, timeout).await else {
+                return Ok(None);
+            };
+            if output.status != GitExit::Code(0) {
+                return Ok(None);
+            }
+            let Some(paths) = read_status_paths(&output.stdout) else {
+                return Ok(None);
+            };
+            let mut fingerprints = self.reads.file_fingerprints(root, &paths).await;
+            Ok(Some(
+                paths
+                    .into_iter()
+                    .map(|path| {
+                        let digest = match fingerprints.remove(&path) {
+                            Some(Read::Available(digest)) => digest,
+                            _ => None,
+                        };
+                        (path, digest)
+                    })
+                    .collect(),
+            ))
+        })
+    }
+
+    fn live_peer_owns<'a>(
+        &'a self,
+        scope: GitOperationScope,
+        root: &'a str,
+        identity: Option<&'a str>,
+    ) -> BoxFut<'a, Result<bool, GitOperationError>> {
+        Box::pin(async move {
+            self.require_scope(scope)?;
+            tokio::time::timeout_at(self.deadline.into(), async {
+                let client = self.pool.get().await.map_err(|_| GitOperationError::Unavailable)?;
+                let row = client.query_one(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM sessions AS s
+                         JOIN session_variables AS v ON v.session_id = s.id
+                         CROSS JOIN LATERAL (SELECT v.variables -> $4::text -> $5::text AS entry) AS op
+                         WHERE s.machine_id = $1 AND s.id <> $2 AND s.status = ANY($3)
+                           AND (op.entry -> 'pending' = 'true'::jsonb
+                                OR op.entry -> 'identity' = to_jsonb($6::text))
+                     )",
+                    &[&scope.machine_id, &scope.session_id, &TERMINAL_OWNER_STATUSES.as_slice(),
+                      &OPERATIONS_VARIABLE, &root, &identity],
+                ).await.map_err(|_| GitOperationError::Unavailable)?;
+                row.try_get(0).map_err(|_| GitOperationError::Unavailable)
+            }).await.map_err(|_| GitOperationError::Unavailable)?
+        })
+    }
+}
+
+async fn mutate_hub_entries(
+    pool: &Pool,
+    scope: GitOperationScope,
+    deadline: Instant,
+    change: OperationChange<'_>,
+) -> Result<(), GitOperationError> {
+    let lock = SessionVariableMutation {
+        session_id: scope.session_id,
+    };
+    tokio::time::timeout_at(
+        deadline.into(),
+        pool.transaction(Some(&lock), async move |tx| {
+            let rows = session_rows(
+                tx,
+                SessionSelector::SessionIds(&[scope.session_id]),
+                RowLock::ForUpdate,
+            )
+            .await?;
+            if !rows
+                .first()
+                .is_some_and(|row| row.machine_id == scope.machine_id)
+            {
+                return Ok::<_, SessionVariableError>(Err(GitOperationError::Unavailable));
+            }
+            mutate_in(
+                tx,
+                scope.session_id,
+                &[OPERATIONS_VARIABLE],
+                false,
+                |variables| {
+                    let mut entries = match variables.remove(OPERATIONS_VARIABLE) {
+                        Some(Value::Object(entries)) => entries,
+                        _ => Map::new(),
+                    };
+                    match change(&mut entries) {
+                        Ok(true) => {
+                            variables
+                                .insert(OPERATIONS_VARIABLE.to_owned(), Value::Object(entries));
+                            (Ok(()), true)
+                        }
+                        Ok(false) => (Ok(()), false),
+                        Err(error) => (Err(error), false),
+                    }
+                },
+            )
+            .await
+        }),
+    )
+    .await
+    .map_err(|_| GitOperationError::Unavailable)?
+    .map_err(|_| GitOperationError::Unavailable)?
+}
+
+/// Owns publication rollback until begin succeeds, including when the delivery is dropped.
+struct BeginRollback<'a> {
+    host: &'a dyn GitOperationHost,
+    scope: GitOperationScope,
+    published: Map<String, Value>,
+}
+
+impl BeginRollback<'_> {
+    fn start(&mut self) -> Option<tokio::task::JoinHandle<Result<(), GitOperationError>>> {
+        if self.published.is_empty() {
+            return None;
+        }
+        let published = std::mem::take(&mut self.published);
+        let cleanup = self.host.rollback_entries(
+            self.scope,
+            Box::new(move |entries| {
+                Ok(cancel_entries(entries, |root, entry| {
+                    published.get(root) == Some(entry)
+                }))
+            }),
+        );
+        Some(tokio::spawn(async move {
+            let result = cleanup.await;
+            if result.is_err() {
+                tracing::warn!("Could not roll back an incomplete Git operation reservation");
+            }
+            result
+        }))
+    }
+}
+
+impl Drop for BeginRollback<'_> {
+    fn drop(&mut self) {
+        // Dropping a Tokio JoinHandle detaches the bounded cleanup rather than aborting it.
+        drop(self.start());
+    }
+}
+
 /// Coordinates the admitted BeforeTool and AfterTool calls for one operation.
 pub struct GitOperationOwnership<'a> {
-    _host: &'a dyn GitOperationHost,
+    host: &'a dyn GitOperationHost,
 }
 
 impl<'a> GitOperationOwnership<'a> {
     pub fn new(host: &'a dyn GitOperationHost) -> Self {
-        Self { _host: host }
+        Self { host }
     }
 
     pub async fn begin_git_operation_call(
         &self,
-        _scope: GitOperationScope,
-        _execution_id: &str,
-        _roots: &[&str],
+        scope: GitOperationScope,
+        execution_id: &str,
+        roots: &[&str],
     ) -> Result<(), GitOperationError> {
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let started_at = (OffsetDateTime::now_utc() - OffsetDateTime::UNIX_EPOCH).as_seconds_f64();
+        let mut identities = Vec::with_capacity(roots.len());
+        for &root in roots {
+            identities.push((root, self.host.operation_identity(scope, root).await?));
+        }
+        let mut snapshots = Vec::with_capacity(identities.len());
+        for (root, identity) in identities {
+            let Some(hashes) = self.host.worktree_digests(scope, root).await? else {
+                return Err(GitOperationError::Refused(format!(
+                    "Cannot inspect Git operation input paths in {root}."
+                )));
+            };
+            snapshots.push((root, identity, hashes));
+        }
+        let mut rollback = BeginRollback {
+            host: self.host,
+            scope,
+            published: Map::new(),
+        };
+        self.host
+            .mutate_entries(
+                scope,
+                Box::new(|entries| {
+                    let mut changed = false;
+                    for (root, identity, hashes) in &snapshots {
+                        let previous = entries.get(*root).filter(|entry| entry.is_object());
+                        if previous
+                            .and_then(|entry| entry.get("call_id"))
+                            .and_then(Value::as_str)
+                            == Some(execution_id)
+                        {
+                            continue;
+                        }
+                        if previous.is_some_and(is_pending) {
+                            return Err(GitOperationError::Refused(format!(
+                                "A Git operation call is still running in {root}."
+                            )));
+                        }
+                        let continuation = previous.filter(|entry| {
+                            identity.as_deref().is_some_and(|identity| {
+                                entry.get("identity").and_then(Value::as_str) == Some(identity)
+                            })
+                        });
+                        let started_at = match continuation {
+                            Some(entry) => entry
+                                .get("started_at")
+                                .filter(|value| value.is_number())
+                                .cloned()
+                                .ok_or(GitOperationError::Unavailable)?,
+                            None => json!(started_at),
+                        };
+                        let entry = json!({
+                            "call_id": execution_id, "pending": true, "started_at": started_at,
+                            "before": identity, "before_hashes": hashes,
+                            "continuing": continuation.is_some(), "previous": continuation,
+                        });
+                        rollback.published.insert((*root).to_owned(), entry.clone());
+                        entries.insert((*root).to_owned(), entry);
+                        changed = true;
+                    }
+                    Ok(changed)
+                }),
+            )
+            .await?;
+
+        // Publish first so concurrent contenders cannot both miss each other.
+        for (root, identity, _) in snapshots {
+            match self
+                .host
+                .live_peer_owns(scope, root, identity.as_deref())
+                .await
+            {
+                Ok(false) => {}
+                result => {
+                    if let Some(cleanup) = rollback.start() {
+                        cleanup
+                            .await
+                            .map_err(|_| GitOperationError::Unavailable)??;
+                    }
+                    return match result {
+                        Ok(_) => Err(GitOperationError::Refused(format!(
+                            "Another live session owns the Git operation in {root}."
+                        ))),
+                        Err(error) => Err(error),
+                    };
+                }
+            }
+        }
+        rollback.published.clear();
         Ok(())
     }
 
     pub async fn cancel_git_operation_call(
         &self,
-        _scope: GitOperationScope,
-        _execution_id: &str,
+        scope: GitOperationScope,
+        execution_id: &str,
     ) -> Result<(), GitOperationError> {
-        Ok(())
+        self.host
+            .mutate_entries(
+                scope,
+                Box::new(|entries| {
+                    Ok(cancel_entries(entries, |_, entry| {
+                        pending_call(entry, execution_id)
+                    }))
+                }),
+            )
+            .await
     }
 
     pub async fn defer_git_operation_call(
         &self,
-        _scope: GitOperationScope,
-        _execution_id: &str,
-        _receipt: &BackgroundReceipt,
-        _job_tree: Option<&Map<String, Value>>,
+        scope: GitOperationScope,
+        execution_id: &str,
+        receipt: &BackgroundReceipt,
+        job_tree: Option<&Map<String, Value>>,
     ) -> Result<(), GitOperationError> {
-        Ok(())
+        self.host
+            .mutate_entries(
+                scope,
+                Box::new(|entries| {
+                    let mut changed = false;
+                    for entry in entries
+                        .values_mut()
+                        .filter(|entry| pending_call(entry, execution_id))
+                    {
+                        if let Some(entry) = entry.as_object_mut() {
+                            entry.insert("output_path".into(), json!(receipt.output_path));
+                            entry.insert("job_id".into(), json!(receipt.job_id));
+                            entry.insert("job_tree".into(), json!(job_tree));
+                            changed = true;
+                        }
+                    }
+                    Ok(changed)
+                }),
+            )
+            .await
     }
 
     pub async fn finish_git_operation_call(
         &self,
-        _scope: GitOperationScope,
-        _execution_id: &str,
+        scope: GitOperationScope,
+        execution_id: &str,
     ) -> Result<(), GitOperationError> {
+        for (root, entry) in self.host.read_entries(scope).await? {
+            if !pending_call(&entry, execution_id) {
+                continue;
+            }
+            let identity = self.host.operation_identity(scope, &root).await?;
+            let proven = entry.get("before").is_none_or(Value::is_null)
+                || entry.get("continuing") == Some(&Value::Bool(true));
+            let mut completed = None;
+            if let Some(identity) = identity.filter(|_| proven)
+                && let Some(mut hashes) = self.host.worktree_digests(scope, &root).await?
+                && let Some(started_at) = entry.get("started_at").filter(|value| value.is_number())
+            {
+                retain_proven_hashes(&entry, &mut hashes);
+                completed = Some(json!({
+                    "call_id": execution_id, "started_at": started_at,
+                    "identity": identity, "hashes": hashes,
+                }));
+            }
+            self.host
+                .mutate_entries(
+                    scope,
+                    Box::new(move |entries| {
+                        if entries.get(&root) != Some(&entry) {
+                            return Ok(false);
+                        }
+                        if let Some(completed) = completed {
+                            entries.insert(root, completed);
+                        } else {
+                            entries.remove(&root);
+                        }
+                        Ok(true)
+                    }),
+                )
+                .await?;
+        }
         Ok(())
     }
+}
+
+fn is_pending(entry: &Value) -> bool {
+    entry.get("pending") == Some(&Value::Bool(true))
+}
+
+fn pending_call(entry: &Value, execution_id: &str) -> bool {
+    is_pending(entry) && entry.get("call_id").and_then(Value::as_str) == Some(execution_id)
+}
+
+fn cancel_entries(
+    entries: &mut Map<String, Value>,
+    mut matches: impl FnMut(&str, &Value) -> bool,
+) -> bool {
+    let mut changed = false;
+    entries.retain(|root, entry| {
+        if !matches(root, entry) {
+            return true;
+        }
+        changed = true;
+        if let Some(previous) = entry.get("previous").filter(|value| value.is_object()) {
+            *entry = previous.clone();
+            true
+        } else {
+            false
+        }
+    });
+    changed
+}
+
+fn retain_proven_hashes(entry: &Value, hashes: &mut DirtyHashes) {
+    let before = entry.get("before_hashes");
+    let previous = entry.get("previous").and_then(|entry| entry.get("hashes"));
+    hashes.retain(|path, digest| {
+        let old = before.and_then(|before| before.get(path));
+        let unchanged = old.is_some_and(|value| match digest {
+            Some(digest) => value.as_str() == Some(digest.as_str()),
+            None => value.is_null(),
+        });
+        !unchanged || previous.and_then(|previous| previous.get(path)) == old
+    });
 }

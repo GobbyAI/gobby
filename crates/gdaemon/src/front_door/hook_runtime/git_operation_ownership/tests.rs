@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 
@@ -9,28 +9,45 @@ const SCOPE: GitOperationScope = GitOperationScope {
     machine_id: Uuid::from_u128(2),
 };
 
+#[test]
+fn operation_status_preserves_literal_paths_and_both_rename_names() {
+    let status = b"R  new\\name\0old\\name\0?? padded name \0";
+    let paths = read_status_paths(status).expect("valid porcelain status");
+    assert_eq!(
+        paths.into_iter().collect::<Vec<_>>(),
+        [r"new\name", r"old\name", "padded name "]
+    );
+    assert!(read_status_paths(b"R  missing old name\0").is_none());
+}
+
 #[derive(Default)]
 struct State {
     entries: Map<String, Value>,
     identities: BTreeMap<String, Option<String>>,
     digests: BTreeMap<String, DirtyHashes>,
     peer: Option<String>,
+    stall_peer: bool,
     replace_during_digest: Option<(String, Value)>,
 }
 
 #[derive(Default)]
-struct Host(Mutex<State>);
+struct Host {
+    state: Arc<Mutex<State>>,
+    rolled_back: Arc<tokio::sync::Notify>,
+}
 
 impl Host {
     fn with_entries(entries: Value) -> Self {
-        Self(Mutex::new(State {
+        let host = Self::default();
+        *host.state() = State {
             entries: entries.as_object().expect("fixture entries").clone(),
             ..State::default()
-        }))
+        };
+        host
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.0.lock().expect("lock fixture state")
+        self.state.lock().expect("lock fixture state")
     }
 
     fn snapshot(&self, root: &str, identity: Option<&str>, hashes: Value) {
@@ -68,6 +85,21 @@ impl GitOperationHost for Host {
             if change(&mut entries)? {
                 state.entries = entries;
             }
+            Ok(())
+        })
+    }
+
+    fn rollback_entries(
+        &self,
+        scope: GitOperationScope,
+        change: OperationChange<'static>,
+    ) -> BoxFut<'static, Result<(), GitOperationError>> {
+        let state = Arc::clone(&self.state);
+        let rolled_back = Arc::clone(&self.rolled_back);
+        Box::pin(async move {
+            assert_eq!(scope, SCOPE);
+            change(&mut state.lock().expect("lock fixture state").entries)?;
+            rolled_back.notify_one();
             Ok(())
         })
     }
@@ -111,16 +143,50 @@ impl GitOperationHost for Host {
     ) -> BoxFut<'a, Result<bool, GitOperationError>> {
         Box::pin(async move {
             assert_eq!(scope, SCOPE);
-            let state = self.state();
-            let entry = state
-                .entries
-                .get(root)
-                .expect("publish before checking live peers");
-            assert_eq!(entry.get("pending"), Some(&json!(true)));
-            assert_eq!(entry.get("before").and_then(Value::as_str), identity);
-            Ok(state.peer.as_deref() == Some(root))
+            let (stall, conflict) = {
+                let state = self.state();
+                let entry = state
+                    .entries
+                    .get(root)
+                    .expect("publish before checking live peers");
+                assert_eq!(entry.get("pending"), Some(&json!(true)));
+                assert_eq!(entry.get("before").and_then(Value::as_str), identity);
+                (state.stall_peer, state.peer.as_deref() == Some(root))
+            };
+            if stall {
+                std::future::pending::<()>().await;
+            }
+            Ok(conflict)
         })
     }
+}
+
+#[tokio::test]
+async fn delivery_expiry_rolls_back_a_published_continuation() -> Result<(), GitOperationError> {
+    let previous =
+        json!({"call_id": "prior", "identity": "merge-1", "started_at": 42, "hashes": {}});
+    let host = Host::with_entries(json!({"/repo": previous.clone()}));
+    host.snapshot("/repo", Some("merge-1"), json!({}));
+    host.state().stall_peer = true;
+    let owner = GitOperationOwnership::new(&host);
+
+    let result = tokio::time::timeout(
+        Duration::from_millis(10),
+        owner.begin_git_operation_call(SCOPE, "expired", &["/repo"]),
+    )
+    .await;
+    assert!(result.is_err(), "delivery expires during the peer read");
+    tokio::time::timeout(Duration::from_secs(1), host.rolled_back.notified())
+        .await
+        .expect("the cleanup owner survives delivery expiry");
+    assert_eq!(host.state().entries.get("/repo"), Some(&previous));
+
+    host.state().stall_peer = false;
+    owner
+        .begin_git_operation_call(SCOPE, "retry", &["/repo"])
+        .await?;
+    assert_eq!(host.state().entries["/repo"]["call_id"], json!("retry"));
+    Ok(())
 }
 
 #[tokio::test]
