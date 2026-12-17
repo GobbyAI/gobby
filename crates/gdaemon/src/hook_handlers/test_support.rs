@@ -3,12 +3,11 @@ use std::{sync::Arc, time::Duration};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
-use gobby_ingress::seams::HandlerError;
 use gobby_test_support::{
     database::start_migrated_run_database,
     hub_guard::{GuardMode, check_test_hub, database_url_for_tests},
 };
-use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
+use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use time::OffsetDateTime;
 
 pub(super) fn event(event_type: HookEventType) -> HookEvent {
@@ -29,21 +28,6 @@ pub(super) fn event(event_type: HookEventType) -> HookEvent {
     }
 }
 
-pub(super) fn assert_unavailable(
-    event_type: HookEventType,
-    result: Result<HookResponse, HandlerError>,
-) {
-    let Err(HandlerError::SeamUnavailable { message }) = result else {
-        panic!("expected a typed refusal for {}", event_type.as_str());
-    };
-    assert_eq!(
-        message,
-        format!(
-            "native hook handler unavailable for {}",
-            event_type.as_str()
-        ),
-    );
-}
 pub(super) fn with_hook_database(
     test: impl AsyncFnOnce(Arc<Pool>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {

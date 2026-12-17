@@ -31,8 +31,11 @@ pub async fn seed_user_profile(
     write_variables(pool, row, &[("user_profile_content", json!(content))]).await
 }
 
-pub async fn prepare_context_loss(_pool: &Pool, _row: &StartRow) -> Result<(), HandlerError> {
-    Ok(())
+pub async fn prepare_context_loss(pool: &Pool, row: &StartRow) -> Result<(), HandlerError> {
+    update_variables(pool, row, &["handoff_source"], |variables| {
+        variables.remove("handoff_source").is_some()
+    })
+    .await
 }
 
 pub async fn reset_agent_context(pool: &Pool, row: &StartRow) -> Result<(), HandlerError> {
@@ -93,7 +96,10 @@ async fn write_variables(
     .await
 }
 
-pub(super) async fn clear_queued_context(pool: &Pool, row: &StartRow) -> Result<(), HandlerError> {
+pub(in crate::hook_handlers) async fn clear_queued_context(
+    pool: &Pool,
+    row: &StartRow,
+) -> Result<(), HandlerError> {
     update_variables(pool, row, GROK_PENDING_KEYS, |variables| {
         let mut changed = false;
         for key in GROK_PENDING_KEYS {
@@ -128,7 +134,7 @@ pub(super) async fn clear_queued_context(pool: &Pool, row: &StartRow) -> Result<
     .await
 }
 
-async fn update_variables(
+pub(in crate::hook_handlers) async fn update_variables(
     pool: &Pool,
     row: &StartRow,
     keys: &[&str],

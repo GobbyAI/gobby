@@ -1,6 +1,9 @@
 use super::*;
-use crate::hook_handlers::composer::DormantHookHandlers;
 use gobby_ingress::handlers::enrichment::SessionRefRead;
+
+mod native;
+mod ports;
+pub(super) use native::ReplayNative;
 
 pub(super) struct ReplaySessionRefs<'a>(pub &'a HookRows<'a>);
 
@@ -22,15 +25,17 @@ struct Call {
 }
 
 pub(super) struct ObservedComposer {
-    inner: DormantHookHandlers,
     calls: Mutex<Vec<Call>>,
+    startup_setups: AtomicUsize,
+    startup_target: AtomicBool,
 }
 
 impl ObservedComposer {
     fn new() -> Self {
         Self {
-            inner: DormantHookHandlers,
             calls: Mutex::default(),
+            startup_setups: AtomicUsize::new(0),
+            startup_target: AtomicBool::new(false),
         }
     }
 
@@ -90,11 +95,29 @@ impl ObservedComposer {
             "native output differs in fields {:?}",
             differing_fields(&expected["native_output"], &observed.output)
         );
+        self.startup_target.store(
+            observed.event_type == HookEventType::SessionStart,
+            Ordering::Relaxed,
+        );
+        Ok(())
+    }
+
+    pub(super) fn check_empty_target(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.calls.lock().unwrap().is_empty(),
+            "inner composer ran before admission"
+        );
         Ok(())
     }
 }
 
-impl HookHandlers for ObservedComposer {
+pub(super) struct ObservedDelivery<'a> {
+    pub trace: &'a ObservedComposer,
+    pub inner: &'a dyn HookHandlers,
+    pub setup: bool,
+}
+
+impl HookHandlers for ObservedDelivery<'_> {
     fn has_handler(&self, event_type: HookEventType) -> bool {
         self.inner.has_handler(event_type)
     }
@@ -103,21 +126,43 @@ impl HookHandlers for ObservedComposer {
         &'a self,
         event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
-        self.record(event.event_type, self.inner.handle_session_start(event))
+        let event_type = event.event_type;
+        let response = self.inner.handle_session_start(event);
+        if self.setup {
+            Box::pin(async move {
+                let response = response.await?;
+                self.trace.startup_setups.fetch_add(1, Ordering::Relaxed);
+                Ok(response)
+            })
+        } else {
+            self.trace.record(event_type, response)
+        }
     }
 
     fn handle_session_end<'a>(
         &'a self,
         event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
-        self.record(event.event_type, self.inner.handle_session_end(event))
+        let event_type = event.event_type;
+        let response = self.inner.handle_session_end(event);
+        if self.setup {
+            response
+        } else {
+            self.trace.record(event_type, response)
+        }
     }
 
     fn handle_event<'a>(
         &'a self,
         event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
-        self.record(event.event_type, self.inner.handle_event(event))
+        let event_type = event.event_type;
+        let response = self.inner.handle_event(event);
+        if self.setup {
+            response
+        } else {
+            self.trace.record(event_type, response)
+        }
     }
 }
 
@@ -144,6 +189,8 @@ fn dormant_composer_replays_active_owner_corpus() -> Result<()> {
     ];
     let mut ids = BTreeSet::new();
     let mut differences = Vec::new();
+    let mut startup_setups = 0;
+    let mut startup_targets = 0;
     for file in files {
         let corpus: Value = serde_json::from_str(file)?;
         for row in corpus["cases"].as_array().context("recorded cases")? {
@@ -152,19 +199,17 @@ fn dormant_composer_replays_active_owner_corpus() -> Result<()> {
                 continue;
             }
             anyhow::ensure!(ids.insert(id.to_owned()), "duplicate case {id}");
+            let composer = ObservedComposer::new();
             let result = match id {
                 // The linked hook_execution witness exercises the actual node front door.
                 "claude-node-session-missing-row" => {
                     anyhow::ensure!(row["scenario"] == "node_session_missing_row");
                     continue;
                 }
-                "failing-get-machine-id" => {
-                    collaborator_faults::recorded_machine_identity_failure_refuses_before_admission(
-                    )
-                }
-                _ => replay_inner(row, &manifest, false, false, Some(&ObservedComposer::new()))
-                    .map(|_| ()),
+                _ => replay_inner(row, &manifest, false, false, Some(&composer)).map(|_| ()),
             };
+            startup_setups += composer.startup_setups.load(Ordering::Relaxed);
+            startup_targets += usize::from(composer.startup_target.load(Ordering::Relaxed));
             if let Err(error) = result {
                 differences.push(format!("{id}: {error:#}"));
             }
@@ -172,8 +217,12 @@ fn dormant_composer_replays_active_owner_corpus() -> Result<()> {
     }
     anyhow::ensure!(ids.len() == 66, "active corpus inventory drift");
     anyhow::ensure!(
-        differences.is_empty(),
-        "{} composer replay differences:\n{}",
+        startup_setups == 63
+            && startup_targets == 6
+            && ids.contains("claude-session-start")
+            && differences.is_empty(),
+        "SessionStart setup deliveries {startup_setups}/63, targets {startup_targets}/6, named Claude case present: {}; {} composer replay differences:\n{}",
+        ids.contains("claude-session-start"),
         differences.len(),
         differences.join("\n")
     );

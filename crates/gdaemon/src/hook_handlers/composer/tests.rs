@@ -48,6 +48,7 @@ use crate::hook_handlers::{
             startup_claim::ClaimOwner,
         },
     },
+    stop::RecoveryAttempt,
     test_support::{event, with_hook_database},
 };
 use crate::lifecycle::worker_ops::{
@@ -403,10 +404,35 @@ impl WebChatWake for WakeWitness {
     }
 }
 
+const RECOVERY: RecoveryAttempt = RecoveryAttempt {
+    session: SESSION,
+    generation: 8,
+    attempts: 2,
+};
+
+async fn seed_terminal_failure(pool: &Pool, generation: i64) -> anyhow::Result<()> {
+    let entry = format!("session:{SESSION}");
+    let payload = json!({"turn_lifecycle": {
+        "generation": generation, "turn_state": "terminal", "provider_error": {
+            "generation": generation, "attempts": RECOVERY.attempts, "error_type": "server_error"
+        }
+    }});
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO attention_states (entry_id, session_id, attention_id, payload)
+         VALUES ($1, $2, $1, $3) ON CONFLICT (entry_id) DO UPDATE SET payload = EXCLUDED.payload",
+            &[&entry, &SESSION.to_string(), &payload],
+        )
+        .await?;
+    Ok(())
+}
+
 #[test]
 fn delayed_provider_recovery_uses_shared_wake_gate_and_rechecks_binding() -> anyhow::Result<()> {
     with_hook_database(async |pool| {
         seed(&pool, SessionSource::Claude).await?;
+        seed_terminal_failure(&pool, RECOVERY.generation).await?;
         let gate = Arc::new(SharedWakeGate::default());
         let host = Arc::new(WakeWitness::default());
         let binding = || WakeBinding {
@@ -428,6 +454,7 @@ fn delayed_provider_recovery_uses_shared_wake_gate_and_rechecks_binding() -> any
                 job_host.as_ref(),
                 job_host.as_ref(),
                 "Continue.",
+                RECOVERY,
             )
             .await;
             let _ = send.send(outcome);
@@ -461,6 +488,7 @@ fn delayed_provider_recovery_uses_shared_wake_gate_and_rechecks_binding() -> any
             host.as_ref(),
             host.as_ref(),
             "Continue.",
+            RECOVERY,
         )
         .await?;
         assert!(matches!(
@@ -470,6 +498,39 @@ fn delayed_provider_recovery_uses_shared_wake_gate_and_rechecks_binding() -> any
         assert_eq!(host.0.load(Ordering::Relaxed), 1);
         jobs.shutdown().await;
         assert!(jobs.schedule(Duration::ZERO, async {}).is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn delayed_provider_recovery_refuses_superseded_failure() -> anyhow::Result<()> {
+    with_hook_database(async |pool| {
+        seed(&pool, SessionSource::Claude).await?;
+        seed_terminal_failure(&pool, RECOVERY.generation).await?;
+        let gate = SharedWakeGate::default();
+        let host = WakeWitness::default();
+        let held = gate.lock.lock().await;
+        let binding = WakeBinding {
+            session: SESSION,
+            scope: SCOPE,
+            source: "claude",
+            external_id: EXTERNAL,
+        };
+        let wake =
+            wake_after_binding_check(&pool, binding, &gate, &host, &host, "Continue.", RECOVERY);
+        tokio::pin!(wake);
+        tokio::select! {
+            _ = gate.entered.notified() => {},
+            _ = &mut wake => anyhow::bail!("recovery completed without taking the shared wake gate"),
+        }
+        seed_terminal_failure(&pool, RECOVERY.generation + 1).await?;
+        drop(held);
+
+        assert!(
+            wake.await?.is_none(),
+            "superseded failure must not raise attention or wake"
+        );
+        assert_eq!(host.0.load(Ordering::Relaxed), 0);
         Ok(())
     })
 }

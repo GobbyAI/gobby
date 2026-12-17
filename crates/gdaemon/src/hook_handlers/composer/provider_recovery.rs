@@ -2,7 +2,7 @@ use std::{future::Future, sync::Mutex, time::Duration};
 
 use gobby_agents::{
     host::AttentionHost,
-    messaging::wake::{LiveWake, WebChatWake},
+    messaging::wake::{LiveWake, WakeRequest, WebChatWake, dispatch_live_wake},
 };
 use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use gobby_sessions::hook_rows::HookMutationScope;
@@ -14,6 +14,7 @@ pub trait WakeSerializer: Send + Sync {
     fn lock(&self, session: Uuid) -> BoxFut<'_, anyhow::Result<OwnedMutexGuard<()>>>;
 }
 
+#[derive(Clone, Copy)]
 pub struct WakeBinding<'a> {
     pub session: Uuid,
     pub scope: HookMutationScope,
@@ -22,14 +23,44 @@ pub struct WakeBinding<'a> {
 }
 
 pub async fn wake_after_binding_check(
-    _pool: &Pool,
-    _binding: WakeBinding<'_>,
-    _gate: &dyn WakeSerializer,
-    _host: &dyn AttentionHost,
-    _web_chat: &dyn WebChatWake,
-    _prompt: &str,
+    pool: &Pool,
+    binding: WakeBinding<'_>,
+    gate: &dyn WakeSerializer,
+    host: &dyn AttentionHost,
+    web_chat: &dyn WebChatWake,
+    prompt: &str,
+    _attempt: crate::hook_handlers::stop::RecoveryAttempt,
 ) -> anyhow::Result<Option<LiveWake>> {
-    Ok(None)
+    let _guard = gate.lock(binding.session).await?;
+    if !still_admitted(pool, binding).await? {
+        return Ok(None);
+    }
+    let request = WakeRequest {
+        session: binding.session,
+        prompt,
+        require_unread: false,
+        bypass_debounce: true,
+    };
+    Ok(Some(dispatch_live_wake(host, web_chat, request).await?))
+}
+
+pub(super) async fn still_admitted(pool: &Pool, binding: WakeBinding<'_>) -> anyhow::Result<bool> {
+    let row = pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3
+             AND source = $4 AND external_id = $5",
+            &[
+                &binding.session,
+                &binding.scope.machine_id,
+                &binding.scope.project_id,
+                &binding.source,
+                &binding.external_id,
+            ],
+        )
+        .await?;
+    Ok(row.is_some())
 }
 
 /// Owns delayed recovery work and closes admission before cancelling it.

@@ -353,6 +353,8 @@ fn replay_inner(
                 )),
                 pulse: ActivityPulse::default(),
                 seed_fixture_startup_mark,
+                composer,
+                pool: Arc::clone(pool),
             };
             let ports = Arc::new(UnboundRulePorts);
             let lifecycle = NativeLifecycle::new(
@@ -497,6 +499,20 @@ fn replay_inner(
             // broker has no recipients, so this does not witness frame delivery.
             let broker = crate::websocket::broker::BroadcastBroker::default();
             let publisher = broker.hook_event_publisher(EpochScope::Local, HUB, None);
+            if let Some(composer) = composer
+                && row["id"] == "failing-get-machine-id"
+            {
+                collaborator_faults::recorded_machine_identity_failure_refuses_before_admission()?;
+                composer.check_empty_target()?;
+                return Ok(ReplayResult {
+                    summary: (
+                        "none",
+                        Verdict::NoNativeOwner,
+                        "native machine identity refused before admission".into(),
+                    ),
+                    collaborator_trace: None,
+                });
+            }
             let broadcast_settings =
                 crate::hook_response_observers::HookBroadcastSettings::default();
             let enricher: &dyn ResponseObservers = if composer.is_some() {
@@ -515,7 +531,6 @@ fn replay_inner(
                 native_broadcaster: Some(&broadcaster),
             };
             let target_composition = HookDispatchComposition {
-                handlers: composer.map_or(composition.handlers, |handlers| handlers),
                 observers: if composer.is_some() {
                     &broadcaster
                 } else if capture_trace && collaborator_trace_lifecycle::tracks(row) {
@@ -897,16 +912,18 @@ fn replay_requires_matching_startup_mark_consumption() {
     assert!(account(&startup, key, &prompt).is_empty());
 }
 
-struct ReplayOwners {
+struct ReplayOwners<'a> {
     bindings: Arc<ComposedObserverReads>,
     pulse: ActivityPulse,
     seed_fixture_startup_mark: bool,
+    composer: Option<&'a composer_replay::ObservedComposer>,
+    pool: Arc<Pool>,
 }
 
 async fn deliver(
     composition: &HookDispatchComposition<'_>,
     fixture: &ReplayPorts,
-    owners: &ReplayOwners,
+    owners: &ReplayOwners<'_>,
     manager: &mut HookManager,
     checkout: &Path,
     row: &Value,
@@ -1057,32 +1074,55 @@ async fn deliver(
     let compaction_reader = compaction_session
         .as_ref()
         .map(|row| SessionTranscriptReader::new(row, HUB, &compaction_roots));
+    let session = platform_id.map(|id| id.to_string());
+    let previous_pulse = session.as_deref().and_then(|id| owners.pulse.last(id));
+    let processor = Arc::new(test_processor(
+        checkout.to_path_buf(),
+        HUB,
+        platform_id.into_iter().collect(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let scope = EpochScope::Local;
+    let caller = HookCallerScope::Project {
+        caller_project: PROJECT,
+        admitted_project: Some(PROJECT),
+    };
+    let native = composer_replay::ReplayNative {
+        composition,
+        pool: &owners.pool,
+        checkout,
+        processor: &processor,
+        deadline,
+        scope,
+        caller: &caller,
+        receipt_id,
+    };
+    let delivery = owners
+        .composer
+        .map(|trace| composer_replay::ObservedDelivery {
+            trace,
+            inner: &native,
+            setup: receipt_id != "active-corpus-target",
+        });
     let replay_composition = HookDispatchComposition {
         transcript: compaction_reader
             .as_ref()
             .map_or(composition.transcript, |reader| reader),
+        handlers: delivery
+            .as_ref()
+            .map_or(composition.handlers, |delivery| delivery),
         ..*composition
     };
-    let session = platform_id.map(|id| id.to_string());
-    let previous_pulse = session.as_deref().and_then(|id| owners.pulse.last(id));
-    let processor = test_processor(
-        checkout.to_path_buf(),
-        HUB,
-        platform_id.into_iter().collect(),
-    );
     let response = replay_composition
         .dispatch_with_owners(
             manager,
             AdmittedDelivery {
                 event: &mut event,
                 receipt_delivery_id: Some(receipt_id),
-                scope: EpochScope::Local,
-                caller: Some(HookCallerScope::Project {
-                    caller_project: PROJECT,
-                    admitted_project: Some(PROJECT),
-                }),
+                scope,
+                caller: Some(caller),
                 received_at: OffsetDateTime::UNIX_EPOCH,
-                deadline: Instant::now() + Duration::from_secs(5),
+                deadline,
                 admission: &mut Release,
             },
             DormantHookOwners {
@@ -1097,7 +1137,8 @@ async fn deliver(
     let mut after = delivery_state(composition, source, external).await?;
     let reported_source = event.data.get("source").and_then(Value::as_str);
     // Bind the dormant writer only after the admitted startup succeeded without a row.
-    if !owners.seed_fixture_startup_mark
+    if owners.composer.is_none()
+        && !owners.seed_fixture_startup_mark
         && event_type == HookEventType::SessionStart
         && after.session.is_none()
         && response

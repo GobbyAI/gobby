@@ -23,13 +23,63 @@ pub struct CurrentProviderFailure {
 
 /// Read the provider failure belonging to an admitted session binding.
 pub async fn current_provider_failure(
-    _pool: &Pool,
-    _session: Uuid,
-    _scope: HookMutationScope,
-    _source: &str,
-    _external_id: &str,
+    pool: &Pool,
+    session: Uuid,
+    scope: HookMutationScope,
+    source: &str,
+    external_id: &str,
 ) -> Result<Option<CurrentProviderFailure>, DomainError> {
-    Ok(None)
+    let entry_id = format!("session:{session}");
+    let row = pool
+        .get()
+        .await
+        .map_err(DomainError::internal)?
+        .query_opt(
+            "SELECT (a.payload -> 'turn_lifecycle')::text FROM sessions s
+             JOIN attention_states a ON a.session_id = s.id::text AND a.entry_id = $6
+             WHERE s.id = $1 AND s.machine_id = $2 AND s.project_id = $3
+               AND s.source = $4 AND s.external_id = $5",
+            &[
+                &session,
+                &scope.machine_id,
+                &scope.project_id,
+                &source,
+                &external_id,
+                &entry_id,
+            ],
+        )
+        .await
+        .map_err(DomainError::internal)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let stored: Option<String> = row.try_get(0).map_err(DomainError::internal)?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    let Json::Object(lifecycle) = Json::parse(&stored).map_err(DomainError::internal)? else {
+        return Ok(None);
+    };
+    let Json::Object(failure) = provider_error(&lifecycle) else {
+        return Ok(None);
+    };
+    let (Some(error_type), Some(Json::Int(attempts)), Some(Json::Int(failure_generation))) = (
+        text_field(&failure, "error_type"),
+        field(&failure, "attempts"),
+        field(&failure, "generation"),
+    ) else {
+        return Ok(None);
+    };
+    let generation = turn_generation(&lifecycle)?;
+    if failure_generation.parse::<i64>().ok() != Some(generation) {
+        return Ok(None);
+    }
+    Ok(Some(CurrentProviderFailure {
+        generation,
+        attempts: attempts.parse().map_err(DomainError::internal)?,
+        error_type: error_type.to_owned(),
+        terminal: text_field(&lifecycle, "turn_state") == Some("terminal"),
+    }))
 }
 
 /// Open a provider-error attention episode for the current terminal failure.

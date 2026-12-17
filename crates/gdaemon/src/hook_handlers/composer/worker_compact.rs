@@ -1,6 +1,9 @@
+use std::time::Duration;
+
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::seams::HandlerError;
 use gobby_workflows::event::SessionSource;
+use serde_json::json;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -21,15 +24,36 @@ pub struct CompactContinuation<'a, C> {
 impl<C: WorkerChannel + Send + 'static> CompactContinuation<'_, C> {
     async fn schedule(
         &self,
-        _session: Uuid,
-        _machine: Uuid,
-        _project: Uuid,
-        _source: &str,
-        _external_id: &str,
+        session: Uuid,
+        machine: Uuid,
+        project: Uuid,
+        source: &str,
+        external_id: &str,
     ) -> Result<(), HandlerError> {
-        Err(HandlerError::SeamUnavailable {
-            message: "Compact continuation worker adapter is unavailable".into(),
-        })
+        let deadline = self.deadline.min(Instant::now() + Duration::from_secs(5));
+        let unavailable = || HandlerError::SeamUnavailable {
+            message: "Compact continuation worker did not confirm its result".into(),
+        };
+        let result = self
+            .worker
+            .invoke(
+                "consume_and_schedule_handoff_compact_continuation",
+                json!({
+                    "session_id": session,
+                    "machine_id": machine,
+                    "project_id": project,
+                    "source": source,
+                    "external_id": external_id,
+                }),
+                deadline,
+            )
+            .await
+            .map_err(|_| unavailable())?;
+        result
+            .get("scheduled")
+            .and_then(serde_json::Value::as_bool)
+            .map(|_| ())
+            .ok_or_else(unavailable)
     }
 }
 

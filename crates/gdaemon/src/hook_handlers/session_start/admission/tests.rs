@@ -474,6 +474,7 @@ async fn active_precreated_row_wins_and_inactive_startup_is_ignored() {
 async fn launch_hint_binds_only_the_current_or_unbound_conversation() {
     for external_id in [EXTERNAL, LAUNCH] {
         let lookup = row(LAUNCH, external_id, "active");
+        let settled = row(LAUNCH, EXTERNAL, "active");
         assert_admission!(
             Script::local([
                 succeeds(Call::Enrich(None), json!({"verified_owner":LAUNCH})),
@@ -482,7 +483,7 @@ async fn launch_hint_binds_only_the_current_or_unbound_conversation() {
                 miss(Call::Bind(LAUNCH)),
             ]),
             &mut start(SessionSource::Claude, "startup"),
-            Ok(StartDisposition::PreCreated(to_row(lookup).unwrap())),
+            Ok(StartDisposition::PreCreated(to_row(settled).unwrap())),
         );
     }
 

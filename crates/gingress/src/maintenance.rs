@@ -24,14 +24,47 @@ pub const STARTUP_MARK_RETENTION: TimeDelta = TimeDelta::hours(7 * 24);
 
 /// Retire hook receipts and force-continue budgets for one admitted session.
 pub async fn retire_session_hook_effects(
-    _pool: &Pool,
-    _session: Uuid,
-    _scope: HookMutationScope,
-    _source: &str,
-    _external_id: &str,
-    _now: DateTime<Utc>,
+    pool: &Pool,
+    session: Uuid,
+    scope: HookMutationScope,
+    source: &str,
+    external_id: &str,
+    now: DateTime<Utc>,
 ) -> anyhow::Result<u64> {
-    Ok(0)
+    let now = timestamp(now);
+    let budgets = pool
+        .transaction(None, async |tx: &Transaction<'_>| {
+            let row = tx
+                .query_opt(
+                    "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3
+                     AND source = $4 AND external_id = $5 FOR SHARE",
+                    &[
+                        &session,
+                        &scope.machine_id,
+                        &scope.project_id,
+                        &source,
+                        &external_id,
+                    ],
+                )
+                .await?;
+            if row.is_none() {
+                return Ok(0);
+            }
+            tx.execute(
+                "UPDATE hook_receipt_effects
+                 SET state = 'terminal-undelivered', transition_at = $2::text::timestamptz
+                 WHERE session_id = $1 AND state IN ('prepared', 'released')",
+                &[&session, &now],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM hook_force_continue_budgets WHERE session_id = $1",
+                &[&session],
+            )
+            .await
+        })
+        .await?;
+    Ok(budgets)
 }
 
 /// One bounded prune pass over terminal receipt rows and stale force-continue budgets.
