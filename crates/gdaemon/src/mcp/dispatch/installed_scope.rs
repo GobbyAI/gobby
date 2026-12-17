@@ -42,6 +42,7 @@ pub(super) struct AdmittedScopeSession {
 struct InstalledScopeSnapshot {
     session: AdmittedScopeSession,
     definition: AgentDefinitionIdentity,
+    binding_version: Option<String>,
     revision: RevisionVector,
     selection: RuleSelection,
     audience: Option<String>,
@@ -148,6 +149,7 @@ fn project_installed_scope(
     Ok(InstalledScopeSnapshot {
         session,
         definition: identity,
+        binding_version: None,
         revision: before,
         selection: installed_rule_selection(&definition),
         audience,
@@ -162,12 +164,14 @@ async fn resolve_installed_scope<R, D>(
 ) -> Result<InstalledScopeSnapshot, PolicyError>
 where
     R: Future<Output = Result<RevisionVector, PolicyError>>,
-    D: Future<Output = Result<EffectiveAgentDefinition, PolicyError>>,
+    D: Future<Output = Result<(EffectiveAgentDefinition, String), PolicyError>>,
 {
     let before = read_revision().await?;
-    let definition = read_effective_definition(session).await?;
+    let (definition, binding_version) = read_effective_definition(session).await?;
     let after = read_revision().await?;
-    project_installed_scope(session, definition, before, after)
+    let mut snapshot = project_installed_scope(session, definition, before, after)?;
+    snapshot.binding_version = Some(binding_version);
+    Ok(snapshot)
 }
 
 async fn resolve_installed_scope_from_hub(
@@ -200,7 +204,7 @@ async fn resolve_installed_scope_from_hub(
             if current_definition_binding(&pool, admitted).await? != binding {
                 return Err(PolicyError::Unavailable);
             }
-            Ok(definition)
+            Ok((definition, binding.version))
         },
     )
     .await
@@ -228,6 +232,8 @@ pub(super) async fn evaluate_installed_scope_from_hub(
 struct DefinitionBinding {
     id: String,
     name: String,
+    // PostgreSQL's tuple version is compared only across this evaluation's reads.
+    version: String,
 }
 
 /// Reads activation provenance and the current session project together.
@@ -238,7 +244,7 @@ async fn current_definition_binding(
     pool.read_snapshot(async |tx| {
         let row = tx
             .query_opt(
-                "SELECT b.definition_id::text, d.name
+                "SELECT b.definition_id::text, d.name, b.xmin::text
                  FROM session_agent_definition_bindings AS b
                  JOIN sessions AS s ON s.id = b.session_id
                  JOIN agent_definitions AS d ON d.id = b.definition_id
@@ -253,6 +259,7 @@ async fn current_definition_binding(
         Ok(Some(DefinitionBinding {
             id: row.try_get(0)?,
             name: row.try_get(1)?,
+            version: row.try_get(2)?,
         }))
     })
     .await
@@ -508,26 +515,34 @@ async fn installed_scope_decision_rechecks_the_stable_binding_after_evaluation()
         "read the same admitted binding before returning the decision"
     );
 
-    let (_, definition, _) = fixture(json!({"_audience": "fixture-audience"}));
-    let snapshot = project_installed_scope(session, definition, revision, revision)
-        .expect("the initial admitted definition is available");
-    assert_eq!(
-        evaluate_with_current_binding(
-            &driver,
-            &source,
-            snapshot,
-            session,
-            call,
-            |admitted| async move {
-                let (_, mut definition, _) = fixture(json!({"_audience": "fixture-audience"}));
-                definition.identity.id = Uuid::from_u128(6).to_string();
-                project_installed_scope(admitted, definition, revision, revision)
-            }
-        )
-        .await,
-        Err(PolicyError::Unavailable),
-        "a different binding must withhold the decision even at the same registry revision"
-    );
+    for (replacement, version) in [(Some(Uuid::from_u128(6)), None), (None, Some("2"))] {
+        let (_, definition, _) = fixture(json!({"_audience": "fixture-audience"}));
+        let mut snapshot = project_installed_scope(session, definition, revision, revision)
+            .expect("the initial admitted definition is available");
+        snapshot.binding_version = version.map(|_| "1".to_owned());
+        assert_eq!(
+            evaluate_with_current_binding(
+                &driver,
+                &source,
+                snapshot,
+                session,
+                call.clone(),
+                |admitted| async move {
+                    let (_, mut definition, _) = fixture(json!({"_audience": "fixture-audience"}));
+                    if let Some(id) = replacement {
+                        definition.identity.id = id.to_string();
+                    }
+                    let mut current =
+                        project_installed_scope(admitted, definition, revision, revision)?;
+                    current.binding_version = version.map(str::to_owned);
+                    Ok(current)
+                }
+            )
+            .await,
+            Err(PolicyError::Unavailable),
+            "a different binding must withhold the decision even at the same registry revision"
+        );
+    }
 }
 
 #[test]
@@ -537,6 +552,7 @@ fn admitted_installed_scope_snapshot_preserves_verified_audience() {
     assert_eq!(
         project_installed_scope(session, definition, revision, revision),
         Ok(InstalledScopeSnapshot {
+            binding_version: None,
             session,
             definition: identity,
             revision,
@@ -616,7 +632,7 @@ async fn admitted_installed_scope_resolution_brackets_the_effective_definition_r
         |admitted_session| async move {
             assert_eq!(admitted_session, session);
             definition_reads.borrow_mut().push("effective definition");
-            Ok(definition)
+            Ok((definition, "fixture-version".to_owned()))
         },
     )
     .await
@@ -624,6 +640,7 @@ async fn admitted_installed_scope_resolution_brackets_the_effective_definition_r
 
     assert_eq!(snapshot.session, session);
     assert_eq!(snapshot.definition, identity);
+    assert_eq!(snapshot.binding_version.as_deref(), Some("fixture-version"));
     assert_eq!(snapshot.revision, revision);
     assert_eq!(
         reads.into_inner(),
