@@ -6,6 +6,7 @@ use gobby_workflows::event::HookEventType;
 pub mod after_tool;
 pub mod agent;
 pub mod compaction;
+pub mod composer;
 pub mod observation;
 pub mod session_end;
 pub mod session_start;
