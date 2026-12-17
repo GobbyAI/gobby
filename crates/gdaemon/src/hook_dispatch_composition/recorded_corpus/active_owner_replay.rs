@@ -299,6 +299,7 @@ fn replay_inner(
             let observed_fixture = collaborator_trace::ObservedFixture {
                 inner: fixture,
                 trace: &recorder,
+                native_broadcaster: None,
             };
             let deferred = HubDeferredMaterialization {
                 pool: Arc::clone(pool),
@@ -391,8 +392,32 @@ fn replay_inner(
                 recorder.clear();
             }
 
+            // Only the selected target observes native broadcast returns. The isolated
+            // broker has no recipients, so this does not witness frame delivery.
+            let broker = crate::websocket::broker::BroadcastBroker::default();
+            let publisher = broker.hook_event_publisher(EpochScope::Local, HUB, None);
+            let broadcast_settings =
+                crate::hook_response_observers::HookBroadcastSettings::default();
+            let broadcaster = crate::hook_response_observers::NativeResponseObservers::new(
+                fixture,
+                &publisher,
+                Some(&broadcast_settings),
+            );
+            let lifecycle_observers = collaborator_trace::ObservedFixture {
+                inner: fixture,
+                trace: &recorder,
+                native_broadcaster: Some(&broadcaster),
+            };
+            let target_composition = HookDispatchComposition {
+                observers: if capture_trace && collaborator_trace_lifecycle::tracks(row) {
+                    &lifecycle_observers
+                } else {
+                    composition.observers
+                },
+                ..composition
+            };
             let observed = deliver(
-                &composition,
+                &target_composition,
                 fixture,
                 &owners,
                 &mut manager,

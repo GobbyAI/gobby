@@ -25,6 +25,10 @@ const CASES: &[&str] = &[
     "codex-session-start-compacted",
 ];
 
+pub(super) fn tracks(row: &Value) -> bool {
+    row["id"].as_str().is_some_and(|id| CASES.contains(&id))
+}
+
 #[test]
 fn lifecycle_collaborator_receipts_witness_native_broadcaster_returns() -> Result<()> {
     let manifest: Value = serde_json::from_str(corpus_file!("manifest.json"))?;
@@ -39,7 +43,7 @@ fn lifecycle_collaborator_receipts_witness_native_broadcaster_returns() -> Resul
         let corpus: Value = serde_json::from_str(source)?;
         for row in corpus["cases"].as_array().context("recorded cases")? {
             let id = row["id"].as_str().context("recorded case ID")?;
-            if !CASES.contains(&id) {
+            if !tracks(row) {
                 continue;
             }
             seen.push(id.to_owned());
@@ -65,17 +69,24 @@ fn lifecycle_collaborator_receipts_witness_native_broadcaster_returns() -> Resul
                 ),
                 "{id}: retain the explicit first unverified expected call"
             );
-            let observed: Vec<_> = receipt
-                .observed
+            let expected_broadcast = calls
                 .iter()
-                .filter(|call| {
-                    call.provenance == Provenance::Native
-                        && call.collaborator == "broadcaster"
-                        && call.method == "broadcast_event"
-                        && call.outcome == "ok"
+                .position(|call| {
+                    call.collaborator == "broadcaster" && call.method == "broadcast_event"
                 })
-                .collect();
-            if observed.len() == 1 {
+                .with_context(|| format!("{id}: recorded broadcast"))?;
+            let mut observed = receipt.observed.iter().enumerate().filter(|(_, call)| {
+                call.provenance == Provenance::Native
+                    && call.collaborator == "broadcaster"
+                    && call.method == "broadcast_event"
+                    && call.outcome == "ok"
+            });
+            if let (Some((index, _)), None) = (observed.next(), observed.next()) {
+                assert_eq!(
+                    receipt.evidence[expected_broadcast],
+                    Evidence::Matched(index),
+                    "{id}: ordered broadcaster evidence"
+                );
                 witnessed.push(id.to_owned());
             }
         }

@@ -3,6 +3,7 @@ use std::{collections::VecDeque, fmt};
 use serde::Deserialize;
 
 use super::*;
+use crate::hook_response_observers::NativeResponseObservers;
 use crate::hook_webhooks::HookWebhooks;
 
 const EVENT_GROUPS: &[&str] = &[
@@ -246,6 +247,7 @@ impl Webhooks for ObservedWebhooks {
 pub(super) struct ObservedFixture<'a> {
     pub(super) inner: &'a ReplayPorts,
     pub(super) trace: &'a Recorder,
+    pub(super) native_broadcaster: Option<&'a NativeResponseObservers<'a>>,
 }
 
 impl ResponseObservers for ObservedFixture<'_> {
@@ -267,6 +269,17 @@ impl ResponseObservers for ObservedFixture<'_> {
             let result = self.inner.broadcast(event, response).await;
             self.trace.record(
                 Provenance::Fixture,
+                "broadcaster",
+                "broadcast_event",
+                result.is_ok(),
+            );
+            result?;
+            let Some(broadcaster) = self.native_broadcaster else {
+                return Ok(());
+            };
+            let result = broadcaster.broadcast(event, response).await;
+            self.trace.record(
+                Provenance::Native,
                 "broadcaster",
                 "broadcast_event",
                 result.is_ok(),
