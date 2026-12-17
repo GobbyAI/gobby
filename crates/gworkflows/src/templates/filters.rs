@@ -4,6 +4,8 @@
 use std::fmt;
 use std::ops::Range;
 
+pub use gobby_core::invisible_unicode::InvisibleCounts;
+use gobby_core::invisible_unicode::strip_invisible_unicode;
 use gobby_runtime::classifier::shlex;
 use minijinja::value::{Kwargs, Rest};
 use minijinja::{Environment, Error, ErrorKind, State, UndefinedBehavior, Value};
@@ -530,28 +532,6 @@ fn strict_subject(state: &State, value: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-/// Counts of removed hidden characters; never the payload itself.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct InvisibleCounts {
-    pub tags: usize,
-    pub zero_width: usize,
-    pub bidi: usize,
-    pub controls: usize,
-}
-
-impl InvisibleCounts {
-    pub fn total(&self) -> usize {
-        self.tags + self.zero_width + self.bidi + self.controls
-    }
-
-    fn add(&mut self, other: Self) {
-        self.tags += other.tags;
-        self.zero_width += other.zero_width;
-        self.bidi += other.bidi;
-        self.controls += other.controls;
-    }
-}
-
 /// An untrusted mapping key carries invisible Unicode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UntrustedKeyError;
@@ -563,27 +543,6 @@ impl fmt::Display for UntrustedKeyError {
 }
 
 impl std::error::Error for UntrustedKeyError {}
-
-// Hidden instruction carriers; TAB, LF and CR are kept (`rendering.py:13-18`).
-fn strip_invisible_unicode(text: &str) -> (String, InvisibleCounts) {
-    let mut counts = InvisibleCounts::default();
-    let cleaned = text
-        .chars()
-        .filter(|c| {
-            let code = u32::from(*c);
-            let bucket = match code {
-                0xE0000..=0xE007F => &mut counts.tags,
-                0x200B..=0x200D | 0x2060 | 0xFEFF => &mut counts.zero_width,
-                0x202A..=0x202E | 0x2066..=0x2069 => &mut counts.bidi,
-                0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F..=0x9F => &mut counts.controls,
-                _ => return true,
-            };
-            *bucket += 1;
-            false
-        })
-        .collect();
-    (cleaned, counts)
-}
 
 fn log_invisible_counts(counts: InvisibleCounts, source: &str) {
     if counts.total() > 0 {

@@ -17,6 +17,7 @@ pub mod report_inbox;
 pub mod reported_panes;
 #[cfg(unix)]
 pub mod skills;
+pub mod terminate_run;
 pub mod terminate_verdict;
 
 use channel::ChannelTiming;

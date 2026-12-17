@@ -1,51 +1,15 @@
 //! Dormant verdict for a remote node's termination request.
 
 use chrono::{DateTime, SecondsFormat, Utc};
+pub use gobby_agents::remote_termination::{
+    TerminationRun, TerminationSession, TerminationVerdict,
+};
 use gobby_agents::runs::TerminalAction;
 use gobby_core::admission::py_strip;
 use gobby_core::degradation::redact_terminal_output;
 use gobby_core::json::python_float_repr;
-use uuid::Uuid;
 
 use crate::node_commands::{TerminateBody, TerminateCause};
-
-pub struct TerminationRun<'a> {
-    pub id: Uuid,
-    pub provider: &'a str,
-    pub model: Option<&'a str>,
-    pub agent_name: Option<&'a str>,
-    pub child_session_id: Option<Uuid>,
-    pub terminal_id: Option<&'a str>,
-    pub pid: Option<i64>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub timeout_seconds: Option<f64>,
-    pub turns_used: i64,
-    pub tool_calls_count: i64,
-}
-
-pub struct TerminationSession<'a> {
-    pub id: Uuid,
-    pub external_id: &'a str,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
-    pub last_activity: Option<DateTime<Utc>>,
-    pub context_injected: bool,
-    pub message_count: i32,
-    pub turn_count: i32,
-    pub tool_call_count: i32,
-    pub transcript_path: Option<&'a str>,
-    pub transcript_processed: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum TerminationVerdict {
-    Retry,
-    DoNothing,
-    End {
-        action: TerminalAction,
-        reason: String,
-    },
-}
 
 pub fn classify_termination(
     body: &TerminateBody,
@@ -56,13 +20,33 @@ pub fn classify_termination(
 ) -> TerminationVerdict {
     let detail = redact_terminal_output(&body.detail);
     let pane = redact_terminal_output(&body.pane_tail);
+    classify_redacted(
+        body.cause,
+        &detail,
+        &pane,
+        run,
+        session,
+        now,
+        init_timeout_seconds,
+    )
+}
+
+pub(super) fn classify_redacted(
+    cause: TerminateCause,
+    detail: &str,
+    pane: &str,
+    run: &TerminationRun<'_>,
+    session: Option<&TerminationSession<'_>>,
+    now: DateTime<Utc>,
+    init_timeout_seconds: u64,
+) -> TerminationVerdict {
     let session = session.filter(|session| run.child_session_id == Some(session.id));
     let age = run.started_at.map(|started| {
         let elapsed = now.signed_duration_since(started);
         elapsed.num_seconds() as f64 + f64::from(elapsed.subsec_nanos()) / 1_000_000_000.0
     });
 
-    match body.cause {
+    match cause {
         TerminateCause::DoomLoop => TerminationVerdict::End {
             action: TerminalAction::Fail,
             reason: "doom loop: dismissed loop prompt 3+ times".into(),
@@ -72,10 +56,10 @@ pub fn classify_termination(
             reason: format!(
                 "Provider stall: {detail} (provider={})\n\n{}",
                 run.provider,
-                py_strip(&pane)
+                py_strip(pane)
             ),
         },
-        TerminateCause::Timeout => timeout_verdict(run, session, age, &pane),
+        TerminateCause::Timeout => timeout_verdict(run, session, age, pane),
         TerminateCause::InitTimeout => init_verdict(run, session, age, init_timeout_seconds),
     }
 }
@@ -109,17 +93,21 @@ fn timeout_verdict(
     let reason = if pane.is_empty() {
         reason
     } else {
-        let start = pane
-            .char_indices()
-            .rev()
-            .nth(1999)
-            .map_or(0, |(offset, _)| offset);
         format!(
             "{reason}\n\n--- Last terminal output ---\n{}",
-            &pane[start..]
+            termination_tail(pane)
         )
     };
     TerminationVerdict::End { action, reason }
+}
+
+pub(super) fn termination_tail(pane: &str) -> &str {
+    let start = pane
+        .char_indices()
+        .rev()
+        .nth(1999)
+        .map_or(0, |(offset, _)| offset);
+    &pane[start..]
 }
 
 fn init_verdict(

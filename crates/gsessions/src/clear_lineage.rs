@@ -4,16 +4,19 @@ use chrono::Utc;
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
-use gobby_core::session_variables::mutate_in;
+use gobby_core::session_variables::{SessionVariableTransfer, mutate_in};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::events::StatusEffects;
-use crate::handoff_state::retire_session_handoff;
+use crate::handoff_state::{retire_session_handoff, retire_session_handoff_in};
+use crate::hook_rows::HookMutationScope;
 use crate::model::{SessionRow, TERMINAL_OWNER_STATUSES, terminal_context};
-use crate::mutate::{StatusSink, status_transition, update_status};
+use crate::mutate::{
+    StatusMutationError, StatusSink, status_transition, update_status, update_status_in,
+};
 use crate::register::same_process;
-use crate::store::session_row;
+use crate::store::{RowLock, SessionSelector, session_row, session_rows};
 
 const FRESH_SESSION_RETIRED: &str = "fresh_session_retired";
 
@@ -59,6 +62,111 @@ pub async fn bind_native_clear_successor(
     .await
     .map_err(DomainError::internal)?;
 
+    finish_clear_retirement(pool, predecessor_id, &previous_status, claims, status).await
+}
+
+/// Both identities come from the same admitted clear operation.
+pub struct VerifiedClearSuccessor<'a> {
+    pub scope: HookMutationScope,
+    pub source: &'a str,
+    pub predecessor_id: Uuid,
+    pub predecessor_external_id: &'a str,
+    pub successor_id: Uuid,
+    pub successor_external_id: &'a str,
+}
+
+pub async fn bind_verified_clear_successor(
+    pool: &Pool,
+    clear: VerifiedClearSuccessor<'_>,
+    claims: &dyn ClearSuccessorClaims,
+    status: &StatusSink,
+) -> Result<Option<SessionRow>, DomainError> {
+    if clear.predecessor_id == clear.successor_id {
+        return Ok(None);
+    }
+    let ids = [clear.predecessor_id, clear.successor_id];
+    let lock = SessionVariableTransfer::new(ids);
+    let previous_status = pool
+        .transaction(Some(&lock), async |tx| -> Result<_, StatusMutationError> {
+            let rows =
+                session_rows(tx, SessionSelector::SessionIds(&ids), RowLock::ForUpdate).await?;
+            let find = |id, external: &str| {
+                rows.iter().find(|row| {
+                    row.id == id
+                        && clear.scope.matches(row)
+                        && row.source == clear.source
+                        && row.external_id == external
+                        && row.session_type == "terminal"
+                })
+            };
+            let Some(previous) = find(clear.predecessor_id, clear.predecessor_external_id) else {
+                return Ok(None);
+            };
+            let Some(successor) = find(clear.successor_id, clear.successor_external_id) else {
+                return Ok(None);
+            };
+            let Some(
+                previous_status @ ("active" | "paused" | "waiting" | "idle" | "awaiting_handoff"
+                | "expired"),
+            ) = previous.status.as_deref()
+            else {
+                return Ok(None);
+            };
+            if successor.parent_session_id.is_some()
+                || successor.agent_depth != previous.agent_depth
+                || successor.created_at < previous.created_at
+                || !successor
+                    .status
+                    .as_deref()
+                    .is_some_and(|status| TERMINAL_OWNER_STATUSES.contains(&status))
+            {
+                return Ok(None);
+            }
+            let (Some(Value::Object(previous_context)), Some(Value::Object(successor_context))) = (
+                terminal_context(previous.terminal_context.as_ref()),
+                terminal_context(successor.terminal_context.as_ref()),
+            ) else {
+                return Ok(None);
+            };
+            if !same_process(&successor_context, &previous_context) {
+                return Ok(None);
+            }
+            if update_status_in(tx, previous.id, "expired", None, status.clone())
+                .await?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            retire_session_handoff_in(tx, previous.id).await?;
+            mutate_in(
+                tx,
+                previous.id,
+                &[FRESH_SESSION_RETIRED],
+                false,
+                |variables| {
+                    variables.insert(FRESH_SESSION_RETIRED.to_owned(), Value::Bool(true));
+                    ((), true)
+                },
+            )
+            .await
+            .map_err(DomainError::internal)?;
+            Ok(Some(previous_status.to_owned()))
+        })
+        .await
+        .map_err(|error| error.0)?;
+    let Some(previous_status) = previous_status else {
+        return Ok(None);
+    };
+    finish_clear_retirement(pool, clear.predecessor_id, &previous_status, claims, status).await
+}
+
+async fn finish_clear_retirement(
+    pool: &Pool,
+    predecessor_id: Uuid,
+    previous_status: &str,
+    claims: &dyn ClearSuccessorClaims,
+    status: &StatusSink,
+) -> Result<Option<SessionRow>, DomainError> {
     let candidates = pool
         .transaction(None, async |tx| -> Result<_, TransactionError> {
             tx.query(

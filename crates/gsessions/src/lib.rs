@@ -9,6 +9,7 @@ mod claim_hold;
 pub mod clear_lineage;
 pub mod compact_continuation;
 pub mod composer;
+pub mod context_reuse;
 pub mod detail;
 pub mod end_status;
 pub mod events;

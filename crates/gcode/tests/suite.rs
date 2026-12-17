@@ -31,6 +31,9 @@ mod file_lock_concurrency;
 #[path = "grant_errors.rs"]
 mod grant_errors;
 
+#[path = "managed_anchor.rs"]
+mod managed_anchor;
+
 #[path = "release_workflows.rs"]
 mod release_workflows;
 

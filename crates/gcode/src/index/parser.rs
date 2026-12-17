@@ -114,6 +114,29 @@ pub(crate) fn parse_source_with_semantic(
     )
 }
 
+/// Parses `source` under its checkout-relative name `rel_path`, which is never resolved on disk.
+pub(crate) fn parse_source_named(
+    rel_path: &str,
+    project_id: &str,
+    source: Vec<u8>,
+) -> anyhow::Result<Option<ParseResult>> {
+    let Some(language) = languages::detect_language(rel_path) else {
+        return Ok(None);
+    };
+    parse_source_with_identity(
+        SourceIdentity {
+            rel_path,
+            language,
+            project_id,
+            file_path: Path::new(rel_path),
+            root_path: Path::new(""),
+        },
+        source,
+        &ImportResolutionContext::default(),
+        None,
+    )
+}
+
 struct SourceIdentity<'a> {
     rel_path: &'a str,
     language: &'a str,
