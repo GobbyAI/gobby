@@ -54,3 +54,18 @@ GOBBY_TEST_PROTECT=1 uv run --no-sync pytest \
 ```
 
 Use `GOBBY_PIPELINE_WAIT_CORPUS` to select the scratch recording or replay path.
+
+## MCP steps
+
+`mcp.json` records full Python execution and resume with a synthetic tool proxy.
+It captures dict and SDK replies, the resulting execution and step state, and
+the repeated calls when a failed run resumes from a completed step.
+
+Replay with the protected test hub configured:
+
+```sh
+GOBBY_TEST_PROTECT=1 uv run --no-sync pytest \
+  tests/contracts/test_pipeline_execution_mcp.py -q
+```
+
+Use `GOBBY_PIPELINE_MCP_CORPUS` to select the scratch recording or replay path.
