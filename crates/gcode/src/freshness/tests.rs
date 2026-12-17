@@ -793,10 +793,10 @@ mod serial_db {
             &test_project_id("gcode-freshness-lock-release"),
             tmp.path(),
         );
-        // Three connections: the content check, the index locks, then the pipeline.
-        // Only the pipeline's is silenced, so the lock connection keeps working,
-        // which is what put the project advisory lock at risk.
-        let port = spawn_limited_hub_relay(&ctx.database_url, 2);
+        // Two connections: one for the content check and the index locks, then the
+        // pipeline's. Only the pipeline's is silenced, so the lock connection keeps
+        // working, which is what put the project advisory lock at risk.
+        let port = spawn_limited_hub_relay(&ctx.database_url, 1);
         let relay_ctx = Context {
             database_url: relay_database_url(&ctx.database_url, port),
             ..ctx.clone()
