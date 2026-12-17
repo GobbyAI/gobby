@@ -669,7 +669,9 @@ async fn call(
     };
     let ordinary = wrapper.is_some() && rest_shapes::ordinary_wrapper_tool(&rest.tool);
     let budget = call_id
-        .and_then(|id| super::request_budget::RequestBudget::new(id, start, ordinary))
+        .and_then(|id| {
+            super::request_budget::RequestBudget::new(id, start, ordinary, &rest.server, &rest.tool)
+        })
         .map(Arc::new);
     let identity = budget
         .as_ref()
