@@ -184,7 +184,7 @@ fn timeout(value: Value) -> Result<Value, DomainError> {
     ))
 }
 
-fn mcp(value: Value) -> Result<Value, DomainError> {
+pub(crate) fn mcp(value: Value) -> Result<Value, DomainError> {
     let mut model = json!({"server": null, "tool": null, "arguments": null, "on_refused": "fail"});
     overlay(&mut model, object(value, "mcp")?);
     require_text(&model["server"], "mcp.server")?;
