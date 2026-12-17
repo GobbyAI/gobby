@@ -1,14 +1,17 @@
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gobby_core::admission::{Caller, Confinement};
 use gobby_core::family::websocket::{
-    WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsHandlerError, WsSchedule, WsSendRefused,
-    WsSender,
+    WsClaimPort, WsConnection, WsConnectionId, WsDisconnectReason, WsFrame, WsHandlerError,
+    WsLifecyclePort, WsSchedule, WsSendRefused, WsSender,
 };
 use gobby_core::route_family::BoxFut;
 use gobby_core::voice::AttachedVoice;
+use gobby_voice::VoiceService;
 use gobby_voice::attached::AttachedSpeech;
-use gobby_voice::ws::{VoiceTarget, VoiceWs, VoiceWsHost};
+use gobby_voice::stt::{SttEngine, SttError, TranscribeRequest, Transcription};
+use gobby_voice::ws::{VoiceDestination, VoiceTarget, VoiceWs, VoiceWsHost};
 use serde_json::{Map, Value, json};
 
 #[derive(Default)]
@@ -31,26 +34,42 @@ impl WsSender for Socket {
     }
 }
 
-#[derive(Default)]
-struct Host(Mutex<Vec<&'static str>>);
+struct Host {
+    events: Mutex<Vec<&'static str>>,
+    submissions: Mutex<Vec<(String, String, String)>>,
+    timeout: Duration,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            events: Mutex::default(),
+            submissions: Mutex::default(),
+            timeout: Duration::from_secs(1),
+        }
+    }
+}
 
 impl VoiceWsHost for Host {
-    fn resolve(
-        &self,
-        connection: &WsConnection,
-        conversation: Option<&str>,
-    ) -> Option<VoiceTarget> {
-        self.0.lock().unwrap().push("resolve");
-        (connection.id == WsConnectionId::new(1)
-            && matches!(conversation, None | Some("conversation")))
-        .then(|| VoiceTarget {
-            conversation_id: "conversation".into(),
-            session_id: "session".into(),
+    fn resolve<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+        conversation_id: Option<&'a str>,
+    ) -> BoxFut<'a, Option<VoiceTarget>> {
+        Box::pin(async move {
+            self.events.lock().unwrap().push("resolve");
+            (connection.id == WsConnectionId::new(1)
+                && matches!(conversation_id, None | Some("conversation" | "attached")))
+            .then(|| VoiceTarget {
+                conversation_id: conversation_id.unwrap_or("conversation").into(),
+                session_id: "session".into(),
+                attached_session_id: Some("attached".into()),
+            })
         })
     }
 
     fn status(&self, want_stt: Option<bool>, want_tts: Option<bool>) -> Map<String, Value> {
-        self.0.lock().unwrap().push("status");
+        self.events.lock().unwrap().push("status");
         json!({"want_stt": want_stt, "want_tts": want_tts})
             .as_object()
             .unwrap()
@@ -58,18 +77,63 @@ impl VoiceWsHost for Host {
     }
 
     fn prepare(&self, _want_stt: Option<bool>, _want_tts: Option<bool>) {
-        self.0.lock().unwrap().push("prepare");
+        self.events.lock().unwrap().push("prepare");
+    }
+
+    fn max_message_bytes(&self) -> usize {
+        32
+    }
+
+    fn transcription_timeout(&self) -> Duration {
+        self.timeout
     }
 
     fn submit_transcript<'a>(
         &'a self,
-        _connection: &'a WsConnection,
-        _target: &'a VoiceTarget,
-        _request_id: &'a str,
-        _text: &'a str,
+        connection: &'a WsConnection,
+        target: &'a VoiceTarget,
+        destination: VoiceDestination<'a>,
+        request_id: &'a str,
+        text: &'a str,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
-        self.0.lock().unwrap().push("submit");
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.events.lock().unwrap().push("submit");
+            let session = match destination {
+                VoiceDestination::Conversation { .. } => target.session_id.as_str(),
+                VoiceDestination::AttachedSession {
+                    session_id: "attached",
+                } => "resolved-cli",
+                VoiceDestination::AttachedSession { session_id } => {
+                    let (code, message) = if session_id == "nonterminal" {
+                        (
+                            "UNSUPPORTED_SESSION_TYPE",
+                            "send_to_cli_session only supports terminal sessions".to_owned(),
+                        )
+                    } else {
+                        ("NOT_FOUND", format!("Session not found: {session_id}"))
+                    };
+                    let frame = json!({"type": "error", "message": message, "code": code});
+                    return connection
+                        .sender
+                        .send(WsFrame::Text(frame.to_string()))
+                        .await
+                        .map_err(|_| WsHandlerError);
+                }
+            };
+            self.submissions
+                .lock()
+                .unwrap()
+                .push((session.into(), request_id.into(), text.into()));
+            Ok(())
+        })
+    }
+
+    fn detaching_session(&self, connection: &WsConnection) -> Option<String> {
+        (connection.id == WsConnectionId::new(1)).then(|| "session".into())
+    }
+
+    fn unload_if_idle(&self) {
+        self.events.lock().unwrap().push("unload");
     }
 }
 
@@ -117,7 +181,7 @@ async fn five_voice_claims_replay_python() {
         ("tts_stop", json!({})),
         (
             "voice_audio",
-            json!({"request_id": "two", "target_session_id": "foreign"}),
+            json!({"request_id": "two", "target_session_id": "attached"}),
         ),
     ] {
         let claim = claims
@@ -142,7 +206,7 @@ async fn five_voice_claims_replay_python() {
         ]
     );
     assert_eq!(
-        *host.0.lock().unwrap(),
+        *host.events.lock().unwrap(),
         [
             "resolve", "status", "resolve", "prepare", "status", "resolve", "status", "resolve",
             "resolve"
@@ -174,7 +238,7 @@ async fn confined_voice_frames_never_reach_handler() {
                 .is_err()
         );
     }
-    assert!(host.0.lock().unwrap().is_empty());
+    assert!(host.events.lock().unwrap().is_empty());
     assert!(socket.0.lock().unwrap().is_empty());
     assert!(!attached.is_voice_mode("session"));
 }
@@ -197,6 +261,179 @@ async fn requested_conversation_requires_owner_admission() {
     );
     assert!(!attached.is_voice_mode("foreign"));
     assert!(!attached.is_voice_mode("session"));
-    assert_eq!(*host.0.lock().unwrap(), ["resolve"]);
+    assert_eq!(*host.events.lock().unwrap(), ["resolve"]);
     assert!(socket.0.lock().unwrap().is_empty());
+}
+
+#[derive(Default)]
+struct Transcriber {
+    calls: Mutex<Vec<(Vec<u8>, String)>>,
+    pending: bool,
+}
+
+impl SttEngine for Transcriber {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn transcribe<'a>(
+        &'a self,
+        request: TranscribeRequest<'a>,
+    ) -> BoxFut<'a, Result<Transcription, SttError>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((request.audio.to_vec(), request.mime_type.into()));
+        Box::pin(async move {
+            if self.pending {
+                std::future::pending().await
+            } else {
+                Ok(Transcription {
+                    text: "heard".into(),
+                    segments: Vec::new(),
+                    language: None,
+                    task: request.task,
+                })
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn attached_target_follows_admitted_chat_ingress() {
+    let host = Arc::new(Host::default());
+    let transcriber = Arc::new(Transcriber::default());
+    let attached = Arc::new(AttachedSpeech::new(|_| None));
+    let voice = VoiceWs::new(
+        host.clone(),
+        attached,
+        Some(VoiceService::new(Some(transcriber.clone()), None)),
+    );
+    let socket = Arc::new(Socket::default());
+    let connection = connection(
+        Caller::Browser {
+            user_id: "user".into(),
+        },
+        socket.clone(),
+    );
+    let mut frame = json!({
+        "conversation_id": "conversation", "project_id": "project", "audio_data": "Y !Q==extra",
+        "target_session_id": "foreign", "request_id": "voice-request"
+    });
+    for (selector, code, message) in [
+        ("foreign", "NOT_FOUND", "Session not found: foreign"),
+        (
+            "nonterminal",
+            "UNSUPPORTED_SESSION_TYPE",
+            "send_to_cli_session only supports terminal sessions",
+        ),
+    ] {
+        frame["target_session_id"] = json!(selector);
+        voice
+            .handle(&connection, "voice_audio", frame.clone())
+            .await
+            .unwrap();
+        let responses = std::mem::take(&mut *socket.0.lock().unwrap());
+        assert_eq!(responses.len(), 3);
+        assert_eq!(responses[0]["status"], "transcribing");
+        assert_eq!(responses[1]["type"], "voice_transcription");
+        assert_eq!(responses[1]["text"], "heard");
+        assert_eq!(
+            responses[2],
+            json!({"type": "error", "message": message, "code": code})
+        );
+    }
+    assert!(host.submissions.lock().unwrap().is_empty());
+    for (conversation, explicit) in [
+        ("conversation", Some(" attached ")),
+        ("attached", None),
+        ("conversation", None),
+    ] {
+        frame["conversation_id"] = json!(conversation);
+        frame["target_session_id"] = json!(explicit);
+        voice
+            .handle(&connection, "voice_audio", frame.clone())
+            .await
+            .unwrap();
+        let responses = std::mem::take(&mut *socket.0.lock().unwrap());
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["status"], "transcribing");
+        assert_eq!(responses[1]["type"], "voice_transcription");
+    }
+    assert_eq!(
+        transcriber.calls.lock().unwrap().as_slice(),
+        vec![(b"a".to_vec(), "audio/webm".to_owned()); 5]
+    );
+    assert_eq!(
+        host.submissions.lock().unwrap().as_slice(),
+        ["resolved-cli", "resolved-cli", "session"].map(|session| (
+            session.to_owned(),
+            "voice-request".to_owned(),
+            "heard".to_owned()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn audio_respects_transport_bound_and_deadline() {
+    let host = Arc::new(Host {
+        timeout: Duration::from_millis(50),
+        ..Host::default()
+    });
+    let transcriber = Arc::new(Transcriber {
+        pending: true,
+        ..Transcriber::default()
+    });
+    let voice = VoiceWs::new(
+        host.clone(),
+        Arc::new(AttachedSpeech::default()),
+        Some(VoiceService::new(Some(transcriber.clone()), None)),
+    );
+    let socket = Arc::new(Socket::default());
+    let connection = connection(
+        Caller::Browser {
+            user_id: "user".into(),
+        },
+        socket.clone(),
+    );
+    let oversized = json!({"conversation_id": "conversation", "audio_data": "AAAA".repeat(9)});
+    voice
+        .handle(&connection, "voice_audio", oversized)
+        .await
+        .unwrap();
+    assert!(transcriber.calls.lock().unwrap().is_empty());
+    let admitted = json!({"conversation_id": "conversation", "audio_data": "YQ=="});
+    voice
+        .handle(&connection, "voice_audio", admitted)
+        .await
+        .unwrap();
+    assert_eq!(transcriber.calls.lock().unwrap().len(), 1);
+    assert!(host.submissions.lock().unwrap().is_empty());
+    let frames = socket.0.lock().unwrap();
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[1]["error"], "Speech-to-text failed");
+    assert_eq!(frames[3]["error"], "Speech-to-text timed out");
+}
+
+#[tokio::test]
+async fn voice_idle_checks_run_after_owner_events() {
+    let (voice, attached, host, socket) = fixture();
+    let connection = connection(
+        Caller::Browser {
+            user_id: "user".into(),
+        },
+        socket,
+    );
+    attached.set_mode("session", true);
+    attached.set_mode("another", true);
+    voice
+        .disconnected(&connection, WsDisconnectReason::SocketClose)
+        .await
+        .unwrap();
+    assert!(!attached.is_voice_mode("session"));
+    assert!(attached.is_voice_mode("another"));
+    assert_eq!(*host.events.lock().unwrap(), ["unload"]);
+    voice.drain();
+    assert!(!attached.is_voice_mode("another"));
+    assert_eq!(*host.events.lock().unwrap(), ["unload", "unload"]);
 }

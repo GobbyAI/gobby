@@ -104,9 +104,6 @@ async fn offsets_and_flush_are_best_effort() {
     observe(&voice, "first", "shared", "é 😀", true)
         .await
         .unwrap();
-    observe(&voice, "first", "shared", "é 😀", true)
-        .await
-        .unwrap();
     assert_eq!(
         *effects.lock().unwrap(),
         [
@@ -254,5 +251,23 @@ async fn release_and_stop_only_retire_the_resolved_session() {
     assert_eq!(
         effects.lock().unwrap().last(),
         Some(&Effect::Retire("second".into()))
+    );
+    observe(&voice, "second", "reply", "right again", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        effects.lock().unwrap().as_slice(),
+        [
+            Effect::Start("first".into()),
+            Effect::Feed("first".into(), "left".into()),
+            Effect::Start("second".into()),
+            Effect::Feed("second".into(), "right".into()),
+            Effect::Retire("first".into()),
+            Effect::Retire("second".into()),
+            Effect::Start("second".into()),
+            Effect::Feed("second".into(), " again".into()),
+            Effect::Flush("second".into()),
+            Effect::Retire("second".into()),
+        ]
     );
 }

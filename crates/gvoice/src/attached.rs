@@ -1,50 +1,225 @@
 //! Dormant attached-session speech observation.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use gobby_core::route_family::BoxFut;
 use gobby_core::voice::{AttachedVoice, VoiceError};
 use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
 
 /// Speech for one reply, created only when a session has text to speak.
+/// Dropping the reply must release its speech resources and cancel queued output.
 pub trait ReplySpeech: Send {
     /// Feed the new part of a reply.
     fn feed(&mut self, text: &str) -> Result<(), VoiceError>;
 
-    /// Finish speaking the reply.
+    /// Finish speaking the reply. The observer may cancel this future.
     fn flush(&mut self) -> BoxFut<'_, Result<(), VoiceError>>;
 }
 
+type SpeechFactory = dyn Fn(&str) -> Option<Box<dyn ReplySpeech>> + Send + Sync;
+
+#[derive(Default)]
+struct Reply {
+    offset: usize,
+    speech: Option<Box<dyn ReplySpeech>>,
+}
+
+#[derive(Default)]
+struct Replies {
+    active: HashMap<String, Reply>,
+    failed: Option<String>,
+    speech_lifetime: Option<CancellationToken>,
+}
+
+impl Replies {
+    fn retire_cancelled_speech(&mut self) {
+        if self
+            .speech_lifetime
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            self.speech_lifetime = None;
+            for reply in self.active.values_mut() {
+                reply.speech = None;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionSpeech {
+    replies: Arc<tokio::sync::Mutex<Replies>>,
+    released: CancellationToken,
+}
+
 /// Owns admitted sessions' modes and speech replies.
-pub struct AttachedSpeech;
+#[derive(Default)]
+pub struct AttachedSpeech {
+    speech: Option<Box<SpeechFactory>>,
+    sessions: Mutex<HashMap<String, Arc<SessionSpeech>>>,
+}
 
 impl AttachedSpeech {
     /// Create an observer with a lazy speech factory.
+    /// A default observer has no speech service and reports mode off.
     pub fn new(
-        _speech: impl Fn(&str) -> Option<Box<dyn ReplySpeech>> + Send + Sync + 'static,
+        speech: impl Fn(&str) -> Option<Box<dyn ReplySpeech>> + Send + Sync + 'static,
     ) -> Self {
-        Self
+        Self {
+            speech: Some(Box::new(speech)),
+            ..Self::default()
+        }
     }
 
     /// Set the mode for an already resolved session.
-    pub fn set_mode(&self, _session_id: &str, _enabled: bool) {}
+    pub fn set_mode(&self, session_id: &str, enabled: bool) {
+        if enabled && self.speech.is_some() {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            if !sessions.contains_key(session_id) {
+                sessions.insert(session_id.to_owned(), Arc::default());
+            }
+        } else {
+            self.release(session_id);
+        }
+    }
 
-    /// Cancel speech and forget its offsets for the resolved session.
-    pub async fn stop(&self, _session_id: &str) {}
+    /// Cancel speech while preserving its offsets for the resolved session.
+    pub async fn stop(&self, session_id: &str) {
+        let old = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(session_id)
+            .map(|session| {
+                session.released.cancel();
+                let replacement = Arc::new(SessionSpeech {
+                    replies: Arc::clone(&session.replies),
+                    released: CancellationToken::new(),
+                });
+                std::mem::replace(session, replacement)
+            });
+        if let Some(old) = old {
+            old.replies.lock().await.retire_cancelled_speech();
+        }
+    }
 
     /// Release the resolved session and its speech state.
-    pub fn release(&self, _session_id: &str) {}
+    pub fn release(&self, session_id: &str) {
+        let old = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session_id);
+        if let Some(old) = old {
+            old.released.cancel();
+        }
+    }
+
+    /// Release every enabled session during Voice deactivation.
+    pub fn drain(&self) {
+        let retired =
+            std::mem::take(&mut *self.sessions.lock().unwrap_or_else(PoisonError::into_inner));
+        for session in retired.into_values() {
+            session.released.cancel();
+        }
+    }
 }
 
 impl AttachedVoice for AttachedSpeech {
-    fn is_voice_mode(&self, _session_id: &str) -> bool {
-        false
+    fn is_voice_mode(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(session_id)
     }
 
     fn feed_attached_session<'a>(
         &'a self,
-        _session_id: &'a str,
-        _message: &'a Map<String, Value>,
-        _complete: bool,
+        session_id: &'a str,
+        message: &'a Map<String, Value>,
+        complete: bool,
     ) -> BoxFut<'a, Result<(), VoiceError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            let Some(factory) = self.speech.as_deref() else {
+                return Ok(());
+            };
+            let Some((id, content)) = assistant_reply(message) else {
+                return Ok(());
+            };
+            let session = self
+                .sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(session_id)
+                .cloned();
+            let Some(session) = session else {
+                return Ok(());
+            };
+            let mut replies = session.replies.lock().await;
+            if session.released.is_cancelled() || replies.failed.as_deref() == Some(id) {
+                return Ok(());
+            }
+            replies.retire_cancelled_speech();
+            replies
+                .speech_lifetime
+                .get_or_insert_with(|| session.released.clone());
+            let mut reply = replies.active.remove(id).unwrap_or_default();
+            let fed = feed_delta(&mut reply, content, || factory(session_id));
+            if !complete {
+                replies.active.insert(id.to_owned(), reply);
+                return fed;
+            }
+
+            let result = if let (Ok(()), Some(speech)) = (&fed, reply.speech.as_mut()) {
+                tokio::select! {
+                    biased;
+                    () = session.released.cancelled() => Ok(()),
+                    result = speech.flush() => result.map_err(|_| VoiceError::Failed("flush".into())),
+                }
+            } else {
+                fed
+            };
+            // The transcript owner delivers completions once. Keep only the most
+            // recent failure to suppress an immediate repeat during retirement.
+            if result.is_err() {
+                replies.failed = Some(id.to_owned());
+            }
+            result
+        })
     }
+}
+
+fn assistant_reply(message: &Map<String, Value>) -> Option<(&str, &str)> {
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let id = message.get("id")?.as_str()?;
+    let content = message.get("content")?.as_str()?;
+    Some((id, content))
+}
+
+fn feed_delta(
+    reply: &mut Reply,
+    content: &str,
+    factory: impl FnOnce() -> Option<Box<dyn ReplySpeech>>,
+) -> Result<(), VoiceError> {
+    // The transcript offset counts Unicode scalar values, as Python's string index does.
+    let Some((start, _)) = content.char_indices().nth(reply.offset) else {
+        return Ok(());
+    };
+    let delta = &content[start..];
+    reply.offset += delta.chars().count();
+    if !delta.trim().is_empty() {
+        if reply.speech.is_none() {
+            reply.speech = factory();
+        }
+        if let Some(speech) = reply.speech.as_mut() {
+            speech
+                .feed(delta)
+                .map_err(|_| VoiceError::Failed("feed".into()))?;
+        }
+    }
+    Ok(())
 }

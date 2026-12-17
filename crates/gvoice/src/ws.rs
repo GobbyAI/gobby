@@ -1,68 +1,466 @@
 //! The dormant Voice WebSocket port.
 
-use gobby_core::family::websocket::{WsClaim, WsClaimPort, WsConnection, WsHandlerError};
-use gobby_core::route_family::BoxFut;
-use serde_json::Value;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-/// The session and conversation resolved by the connection's admission owner.
+use base64::Engine;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+use gobby_core::admission::Caller;
+use gobby_core::family::websocket::{
+    WsClaim, WsClaimPort, WsConnection, WsDisconnectReason, WsFrame, WsHandlerError,
+    WsLifecyclePort, WsSchedule,
+};
+use gobby_core::route_family::BoxFut;
+use serde_json::{Map, Value, json};
+
+use crate::VoiceService;
+use crate::api::VoiceError;
+use crate::attached::AttachedSpeech;
+use crate::stt::{SttError, TranscribeRequest, TranscriptionTask};
+
+const STT_TIMEOUT: Duration = Duration::from_secs(120);
+const NO_AUDIO: &str = "No audio data provided";
+const STT_FAILED: &str = "Speech-to-text failed";
+const STT_TIMED_OUT: &str = "Speech-to-text timed out";
+
+static CLAIMS: [WsClaim; 5] = [
+    claim("voice_audio"),
+    claim("voice_mode_toggle"),
+    claim("voice_status_request"),
+    claim("voice_prepare"),
+    claim("tts_stop"),
+];
+
+const fn claim(message_type: &'static str) -> WsClaim {
+    WsClaim {
+        message_type,
+        schedule: |_| WsSchedule::OnLoop,
+    }
+}
+
+/// Selectors for the owner's transcript ingress, which still need its admission.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VoiceDestination<'a> {
+    /// Normal chat via its owning conversation and requested project.
+    Conversation {
+        /// Project selector from the request, if present.
+        project_id: Option<&'a str>,
+    },
+    /// CLI input via the owner's session-send admission.
+    AttachedSession {
+        /// Explicit selector from the request, or the matching connection attachment.
+        session_id: &'a str,
+    },
+}
+
+/// The conversation and session resolved by the connection's admission owner.
+#[derive(Debug, PartialEq, Eq)]
 pub struct VoiceTarget {
-    /// The canonical conversation ID.
+    /// Canonical conversation ID, used in responses to the requesting connection.
     pub conversation_id: String,
-    /// The session whose speech state Voice may access.
+    /// The conversation's resolved speech scope, independent of explicit CLI input routing.
     pub session_id: String,
+    /// Attached session read from verified connection metadata by the owner.
+    pub attached_session_id: Option<String>,
 }
 
 /// The connection owner and the Voice operations available in this composition.
 pub trait VoiceWsHost: Send + Sync {
-    /// Resolve a conversation using the verified connection's ownership.
-    fn resolve(&self, connection: &WsConnection, conversation: Option<&str>)
-    -> Option<VoiceTarget>;
+    /// Resolve the conversation and speech scope using verified connection ownership.
+    /// The CLI target is handled separately, after transcription.
+    fn resolve<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+        conversation_id: Option<&'a str>,
+    ) -> BoxFut<'a, Option<VoiceTarget>>;
 
     /// Read current Voice status for the requested intent without warming up.
-    fn status(
-        &self,
-        want_stt: Option<bool>,
-        want_tts: Option<bool>,
-    ) -> serde_json::Map<String, Value>;
+    /// Return only public status fields and sanitized reasons.
+    fn status(&self, want_stt: Option<bool>, want_tts: Option<bool>) -> Map<String, Value>;
 
     /// Request idempotent warmup for the selected capabilities.
     fn prepare(&self, want_stt: Option<bool>, want_tts: Option<bool>);
 
-    /// Submit transcribed text through the connection owner's admitted ingress.
+    /// Return the effective frame cap already enforced by the WebSocket transport.
+    fn max_message_bytes(&self) -> usize;
+
+    /// Return the active configuration's deadline budget for a transcription.
+    fn transcription_timeout(&self) -> Duration {
+        STT_TIMEOUT
+    }
+
+    /// Submit after the transcription frame through the owner's chat or session-send
+    /// ingress. The owner applies normal admission and emits its regular refusal frame
+    /// with the existing code and message. Refused CLI sends never fall back to chat.
     fn submit_transcript<'a>(
         &'a self,
         connection: &'a WsConnection,
         target: &'a VoiceTarget,
+        destination: VoiceDestination<'a>,
         request_id: &'a str,
         text: &'a str,
     ) -> BoxFut<'a, Result<(), WsHandlerError>>;
+
+    /// Return the speech scope that loses its final listener on this disconnect.
+    /// The connection owner answers before removing its attachment metadata.
+    fn detaching_session(&self, connection: &WsConnection) -> Option<String>;
+
+    /// Check for idle Voice resources after an owner event releases speech state.
+    fn unload_if_idle(&self);
 }
 
-/// Builds a dormant claim port. The front door does not register it here.
-pub struct VoiceWs;
+/// The dormant claim and lifecycle port. Construction never registers it with the front door.
+pub struct VoiceWs {
+    host: Arc<dyn VoiceWsHost>,
+    attached: Arc<AttachedSpeech>,
+    service: Option<VoiceService>,
+}
 
 impl VoiceWs {
     /// Construct Voice's WebSocket handler with a trusted host and optional STT service.
     pub fn new(
-        _host: std::sync::Arc<dyn VoiceWsHost>,
-        _attached: std::sync::Arc<crate::attached::AttachedSpeech>,
-        _service: Option<crate::VoiceService>,
+        host: Arc<dyn VoiceWsHost>,
+        attached: Arc<AttachedSpeech>,
+        service: Option<VoiceService>,
     ) -> Self {
-        Self
+        Self {
+            host,
+            attached,
+            service,
+        }
+    }
+
+    /// Release a speech scope after its owner clears, deletes or detaches it.
+    pub fn release_session(&self, session_id: &str) {
+        self.attached.release(session_id);
+        self.host.unload_if_idle();
+    }
+
+    /// Release all reply scopes during family deactivation.
+    pub fn drain(&self) {
+        self.attached.drain();
+        self.host.unload_if_idle();
+    }
+
+    async fn handle_admitted(
+        &self,
+        connection: &WsConnection,
+        message_type: &str,
+        frame: &Value,
+    ) -> Result<(), WsHandlerError> {
+        let target = self
+            .host
+            .resolve(
+                connection,
+                frame.get("conversation_id").and_then(Value::as_str),
+            )
+            .await
+            .ok_or(WsHandlerError)?;
+        let (status, want_stt, want_tts) = match message_type {
+            "voice_audio" => return self.audio(connection, &target, frame).await,
+            "tts_stop" => {
+                self.attached.stop(&target.session_id).await;
+                return Ok(());
+            }
+            "voice_status_request" => (
+                "snapshot",
+                frame.get("want_stt").and_then(Value::as_bool),
+                frame.get("want_tts").and_then(Value::as_bool),
+            ),
+            "voice_prepare" => {
+                let want_stt = frame.get("stt_enabled").and_then(Value::as_bool);
+                let want_tts = frame.get("tts_enabled").and_then(Value::as_bool);
+                if want_tts == Some(true) {
+                    self.attached.set_mode(&target.session_id, true);
+                }
+                self.host.prepare(want_stt, want_tts);
+                ("preparing", want_stt, want_tts)
+            }
+            "voice_mode_toggle" => {
+                let enabled = frame
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.attached.set_mode(&target.session_id, enabled);
+                if enabled {
+                    self.host.prepare(Some(false), Some(true));
+                }
+                let status = if enabled {
+                    "voice_mode_on"
+                } else {
+                    "voice_mode_off"
+                };
+                (status, Some(false), Some(enabled))
+            }
+            _ => return Err(WsHandlerError),
+        };
+        let mut response = self.host.status(want_stt, want_tts);
+        response.insert("type".into(), json!("voice_status"));
+        response.insert("conversation_id".into(), json!(target.conversation_id));
+        response.insert("status".into(), json!(status));
+        if message_type == "voice_status_request" {
+            response.insert("request_id".into(), frame["request_id"].clone());
+        }
+        send(connection, Value::Object(response)).await
+    }
+
+    async fn audio(
+        &self,
+        connection: &WsConnection,
+        target: &VoiceTarget,
+        frame: &Value,
+    ) -> Result<(), WsHandlerError> {
+        self.attached.stop(&target.session_id).await;
+        let request_id = frame
+            .get("request_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let Some(input) = frame
+            .get("audio_data")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return send(
+                connection,
+                audio_status(target, request_id, "error", Some(NO_AUDIO)),
+            )
+            .await;
+        };
+        let Some(service) = self.service.as_ref() else {
+            let snapshot = self.host.status(Some(true), Some(false));
+            let reason = unavailable_reason(&snapshot);
+            return send(
+                connection,
+                audio_status(target, request_id, "error", Some(reason)),
+            )
+            .await;
+        };
+        send(
+            connection,
+            audio_status(target, request_id, "transcribing", None),
+        )
+        .await?;
+        let start = Instant::now();
+        let Some(deadline) = start.checked_add(self.host.transcription_timeout()) else {
+            return send(
+                connection,
+                audio_status(target, request_id, "error", Some(STT_TIMED_OUT)),
+            )
+            .await;
+        };
+        let Some(bytes) = decode_audio(input, self.host.max_message_bytes()) else {
+            return send(
+                connection,
+                audio_status(target, request_id, "error", Some(STT_FAILED)),
+            )
+            .await;
+        };
+        if Instant::now() >= deadline {
+            return send(
+                connection,
+                audio_status(target, request_id, "error", Some(STT_TIMED_OUT)),
+            )
+            .await;
+        }
+        let mime_type = frame
+            .get("mime_type")
+            .and_then(Value::as_str)
+            .unwrap_or("audio/webm");
+        let transcription = tokio::time::timeout_at(
+            deadline.into(),
+            service.transcribe(TranscribeRequest {
+                audio: &bytes,
+                mime_type,
+                task: TranscriptionTask::Transcribe,
+                language: None,
+                prompt: None,
+                deadline,
+            }),
+        )
+        .await;
+        let text = match transcription {
+            Ok(Ok(result)) => result.text,
+            Err(_) | Ok(Err(VoiceError::Transcription(SttError::Timeout))) => {
+                return send(
+                    connection,
+                    audio_status(target, request_id, "error", Some(STT_TIMED_OUT)),
+                )
+                .await;
+            }
+            Ok(Err(_)) => {
+                return send(
+                    connection,
+                    audio_status(target, request_id, "error", Some(STT_FAILED)),
+                )
+                .await;
+            }
+        };
+        if text.trim().is_empty() {
+            return send(connection, audio_status(target, request_id, "empty", None)).await;
+        }
+        send(
+            connection,
+            json!({
+                "type": "voice_transcription",
+                "conversation_id": target.conversation_id,
+                "request_id": request_id,
+                "text": text,
+                "duration_ms": start.elapsed().as_millis() as u64,
+            }),
+        )
+        .await?;
+        if self
+            .host
+            .submit_transcript(
+                connection,
+                target,
+                destination(target, frame),
+                request_id,
+                &text,
+            )
+            .await
+            .is_err()
+        {
+            return send(
+                connection,
+                audio_status(target, request_id, "error", Some(STT_FAILED)),
+            )
+            .await;
+        }
+        Ok(())
     }
 }
 
 impl WsClaimPort for VoiceWs {
     fn claims(&self) -> &'static [WsClaim] {
-        &[]
+        &CLAIMS
     }
 
     fn handle<'a>(
         &'a self,
-        _connection: &'a WsConnection,
-        _message_type: &'static str,
-        _frame: Value,
+        connection: &'a WsConnection,
+        message_type: &'static str,
+        frame: Value,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if matches!(connection.caller, Caller::BrowserConfined(_))
+                || !CLAIMS
+                    .iter()
+                    .any(|claim| claim.message_type == message_type)
+                || !frame.is_object()
+            {
+                return Err(WsHandlerError);
+            }
+            self.handle_admitted(connection, message_type, &frame).await
+        })
     }
+}
+
+impl WsLifecyclePort for VoiceWs {
+    fn disconnected<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+        _reason: WsDisconnectReason,
+    ) -> BoxFut<'a, Result<(), WsHandlerError>> {
+        Box::pin(async move {
+            if !matches!(connection.caller, Caller::BrowserConfined(_))
+                && let Some(session) = self.host.detaching_session(connection)
+            {
+                self.release_session(&session);
+            }
+            Ok(())
+        })
+    }
+}
+
+fn nonblank_field<'a>(frame: &'a Value, name: &str) -> Option<&'a str> {
+    frame
+        .get(name)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn destination<'a>(target: &'a VoiceTarget, frame: &'a Value) -> VoiceDestination<'a> {
+    let session = nonblank_field(frame, "target_session_id")
+        .map(str::trim)
+        .or_else(|| {
+            target.attached_session_id.as_deref().filter(|attached| {
+                frame.get("conversation_id").and_then(Value::as_str) == Some(*attached)
+            })
+        });
+    match session {
+        Some(session_id) => VoiceDestination::AttachedSession { session_id },
+        None => VoiceDestination::Conversation {
+            project_id: nonblank_field(frame, "project_id"),
+        },
+    }
+}
+
+async fn send(connection: &WsConnection, frame: Value) -> Result<(), WsHandlerError> {
+    connection
+        .sender
+        .send(WsFrame::Text(frame.to_string()))
+        .await
+        .map_err(|_| WsHandlerError)
+}
+
+fn audio_status(
+    target: &VoiceTarget,
+    request_id: &str,
+    status: &str,
+    error: Option<&str>,
+) -> Value {
+    let mut frame = json!({
+        "type": "voice_status",
+        "conversation_id": target.conversation_id,
+        "status": status,
+    });
+    if !request_id.is_empty() {
+        frame["request_id"] = json!(request_id);
+    }
+    if let Some(error) = error {
+        frame["error"] = json!(error);
+    }
+    frame
+}
+
+fn unavailable_reason(snapshot: &Map<String, Value>) -> &'static str {
+    if snapshot.get("enabled").and_then(Value::as_bool) == Some(false) {
+        "Voice is not enabled. Turn on Voice features in Settings or run gobby install voice on the daemon host."
+    } else if snapshot.get("stt_enabled").and_then(Value::as_bool) == Some(false) {
+        "Speech-to-text is disabled in config."
+    } else {
+        "Speech-to-text requires the faster-whisper package. Run uv sync in the daemon checkout."
+    }
+}
+
+fn decode_audio(input: &str, frame_limit: usize) -> Option<Vec<u8>> {
+    if input.len() > frame_limit || !input.is_ascii() {
+        return None;
+    }
+    // Python's non-strict decoder ignores nonalphabet bytes and stops at the
+    // first complete padded group. Keep the transport cap for both allocations.
+    let mut encoded = Vec::with_capacity(input.len());
+    let mut padding = 0;
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => {
+                encoded.push(byte);
+                padding = 0;
+            }
+            b'=' if encoded.len() % 4 >= 2 => {
+                padding += 1;
+                if encoded.len() % 4 + padding == 4 {
+                    encoded.resize(encoded.len() + padding, b'=');
+                    break;
+                }
+            }
+            _ => (),
+        }
+    }
+    const BASE64: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
+    BASE64.decode(encoded).ok()
 }
