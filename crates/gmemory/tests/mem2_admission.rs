@@ -1657,6 +1657,19 @@ mod internal_errors_are_safe_and_waived {
         let context = generation_context(&db, graph.settings.clone(), Arc::clone(&generator));
         seed_rebuild_prompts(&context).await;
         confined_requests_cannot_touch_foreign_memory::seed_memories(&context).await;
+        // Keep two owned inputs so the coalesced response can observe the first failure.
+        context
+            .serve_pool()
+            .expect("fixture pool")
+            .get()
+            .await
+            .expect("fixture connection")
+            .execute(
+                "UPDATE memories SET project_id = $1::text::uuid WHERE id = $2::text::uuid",
+                &[&PROJECT, &GLOBAL_MEMORY],
+            )
+            .await
+            .expect("give the fixture project a second owned memory");
         if fail_state {
             fixture_ddl(&db, format!(
                 "CREATE FUNCTION fixture_graph_retry_error() RETURNS trigger LANGUAGE plpgsql AS $$

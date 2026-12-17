@@ -363,10 +363,18 @@ impl<'a> HookPreparationOwner<'a> {
                 .metadata
                 .insert("_task_id_origin".into(), json!("explicit"));
         }
+        let PassProject::Project(project) = self.project else {
+            return;
+        };
         let result = async {
             let client = self.pool.get().await?;
-            let task =
-                get_worked_on_task(&client, &session.row().id, event.task_id.as_deref()).await?;
+            let task = get_worked_on_task(
+                &client,
+                &session.row().id,
+                project,
+                event.task_id.as_deref(),
+            )
+            .await?;
             Ok::<_, anyhow::Error>(task)
         }
         .await;

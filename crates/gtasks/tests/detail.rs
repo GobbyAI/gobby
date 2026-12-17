@@ -560,11 +560,12 @@ fn get_worked_on_task_matches_python() -> Result<()> {
         // SessionTaskManager.get_worked_on_task followed by Task.to_dict on the same seed.
         let cases: Vec<Value> =
             serde_json::from_str(include_str!("fixtures/worked_on_python.json"))?;
+        let project = Uuid::parse_str("76244000-0000-4000-8000-000000000003")?;
         for case in cases {
             let name = case["name"].as_str().expect("case name");
             let session = case["session_id"].as_str().expect("case session ID");
             let task_id = case["task_id"].as_str();
-            let actual = get_worked_on_task(&client, session, task_id)
+            let actual = get_worked_on_task(&client, session, project, task_id)
                 .await?
                 .map_or(Value::Null, Value::Object);
             assert_eq!(actual, case["result"], "{name}");

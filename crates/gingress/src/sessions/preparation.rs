@@ -171,7 +171,7 @@ impl CoordinatedPreparation<'_> {
         scope: EpochScope,
         origin: BindingOrigin,
     ) -> Result<Option<(BoundSession, Option<String>)>, DispatchError> {
-        let candidate = if let Some(id) = event
+        let (candidate, origin) = if let Some(id) = event
             .metadata
             .get("_platform_session_id")
             .and_then(Value::as_str)
@@ -182,11 +182,31 @@ impl CoordinatedPreparation<'_> {
                 .select(event, scope, Selection::PlatformId(id))
                 .await?
             {
-                SelectedSession::Candidate(candidate) if candidate.row.id == id => Some(candidate),
-                _ => None,
+                SelectedSession::Candidate(candidate) if candidate.row.id == id => {
+                    (Some(candidate), origin)
+                }
+                SelectedSession::Miss
+                    if event.source == SessionSource::Grok
+                        && !event.session_id.is_empty()
+                        && event.event_type != HookEventType::SessionStart
+                        && matches!(scope, EpochScope::Local) =>
+                {
+                    // An inherited hint is valid only when the live terminal proves that row.
+                    match self
+                        .owner
+                        .select(event, scope, Selection::NativeGrokChild)
+                        .await?
+                    {
+                        SelectedSession::Candidate(candidate) if candidate.row.id == id => {
+                            (Some(candidate), BindingOrigin::NativeChild)
+                        }
+                        _ => (None, origin),
+                    }
+                }
+                _ => (None, origin),
             }
         } else {
-            None
+            (None, origin)
         };
         let (row, expected_run_id) = match candidate {
             Some(candidate) => (Some(candidate.row), candidate.expected_run_id),

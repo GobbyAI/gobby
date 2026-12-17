@@ -6,7 +6,7 @@ use gobby_core::embedding_generation::{EmbeddingGenerationState, ProjectionSourc
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use uuid::Uuid;
 
-use super::{DRAIN_TIMEOUT, NO_AUTHORITY, PurgeError};
+use super::{DRAIN_TIMEOUT, NO_AUTHORITY, PurgeError, PurgeGrants};
 use crate::projects::{protected_project_name, repository::archive_project};
 
 pub(super) const ACTIVE_TERMINAL: PurgeError =
@@ -33,11 +33,14 @@ async fn lock_project(tx: &Transaction<'_>, project: Uuid) -> Result<bool, Purge
 pub(super) async fn archive(
     pool: &Pool,
     project: Uuid,
-    has_grants: bool,
+    grants: Option<&impl PurgeGrants>,
 ) -> Result<(), PurgeError> {
     pool.transaction(None, async |tx| {
         let archived = lock_project(tx, project).await?;
-        if !has_grants {
+        let Some(grants) = grants else {
+            return Err(NO_AUTHORITY);
+        };
+        if !grants.admits(tx, project).await? {
             return Err(NO_AUTHORITY);
         }
         if !archived {
@@ -154,6 +157,7 @@ pub(super) async fn delete_projection_rows(
 pub(super) async fn delete_project_rows(
     tx: &Transaction<'_>,
     project: Uuid,
+    grants: &impl PurgeGrants,
 ) -> Result<(), PurgeError> {
     // Upgrade the existing restore guard in this same transaction. The
     // separately committed projection batches never lock the parent.
@@ -164,6 +168,13 @@ pub(super) async fn delete_project_rows(
         &[&project],
     )
     .await?;
+    // Data committed after cleanup ran would cascade without its drain or tombstone.
+    // Ask the grant again under the parent lock, which blocks further child inserts.
+    if !grants.admits(tx, project).await? {
+        return Err(PurgeError::Failed(
+            "Project gained data after purge cleanup",
+        ));
+    }
     for terminal in tx
         .query(
             "SELECT state FROM terminals WHERE project_id = $1 FOR UPDATE",
