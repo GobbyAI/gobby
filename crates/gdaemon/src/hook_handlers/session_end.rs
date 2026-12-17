@@ -1,10 +1,14 @@
 use gobby_core::route_family::BoxFut;
-use gobby_ingress::handlers::session_end::SessionEndStatus;
+use gobby_ingress::adapters::hook_types::SessionEndReason;
+use gobby_ingress::handlers::session_end::{SessionEndStatus, classify_end_status};
 use gobby_ingress::seams::HandlerError;
-use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
+#[cfg(test)]
+use gobby_workflows::event::HookEventType;
+use gobby_workflows::event::{HookDecision, HookEvent, HookResponse, SessionSource};
+use serde::Deserialize;
+use serde::de::value::{Error as ValueError, StrDeserializer};
+use serde_json::Value;
 use uuid::Uuid;
-
-use super::unavailable;
 
 /// Facts from the admitted session row and terminal/managed ingress gates.
 pub struct SessionEndBinding {
@@ -54,10 +58,153 @@ pub trait SessionEndPorts: Sync {
 }
 
 pub async fn session_end(
-    _event: &mut HookEvent,
-    _ports: &impl SessionEndPorts,
+    event: &mut HookEvent,
+    ports: &impl SessionEndPorts,
 ) -> Result<HookResponse, HandlerError> {
-    Err(unavailable(HookEventType::SessionEnd))
+    use SessionEndStep::*;
+
+    let allow = HookResponse {
+        decision: HookDecision::Allow,
+        ..HookResponse::default()
+    };
+    let Some(binding) = ports.binding() else {
+        return Ok(allow);
+    };
+    if binding.source != event.source || binding.native_child || binding.live_cli {
+        return Ok(allow);
+    }
+
+    ports.apply(MarkRecentlyHandled).await?;
+    let reason = end_reason(event.data.get("reason"));
+    let previous_status = binding.previous_status.as_deref();
+    let status = classify_end_status(reason, Some(&binding.session_type), previous_status);
+    let terminal_outcome = status.is_terminal_outcome();
+    let spawned_clear = reason == SessionEndReason::Clear && binding.spawned;
+    let reconcile_terminal = terminal_outcome && !spawned_clear;
+    let session_id = binding.session_id;
+
+    if reason == SessionEndReason::Clear {
+        let step = if spawned_clear {
+            CancelSpawnedClear
+        } else {
+            ResetOperatorIdentity
+        };
+        ports.apply(step).await?;
+    }
+    if matches!(
+        reason,
+        SessionEndReason::Exit | SessionEndReason::Logout | SessionEndReason::PromptInputExit
+    ) {
+        apply_best_effort(
+            ports,
+            session_id,
+            "settle graceful owner",
+            SettleGracefulOwner,
+        )
+        .await;
+    }
+    let cwd = event.data.get("cwd").and_then(Value::as_str);
+    apply_best_effort(
+        ports,
+        session_id,
+        "enqueue auto-link",
+        EnqueueAutoLink { cwd },
+    )
+    .await;
+
+    if reconcile_terminal {
+        if binding.has_admitted_run {
+            let attested_turns = if binding.hub_local {
+                None
+            } else {
+                Some(ports.attested_turns().await.unwrap_or_else(|_| {
+                    tracing::warn!(%session_id, "SessionEnd could not read attested turns");
+                    0
+                }))
+            };
+            apply_best_effort(
+                ports,
+                session_id,
+                "complete admitted run",
+                CompleteAdmittedRun { attested_turns },
+            )
+            .await;
+        }
+        apply_best_effort(
+            ports,
+            session_id,
+            "unbind epic workspace",
+            UnbindEpicWorkspace,
+        )
+        .await;
+    }
+    if terminal_outcome && ports.workflow_cleanup_available()? {
+        apply_best_effort(
+            ports,
+            session_id,
+            "delete step instances",
+            DeleteStepInstances,
+        )
+        .await;
+    }
+    apply_best_effort(
+        ports,
+        session_id,
+        "release planning locks",
+        ReleasePlanningLocks,
+    )
+    .await;
+
+    let preserve_predecessor = previous_status == Some("awaiting_handoff")
+        && reason != SessionEndReason::Compact
+        && !spawned_clear;
+    if !preserve_predecessor {
+        apply_best_effort(
+            ports,
+            session_id,
+            "write session status",
+            WriteStatus(status),
+        )
+        .await;
+    }
+    if reconcile_terminal {
+        match ports.live_terminal().await {
+            Ok(Some(terminal)) => {
+                let terminal_id = terminal.id;
+                let step = if terminal.owned_by_gobby && !terminal.has_agent_run {
+                    ReleaseTerminal { terminal_id }
+                } else {
+                    MarkTerminalExited { terminal_id }
+                };
+                apply_best_effort(ports, session_id, "reconcile terminal", step).await;
+            }
+            Ok(None) => {}
+            Err(_) => tracing::warn!(%session_id, "SessionEnd could not read the live terminal"),
+        }
+    }
+    Ok(allow)
+}
+
+fn end_reason(value: Option<&Value>) -> SessionEndReason {
+    let Some(reason) = value.and_then(Value::as_str) else {
+        return SessionEndReason::Other;
+    };
+    if reason.trim().eq_ignore_ascii_case("shutdown") {
+        return SessionEndReason::Exit;
+    }
+    SessionEndReason::deserialize(StrDeserializer::<ValueError>::new(reason))
+        .unwrap_or(SessionEndReason::Other)
+}
+
+async fn apply_best_effort(
+    ports: &impl SessionEndPorts,
+    session_id: Uuid,
+    operation: &'static str,
+    step: SessionEndStep<'_>,
+) {
+    if ports.apply(step).await.is_err() {
+        tracing::warn!(%session_id, operation, "SessionEnd effect failed");
+    }
 }
 
 #[cfg(test)]

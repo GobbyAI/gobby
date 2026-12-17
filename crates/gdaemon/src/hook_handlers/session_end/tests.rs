@@ -116,7 +116,13 @@ fn allow() -> HookResponse {
     }
 }
 
-async fn assert_allow(label: &str, mut hook: HookEvent, ports: &RecordingPorts, calls: &[Call]) {
+macro_rules! assert_allow {
+    ($label:expr, $hook:expr, $ports:expr, $calls:expr $(,)?) => {
+        check_allow($label, $hook, $ports, $calls)
+    };
+}
+
+async fn check_allow(label: &str, mut hook: HookEvent, ports: &RecordingPorts, calls: &[Call]) {
     let metadata = hook.metadata.clone();
     let data = hook.data.clone();
     let external_id = hook.session_id.clone();
@@ -155,7 +161,7 @@ async fn session_end_acknowledges_an_unbound_exit() {
     unverified
         .metadata
         .insert("_platform_session_id".into(), json!(SEAT));
-    assert_allow(
+    assert_allow!(
         "unbound exit with a payload hint",
         unverified,
         &RecordingPorts::default(),
@@ -175,7 +181,7 @@ async fn session_end_suppresses_native_children_live_clis_and_wrong_sources() {
         ports.seat().native_child = native_child;
         ports.seat().live_cli = live_cli;
         ports.seat().source = source;
-        assert_allow(label, delivery(json!("clear")), &ports, &[]).await;
+        assert_allow!(label, delivery(json!("clear")), &ports, &[]).await;
     }
 }
 
@@ -201,7 +207,7 @@ async fn session_end_classifies_compact_idle_resume_and_unknown_reasons() {
         } else {
             ordinary_nonterminal(status)
         };
-        assert_allow(
+        assert_allow!(
             &format!("{session_type} {prior} {reason}"),
             delivery(reason),
             &ports,
@@ -216,7 +222,7 @@ async fn session_end_operator_clear_resets_identity_before_autolink() {
     let ports = RecordingPorts::owned();
     let mut calls = ordinary_terminal();
     calls.insert(1, step(ResetOperatorIdentity));
-    assert_allow("operator clear", delivery(json!("clear")), &ports, &calls).await;
+    assert_allow!("operator clear", delivery(json!("clear")), &ports, &calls).await;
 }
 
 #[tokio::test]
@@ -234,7 +240,7 @@ async fn session_end_spawned_clear_cancels_without_successor_or_duplicate_termin
         step(ReleasePlanningLocks),
         step(WriteStatus(Expired)),
     ];
-    assert_allow("spawned clear", delivery(json!("clear")), &ports, &calls).await;
+    assert_allow!("spawned clear", delivery(json!("clear")), &ports, &calls).await;
 }
 
 #[tokio::test]
@@ -243,10 +249,10 @@ async fn session_end_settles_graceful_owner_jobs_and_leaves_other_ends_alone() {
         let ports = RecordingPorts::owned();
         let mut calls = ordinary_terminal();
         calls.insert(1, step(SettleGracefulOwner));
-        assert_allow(reason, delivery(json!(reason)), &ports, &calls).await;
+        assert_allow!(reason, delivery(json!(reason)), &ports, &calls).await;
     }
     for reason in ["other", "resume"] {
-        assert_allow(
+        assert_allow!(
             reason,
             delivery(json!(reason)),
             &RecordingPorts::owned(),
@@ -254,7 +260,7 @@ async fn session_end_settles_graceful_owner_jobs_and_leaves_other_ends_alone() {
         )
         .await;
     }
-    assert_allow(
+    assert_allow!(
         "compact",
         delivery(json!("compact")),
         &RecordingPorts::owned(),
@@ -287,7 +293,7 @@ async fn session_end_managed_completion_reads_attested_turns_only_for_remote_run
         if !hub_local {
             calls.insert(2, Call::AttestedTurns);
         }
-        assert_allow(label, delivery(json!("other")), &ports, &calls).await;
+        assert_allow!(label, delivery(json!("other")), &ports, &calls).await;
     }
 }
 
@@ -297,7 +303,7 @@ async fn session_end_preserves_awaiting_predecessors_and_skips_nonterminal_manag
     ports.seat().previous_status = Some("awaiting_handoff".into());
     let mut calls = ordinary_terminal();
     calls.retain(|call| *call != step(WriteStatus(Expired)));
-    assert_allow(
+    assert_allow!(
         "awaiting successor",
         delivery(json!("resume")),
         &ports,
@@ -307,7 +313,7 @@ async fn session_end_preserves_awaiting_predecessors_and_skips_nonterminal_manag
 
     let mut ports = RecordingPorts::owned();
     ports.seat().has_admitted_run = true;
-    assert_allow(
+    assert_allow!(
         "managed compact",
         delivery(json!("compact")),
         &ports,
@@ -317,7 +323,7 @@ async fn session_end_preserves_awaiting_predecessors_and_skips_nonterminal_manag
     let mut ports = RecordingPorts::owned();
     ports.seat().has_admitted_run = true;
     ports.seat().session_type = "web_chat".into();
-    assert_allow(
+    assert_allow!(
         "managed idle chat",
         delivery(json!("idle")),
         &ports,
@@ -329,7 +335,7 @@ async fn session_end_preserves_awaiting_predecessors_and_skips_nonterminal_manag
     ports.workflow_cleanup = false;
     let mut calls = ordinary_terminal();
     calls.retain(|call| *call != step(DeleteStepInstances));
-    assert_allow(
+    assert_allow!(
         "workflow cleanup unavailable",
         delivery(json!("other")),
         &ports,
@@ -354,7 +360,7 @@ async fn session_end_releases_only_reusable_gobby_panes_and_marks_other_rows_exi
         });
         let mut calls = ordinary_terminal();
         calls.push(step(action));
-        assert_allow(
+        assert_allow!(
             "terminal CAS action",
             delivery(json!("other")),
             &ports,
@@ -362,7 +368,7 @@ async fn session_end_releases_only_reusable_gobby_panes_and_marks_other_rows_exi
         )
         .await;
     }
-    assert_allow(
+    assert_allow!(
         "terminal row absent",
         delivery(json!("other")),
         &RecordingPorts::owned(),
@@ -401,7 +407,7 @@ async fn session_end_orders_all_graceful_exit_effects_and_preserves_the_response
         Call::LiveTerminal,
         step(MarkTerminalExited { terminal_id: PANE }),
     ];
-    assert_allow("full graceful exit", hook, &ports, &calls).await;
+    assert_allow!("full graceful exit", hook, &ports, &calls).await;
 }
 
 #[tokio::test]
@@ -436,7 +442,7 @@ async fn session_end_continues_after_best_effort_errors_and_stops_after_clear_er
             } else {
                 &expected
             };
-            assert_allow(
+            assert_allow!(
                 &format!("best-effort failure {effect:?}"),
                 delivery(json!("exit")),
                 &ports,
@@ -543,7 +549,7 @@ async fn session_end_replays_the_recorded_admitted_bodies() {
                     .expect("workflow guard");
                 assert_eq!(ports.trace(), calls[..=failure_index], "{label}");
             } else {
-                assert_allow(label, hook, &ports, &calls).await;
+                assert_allow!(label, hook, &ports, &calls).await;
             }
         }
     }
@@ -577,7 +583,7 @@ async fn session_end_replays_the_recorded_admitted_bodies() {
             attested_turns: None,
         }),
     );
-    assert_allow(
+    assert_allow!(
         "hooks_session_end_lock_label",
         recorded_delivery(payload),
         &ports,
