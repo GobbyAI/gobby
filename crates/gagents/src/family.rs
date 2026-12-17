@@ -1,5 +1,5 @@
-//! Native checkout and agents run list route claims, dormant unless explicitly
-//! activated.
+//! Native checkout and agents run list and running list route claims, dormant unless
+//! explicitly activated.
 
 use crate::{
     admission::agent_http_admission_class,
@@ -10,6 +10,7 @@ use crate::{
     effects::LocalRemovalSurface,
     recovery::recover_deleting,
     run_list_route::list_runs,
+    running_route::list_running,
 };
 use axum::{
     Router,
@@ -120,20 +121,33 @@ impl Drop for CheckoutsFamily {
     }
 }
 
-const AGENT_CLAIMS: &[RouteClaim] = &[RouteClaim {
-    method: Some(Method::GET),
-    path: PathMatch::Exact("/api/agents/runs"),
-    gate: Gate::AfterRefusal,
-    credential: Credential::AfterAuthenticate,
-    peer: PeerRule::Any,
-    kind: Kind::Any,
-}];
+const RUN_LIST: &str = "/api/agents/runs";
+const RUNNING_LIST: &str = "/api/agents/running";
+
+const AGENT_CLAIMS: &[RouteClaim] = &[
+    RouteClaim {
+        method: Some(Method::GET),
+        path: PathMatch::Exact(RUN_LIST),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    },
+    RouteClaim {
+        method: Some(Method::GET),
+        path: PathMatch::Exact(RUNNING_LIST),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    },
+];
 
 /// The agents family, declared and not registered.
 ///
-/// It declares one claim, the run list, which serves only once the family is registered
-/// and Native; until then the daemon serves every agents route through the proxy. The
-/// agents rows add its other routes and claims and its registration.
+/// It declares two claims, the run list and the running list, which serve only once the
+/// family is registered and Native; until then the daemon serves every agents route through
+/// the proxy. The agents rows add its other routes and claims and its registration.
 pub struct AgentsFamily {
     context: Mutex<Option<FamilyContext>>,
 }
@@ -201,7 +215,12 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AgentsFamily {
                     json!({"detail": "hub unavailable"}),
                 ));
             };
-            Err(list_runs(&pool, &home, parts.uri.query()).await)
+            // A claimed request is one of the two exact paths, so any other is the run list.
+            if parts.uri.path() == RUNNING_LIST {
+                Err(list_running(&pool, &home).await)
+            } else {
+                Err(list_runs(&pool, &home, parts.uri.query()).await)
+            }
         })
     }
 }

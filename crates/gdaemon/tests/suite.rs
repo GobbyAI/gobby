@@ -264,6 +264,10 @@ mod mcp_cancel;
 #[path = "mcp_client.rs"]
 mod mcp_client;
 
+#[cfg(all(unix, feature = "mcp-fixture"))]
+#[path = "mcp_client_stdio.rs"]
+mod mcp_client_stdio;
+
 #[path = "mcp_compat_client.rs"]
 mod mcp_compat_client;
 
@@ -285,6 +289,7 @@ mod mcp_discovery;
 #[path = "mcp_gateway.rs"]
 mod mcp_gateway;
 mod mem2_dispatch_gateway;
+mod memory_dream;
 
 #[cfg(unix)]
 mod config_patch_authorization;
@@ -360,6 +365,12 @@ mod native_ws_transport;
 #[path = "node_agents.rs"]
 mod node_agents;
 
+#[path = "node_checkouts.rs"]
+mod node_checkouts;
+
+#[path = "node_code_index_warning.rs"]
+mod node_code_index_warning;
+
 #[path = "node_command_corpus.rs"]
 mod node_command_corpus;
 
@@ -416,6 +427,11 @@ mod project_purge_serve;
 
 #[path = "projects_browser_admission.rs"]
 mod projects_browser_admission;
+
+#[cfg(unix)]
+#[path = "projects_mcp.rs"]
+mod projects_mcp;
+
 #[cfg(unix)]
 #[path = "projects_routing.rs"]
 mod projects_routing;

@@ -39,8 +39,9 @@ const MAX_LIMIT: usize = 200;
 
 /// The listed columns of each selected run. The live counts follow Python's: an active run
 /// counts from its child session, from its parent when it has no child row, then from its
-/// own stored count. The usage object is NULL when the child row is missing.
-const LISTED: &str = "SELECT ar.id,
+/// own stored count. The usage object is NULL when the child row is missing. The running list
+/// (`crate::running_route`) projects its runs through the same columns.
+pub(crate) const LISTED: &str = "SELECT ar.id,
        jsonb_build_object(
            'run_id', ar.id, 'id', ar.id, 'session_id', ar.child_session_id,
            'parent_session_id', ar.parent_session_id, 'machine_id', ar.machine_id,
@@ -242,7 +243,12 @@ async fn listed(
         for row in tx.query(LISTED, &[&ids]).await? {
             let id: Uuid = row.try_get(0).map_err(TransactionError::from)?;
             let sandbox: Option<Value> = row.try_get(15).map_err(TransactionError::from)?;
-            rows.insert(id, (projection(&row, now)?, sandbox));
+            let mut listed = projection(&row, now)?;
+            let usage: Option<Value> = row.try_get(8).map_err(TransactionError::from)?;
+            if let (Value::Object(listed), Some(Value::Object(usage))) = (&mut listed, usage) {
+                listed.extend(usage);
+            }
+            rows.insert(id, (listed, sandbox));
         }
         let stored = selected.iter().map(|joined| joined.run.parent_session_id);
         let live = nearest_live_parent_ids(tx, stored.collect()).await?;
@@ -259,7 +265,12 @@ async fn listed(
     .await
 }
 
-fn projection(row: &tokio_postgres::Row, now: DateTime<Utc>) -> Result<Value, TransactionError> {
+/// One `LISTED` row's run keys with its liveness, timeout and timestamps; the child's usage
+/// and the `sandbox` record are left to the caller.
+pub(crate) fn projection(
+    row: &tokio_postgres::Row,
+    now: DateTime<Utc>,
+) -> Result<Value, TransactionError> {
     let Value::Object(mut listed) = row.try_get::<_, Value>(1)? else {
         return Ok(Value::Null);
     };
@@ -287,9 +298,6 @@ fn projection(row: &tokio_postgres::Row, now: DateTime<Utc>) -> Result<Value, Tr
         let time: Option<DateTime<Utc>> = row.try_get(index)?;
         listed.insert(key.into(), json!(time.map(|time| timestamp(&time))));
     }
-    if let Some(Value::Object(usage)) = row.try_get::<_, Option<Value>>(8)? {
-        listed.extend(usage);
-    }
     Ok(Value::Object(listed))
 }
 
@@ -303,7 +311,7 @@ fn timestamp(time: &DateTime<Utc>) -> String {
     time.to_rfc3339_opts(precision, true)
 }
 
-fn respond((status, body): (StatusCode, Value)) -> Response<Body> {
+pub(crate) fn respond((status, body): (StatusCode, Value)) -> Response<Body> {
     let mut response = Response::new(Body::from(body.to_string()));
     *response.status_mut() = status;
     response.headers_mut().insert(
