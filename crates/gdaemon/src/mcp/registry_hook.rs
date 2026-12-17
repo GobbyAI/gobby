@@ -196,17 +196,29 @@ fn production_families_with_broker(
     families
 }
 
-/// The Sessions terminal owner over the served home.
+/// The Sessions terminal owner over the served home, announcing through the served terminal
+/// handle and `broker` when both exist.
 #[cfg(unix)]
 fn terminal_owner(
     deps: &ServeDeps<'_>,
-    _broker: Option<&crate::websocket::broker::BroadcastBroker>,
+    broker: Option<&crate::websocket::broker::BroadcastBroker>,
 ) -> crate::session_terminals::SessionTerminals {
     use crate::session_terminals::SessionTerminals;
+    use crate::websocket::broker::BroadcastBrokerPublisher;
     let pool = Arc::clone(&deps.pool);
-    match deps.services.get::<TemplatesHome>() {
+    let owner = match deps.services.get::<TemplatesHome>() {
         Some(home) => SessionTerminals::for_home(pool, &home.0),
         None => SessionTerminals::new(pool),
+    };
+    match (
+        deps.services.get::<gobby_terminals::ws::TerminalHandle>(),
+        broker,
+    ) {
+        (Some(handle), Some(broker)) => owner.announcing(
+            handle,
+            Arc::new(BroadcastBrokerPublisher::new(broker.clone())),
+        ),
+        _ => owner,
     }
 }
 
