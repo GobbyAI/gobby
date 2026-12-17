@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::node_commands::{ReportAgent, ReportBody};
+use crate::node_commands::{ReportAgent, ReportBody, ReportExit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TerminalKey<'a> {
@@ -141,11 +141,37 @@ pub struct ExitSettlement {
     pub cleanup_run: bool,
 }
 
+/// Select the early settlement for an unlaunched exit from an authenticated node.
+/// `run` describes the reported run; `Missing` requires a successful lookup.
+/// Recheck the matched terminal and run guards before applying either effect.
 pub fn select_unlaunched_exit(
-    _machine_id: &str,
-    _report: &crate::node_commands::ReportExit,
-    _terminal: Option<ExitTerminal<'_>>,
-    _run: ExitRunState,
+    machine_id: &str,
+    report: &ReportExit,
+    terminal: Option<ExitTerminal<'_>>,
+    run: ExitRunState,
 ) -> Option<ExitSettlement> {
-    None
+    if report.launched {
+        return None;
+    }
+    let terminal = terminal?;
+    if terminal.machine_id != machine_id
+        || terminal.terminal_id != report.terminal_id.as_str()
+        || terminal.run_id != Some(report.run_id.as_str())
+    {
+        return None;
+    }
+    let transition = match terminal.state {
+        ExitTerminalState::Pending => ExitTransition::FailPending,
+        ExitTerminalState::Started => ExitTransition::MarkExited,
+        ExitTerminalState::Exited => return None,
+    };
+    let cleanup_run = match run {
+        ExitRunState::Missing | ExitRunState::Terminal => false,
+        ExitRunState::Active => true,
+        ExitRunState::RecoveryProtected => return None,
+    };
+    Some(ExitSettlement {
+        transition,
+        cleanup_run,
+    })
 }
