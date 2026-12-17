@@ -16,6 +16,8 @@ const SERVER: &str = "gobby-skills";
 const TOOL: &str = "get_skill";
 const GET_FILE: &str = "get_skill_file";
 const GET_FILES: &str = "get_skill_files";
+const LIST: &str = "list_skills";
+const SEARCH: &str = "search_skills";
 const NAME: &str = "fixture-field-notes";
 const DISPATCH_CONTENT: &str = "# Field notes\n\nRecord the observation date.";
 
@@ -76,6 +78,108 @@ fn selected(worker: &Worker, tool: &str) -> BackendTable {
         Some(Arc::new(Preflight::new(worker.handle()))),
     )
     .expect("the native entry requires preflight")
+}
+
+#[test]
+fn routed_registry_read_descriptors_match_python() {
+    let skills = descriptor_fixture("postgresql://fixture@127.0.0.1:1/fixture");
+    let tools = registry(&skills);
+    let fixtures = [
+        (
+            LIST,
+            include_str!(
+                "../../../../tests/contracts/v3/catalog_skills_mcp_schema_list_skills.json"
+            ),
+        ),
+        (
+            SEARCH,
+            include_str!(
+                "../../../../tests/contracts/v3/catalog_skills_mcp_schema_search_skills.json"
+            ),
+        ),
+    ];
+    let expected = fixtures.map(|(_, fixture)| {
+        let recording: Json = serde_json::from_str(fixture).expect("the Python descriptor");
+        recording["response"]["result"]["structuredContent"]["tool"].clone()
+    });
+    let actual = fixtures.map(|(name, _)| {
+        tools.tool(SERVER, name).map_or(Json::Null, |tool| {
+            json!({"name": tool.name(), "description": tool.description(), "inputSchema": tool.input_schema()})
+        })
+    });
+    assert_eq!(actual, expected, "the registry descriptors match Python");
+    let default = BackendTable::compiled_default(&tools);
+    for tool in [LIST, SEARCH] {
+        assert!(default.entries().any(|(key, backend)| {
+            key == &ToolKey::new(SERVER, tool) && backend == Backend::Proxy
+        }));
+    }
+}
+
+fn routed_registry_recording(tool: &str, fixture: &str, sql: &str) -> (Json, Json, Vec<String>) {
+    let recording: Json = serde_json::from_str(fixture).expect("the Python tool recording");
+    let arguments = recording["invocation"]["arguments"]
+        .as_object()
+        .expect("recorded call arguments")
+        .clone();
+    let hub = Hub::start();
+    let mut db = connect_readwrite_without_grant(hub.run.url()).expect("connect the run database");
+    db.batch_execute(sql).expect("seed the recorded skills");
+    db.execute(
+        "INSERT INTO skills (id, project_id, name, description, content, source)
+         VALUES ('4e000000-0000-4000-8000-000000000099', $1::text::uuid,
+                 'fixture-private-lantern', 'A lantern for the night', 'Fixture bytes.', 'project')",
+        &[&PROJECT],
+    )
+    .expect("seed a skill outside the dispatch project");
+    let skills = descriptor_fixture(hub.run.url());
+    let (reply, phases) = hub
+        .runtime
+        .block_on(selected_tool(&skills, tool, arguments));
+    (reply, recording["response"].clone(), phases)
+}
+
+#[test]
+fn routed_registry_list_matches_python() {
+    let (reply, expected, phases) = routed_registry_recording(
+        LIST,
+        include_str!("../../../../tests/contracts/v3/catalog_skills_mcp_list_skills_default.json"),
+        include_str!(
+            "../../../../tests/contracts/v3/seeds/catalog_skills_mcp_list_skills_default.sql"
+        ),
+    );
+    assert_eq!(reply, expected, "the routed list matches Python");
+    assert_eq!(phases, ["before"]);
+}
+
+#[test]
+fn routed_registry_keyword_search_matches_python() {
+    let (reply, expected, phases) = routed_registry_recording(
+        SEARCH,
+        include_str!(
+            "../../../../tests/contracts/v3/catalog_skills_mcp_search_skills_keyword.json"
+        ),
+        include_str!(
+            "../../../../tests/contracts/v3/seeds/catalog_skills_mcp_search_skills_keyword.sql"
+        ),
+    );
+    assert_eq!(reply, expected, "the routed keyword search matches Python");
+    assert_eq!(phases, ["before"]);
+}
+
+#[test]
+fn routed_registry_embedding_fallback_matches_python() {
+    let (reply, expected, phases) = routed_registry_recording(
+        SEARCH,
+        include_str!(
+            "../../../../tests/contracts/v3/catalog_skills_mcp_search_skills_embedding_fallback.json"
+        ),
+        include_str!(
+            "../../../../tests/contracts/v3/seeds/catalog_skills_mcp_search_skills_embedding_fallback.sql"
+        ),
+    );
+    assert_eq!(reply, expected, "the routed search fallback matches Python");
+    assert_eq!(phases, ["before"]);
 }
 
 #[test]
