@@ -116,6 +116,18 @@ mod serial_db {
             assert!(status.success(), "mkfifo should succeed");
         }
 
+        /// The indexed id of the symbol `name`, read before any swap.
+        fn symbol_id(&self, name: &str) -> String {
+            let mut conn = Client::connect(&self.database_url, NoTls).expect("connect PostgreSQL");
+            let project_id = uuid::Uuid::parse_str(&self.project_id).expect("project id is a UUID");
+            conn.query_one(
+                "SELECT id::text FROM code_symbols WHERE project_id = $1 AND name = $2",
+                &[&project_id, &name],
+            )
+            .expect("read the indexed symbol id")
+            .get(0)
+        }
+
         fn tool_chat(&self, cwd: &Path, args: &[&str]) -> (Output, bool) {
             let mut command = Command::new(env!("CARGO_BIN_EXE_gcode"));
             command
@@ -335,6 +347,25 @@ mod serial_db {
             && error_code(output).as_deref() == Some(REFUSAL)
     }
 
+    /// What a case reports when it fails: status facts only, never text the child printed.
+    fn safe_facts(output: &Output, completed: bool) -> String {
+        format!(
+            "completed={completed} exit={:?} refusal_code={}",
+            output.status.code(),
+            error_code(output).as_deref() == Some(REFUSAL)
+        )
+    }
+
+    /// The read finished, printed neither checkout's bytes, and left one file out under the note.
+    fn dropped_one_without_bytes(output: &Output, completed: bool) -> bool {
+        let printed = printed(output);
+        completed
+            && output.status.success()
+            && !printed.contains(AUTHORIZED)
+            && !printed.contains(REPLACEMENT)
+            && printed.contains(&format!("note: 1 file(s) dropped: {DROPPED} ({REFUSAL})"))
+    }
+
     #[test]
     #[cfg_attr(
         not(gcode_postgres_tests),
@@ -347,7 +378,8 @@ mod serial_db {
             fixture.tool_chat(fixture.checkout(), &["symbol-at", "src/anchor.rs:2"]);
         assert!(
             completed && output.status.success() && printed(&output).contains(AUTHORIZED),
-            "symbol-at in the held checkout: {output:?}"
+            "symbol-at in the held checkout: {}",
+            safe_facts(&output, completed)
         );
     }
 
@@ -364,7 +396,8 @@ mod serial_db {
             fixture.tool_chat(fixture.checkout(), &["symbol-at", "src/anchor.rs:2"]);
         assert!(
             refused_without_replacement(&output, completed),
-            "symbol-at under a replaced directory: {output:?}"
+            "symbol-at under a replaced directory: {}",
+            safe_facts(&output, completed)
         );
     }
 
@@ -385,7 +418,8 @@ mod serial_db {
                 && !printed.contains(AUTHORIZED)
                 && !printed.contains(REPLACEMENT)
                 && printed.contains(&format!("note: 1 file(s) dropped: {DROPPED} ({REFUSAL})")),
-            "grep under a replaced directory: {output:?}"
+            "grep under a replaced directory: {}",
+            safe_facts(&output, completed)
         );
     }
 
@@ -402,7 +436,8 @@ mod serial_db {
             fixture.tool_chat(fixture.checkout(), &["symbol-at", "src/anchor.rs:2"]);
         assert!(
             refused_without_replacement(&output, completed),
-            "symbol-at on a FIFO: completed={completed} {output:?}"
+            "symbol-at on a FIFO: {}",
+            safe_facts(&output, completed)
         );
     }
 
@@ -421,7 +456,8 @@ mod serial_db {
         );
         assert!(
             refused_without_replacement(&output, completed),
-            "a pathname project selector: {output:?}"
+            "a pathname project selector: {}",
+            safe_facts(&output, completed)
         );
     }
 
@@ -439,7 +475,8 @@ mod serial_db {
         );
         assert!(
             refused_without_replacement(&output, completed),
-            "implicit discovery from a subdirectory: {output:?}"
+            "implicit discovery from a subdirectory: {}",
+            safe_facts(&output, completed)
         );
     }
 
@@ -457,8 +494,366 @@ mod serial_db {
         );
         assert!(
             refused_without_replacement(&output, completed),
-            "an unconverted command: {output:?}"
+            "an unconverted command: {}",
+            safe_facts(&output, completed)
         );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_symbol_reads_its_held_checkout() {
+        let fixture = ToolChatFixture::new("held-checkout-symbol");
+        let id = fixture.symbol_id("anchored_marker");
+        let (output, completed) = fixture.tool_chat(fixture.checkout(), &["symbol", &id]);
+        assert!(
+            completed && output.status.success() && printed(&output).contains(AUTHORIZED),
+            "symbol in the held checkout: {}",
+            safe_facts(&output, completed)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_symbol_never_reads_a_replaced_directory() {
+        let fixture = ToolChatFixture::new("replaced-directory-symbol");
+        let id = fixture.symbol_id("anchored_marker");
+        fixture.swap_source_for_replacement();
+        let (output, completed) = fixture.tool_chat(fixture.checkout(), &["symbol", &id]);
+        assert!(
+            refused_without_replacement(&output, completed),
+            "symbol under a replaced directory: {}",
+            safe_facts(&output, completed)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_symbols_reads_its_held_checkout() {
+        let fixture = ToolChatFixture::new("held-checkout-symbols");
+        let id = fixture.symbol_id("anchored_marker");
+        let (output, completed) = fixture.tool_chat(fixture.checkout(), &["symbols", &id]);
+        assert!(
+            completed && output.status.success() && printed(&output).contains(AUTHORIZED),
+            "symbols in the held checkout: {}",
+            safe_facts(&output, completed)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_symbols_drops_a_replaced_directory() {
+        let fixture = ToolChatFixture::new("replaced-directory-symbols");
+        let id = fixture.symbol_id("anchored_marker");
+        fixture.swap_source_for_replacement();
+        let (output, completed) = fixture.tool_chat(fixture.checkout(), &["symbols", &id]);
+        assert!(
+            dropped_one_without_bytes(&output, completed),
+            "symbols under a replaced directory: {}",
+            safe_facts(&output, completed)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_outline_reads_its_held_checkout() {
+        let fixture = ToolChatFixture::new("held-checkout-outline");
+        let (output, completed) =
+            fixture.tool_chat(fixture.checkout(), &["outline", "src/anchor.rs"]);
+        assert!(
+            completed && output.status.success() && printed(&output).contains("anchored_marker"),
+            "outline in the held checkout: {}",
+            safe_facts(&output, completed)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_outline_refuses_a_replaced_directory() {
+        let fixture = ToolChatFixture::new("replaced-directory-outline");
+        fixture.swap_source_for_replacement();
+        let (output, completed) =
+            fixture.tool_chat(fixture.checkout(), &["outline", "src/anchor.rs"]);
+        assert!(
+            refused_without_replacement(&output, completed),
+            "outline under a replaced directory: {}",
+            safe_facts(&output, completed)
+        );
+    }
+
+    /// A many-file read in the held checkout finishes and names the indexed `path`.
+    fn assert_lists_held_path(fixture: &ToolChatFixture, args: &[&str], path: &str) {
+        let (output, completed) = fixture.tool_chat(fixture.checkout(), args);
+        assert!(
+            completed && output.status.success() && printed(&output).contains(path),
+            "{} in the held checkout: {}",
+            args[0],
+            safe_facts(&output, completed)
+        );
+    }
+
+    /// After the swap, a many-file read leaves the row at `path` out under the counted note.
+    fn assert_drops_swapped_path(fixture: &ToolChatFixture, args: &[&str], path: &str) {
+        fixture.swap_source_for_replacement();
+        let (output, completed) = fixture.tool_chat(fixture.checkout(), args);
+        assert!(
+            dropped_one_without_bytes(&output, completed) && !printed(&output).contains(path),
+            "{} under a replaced directory: {}",
+            args[0],
+            safe_facts(&output, completed)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_search_symbol_reads_its_held_checkout() {
+        let fixture = ToolChatFixture::new("held-checkout-search-symbol");
+        assert_lists_held_path(
+            &fixture,
+            &["search-symbol", "anchored_marker"],
+            "src/anchor.rs",
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_search_symbol_drops_a_replaced_directory() {
+        let fixture = ToolChatFixture::new("replaced-directory-search-symbol");
+        assert_drops_swapped_path(
+            &fixture,
+            &["search-symbol", "anchored_marker"],
+            "src/anchor.rs",
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_search_reads_its_held_checkout() {
+        let fixture = ToolChatFixture::new("held-checkout-search");
+        assert_lists_held_path(&fixture, &["search", "anchored_marker"], "src/anchor.rs");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_search_drops_a_replaced_directory() {
+        let fixture = ToolChatFixture::new("replaced-directory-search");
+        assert_drops_swapped_path(&fixture, &["search", "anchored_marker"], "src/anchor.rs");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_search_text_reads_its_held_checkout() {
+        let fixture = ToolChatFixture::new("held-checkout-search-text");
+        assert_lists_held_path(
+            &fixture,
+            &["search-text", "anchored_marker"],
+            "src/anchor.rs",
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_search_text_drops_a_replaced_directory() {
+        let fixture = ToolChatFixture::new("replaced-directory-search-text");
+        assert_drops_swapped_path(
+            &fixture,
+            &["search-text", "anchored_marker"],
+            "src/anchor.rs",
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_search_content_reads_its_held_checkout() {
+        let fixture = ToolChatFixture::new("held-checkout-search-content");
+        assert_lists_held_path(
+            &fixture,
+            &["search-content", "anchored_marker"],
+            "src/anchor.rs",
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_search_content_drops_a_replaced_directory() {
+        let fixture = ToolChatFixture::new("replaced-directory-search-content");
+        assert_drops_swapped_path(
+            &fixture,
+            &["search-content", "anchored_marker"],
+            "src/anchor.rs",
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_tree_reads_its_held_checkout() {
+        let fixture = ToolChatFixture::new("held-checkout-tree");
+        assert_lists_held_path(&fixture, &["tree", "--format", "json"], "src/anchor.rs");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_tree_drops_a_replaced_directory() {
+        let fixture = ToolChatFixture::new("replaced-directory-tree");
+        assert_drops_swapped_path(&fixture, &["tree", "--format", "json"], "src/anchor.rs");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_repo_outline_reads_its_held_checkout() {
+        let fixture = ToolChatFixture::new("held-checkout-repo-outline");
+        assert_lists_held_path(
+            &fixture,
+            &["repo-outline", "--format", "json"],
+            "src/anchor.rs",
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_repo_outline_drops_a_replaced_directory() {
+        let fixture = ToolChatFixture::new("replaced-directory-repo-outline");
+        assert_drops_swapped_path(
+            &fixture,
+            &["repo-outline", "--format", "json"],
+            "src/anchor.rs",
+        );
+    }
+
+    /// The fixture has no graph store, so a graph read answers empty. These cases show only that
+    /// `callers` runs through the held checkout and exits 0 instead of being refused.
+    fn assert_graph_read_runs(fixture: &ToolChatFixture, situation: &str) {
+        let (output, completed) =
+            fixture.tool_chat(fixture.checkout(), &["callers", "anchored_marker"]);
+        let printed = printed(&output);
+        assert!(
+            completed
+                && output.status.success()
+                && error_code(&output).is_none()
+                && !printed.contains(AUTHORIZED)
+                && !printed.contains(REPLACEMENT),
+            "callers {situation}: {}",
+            safe_facts(&output, completed)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_callers_runs_in_its_held_checkout() {
+        let fixture = ToolChatFixture::new("held-checkout-callers");
+        assert_graph_read_runs(&fixture, "in the held checkout");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_callers_runs_under_a_replaced_directory() {
+        let fixture = ToolChatFixture::new("replaced-directory-callers");
+        fixture.swap_source_for_replacement();
+        assert_graph_read_runs(&fixture, "under a replaced directory");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_path_names_endpoints_in_its_held_checkout() {
+        let fixture = ToolChatFixture::new("held-checkout-path");
+        let id = fixture.symbol_id("anchored_marker");
+        assert_lists_held_path(&fixture, &["path", &id, &id], "anchored_marker");
+    }
+
+    /// Both ends are given by ID, so a printed name could come only from the indexed symbol.
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_path_never_names_an_endpoint_in_a_replaced_directory() {
+        let fixture = ToolChatFixture::new("replaced-directory-path");
+        let id = fixture.symbol_id("anchored_marker");
+        assert_drops_swapped_path(&fixture, &["path", &id, &id], "anchored_marker");
     }
 
     fn cleanup_project(conn: &mut Client, project_id: &str) -> anyhow::Result<()> {

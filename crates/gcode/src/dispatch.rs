@@ -67,12 +67,16 @@ fn ensure_files_fresh(
 /// Checks freshness for `scope`. Returns the whole-project stale paths the check
 /// computed, so grep reads them rather than walking the checkout again; `None` when
 /// the check did not compute them. A busy refresh lock returns an empty set, so the
-/// read serves the existing index as it stands.
+/// read serves the existing index as it stands, and so does a held checkout, whose files no
+/// refresh may read by name.
 pub(super) fn ensure_scope_fresh(
     ctx: &config::Context,
     disabled: bool,
     scope: freshness::FreshnessScope,
 ) -> anyhow::Result<Option<Vec<String>>> {
+    if config::anchored::current().is_some() {
+        return Ok(Some(Vec::new()));
+    }
     warn_if_freshness_skipped(ctx, disabled);
     if disabled {
         return Ok(None);
@@ -95,6 +99,10 @@ pub(super) fn ensure_symbol_fresh(
     disabled: bool,
     id: &str,
 ) -> anyhow::Result<()> {
+    // A held checkout serves the index as it stands: no refresh reads its files by name.
+    if config::anchored::current().is_some() {
+        return Ok(());
+    }
     warn_if_freshness_skipped(ctx, disabled);
     if !disabled {
         warn_if_busy(ctx, freshness::ensure_symbol_fresh(ctx, id)?);

@@ -41,6 +41,7 @@ pub(super) fn dispatch(
                     verbose,
                 },
             )?;
+            config::anchored::print_notes(ctx.quiet);
         }
         Command::SearchSymbol {
             query,
@@ -69,6 +70,7 @@ pub(super) fn dispatch(
                     verbose,
                 },
             )?;
+            config::anchored::print_notes(ctx.quiet);
         }
         Command::SearchText {
             query,
@@ -93,6 +95,7 @@ pub(super) fn dispatch(
                     verbose,
                 },
             )?;
+            config::anchored::print_notes(ctx.quiet);
         }
         Command::SearchContent {
             query,
@@ -117,6 +120,7 @@ pub(super) fn dispatch(
                     verbose,
                 },
             )?;
+            config::anchored::print_notes(ctx.quiet);
         }
         Command::Grep {
             pattern,
@@ -137,27 +141,14 @@ pub(super) fn dispatch(
             offset,
             token_budget: _,
         } => {
-            // A held checkout is read as indexed: its filters are checked by spelling alone, and
-            // no refresh reads a file by its name.
-            let anchored = config::anchored::current().is_some();
-            let (paths, globs) = if anchored {
-                (spelled(paths)?, spelled(glob)?)
-            } else {
-                (
-                    resolve_filters(ctx, cwd, paths)?,
-                    resolve_globs(ctx, cwd, glob)?,
-                )
-            };
+            let paths = resolve_filters(ctx, cwd, paths)?;
+            let globs = resolve_globs(ctx, cwd, glob)?;
             let freshness_timings = crate::index::indexer::IndexTimings::new("grep.freshness");
-            let known_stale = if anchored {
-                Some(Vec::new())
-            } else {
-                super::ensure_scope_fresh(
-                    ctx,
-                    allow_stale,
-                    grep_freshness_scope(&ctx.project_root, &paths),
-                )?
-            };
+            let known_stale = super::ensure_scope_fresh(
+                ctx,
+                allow_stale,
+                grep_freshness_scope(&ctx.project_root, &paths),
+            )?;
             drop(freshness_timings);
             commands::grep::run(
                 ctx,
@@ -218,6 +209,7 @@ pub(super) fn dispatch(
         } => {
             super::ensure_project_read_fresh(ctx, allow_stale)?;
             commands::symbols::kinds(ctx, *limit, *offset, token_budget, format)?;
+            config::anchored::print_notes(ctx.quiet);
         }
         Command::Tree {
             paths,
@@ -228,6 +220,7 @@ pub(super) fn dispatch(
             let paths = resolve_filters(ctx, cwd, paths)?;
             super::ensure_project_read_fresh(ctx, allow_stale)?;
             commands::symbols::tree(ctx, &paths, *limit, *offset, token_budget, format)?;
+            config::anchored::print_notes(ctx.quiet);
         }
         Command::Callers {
             symbol_name,
@@ -237,6 +230,7 @@ pub(super) fn dispatch(
         } => {
             super::ensure_project_read_fresh(ctx, allow_stale)?;
             commands::graph::callers(ctx, symbol_name, *limit, *offset, token_budget, format)?;
+            config::anchored::print_notes(ctx.quiet);
         }
         Command::Callees {
             symbol_name,
@@ -246,6 +240,7 @@ pub(super) fn dispatch(
         } => {
             super::ensure_project_read_fresh(ctx, allow_stale)?;
             commands::graph::callees(ctx, symbol_name, *limit, *offset, token_budget, format)?;
+            config::anchored::print_notes(ctx.quiet);
         }
         Command::Usages {
             symbol_name,
@@ -255,6 +250,7 @@ pub(super) fn dispatch(
         } => {
             super::ensure_project_read_fresh(ctx, allow_stale)?;
             commands::graph::usages(ctx, symbol_name, *limit, *offset, token_budget, format)?;
+            config::anchored::print_notes(ctx.quiet);
         }
         Command::Imports {
             file,
@@ -262,9 +258,16 @@ pub(super) fn dispatch(
             offset,
             token_budget: _,
         } => {
-            let file = super::resolve_exact_file(ctx, cwd, file)?;
+            // A held checkout names the file by spelling alone; its rows are kept only while the
+            // checkout still reaches it.
+            let file = if config::anchored::current().is_some() {
+                config::anchored::spelled(file)?
+            } else {
+                super::resolve_exact_file(ctx, cwd, file)?
+            };
             super::ensure_project_read_fresh(ctx, allow_stale)?;
             commands::graph::imports(ctx, &file, *limit, *offset, token_budget, format)?;
+            config::anchored::print_notes(ctx.quiet);
         }
         Command::Path {
             symbol_a,
@@ -273,6 +276,7 @@ pub(super) fn dispatch(
         } => {
             super::ensure_project_read_fresh(ctx, allow_stale)?;
             commands::graph::path(ctx, symbol_a, symbol_b, *max_depth, format)?;
+            config::anchored::print_notes(ctx.quiet);
         }
         Command::BlastRadius {
             target,
@@ -291,6 +295,7 @@ pub(super) fn dispatch(
                 token_budget,
                 format,
             )?;
+            config::anchored::print_notes(ctx.quiet);
         }
         Command::RepoOutline {
             limit,
@@ -299,17 +304,23 @@ pub(super) fn dispatch(
         } => {
             super::ensure_project_read_fresh(ctx, allow_stale)?;
             commands::status::repo_outline(ctx, *limit, *offset, token_budget, format)?;
+            config::anchored::print_notes(ctx.quiet);
         }
         _ => return Ok(false),
     }
     Ok(true)
 }
 
+/// Checkout-relative path filters. A held checkout's filters are checked by spelling alone, so no
+/// name is resolved on disk.
 fn resolve_filters(
     ctx: &config::Context,
     cwd: &Path,
     paths: &[String],
 ) -> anyhow::Result<Vec<String>> {
+    if config::anchored::current().is_some() {
+        return spelled(paths);
+    }
     paths
         .iter()
         .map(|path| {
@@ -325,12 +336,16 @@ fn resolve_filters(
 
 /// Freshness scope for a grep. Explicit file paths refresh only those files, the
 /// scope outline and symbol-at already use. A directory, a glob, or no path at all
-/// searches many files, so it keeps the whole-project check.
+/// searches many files, so it keeps the whole-project check. A held checkout's paths are never
+/// looked up by name; its reads are not refreshed at all.
 pub(super) fn grep_freshness_scope(
     project_root: &Path,
     paths: &[String],
 ) -> freshness::FreshnessScope {
-    if paths.is_empty() || paths.iter().any(|path| !project_root.join(path).is_file()) {
+    if config::anchored::current().is_some()
+        || paths.is_empty()
+        || paths.iter().any(|path| !project_root.join(path).is_file())
+    {
         return freshness::FreshnessScope::ProjectRead;
     }
     freshness::FreshnessScope::Files(paths.iter().map(PathBuf::from).collect())
@@ -344,11 +359,15 @@ fn spelled(inputs: &[String]) -> anyhow::Result<Vec<String>> {
         .collect()
 }
 
+/// Checkout-relative glob filters, checked by spelling alone for a held checkout.
 fn resolve_globs(
     ctx: &config::Context,
     cwd: &Path,
     globs: &[String],
 ) -> anyhow::Result<Vec<String>> {
+    if config::anchored::current().is_some() {
+        return spelled(globs);
+    }
     globs
         .iter()
         .map(|glob| {
