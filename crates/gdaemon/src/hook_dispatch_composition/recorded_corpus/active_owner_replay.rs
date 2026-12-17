@@ -18,6 +18,7 @@ use crate::{
     },
     hook_deferred_activation::{
         HubDeferredMaterialization, HubMaterializedActivation, HubTranscriptRederive, UnboundStep,
+        agent_instructions::HubAgentInstructions,
     },
     hook_dispatch_composition::DormantHookOwners,
     hook_preparation_composition::test_processor,
@@ -188,7 +189,6 @@ fn replay(row: &Value, manifest: &Value) -> Result<(&'static str, Verdict, Strin
                 Arc::new(lifecycle),
             ));
             let activation_ports = Arc::new(ReplayPorts::default());
-            let unbound = Arc::new(UnboundStep);
             let deferred = HubDeferredMaterialization {
                 pool: Arc::clone(pool),
                 status: Arc::new(|_| {}),
@@ -207,8 +207,8 @@ fn replay(row: &Value, manifest: &Value) -> Result<(&'static str, Verdict, Strin
                     HUB,
                     TranscriptFolders::new(&checkout, None),
                 )),
-                agent_instructions: unbound.clone(),
-                startup_claim: unbound,
+                agent_instructions: Arc::new(HubAgentInstructions::new(Arc::clone(pool))),
+                startup_claim: Arc::new(UnboundStep),
             };
             let rules = ObservedRulePass {
                 driver: driver.as_ref(),
