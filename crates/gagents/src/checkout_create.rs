@@ -386,7 +386,7 @@ async fn create(plan: Plan<'_>) -> Result<Result<Value, Failure>, DomainError> {
     let id: Option<Uuid> = row["id"].as_str().and_then(|id| id.parse().ok());
     let marker = plan
         .effects
-        .isolation_marker(&plan.repo, &path, &base.commit)
+        .isolation_marker(plan.project, &plan.repo, &path, &base.commit)
         .await;
     if let Err(error) = marker {
         discard(&plan, &undo, id).await?;

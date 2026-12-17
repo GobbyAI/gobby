@@ -14,6 +14,9 @@
 //!   ownership, the HTTP route claim and its ref validation.
 //! - `paths`: the managed root, supplied and default checkout paths.
 //! - `callers`: each verified MCP caller class, and the fork source on this machine.
+//! - `guards`: confined browsers, and which explicit `project_path` a create accepts.
+//! - `marker`, `cargo`, `pin`: the production `CreateEffects` in place of the recording one,
+//!   with a stand-in `gcode`.
 
 #[path = "ag4_checkouts_create/world.rs"]
 mod world;
@@ -35,3 +38,23 @@ mod paths;
 
 #[path = "ag4_checkouts_create/callers.rs"]
 mod callers;
+
+#[cfg(unix)]
+#[path = "ag4_checkouts_create/guards.rs"]
+mod guards;
+
+#[cfg(unix)]
+#[path = "ag4_checkouts_create/native.rs"]
+mod native;
+
+#[cfg(unix)]
+#[path = "ag4_checkouts_create/marker.rs"]
+mod marker;
+
+#[cfg(unix)]
+#[path = "ag4_checkouts_create/cargo.rs"]
+mod cargo;
+
+#[cfg(unix)]
+#[path = "ag4_checkouts_create/pin.rs"]
+mod pin;
