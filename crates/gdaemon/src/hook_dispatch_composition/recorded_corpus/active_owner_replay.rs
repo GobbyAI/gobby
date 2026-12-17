@@ -44,6 +44,8 @@ mod target_witnesses;
 
 const RETIRED: [&str; 2] = ["codex-pre-model-request", "codex-post-model-request"];
 
+mod collaborator_trace;
+
 #[test]
 fn dormant_dispatch_replays_all_active_pipeline_cases() -> Result<()> {
     let manifest: Value = serde_json::from_str(corpus_file!("manifest.json"))?;
