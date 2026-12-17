@@ -168,28 +168,23 @@ async fn remote_outcome(reply: Option<Value>) -> LaunchOutcome {
         route: LaunchRoute::Node(Box::new(frame.payload.clone())),
     };
     let peer = async {
-        if let Ok(command) = timeout(WINDOW, node.recv()).await {
-            if let Some(reply) = reply {
-                node.resolve(serde_json::from_value::<ReplyFrame>(reply).unwrap());
-            }
-            command
-        } else {
-            None
+        let command = timeout(WINDOW, node.recv()).await.ok().flatten();
+        if let (Some(_), Some(reply)) = (&command, reply) {
+            node.resolve(serde_json::from_value::<ReplyFrame>(reply).unwrap());
         }
+        let duplicate = timeout(2 * WINDOW, node.recv()).await;
+        (command, duplicate)
     };
 
-    let (receipt, command) = tokio::join!(
+    let (receipt, (command, duplicate), alternate) = tokio::join!(
         dispatch_launch(&worker.ops, &nodes, HUB, launch, deadline),
-        peer
+        peer,
+        timeout(3 * WINDOW, other_node.recv())
     );
 
     assert_eq!(command, Some(CommandFrame::Spawn(Box::new(frame.clone()))));
     assert_eq!(receipt.identity, identity(NODE, &frame));
     assert!(worker.worker.frames().is_empty());
-    let (duplicate, alternate) = tokio::join!(
-        timeout(WINDOW, node.recv()),
-        timeout(WINDOW, other_node.recv())
-    );
     assert!(duplicate.is_err());
     assert!(alternate.is_err());
     receipt.outcome
@@ -223,16 +218,30 @@ async fn remote_reply_at_wrong_protocol_version_is_in_doubt() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn explicit_node_refusal_and_partial_error_have_distinct_outcomes() {
+async fn remote_reply_to_another_request_is_in_doubt() {
+    let mut reply = accepted_reply();
+    reply["request_id"] = json!(Uuid::from_u128(90));
+    assert_eq!(remote_outcome(Some(reply)).await, LaunchOutcome::InDoubt);
+}
+
+#[tokio::test(start_paused = true)]
+async fn node_refusal_and_ambiguous_errors_have_distinct_outcomes() {
     let mut reply = json!({
         "type": "reply", "v": CONTRACT_VERSION, "request_id": spawn_frame().request_id,
-        "ok": false, "error": {"code": "fixture", "message": "fixture refusal", "stage": "none"}
+        "ok": false,
+        "error": {"code": "invalid_payload", "message": "fixture refusal", "stage": "none"}
     });
     assert_eq!(
         remote_outcome(Some(reply.clone())).await,
         LaunchOutcome::NotDispatched
     );
     reply["error"]["stage"] = json!("partial");
+    assert_eq!(
+        remote_outcome(Some(reply.clone())).await,
+        LaunchOutcome::InDoubt
+    );
+    reply["error"]["stage"] = json!("none");
+    reply["error"]["code"] = json!("command_failed");
     assert_eq!(remote_outcome(Some(reply)).await, LaunchOutcome::InDoubt);
 }
 
@@ -245,16 +254,17 @@ async fn crossed_scope_and_expired_deadline_are_refused_before_dispatch() {
     let mut wrong_payload = frame.payload.clone();
     wrong_payload.project_id = Uuid::from_u128(90).to_string();
 
-    for (payload, deadline) in [
-        (wrong_payload, Instant::now() + WINDOW),
-        (frame.payload.clone(), Instant::now()),
+    for (machine, payload, deadline) in [
+        (NODE, wrong_payload, Instant::now() + WINDOW),
+        (HUB, frame.payload.clone(), Instant::now() + WINDOW),
+        (NODE, frame.payload.clone(), Instant::now()),
     ] {
         let receipt = dispatch_launch(
             &worker.ops,
             &nodes,
             HUB,
             AdmittedLaunch {
-                identity: identity(NODE, &frame),
+                identity: identity(machine, &frame),
                 route: LaunchRoute::Node(Box::new(payload)),
             },
             deadline,
@@ -263,7 +273,7 @@ async fn crossed_scope_and_expired_deadline_are_refused_before_dispatch() {
         assert_eq!(
             receipt,
             LaunchReceipt {
-                identity: identity(NODE, &frame),
+                identity: identity(machine, &frame),
                 outcome: LaunchOutcome::NotDispatched,
             }
         );
