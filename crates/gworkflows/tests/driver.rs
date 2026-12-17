@@ -690,7 +690,7 @@ async fn native_path_helper_anchors_to_the_admitted_node_project() {
             paths,
             read_limit: None,
         };
-        Box::new(ScriptedCheckout::new([
+        outside_worktree(ScriptedCheckout::new([
             ScriptedRead {
                 machine_id: machine,
                 request: request(vec![]),
@@ -714,7 +714,7 @@ async fn native_path_helper_anchors_to_the_admitted_node_project() {
                     ..facts
                 })),
             },
-        ]))
+        ]), DirTest::Here)
     });
     let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let mut hook = event(SessionSource::Codex);
@@ -782,15 +782,18 @@ async fn evaluate_remote_checkout(
         } else {
             Err(NodeReadError::TransportClosed)
         };
-        Box::new(ScriptedCheckout::new([ScriptedRead {
-            machine_id: machine,
-            request: NodeRequest::Files {
-                cwd: REMOTE_CWD.into(),
-                paths: vec![REMOTE_CWD.into()],
-                read_limit: None,
-            },
-            reply,
-        }]))
+        outside_worktree(
+            ScriptedCheckout::new([ScriptedRead {
+                machine_id: machine,
+                request: NodeRequest::Files {
+                    cwd: REMOTE_CWD.into(),
+                    paths: vec![REMOTE_CWD.into()],
+                    read_limit: None,
+                },
+                reply,
+            }]),
+            DirTest::Operation,
+        )
     });
     let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let mut hook = event(SessionSource::Codex);
@@ -1809,4 +1812,101 @@ async fn born_passing_no_claim_merge_without_changes_or_after_a_failed_load() {
         ("failed load", vec![]),
     ];
     assert_eq!(observed, expected);
+}
+
+/// How a node delivery's worktree-root probe tests its cwd.
+#[derive(Clone, Copy)]
+pub(crate) enum DirTest {
+    /// The operation under test never reads the cwd's facts, so the one node answers here that
+    /// the cwd is a directory.
+    Here,
+    /// The operation reads the cwd's facts itself: its fixture answers the probe's identical
+    /// read, and the node gives that same answer when the operation asks again.
+    Operation,
+}
+
+/// A node delivery's worktree-root probe, kept apart from the operation under test. The probe
+/// tests that the cwd is a directory, then asks `git rev-parse --show-toplevel` there; the one
+/// node answers that the cwd is outside any git worktree, so no worktree root is found. No
+/// operation under test reads `--show-toplevel`. Every other read goes to `operation`.
+pub(crate) struct OutsideWorktree<B> {
+    operation: B,
+    dir_test: DirTest,
+    /// The node's answer about the cwd, given again when it is asked again.
+    cwd_facts: Option<gobby_workflows::seams::CheckoutFacts>,
+}
+
+pub(crate) fn outside_worktree<B>(operation: B, dir_test: DirTest) -> Box<OutsideWorktree<B>> {
+    Box::new(OutsideWorktree {
+        operation,
+        dir_test,
+        cwd_facts: None,
+    })
+}
+
+impl<B: gobby_workflows::seams::NodeCheckoutBackend> gobby_workflows::seams::NodeCheckoutBackend
+    for OutsideWorktree<B>
+{
+    fn read(
+        &mut self,
+        machine_id: uuid::Uuid,
+        request: gobby_workflows::seams::NodeRequest,
+    ) -> Result<gobby_workflows::seams::NodeReply, gobby_workflows::seams::NodeReadError> {
+        use gobby_workflows::seams::{
+            CheckoutFacts, NodeGitResult, NodeReply, NodeRequest, PathFact, PathKind,
+        };
+        match request {
+            NodeRequest::Git { args, .. } if args.iter().any(|arg| arg == "--show-toplevel") => {
+                Ok(NodeReply::Git(NodeGitResult {
+                    exit_code: Some(128),
+                    timed_out: false,
+                    stdout: Vec::new(),
+                    stderr: "fatal: not a git repository (or any of the parent directories)".into(),
+                    truncated: false,
+                }))
+            }
+            NodeRequest::Files {
+                cwd,
+                paths,
+                read_limit: None,
+            } if paths == [cwd.clone()] => {
+                if let Some(facts) = &self.cwd_facts {
+                    return Ok(NodeReply::Files(facts.clone()));
+                }
+                let facts = match self.dir_test {
+                    DirTest::Here => CheckoutFacts {
+                        root: cwd.clone(),
+                        project_id: String::new(),
+                        home: "/synthetic/node/home".into(),
+                        temp_dir: "/synthetic/node/tmp".into(),
+                        files: vec![PathFact {
+                            path: cwd.clone(),
+                            resolved: cwd,
+                            kind: PathKind::Dir,
+                            checkout_root: None,
+                            git_common_dir: None,
+                            project_root: None,
+                            project_id: None,
+                            data: None,
+                            truncated: false,
+                        }],
+                    },
+                    DirTest::Operation => {
+                        let request = NodeRequest::Files {
+                            cwd,
+                            paths,
+                            read_limit: None,
+                        };
+                        match self.operation.read(machine_id, request)? {
+                            NodeReply::Files(facts) => facts,
+                            reply => return Ok(reply),
+                        }
+                    }
+                };
+                self.cwd_facts = Some(facts.clone());
+                Ok(NodeReply::Files(facts))
+            }
+            request => self.operation.read(machine_id, request),
+        }
+    }
 }
