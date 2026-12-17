@@ -78,6 +78,8 @@ mod ag4_checkouts_attribution;
 mod ag4_checkouts_read;
 #[path = "ag4_checkouts_status.rs"]
 mod ag4_checkouts_status;
+#[path = "ag4_checkouts_sync.rs"]
+mod ag4_checkouts_sync;
 
 #[path = "ai_decisions.rs"]
 mod ai_decisions;

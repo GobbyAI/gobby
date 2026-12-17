@@ -19,6 +19,7 @@ mod checkout_gate;
 mod checkout_queries;
 pub mod checkout_reads;
 mod checkout_status;
+mod checkout_sync;
 pub mod completion_wait;
 pub mod definition_changes;
 pub mod definitions;
