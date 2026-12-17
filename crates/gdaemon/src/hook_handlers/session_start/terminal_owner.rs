@@ -1,11 +1,11 @@
 use gobby_core::process_identity::ProcessBirthIdentity;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::seams::HandlerError;
-use gobby_sessions::context_reuse::Candidate;
+use gobby_sessions::context_reuse::{Candidate, SCAN_LIMIT};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::admission::StartRow;
+use super::admission::{StartRow, StartRowKind};
 
 pub mod native;
 
@@ -70,41 +70,100 @@ pub trait TerminalStore: Send + Sync {
 }
 
 pub struct TerminalOwner<S> {
-    _store: S,
-    _proof: Option<LocalCliProof>,
+    store: S,
+    proof: Option<LocalCliProof>,
 }
 
 impl<S: TerminalStore> TerminalOwner<S> {
     pub fn new(store: S, proof: Option<LocalCliProof>) -> Self {
-        Self {
-            _store: store,
-            _proof: proof,
-        }
+        Self { store, proof }
     }
 
     pub fn bind<'a>(
         &'a self,
-        _row: &'a StartRow,
-        _current: Option<&'a Map<String, Value>>,
+        row: &'a StartRow,
+        current: Option<&'a Map<String, Value>>,
         _attempt: TerminalBindAttempt,
     ) -> BoxFut<'a, Result<TerminalBindOutcome, HandlerError>> {
-        Box::pin(async { Ok(TerminalBindOutcome::NoCandidate) })
+        Box::pin(async move {
+            let Some(current) = current.filter(|_| row.kind == StartRowKind::Terminal) else {
+                return Ok(TerminalBindOutcome::NoCandidate);
+            };
+            let Some(candidate) = current.get("gobby_terminal_id") else {
+                return Ok(TerminalBindOutcome::NoCandidate);
+            };
+            let terminal = candidate.as_str().and_then(|value| value.parse().ok());
+            let outcome = if let Some(terminal) = terminal
+                && let Some(proof) = self.live_proof()
+                && current.get("parent_pid").and_then(Value::as_u64) == Some(u64::from(proof.pid))
+            {
+                self.store.bind_verified(row, terminal, proof).await?
+            } else {
+                TerminalBindOutcome::NoCandidate
+            };
+            if outcome == TerminalBindOutcome::NoCandidate {
+                self.store.clear_refused(row, candidate).await?;
+            }
+            Ok(outcome)
+        })
     }
 
     pub fn expire_stale<'a>(
         &'a self,
-        _row: &'a StartRow,
-        _current: Option<&'a Map<String, Value>>,
-        _initial: TerminalBindOutcome,
+        row: &'a StartRow,
+        current: Option<&'a Map<String, Value>>,
+        initial: TerminalBindOutcome,
     ) -> BoxFut<'a, Result<(), HandlerError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            let Some(proof) = self
+                .live_proof()
+                .filter(|_| row.kind == StartRowKind::Terminal)
+            else {
+                return Ok(());
+            };
+            let terminal = current
+                .filter(|_| initial != TerminalBindOutcome::NoCandidate)
+                .and_then(|context| context.get("gobby_terminal_id"))
+                .and_then(Value::as_str)
+                .and_then(|id| id.parse().ok());
+            let candidates = match self.store.scan(row, SCAN_LIMIT).await {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    tracing::warn!(target: "gobby.hooks", session = %row.id, %error, "failed to scan reused terminal contexts");
+                    return Ok(());
+                }
+            };
+            for candidate in candidates {
+                if let Err(error) = self
+                    .store
+                    .expire_if_reused(row, candidate, terminal, proof)
+                    .await
+                {
+                    tracing::warn!(target: "gobby.hooks", session = %row.id, stale_session = %candidate.id, %error, "failed to expire reused terminal context");
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn record_clear_submit<'a>(
         &'a self,
-        _row: &'a StartRow,
+        row: &'a StartRow,
     ) -> BoxFut<'a, Result<(), HandlerError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if row.kind == StartRowKind::Terminal {
+                self.store.record_bound_submit(row).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn live_proof(&self) -> Option<&LocalCliProof> {
+        self.proof.as_ref().filter(|proof| {
+            self.store
+                .observe(proof.pid)
+                .is_some_and(|current| current.birth == proof.birth)
+        })
     }
 }
 

@@ -3,11 +3,15 @@
 use chrono::{DateTime, Utc};
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::Transaction;
+use gobby_core::session_variables::{SessionVariableMutation, mutate_in};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::mutate::StatusSink;
+use crate::mutate::{CONTESTED_TERMINAL_EXPIRY, StatusSink, update_status_in};
 
 pub const SCAN_LIMIT: u32 = 200;
+
+const ELIGIBLE: [&str; 4] = ["active", "paused", "waiting", "idle"];
 
 #[derive(Clone, Copy)]
 pub struct Scope {
@@ -30,22 +34,123 @@ pub struct VerifiedContext {
 }
 
 pub async fn scan(
-    _tx: &Transaction<'_>,
-    _scope: Scope,
-    _limit: u32,
+    tx: &Transaction<'_>,
+    scope: Scope,
+    limit: u32,
 ) -> Result<Vec<Candidate>, DomainError> {
-    Ok(Vec::new())
+    let rows = tx
+        .query(
+            "SELECT id, updated_at FROM sessions
+         WHERE project_id = $1 AND machine_id = $2 AND id <> $3
+           AND session_type = 'terminal' AND status = ANY($4)
+           AND terminal_context IS NOT NULL
+         ORDER BY updated_at DESC, id DESC LIMIT $5",
+            &[
+                &scope.project,
+                &scope.machine,
+                &scope.session,
+                &&ELIGIBLE[..],
+                &i64::from(limit.min(SCAN_LIMIT)),
+            ],
+        )
+        .await
+        .map_err(DomainError::internal)?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(Candidate {
+                id: row.try_get(0).map_err(DomainError::internal)?,
+                updated_at: row.try_get(1).map_err(DomainError::internal)?,
+            })
+        })
+        .collect()
 }
 
 /// `verify` supplies current runtime facts while the candidate row is locked.
 pub async fn expire(
-    _tx: &Transaction<'_>,
-    _scope: Scope,
-    _candidate: Candidate,
-    _verify: impl AsyncFnOnce() -> Result<Option<VerifiedContext>, DomainError>,
-    _sink: StatusSink,
+    tx: &Transaction<'_>,
+    scope: Scope,
+    candidate: Candidate,
+    verify: impl AsyncFnOnce() -> Result<Option<VerifiedContext>, DomainError>,
+    sink: StatusSink,
 ) -> Result<bool, DomainError> {
-    Ok(false)
+    tx.acquire_lock(&SessionVariableMutation {
+        session_id: candidate.id,
+    })
+    .await
+    .map_err(DomainError::internal)?;
+    let row = tx
+        .query_opt(
+            "SELECT stale.terminal_context FROM sessions stale
+         WHERE stale.id = $1 AND stale.updated_at = $2
+           AND stale.project_id = $3 AND stale.machine_id = $4 AND stale.id <> $5
+           AND stale.session_type = 'terminal' AND stale.status = ANY($6)
+           AND stale.terminal_context IS NOT NULL
+           AND EXISTS (SELECT 1 FROM sessions caller WHERE caller.id = $5
+                       AND caller.project_id = $3 AND caller.machine_id = $4
+                       AND caller.session_type = 'terminal')
+         FOR UPDATE OF stale",
+            &[
+                &candidate.id,
+                &candidate.updated_at,
+                &scope.project,
+                &scope.machine,
+                &scope.session,
+                &&ELIGIBLE[..],
+            ],
+        )
+        .await
+        .map_err(DomainError::internal)?;
+    let Some(row) = row else { return Ok(false) };
+    let stored: Value = row.try_get(0).map_err(DomainError::internal)?;
+    let Some(stored) = crate::model::terminal_context(Some(&stored)) else {
+        return Ok(false);
+    };
+    let Some(current) = verify().await? else {
+        return Ok(false);
+    };
+    if !reused(&current, &stored) {
+        return Ok(false);
+    }
+    if update_status_in(tx, candidate.id, "expired", None, sink)
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    let marker = json!({
+        "cause": "context_reuse",
+        "created_at": Utc::now().format("%Y-%m-%dT%H:%M:%S%.6f+00:00").to_string(),
+    });
+    mutate_in(
+        tx,
+        candidate.id,
+        &[CONTESTED_TERMINAL_EXPIRY],
+        false,
+        |variables| {
+            variables.insert(CONTESTED_TERMINAL_EXPIRY.to_owned(), marker);
+            ((), true)
+        },
+    )
+    .await
+    .map_err(DomainError::internal)?;
+    Ok(true)
+}
+
+fn reused(current: &VerifiedContext, stored: &Value) -> bool {
+    let terminal = stored
+        .get("gobby_terminal_id")
+        .and_then(Value::as_str)
+        .and_then(|id| id.parse().ok());
+    let tty = stored.get("tty").and_then(Value::as_str);
+    current
+        .terminal
+        .is_some_and(|value| Some(value) == terminal)
+        || current
+            .tty
+            .as_deref()
+            .is_some_and(|value| Some(value) == tty)
+        || (stored.get("parent_pid").and_then(Value::as_u64) == Some(u64::from(current.pid))
+            && stored.get("parent_create_time").and_then(Value::as_f64) == Some(current.started_at))
 }
 
 #[cfg(test)]
