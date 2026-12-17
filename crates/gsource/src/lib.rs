@@ -10,10 +10,12 @@
 
 mod http {
     pub(crate) mod admission;
+    pub(crate) mod commits;
     pub(crate) mod resolve;
 }
 
 pub mod merge;
+pub use http::commits::list_branch_commits;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
