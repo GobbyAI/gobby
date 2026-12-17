@@ -66,7 +66,11 @@ fn event() -> HookEvent {
 async fn configured_defaults_publish_the_typed_payload() -> anyhow::Result<()> {
     let fixture = Fixture::default();
     let config = HookBroadcastSettings::default();
-    let observers = NativeResponseObservers::new(&fixture, &fixture, Some(&config));
+    let observers = NativeResponseObservers {
+        enricher: &fixture,
+        publisher: &fixture,
+        settings: Some(&config),
+    };
     let event = event();
     let mut response = HookResponse::default();
     observers.enrich(&event, &mut response, &[]).await?;
@@ -91,7 +95,11 @@ async fn selected_event_without_payload_publishes_only_the_envelope() -> anyhow:
         include_payload: false,
         ..HookBroadcastSettings::default()
     };
-    let observers = NativeResponseObservers::new(&fixture, &fixture, Some(&config));
+    let observers = NativeResponseObservers {
+        enricher: &fixture,
+        publisher: &fixture,
+        settings: Some(&config),
+    };
     observers
         .broadcast(&event(), &HookResponse::default())
         .await?;
@@ -117,7 +125,11 @@ async fn missing_disabled_or_unselected_config_does_not_publish() -> anyhow::Res
         ..HookBroadcastSettings::default()
     };
     for settings in [None, Some(&disabled), Some(&unselected)] {
-        let observers = NativeResponseObservers::new(&fixture, &fixture, settings);
+        let observers = NativeResponseObservers {
+            enricher: &fixture,
+            publisher: &fixture,
+            settings,
+        };
         observers
             .broadcast(&event(), &HookResponse::default())
             .await?;
