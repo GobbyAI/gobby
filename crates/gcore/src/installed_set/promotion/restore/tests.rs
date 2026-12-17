@@ -224,7 +224,10 @@ fn reuses_hold_token_and_burned_version_admission() {
     let fixture = Fixture::new();
     let hold = json!({"token": "fixture-token", "task_id": "fixture", "session_id": "fixture", "expires_at": "2099-01-01T00:00:00Z", "first_seq": 1});
     fixture.write_state(&json!({"format": 1, "hold": hold}));
-    let error = preflight_with_probe(fixture.request(&[]), version).unwrap_err();
+    let error = preflight_with_probe(fixture.request(&[]), |_| {
+        panic!("held generation must not start any version probe")
+    })
+    .unwrap_err();
     assert!(error.contains("hold token"), "{error}");
     let request = || RestoreRequest {
         hold_token: Some("fixture-token"),
@@ -235,8 +238,37 @@ fn reuses_hold_token_and_burned_version_admission() {
         ["gdaemon"]
     );
     fixture.write_state(&json!({"format": 1, "hold": hold, "burned": {"gdaemon": {VERSION: {}}}}));
-    let error = preflight_with_probe(request(), version).unwrap_err();
+    let error = preflight_with_probe(request(), |_| {
+        panic!("burned generation must not start any version probe")
+    })
+    .unwrap_err();
     assert!(error.contains("burned"), "{error}");
+}
+
+#[test]
+fn validates_the_whole_selection_before_probing_the_first_member() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.retained.join(".gdaemon-version")).unwrap();
+    let error = preflight_with_probe(fixture.request(&["gterm", "gdaemon"]), |_| {
+        panic!("invalid later member must prevent even an earlier version probe")
+    })
+    .unwrap_err();
+    assert!(error.contains(".gdaemon-version"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_writable_retained_executable_before_probe() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let binary = fixture.retained.join(native_bin_name("gdaemon"));
+    fs::set_permissions(binary, fs::Permissions::from_mode(0o664)).unwrap();
+    let error = preflight_with_probe(fixture.request(&[]), |_| {
+        panic!("group-writable retained binary must not start a version probe")
+    })
+    .unwrap_err();
+    assert!(error.contains("owner-controlled regular file"), "{error}");
 }
 
 #[test]
