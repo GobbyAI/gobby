@@ -48,6 +48,11 @@ impl PipelineDefinitions {
         Self { store, observer }
     }
 
+    /// Supply the bundled template bodies keyed by their declared names.
+    pub fn with_templates(self, _templates: impl IntoIterator<Item = (String, Value)>) -> Self {
+        self
+    }
+
     async fn answer(&self, request: Request<Body>) -> Response<Body> {
         match self.execute(request).await {
             Ok(value) => respond(StatusCode::OK, &value),
@@ -123,6 +128,10 @@ impl PipelineDefinitions {
                 (self.observer)("pipeline_updated", id);
                 Ok(definition(row))
             }
+            Route::Action => Err(Error::detail(
+                StatusCode::NOT_IMPLEMENTED,
+                "Not Implemented",
+            )),
         }
     }
 
@@ -256,6 +265,7 @@ enum Route<'a> {
     Toggle(&'a str),
     Delete(&'a str),
     Restore(&'a str),
+    Action,
 }
 
 fn route<'a>(method: &Method, path: &'a str) -> Option<Route<'a>> {
@@ -273,11 +283,18 @@ fn route<'a>(method: &Method, path: &'a str) -> Option<Route<'a>> {
         return None;
     }
     match (method, action) {
+        (&Method::GET, "") if id == "templates" => Some(Route::Action),
+        (&Method::POST, "") if id == "import" => Some(Route::Action),
         (&Method::GET, "") if id != "templates" => Some(Route::Get(id)),
         (&Method::PUT, "") => Some(Route::Update(id)),
         (&Method::DELETE, "") => Some(Route::Delete(id)),
         (&Method::PUT, "toggle") => Some(Route::Toggle(id)),
         (&Method::POST, "restore") => Some(Route::Restore(id)),
+        (&Method::GET, "export")
+        | (
+            &Method::POST,
+            "duplicate" | "move-to-project" | "move-to-global" | "restore-from-template",
+        ) => Some(Route::Action),
         _ => None,
     }
 }
