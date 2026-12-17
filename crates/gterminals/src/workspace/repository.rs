@@ -25,9 +25,42 @@ fn looks_like_ref(text: &str) -> bool {
 }
 
 pub(crate) async fn resolve(pool: &Pool, local: Uuid, reference: &str) -> Result<Target, Error> {
+    resolve_with_scope(pool, local, reference, false).await
+}
+
+/// Resolve a workspace address without loading rows owned by another machine.
+pub(super) async fn resolve_local(
+    pool: &Pool,
+    local: Uuid,
+    reference: &str,
+) -> Result<Target, Error> {
+    resolve_with_scope(pool, local, reference, true).await
+}
+
+async fn resolve_with_scope(
+    pool: &Pool,
+    local: Uuid,
+    reference: &str,
+    local_only: bool,
+) -> Result<Target, Error> {
     let text = reference.trim();
     pool.transaction(None, async |tx| {
         if let Ok(id) = text.parse::<Uuid>() {
+            if local_only {
+                let row = tx
+                    .query_opt(
+                        "SELECT to_jsonb(w)::text FROM workspaces w WHERE id = $1 AND machine_id = $2",
+                        &[&id, &local],
+                    )
+                    .await?
+                    .ok_or_else(|| missing("Workspace", python_repr(text)))?;
+                return Ok(Target {
+                    workspace: decode(row.get(0))?,
+                    tab: None,
+                    pane: None,
+                    node: local_node(tx, local).await?,
+                });
+            }
             return resolve_id(tx, id).await;
         }
         let quoted = python_repr(text);
@@ -70,8 +103,8 @@ pub(crate) async fn resolve(pool: &Pool, local: Uuid, reference: &str) -> Result
                 .query_opt(
                     "SELECT m.id, m.ref, m.hostname FROM machines m JOIN machines local
                      ON local.owner_user_id = m.owner_user_id
-                     WHERE local.id = $1 AND m.ref = $2",
-                    &[&local, &node_ref],
+                     WHERE local.id = $1 AND m.ref = $2 AND (NOT $3 OR m.id = local.id)",
+                    &[&local, &node_ref, &local_only],
                 )
                 .await?
                 .ok_or_else(missing_node)?;

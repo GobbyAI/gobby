@@ -4,8 +4,9 @@
 //! the runtime half of `channel_to_dict` (`src/gobby/communications/manager.py:885-892`).
 //!
 //! Python's manager owns every live connection until COMMS-2 activates, so nothing starts
-//! this runtime yet. Polling, rate limits and Telegram target restore come with their own
-//! pairs; until the polling manager lands no native poll runs, so `is_polling` is false.
+//! this runtime yet. `is_polling` reads the [`PollingManager`], which a deactivation or stop
+//! halts for the channel, as Python's does; starting a channel's poll on activation, rate
+//! limits and Telegram target restore come with their own pairs.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -20,6 +21,7 @@ use uuid::Uuid;
 
 use crate::adapter::{AdapterError, ChannelAdapter, SecretLookup};
 use crate::model::{ChannelConfig, python_isoformat};
+use crate::polling::PollingManager;
 use crate::redaction::redact_and_bound;
 use crate::store::{self, StoreError};
 
@@ -139,6 +141,7 @@ struct Inner {
     factory: Arc<dyn AdapterFactory>,
     secrets: Arc<dyn SecretLookup>,
     policy: RetryPolicy,
+    polling: Arc<PollingManager>,
     state: Mutex<State>,
 }
 
@@ -154,6 +157,7 @@ impl ChannelRuntime {
         factory: Arc<dyn AdapterFactory>,
         secrets: Arc<dyn SecretLookup>,
         policy: RetryPolicy,
+        polling: Arc<PollingManager>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -161,6 +165,7 @@ impl ChannelRuntime {
                 factory,
                 secrets,
                 policy,
+                polling,
                 state: Mutex::new(State::default()),
             }),
         }
@@ -348,8 +353,9 @@ impl ChannelRuntime {
     }
 
     /// Disconnect the channel and clear its runtime state, cancelling and draining a pending
-    /// retry (Python's `deactivate_channel`). Passing the channel supersedes any activation
-    /// still connecting it; a pending retry's activation is superseded either way.
+    /// retry and stopping its poll (Python's `deactivate_channel`). Passing the channel
+    /// supersedes any activation still connecting it; a pending retry's activation is
+    /// superseded either way.
     pub async fn deactivate(&self, name: &str, channel: Option<&ChannelConfig>) {
         let (retry, active) = {
             let mut state = self.state();
@@ -368,13 +374,14 @@ impl ChannelRuntime {
         if let Some(retry) = retry {
             retry.drain().await;
         }
+        self.inner.polling.stop_polling(name).await;
         if let Some(active) = active {
             drop(active.adapter.disconnect().await);
         }
     }
 
-    /// Cancel every retry, disconnect every adapter and clear the runtime state (Python's
-    /// `stop`).
+    /// Cancel every retry, stop every poll, disconnect every adapter and clear the runtime
+    /// state (Python's `stop`).
     pub async fn stop(&self) {
         let (retries, active) = {
             let mut state = self.state();
@@ -387,6 +394,7 @@ impl ChannelRuntime {
         for retry in retries {
             retry.drain().await;
         }
+        self.inner.polling.stop_all().await;
         for active in active {
             drop(active.adapter.disconnect().await);
         }
@@ -428,7 +436,7 @@ impl ChannelRuntime {
                     "enabled": active.channel.enabled,
                     "supports_webhooks": active.adapter.supports_webhooks(),
                     "supports_polling": active.adapter.supports_polling(),
-                    "is_polling": false,
+                    "is_polling": self.inner.polling.is_polling(name),
                     "init_error": null,
                 }));
                 status.extend(retry_fields(&state, name));

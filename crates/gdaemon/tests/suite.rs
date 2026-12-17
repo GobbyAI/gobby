@@ -364,6 +364,9 @@ mod node_command_corpus;
 #[path = "node_command_parity.rs"]
 mod node_command_parity;
 
+#[path = "node_detection_manifests.rs"]
+mod node_detection_manifests;
+
 #[path = "node_hooks.rs"]
 mod node_hooks;
 
@@ -404,6 +407,10 @@ mod pool_budget;
 
 #[path = "project_admission.rs"]
 mod project_admission;
+
+#[cfg(unix)]
+#[path = "project_purge_serve.rs"]
+mod project_purge_serve;
 
 #[path = "projects_browser_admission.rs"]
 mod projects_browser_admission;
