@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderMap, HeaderValue, Request, Response, request::Parts};
 use gobby_core::admission::{
     Admission, AgentClaims, Caller, Confinement, InternalCall, InternalCallError, OutboundRequest,
@@ -18,10 +18,12 @@ use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
 use gobby_daemon::front_door::auth::KeyIdentity;
 use gobby_daemon::front_door::health::BackendState;
-use gobby_daemon::front_door::internal_call::VerifiedCredential;
+use gobby_daemon::front_door::internal_call::{InternalCaller, VerifiedCredential};
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
-use gobby_daemon::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver};
+use gobby_daemon::lifecycle::worker_exchange::{
+    ExchangeClient, ExchangeDriver, Request as ExchangeRequest,
+};
 use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
 use gobby_daemon::mcp::authority::{DaemonOwnedAuthority, EffectAuthority};
 use gobby_daemon::mcp::dispatch::CallContext;
@@ -33,8 +35,10 @@ use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::serve_policy;
 use gobby_daemon::mcp::session::{EffectBarrier, OwnerKey};
 use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_daemon::periodic::PeriodicRequest;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 
 use crate::common::fixture_args::fixture_args;
 use crate::mcp_intercept::{
@@ -224,10 +228,19 @@ impl InternalCall for Internal {
     }
 }
 
+#[derive(Default)]
+struct PolicyHolds {
+    periodic_started: Notify,
+    release_periodic: Notify,
+    pass_started: Notify,
+    release_pass: Notify,
+}
+
 #[derive(Clone)]
 struct Worker {
     frames: Arc<Mutex<Vec<Value>>>,
     reply: Value,
+    holds: Option<Arc<PolicyHolds>>,
 }
 
 impl WorkerChannel for Worker {
@@ -237,11 +250,22 @@ impl WorkerChannel for Worker {
             .lock()
             .expect("worker frames")
             .push(frame["body"].clone());
+        let result = if let Some(holds) = &self.holds {
+            assert_eq!(
+                frame["body"]["op"], "periodic.schedule",
+                "policy must use HTTP"
+            );
+            holds.periodic_started.notify_one();
+            holds.release_periodic.notified().await;
+            json!({})
+        } else {
+            self.reply.clone()
+        };
         Ok(json!({
             "protocol_version": 1,
             "generation": frame["generation"],
             "operation_id": frame["operation_id"],
-            "result": self.reply,
+            "result": result,
         })
         .to_string()
         .into_bytes())
@@ -257,6 +281,53 @@ fn exchange(worker: Worker, generation: u64) -> (ExchangeDriver, ExchangeClient<
     )
 }
 
+async fn policy_backend(holds: Arc<PolicyHolds>) -> (InternalCaller, oneshot::Sender<()>) {
+    const PATH: &str = "/api/internal/mcp-compat/tools/policy";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("policy listener");
+    let target = listener.local_addr().expect("policy listener address");
+    let router = axum::Router::new().route(
+        PATH,
+        axum::routing::post(move |headers: HeaderMap, body: Bytes| async move {
+            assert_eq!(headers["x-gobby-internal-call"], "boot-secret");
+            assert_eq!(headers["x-gobby-caller-class"], "daemon_owned");
+            assert!(!headers.contains_key("authorization"));
+            let wire: Value = serde_json::from_slice(&body).expect("policy request JSON");
+            assert_eq!(wire["generation"], 7);
+            assert!(wire["deadline_ms"].as_u64().is_some());
+            let policy = &wire["request"];
+            assert_eq!(policy["phase"], "before");
+            assert!(
+                policy.get("arguments").is_none(),
+                "duplicate policy arguments"
+            );
+            let call = &policy["caller"];
+            assert_eq!(call["server_name"], SERVER);
+            assert_eq!(call["tool_name"], TOOL);
+            let arguments = &call["arguments"];
+            if arguments["input"] == "slow" {
+                holds.pass_started.notify_one();
+                holds.release_pass.notified().await;
+            }
+            let mut reply = allow();
+            reply["arguments"] = arguments.clone();
+            axum::Json(reply)
+        }),
+    );
+    let (stop, stopped) = oneshot::channel();
+    tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            })
+            .await
+            .expect("serve policy");
+    });
+    let state = FrontDoorState::new(target, BackendState::Down, auth(Arc::new(FixedKey(KEY))));
+    (InternalCaller::new(state), stop)
+}
+
 struct Fixture {
     door: FrontDoor,
     worker: Worker,
@@ -265,6 +336,7 @@ struct Fixture {
     effects: Arc<Effects>,
     _driver: ExchangeDriver,
     _status: watch::Sender<BackendStatus>,
+    _policy_stop: Option<oneshot::Sender<()>>,
 }
 
 /// Who the fixture's MCP session is held for and how its callers are verified.
@@ -277,6 +349,7 @@ struct Door {
     as_caller: Option<Caller>,
     /// The database caller authorities are read from.
     database_url: String,
+    policy_holds: Option<Arc<PolicyHolds>>,
 }
 
 impl Default for Door {
@@ -286,6 +359,7 @@ impl Default for Door {
             cookies: None,
             as_caller: None,
             database_url: "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test".into(),
+            policy_holds: None,
         }
     }
 }
@@ -302,6 +376,7 @@ impl Fixture {
         let worker = Worker {
             frames: Arc::default(),
             reply,
+            holds: door.policy_holds.clone(),
         };
         let (driver, client) = exchange(worker.clone(), 7);
         let (publish, current) = watch::channel(Some(client));
@@ -312,7 +387,15 @@ impl Fixture {
                 .map(|(key, backend)| (key.clone(), backend))
                 .collect(),
         };
-        let built = BackendTable::new(entries, serve_policy(WorkerHandle::new(current)));
+        let mut worker_handle = WorkerHandle::new(current);
+        let policy_stop = if let Some(holds) = door.policy_holds {
+            let (caller, stop) = policy_backend(holds).await;
+            worker_handle = worker_handle.with_policy_http(caller);
+            Some(stop)
+        } else {
+            None
+        };
+        let built = BackendTable::new(entries, serve_policy(worker_handle));
         assert!(
             built.is_ok(),
             "production policy must admit a Native entry: {:?}",
@@ -367,6 +450,7 @@ impl Fixture {
             effects,
             _driver: driver,
             _status: status,
+            _policy_stop: policy_stop,
         }
     }
 
@@ -410,8 +494,18 @@ impl Fixture {
         params: Value,
         credential: impl FnOnce(Probe) -> Probe,
     ) -> Value {
+        self.rpc_with_id(json!(2), method, params, credential).await
+    }
+
+    async fn rpc_with_id(
+        &self,
+        id: Value,
+        method: &str,
+        params: Value,
+        credential: impl FnOnce(Probe) -> Probe,
+    ) -> Value {
         let probe = credential(Probe::post(&json!({
-            "jsonrpc": "2.0", "id": 2, "method": method, "params": params,
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params,
         })));
         let answered = send(&self.door, &probe).await;
         assert_eq!(answered.status, 200, "{answered:?}");
@@ -421,7 +515,7 @@ impl Fixture {
             .find_map(|line| line.strip_prefix("data: "))
             .expect("SSE data");
         let decoded: Value = serde_json::from_str(data).expect("JSON-RPC response");
-        assert_eq!(decoded["id"], 2);
+        assert_eq!(decoded["id"], id);
         assert!(decoded["result"].is_object(), "{decoded}");
         decoded["result"].clone()
     }
@@ -461,6 +555,86 @@ fn allow() -> Value {
 
 fn lease() -> (String, String) {
     (CALLER_SESSION.into(), format!("{SERVER}:{TOOL}"))
+}
+
+#[tokio::test]
+async fn independent_policy_passes_finish_while_a_pass_and_periodic_exchange_are_held() {
+    let holds = Arc::new(PolicyHolds::default());
+    let door = Door {
+        database_url: std::env::var("DATABASE_URL").expect("isolated policy test database"),
+        policy_holds: Some(Arc::clone(&holds)),
+        ..Door::default()
+    };
+    let fixture = Arc::new(Fixture::with(GatewayMount::Native, allow(), door).await);
+    let periodic = fixture
+        .publish
+        .borrow()
+        .as_ref()
+        .expect("current exchange")
+        .try_request(ExchangeRequest::Periodic(PeriodicRequest::Schedule {
+            generation: 7,
+            bound_natives: Vec::new(),
+        }))
+        .expect("queued periodic exchange");
+
+    let budget = Duration::from_secs(3);
+    tokio::time::timeout(budget, holds.periodic_started.notified())
+        .await
+        .expect("periodic exchange started");
+    let slow_fixture = Arc::clone(&fixture);
+    let slow = tokio::spawn(async move { policy_echo(&slow_fixture, "slow").await });
+    let fast_fixture = Arc::clone(&fixture);
+    let mut fast = tokio::spawn(async move {
+        let mut calls = JoinSet::new();
+        for index in 0..8 {
+            let fixture = Arc::clone(&fast_fixture);
+            calls.spawn(async move {
+                let input = format!("fast-{index}");
+                policy_echo(&fixture, &input).await
+            });
+        }
+        while let Some(call) = calls.join_next().await {
+            call.expect("independent policy call");
+        }
+    });
+
+    let observed = tokio::time::timeout(budget, async {
+        holds.pass_started.notified().await;
+        (&mut fast).await
+    })
+    .await;
+    holds.release_pass.notify_one();
+    holds.release_periodic.notify_one();
+    periodic.await.expect("periodic exchange completed");
+    slow.await.expect("slow policy call completed");
+    if observed.is_err() {
+        fast.await.expect("independent policy calls drained");
+    }
+    assert!(
+        matches!(observed, Ok(Ok(()))),
+        "independent calls must finish while the slow policy pass and periodic exchange are held: {observed:?}"
+    );
+}
+
+async fn policy_echo(fixture: &Fixture, input: &str) {
+    let result = fixture
+        .rpc_with_id(
+            json!(input),
+            "tools/call",
+            json!({
+                "name": "call_tool", "arguments": {
+                    "server_name": SERVER, "tool_name": TOOL, "session_id": CALLER_REF,
+                    "arguments": {"input": input},
+                },
+            }),
+            |probe| probe,
+        )
+        .await;
+    assert_eq!(result["isError"], false, "{result}");
+    let echo: Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().expect("echo text"))
+            .expect("echo object");
+    assert_eq!(echo, json!({"echo": input}));
 }
 
 #[tokio::test]
@@ -603,6 +777,7 @@ fn a_native_handler_sees_the_operator_for_an_api_key_and_a_class_a_cookie() {
             cookies: Some(Arc::new(SessionCookieVerifier::new(Arc::new(pool)))),
             as_caller: None,
             database_url: run.url().to_owned(),
+            policy_holds: None,
         };
         let by_cookie = Fixture::with(GatewayMount::Native, allow(), door).await;
         let answer = by_cookie
