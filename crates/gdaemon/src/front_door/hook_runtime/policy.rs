@@ -1,5 +1,7 @@
 //! The dormant native rule pass, composed from the hub's services and the caller's policy seams.
 
+mod lending;
+
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
@@ -8,6 +10,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
+use gobby_ingress::pending_tool_context::PendingToolContexts as IngressPendingContexts;
 use gobby_sessions::SessionServices;
 use gobby_sessions::mutate::StatusSink;
 use gobby_workflows::engine::compiled::HubRuleSource;
@@ -25,14 +28,16 @@ use gobby_workflows::engine::pass::HelperHost;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use serde_json::{Map, Value};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::super::hook_execution::{HookExecution, RulePass};
 use super::allow_audit::{AllowAudit, AllowAuditSettings, AuditedDriver};
 use super::gateway::GatewayPolicy;
 use super::observer_host::{ComposedObserverReads, ObserverHost};
-use super::path_host::HubPathFacts;
+use super::path_host::{HubPathFacts, path_host};
 use crate::mcp::dispatch::PreDispatch;
+use lending::LendingDriver;
 
 /// Inputs supplied by the caller when building the dormant rule pass.
 pub struct PolicySeams {
@@ -139,7 +144,7 @@ pub struct RulePasses {
 /// driver orders each session's passes.
 pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     let PolicySeams {
-        hub_paths: _,
+        hub_paths,
         proxies,
         observer_host,
         registrations,
@@ -161,6 +166,8 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     )
     .with_helper_reads(sessions, tasks);
     let config = observer_host.config.clone();
+    let archive_dir = observer_host.archive_dir.clone();
+    let user_home = observer_host.user_home.clone();
     let allow_audit = AllowAudit::configured(AllowAuditSettings::from_values(
         &config.borrow().active_values,
     ));
@@ -174,15 +181,29 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     .with_active_step_read(Arc::new(HubActiveStepRead::new(Arc::clone(&pool))));
     let driver = NativeRuleDriver::new(
         HubRuleSource::new(Arc::clone(&pool)),
-        OwnedHubDriverStore::new(Arc::clone(&pool), hub),
+        OwnedHubDriverStore::new(Arc::clone(&pool), hub).with_task_commit_presence(),
         definitions,
         Arc::new(lifecycle),
     )
     // Each event reads the epoch published now (core.py:321-330); unpublished, the engine's
     // defaults apply.
-    .with_rule_config(move || RuleConfig::from_values(&config.borrow().active_values));
+    .with_rule_config({
+        let config = config.clone();
+        move || RuleConfig::from_values(&config.borrow().active_values)
+    });
+    let pending = Arc::new(IngressPendingContexts::default());
     let driver: Arc<dyn RuleDriver> = Arc::new(AuditedDriver {
-        driver,
+        driver: LendingDriver {
+            driver,
+            pool: Arc::clone(&pool),
+            hub,
+            paths: hub_paths.map(path_host),
+            archive_dir,
+            user_home,
+            config,
+            boot_at: OffsetDateTime::now_utc(),
+            pending: Arc::clone(&pending),
+        },
         audit: allow_audit.clone(),
     });
     let tool_classes = ToolClassPolicy::default();
@@ -192,6 +213,7 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
             driver: Arc::clone(&driver),
             tool_classes: tool_classes.clone(),
             pending: pending_tool_contexts,
+            provider_contexts: pending,
             activation: Arc::clone(&activation),
             pool,
             hub,

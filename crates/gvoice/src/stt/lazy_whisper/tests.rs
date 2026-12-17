@@ -12,8 +12,12 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::native::{descriptor_path, inference_language, inference_params, load_model, load_vad};
 use super::{DownloadLimits, LazyWhisper, PinnedArtifact, WhisperLoadControl};
 use crate::stt::decode_output;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::stt::{SttError, TranscriptionTask};
 
 const MODEL: PinnedArtifact = PinnedArtifact {
     repository: "fixture/model",
@@ -188,6 +192,75 @@ async fn dropping_the_caller_signals_cancellation_before_deadline() -> io::Resul
         .expect_err("loader observes cancellation");
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn native_loader_uses_verified_descriptors() -> io::Result<()> {
+    let (_root, cache) = verified_cache()?;
+    let engine = fixture(&cache);
+    engine
+        .initialize(fixture_deadline(), move |model, vad, _| {
+            for artifact in [MODEL, VAD] {
+                let path = cache.join(artifact.filename);
+                fs::remove_file(&path)?;
+                fs::write(path, b"replacement")?;
+            }
+            assert_eq!(fs::read(descriptor_path(&model))?, b"abc");
+            assert_eq!(fs::read(descriptor_path(&vad))?, b"hello");
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn native_loader_rejects_invalid_model_and_vad() -> io::Result<()> {
+    let (_root, cache) = verified_cache()?;
+    fs::write(cache.join(MODEL.filename), b"invalid model header")?;
+    fs::write(cache.join(VAD.filename), b"invalid VAD header")?;
+    let model = File::open(cache.join(MODEL.filename))?;
+    let vad = File::open(cache.join(VAD.filename))?;
+    let (_verified_root, verified) = verified_cache()?;
+    let errors = [
+        load_model(&descriptor_path(&model), false).expect_err("invalid model"),
+        load_vad(&descriptor_path(&vad), false).expect_err("invalid VAD model"),
+        fixture(&verified)
+            .initialize_native(fixture_deadline(), false)
+            .await
+            .expect_err("verified bytes are still an invalid native model"),
+    ];
+    assert_eq!(
+        errors.map(|error| error.kind()),
+        [io::ErrorKind::InvalidData; 3]
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn native_inference_parameters_enable_vad_and_keep_translation() {
+    let params = inference_params(TranscriptionTask::Translate, Some("fr"), "/dev/fd/1", &[11]);
+    let debug = format!("{params:?}");
+    assert!(debug.contains("translate: true"));
+    assert!(debug.contains("print_realtime: false"));
+    assert!(debug.contains("prompt_n_tokens: 1"));
+    assert!(debug.contains("vad: true"));
+    assert!(debug.contains("min_silence_duration_ms: 500"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn native_inference_language_admits_only_known_hints() {
+    assert_eq!(inference_language(None), Ok(None));
+    assert_eq!(inference_language(Some("auto")), Ok(None));
+    assert_eq!(inference_language(Some("fr")), Ok(Some("fr")));
+    assert_eq!(inference_language(Some("french")), Ok(Some("fr")));
+    assert_eq!(
+        inference_language(Some("fr\0x")),
+        Err(SttError::InvalidAudio)
+    );
 }
 
 fn verified_cache() -> io::Result<(TempDir, PathBuf)> {

@@ -3,9 +3,10 @@
 //! as its own (D19).
 
 use gobby_core::postgres_pool::{Pool, PoolError};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::model::{CommsIdentity, CommsMessage, Direction};
+use crate::model::{ChannelConfig, CommsIdentity, CommsMessage, Direction};
 
 /// The filters and page of a message list, as Python's `list_messages` takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,54 @@ pub async fn channel_id_by_name(pool: &Pool, name: &str) -> Result<Option<Uuid>,
         .query_opt("SELECT id FROM comms_channels WHERE name = $1", &[&name])
         .await?;
     Ok(row.map(|row| row.try_get("id")).transpose()?)
+}
+
+const CHANNEL_COLUMNS: &str = "id, channel_type, name, enabled, config_json, webhook_secret";
+
+/// The channel named `name`, as Python's `get_channel_by_name` reads it.
+pub async fn channel_by_name(pool: &Pool, name: &str) -> Result<Option<ChannelConfig>, StoreError> {
+    let client = pool.get().await?;
+    let row = client
+        .query_opt(
+            &format!("SELECT {CHANNEL_COLUMNS} FROM comms_channels WHERE name = $1"),
+            &[&name],
+        )
+        .await?;
+    row.as_ref().map(channel).transpose()
+}
+
+/// Every channel, or only the enabled ones, as Python's `list_channels` reads them, in no
+/// stated order: Python's statement has no `ORDER BY`.
+pub async fn list_channels(
+    pool: &Pool,
+    enabled_only: bool,
+) -> Result<Vec<ChannelConfig>, StoreError> {
+    let client = pool.get().await?;
+    let rows = client
+        .query(
+            &format!(
+                "SELECT {CHANNEL_COLUMNS} FROM comms_channels \
+                 WHERE NOT $1 OR enabled IS TRUE"
+            ),
+            &[&enabled_only],
+        )
+        .await?;
+    rows.iter().map(channel).collect()
+}
+
+fn channel(row: &tokio_postgres::Row) -> Result<ChannelConfig, StoreError> {
+    let config: Value = row.try_get("config_json")?;
+    Ok(ChannelConfig {
+        id: row.try_get("id")?,
+        channel_type: row.try_get("channel_type")?,
+        name: row.try_get("name")?,
+        enabled: row.try_get::<_, Option<bool>>("enabled")?.unwrap_or(false),
+        config_json: match config {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        },
+        webhook_secret: row.try_get("webhook_secret")?,
+    })
 }
 
 /// The id of the identity `external_user_id` holds on `channel_id`, as Python's

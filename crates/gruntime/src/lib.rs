@@ -35,7 +35,7 @@ pub mod validation;
 mod verify;
 pub mod yaml;
 
-pub use config_patch::ConfigPatchDecision;
+pub use config_patch::{ConfigPatchAuthority, ConfigPatchDecision, ConfigPatcher};
 pub use signed_family::{RUNTIME_SIGNED, RuntimeSignedFamily};
 
 use std::future::Future;

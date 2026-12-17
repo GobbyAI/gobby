@@ -70,13 +70,22 @@ pub trait WorkspaceReadPorts: Send + Sync + 'static {
     fn read(
         &self,
         selection: WorkspaceReadSelection,
+        confined: bool,
     ) -> BoxFut<'_, Result<WorkspaceReadSnapshot, WorkspaceOpError>>;
 
     fn subscribe(
         &self,
-        connection: WsConnectionId,
+        _connection: WsConnectionId,
+        sender: &dyn WsSender,
         subscription: WorkspaceSubscription,
-    ) -> Result<(), PublishRefused>;
+    ) -> Result<(), PublishRefused> {
+        sender
+            .subscribe_workspace(
+                &subscription.workspace_id,
+                subscription.project_id.as_deref(),
+            )
+            .map_err(|_| PublishRefused)
+    }
 }
 
 /// Composition point for isolated attach and snapshot fixtures.
@@ -84,7 +93,7 @@ pub struct WorkspaceRead(Arc<ReadState>);
 
 struct ReadState {
     ports: Arc<dyn WorkspaceReadPorts>,
-    fence: RwLock<()>,
+    fence: Arc<RwLock<()>>,
     flights: Mutex<HashMap<ReadKey, Weak<AttachFlight>>>,
 }
 
@@ -124,9 +133,14 @@ impl Drop for AttachFlight {
 
 impl WorkspaceRead {
     pub fn new(ports: Arc<dyn WorkspaceReadPorts>) -> Self {
+        Self::with_fence(ports, Arc::new(RwLock::new(())))
+    }
+
+    /// Share the publication fence with the MCP path to the same workspace rows.
+    pub fn with_fence(ports: Arc<dyn WorkspaceReadPorts>, fence: Arc<RwLock<()>>) -> Self {
         Self(Arc::new(ReadState {
             ports,
-            fence: RwLock::new(()),
+            fence,
             flights: Mutex::default(),
         }))
     }
@@ -154,7 +168,12 @@ impl WorkspaceRead {
         if request["type"] == ATTACH_MESSAGE {
             return self.attach(key, connection, request_id.clone()).await;
         }
-        let result = self.0.snapshot(&key).await;
+        let result = if key.selection.sweep_dead_panes {
+            let _fence = self.0.fence.write().await;
+            self.0.snapshot(&key).await
+        } else {
+            self.0.snapshot(&key).await
+        };
         connection
             .sender
             .send(snapshot_frame(request_id, &result))
@@ -221,7 +240,18 @@ impl ReadState {
     }
 
     async fn snapshot(&self, key: &ReadKey) -> Result<WorkspaceReadSnapshot, WorkspaceOpError> {
-        let snapshot = self.ports.read(key.selection.clone()).await?;
+        let confined = key.confined_project.is_some();
+        let snapshot = self
+            .ports
+            .read(key.selection.clone(), confined)
+            .await
+            .map_err(|error| {
+                if confined && matches!(error.code, "not_found" | "invalid_ref" | "invalid_op") {
+                    not_found()
+                } else {
+                    error
+                }
+            })?;
         if let Some(project) = key.confined_project.as_deref()
             && !snapshot.is_visible(project, key.selection.workspace.is_none())
         {
@@ -231,7 +261,11 @@ impl ReadState {
     }
 
     async fn attach_snapshot(&self, key: ReadKey, weak: Weak<AttachFlight>) {
-        let fence = self.fence.read().await;
+        let fence = if key.selection.sweep_dead_panes {
+            Either::Left(self.fence.write().await)
+        } else {
+            Either::Right(self.fence.read().await)
+        };
         let snapshot = self.snapshot(&key).await;
         let Some(flight) = weak.upgrade() else { return };
         let mut waiters = {
@@ -276,7 +310,7 @@ impl ReadState {
             };
             if self
                 .ports
-                .subscribe(waiter.connection, subscription)
+                .subscribe(waiter.connection, waiter.sender.as_ref(), subscription)
                 .is_err()
             {
                 return error_frame(

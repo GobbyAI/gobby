@@ -1,7 +1,9 @@
 //! Typed MCP checkout entry point.
 
 use crate::{
-    checkout_attribution, checkout_queries, checkout_status,
+    checkout_attribution,
+    checkout_gate::Principal,
+    checkout_queries, checkout_status, checkout_sync,
     deletion::{self, Kind, Options, Outcome},
     effects::LocalRemovalSurface,
 };
@@ -40,7 +42,7 @@ pub async fn call_with_session(
     dispatch(
         context,
         project,
-        caller,
+        &Principal::Route(caller.clone()),
         Some(session.id()),
         server,
         tool,
@@ -58,13 +60,15 @@ pub async fn call(
     tool: &str,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
-    dispatch(context, project, caller, None, server, tool, arguments).await
+    let caller = Principal::Route(caller.clone());
+    dispatch(context, project, &caller, None, server, tool, arguments).await
 }
 
-async fn dispatch(
+/// Call a checkout tool for an admitted principal and the current session, if any.
+pub(crate) async fn dispatch(
     context: &FamilyContext,
     project: Uuid,
-    caller: &Caller,
+    caller: &Principal,
     session: Option<Uuid>,
     server: &str,
     tool: &str,
@@ -87,6 +91,11 @@ async fn dispatch(
     }
     if let Some(result) =
         checkout_status::mcp(context, project, caller, session, server, tool, arguments).await
+    {
+        return result;
+    }
+    if let Some(result) =
+        checkout_sync::mcp(context, project, caller, server, tool, arguments).await
     {
         return result;
     }

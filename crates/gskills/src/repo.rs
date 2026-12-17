@@ -42,6 +42,23 @@ pub async fn list(
         .collect())
 }
 
+/// Enabled trigger metadata, with the same project precedence as the registry list.
+pub(crate) async fn list_trigger_metadata(
+    tx: &Transaction<'_>,
+    project: Option<Uuid>,
+) -> Result<Vec<(String, Option<String>)>, TransactionError> {
+    let sql = format!(
+        "SELECT DISTINCT ON (name) name, metadata::text FROM skills
+           WHERE {VISIBLE} AND enabled = TRUE
+           ORDER BY name ASC, (project_id IS NOT NULL) DESC"
+    );
+    let rows = tx.query(&sql, &[&project]).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect())
+}
+
 /// Python `count_skills`: distinct names with a project, every row without one.
 /// Without a project, global names are unique among live rows (migration 499), so the
 /// distinct count equals Python's `COUNT(*)`.
@@ -321,28 +338,31 @@ pub async fn by_name(
     }))
 }
 
-/// Project the owner selected by `by_name` in the same read snapshot.
+/// Project a live owner by exact ID inside the caller's read snapshot.
 pub(crate) async fn delivery_owner(
     tx: &Transaction<'_>,
-    skill: SkillSummary,
-) -> Result<DeliveryDocument, Failure> {
-    let row = tx
-        .query_one(
-            "SELECT content, description, version, license, compatibility,
+    id: Uuid,
+) -> Result<Option<DeliveryDocument>, Failure> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT name, content, description, version, license, compatibility,
                     COALESCE(NULLIF(allowed_tools, 'null'::jsonb), '[]'::jsonb)::text AS tools,
                     COALESCE(metadata, 'null'::jsonb)::text AS metadata,
                     enabled IS TRUE AS enabled,
                     CASE WHEN source = 'project' THEN 'project' ELSE 'installed' END AS scope,
                     source_type, source_path, source_ref
                FROM skills WHERE id = $1 AND deleted_at IS NULL",
-            &[&skill.id],
+            &[&id],
         )
-        .await?;
+        .await?
+    else {
+        return Ok(None);
+    };
     let tools: &str = row.get("tools");
     let metadata: &str = row.get("metadata");
-    Ok(DeliveryDocument {
-        id: skill.id,
-        name: skill.name,
+    Ok(Some(DeliveryDocument {
+        id,
+        name: row.get("name"),
         path: None,
         content: row.get("content"),
         description: row.get("description"),
@@ -356,7 +376,7 @@ pub(crate) async fn delivery_owner(
         source_type: row.get("source_type"),
         source_path: row.get("source_path"),
         source_ref: row.get("source_ref"),
-    })
+    }))
 }
 
 /// Python `is_bundled_template_path` (`storage/skills/_bundled.py:25-38`): the

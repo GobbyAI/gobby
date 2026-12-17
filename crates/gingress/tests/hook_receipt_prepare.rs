@@ -5,25 +5,61 @@
 //! `src/gobby/hooks/receipt_redelivery.py:35-154` (session identity, carry-forward merge,
 //! skip-empty). The 15 s redelivery grace is read from the store's explicit clock only.
 
+use std::cell::Cell;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use axum::http::{Request, request::Parts};
 use chrono::{DateTime, Utc};
+use gobby_core::admission::{Admission, AgentClaims, Caller, SignedOperation};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings, Transaction};
+use gobby_ingress::adapter_execution::AdmittedDelivery;
+use gobby_ingress::envelope::Envelope;
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest};
+use gobby_ingress::receipt_delivery::VerifiedReceiptDelivery;
 use gobby_ingress::receipt_store::HubReceiptPreparation;
+use gobby_ingress::sessions::verified_identity::VerifiedSession;
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
-use gobby_workflows::engine::receipt_effects::StagedEffects;
-use serde_json::{Value, json};
+use gobby_workflows::engine::{driver::AdmissionRelease, receipt_effects::StagedEffects};
+use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
+use uuid::Uuid;
 
 const NOW: &str = "2026-02-01T00:00:00Z";
 const SESSION: &str = "00000000-0000-4000-8000-0000000000a1";
 const OTHER_SESSION: &str = "00000000-0000-4000-8000-0000000000a2";
+const RECEIPT_HUB: Uuid = Uuid::from_u128(0x8f694154_ff34_4a95_b42e_4d9130226b20);
+const RECEIPT_PROJECT: Uuid = Uuid::from_u128(0x752ec477_1cca_4460_92fb_32dbec1b06de);
+
+// Minimal session ownership projection for the same isolated run database as the receipt tests.
+const SESSION_OWNERSHIP_SEED: &str = "
+    CREATE TABLE sessions (
+        id uuid PRIMARY KEY, machine_id uuid NOT NULL, project_id uuid NOT NULL,
+        source text NOT NULL, external_id text NOT NULL
+    );
+    GRANT SELECT, UPDATE ON sessions TO gobby_daemon_runtime;
+    INSERT INTO sessions (id, machine_id, project_id, source, external_id) VALUES
+        ('00000000-0000-4000-8000-0000000000a1', '8f694154-ff34-4a95-b42e-4d9130226b20',
+         '752ec477-1cca-4460-92fb-32dbec1b06de', 'codex', 'receipt-cli'),
+        ('00000000-0000-4000-8000-0000000000a2', '8f694154-ff34-4a95-b42e-4d9130226b20',
+         '752ec477-1cca-4460-92fb-32dbec1b06de', 'codex', 'other-cli');
+";
+const RELEASED_RECEIPT_SEED: &str = r#"
+    INSERT INTO hook_receipt_effects
+        (receipt_id, original_envelope_id, current_envelope_id, session_id,
+         delivery_generation, state, staged_payload)
+    VALUES ('e545ba0c-13c9-482a-9bd0-f2939dd7ef4e', 'n-1767225600000-earlier',
+            'n-1767225600000-earlier', '00000000-0000-4000-8000-0000000000a1', 1,
+            'released', '{"session_variables":{"mode":"plan"}}');
+    INSERT INTO hook_force_continue_budgets (session_id, execution_num, count)
+    VALUES ('00000000-0000-4000-8000-0000000000a1', 3, 1);
+"#;
 
 /// The two tables as `crates/gcore/assets/schema/baseline.sql:2594-2613` declares them.
 const SCHEMA: &str = "
@@ -210,6 +246,434 @@ fn receipt_id(outcome: &Result<Option<PreparedReceipt>, DispatchError>) -> Resul
         Ok(Some(receipt)) => Ok(receipt.receipt_id.clone()),
         other => anyhow::bail!("no prepared receipt: {other:?}"),
     }
+}
+
+fn receipt_token(session_id: &str, project_id: Uuid, machine_id: Uuid) -> Parts {
+    let (mut parts, ()) = Request::new(()).into_parts();
+    parts
+        .extensions
+        .insert(Admission::Admitted(Caller::Agent(AgentClaims {
+            kind: "session".to_owned(),
+            session_id: session_id.to_owned(),
+            project_id: project_id.to_string(),
+            machine_id: machine_id.to_string(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: 100,
+            exp: 200,
+        })));
+    parts
+}
+
+fn verify_token(
+    store: &Fixture,
+    parts: &Parts,
+    source: SessionSource,
+    external_id: &str,
+) -> Result<Option<VerifiedSession>> {
+    store.runtime.block_on(VerifiedSession::from_agent_token(
+        parts,
+        &store.pool,
+        RECEIPT_HUB,
+        source,
+        external_id,
+    ))
+}
+
+struct ReceiptAdmission;
+
+impl AdmissionRelease for ReceiptAdmission {
+    fn release(&mut self) {}
+}
+
+fn admitted_receipt_delivery(
+    parts: &Parts,
+    spool: Option<&str>,
+    live: Option<&str>,
+) -> Result<AdmittedDelivery> {
+    let envelope = Envelope::parse(&json!({
+        "schema_version": 1,
+        "source": "codex",
+        "hook_type": "Stop",
+        "response_capability": "hook-response.v1",
+        "input_data": {"session_id": "receipt-cli", "source_event_id": "payload-carrier"}
+    }))?;
+    let verified_agent = match parts.extensions.get::<Admission>() {
+        Some(Admission::Admitted(Caller::Agent(claims))) => Some(claims.clone()),
+        _ => None,
+    };
+    Ok(AdmittedDelivery {
+        envelope,
+        admitted_header: spool.map(str::to_owned),
+        live_decision_id: live.map(str::to_owned),
+        platform_session_id: None,
+        verified_agent,
+        scope: EpochScope::Local,
+        deadline: Instant::now(),
+        admission: Box::new(ReceiptAdmission),
+    })
+}
+
+fn receipt_delivery_event() -> HookEvent {
+    HookEvent {
+        event_type: HookEventType::Stop,
+        session_id: "receipt-cli".to_owned(),
+        source: SessionSource::Codex,
+        timestamp: OffsetDateTime::UNIX_EPOCH,
+        data: Map::new(),
+        machine_id: None,
+        cwd: None,
+        user_id: None,
+        project_id: None,
+        task_id: None,
+        workflow_id: None,
+        metadata: Map::new(),
+        lifecycle: Default::default(),
+    }
+}
+
+async fn unexpected_cli_witness(
+    _delivery: &AdmittedDelivery,
+    _event: &HookEvent,
+) -> Result<Option<VerifiedSession>> {
+    anyhow::bail!("this delivery must not invoke the CLI witness producer")
+}
+
+fn assert_verified_receipt_delivery_carrier(
+    spool: Option<&str>,
+    live: Option<&str>,
+    expected: &str,
+) -> Result<()> {
+    let store = fixture(SESSION_OWNERSHIP_SEED)?;
+    let parts = receipt_token(SESSION, RECEIPT_PROJECT, RECEIPT_HUB);
+    let delivery = admitted_receipt_delivery(&parts, spool, live)?;
+    let event = receipt_delivery_event();
+    let binding = store.runtime.block_on(VerifiedReceiptDelivery::bind(
+        &parts,
+        &store.pool,
+        RECEIPT_HUB,
+        &delivery,
+        &event,
+        unexpected_cli_witness,
+    ))?;
+    assert!(
+        binding.is_some(),
+        "the agent witness binds the admitted carrier"
+    );
+    let binding = binding.context("verified delivery binding")?;
+    let effects = StagedEffects::default();
+    let prepared = store
+        .runtime
+        .block_on(binding.prepare(&store.port, &effects, Some(5), false));
+    assert_eq!(
+        shape(&prepared),
+        Ok(Some((expected.to_owned(), 1, Some(1))))
+    );
+    let rows = store.receipts()?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].current_envelope_id, expected);
+    assert_eq!(rows[0].session_id, SESSION);
+    assert_eq!(store.budgets()?, vec![(SESSION.to_owned(), 5, 1)]);
+    Ok(())
+}
+
+#[test]
+fn a_verified_receipt_delivery_uses_the_admitted_spool_carrier() -> Result<()> {
+    assert_verified_receipt_delivery_carrier(
+        Some(" n-1767225600000-spool "),
+        None,
+        "n-1767225600000-spool",
+    )
+}
+
+#[test]
+fn a_verified_receipt_delivery_uses_the_admitted_live_carrier() -> Result<()> {
+    assert_verified_receipt_delivery_carrier(None, Some("decision-42"), "live-decision-42")
+}
+
+#[test]
+fn receipt_delivery_rejects_unadmitted_carriers_and_mismatched_identity() -> Result<()> {
+    let store = fixture(SESSION_OWNERSHIP_SEED)?;
+    let parts = receipt_token(SESSION, RECEIPT_PROJECT, RECEIPT_HUB);
+    let wrong_parts = receipt_token(OTHER_SESSION, RECEIPT_PROJECT, RECEIPT_HUB);
+    let event = receipt_delivery_event();
+    let missing_carrier = admitted_receipt_delivery(&parts, None, None)?;
+    let own_delivery = admitted_receipt_delivery(&parts, Some("n-1767225600000-good"), None)?;
+    let mut other_provider_session =
+        admitted_receipt_delivery(&parts, Some("n-1767225600000-other-session"), None)?;
+    other_provider_session.envelope.input_data["session_id"] = json!("other-cli");
+    let mut remote = admitted_receipt_delivery(&parts, Some("n-1767225600000-remote"), None)?;
+    remote.scope = EpochScope::Remote(Uuid::nil());
+    let wrong_provider = HookEvent {
+        source: SessionSource::Claude,
+        ..event.clone()
+    };
+    let wrong_external = HookEvent {
+        session_id: "other-cli".to_owned(),
+        ..event.clone()
+    };
+    for (delivery, supplied_parts, observed_event) in [
+        (&missing_carrier, &parts, &event),
+        (&remote, &parts, &event),
+        (&other_provider_session, &parts, &event),
+        (&own_delivery, &wrong_parts, &event),
+        (&own_delivery, &parts, &wrong_provider),
+        (&own_delivery, &parts, &wrong_external),
+    ] {
+        let bound = store.runtime.block_on(VerifiedReceiptDelivery::bind(
+            supplied_parts,
+            &store.pool,
+            RECEIPT_HUB,
+            delivery,
+            observed_event,
+            unexpected_cli_witness,
+        ))?;
+        assert!(bound.is_none());
+    }
+    assert!(store.receipts()?.is_empty());
+    assert!(store.budgets()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn receipt_delivery_asks_the_cli_producer_about_this_delivery() -> Result<()> {
+    let store = fixture(SESSION_OWNERSHIP_SEED)?;
+    let (parts, ()) = Request::new(()).into_parts();
+    let delivery = admitted_receipt_delivery(&parts, Some("n-1767225600000-cli"), None)?;
+    let event = receipt_delivery_event();
+    let agent_parts = receipt_token(SESSION, RECEIPT_PROJECT, RECEIPT_HUB);
+    let wrong_witness = verify_token(&store, &agent_parts, SessionSource::Codex, "receipt-cli")?
+        .context("fixture agent authority")?;
+    let calls = Cell::new(0);
+    let bound = store.runtime.block_on(VerifiedReceiptDelivery::bind(
+        &parts,
+        &store.pool,
+        RECEIPT_HUB,
+        &delivery,
+        &event,
+        async |same_delivery, same_event| {
+            assert!(std::ptr::eq(same_delivery, &delivery));
+            assert!(std::ptr::eq(same_event, &event));
+            calls.set(calls.get() + 1);
+            Ok(Some(wrong_witness))
+        },
+    ))?;
+    assert_eq!(calls.get(), 1, "verify the CLI claim on the same delivery");
+    assert!(
+        bound.is_none(),
+        "an agent witness cannot stand in for the CLI proof"
+    );
+    assert!(store.receipts()?.is_empty());
+    assert!(store.budgets()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_unbound_delivery_with_verified_session_authority_prepares_a_receipt() -> Result<()> {
+    let store = fixture(SESSION_OWNERSHIP_SEED)?;
+    let admission = receipt_token(SESSION, RECEIPT_PROJECT, RECEIPT_HUB);
+    let identity = verify_token(&store, &admission, SessionSource::Codex, "receipt-cli")?
+        .context("the admitted token identifies the hub session")?;
+    let staged = effects(json!({"session_variables": {"mode": "plan"}}))?;
+    let request = ReceiptRequest {
+        scope: EpochScope::Local,
+        session_id: SESSION,
+        envelope_id: "n-1767225600000-authorized-unbound",
+        execution_num: Some(12),
+        staged_effects: &staged,
+        skip_empty_receipt: false,
+    };
+    let prepared = store
+        .runtime
+        .block_on(store.port.prepare_unbound(request, Some(&identity)));
+    assert_eq!(
+        shape(&prepared),
+        Ok(Some((request.envelope_id.to_owned(), 1, Some(1)))),
+        "verified authority prepares generation one with its first budget slot"
+    );
+    let rows = store.receipts()?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].session_id, SESSION);
+    assert_eq!(
+        rows[0].staged_payload,
+        json!({"session_variables": {"mode": "plan"}})
+    );
+    assert_eq!(store.budgets()?, vec![(SESSION.to_owned(), 12, 1)]);
+    Ok(())
+}
+
+#[test]
+fn unbound_receipt_refusals_leave_existing_receipt_and_budget_intact() -> Result<()> {
+    let store = fixture(&[SESSION_OWNERSHIP_SEED, RELEASED_RECEIPT_SEED].concat())?;
+    let staged = StagedEffects::default();
+    let receipts_before = store.receipts()?;
+    let budgets_before = store.budgets()?;
+    let valid = receipt_token(SESSION, RECEIPT_PROJECT, RECEIPT_HUB);
+    let other = receipt_token(OTHER_SESSION, RECEIPT_PROJECT, RECEIPT_HUB);
+    let wrong_project = receipt_token(SESSION, Uuid::nil(), RECEIPT_HUB);
+    let wrong_machine = receipt_token(SESSION, RECEIPT_PROJECT, Uuid::nil());
+    let (absent, ()) = Request::new(()).into_parts();
+    let mut signed = receipt_token(SESSION, RECEIPT_PROJECT, RECEIPT_HUB);
+    signed
+        .extensions
+        .insert(SignedOperation("synthetic-operation"));
+
+    let request = ReceiptRequest {
+        scope: EpochScope::Local,
+        session_id: SESSION,
+        envelope_id: "n-1767225600000-refused-unbound",
+        execution_num: Some(3),
+        staged_effects: &staged,
+        skip_empty_receipt: false,
+    };
+    let cases = [
+        (
+            "absent witness",
+            &absent,
+            EpochScope::Local,
+            SessionSource::Codex,
+            "receipt-cli",
+            false,
+        ),
+        (
+            "another session",
+            &other,
+            EpochScope::Local,
+            SessionSource::Codex,
+            "other-cli",
+            true,
+        ),
+        (
+            "another machine",
+            &wrong_machine,
+            EpochScope::Local,
+            SessionSource::Codex,
+            "receipt-cli",
+            false,
+        ),
+        (
+            "another project",
+            &wrong_project,
+            EpochScope::Local,
+            SessionSource::Codex,
+            "receipt-cli",
+            false,
+        ),
+        (
+            "another source",
+            &valid,
+            EpochScope::Local,
+            SessionSource::Claude,
+            "receipt-cli",
+            false,
+        ),
+        (
+            "another provider ID",
+            &valid,
+            EpochScope::Local,
+            SessionSource::Codex,
+            "other-cli",
+            false,
+        ),
+        (
+            "route-specific signature",
+            &signed,
+            EpochScope::Local,
+            SessionSource::Codex,
+            "receipt-cli",
+            false,
+        ),
+        (
+            "remote origin",
+            &valid,
+            EpochScope::Remote(Uuid::nil()),
+            SessionSource::Codex,
+            "receipt-cli",
+            true,
+        ),
+    ];
+    for (reason, parts, scope, source, external_id, mints) in cases {
+        let identity = verify_token(&store, parts, source, external_id)?;
+        assert_eq!(identity.is_some(), mints, "{reason}");
+        let outcome = store.runtime.block_on(
+            store
+                .port
+                .prepare_unbound(ReceiptRequest { scope, ..request }, identity.as_ref()),
+        );
+        assert_eq!(shape(&outcome), Ok(None), "{reason}");
+        assert_eq!(store.receipts()?, receipts_before, "{reason}");
+        assert_eq!(store.budgets()?, budgets_before, "{reason}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_verified_unbound_delivery_can_carry_its_sessions_released_receipt() -> Result<()> {
+    let store = fixture(&[SESSION_OWNERSHIP_SEED, RELEASED_RECEIPT_SEED].concat())?;
+    let valid = receipt_token(SESSION, RECEIPT_PROJECT, RECEIPT_HUB);
+    let identity = verify_token(&store, &valid, SessionSource::Codex, "receipt-cli")?
+        .context("the admitted token identifies the hub session")?;
+    let staged = StagedEffects::default();
+    let request = ReceiptRequest {
+        scope: EpochScope::Local,
+        session_id: SESSION,
+        envelope_id: "n-1767225600000-verified-carrier",
+        execution_num: Some(3),
+        staged_effects: &staged,
+        skip_empty_receipt: true,
+    };
+    let prepared = store
+        .runtime
+        .block_on(store.port.prepare_unbound(request, Some(&identity)));
+    assert_eq!(
+        shape(&prepared),
+        Ok(Some(("n-1767225600000-earlier".to_owned(), 2, Some(1)))),
+        "the verified carrier retains the original receipt and reads its budget"
+    );
+    assert_eq!(
+        receipt_id(&prepared)?,
+        "e545ba0c-13c9-482a-9bd0-f2939dd7ef4e"
+    );
+    let rows = store.receipts()?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].current_envelope_id, request.envelope_id);
+    assert_eq!(store.budgets()?, vec![(SESSION.to_owned(), 3, 1)]);
+    Ok(())
+}
+
+#[test]
+fn an_unbound_receipt_rechecks_session_ownership_after_verification() -> Result<()> {
+    let store = fixture(&[SESSION_OWNERSHIP_SEED, RELEASED_RECEIPT_SEED].concat())?;
+    let valid = receipt_token(SESSION, RECEIPT_PROJECT, RECEIPT_HUB);
+    let identity = verify_token(&store, &valid, SessionSource::Codex, "receipt-cli")?
+        .context("the admitted token identifies the hub session before reassignment")?;
+    let receipts_before = store.receipts()?;
+    let budgets_before = store.budgets()?;
+    store
+        .runtime
+        .block_on(store.pool.transaction(None, async |txn: &Transaction<'_>| {
+            txn.execute(
+                "UPDATE sessions SET project_id = $1 WHERE id = $2::text::uuid",
+                &[&Uuid::nil(), &SESSION],
+            )
+            .await
+        }))?;
+    let staged = StagedEffects::default();
+    let outcome = store.runtime.block_on(store.port.prepare_unbound(
+        ReceiptRequest {
+            scope: EpochScope::Local,
+            session_id: SESSION,
+            envelope_id: "n-1767225600000-stale-authority",
+            execution_num: Some(3),
+            staged_effects: &staged,
+            skip_empty_receipt: false,
+        },
+        Some(&identity),
+    ));
+    assert_eq!(shape(&outcome), Ok(None));
+    assert_eq!(store.receipts()?, receipts_before);
+    assert_eq!(store.budgets()?, budgets_before);
+    Ok(())
 }
 
 /// hook_receipts.py:118-146 and :334-349: a first delivery inserts generation 1 on its own

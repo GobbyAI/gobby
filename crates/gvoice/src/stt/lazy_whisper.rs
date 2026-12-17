@@ -12,6 +12,11 @@ use tokio_util::sync::CancellationToken;
 use super::artifact::{ArtifactRequest, PinnedArtifact, lookup};
 use super::artifact_resolver::{DownloadLimits, load_cached_whisper};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod native;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use native::NativeWhisper;
+
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -23,6 +28,14 @@ pub struct WhisperLoadControl {
 }
 
 impl WhisperLoadControl {
+    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    pub(super) fn new(deadline: Instant, cancellation: CancellationToken) -> Self {
+        Self {
+            deadline,
+            cancellation,
+        }
+    }
+
     /// Returns `TimedOut` at the deadline or `Interrupted` if the caller left earlier.
     pub fn check(&self) -> io::Result<()> {
         if Instant::now() >= self.deadline {

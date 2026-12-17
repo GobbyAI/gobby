@@ -36,8 +36,6 @@ pub(crate) enum ReadError {
     Failed(GraphQueryError),
     /// The database lookup of the entities' active memories failed.
     Backing,
-    /// The requested entity is absent or outside the caller's scope.
-    NotFound,
 }
 
 impl From<GraphQueryError> for ReadError {
@@ -210,17 +208,14 @@ pub(crate) async fn neighbors(
                 &params,
                 None,
             )?;
-            match center.first() {
-                Some(row) => graph.entities.push(entity(
+            if let Some(row) = center.first() {
+                graph.entities.push(entity(
                     &key,
                     nonempty(row, "name").unwrap_or(&key),
                     &row["props"],
                     &Value::Null,
                     &Value::Null,
-                )),
-                // A confined caller gets one refusal for an absent and a foreign center.
-                None if matches!(scope, Scope::Confined(_)) => return Err(ReadError::NotFound),
-                None => {}
+                ));
             }
         }
         Ok(graph)
@@ -440,6 +435,17 @@ pub(super) async fn search(
     query: &str,
     limit: i64,
 ) -> Value {
+    search_in(store, Some(project_id), query, limit).await
+}
+
+/// Entities in `project_id` plus global ones. No project keeps global entities only, as
+/// Python's `search_graph` does (reader.py:197-203).
+pub(crate) async fn search_in(
+    store: &MemoryStore,
+    project_id: Option<&str>,
+    query: &str,
+    limit: i64,
+) -> Value {
     let mut settings = store.settings();
     let Some(config) = settings.graph() else {
         return json!({"success": true, "results": []});
@@ -448,12 +454,12 @@ pub(super) async fn search(
         .vector(store.pool())
         .await
         .and_then(|vector| vector.embedding);
-    let project_id = project_id.to_owned();
+    let project_id = project_id.map(str::to_owned);
     let query = query.to_owned();
     let result = blocking(move || {
         let mut client = open_graph(&config, CONNECT_TIMEOUT).map_err(ReadError::Unreachable)?;
         let allowed = |row: &Value| {
-            row["project_id"].is_null() || row["project_id"].as_str() == Some(&project_id)
+            row["project_id"].is_null() || row["project_id"].as_str() == project_id.as_deref()
         };
         if let Some(embedding) =
             vector.and_then(|binding| embed(&binding.config, &query, binding.dim))

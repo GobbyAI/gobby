@@ -74,10 +74,14 @@ mod ag4_checkouts_delete;
 
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;
+#[path = "ag4_checkouts_mcp_callers.rs"]
+mod ag4_checkouts_mcp_callers;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
 #[path = "ag4_checkouts_status.rs"]
 mod ag4_checkouts_status;
+#[path = "ag4_checkouts_sync.rs"]
+mod ag4_checkouts_sync;
 
 #[path = "ai_decisions.rs"]
 mod ai_decisions;
@@ -200,6 +204,9 @@ mod http_contracts;
 mod sandbox_reaper;
 
 #[cfg(unix)]
+mod session_terminal_expiry;
+
+#[cfg(unix)]
 mod session_terminals;
 
 #[cfg(unix)]
@@ -252,6 +259,11 @@ mod mcp_caller_sessions;
 #[path = "mcp_cancel.rs"]
 mod mcp_cancel;
 
+// The pool tests drive the `gdaemon-mcp-fixture` binary, which only this feature builds.
+#[cfg(all(unix, feature = "mcp-fixture"))]
+#[path = "mcp_client.rs"]
+mod mcp_client;
+
 #[path = "mcp_compat_client.rs"]
 mod mcp_compat_client;
 
@@ -272,6 +284,7 @@ mod mcp_discovery;
 
 #[path = "mcp_gateway.rs"]
 mod mcp_gateway;
+mod mem2_dispatch_gateway;
 
 #[cfg(unix)]
 mod config_patch_authorization;
@@ -353,6 +366,9 @@ mod node_command_corpus;
 #[path = "node_command_parity.rs"]
 mod node_command_parity;
 
+#[path = "node_detection_manifests.rs"]
+mod node_detection_manifests;
+
 #[path = "node_hooks.rs"]
 mod node_hooks;
 
@@ -362,6 +378,8 @@ mod node_hub_ingress;
 #[path = "node_internal_route.rs"]
 mod node_internal_route;
 
+#[path = "node_report_inbox.rs"]
+mod node_report_inbox;
 #[path = "node_reported_panes.rs"]
 mod node_reported_panes;
 
@@ -391,6 +409,10 @@ mod pool_budget;
 
 #[path = "project_admission.rs"]
 mod project_admission;
+
+#[cfg(unix)]
+#[path = "project_purge_serve.rs"]
+mod project_purge_serve;
 
 #[path = "projects_browser_admission.rs"]
 mod projects_browser_admission;
@@ -523,3 +545,6 @@ mod ws_golden_proxy;
 
 #[path = "write_fence_scan.rs"]
 mod write_fence_scan;
+
+#[path = "ag4_checkouts_descriptors.rs"]
+mod ag4_checkouts_descriptors;

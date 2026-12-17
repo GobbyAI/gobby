@@ -7,11 +7,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::pending_tool_context::{
+    ContextScope, PendingMatch, PendingToolContexts as IngressPendingContexts,
+};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_tasks::git::{registered_overlay, require_root};
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver,
@@ -41,6 +45,7 @@ pub(super) struct GatewayPolicy {
     pub(super) driver: Arc<dyn RuleDriver>,
     pub(super) tool_classes: ToolClassPolicy,
     pub(super) pending: Arc<dyn PendingToolContexts>,
+    pub(super) provider_contexts: Arc<IngressPendingContexts>,
     pub(super) activation: Arc<dyn SessionActivation>,
     pub(super) pool: Arc<Pool>,
     pub(super) hub: Uuid,
@@ -78,7 +83,7 @@ impl GatewayPolicy {
         // One project for the event and the rule pass: the caller's, else its session's.
         let row = self.session(session_id).await;
         let project = project.or(row.as_ref().map(|row| row.project_id));
-        let mut event = self.event(ctx, row.as_ref(), project, call).await;
+        let mut event = self.event(ctx, row.as_ref(), project, call).await?;
         let deadline = ctx
             .policy_not_after
             .get()
@@ -99,22 +104,47 @@ impl GatewayPolicy {
 
         // A pending context of the hook that already saw this call marks it a duplicate; a
         // failed check is only logged (result_handling.py:152-169).
-        match self
-            .pending
-            .has_pending(event.source, session_id, &event.data)
-            .await
-        {
-            Ok(true) => {
-                event
-                    .metadata
-                    .insert("_mcp_proxy_duplicate_before_tool".to_owned(), json!(true));
+        let pending = row
+            .as_ref()
+            .filter(|row| project == Some(row.project_id))
+            .map_or(PendingMatch::Absent, |row| {
+                self.provider_contexts.lookup(
+                    ContextScope {
+                        machine: row.machine_id,
+                        project: row.project_id,
+                        session: row.id,
+                        source: event.source,
+                    },
+                    &event.data,
+                )
+            });
+        let duplicate = match pending {
+            PendingMatch::Unique { agent_id } => {
+                if let Some(agent_id) = agent_id {
+                    event
+                        .data
+                        .insert("agent_id".into(), Value::String(agent_id));
+                }
+                true
             }
-            Ok(false) => {}
-            Err(error) => tracing::debug!(
-                "Failed to check pending tool context for {}/{}: {error:?}",
-                call.server,
-                call.tool
-            ),
+            PendingMatch::Ambiguous => false,
+            PendingMatch::Absent => self
+                .pending
+                .has_pending(event.source, session_id, &event.data)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::debug!(
+                        "Failed to check pending tool context for {}/{}: {error:?}",
+                        call.server,
+                        call.tool
+                    );
+                    false
+                }),
+        };
+        if duplicate {
+            event
+                .metadata
+                .insert("_mcp_proxy_duplicate_before_tool".to_owned(), json!(true));
         }
 
         let pass_project = match project {
@@ -157,22 +187,25 @@ impl GatewayPolicy {
                 .unwrap_or_else(|| "Tool call blocked by workflow rules.".to_owned());
             return Ok(PolicyOutcome::Deny(blocked(call, &reason)));
         }
-        let Some(modified) = response.modified_input else {
-            return Ok(PolicyOutcome::Allow);
-        };
-        let call = rewrite(call, &modified)?;
-        let authority = ctx.effect_authority.clone().ok_or(PolicyError::Refused)?;
-        let project = project.map(|id| id.to_string());
-        let scope = AuthorizedScope::new(
-            authority,
-            Some(ctx.session_id.clone()),
-            project.clone(),
-            project,
-        );
-        Ok(PolicyOutcome::NativeRewrite {
-            call,
-            scope: Box::new(scope),
-        })
+        let scope = ctx.effect_authority.clone().map(|authority| {
+            let project = project.map(|id| id.to_string());
+            AuthorizedScope::new(
+                authority,
+                Some(ctx.session_id.clone()),
+                project.clone(),
+                project,
+            )
+        });
+        if let Some(modified) = response.modified_input {
+            return Ok(PolicyOutcome::NativeRewrite {
+                call: rewrite(call, &modified)?,
+                scope: Box::new(scope.ok_or(PolicyError::Refused)?),
+            });
+        }
+        if let Some(scope) = scope {
+            ctx.authorize_native_rewrite(call, scope)?;
+        }
+        Ok(PolicyOutcome::Allow)
     }
 
     /// `build_before_tool_event` (result_handling.py:31-63) with the session context Python
@@ -183,14 +216,14 @@ impl GatewayPolicy {
         row: Option<&SessionRow>,
         project: Option<Uuid>,
         call: &CanonicalCall,
-    ) -> HookEvent {
+    ) -> Result<HookEvent, PolicyError> {
         let mut metadata = Map::new();
         metadata.insert("_platform_session_id".to_owned(), json!(ctx.session_id));
         let source = row
             .and_then(|row| SessionSource::from_wire(&row.source))
             .unwrap_or(SessionSource::Unknown);
         let cwd = match row {
-            Some(row) => self.checkout(row).await,
+            Some(row) => self.checkout(row).await?,
             None => None,
         };
         if let Some(external) = row
@@ -214,7 +247,7 @@ impl GatewayPolicy {
                 "arguments": call.arguments,
             }),
         );
-        HookEvent {
+        Ok(HookEvent {
             event_type: HookEventType::BeforeTool,
             session_id: ctx.session_id.clone(),
             source,
@@ -228,7 +261,7 @@ impl GatewayPolicy {
             workflow_id: None,
             metadata,
             lifecycle: Default::default(),
-        }
+        })
     }
 
     /// The caller's session row; a failed read leaves the source unknown, as Python logs and
@@ -257,34 +290,39 @@ impl GatewayPolicy {
         }
     }
 
-    /// The session's checkout root on this hub: its project's primary checkout here, when the
-    /// session's workspace is that checkout. Another machine's session has none here.
-    async fn checkout(&self, row: &SessionRow) -> Option<String> {
+    /// The registered working directory for the stored session on this hub.
+    async fn checkout(&self, row: &SessionRow) -> Result<Option<String>, PolicyError> {
         if row.machine_id != self.hub {
-            return None;
+            return Ok(None);
         }
-        let (project, machine) = (row.project_id, self.hub);
-        let root: Option<String> = self
+        let project = row.project_id.to_string();
+        let machine = row.machine_id.to_string();
+        let client = self
             .pool
-            .transaction(None, async |tx| {
-                let found = tx
-                    .query_opt(
-                        "SELECT root_path FROM project_checkouts
-                         WHERE machine_id = $1 AND project_id = $2",
-                        &[&machine, &project],
-                    )
-                    .await?;
-                let root = found.map(|found| found.try_get(0)).transpose();
-                root.map_err(|error| TransactionError::from(RowError::from(error)))
-            })
+            .get()
             .await
-            .ok()
-            .flatten();
-        let root = root?;
-        match row.workspace_path.as_deref() {
-            Some(workspace) if !same_path(workspace, &root) => None,
-            _ => Some(root),
+            .map_err(|_| PolicyError::Unavailable)?;
+        let Ok(root) = require_root(&client, &project, &machine)
+            .await
+            .map_err(|_| PolicyError::Unavailable)?
+        else {
+            return Ok(None);
+        };
+        let Some(workspace) = row
+            .workspace_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+        else {
+            return Ok(Some(root));
+        };
+        if same_path(workspace, &root) {
+            return Ok(Some(root));
         }
+        let overlay = registered_overlay(&client, &machine, &project, workspace)
+            .await
+            .map_err(|_| PolicyError::Unavailable)?
+            .ok_or(PolicyError::Refused)?;
+        Ok(Some(overlay))
     }
 
     /// Python's answer to a failed pass (result_handling.py:170-197): the failure is audited

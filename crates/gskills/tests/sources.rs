@@ -1,12 +1,13 @@
 use std::cell::Cell;
 use std::fs;
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
-use gobby_skills::archive::read_zip;
+use gobby_skills::archive::{ZipLimits, ZipSkill, read_zip};
 use gobby_skills::sources::{GitHubSource, SkillSource, acquire_github_snapshot, classify_source};
+use rawzip::{CompressionMethod, ZipArchiveWriter};
 use uuid::Uuid;
 
 struct GitHubFixture(PathBuf);
@@ -171,8 +172,20 @@ fn github_source_selection_refuses_link_to_sibling_directory() -> anyhow::Result
     Ok(())
 }
 
+fn read_fixture_zip(bytes: &[u8]) -> Result<Vec<ZipSkill>, DomainError> {
+    read_zip(
+        Cursor::new(bytes),
+        None,
+        false,
+        ZipLimits {
+            compressed_bytes: bytes.len() as u64,
+            load_all_decoded_bytes: 0,
+        },
+    )
+}
+
 fn selected(bytes: &[u8]) -> anyhow::Result<String> {
-    let snapshots = read_zip(Cursor::new(bytes), None, false)?;
+    let snapshots = read_fixture_zip(bytes)?;
     let [snapshot] = snapshots.as_slice() else {
         anyhow::bail!("expected one selected ZIP skill, got {}", snapshots.len());
     };
@@ -212,7 +225,7 @@ fn zip_preserves_literal_unix_filename_characters() -> anyhow::Result<()> {
     for offset in names {
         archive[offset..offset + original.len()].copy_from_slice(replacement);
     }
-    let snapshots = read_zip(Cursor::new(archive), None, false)?;
+    let snapshots = read_fixture_zip(&archive)?;
     assert_eq!(
         snapshots[0]
             .files
@@ -290,8 +303,98 @@ fn zip_ignores_unselected_stream() -> anyhow::Result<()> {
 }
 
 fn rejected(bytes: &[u8]) -> DomainError {
-    read_zip(Cursor::new(bytes), None, false)
-        .expect_err("invalid ZIP must produce no selected snapshot")
+    read_fixture_zip(bytes).expect_err("invalid ZIP must produce no selected snapshot")
+}
+
+#[test]
+fn zip_checks_configured_input_ceiling_before_reading() -> anyhow::Result<()> {
+    let bytes = include_bytes!("fixtures/zip/stored.zip");
+    assert_eq!(read_fixture_zip(bytes)?.len(), 1);
+
+    struct ObservedArchive<'a> {
+        bytes: Cursor<&'a [u8]>,
+        read_called: &'a Cell<bool>,
+    }
+
+    impl Read for ObservedArchive<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.read_called.set(true);
+            self.bytes.read(buffer)
+        }
+    }
+
+    impl Seek for ObservedArchive<'_> {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.bytes.seek(position)
+        }
+    }
+
+    let read_called = Cell::new(false);
+    let result = read_zip(
+        ObservedArchive {
+            bytes: Cursor::new(bytes.as_slice()),
+            read_called: &read_called,
+        },
+        None,
+        false,
+        ZipLimits {
+            compressed_bytes: bytes.len() as u64 - 1,
+            load_all_decoded_bytes: 0,
+        },
+    );
+    let error = result.expect_err("ZIP beyond the configured input ceiling must fail");
+    assert_eq!(error.class(), DomainErrorClass::Validation);
+    assert!(!read_called.get());
+    Ok(())
+}
+
+#[test]
+fn zip_load_all_enforces_one_decoded_budget_for_selected_skills() -> anyhow::Result<()> {
+    let files = [
+        (
+            "alpha/SKILL.md",
+            "---\nname: alpha\ndescription: Alpha fixture.\n---\nAlpha.\n",
+        ),
+        ("alpha/references/note.txt", "Alpha note.\n"),
+        (
+            "beta/SKILL.md",
+            "---\nname: beta\ndescription: Beta fixture.\n---\nBeta.\n",
+        ),
+        ("beta/references/note.txt", "Beta note.\n"),
+    ];
+    let mut archive = ZipArchiveWriter::new(Vec::new());
+    for (path, content) in files {
+        let (mut entry, config) = archive
+            .new_file(path)
+            .compression_method(CompressionMethod::STORE)
+            .start()?;
+        let mut writer = config.wrap(&mut entry);
+        writer.write_all(content.as_bytes())?;
+        let (_, descriptor) = writer.finish()?;
+        entry.finish(descriptor)?;
+    }
+    let archive = archive.finish()?;
+    let decoded_bytes = files.iter().map(|(_, text)| text.len()).sum::<usize>();
+    let load = |budget| {
+        read_zip(
+            Cursor::new(archive.as_slice()),
+            None,
+            true,
+            ZipLimits {
+                compressed_bytes: archive.len() as u64,
+                load_all_decoded_bytes: budget,
+            },
+        )
+    };
+    let snapshots = load(decoded_bytes)?;
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0].files["references/note.txt"], "Alpha note.\n");
+    assert_eq!(snapshots[1].files["references/note.txt"], "Beta note.\n");
+
+    let error =
+        load(decoded_bytes - 1).expect_err("the combined decoded output exceeds the budget");
+    assert_eq!(error.class(), DomainErrorClass::Validation);
+    Ok(())
 }
 
 #[test]

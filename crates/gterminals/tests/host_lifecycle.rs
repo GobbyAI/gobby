@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gobby_core::bootstrap::RouteBackend;
-use gobby_terminals::control::ControlClient;
+use gobby_terminals::control::{ControlClient, PROTOCOL_VERSION};
 use gobby_terminals::family::{RouteLatch, SupervisorMode, TerminalFamily, WsRoutes};
 use gobby_terminals::frames::{
     ClientMessage, FrameError, RenderEncoding, ServerMessage, TerminalFrame, decode_frame,
@@ -126,6 +126,9 @@ impl HostFixture {
                             },
                             "ping" => json!({"ok": true, "host_epoch": "epoch-E", "generation": 2,
                                 "version": "fixture", "host_pid": if bad_pid { pid + 1 } else { pid }}),
+                            "list" => {
+                                json!({"ok": true, "epoch": "epoch-E", "seq": 0, "terminals": []})
+                            }
                             "snapshot" => {
                                 snapshots += 1;
                                 match request["host_terminal_id"].as_str().unwrap() {
@@ -229,6 +232,51 @@ async fn same_epoch_adopts_singleflight() {
     );
     supervisor.stop().await;
     assert!(host.alive());
+}
+
+#[tokio::test]
+async fn reconciled_claim_inventory_authenticates_the_host_and_checks_the_database_lease()
+-> anyhow::Result<()> {
+    let hub = crate::common::Hub::new().await?;
+    let host = HostFixture::new(None, PROTOCOL_VERSION, false).await;
+    let options = host.options();
+    let machine = uuid::Uuid::parse_str(&options.machine_id)?;
+    let supervisor = HostSupervisor::new(options, Arc::new(hub.epoch_authority()?));
+    let expected = supervisor.start().await?;
+    let (pool, fence) = hub.recovery_pool(9).await?;
+
+    let (epochs, rows) = supervisor
+        .reconciled_inventory(pool, &fence, &expected)
+        .await?;
+    assert_eq!(epochs.machine_id, machine);
+    assert_eq!(epochs.current_epoch.as_deref(), Some("epoch-E"));
+    assert!(rows.is_empty());
+
+    let mut changed = expected.clone();
+    changed.epoch = "old-epoch".into();
+    let error = supervisor
+        .reconciled_inventory(pool, &fence, &changed)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "terminal recovery host changed before inventory"
+    );
+
+    let stale = gobby_core::write_fence::WriteFence::new(fence.token(), 8);
+    pool.rebind_fence(stale.clone());
+    let error = supervisor
+        .reconciled_inventory(pool, &stale, &expected)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<gobby_terminals::repository::RepositoryError>(),
+        Some(gobby_terminals::repository::RepositoryError::Database(
+            gobby_core::postgres_pool::TransactionError::Stale(_)
+        ))
+    ));
+    supervisor.stop().await;
+    Ok(())
 }
 
 #[tokio::test]

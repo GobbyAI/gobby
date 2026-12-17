@@ -30,6 +30,9 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 pub mod agent_instructions;
+mod body;
+pub use body::HubMaterializedActivation;
+pub use gobby_ingress::pipeline::ordering::STARTUP_STAGED_EFFECTS;
 
 /// The session variable that holds a help-deferred startup (session_materialize.py:19).
 const DEFERRED: &str = "_help_deferred_activation";
@@ -37,10 +40,6 @@ const DEFERRED: &str = "_help_deferred_activation";
 const PLATFORM_SESSION: &str = "_platform_session_id";
 /// The startup context mode the session-start flow left on the event (materialize.py:42).
 const CONTEXT_MODE: &str = "_session_start_context_mode";
-/// The event metadata key carrying the synthetic start pass's staged effects to the
-/// delivery's receipt.
-pub const STARTUP_STAGED_EFFECTS: &str = "_startup_staged_effects";
-
 /// The session-start activation body of a materialized session
 /// (`activate_materialized_session`, event_handlers/_session_start/materialize.py:178).
 pub trait MaterializedActivation: Send + Sync {

@@ -1,5 +1,10 @@
+use std::path::Path;
+
 use anyhow::Result;
-use gobby_plans::document::{compute_fence_mask, decode_plan};
+use gobby_plans::document::{
+    PlanHeading, PlanIdentity, PlanIdentityError, PlanIdentitySource, PlanKind, collect_headings,
+    compute_fence_mask, decode_plan, resolve_plan_identity,
+};
 
 #[test]
 fn hashes_original_bytes_and_removes_one_utf8_bom() -> Result<()> {
@@ -87,4 +92,228 @@ fn reports_the_one_based_line_of_an_unclosed_fence() {
         compute_fence_mask(&lines),
         (vec![false, true, true, true], Some(2))
     );
+}
+
+#[test]
+fn collects_heading_levels_and_source_lines_outside_fences() -> Result<()> {
+    let source = decode_plan(
+        concat!(
+            "# Document title\r\n",
+            "## Preface  \r\n",
+            "   ## Indented\r\n",
+            "##Missing whitespace\r\n",
+            "####### Too deep\r\n",
+            "~~~\r\n",
+            "## Hidden\r\n",
+            "~~~\r\n",
+            "######\tEnd\r\n",
+            "```\r\n",
+            "## Also hidden\r\n",
+        )
+        .as_bytes(),
+    )?;
+    assert_eq!(
+        collect_headings(&source.lines),
+        [
+            PlanHeading {
+                line_index: 1,
+                raw: "## Preface  ",
+                level: 2,
+                section_id: None,
+                title: "Preface"
+            },
+            PlanHeading {
+                line_index: 8,
+                raw: "######\tEnd",
+                level: 6,
+                section_id: None,
+                title: "End"
+            },
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn parses_canonical_section_ids_and_strips_one_title_separator() {
+    let lines = [
+        "## § A12b.3c.Z9 ) First",
+        "### 2.4.: Keep colon",
+        "#### 4a- Fourth  ",
+        "##### 5",
+        "###### 6: Sixth",
+    ];
+    let headings = collect_headings(&lines);
+    let fields: Vec<_> = headings
+        .iter()
+        .map(|heading| (heading.section_id, heading.title))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            (Some("A12b.3c.Z9"), "First"),
+            (Some("2.4"), ": Keep colon"),
+            (Some("4a"), "Fourth"),
+            (Some("5"), ""),
+            (Some("6"), "Sixth"),
+        ]
+    );
+}
+
+#[test]
+fn distinguishes_decimal_ids_from_noncanonical_headings() {
+    let lines = [
+        "##\u{1f}§\u{a0}٣.4\u{a0}: Decimal",
+        "## ² Superscript",
+        "## A٣ ASCII-only prefixed digits",
+        "## 1.2X Shorter matching prefix",
+        "## 8Z Noncanonical suffix",
+        "## \t",
+    ];
+    let headings = collect_headings(&lines);
+    let fields: Vec<_> = headings
+        .iter()
+        .map(|heading| (heading.section_id, heading.title))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            (Some("٣.4"), "Decimal"),
+            (None, "² Superscript"),
+            (None, "A٣ ASCII-only prefixed digits"),
+            (Some("1"), "2X Shorter matching prefix"),
+            (None, "8Z Noncanonical suffix"),
+            (None, ""),
+        ]
+    );
+}
+
+#[test]
+fn uses_the_first_unfenced_embedded_plan_id_before_the_filename() {
+    let lines = [
+        "# Plan",
+        "~~~ markdown",
+        "**Plan ID:** fenced",
+        "~~~",
+        "**Plan ID:**",
+        "\u{1f}> **Plan ID:** `draft plan`.;,",
+        "**Plan ID:** later",
+    ];
+    let identity = resolve_plan_identity(
+        Path::new("task-23-name.md"),
+        &lines,
+        None,
+        PlanKind::Implementation,
+    );
+    assert_eq!(
+        identity,
+        PlanIdentity {
+            plan_id: Some("draft plan"),
+            source_line: 6,
+            source: PlanIdentitySource::Embedded,
+            error: None,
+            missing_implementation_id: false,
+        }
+    );
+    let blank_first = resolve_plan_identity(
+        Path::new("task-23.md"),
+        &["**Plan ID:** ;", "**Plan ID:** later"],
+        None,
+        PlanKind::Implementation,
+    );
+    assert_eq!(
+        (
+            blank_first.plan_id,
+            blank_first.source_line,
+            blank_first.source
+        ),
+        (Some(""), 1, PlanIdentitySource::Embedded)
+    );
+    assert!(blank_first.missing_implementation_id);
+}
+
+#[test]
+fn cleans_overrides_and_attributes_identity_errors_to_their_source() {
+    let path = Path::new("task-31.md");
+    let lines = ["# Draft", "**Plan ID:** 'draft ID';"];
+    let mismatch = resolve_plan_identity(
+        path,
+        &lines,
+        Some("\"alternate ID\";"),
+        PlanKind::Implementation,
+    );
+    assert_eq!(
+        mismatch,
+        PlanIdentity {
+            plan_id: Some("alternate ID"),
+            source_line: 1,
+            source: PlanIdentitySource::Override,
+            error: Some(PlanIdentityError::OverrideMismatch {
+                line: 2,
+                embedded: "draft ID",
+                override_id: "alternate ID"
+            }),
+            missing_implementation_id: false,
+        }
+    );
+    let same = resolve_plan_identity(path, &lines, Some("draft ID"), PlanKind::Implementation);
+    assert_eq!(
+        (same.plan_id, same.source, same.error),
+        (Some("draft ID"), PlanIdentitySource::Override, None)
+    );
+    let blank = resolve_plan_identity(path, &lines, Some(" ` `, "), PlanKind::Implementation);
+    assert_eq!(
+        (blank.plan_id, blank.source_line, blank.source, blank.error),
+        (
+            None,
+            1,
+            PlanIdentitySource::Override,
+            Some(PlanIdentityError::BlankOverride)
+        )
+    );
+    assert!(blank.missing_implementation_id);
+}
+
+#[test]
+fn falls_back_only_to_matching_task_filename_stems() {
+    for (path, expected_id) in [
+        ("task-٣٤-subject.md", "٣٤"),
+        ("notes/task-٣٤_extra.md", "٣٤"),
+        ("task-٣٤", "٣٤"),
+        ("task-123.", "123"), // Python 3.14 treats the final dot as a suffix.
+    ] {
+        let identity = resolve_plan_identity(Path::new(path), &[], None, PlanKind::Implementation);
+        assert_eq!(
+            (identity.plan_id, identity.source_line, identity.source),
+            (Some(expected_id), 1, PlanIdentitySource::Filename),
+            "{path}"
+        );
+        assert!(!identity.missing_implementation_id);
+    }
+    let invalid = resolve_plan_identity(
+        Path::new("task-34suffix.md"),
+        &[],
+        None,
+        PlanKind::Implementation,
+    );
+    assert_eq!(
+        (invalid.plan_id, invalid.source),
+        (None, PlanIdentitySource::Missing)
+    );
+}
+
+#[test]
+fn flags_missing_and_unknown_plan_ids_only_for_implementation() {
+    for lines in [&[][..], &["intro", "**Plan ID:** unknown"][..]] {
+        let path = Path::new("draft.md");
+        let implementation = resolve_plan_identity(path, lines, None, PlanKind::Implementation);
+        assert!(implementation.missing_implementation_id);
+        assert_eq!(
+            implementation.source_line,
+            if lines.is_empty() { 1 } else { 2 }
+        );
+        let strategy = resolve_plan_identity(path, lines, None, PlanKind::Strategy);
+        assert!(!strategy.missing_implementation_id);
+        assert_eq!(strategy.plan_id, implementation.plan_id);
+    }
 }

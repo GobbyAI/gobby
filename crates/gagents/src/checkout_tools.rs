@@ -1,0 +1,346 @@
+//! Dormant gobby-worktrees and gobby-clones MCP descriptors.
+//!
+//! The names, descriptions and input schemas are Python's, copied from the frozen contract
+//! recordings into `assets/checkout_tools.json`, so each definition hashes to its recorded
+//! value. A handled tool maps its verified MCP caller onto the admission Python's caller
+//! scope gives it, then runs as the routes do; a tool with no native handler, or a call
+//! Python's route must answer, fails closed as unavailable.
+
+use std::path::Path;
+use std::sync::LazyLock;
+
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::family::FamilyContext;
+use gobby_core::mcp::{
+    LauncherScope, ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer,
+};
+use gobby_core::project::find_project_root;
+use gobby_core::project_metadata;
+use gobby_core::session_lineage::current_run_session_id;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::checkout_gate::{Principal, admit, route_refusal};
+
+/// The recorded tools that have no native handler.
+const UNHANDLED: [&str; 5] = [
+    "create_worktree",
+    "merge_worktree",
+    "push_branch",
+    "create_clone",
+    "merge_clone",
+];
+
+const NO_PROJECT: &str =
+    "No project_path provided and no project context available. Pass project_path parameter.";
+
+const SERVERS: [(&str, &str); 2] = [
+    (
+        "gobby-worktrees",
+        "Git worktree management - create, manage, and cleanup isolated development directories",
+    ),
+    (
+        "gobby-clones",
+        "Git clone management for isolated development",
+    ),
+];
+
+/// One recorded tool: its server, Python's definition and its mutation class.
+struct Descriptor {
+    server: String,
+    name: String,
+    description: String,
+    input_schema: Value,
+    read_only: bool,
+}
+
+static DESCRIPTORS: LazyLock<Vec<Descriptor>> = LazyLock::new(|| {
+    let entries: Vec<Value> = serde_json::from_str(include_str!("../assets/checkout_tools.json"))
+        .expect("the bundled checkout tool descriptors are JSON");
+    entries.into_iter().map(descriptor).collect()
+});
+
+fn descriptor(mut entry: Value) -> Descriptor {
+    let text = |entry: &Value, key: &str| {
+        entry[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("checkout tool descriptor {key}"))
+            .to_owned()
+    };
+    Descriptor {
+        server: text(&entry, "server"),
+        name: text(&entry, "name"),
+        description: text(&entry, "description"),
+        read_only: entry["read_only"]
+            .as_bool()
+            .expect("checkout tool descriptor read_only"),
+        input_schema: entry["inputSchema"].take(),
+    }
+}
+
+struct Family {
+    name: &'static str,
+    description: &'static str,
+    context: FamilyContext,
+}
+
+impl ToolFamily for Family {
+    fn server(&self) -> ToolServer {
+        let tools = DESCRIPTORS
+            .iter()
+            .filter(|descriptor| descriptor.server == self.name)
+            .map(|descriptor| {
+                let (name, schema) = (descriptor.name.as_str(), descriptor.input_schema.clone());
+                let definition = if UNHANDLED.contains(&name) {
+                    ToolDefinition::from_input_schema(
+                        name,
+                        &descriptor.description,
+                        schema,
+                        unavailable,
+                    )
+                } else {
+                    let (context, server) = (self.context.clone(), self.name);
+                    ToolDefinition::from_input_schema(
+                        name,
+                        &descriptor.description,
+                        schema,
+                        move |call, arguments| {
+                            let context = context.clone();
+                            async move { serve(&context, server, name, call, arguments).await }
+                        },
+                    )
+                };
+                definition.read_only(descriptor.read_only)
+            })
+            .collect();
+        ToolServer::new(self.name, self.description, tools)
+    }
+}
+
+async fn unavailable(_: ToolContext, _: Value) -> Result<Value, ToolError> {
+    Err(not_active())
+}
+
+fn not_active() -> ToolError {
+    ToolError::Failed {
+        code: DomainErrorClass::Unavailable.as_str().into(),
+        message: "Checkout tools are not active".into(),
+    }
+}
+
+fn failed(error: DomainError) -> ToolError {
+    ToolError::Failed {
+        code: error.class().as_str().into(),
+        message: error.message().into(),
+    }
+}
+
+fn refusal(error: impl Into<String>) -> Value {
+    json!({"success": false, "error": error.into()})
+}
+
+/// The user a caller acts as, which must name one.
+fn owner(user: Option<&str>) -> Option<Principal> {
+    user?.parse().ok().map(Principal::Owner)
+}
+
+/// Map the verified caller onto checkout admission and run the tool as the routes do.
+async fn serve(
+    context: &FamilyContext,
+    server: &str,
+    tool: &str,
+    call: ToolContext,
+    arguments: Value,
+) -> Result<Value, ToolError> {
+    // Python's caller scope refuses a caller with no user before the tool reads anything
+    // (`caller_scope.py:63-64`, `remote_workspaces.py:266`).
+    let principal = match &call.caller {
+        Some(ToolCaller::ApiKey { user_id } | ToolCaller::Browser { user_id }) => {
+            owner(Some(user_id.as_str()))
+        }
+        Some(
+            ToolCaller::Session { user_id, .. }
+            | ToolCaller::Agent { user_id, .. }
+            | ToolCaller::DaemonOwned {
+                launcher: LauncherScope::Bound { user_id, .. },
+            },
+        ) => owner(user_id.as_deref()),
+        Some(ToolCaller::DaemonOwned {
+            launcher: LauncherScope::Unbound { .. },
+        }) => Some(Principal::Unbound),
+        None => None,
+    };
+    let Some(principal) = principal else {
+        return Ok(route_refusal("machine_not_owned"));
+    };
+    let session = match call.session_id.as_deref().map(str::parse::<Uuid>) {
+        None => None,
+        Some(Ok(session)) => Some(session),
+        Some(Err(_)) => return Err(not_active()),
+    };
+    // A session or agent acts only for its own session or its live run's `/clear`
+    // successor; a session token carries no run (`mcp_proxy/server.py:435-500`).
+    let claims = match &call.caller {
+        Some(ToolCaller::Session {
+            session_id,
+            project_id,
+            ..
+        }) => Some((session_id, project_id, None)),
+        Some(ToolCaller::Agent {
+            session_id,
+            project_id,
+            agent_run_id,
+            ..
+        }) => Some((session_id, project_id, agent_run_id.as_deref())),
+        _ => None,
+    };
+    if let (Some((own, claims_project, run)), Some(current)) = (claims, session)
+        && !speaks_for(context, own, claims_project, run, current).await?
+    {
+        return Err(ToolError::Failed {
+            code: DomainErrorClass::Forbidden.as_str().into(),
+            message: format!(
+                "session_id '{current}' is not the authenticated caller's session. Pass your \
+                 own session; call_tool takes a target session in arguments.session_id."
+            ),
+        });
+    }
+    // The context project, else the claims project of a session or agent.
+    let default = call
+        .project_id
+        .as_ref()
+        .or(claims.map(|(_, project, _)| project));
+    let path = arguments
+        .get("project_path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty());
+    // A tool that resolves a project takes an explicit `project_path` over the default, and
+    // refuses a call with neither (`worktrees/_helpers.py:63-117`).
+    let project = if resolves_project(tool, &arguments) && (path.is_some() || default.is_none()) {
+        // Python's hub guard checks machine ownership before the tool resolves a project;
+        // only the list tools are exempt (`hub/remote_workspaces.py:54,305-361`).
+        if tool != "list_worktrees"
+            && let Some(refused) = machine_refusal(context, &principal).await?
+        {
+            return Ok(refused);
+        }
+        match project_at(path).await? {
+            Ok(project) => project,
+            Err(refused) => return Ok(refused),
+        }
+    } else if let Some(project) = default {
+        project.parse().map_err(|_| not_active())?
+    } else {
+        // Python's route answers it (the #26006 activation condition).
+        return Err(not_active());
+    };
+    crate::mcp::dispatch(
+        context, project, &principal, session, server, tool, &arguments,
+    )
+    .await
+    .map_err(failed)
+}
+
+/// Whether a session or agent caller speaks for `current`: its claims session, or the
+/// session its live run is bound to now.
+async fn speaks_for(
+    context: &FamilyContext,
+    own: &str,
+    project: &str,
+    run: Option<&str>,
+    current: Uuid,
+) -> Result<bool, ToolError> {
+    let (Ok(own), Ok(project)) = (own.parse::<Uuid>(), project.parse::<Uuid>()) else {
+        return Ok(false);
+    };
+    if current == own {
+        return Ok(true);
+    }
+    let Some(run) = run.and_then(|run| run.parse().ok()) else {
+        return Ok(false);
+    };
+    let Some(pool) = context.serve_pool() else {
+        return Err(failed(DomainError::new(
+            DomainErrorClass::Unavailable,
+            "Checkout storage not available",
+        )));
+    };
+    let successor = current_run_session_id(&pool, Some(run), own, project)
+        .await
+        .map_err(|error| failed(DomainError::internal(error)))?;
+    Ok(current == successor)
+}
+
+/// The refusal unless the principal's user owns this machine; break-glass-equivalent work
+/// passes.
+async fn machine_refusal(
+    context: &FamilyContext,
+    principal: &Principal,
+) -> Result<Option<Value>, ToolError> {
+    // No confined principal reaches here, so the gate's project is unused.
+    let (pool, gate) = match admit(context, Uuid::nil(), principal) {
+        Ok(admitted) => admitted,
+        Err(Ok(refused)) => return Ok(Some(refused)),
+        Err(Err(error)) => return Err(failed(error)),
+    };
+    pool.transaction(None, async |tx| gate.machine(tx).await)
+        .await
+        .map_err(|error| failed(DomainError::internal(error)))
+}
+
+/// Whether Python resolves a project for this call, refusing one it cannot resolve
+/// (`worktrees/_helpers.py:63-117`): the stats, stale, cleanup and sync worktree tools
+/// always, `list_worktrees` without a `project_id`, and `delete_worktree` when it adopts a
+/// `worktree_path`.
+fn resolves_project(tool: &str, arguments: &Value) -> bool {
+    let given = |key: &str| arguments.get(key).is_some_and(|value| !value.is_null());
+    match tool {
+        "get_worktree_stats"
+        | "detect_stale_worktrees"
+        | "cleanup_stale_worktrees"
+        | "sync_worktree" => true,
+        "list_worktrees" => !given("project_id"),
+        "delete_worktree" => given("worktree_path"),
+        _ => false,
+    }
+}
+
+/// The project `.gobby/project.json` names at or above `project_path`, or Python's refusal.
+async fn project_at(project_path: Option<&str>) -> Result<Result<Uuid, Value>, ToolError> {
+    let Some(path) = project_path.map(str::to_owned) else {
+        return Ok(Err(refusal(NO_PROJECT)));
+    };
+    let requested = path.clone();
+    // `None` when the path does not exist; `Some(None)` when no project marker names an id.
+    let found = tokio::task::spawn_blocking(move || {
+        let requested = Path::new(&requested);
+        requested.exists().then(|| {
+            let root = find_project_root(requested)?;
+            let metadata = project_metadata::read(&root, project_metadata::MAX_LOCK_WAIT)
+                .ok()
+                .flatten()?;
+            metadata.get("id")?.as_str()?.trim().parse::<Uuid>().ok()
+        })
+    })
+    .await
+    .map_err(|error| failed(DomainError::internal(error)))?;
+    Ok(match found {
+        Some(Some(project)) => Ok(project),
+        Some(None) => Err(refusal(format!("No .gobby/project.json found in {path}"))),
+        None => Err(refusal(format!("Project path does not exist: {path}"))),
+    })
+}
+
+/// The worktree and clone tool families, one per server, serving from `context`.
+pub fn families(context: FamilyContext) -> Vec<Box<dyn ToolFamily>> {
+    SERVERS
+        .into_iter()
+        .map(|(name, description)| {
+            Box::new(Family {
+                name,
+                description,
+                context: context.clone(),
+            }) as Box<dyn ToolFamily>
+        })
+        .collect()
+}

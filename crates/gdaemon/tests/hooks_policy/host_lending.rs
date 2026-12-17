@@ -122,12 +122,10 @@ fn rule_pass_lends_the_hub_scratch_root_to_a_path_condition() -> Result<()> {
         let outcome = run(&port, &delivery)?
             .map_err(|error| anyhow!("the scratch policy was unavailable: {error:?}"))?;
         assert!(outcome.evaluated, "the scratch rule evaluated");
-        assert_eq!(
-            outcome.response["hookSpecificOutput"]["permissionDecision"].as_str() == Some("deny"),
+        assert_permission(
+            &outcome.response,
             denied,
-            "the scratch decision for {}: {:?}",
-            path.display(),
-            outcome.response,
+            format_args!("scratch path {}", path.display()),
         );
     }
     Ok(())
@@ -180,11 +178,10 @@ fn rule_pass_reads_the_selected_tasks_commit_presence() -> Result<()> {
         let outcome = run(&port, &delivery)?
             .map_err(|error| anyhow!("the task policy was unavailable: {error:?}"))?;
         assert!(outcome.evaluated, "the task policy evaluated {task}");
-        let decision = outcome.response["hookSpecificOutput"]["permissionDecision"].as_str();
-        assert_eq!(
-            decision == Some("deny"),
+        assert_permission(
+            &outcome.response,
             denied,
-            "commit decision for {task}"
+            format_args!("commit presence for task {task}"),
         );
     }
     Ok(())
@@ -250,23 +247,54 @@ fn rule_pass_reads_dirty_ownership_in_the_admitted_checkout() -> Result<()> {
         let outcome = run(&port, &delivery)?
             .map_err(|error| anyhow!("the ownership policy was unavailable: {error:?}"))?;
         assert!(outcome.evaluated);
-        let output = &outcome.response["hookSpecificOutput"];
-        assert_eq!(
-            output["permissionDecision"].as_str() == Some("deny"),
+        assert_permission(
+            &outcome.response,
             denied,
-            "ownership decision for {file}: {output}",
+            format_args!("ownership of {file}"),
         );
         if denied {
-            let reason = output["permissionDecisionReason"]
-                .as_str()
+            let reason = outcome
+                .response
+                .get("hookSpecificOutput")
+                .and_then(|output| output.get("permissionDecisionReason"))
+                .and_then(Value::as_str)
                 .unwrap_or_default();
             assert!(
                 reason.contains(file) && reason.contains("hook-execution-hub#721"),
-                "{reason}"
+                "deny iteration for ownership of {file}: {reason}"
             );
         }
     }
     Ok(())
+}
+
+fn assert_permission(
+    response: &Map<String, Value>,
+    denied: bool,
+    iteration: std::fmt::Arguments<'_>,
+) {
+    let decision = response
+        .get("hookSpecificOutput")
+        .and_then(|output| output.get("permissionDecision"))
+        .and_then(Value::as_str);
+    if denied {
+        assert_eq!(
+            decision,
+            Some("deny"),
+            "deny iteration for {iteration}: {response:?}"
+        );
+    } else {
+        assert_eq!(
+            response.get("continue"),
+            Some(&Value::Bool(true)),
+            "allow iteration for {iteration}: {response:?}",
+        );
+        assert_ne!(
+            decision,
+            Some("deny"),
+            "allow iteration for {iteration}: {response:?}"
+        );
+    }
 }
 
 #[test]
@@ -369,15 +397,35 @@ impl ProxyHooks for ProxyDirectories {
 }
 
 #[test]
-fn gateway_lends_the_primary_checkout_cwd_without_lending_it_to_an_overlay() -> Result<()> {
+fn gateway_lends_the_registered_checkout_cwd() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
-    let overlay = format!("{}/overlay", hub.project_dir);
+    let overlay_dir = tempfile::tempdir()?;
+    let init = Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(overlay_dir.path())
+        .status()?;
+    ensure!(init.success(), "git init of fixture overlay failed: {init}");
+    let overlay = overlay_dir
+        .path()
+        .canonicalize()?
+        .to_string_lossy()
+        .into_owned();
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     admin.execute(
         "INSERT INTO project_checkouts (machine_id, project_id, root_path)
          VALUES ($1::text::uuid, $2::text::uuid, $3)",
         &[&HUB, &PROJECT, &hub.project_dir],
+    )?;
+    admin.execute(
+        "INSERT INTO worktrees (id, machine_id, project_id, worktree_path)
+         VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4)",
+        &[
+            &"078178a2-5232-4e23-9b03-787aa3e9d0f1",
+            &HUB,
+            &PROJECT,
+            &overlay,
+        ],
     )?;
     seed_rule(
         &hub,
@@ -420,7 +468,7 @@ fn gateway_lends_the_primary_checkout_cwd_without_lending_it_to_an_overlay() -> 
             .0
             .lock()
             .expect("read the proxy working directories"),
-        [Some(hub.project_dir.clone()), None],
+        [Some(hub.project_dir.clone()), Some(overlay)],
     );
     Ok(())
 }

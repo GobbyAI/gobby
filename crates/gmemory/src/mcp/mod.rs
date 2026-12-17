@@ -2,6 +2,7 @@
 
 pub mod descriptors;
 pub(crate) mod id_resolution;
+pub mod mem2_tools;
 pub(crate) mod read_requests;
 pub(crate) mod reads;
 pub(crate) mod scope;
