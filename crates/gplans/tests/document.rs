@@ -1,5 +1,10 @@
+use std::path::Path;
+
 use anyhow::Result;
-use gobby_plans::document::{PlanHeading, collect_headings, compute_fence_mask, decode_plan};
+use gobby_plans::document::{
+    PlanHeading, PlanIdentity, PlanIdentityError, PlanIdentitySource, PlanKind, collect_headings,
+    compute_fence_mask, decode_plan, resolve_plan_identity,
+};
 
 #[test]
 fn hashes_original_bytes_and_removes_one_utf8_bom() -> Result<()> {
@@ -181,4 +186,129 @@ fn distinguishes_decimal_ids_from_noncanonical_headings() {
             (None, ""),
         ]
     );
+}
+
+#[test]
+fn uses_the_first_unfenced_embedded_plan_id_before_the_filename() {
+    let lines = [
+        "# Plan",
+        "~~~ markdown",
+        "**Plan ID:** fenced",
+        "~~~",
+        "**Plan ID:**",
+        "\u{1f}> **Plan ID:** `draft plan`.;,",
+        "**Plan ID:** later",
+    ];
+    let identity = resolve_plan_identity(
+        Path::new("task-23-name.md"),
+        &lines,
+        None,
+        PlanKind::Implementation,
+    );
+    assert_eq!(
+        identity,
+        PlanIdentity {
+            plan_id: Some("draft plan"),
+            source_line: 6,
+            source: PlanIdentitySource::Embedded,
+            error: None,
+            missing_implementation_id: false,
+        }
+    );
+    let blank_first = resolve_plan_identity(
+        Path::new("task-23.md"),
+        &["**Plan ID:** ;", "**Plan ID:** later"],
+        None,
+        PlanKind::Implementation,
+    );
+    assert_eq!(
+        (
+            blank_first.plan_id,
+            blank_first.source_line,
+            blank_first.source
+        ),
+        (Some(""), 1, PlanIdentitySource::Embedded)
+    );
+    assert!(blank_first.missing_implementation_id);
+}
+
+#[test]
+fn cleans_overrides_and_attributes_identity_errors_to_their_source() {
+    let path = Path::new("task-31.md");
+    let lines = ["# Draft", "**Plan ID:** 'draft ID';"];
+    let mismatch = resolve_plan_identity(
+        path,
+        &lines,
+        Some("\"alternate ID\";"),
+        PlanKind::Implementation,
+    );
+    assert_eq!(
+        mismatch,
+        PlanIdentity {
+            plan_id: Some("alternate ID"),
+            source_line: 1,
+            source: PlanIdentitySource::Override,
+            error: Some(PlanIdentityError::OverrideMismatch {
+                line: 2,
+                embedded: "draft ID",
+                override_id: "alternate ID"
+            }),
+            missing_implementation_id: false,
+        }
+    );
+    let same = resolve_plan_identity(path, &lines, Some("draft ID"), PlanKind::Implementation);
+    assert_eq!(
+        (same.plan_id, same.source, same.error),
+        (Some("draft ID"), PlanIdentitySource::Override, None)
+    );
+    let blank = resolve_plan_identity(path, &lines, Some(" ` `, "), PlanKind::Implementation);
+    assert_eq!(
+        (blank.plan_id, blank.source_line, blank.source, blank.error),
+        (
+            None,
+            1,
+            PlanIdentitySource::Override,
+            Some(PlanIdentityError::BlankOverride)
+        )
+    );
+    assert!(blank.missing_implementation_id);
+}
+
+#[test]
+fn falls_back_only_to_matching_task_filename_stems() {
+    for path in ["task-٣٤-subject.md", "notes/task-٣٤_extra.md", "task-٣٤"] {
+        let identity = resolve_plan_identity(Path::new(path), &[], None, PlanKind::Implementation);
+        assert_eq!(
+            (identity.plan_id, identity.source_line, identity.source),
+            (Some("٣٤"), 1, PlanIdentitySource::Filename),
+            "{path}"
+        );
+        assert!(!identity.missing_implementation_id);
+    }
+    let invalid = resolve_plan_identity(
+        Path::new("task-34suffix.md"),
+        &[],
+        None,
+        PlanKind::Implementation,
+    );
+    assert_eq!(
+        (invalid.plan_id, invalid.source),
+        (None, PlanIdentitySource::Missing)
+    );
+}
+
+#[test]
+fn flags_missing_and_unknown_plan_ids_only_for_implementation() {
+    for lines in [&[][..], &["intro", "**Plan ID:** unknown"][..]] {
+        let path = Path::new("draft.md");
+        let implementation = resolve_plan_identity(path, lines, None, PlanKind::Implementation);
+        assert!(implementation.missing_implementation_id);
+        assert_eq!(
+            implementation.source_line,
+            if lines.is_empty() { 1 } else { 2 }
+        );
+        let strategy = resolve_plan_identity(path, lines, None, PlanKind::Strategy);
+        assert!(!strategy.missing_implementation_id);
+        assert_eq!(strategy.plan_id, implementation.plan_id);
+    }
 }

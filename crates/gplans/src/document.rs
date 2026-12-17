@@ -1,6 +1,6 @@
 //! Byte decoding and Markdown structure for plan documents.
 
-use std::sync::LazyLock;
+use std::{path::Path, sync::LazyLock};
 
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -18,6 +18,55 @@ static CANONICAL_HEADING: LazyLock<Regex> = LazyLock::new(|| {
 pub struct PlanSource<'a> {
     pub source_hash: String,
     pub lines: Vec<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanKind {
+    Implementation,
+    Strategy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanIdentitySource {
+    Override,
+    Embedded,
+    Filename,
+    Missing,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlanIdentityError<'a> {
+    BlankOverride,
+    OverrideMismatch {
+        line: usize,
+        embedded: &'a str,
+        override_id: &'a str,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanIdentity<'a> {
+    pub plan_id: Option<&'a str>,
+    pub source_line: usize,
+    pub source: PlanIdentitySource,
+    pub error: Option<PlanIdentityError<'a>>,
+    pub missing_implementation_id: bool,
+}
+
+/// Resolve the identity of a decoded plan and preserve source lines for diagnostics.
+pub fn resolve_plan_identity<'a>(
+    _path: &'a Path,
+    _lines: &[&'a str],
+    _plan_id_override: Option<&'a str>,
+    _plan_kind: PlanKind,
+) -> PlanIdentity<'a> {
+    PlanIdentity {
+        plan_id: None,
+        source_line: 1,
+        source: PlanIdentitySource::Missing,
+        error: None,
+        missing_implementation_id: false,
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
