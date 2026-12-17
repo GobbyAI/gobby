@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -35,40 +35,32 @@ fn stores_absent(values: &Map<String, Value>) -> bool {
         && unset("databases.falkordb.password")
 }
 
-async fn owns(pool: &Pool, project: Uuid, queries: &[&str]) -> Result<bool, TransactionError> {
-    pool.transaction(None, async |tx| {
-        for query in queries {
-            if tx
-                .query_one(query, &[&project])
-                .await?
-                .try_get::<_, bool>(0)?
-            {
-                return Ok(true);
-            }
+async fn owns_in(
+    tx: &Transaction<'_>,
+    project: Uuid,
+    queries: &[&str],
+) -> Result<bool, TransactionError> {
+    for query in queries {
+        if tx
+            .query_one(query, &[&project])
+            .await?
+            .try_get::<_, bool>(0)?
+        {
+            return Ok(true);
         }
-        Ok(false)
-    })
-    .await
+    }
+    Ok(false)
 }
 
-/// Maintenance authority for one project, issued only when nothing outside the hub holds its
-/// data. An id that names no project is admitted, so the purge answers its own not-found.
-pub(super) async fn admit(
-    pool: &Pool,
-    values: &Map<String, Value>,
-    project: Option<Uuid>,
-) -> Option<HubGrants> {
-    if !stores_absent(values) {
-        return None;
-    }
-    match project {
-        None => Some(HubGrants),
-        Some(project) => matches!(
-            owns(pool, project, &[OWNED_MEMORIES, OWNED_TOOLS, OWNED_JOBS]).await,
-            Ok(false)
-        )
-        .then_some(HubGrants),
-    }
+async fn owns(pool: &Pool, project: Uuid, queries: &[&str]) -> Result<bool, TransactionError> {
+    pool.transaction(None, async |tx| owns_in(tx, project, queries).await)
+        .await
+}
+
+/// Maintenance authority, issued only when the published configuration names no store native
+/// purge cannot clean. [`HubGrants::admits`] then checks the project's own rows.
+pub(super) fn admit(values: &Map<String, Value>) -> Option<HubGrants> {
+    stores_absent(values).then_some(HubGrants)
 }
 
 /// Cleanup that re-checks, under the purge's own steps, that no external data appeared after
@@ -116,6 +108,23 @@ pub(super) struct HubLease;
 
 impl PurgeGrants for HubGrants {
     type Lease = HubLease;
+
+    /// Hold the project row and its MCP server rows for update, so no memory, cron job, MCP
+    /// server or tool insert for the project can commit, then admit only a project that owns
+    /// none. The caller soft-deletes in this same transaction.
+    async fn admits(&self, tx: &Transaction<'_>, project: Uuid) -> Result<bool, TransactionError> {
+        tx.execute(
+            "SELECT 1 FROM projects WHERE id = $1 FOR UPDATE",
+            &[&project],
+        )
+        .await?;
+        tx.execute(
+            "SELECT 1 FROM mcp_servers WHERE project_id = $1 FOR UPDATE",
+            &[&project],
+        )
+        .await?;
+        Ok(!owns_in(tx, project, &[OWNED_MEMORIES, OWNED_TOOLS, OWNED_JOBS]).await?)
+    }
 
     async fn issue(&self, _: Uuid) -> Result<HubLease, &'static str> {
         Ok(HubLease)

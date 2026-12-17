@@ -14,7 +14,7 @@ use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{Response, StatusCode};
 use gobby_core::admission::scoped_get;
-use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::project::PERSONAL_PROJECT_ID;
 use gobby_core::project_fence::{ProjectFenceError, ProjectWriteFence};
 use gobby_core::route_family::ProxiedCheck;
@@ -57,6 +57,16 @@ pub trait PurgeCleanup: Sync {
 /// Issues one invocation-scoped credential for the specified project.
 pub trait PurgeGrants: Sync {
     type Lease: PurgeLease;
+
+    /// Decide, inside the transaction that soft-deletes the project, whether this attempt may
+    /// proceed; a refusal leaves the project live. The default admits.
+    fn admits(
+        &self,
+        _tx: &Transaction<'_>,
+        _project: Uuid,
+    ) -> impl Future<Output = Result<bool, TransactionError>> + Send {
+        async { Ok(true) }
+    }
 
     fn issue(
         &self,
@@ -210,7 +220,7 @@ pub(crate) async fn serve(
     let values = services.config_epoch().active_values;
     let pool = Arc::clone(pool);
     let attempt = tokio::spawn(async move {
-        let grants = hub::admit(&pool, &values, Uuid::parse_str(&project_id).ok()).await;
+        let grants = hub::admit(&values);
         let cleanup = hub::HubCleanup {
             pool: Arc::clone(&pool),
         };
@@ -252,7 +262,7 @@ async fn purge_project(
     cleanup: &impl PurgeCleanup,
     grants: Option<&impl PurgeGrants>,
 ) -> Result<(), PurgeError> {
-    rows::archive(pool, project, grants.is_some()).await?;
+    rows::archive(pool, project, grants).await?;
     let grants = grants.ok_or(NO_AUTHORITY)?;
     if rows::has_active_terminals(pool, project).await? {
         return Err(rows::ACTIVE_TERMINAL);
