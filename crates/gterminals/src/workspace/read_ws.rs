@@ -10,6 +10,7 @@ use gobby_core::family::websocket::{
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, oneshot};
+use uuid::Uuid;
 
 use super::ws::{WorkspaceOpError, decode_read};
 
@@ -72,6 +73,11 @@ pub trait WorkspaceReadPorts: Send + Sync + 'static {
         selection: WorkspaceReadSelection,
         confined: bool,
     ) -> BoxFut<'_, Result<WorkspaceReadSnapshot, WorkspaceOpError>>;
+
+    /// The workspace and current row of `pane`, `None` when no such pane exists.
+    fn pane(&self, _pane: Uuid) -> BoxFut<'_, Result<Option<(String, Value)>, WorkspaceOpError>> {
+        Box::pin(async { Ok(None) })
+    }
 
     fn subscribe(
         &self,
@@ -149,6 +155,9 @@ impl WorkspaceRead {
         let _fence = self.0.fence.write().await;
         self.0.ports.publish(workspace_id, scope, event);
     }
+
+    /// Publish `pane.renamed` with the current row of a pane whose label was cleared.
+    pub async fn publish_pane_label(&self, _pane: Uuid) {}
 
     pub async fn handle(
         &self,

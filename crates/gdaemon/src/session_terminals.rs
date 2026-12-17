@@ -26,9 +26,11 @@ use gobby_core::route_family::BoxFut;
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::ports::{TerminalBinding, recorded_cli_runs, terminate_untracked};
 use gobby_sessions::terminal_kill::ExpiryTerminal;
+use gobby_terminals::WorkspaceRead;
 use gobby_terminals::control::{ControlClient, ControlError, Inventory};
 use gobby_terminals::host::{HostOptions, open_control};
-use gobby_terminals::repository::{self, RepositoryError, State, Terminal, session_binding};
+use gobby_terminals::repository::session_binding::{self, BindOutcome};
+use gobby_terminals::repository::{self, RepositoryError, State, Terminal};
 use gobby_terminals::ws::TerminalHandle;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -367,6 +369,14 @@ impl SessionTerminals {
         self
     }
 
+    /// Announce the pane labels a rebind clears through `workspaces`.
+    pub fn announcing_labels(self, _workspaces: Arc<WorkspaceRead>) -> Self {
+        self
+    }
+
+    /// Broadcast the current row of `pane`, whose label a committed rebind cleared.
+    pub(crate) fn announce_label(&self, _pane: Uuid) {}
+
     /// Broadcast the `terminal_event` of a terminal whose row committed `state`. Without a
     /// current lease nothing is sent.
     pub(crate) fn announce(&self, terminal_id: Uuid, state: State) {
@@ -457,15 +467,19 @@ impl TerminalBinding for SessionTerminals {
                 return;
             }
             let previous = holder.map(|holder| holder.session_id);
-            // A cleared pane label goes unannounced: no native publisher of Python's
-            // `pane.renamed` broadcast exists yet, and activation waits on one.
-            let _outcome = self
+            let outcome = self
                 .pool
                 .transaction(None, async |tx| -> Result<_, RepositoryError> {
                     session_binding::bind_session(tx, terminal, session_id, project_id, previous)
                         .await
                 })
                 .await;
+            if let Ok(BindOutcome::Bound {
+                cleared_pane: Some(pane),
+            }) = outcome
+            {
+                self.announce_label(pane);
+            }
         })
     }
 }

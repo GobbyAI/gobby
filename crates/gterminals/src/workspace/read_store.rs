@@ -82,6 +82,11 @@ impl WorkspaceReadStore {
         })
     }
 
+    /// The workspace and current row of `pane`, projected as a snapshot projects it.
+    pub async fn pane(&self, _pane: Uuid) -> Result<Option<(String, Value)>, WorkspaceOpError> {
+        Ok(None)
+    }
+
     pub async fn list(&self, node: Option<&str>) -> Result<Value, WorkspaceOpError> {
         self.require_local_node(node, false).await?;
         self.list_rows(self.machine).await

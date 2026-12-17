@@ -10,12 +10,19 @@ use gobby_core::domain_error::DomainErrorClass;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::process_identity::process_birth_identity;
+use gobby_core::route_family::BoxFut;
 use gobby_daemon::session_terminals::SessionTerminals;
 use gobby_sessions::ports::TerminalBinding;
 use gobby_sessions::terminal_kill::ExpiryTerminal;
+use gobby_terminals::{
+    WorkspaceEventScope, WorkspaceOpError, WorkspaceRead, WorkspaceReadPorts,
+    WorkspaceReadSelection, WorkspaceReadSnapshot, WorkspaceReadStore,
+};
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Map, Value, json};
+use tokio::sync::{RwLock, mpsc};
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::fixture_database::migrated_database;
@@ -325,6 +332,8 @@ const REFUSED_BIND: Uuid = Uuid::from_u128(0x38692000_0000_4000_8000_00000000000
 const BYSTANDER: Uuid = Uuid::from_u128(0x38692000_0000_4000_8000_000000000005);
 const WORKSPACE: Uuid = Uuid::from_u128(0x38693000_0000_4000_8000_000000000001);
 const TAB: Uuid = Uuid::from_u128(0x38693000_0000_4000_8000_000000000002);
+/// The id `pane_sql` gives the pane with ref 0.
+const REBOUND_PANE: Uuid = Uuid::from_u128(0x38694000_0000_4000_8000_000000000000);
 
 /// The pane over `terminal`, labelled with the terminal's name.
 fn pane_sql(reference: u8, terminal: Uuid, label: &str) -> String {
@@ -346,13 +355,9 @@ fn labels(client: &mut postgres::Client) -> anyhow::Result<Vec<(String, Option<S
         .collect())
 }
 
-/// A bind that moves a terminal from the session it was last bound to clears that
-/// terminal's pane label in the bind's transaction, as Python's `bind_session` does
-/// (`storage/terminals.py:517-518`). A first bind, a rebind by the same session, a
-/// refused bind and another terminal's pane keep their labels.
-#[test]
-fn session_terminals_rebind_clears_the_pane_label() -> anyhow::Result<()> {
-    let (database, mut client) = database()?;
+/// One pane per terminal: a rebind from `PRIOR`, a first bind, a repeat bind, a refused
+/// bind, and a terminal no test binds.
+fn seed_labeled_panes(client: &mut postgres::Client) -> anyhow::Result<()> {
     let at = "2026-01-01 00:00:00+00";
     client.batch_execute(&format!(
         "{}{}{}{}{}{}{}
@@ -362,7 +367,8 @@ fn session_terminals_rebind_clears_the_pane_label() -> anyhow::Result<()> {
          INSERT INTO workspaces (id, machine_id, ref, name)
              VALUES ('{WORKSPACE}', '{MACHINE}', 0, 'pane-labels');
          INSERT INTO workspace_tabs (id, workspace_id, ref, project_id, position, layout)
-             VALUES ('{TAB}', '{WORKSPACE}', 0, '{HOME}', 0, '{{}}'::jsonb);
+             VALUES ('{TAB}', '{WORKSPACE}', 0, '{HOME}', 0,
+                     '{{\"kind\": \"pane\", \"pane_id\": \"{REBOUND_PANE}\"}}'::jsonb);
          {}{}{}{}{}",
         session_sql(SESSION, 1, "terminal", "active", &json!({})),
         session_sql(PRIOR, 2, "terminal", "expired", &json!({})),
@@ -377,6 +383,17 @@ fn session_terminals_rebind_clears_the_pane_label() -> anyhow::Result<()> {
         pane_sql(3, REFUSED_BIND, "refused"),
         pane_sql(4, BYSTANDER, "bystander"),
     ))?;
+    Ok(())
+}
+
+/// A bind that moves a terminal from the session it was last bound to clears that
+/// terminal's pane label in the bind's transaction, as Python's `bind_session` does
+/// (`storage/terminals.py:517-518`). A first bind, a rebind by the same session, a
+/// refused bind and another terminal's pane keep their labels.
+#[test]
+fn session_terminals_rebind_clears_the_pane_label() -> anyhow::Result<()> {
+    let (database, mut client) = database()?;
+    seed_labeled_panes(&mut client)?;
     let pool = pool(&database)?;
     let terminals = SessionTerminals::new(Arc::clone(&pool));
     let runtime = runtime()?;
@@ -407,6 +424,179 @@ fn session_terminals_rebind_clears_the_pane_label() -> anyhow::Result<()> {
     );
 
     drop(terminals);
+    drop(pool);
+    drop(client);
+    database.teardown()?;
+    Ok(())
+}
+
+/// A workspace event as a publisher hands it over: its workspace, its scope, and whether
+/// the read fence was held.
+type Published = (String, String, bool, Value);
+
+/// The production row read behind a fence the test can hold, with published events captured.
+struct LabelPorts {
+    store: WorkspaceReadStore,
+    fence: Arc<RwLock<()>>,
+    published: mpsc::UnboundedSender<Published>,
+}
+
+impl WorkspaceReadPorts for LabelPorts {
+    fn publish(&self, workspace: &str, scope: WorkspaceEventScope<'_>, event: Value) {
+        let fenced = self.fence.try_read().is_err();
+        self.published
+            .send((workspace.to_owned(), format!("{scope:?}"), fenced, event))
+            .expect("the test reads every event");
+    }
+
+    fn read(
+        &self,
+        _: WorkspaceReadSelection,
+        _: bool,
+    ) -> BoxFut<'_, Result<WorkspaceReadSnapshot, WorkspaceOpError>> {
+        panic!("a label announcement reads no snapshot")
+    }
+
+    fn pane(&self, pane: Uuid) -> BoxFut<'_, Result<Option<(String, Value)>, WorkspaceOpError>> {
+        Box::pin(self.store.pane(pane))
+    }
+}
+
+fn label_reader(
+    pool: &Arc<Pool>,
+) -> (
+    Arc<WorkspaceRead>,
+    Arc<RwLock<()>>,
+    mpsc::UnboundedReceiver<Published>,
+) {
+    let fence = Arc::new(RwLock::new(()));
+    let (published, events) = mpsc::unbounded_channel();
+    let ports = LabelPorts {
+        store: WorkspaceReadStore::new(Arc::clone(pool), MACHINE),
+        fence: Arc::clone(&fence),
+        published,
+    };
+    let reader = WorkspaceRead::with_fence(Arc::new(ports), Arc::clone(&fence));
+    (Arc::new(reader), fence, events)
+}
+
+/// The row a workspace snapshot carries for `terminal`'s pane.
+async fn snapshot_pane(pool: &Arc<Pool>, terminal: Uuid) -> Value {
+    WorkspaceReadStore::new(Arc::clone(pool), MACHINE)
+        .snapshot(WORKSPACE)
+        .await
+        .unwrap_or_else(|error| panic!("the workspace reads: {}", error.reason))
+        .panes
+        .into_iter()
+        .find(|pane| pane["terminal_id"] == terminal.to_string())
+        .expect("the terminal has a pane")
+}
+
+/// Only the rebind that clears a label is announced, once, with the row it committed. The
+/// binds return while the workspace fence is held, so registration never waits for it
+/// (`runner_broadcasting.py:148-163`, `workspace_ops.py:656-670`).
+#[test]
+fn session_terminals_rebind_announces_the_cleared_pane_label() -> anyhow::Result<()> {
+    let (database, mut client) = database()?;
+    seed_labeled_panes(&mut client)?;
+    let pool = pool(&database)?;
+    let (reader, fence, mut events) = label_reader(&pool);
+    let terminals = SessionTerminals::new(Arc::clone(&pool)).announcing_labels(reader);
+    let runtime = runtime()?;
+    runtime.block_on(async {
+        let held = fence.read().await;
+        for terminal in [FIRST_BIND, SAME_BIND, REFUSED_BIND, REBOUND] {
+            let terminal = terminal.to_string();
+            timeout(
+                Duration::from_secs(5),
+                terminals.bind_session(&terminal, SESSION, HOME),
+            )
+            .await
+            .expect("a bind does not wait for the workspace fence");
+        }
+        drop(held);
+
+        let Ok(Some((workspace, scope, fenced, mut event))) =
+            timeout(Duration::from_secs(5), events.recv()).await
+        else {
+            panic!("the rebind announces the label it cleared");
+        };
+        assert_eq!(workspace, WORKSPACE.to_string());
+        assert_eq!(scope, "Ambiguous", "the event names no project");
+        assert!(fenced, "the event is queued behind the workspace fence");
+        let timestamp = event["timestamp"].take();
+        chrono::DateTime::parse_from_rfc3339(timestamp.as_str().expect("a timestamp"))
+            .expect("an RFC 3339 timestamp");
+        let pane = snapshot_pane(&pool, REBOUND).await;
+        assert_eq!(pane["label"], Value::Null);
+        assert_eq!(
+            event,
+            json!({
+                "type": "workspace_event", "kind": "pane.renamed",
+                "workspace_id": WORKSPACE, "workspace": null, "tabs": [],
+                "panes": [pane], "project_id": null, "timestamp": null,
+            })
+        );
+
+        drop(fence.write().await);
+        assert!(
+            events.try_recv().is_err(),
+            "the other binds clear no label and announce nothing"
+        );
+    });
+
+    drop(terminals);
+    drop(pool);
+    drop(client);
+    database.teardown()?;
+    Ok(())
+}
+
+/// The row is read after the fence is taken, so a later label wins, and an id that names
+/// no pane is silent.
+#[test]
+fn session_terminals_label_announcement_reads_the_row_behind_the_fence() -> anyhow::Result<()> {
+    let (database, mut client) = database()?;
+    seed_labeled_panes(&mut client)?;
+    let pool = pool(&database)?;
+    let (reader, fence, mut events) = label_reader(&pool);
+    let runtime = runtime()?;
+    runtime.block_on(async {
+        let pane = snapshot_pane(&pool, REBOUND).await;
+        let id: Uuid = pane["id"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .expect("a pane id");
+        let held = fence.read().await;
+        let mut publish = Box::pin(reader.publish_pane_label(id));
+        assert!(
+            timeout(Duration::from_millis(200), &mut publish)
+                .await
+                .is_err(),
+            "the announcement waits for the workspace fence"
+        );
+        pool.get()
+            .await
+            .expect("a pooled connection")
+            .execute(
+                "UPDATE workspace_panes SET label = 'renamed since' WHERE id = $1",
+                &[&id],
+            )
+            .await
+            .expect("the pane is renamed");
+        drop(held);
+        publish.await;
+        let (_, _, _, event) = events.try_recv().expect("the pane is announced");
+        assert_eq!(event["panes"][0]["label"], "renamed since");
+        assert_eq!(event["panes"][0], snapshot_pane(&pool, REBOUND).await);
+
+        for absent in [Uuid::nil(), TAB] {
+            reader.publish_pane_label(absent).await;
+        }
+        assert!(events.try_recv().is_err(), "no pane, no event");
+    });
+
+    drop(reader);
     drop(pool);
     drop(client);
     database.teardown()?;
