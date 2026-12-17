@@ -20,6 +20,7 @@ pub mod eval_context;
 pub mod external_commands;
 #[allow(dead_code, reason = "the lifecycle assembly consumes these facts")]
 mod facts;
+pub use facts::read_status_paths;
 pub use facts::reads::{
     ClaimedTaskCarriers, CleanLedgerRelease, FactReads, ForeignPathOwner, FoundWorkAssistantRow,
     FoundWorkLinkedTask, OwnershipReadError, PathOwners, StopSessionRow, UnclaimedFoundWorkRow,
