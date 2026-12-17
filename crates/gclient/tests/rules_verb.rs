@@ -89,7 +89,7 @@ async fn list_matches_recorded_cli() {
 
 #[tokio::test]
 async fn show_matches_recorded_cli_and_prefers_the_working_project() {
-    let target = format!("/api/rules/cli-v5a-rule?project_id={PROJECT}");
+    let target = format!("/api/rules/cli-v5a-rule/detail?project_id={PROJECT}");
     replay(
         "cli_v5a_rules_show",
         Some((&target, 200, json!({"status": "success", "rule": rule()}))),
@@ -99,7 +99,7 @@ async fn show_matches_recorded_cli_and_prefers_the_working_project() {
 
 #[tokio::test]
 async fn show_unknown_matches_recorded_cli() {
-    let target = format!("/api/rules/cli-v5a-absent-rule?project_id={PROJECT}");
+    let target = format!("/api/rules/cli-v5a-absent-rule/detail?project_id={PROJECT}");
     replay(
         "cli_v5a_rules_show_unknown",
         Some((
