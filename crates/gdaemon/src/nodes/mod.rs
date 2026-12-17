@@ -13,6 +13,7 @@ pub mod machines_api;
 pub(crate) mod mid_spawn;
 pub mod prompt_delivery_failure;
 pub mod registry;
+pub mod remote_reconcile;
 pub mod report_inbox;
 pub mod reported_panes;
 #[cfg(unix)]
