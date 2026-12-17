@@ -467,6 +467,7 @@ async fn route_unsettled(
         return Ok((HookResponse::default(), None));
     }
     if !start {
+        let mut prepared = None;
         if let Some(response) = ports
             .sessions
             .prepare(
@@ -474,7 +475,7 @@ async fn route_unsettled(
                 scope,
                 project.cached_session.as_ref(),
                 deadline,
-                &mut None,
+                &mut prepared,
             )
             .await?
         {
@@ -483,7 +484,7 @@ async fn route_unsettled(
         let activated = flush_deferred_session_materialization(
             ports.deferred,
             event,
-            None,
+            prepared.as_ref(),
             deadline,
             ports.grok,
         )
@@ -495,9 +496,10 @@ async fn route_unsettled(
             return Ok((response, None));
         }
     }
+    let mut admitted = None;
     if let Some(response) = ports
         .sessions
-        .post_activation(event, scope, &mut None)
+        .post_activation(event, scope, &mut admitted)
         .await?
     {
         return Ok((response, None));
@@ -534,12 +536,23 @@ async fn route_unsettled(
     {
         ports.sessions.reconcile(event, scope).await?;
     }
+    // A start's row is settled by its handler, after the admission steps, so none vouches for it.
+    let binding = admitted.filter(|_| !start);
     let RuleEvaluation {
         response: rule,
         session_id,
         mut staged_effects,
         has_eager_changes,
-    } = evaluate_rules(ports, event, project.project, scope, deadline, admission).await?;
+    } = evaluate_rules(
+        ports,
+        event,
+        binding,
+        project.project,
+        scope,
+        deadline,
+        admission,
+    )
+    .await?;
     let receipt = match effect {
         RoutedEffect::Receipt(owner, id) => session_id.map(|session| ((owner, id), session)),
         _ => None,
@@ -698,6 +711,7 @@ struct RuleEvaluation {
 async fn evaluate_rules(
     ports: &DispatchPorts<'_>,
     event: &mut HookEvent,
+    session_binding: Option<SessionBinding>,
     project: PassProject,
     checkout_origin: EpochScope,
     deadline: Instant,
@@ -715,7 +729,7 @@ async fn evaluate_rules(
             event,
             supports_model_context: false,
             session_id,
-            session_binding: None,
+            session_binding,
             project,
             checkout_origin,
             tool_classes: &tool_classes,

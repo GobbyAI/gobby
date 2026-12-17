@@ -240,6 +240,8 @@ pub struct ClaimMerge {
     pub inherited_active_task_id: Option<String>,
     /// The admitted session row the merge rechecks under its locks.
     pub binding: Option<SessionBinding>,
+    /// Write nothing when the stored claims already match and there are no changes.
+    pub keep_matching: bool,
 }
 
 /// One persisted rule block. The telemetry record carries only the verdict metadata.
@@ -623,6 +625,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                 tdd_skill: self.lifecycle.tdd_skill(),
                 inherited_active_task_id: None,
                 binding: session_binding,
+                keep_matching: false,
             };
             self.store
                 .merge(id, &outcome.eager_changes, &claims)

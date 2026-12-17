@@ -1,5 +1,7 @@
 //! SessionStart's claim-cache repair over the settled row.
 
+use std::time::Instant;
+
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 
 use super::*;
@@ -56,6 +58,7 @@ fn ports<'a>(pool: &'a Pool, ledger: &'a Ledger) -> native::NativeSessionStartRe
         ledger,
         epoch_scope: EpochScope::Local,
         received_at: OffsetDateTime::UNIX_EPOCH,
+        deadline: Instant::now() + Duration::from_secs(60),
         claim_owner: startup_claim::ClaimOwner::New("trusted-delivery-owner"),
         active_task: None,
         tdd_skill: Some(TDD_SKILL),
@@ -210,6 +213,50 @@ fn session_start_keeps_its_response_when_the_reconcile_fails() -> anyhow::Result
         };
         assert_eq!(tried, (1, true), "one repair ran");
         assert!(renders_the_first_claim(&parts), "{parts:?}");
+        assert!(variables.get("claimed_tasks").is_none());
+        assert_eq!(variables["fixture"], 42);
+        Ok(())
+    })
+}
+
+// Another writer holds the claimed task row throughout, so no repair can finish. The response must
+// still leave before the delivery's deadline; with none of it left, the repair is skipped.
+#[test]
+fn session_start_keeps_its_response_when_the_reconcile_outlives_its_deadline() -> anyhow::Result<()>
+{
+    with_database(async |pool, row| {
+        let stored = json!({"_agent_context_injected": true, "fixture": 42});
+        seed(pool, row, &stored).await?;
+        let holder = pool.get().await?;
+        holder
+            .batch_execute(&format!(
+                "BEGIN; SELECT 1 FROM tasks WHERE id = '{TASK}' FOR UPDATE"
+            ))
+            .await?;
+        let dir = tempfile::tempdir()?;
+        let ledger = Ledger::new(dir.path().join("inbox"));
+        let event = event(HookEventType::SessionStart);
+        let settled = settled(row);
+        let mut seen = Vec::new();
+        for (label, budget, limit) in [("waiting", 4, 4), ("expired", 0, 2)] {
+            let now = Instant::now();
+            let ports = native::NativeSessionStartResponse {
+                deadline: now + Duration::from_secs(budget),
+                ..ports(pool, &ledger)
+            };
+            let context = ports.context(&event, &settled, &StartMode::Resume, false);
+            let limit = now + Duration::from_secs(limit);
+            let rendered = match tokio::time::timeout_at(limit.into(), context).await {
+                Ok(Ok(context)) => Some(renders_the_first_claim(&context.parts)),
+                Ok(Err(error)) => anyhow::bail!("the response was lost: {error:?}"),
+                Err(_) => None,
+            };
+            seen.push((label, rendered));
+        }
+        holder.batch_execute("ROLLBACK").await?;
+        drop(holder);
+        assert_eq!(seen, [("waiting", Some(true)), ("expired", Some(true))]);
+        let variables = read_stored(pool, row).await?;
         assert!(variables.get("claimed_tasks").is_none());
         assert_eq!(variables["fixture"], 42);
         Ok(())

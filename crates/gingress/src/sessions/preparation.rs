@@ -438,7 +438,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
         scope: EpochScope,
         cached_session: Option<&'a CachedProjectSession>,
         _deadline: Instant,
-        _admitted: &'a mut Option<SessionBinding>,
+        admitted: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async move {
             let explicit = self
@@ -448,6 +448,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                 return Ok(None);
             }
             if let Some((binding, expected_run_id)) = explicit {
+                *admitted = binding.session_binding();
                 return self
                     .prepare_bound(event, scope, &binding, expected_run_id.as_deref())
                     .await;
@@ -479,6 +480,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                     .metadata
                     .insert("_session_just_materialized".into(), Value::Bool(true));
             }
+            *admitted = binding.session_binding();
             self.prepare_bound(event, scope, &binding, expected_run_id.as_deref())
                 .await
         })
@@ -488,7 +490,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
-        _admitted: &'a mut Option<SessionBinding>,
+        admitted: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async move {
             use PreparationEffect::*;
@@ -507,6 +509,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                 .await?
                 .map(|(binding, _)| binding);
             let session = binding.as_ref();
+            *admitted = session.and_then(BoundSession::session_binding);
             if matches!(scope, EpochScope::Local)
                 && event.event_type == HookEventType::SessionEnd
                 && let Some(session) = session

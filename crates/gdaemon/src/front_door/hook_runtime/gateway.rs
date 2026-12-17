@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 use super::helper_queries::HookRuleHelperQueries;
 use super::policy::{PendingToolContexts, SessionActivation, reconcile_ahead};
+use crate::front_door::hook_execution::row_binding;
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_rule_queries::HookRuleSessionQueries;
 use crate::mcp::authority::AuthorizedScope;
@@ -165,7 +166,7 @@ impl GatewayPolicy {
                 event: &mut event,
                 supports_model_context: false,
                 session_id: Some(session_id),
-                session_binding: None,
+                session_binding: row.as_ref().map(row_binding),
                 project: pass_project,
                 checkout_origin: EpochScope::Local,
                 tool_classes: &self.tool_classes,

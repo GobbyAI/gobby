@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use gobby_core::{
     admission::py_strip,
     hook_ledger::{EpochScope, Ledger},
@@ -13,7 +15,13 @@ use gobby_tasks::{
     detail::load_task,
     query::{ListFilters, list_tasks_snapshot},
 };
-use gobby_workflows::event::{HookEvent, HookResponse, SessionSource};
+use gobby_workflows::{
+    engine::{
+        driver::SessionBinding,
+        native_driver::{ClaimMerge, DriverStore, HubDriverStore},
+    },
+    event::{HookEvent, HookResponse, SessionSource},
+};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use tokio_postgres::Client;
@@ -46,6 +54,8 @@ pub struct NativeSessionStartResponse<'a> {
     pub ledger: &'a Ledger,
     pub epoch_scope: EpochScope,
     pub received_at: OffsetDateTime,
+    /// The delivery's deadline.
+    pub deadline: Instant,
     pub claim_owner: ClaimOwner<'a>,
     pub active_task: Option<Uuid>,
     /// The configured TDD skill name, which a claim-cache repair needs for the skill keys.
@@ -263,6 +273,7 @@ impl NativeSessionStartResponse<'_> {
             .collect()
         };
         drop(client);
+        log_effect("reconcile claim cache", self.reconcile_claims(row).await);
         let tasks: Vec<_> = tasks
             .iter()
             .filter_map(|task| {
@@ -284,6 +295,27 @@ impl NativeSessionStartResponse<'_> {
             .into_iter()
             .collect();
         Ok((None, parts))
+    }
+
+    /// Repair the stored claim cache from the tasks the settled row owns in its own project.
+    /// A cache that already matches is not written.
+    async fn reconcile_claims(&self, row: &StartRow) -> Result<(), HandlerError> {
+        let claims = ClaimMerge {
+            reconcile: true,
+            tdd_skill: self.tdd_skill.map(str::to_owned),
+            binding: Some(SessionBinding {
+                session_id: row.id,
+                machine_id: row.machine_id,
+                project_id: row.project_id,
+                source: row.source.as_str().to_owned(),
+                external_id: row.external_id.clone(),
+            }),
+            ..ClaimMerge::default()
+        };
+        HubDriverStore::new(self.pool)
+            .merge(row.id, &Map::new(), &claims)
+            .await
+            .map_err(|error| unavailable("reconcile SessionStart claims", &error))
     }
 }
 

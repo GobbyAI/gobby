@@ -1000,6 +1000,7 @@ fn native_adapter_uses_the_settled_row_and_persists_owned_context() -> anyhow::R
             received_at: clock,
             claim_owner: ClaimOwner::New("trusted-delivery-owner"),
             active_task: Some(TASK),
+            deadline: std::time::Instant::now() + Duration::from_secs(60),
             tdd_skill: None,
             observers: None,
         };
@@ -1085,6 +1086,7 @@ fn precreated_active_task_is_returned_without_rendering_or_writing_context() -> 
             received_at: OffsetDateTime::UNIX_EPOCH,
             claim_owner: ClaimOwner::Unproven,
             active_task: Some(TASK),
+            deadline: std::time::Instant::now() + Duration::from_secs(60),
             tdd_skill: None,
             observers: None,
         };
@@ -1161,6 +1163,7 @@ fn native_adapter_renders_owned_claims_and_repairs_cache() -> anyhow::Result<()>
             received_at: OffsetDateTime::UNIX_EPOCH,
             claim_owner: ClaimOwner::New("trusted-delivery-owner"),
             active_task: None,
+            deadline: std::time::Instant::now() + Duration::from_secs(60),
             tdd_skill: None,
             observers: None,
         };

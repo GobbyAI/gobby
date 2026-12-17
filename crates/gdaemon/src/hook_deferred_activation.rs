@@ -262,7 +262,7 @@ impl DeferredMaterialization for HubDeferredMaterialization {
     fn activate<'a>(
         &'a self,
         event: &'a mut HookEvent,
-        _binding: Option<&'a SessionBinding>,
+        binding: Option<&'a SessionBinding>,
         deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
         Box::pin(async move {
@@ -305,7 +305,8 @@ impl DeferredMaterialization for HubDeferredMaterialization {
                     event: &mut start,
                     supports_model_context: false,
                     session_id: Some(session.id),
-                    session_binding: None,
+                    // The delivery's own proof, never one rebuilt from the row read above.
+                    session_binding: binding.cloned(),
                     project: PassProject::Project(session.project_id),
                     checkout_origin: origin,
                     tool_classes: &tool_classes,

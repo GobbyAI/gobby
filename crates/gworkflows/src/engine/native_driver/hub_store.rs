@@ -54,14 +54,31 @@ impl<'p> HubDriverStore<'p> {
     }
 
     /// task_claim_projection.py:29-113: rewrite the claim keys from the task rows the session
-    /// owns. The rows are locked before `mutate_in` takes the variable lock and never while it
-    /// is held, so a claim stored in between ends the transaction and retries with its row.
+    /// owns in its own project. The locks go in one order: task rows, the session's variable
+    /// lock, then the session row, which must still be the admitted `binding`. Task rows are
+    /// never locked while the variable lock is held, so a claim stored in between ends the
+    /// transaction and retries with its row.
+    ///
+    /// Writers that lock the session row first can deadlock with this one. PostgreSQL has rolled
+    /// the loser back, so one lost deadlock per merge runs the whole transaction again, with the
+    /// same binding and inside the caller's deadline.
     async fn merge_claims(
         &self,
         session_id: Uuid,
         changes: &Map<String, Value>,
         claims: &ClaimMerge,
     ) -> Result<(), DriverError> {
+        let Some(binding) = claims
+            .binding
+            .as_ref()
+            .filter(|binding| binding.session_id == session_id)
+        else {
+            return Err(DriverError::SessionBindingRefused);
+        };
+        let session = session_id.to_string();
+        let machine = binding.machine_id.to_string();
+        let project = binding.project_id.to_string();
+        let mut deadlocked = false;
         let mut keys: Vec<&str> = changes.keys().map(String::as_str).collect();
         keys.extend(["claimed_tasks", "task_claimed", "task_has_commits"]);
         keys.extend(SKILL_KEYS);
@@ -70,11 +87,11 @@ impl<'p> HubDriverStore<'p> {
         task_ids.extend(claims.observed_claim_task_id.clone());
         loop {
             let locked: Vec<&String> = task_ids.iter().collect();
-            let uncovered = self
+            let attempt = self
                 .pool
-                .transaction(None, async |txn| -> Result<_, SessionVariableError> {
+                .transaction(None, async |txn| -> Result<_, MergeFailure> {
                     let rows = txn
-                        .query(LOCK_CLAIMS, &[&locked, &session_id.to_string()])
+                        .query(LOCK_CLAIMS, &[&locked, &session, &project])
                         .await?;
                     let mut covered = task_ids.clone();
                     let mut owned = Map::new();
@@ -101,10 +118,30 @@ impl<'p> HubDriverStore<'p> {
                             owned.insert(id, Value::String(label));
                         }
                     }
-                    mutate_in(txn, session_id, &keys, false, |variables| {
+                    txn.acquire_lock(&SessionVariableMutation { session_id })
+                        .await?;
+                    let admitted = txn
+                        .query_opt(
+                            LOCK_SESSION,
+                            &[
+                                &session,
+                                &machine,
+                                &project,
+                                &binding.source,
+                                &binding.external_id,
+                            ],
+                        )
+                        .await?;
+                    if admitted.is_none() {
+                        return Err(MergeFailure::Refused);
+                    }
+                    let uncovered = mutate_in(txn, session_id, &keys, false, |variables| {
                         let current = claim_ids(variables);
                         if !current.is_subset(&covered) {
                             return (Some(current), false);
+                        }
+                        if changes.is_empty() && cache_matches(variables, &owned) {
+                            return (None, false);
                         }
                         // :77-83: with no claim state, a predecessor's selection that is still
                         // owned replaces the stored one.
@@ -133,13 +170,18 @@ impl<'p> HubDriverStore<'p> {
                         variables.extend(refreshed);
                         (None, true)
                     })
-                    .await
+                    .await?;
+                    Ok(uncovered)
                 })
-                .await
-                .map_err(merge_error)?;
-            match uncovered {
-                Some(current) => task_ids.extend(current),
-                None => return Ok(()),
+                .await;
+            match attempt {
+                Ok(Some(current)) => task_ids.extend(current),
+                Ok(None) => return Ok(()),
+                Err(MergeFailure::Refused) => return Err(DriverError::SessionBindingRefused),
+                Err(MergeFailure::Store(error)) if !deadlocked && lost_deadlock(&error) => {
+                    deadlocked = true;
+                }
+                Err(MergeFailure::Store(error)) => return Err(merge_error(error)),
             }
         }
     }
@@ -249,6 +291,47 @@ pub(super) fn statement_error(sqlstate: Option<&str>) -> DriverError {
     }
 }
 
+/// A claim merge that rolled back.
+enum MergeFailure {
+    /// The stored session row is not the admitted binding's.
+    Refused,
+    Store(SessionVariableError),
+}
+
+impl From<SessionVariableError> for MergeFailure {
+    fn from(error: SessionVariableError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<TransactionError> for MergeFailure {
+    fn from(error: TransactionError) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+/// SQLSTATE 40P01 from a statement or a refused COMMIT: PostgreSQL rolled the transaction back.
+/// An unobserved COMMIT is another variant, so it never counts.
+fn lost_deadlock(error: &SessionVariableError) -> bool {
+    matches!(
+        error,
+        SessionVariableError::Transaction(TransactionError::Server(error))
+            if error.code().is_some_and(|code| code.code() == "40P01")
+    )
+}
+
+/// Whether the stored claim cache already names exactly the `owned` claims, so a reconcile
+/// with no changes of its own writes nothing. An absent or null cache names none.
+fn cache_matches(variables: &Map<String, Value>, owned: &Map<String, Value>) -> bool {
+    let claimed = match variables.get("claimed_tasks") {
+        None | Some(Value::Null) => owned.is_empty(),
+        Some(Value::Object(claimed)) => claimed == owned,
+        Some(_) => false,
+    };
+    let flag = variables.get("task_claimed") == Some(&Value::Bool(true));
+    claimed && flag != owned.is_empty()
+}
+
 fn merge_error(error: SessionVariableError) -> DriverError {
     match error {
         SessionVariableError::Transaction(TransactionError::Server(error)) => {
@@ -271,12 +354,18 @@ const SKILL_KEYS: [&str; 4] = [
     "claimed_task_is_source_work",
 ];
 /// task_claim_projection.py:53-55. `tasks.id` sorts by uuid; a bare `id` would name the text
-/// output column. The skill columns feed the refresh (:96) from the locked rows.
+/// output column. The skill columns feed the refresh (:96) from the locked rows. A task of a
+/// project other than the session's is locked but never owned (stricter than Python).
 const LOCK_CLAIMS: &str = "SELECT id::text, seq_num, \
-     claimed_by_session_id IS NOT DISTINCT FROM $2::text::uuid AND closed_at IS NULL, \
+     claimed_by_session_id IS NOT DISTINCT FROM $2::text::uuid AND closed_at IS NULL \
+     AND project_id = $3::text::uuid, \
      labels, additional_skills, validation_criteria, category \
      FROM tasks WHERE id = ANY($1::text[]::uuid[]) OR claimed_by_session_id = $2::text::uuid \
      ORDER BY tasks.id FOR UPDATE";
+/// The session row, only while it is still the one the delivery was admitted for.
+const LOCK_SESSION: &str = "SELECT 1 FROM sessions WHERE id = $1::text::uuid \
+     AND machine_id = $2::text::uuid AND project_id = $3::text::uuid AND source = $4 \
+     AND external_id = $5 FOR SHARE";
 const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, event_type, rule_id, \
      result, tool_name, condition, reason) \
      VALUES ($1::text::uuid, $2, 'rule_eval', $3, 'block', $4, $5, $6)";

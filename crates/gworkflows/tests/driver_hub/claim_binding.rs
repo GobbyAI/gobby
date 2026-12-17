@@ -351,7 +351,10 @@ fn isolated_matching_claim_cache_is_not_written() {
                 .get(0)
         };
         let before = version().await;
-        let claims = reconcile(Some(step_binding(SESSION)));
+        let claims = ClaimMerge {
+            keep_matching: true,
+            ..reconcile(Some(step_binding(SESSION)))
+        };
         HubDriverStore::new(&fixture.subject)
             .merge(SESSION, &Map::new(), &claims)
             .await
@@ -361,6 +364,75 @@ fn isolated_matching_claim_cache_is_not_written() {
         return;
     };
     assert_eq!((after, kept), (before, stored));
+}
+
+// Both caches match the owned claims, so only the keys derived from them are stale. The commit flag
+// is cleared only when nothing is owned.
+#[test]
+fn isolated_generic_reconcile_refreshes_a_matching_cache() {
+    let stale = |claimed: Value, task_claimed: bool| {
+        json!({
+            "claimed_tasks": claimed,
+            "task_claimed": task_claimed,
+            "active_task_id": CLOSED.to_string(),
+            "task_has_commits": true,
+            "claimed_task_extra_skills": ["fixture-stale"],
+            "claimed_task_requires_tdd": true,
+        })
+    };
+    let owning = stale(json!({OWNED.to_string(): "#401"}), true);
+    let Some(seen) = with_fixture(owning, async |fixture| {
+        let store = HubDriverStore::new(&fixture.subject);
+        let claims = reconcile(Some(step_binding(SESSION)));
+        let merged = store.merge(SESSION, &Map::new(), &claims).await;
+        let owning = (merged, variables(&fixture.reads).await);
+        let client = fixture.reads.get().await.expect("fixture client");
+        client
+            .batch_execute(&format!(
+                "UPDATE tasks SET claimed_by_session_id = NULL WHERE id = '{OWNED}'; \
+                 UPDATE session_variables SET variables = '{}' WHERE session_id = '{SESSION}'",
+                stale(json!({}), false)
+            ))
+            .await
+            .expect("leave the session without a claim");
+        let merged = store.merge(SESSION, &Map::new(), &claims).await;
+        [owning, (merged, variables(&fixture.reads).await)]
+    }) else {
+        return;
+    };
+    let view = seen.map(|(merged, after)| {
+        (
+            merged,
+            json!({
+                "claimed": after["claimed_tasks"],
+                "task_claimed": after["task_claimed"],
+                "active": after["active_task_id"],
+                "commits": after["task_has_commits"],
+                "skills": after["claimed_task_extra_skills"],
+                "tdd": after["claimed_task_requires_tdd"],
+            }),
+        )
+    });
+    let refreshed = |claimed: Value, owns: bool| {
+        (
+            Ok(()),
+            json!({
+                "claimed": claimed,
+                "task_claimed": owns,
+                "active": null,
+                "commits": owns,
+                "skills": [],
+                "tdd": false,
+            }),
+        )
+    };
+    assert_eq!(
+        view,
+        [
+            refreshed(json!({OWNED.to_string(): "#401"}), true),
+            refreshed(json!({}), false),
+        ]
+    );
 }
 
 /// Poll `subject` while `other` runs to its end, keeping the subject's result if it finishes.
