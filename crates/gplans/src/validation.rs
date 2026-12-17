@@ -3,10 +3,10 @@ use std::{collections::BTreeMap, path::Path, sync::LazyLock};
 use regex::Regex;
 
 use crate::document::{
-    PlanDecodingError, PlanIdentityError, PlanKind, PlanManifestError, PlanManifestInvariantError,
-    PlanOutlineError, PlanSectionDetailError, PlanSectionKind, collect_draft_manifest,
-    collect_section_details, collect_section_outline, compute_fence_mask, decode_plan,
-    resolve_plan_identity, validate_manifest_invariants,
+    PlanArtifactKind, PlanDecodingError, PlanIdentityError, PlanKind, PlanManifestError,
+    PlanManifestInvariantError, PlanOutlineError, PlanSectionDetailError, PlanSectionKind,
+    collect_draft_manifest, collect_section_details, collect_section_outline, compute_fence_mask,
+    decode_plan, resolve_plan_identity, validate_manifest_invariants,
 };
 
 static CATEGORY_ANNOTATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -46,6 +46,7 @@ pub enum PlanStructureError<'a> {
     InvalidTestArtifact {
         line: usize,
         item_id: &'a str,
+        /// Untrusted plan text. Escape it when rendering diagnostics.
         reference: String,
     },
 }
@@ -108,11 +109,42 @@ pub fn validate_implementation_structure<'a>(
     if phases.is_empty() {
         return Err(vec![Error::NoPhases]);
     }
+
+    // Section details only supply acceptance items for accepted deliverables.
+    for item in details
+        .sections
+        .into_iter()
+        .flat_map(|section| section.acceptance_items)
+    {
+        if item.artifact_kind == PlanArtifactKind::Test
+            && !is_qualified_test_reference(&item.artifact_ref)
+        {
+            return Err(vec![Error::InvalidTestArtifact {
+                line: item.source_line,
+                item_id: item.item_id,
+                reference: item.artifact_ref,
+            }]);
+        }
+    }
     Ok(PlanStructure {
         plan_id,
         phases,
         deliverable_count,
     })
+}
+
+fn is_qualified_test_reference(reference: &str) -> bool {
+    let Some((path, symbol)) = reference.split_once("::") else {
+        return false;
+    };
+    let symbol = symbol.trim_matches(is_contract_whitespace);
+    let symbol = match symbol.as_bytes() {
+        [first @ (b'\'' | b'"'), .., last] if first == last => {
+            symbol[1..symbol.len() - 1].trim_matches(is_contract_whitespace)
+        }
+        _ => symbol,
+    };
+    !path.trim_matches(is_contract_whitespace).is_empty() && !symbol.is_empty()
 }
 
 fn phase_number(section_id: &str) -> Option<&str> {
@@ -128,8 +160,12 @@ fn clean_phase_title(title: &str) -> String {
     let title = CATEGORY_ANNOTATION.replace_all(title, "");
     let title = DEPENDENCY_ANNOTATION.replace_all(&title, "");
     title
-        .split(|character: char| character.is_whitespace() || matches!(character, '\x1c'..='\x1f'))
+        .split(is_contract_whitespace)
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn is_contract_whitespace(character: char) -> bool {
+    character.is_whitespace() || matches!(character, '\x1c'..='\x1f')
 }
