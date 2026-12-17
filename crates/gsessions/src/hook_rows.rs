@@ -4,6 +4,7 @@ mod compact_recovery;
 mod launch_binding;
 mod preparation_reads;
 mod registration;
+pub mod resume;
 mod transcript;
 
 pub use compact_recovery::CompactRecovery;
