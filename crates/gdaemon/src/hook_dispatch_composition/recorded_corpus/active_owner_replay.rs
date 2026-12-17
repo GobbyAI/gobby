@@ -3,6 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_ingress::adapters::codex::CodexAdapter;
+use gobby_ingress::sessions::startup_deferral::{
+    record_deferred_startup, session_start_should_defer,
+};
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_workflows::engine::{
@@ -23,6 +26,7 @@ use crate::{
     },
     hook_dispatch_composition::DormantHookOwners,
     hook_preparation_composition::test_processor,
+    hook_startup_registration::HookStartupRegistration,
     nodes::hooks::codex_observations::SessionCodexObservations,
 };
 
@@ -35,6 +39,8 @@ macro_rules! corpus_file {
         ))
     };
 }
+
+mod target_witnesses;
 
 const RETIRED: [&str; 2] = ["codex-pre-model-request", "codex-post-model-request"];
 
@@ -97,6 +103,25 @@ fn dormant_dispatch_replays_all_active_pipeline_cases() -> Result<()> {
 
 #[test]
 fn replay_accounts_for_consumed_fixture_startup_mark() -> Result<()> {
+    let details = replay_first_prompt(true)?;
+    assert!(
+        details.contains("native mark indices=[], fixture mark indices=[0]"),
+        "{details}"
+    );
+    Ok(())
+}
+
+#[test]
+fn replay_accounts_for_consumed_native_startup_mark() -> Result<()> {
+    let details = replay_first_prompt(false)?;
+    assert!(
+        details.contains("native mark indices=[0], fixture mark indices=[]"),
+        "{details}"
+    );
+    Ok(())
+}
+
+fn replay_first_prompt(seed_fixture_startup_mark: bool) -> Result<String> {
     let manifest: Value = serde_json::from_str(corpus_file!("manifest.json"))?;
     let corpus: Value = serde_json::from_str(corpus_file!("cases/edge.json"))?;
     let case = corpus["cases"]
@@ -105,16 +130,16 @@ fn replay_accounts_for_consumed_fixture_startup_mark() -> Result<()> {
         .iter()
         .find(|case| case["id"] == "claude-first-prompt-activates-deferred-session")
         .context("recorded first prompt case")?;
-    let (_, _, details) = replay(case, &manifest, true)?;
+    let (_, _, details) = replay(case, &manifest, seed_fixture_startup_mark)?;
     assert!(
         !details.contains("first stop for full proof: native session binding missing"),
-        "the target consumed the fixture mark and bound the session: {details}"
+        "the target consumed the startup mark and bound the session: {details}"
     );
     assert!(
         details.contains("1 deferred setup"),
         "account for the deferred setup separately from bound deliveries: {details}"
     );
-    Ok(())
+    Ok(details)
 }
 
 #[derive(Clone, Copy)]
@@ -202,6 +227,7 @@ fn replay(
                     },
                 )),
                 pulse: ActivityPulse::default(),
+                seed_fixture_startup_mark,
             };
             let ports = Arc::new(UnboundRulePorts);
             let lifecycle = NativeLifecycle::new(
@@ -630,6 +656,7 @@ fn replay_requires_matching_startup_mark_consumption() {
 struct ReplayOwners {
     bindings: Arc<ComposedObserverReads>,
     pulse: ActivityPulse,
+    seed_fixture_startup_mark: bool,
 }
 
 async fn deliver(
@@ -721,6 +748,45 @@ async fn deliver(
     };
 
     let event_type = event.event_type;
+    let compaction_root = checkout.to_path_buf();
+    let compaction_roots = TranscriptRoots {
+        transcript_roots: std::slice::from_ref(&compaction_root),
+        archive_dir: checkout,
+    };
+    let compaction_session = if event_type == HookEventType::PreCompact {
+        let id = platform_id.context("PreCompact fixture has no bound native session")?;
+        let transcript = checkout.join("pre-compact.jsonl");
+        let path = transcript.to_str().context("temporary transcript path")?;
+        fs::write(
+            &transcript,
+            b"{\"subtype\":\"compact_boundary\",\"uuid\":\"baseline\",\"timestamp\":\"1970-01-01T00:00:00Z\"}\n",
+        )?;
+        event.data.insert("transcript_path".into(), json!(path));
+        Some(
+            composition
+                .rows
+                .update(
+                    id,
+                    HookSessionPatch {
+                        transcript_path: Some(Some(path)),
+                        ..HookSessionPatch::default()
+                    },
+                )
+                .await?
+                .context("bound PreCompact fixture session disappeared")?,
+        )
+    } else {
+        None
+    };
+    let compaction_reader = compaction_session
+        .as_ref()
+        .map(|row| SessionTranscriptReader::new(row, HUB, &compaction_roots));
+    let replay_composition = HookDispatchComposition {
+        transcript: compaction_reader
+            .as_ref()
+            .map_or(composition.transcript, |reader| reader),
+        ..*composition
+    };
     let session = platform_id.map(|id| id.to_string());
     let previous_pulse = session.as_deref().and_then(|id| owners.pulse.last(id));
     let processor = test_processor(
@@ -728,7 +794,7 @@ async fn deliver(
         HUB,
         platform_id.into_iter().collect(),
     );
-    let response = composition
+    let response = replay_composition
         .dispatch_with_owners(
             manager,
             AdmittedDelivery {
@@ -752,7 +818,35 @@ async fn deliver(
         )
         .await;
     let activity_pulse = session.as_deref().and_then(|id| owners.pulse.last(id)) != previous_pulse;
-    let after = delivery_state(composition, source, external).await?;
+    let mut after = delivery_state(composition, source, external).await?;
+    let reported_source = event.data.get("source").and_then(Value::as_str);
+    // Bind the dormant writer only after the admitted startup succeeded without a row.
+    if !owners.seed_fixture_startup_mark
+        && event_type == HookEventType::SessionStart
+        && after.session.is_none()
+        && response
+            .as_ref()
+            .is_ok_and(|reply| reply.decision == HookDecision::Allow)
+        && session_start_should_defer(
+            &event,
+            EpochScope::Local,
+            before.session.is_some(),
+            reported_source,
+            reported_source,
+        )
+        .await
+    {
+        let writer = HookStartupRegistration::new(composition.pool, composition.rows);
+        record_deferred_startup(
+            &writer,
+            &event,
+            EpochScope::Local,
+            &HUB.to_string(),
+            reported_source,
+        )
+        .await;
+        after = delivery_state(composition, source, external).await?;
+    }
     let session_bound = event
         .metadata
         .get("_platform_session_id")
