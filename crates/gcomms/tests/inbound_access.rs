@@ -151,6 +151,35 @@ fn allow_lists_hold_text_and_whole_numbers() {
     assert_eq!(compare("allowed", port), (11, vec![]));
 }
 
+/// Python reads these IDs. The port cannot: beyond 64 bits a JSON number becomes a float.
+#[test]
+fn numbers_beyond_64_bits_name_nobody() {
+    for id in ["18446744073709551616", "-9223372036854775809"] {
+        let case: Value = serde_json::from_str(&format!(
+            r#"{{
+                "config": {{"groups": {{"*": {{}}}}, "allow_from": ["*", 7, {id}]}},
+                "metadata": {{"is_group": true, "external_user_id": {id}, "chat_id": {id}}},
+                "sender": "7"
+            }}"#
+        ))
+        .expect("JSON");
+        assert_eq!(
+            json!(allowed_senders(&object(&case["config"]))),
+            json!(["*", "7"])
+        );
+        let refused = json!({
+            "sender_id": null,
+            "conversation_id": null,
+            "is_group": true,
+            "group_config": {},
+            "authorized": false,
+            "should_respond": false,
+            "reason": "sender_not_allowlisted",
+        });
+        assert_eq!(decision(&case), refused);
+    }
+}
+
 #[test]
 fn only_a_bare_start_command_enrolls() {
     let port = |case: &Value| json!(is_deliberate_start(case["text"].as_str().expect("text")));
