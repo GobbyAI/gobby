@@ -184,6 +184,9 @@ fn production_families_with_broker(
         Arc::clone(&deps.pool),
         deps.services,
     ));
+    if let Some(ops) = deps.services.get::<gobby_terminals::WorkspaceOps>() {
+        families.push(Box::new(gobby_terminals::WorkspaceMcp::new(Some(ops))));
+    }
     families
 }
 

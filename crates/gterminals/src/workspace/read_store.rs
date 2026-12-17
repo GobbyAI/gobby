@@ -1,0 +1,178 @@
+use std::sync::Arc;
+
+use gobby_core::postgres_pool::Pool;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::model::{Error, Node, Workspace, python_repr};
+use super::read_ws::WorkspaceReadSelection;
+use super::ws::WorkspaceOpError;
+use super::{read_selection, repository, snapshot};
+
+/// Local workspace row access shared by the WebSocket and MCP readers.
+pub struct WorkspaceReadStore {
+    pool: Arc<Pool>,
+    machine: Uuid,
+}
+
+/// A workspace and its ordered children from the same database read.
+pub struct WorkspaceRows {
+    pub workspace: Value,
+    pub tabs: Vec<Value>,
+    pub panes: Vec<Value>,
+}
+
+impl WorkspaceReadStore {
+    pub fn new(pool: Arc<Pool>, machine: Uuid) -> Self {
+        Self { pool, machine }
+    }
+
+    pub async fn resolve(
+        &self,
+        selection: &WorkspaceReadSelection,
+        confined: bool,
+    ) -> Result<Uuid, WorkspaceOpError> {
+        self.require_local_node(selection.node.as_deref(), confined)
+            .await?;
+        if let Some(reference) = &selection.workspace {
+            let target = if confined {
+                repository::resolve_local(&self.pool, self.machine, reference).await
+            } else {
+                repository::resolve(&self.pool, self.machine, reference).await
+            };
+            let workspace = target
+                .and_then(|target| target.require_local(self.machine))
+                .and_then(|target| target.into_workspace(reference))
+                .map_err(operation_error)?;
+            return Ok(workspace.id);
+        }
+        let project = selection
+            .project_id
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| operation_error(Error::NotFound("Workspace not found".into())))?;
+        read_selection::existing_default(&self.pool, self.machine, project)
+            .await
+            .map_err(operation_error)?
+            .ok_or_else(|| operation_error(Error::NotFound("Workspace not found".into())))
+    }
+
+    pub async fn snapshot(&self, workspace: Uuid) -> Result<WorkspaceRows, WorkspaceOpError> {
+        let rows = snapshot::read(&self.pool, self.machine, workspace)
+            .await
+            .map_err(operation_error)?;
+        let encode = |error| operation_error(Error::Encoding(error));
+        let mut workspace = serde_json::to_value(rows.workspace).map_err(encode)?;
+        workspace["node_ref"] = json!(rows.node_ref);
+        Ok(WorkspaceRows {
+            workspace,
+            tabs: rows
+                .tabs
+                .into_iter()
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()
+                .map_err(encode)?,
+            panes: rows
+                .panes
+                .into_iter()
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()
+                .map_err(encode)?,
+        })
+    }
+
+    pub async fn list(&self, node: Option<&str>) -> Result<Value, WorkspaceOpError> {
+        self.require_local_node(node, false).await?;
+        self.list_rows(self.machine).await
+    }
+
+    pub async fn list_inventory(&self, node: Option<&str>) -> Result<Value, WorkspaceOpError> {
+        let node = self.resolve_node(node, false).await?;
+        let rows = self.list_rows(node.id).await?;
+        Ok(json!({"node_ref": node.reference, "workspaces": rows}))
+    }
+
+    async fn list_rows(&self, machine: Uuid) -> Result<Value, WorkspaceOpError> {
+        self.pool
+            .transaction(None, async |tx| {
+                let rows = tx
+                    .query(
+                        "SELECT to_jsonb(w)::text FROM workspaces w WHERE machine_id = $1 ORDER BY ref",
+                        &[&machine],
+                    )
+                    .await?;
+                let workspaces = rows
+                    .into_iter()
+                    .map(|row| serde_json::from_str::<Workspace>(row.get(0)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                serde_json::to_value(workspaces).map_err(Error::from)
+            })
+            .await
+            .map_err(operation_error)
+    }
+
+    async fn require_local_node(
+        &self,
+        node: Option<&str>,
+        confined: bool,
+    ) -> Result<(), WorkspaceOpError> {
+        let node = self.resolve_node(node, confined).await?;
+        if node.id == self.machine {
+            return Ok(());
+        }
+        let name = node
+            .reference
+            .map_or_else(|| node.id.to_string(), |r| r.to_string());
+        let hostname = node
+            .hostname
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unnamed");
+        Err(operation_error(Error::InvalidOp(
+            format!("Workspace ops on node {name} ({hostname}) run on that node").into(),
+        )))
+    }
+
+    async fn resolve_node(
+        &self,
+        node: Option<&str>,
+        confined: bool,
+    ) -> Result<Node, WorkspaceOpError> {
+        let node = node.unwrap_or_default().trim();
+        let id = if node.is_empty() {
+            Some(self.machine)
+        } else {
+            node.parse::<Uuid>().ok()
+        };
+        let reference = node.parse::<i32>().ok();
+        let name = (id.is_none() && reference.is_none()).then_some(node);
+        self.pool
+            .transaction(None, async |tx| {
+                let nodes = tx
+                    .query(
+                        "SELECT m.id, m.ref, m.hostname FROM machines m
+                         JOIN machines local ON local.owner_user_id = m.owner_user_id
+                         WHERE local.id = $1 AND (m.id = $2 OR m.ref = $3 OR m.hostname = $4 OR m.label = $4)
+                         AND (NOT $5 OR m.id = local.id)
+                         LIMIT 2",
+                        &[&self.machine, &id, &reference, &name, &confined],
+                    )
+                    .await?;
+                match nodes.as_slice() {
+                    [] => Err(Error::NotFound(format!("Node {} not found", python_repr(node)).into())),
+                    [row] => Ok(Node { id: row.get(0), reference: row.get(1), hostname: row.get(2) }),
+                    _ => Err(Error::InvalidRef(format!("Node {} matches several machines; use its ref", python_repr(node)).into())),
+                }
+            })
+            .await
+            .map_err(operation_error)
+    }
+}
+
+fn operation_error(error: Error) -> WorkspaceOpError {
+    WorkspaceOpError {
+        code: error.code(),
+        reason: error.to_string(),
+    }
+}

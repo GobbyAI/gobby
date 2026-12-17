@@ -159,6 +159,7 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
                 Box::pin(self.sessions.record_machine_ingress(event, scope))
             }
             PreparationEffect::BackfillTerminal
+            | PreparationEffect::RecoverCompact
             | PreparationEffect::ReviveExpired
             | PreparationEffect::EnrichTaskContext => {
                 self.sessions.effect(event, scope, session, effect)
@@ -213,6 +214,8 @@ pub(crate) use tests::test_processor;
 
 #[cfg(test)]
 mod activity_machine_tests;
+#[cfg(test)]
+mod compact_recovery_tests;
 
 #[cfg(test)]
 mod native_bindings_tests;
@@ -905,18 +908,27 @@ mod tests {
                 let older = Uuid::new_v4();
                 let newest = Uuid::new_v4();
                 let unlinked = Uuid::new_v4();
+                let foreign_task = Uuid::new_v4();
+                let foreign_project = Uuid::new_v4();
                 {
                     let client = pool.get().await?;
-                    for (id, title, seq_num) in [
-                        (older, "Earlier work", 1_i32),
-                        (newest, "Current work", 2_i32),
-                        (unlinked, "Other session work", 3_i32),
+                    client
+                        .execute(
+                            "INSERT INTO projects (id, name) VALUES ($1, 'other-task-context-fixture')",
+                            &[&foreign_project],
+                        )
+                        .await?;
+                    for (id, project, title, seq_num) in [
+                        (older, PROJECT, "Earlier work", 1_i32),
+                        (newest, PROJECT, "Current work", 2_i32),
+                        (unlinked, PROJECT, "Other session work", 3_i32),
+                        (foreign_task, foreign_project, "Outside project work", 1_i32),
                     ] {
                         client
                             .execute(
                                 "INSERT INTO tasks (id, project_id, title, seq_num, created_at, updated_at)
                                  VALUES ($1, $2, $3, $4::int, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-                                &[&id, &PROJECT, &title, &seq_num],
+                                &[&id, &project, &title, &seq_num],
                             )
                             .await?;
                     }
@@ -925,6 +937,7 @@ mod tests {
                         (LIVE, newest, "worked_on", "2026-01-02T00:00:00Z"),
                         (LIVE, unlinked, "discovered", "2026-01-03T00:00:00Z"),
                         (STOP, unlinked, "worked_on", "2026-01-04T00:00:00Z"),
+                        (LIVE, foreign_task, "worked_on", "2026-01-05T00:00:00Z"),
                     ] {
                         client
                             .execute(
@@ -966,6 +979,13 @@ mod tests {
                 assert_eq!(miss.event.metadata["_task_id_origin"], "explicit");
                 assert!(!miss.event.metadata.contains_key("_task_context"));
                 assert!(!miss.event.metadata.contains_key("_task_title"));
+
+                let mut event_with_task = event(LIVE, HookEventType::SessionEnd);
+                event_with_task.task_id = Some(foreign_task.to_string());
+                let foreign = prepare_event(&pool, LIVE, event_with_task).await?;
+                assert!(matches!(foreign.result, Ok(Some(_))));
+                assert_eq!(foreign.event.metadata["_task_id_origin"], "explicit");
+                assert!(!foreign.event.metadata.contains_key("_task_context"));
 
                 let no_link = prepare(&pool, STALE, HookEventType::Stop).await?;
                 assert!(matches!(no_link.result, Ok(Some(_))));

@@ -432,6 +432,14 @@ where
             extensions.insert(port);
         }
         extensions.insert(mcp::registry_hook::TemplatesHome(home.to_owned()));
+        extensions.insert(gobby_terminals::ws::TerminalHandle::default());
+        crate::workspace_effects::composition::WorkspaceRoutes::default().install_reads(
+            &mut extensions,
+            Arc::clone(&pool),
+            home,
+            supervisor.worker_ops(),
+            broker.clone(),
+        );
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
@@ -541,7 +549,6 @@ where
             ),
         );
         extensions.insert(supervisor.worker_ops());
-        extensions.insert(gobby_terminals::ws::TerminalHandle::default());
         let epoch_source = ai::install(&mut extensions, &pool, home);
         let outcome = crate::startup::sequence::before_bind(
             form,

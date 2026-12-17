@@ -606,6 +606,87 @@ async fn graph_rebuild_matches_python() {
 }
 
 #[tokio::test]
+async fn graph_rebuild_selects_only_owned_memories_for_a_project() {
+    assert_rebuild_inputs(
+        &format!("{REBUILD}?project_id={PROJECT}"),
+        &["Newest private fixture", "Older private fixture"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn graph_rebuild_orders_all_projects_like_python() {
+    assert_rebuild_inputs(
+        REBUILD,
+        &[
+            "Newest private fixture",
+            "Older private fixture",
+            "Foreign global fixture",
+        ],
+    )
+    .await;
+}
+
+async fn assert_rebuild_inputs(uri: &str, expected: &[&str]) {
+    let fixture = Fixture::new((0..3).map(|_| json!({"entities": []})), None, None).await;
+    fixture.seed(&cases(), false).await;
+    let db = fixture
+        .pool
+        .get()
+        .await
+        .expect("fixture database connection");
+    db.execute(
+        "UPDATE memories SET content = 'Older private fixture',
+             created_at = '2026-01-02', updated_at = '2026-02-01'
+         WHERE id = $1::text::uuid",
+        &[&LIVE],
+    )
+    .await
+    .expect("set the older private memory's timestamps");
+    db.execute(
+        "UPDATE memories SET content = 'Foreign global fixture', is_global = true,
+             created_at = '2026-01-03', updated_at = '2026-02-03'
+         WHERE id = $1::text::uuid",
+        &[&OTHER],
+    )
+    .await
+    .expect("set the foreign global memory's timestamps");
+    db.execute(
+        "INSERT INTO memories (id, project_id, content, rationale, created_at, updated_at)
+         VALUES (gen_random_uuid(), $1::text::uuid, 'Newest private fixture', 'Synthetic graph test',
+                 '2026-01-01', '2026-02-02')",
+        &[&PROJECT],
+    )
+    .await
+    .expect("seed the newer private memory");
+    drop(db);
+
+    let (status, body) = request(&fixture, Method::POST, uri).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["success"], true, "{body}");
+    let calls = fixture.generator.requests.lock().expect("generation calls");
+    let prompts: Vec<_> = calls
+        .iter()
+        .map(|call| {
+            call["messages"]
+                .as_array()
+                .expect("generation messages")
+                .iter()
+                .find(|message| message["role"] == "user")
+                .expect("user prompt")["content"]
+                .as_str()
+                .expect("rendered extraction prompt")
+        })
+        .collect();
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|content| format!("Synthetic entities: {}", json!(content)))
+        .collect();
+    assert_eq!(prompts, expected);
+}
+
+#[tokio::test]
 async fn graph_clear_waits_for_inflight_queue_write() {
     let gate = Arc::new(GenerationGate::default());
     let queued = Fixture::new([json!({"entities": []})], Some(Arc::clone(&gate)), None).await;

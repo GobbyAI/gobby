@@ -3,7 +3,6 @@ use std::{collections::VecDeque, fmt};
 use serde::Deserialize;
 
 use super::*;
-use crate::hook_webhooks::HookWebhooks;
 
 const EVENT_GROUPS: &[&str] = &[
     "after_agent",
@@ -207,12 +206,12 @@ impl Recorder {
     }
 }
 
-pub(super) struct ObservedWebhooks {
-    pub(super) inner: HookWebhooks,
-    pub(super) trace: Arc<Recorder>,
+pub(super) struct ObservedWebhooks<W> {
+    pub(super) inner: W,
+    pub(super) trace: Option<Arc<Recorder>>,
 }
 
-impl Webhooks for ObservedWebhooks {
+impl<W: Webhooks> Webhooks for ObservedWebhooks<W> {
     fn blocking<'a>(
         &'a self,
         event: &'a HookEvent,
@@ -220,12 +219,14 @@ impl Webhooks for ObservedWebhooks {
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async move {
             let result = self.inner.blocking(event, deadline).await;
-            self.trace.record(
-                Provenance::Native,
-                "webhook_dispatcher",
-                "get_blocking_decision",
-                result.is_ok(),
-            );
+            if let Some(trace) = &self.trace {
+                trace.record(
+                    Provenance::Native,
+                    "webhook_dispatcher",
+                    "get_blocking_decision",
+                    result.is_ok(),
+                );
+            }
             result
         })
     }
