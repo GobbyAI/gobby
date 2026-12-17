@@ -254,7 +254,10 @@ async fn list(
         cursor = Some((updated_at.to_owned(), id.to_owned()));
     }
     if options.json {
-        let rows: Result<Vec<_>, _> = rows.into_iter().map(cli_row).collect();
+        let rows: Result<Vec<_>, _> = rows
+            .into_iter()
+            .map(|row| cli_row(row, "stored_parent_session_id"))
+            .collect();
         return OperatorOutput::json(&Value::Array(rows?));
     }
     if rows.is_empty() {
@@ -379,7 +382,7 @@ async fn show(
             exit: 1,
             ..OperatorOutput::default()
         }),
-        Some(true) if json_format => OperatorOutput::json(&cli_row(row)?),
+        Some(true) if json_format => OperatorOutput::json(&cli_row(row, "parent_session_id")?),
         Some(true) => render_show(&row).map(stdout),
         None => Err(CommandError::connection("invalid session lookup response")),
     }
@@ -496,18 +499,23 @@ const CLI_FIELDS: &[&str] = &[
     "id",
 ];
 
-fn cli_row(row: Value) -> Result<Value, CommandError> {
+fn cli_row(row: Value, parent_field: &str) -> Result<Value, CommandError> {
     let Value::Object(mut fields) = row else {
         return Err(CommandError::connection("invalid session row"));
     };
     CLI_FIELDS
         .iter()
         .map(|&key| {
+            let source = if key == "parent_session_id" {
+                parent_field
+            } else {
+                key
+            };
             fields
-                .swap_remove(key)
+                .swap_remove(source)
                 .map(|value| (key.to_owned(), value))
                 .ok_or_else(|| {
-                    CommandError::connection(format!("session response is missing {key}"))
+                    CommandError::connection(format!("session response is missing {source}"))
                 })
         })
         .collect::<Result<serde_json::Map<_, _>, _>>()

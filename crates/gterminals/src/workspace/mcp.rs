@@ -2,14 +2,221 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolServer};
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use super::model::python_repr;
+use super::pane_io::{PaneCapture, PaneIoError, PaneWaitOptions, WorkspacePaneIo};
+use super::read_store::WorkspaceReadStore;
+
 use super::ws::{WorkspaceOpError, WorkspaceOperation, WorkspaceOps, op_repr};
+use crate::repository::Terminal;
+use crate::write::verified_submit::{ComposerProbe, VerifiedSubmitOutcome};
+use crate::write::{Coordinator, Kind, Outcome, Step};
 
 const FORBIDDEN: &str = "Workspace tools act only for a session or the operator's local token";
+
+pub(super) trait WorkspacePaneMcp: Send + Sync {
+    fn execute<'a>(
+        &'a self,
+        scope: &'a WorkspaceMcpScope,
+        request: WorkspaceOperation,
+    ) -> BoxFut<'a, Result<Value, WorkspaceOpError>>;
+}
+
+struct BoundPaneMcp<C, A> {
+    pool: Arc<Pool>,
+    local_machine: Uuid,
+    capture: Arc<C>,
+    coordinator: Arc<Coordinator>,
+    probe: Arc<dyn ComposerProbe>,
+    admits: A,
+}
+
+impl<C, A> WorkspacePaneMcp for BoundPaneMcp<C, A>
+where
+    C: PaneCapture + Send + 'static,
+    A: for<'a> Fn(&'a WorkspaceMcpScope, &'a Terminal) -> BoxFut<'a, bool> + Send + Sync + 'static,
+{
+    fn execute<'a>(
+        &'a self,
+        scope: &'a WorkspaceMcpScope,
+        request: WorkspaceOperation,
+    ) -> BoxFut<'a, Result<Value, WorkspaceOpError>> {
+        Box::pin(async move {
+            let fields = &request.arguments;
+            let pane = pane_text(fields, "pane")?;
+            if let Some(node) = fields.get("node").and_then(Value::as_str) {
+                WorkspaceReadStore::new(Arc::clone(&self.pool), self.local_machine)
+                    .require_local_node(Some(node), false)
+                    .await?;
+            }
+            let io = WorkspacePaneIo {
+                pool: &self.pool,
+                local_machine: self.local_machine,
+                capture: self.capture.as_ref(),
+            };
+            let target = async {
+                let target = io.local_terminal(pane).await?;
+                let admitted = (self.admits)(scope, &target.terminal).await;
+                target.require_admitted(admitted)
+            };
+
+            if request.name == "wait_for_pane_output" {
+                let options = PaneWaitOptions {
+                    pattern: pane_text(fields, "pattern")?,
+                    timeout_seconds: pane_number(fields, "timeout_seconds")?,
+                    poll_interval_seconds: pane_number(fields, "poll_interval_seconds")?,
+                };
+                let pinned = target.await?;
+                let result = io
+                    .wait_for_admitted(pinned.terminal.id, options, || async {
+                        let Some(current) = io.current_binding(&pinned).await? else {
+                            return Ok(Some(false));
+                        };
+                        Ok(Some((self.admits)(scope, &current.terminal).await))
+                    })
+                    .await?;
+                return Ok(json!(result));
+            }
+
+            let key = fields
+                .get("idempotency_key")
+                .and_then(Value::as_str)
+                .filter(|key| !key.is_empty())
+                .map_or_else(|| Uuid::new_v4().simple().to_string(), str::to_owned);
+            let (step, named_key) = match request.name {
+                "send_text" => {
+                    let text = pane_text(fields, "text")?;
+                    if pane_bool(fields, "submit")? {
+                        let outcome = WorkspacePaneIo::<C>::submit_to(
+                            target,
+                            text,
+                            &key,
+                            &self.coordinator,
+                            self.probe.as_ref(),
+                        )
+                        .await?;
+
+                        return Ok(verified_write_reply(&key, outcome));
+                    }
+                    (
+                        Step {
+                            kind: Kind::Text,
+                            payload: text.into(),
+                            submit: false,
+                        },
+                        None,
+                    )
+                }
+                "send_pane_keys" => {
+                    let keys = pane_text(fields, "keys")?;
+                    if pane_bool(fields, "literal")? {
+                        let payload = keys.trim_end_matches('\n');
+                        (
+                            Step {
+                                kind: Kind::Text,
+                                payload: payload.into(),
+                                submit: payload.len() != keys.len(),
+                            },
+                            None,
+                        )
+                    } else {
+                        (
+                            Step {
+                                kind: Kind::Key,
+                                payload: keys.to_lowercase(),
+                                submit: false,
+                            },
+                            Some(keys),
+                        )
+                    }
+                }
+                _ => return Err(WorkspaceOpError::unavailable()),
+            };
+            match WorkspacePaneIo::<C>::write_step(target, step, &key, named_key, &self.coordinator)
+                .await?
+            {
+                Outcome::Delivered => Ok(pane_write_reply(&key, None, None)),
+                Outcome::Uncertain { .. } => Ok(pane_write_reply(
+                    &key,
+                    Some("write outcome remains indeterminate"),
+                    None,
+                )),
+                Outcome::Suppressed | Outcome::Quarantined => Err(WorkspaceOpError {
+                    code: "terminal_failed",
+                    reason: "Pane write was not delivered".into(),
+                }),
+            }
+        })
+    }
+}
+
+impl From<PaneIoError> for WorkspaceOpError {
+    fn from(error: PaneIoError) -> Self {
+        Self {
+            code: error.code,
+            reason: error.reason.into_owned(),
+        }
+    }
+}
+
+fn pane_text<'a>(fields: &'a Map<String, Value>, name: &str) -> Result<&'a str, WorkspaceOpError> {
+    fields
+        .get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| WorkspaceOpError::invalid(format!("{name} must be a string")))
+}
+
+fn pane_bool(fields: &Map<String, Value>, name: &str) -> Result<bool, WorkspaceOpError> {
+    fields
+        .get(name)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| WorkspaceOpError::invalid(format!("{name} must be a boolean")))
+}
+
+fn pane_number(fields: &Map<String, Value>, name: &str) -> Result<f64, WorkspaceOpError> {
+    fields
+        .get(name)
+        .and_then(Value::as_f64)
+        .ok_or_else(|| WorkspaceOpError::invalid(format!("{name} must be a number")))
+}
+
+fn pane_write_reply(key: &str, detail: Option<&str>, error_code: Option<&str>) -> Value {
+    json!({
+        "idempotency_key": key,
+        "indeterminate": detail.is_some(),
+        "detail": detail,
+        "error_code": error_code,
+    })
+}
+
+fn verified_write_reply(key: &str, outcome: VerifiedSubmitOutcome) -> Value {
+    match outcome {
+        VerifiedSubmitOutcome::Verified => pane_write_reply(key, None, None),
+        VerifiedSubmitOutcome::Unverified => pane_write_reply(
+            key,
+            Some("Pane text was not submitted: submission could not be verified"),
+            Some("submit_unverified"),
+        ),
+        VerifiedSubmitOutcome::ComposerOccupied | VerifiedSubmitOutcome::ComposerUnknown => {
+            let code = if outcome == VerifiedSubmitOutcome::ComposerOccupied {
+                "composer_occupied"
+            } else {
+                "composer_unknown"
+            };
+            pane_write_reply(
+                key,
+                Some("Pane text was not submitted: composer does not hold the pending payload"),
+                Some(code),
+            )
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WorkspaceMcpActor {
@@ -22,6 +229,37 @@ pub struct WorkspaceMcpScope {
     pub actor: WorkspaceMcpActor,
     pub caller: ToolCaller,
     pub sweep_dead_panes: bool,
+}
+
+impl WorkspaceOps {
+    /// Supply the native pane I/O ports for an explicitly bound workspace service.
+    pub fn with_pane_io<C, A>(
+        mut self,
+        pool: Arc<Pool>,
+        local_machine: Uuid,
+        capture: Arc<C>,
+        coordinator: Arc<Coordinator>,
+        probe: Arc<dyn ComposerProbe>,
+        admits: A,
+    ) -> Self
+    where
+        C: PaneCapture + Send + 'static,
+        A: for<'a> Fn(&'a WorkspaceMcpScope, &'a Terminal) -> BoxFut<'a, bool>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.pane_mcp = Some(Arc::new(BoundPaneMcp {
+            pool,
+            local_machine,
+            capture,
+            coordinator,
+            probe,
+            admits,
+        }));
+
+        self
+    }
 }
 
 /// A dormant workspace tool contribution over the service shared with WS.
@@ -240,20 +478,33 @@ async fn dispatch(
         code: "forbidden",
         reason: FORBIDDEN.into(),
     })?;
-    if matches!(access, Access::Held) {
-        return Err(WorkspaceOpError::unavailable());
-    }
+    let held = if matches!(access, Access::Held) {
+        Some(
+            service
+                .as_ref()
+                .and_then(|ops| ops.pane_mcp.as_deref())
+                .ok_or_else(WorkspaceOpError::unavailable)?,
+        )
+    } else {
+        None
+    };
     let mut arguments = arguments?;
     let seat_fields = if name == "rebalance_tab" {
         arguments.remove("seats").map(seat_outcome).transpose()?
     } else {
         None
     };
-    let ops = service.ok_or_else(WorkspaceOpError::unavailable)?;
-    let result = ops
-        .0
-        .execute_mcp(&scope, WorkspaceOperation { name, arguments })
-        .await?;
+    let request = WorkspaceOperation { name, arguments };
+    let result = if let Some(held) = held {
+        held.execute(&scope, request).await?
+    } else {
+        service
+            .as_ref()
+            .ok_or_else(WorkspaceOpError::unavailable)?
+            .service
+            .execute_mcp(&scope, request)
+            .await?
+    };
     let Value::Object(mut payload) = result else {
         return Err(WorkspaceOpError {
             code: "terminal_failed",

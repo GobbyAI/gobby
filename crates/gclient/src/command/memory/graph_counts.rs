@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use gobby_core::json::{dumps, Json, Style, PYTHON};
 use reqwest::{Method, StatusCode};
@@ -9,6 +10,7 @@ use super::{parse_read, resolve_project, stdout, CommandError, OperatorClient, O
 
 const COMMAND: &str = "gobby memory graph-counts";
 const USAGE: &str = "Usage: gobby memory graph-counts [OPTIONS]";
+const COUNTS_DEADLINE: Duration = Duration::from_secs(30);
 const HELP: &str = concat!(
     "Usage: gobby memory graph-counts [OPTIONS]\n\n",
     "  Show actual FalkorDB knowledge graph counts.\n\n",
@@ -41,12 +43,13 @@ pub(super) async fn run<'a>(
     let project = resolve_project(client, cwd, project).await?;
     let query = project.as_deref().map(|id| [("project_id", id)]);
     let reply = match client
-        .request(
+        .request_with_deadline(
             Method::GET,
             &["api", "memories", "graph", "counts"],
             query.as_ref().map_or(&[], |pairs| pairs.as_slice()),
             None,
             None,
+            COUNTS_DEADLINE,
         )
         .await
     {

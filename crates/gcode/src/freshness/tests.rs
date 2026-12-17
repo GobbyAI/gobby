@@ -775,12 +775,19 @@ mod serial_db {
         // hang here is the #22412 failure, so it is bounded, not awaited.
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(ensure_fresh(&relay_ctx, FreshnessScope::Files(vec![file])));
+            let _ = sender.send(ensure_read_fresh(
+                &relay_ctx,
+                FreshnessScope::Files(vec![file]),
+            ));
         });
-        let status = receiver
+        let ReadFreshness { status, stale } = receiver
             .recv_timeout(Duration::from_secs(20))
             .expect("the refresh must fail closed instead of holding the lock forever")
             .expect("a failed pipeline connect degrades the refresh");
+        assert_eq!(
+            stale, None,
+            "a failed refresh must not hand grep a clean set"
+        );
 
         match &status {
             FreshnessStatus::Degraded(message) => assert!(

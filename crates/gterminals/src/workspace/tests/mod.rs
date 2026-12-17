@@ -1,5 +1,6 @@
 mod arrangement;
 mod fixture;
+mod held_mcp;
 mod lifecycle;
 mod pane_io;
 mod pane_labels;

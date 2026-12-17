@@ -15,6 +15,7 @@ mod http;
 pub mod hub;
 pub mod mcp;
 pub mod model;
+pub mod operator_list;
 mod ordering;
 mod policy;
 pub mod query;
