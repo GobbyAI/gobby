@@ -5,7 +5,7 @@ use std::path::Path;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 
-use super::operator::{OperatorClient, OperatorOutput};
+use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
 use super::CommandError;
 
 #[cfg(test)]
@@ -373,11 +373,12 @@ async fn toggle(
         StatusCode::NOT_FOUND => Err(not_found(name)),
         status => {
             let mut message = format!("Error toggling rule: HTTP {}", status.as_u16());
-            if let Some(body) = &reply.body {
-                let reason = filled(&body["detail"])
-                    .or_else(|| filled(&body["error"]))
-                    .unwrap_or_else(|| body.to_string());
-                message.push_str(&format!(": {reason}"));
+            let body = reply.body.unwrap_or_default();
+            let reason = filled(&body["detail"])
+                .or_else(|| filled(&body["error"]))
+                .unwrap_or(reply.text);
+            if !reason.is_empty() {
+                message.push_str(&format!(": {}", escape_terminal_text(&reason)));
             }
             Err(CommandError { code: 1, message })
         }

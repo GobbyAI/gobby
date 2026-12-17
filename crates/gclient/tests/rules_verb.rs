@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::run;
 use crate::command::operator::cli_golden::CliGolden;
@@ -181,6 +182,55 @@ async fn a_refused_toggle_prints_the_daemon_reason() {
             exit: 1,
             stdout: String::new(),
             stderr: "Error toggling rule: HTTP 403: synthetic refusal\n".into(),
+        }
+    );
+}
+
+/// Runs a toggle against a daemon that fails it with exactly this body.
+async fn failed_with(body: &'static str) -> OperatorOutput {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind raw daemon");
+    let url = format!("http://{}", listener.local_addr().expect("raw daemon"));
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("toggle request");
+        let mut request = Vec::new();
+        while !request.ends_with(br#"{"enabled":false}"#) {
+            let read = stream.read_buf(&mut request).await.expect("request bytes");
+            assert_ne!(read, 0, "request ended early");
+        }
+        let head = format!(
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        let reply = head + body;
+        stream.write_all(reply.as_bytes()).await.expect("raw reply");
+    });
+    let client = OperatorClient::new(&url, Some("operator")).expect("operator client");
+    let arguments = ["disable".to_owned(), "cli-v5a-rule".to_owned()];
+    run(&arguments, project_dir().path(), &client).await
+}
+
+#[tokio::test]
+async fn a_failed_toggle_prints_a_non_json_body_escaped() {
+    assert_eq!(
+        failed_with("synthetic\u{1b} failure").await,
+        OperatorOutput {
+            exit: 1,
+            stdout: String::new(),
+            stderr: "Error toggling rule: HTTP 500: synthetic\\u{1b} failure\n".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_failed_toggle_without_a_body_prints_only_the_status() {
+    assert_eq!(
+        failed_with("").await,
+        OperatorOutput {
+            exit: 1,
+            stdout: String::new(),
+            stderr: "Error toggling rule: HTTP 500\n".into(),
         }
     );
 }

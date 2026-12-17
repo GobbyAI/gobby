@@ -454,7 +454,11 @@ async fn operator_refuses_control_characters_in_path_segments() {
 #[test]
 fn operator_error_and_json_exit_contract() {
     let body = json!({"code": "route_not_permitted", "message": "operator only"});
-    let reply = |status, body| OperatorReply { status, body };
+    let reply = |status, body| OperatorReply {
+        status,
+        body,
+        text: String::new(),
+    };
     let error = reply(StatusCode::UNAUTHORIZED, Some(body.clone()))
         .into_json()
         .expect_err("401");
@@ -583,6 +587,7 @@ fn operator_error_escapes_daemon_code_and_message() {
     let error = OperatorReply {
         status: StatusCode::FORBIDDEN,
         body: Some(json!({"code": "refused\r", "message": "Résumé\nblocked\u{202e}"})),
+        text: String::new(),
     }
     .into_json()
     .expect_err("403");
