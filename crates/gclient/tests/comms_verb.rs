@@ -277,6 +277,35 @@ async fn backend_failures_print_a_fixed_error_without_the_daemon_text() {
     }
 }
 
+/// An error body past 16 KiB is dropped unread, and a 502 or 503 that is not a JSON object
+/// could have come from anything, so both print the status alone.
+#[tokio::test]
+async fn oversized_and_unclassified_errors_print_only_the_status() {
+    let oversized = || json!({"detail": "x".repeat(16 * 1024)});
+    for (status, reply, reason) in [
+        (500, oversized(), "daemon returned HTTP 500"),
+        (503, oversized(), "daemon backend unavailable (HTTP 503)"),
+        (
+            502,
+            json!("synthetic text"),
+            "daemon backend unavailable (HTTP 502)",
+        ),
+        (
+            503,
+            json!(["synthetic text"]),
+            "daemon backend unavailable (HTTP 503)",
+        ),
+    ] {
+        let output = run_words(READS[1], Some((status, reply))).await;
+        assert_eq!(output.exit, 1, "{status}");
+        assert_eq!(
+            output.stdout,
+            format!("Error: Failed to fetch channels: {reason}\n")
+        );
+        assert_eq!(output.stderr, "", "{status}");
+    }
+}
+
 #[tokio::test]
 async fn malformed_replies_are_not_printed_as_channels() {
     for arguments in READS {
