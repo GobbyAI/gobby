@@ -13,10 +13,14 @@ use uuid::Uuid;
 
 use super::{WriteError, column, task_json};
 
+mod activity;
 mod authority;
 mod delegation;
 mod escalation;
 
+pub use activity::SessionActivity;
+pub(crate) use activity::record_created_claim;
+use activity::require_active_claimant;
 pub(crate) use authority::{ClaimAuthorityRefusal, require_claim_authority_locked};
 pub(crate) use delegation::{TaskDelegation, delegate_task};
 pub(crate) use escalation::{
@@ -147,7 +151,7 @@ pub async fn link_session_task(
 }
 
 /// Python's `AgentTaskClaimMutation` (src/gobby/storage/hub/protocol.py:96-101).
-pub(super) struct AgentTaskClaimMutation<'a>(pub(super) &'a str);
+pub(crate) struct AgentTaskClaimMutation<'a>(pub(crate) &'a str);
 
 impl LockTarget for AgentTaskClaimMutation<'_> {
     fn priority(&self) -> i32 {
@@ -248,19 +252,8 @@ pub(super) async fn claim_locked(
         std::iter::once(claimant).chain(prior),
     ))
     .await?;
-    if let Some(project_id) = project_id
-        && tx
-            .query_opt(
-                "SELECT 1 FROM sessions
-                 WHERE id = $1 AND project_id = $2 AND status = 'active' FOR SHARE",
-                &[&claimant, &project_id],
-            )
-            .await?
-            .is_none()
-    {
-        return Err(WriteError::Invalid(
-            "claim_task requires an active session in the task project".to_owned(),
-        ));
+    if let Some(project_id) = project_id {
+        require_active_claimant(tx, claimant, project_id).await?;
     }
     refuse_unadopted_edits(tx, claimant, claim.session_id).await?;
 

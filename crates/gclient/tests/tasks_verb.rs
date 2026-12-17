@@ -490,3 +490,103 @@ fn operator_reads_recorded_case_without_explicit_cwd() {
     assert_eq!(golden.invocation.argv, ["health"]);
     assert!(golden.invocation.cwd.is_none());
 }
+
+#[tokio::test]
+async fn list_escapes_terminal_fields_and_keeps_json_values() {
+    let daemon = MockDaemon::start("operator").await;
+    let row = json!({
+        "id": TASK_ID, "seq_num": 2, "project_id": PROJECT,
+        "title": "Résumé\nnext", "priority": 2,
+        "state": {"owner_session_id": "session"}
+    });
+    let reply = json!({
+        "rows": [&row], "ancestors": [],
+        "projects": {PROJECT: "Test\rProject"},
+        "sessions": {"session": "Agent\t#1"}
+    });
+    for _ in 0..2 {
+        daemon.enqueue("POST", LIST_PATH, 200, reply.clone());
+    }
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let args = ["list", "--group", "project"].map(str::to_owned);
+    let output = tasks::run_recorded(&args, cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(output.stdout.lines().count(), 3, "{}", output.stdout);
+    assert!(output.stdout.contains(r"Test\rProject (1)"));
+    assert!(output.stdout.contains(r"Résumé\nnext"));
+    assert!(output.stdout.contains(r"Agent\t#1"));
+
+    let args = ["list", "--json"].map(str::to_owned);
+    let output = tasks::run_recorded(&args, cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    let decoded: Value = serde_json::from_str(&output.stdout).expect("task list JSON");
+    assert_eq!(decoded, json!([row]));
+}
+
+#[tokio::test]
+async fn show_escapes_fields_and_preserves_description_lines() {
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue(
+        "POST",
+        TOOL_PATH,
+        200,
+        json!({
+            "success": true,
+            "result": {
+                "id": TASK_ID, "seq_num": 2,
+                "title": "Résumé\tReady", "priority": 2, "task_type": "task",
+                "created_at": CREATED, "updated_at": CREATED,
+                "labels": ["test\rlabel"], "description": "First line\nSecond\u{1b} line",
+                "state": {"claimed_by_session_id": "Agent\n#1"},
+                "dependencies": {"blocked_by": [{"ref": "Test\t#3", "state": {}}]}
+            }
+        }),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let args = ["show", TASK_ID].map(str::to_owned);
+    let output = tasks::run(&args, cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "Task: Résumé\\tReady\nID: {TASK_ID}\nRef: #2\nOwner Session: Agent\\n#1\nBlocked: no\nEscalated: no\nClosed: no\nPriority: 2\nType: task\nCreated: {CREATED}\nUpdated: {CREATED}\nLabels: test\\rlabel\nBlocked By: Test\\t#3\n\nFirst line\nSecond\\u{{1b}} line\n"
+        )
+    );
+}
+
+#[tokio::test]
+async fn show_escapes_ambiguous_titles_and_preserves_match_lines() {
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue(
+        "POST",
+        RESOLVE_PATH,
+        200,
+        json!({"count": 2, "matches": [
+            {"id": "cafe0000-0000-4000-a000-000000000001", "title": "Résumé\none"},
+            {"id": "cafe0000-0000-4000-a000-000000000002", "title": "Second\u{85} title"}
+        ]}),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = tasks::run(&["show".into(), "cafe".into()], cwd.path(), &client).await;
+    assert_eq!(output.exit, 0);
+    assert_eq!(
+        output.stderr,
+        "Ambiguous task ID 'cafe' matches 2 tasks:\n  cafe0000-0000-4000-a000-000000000001: Résumé\\none\n  cafe0000-0000-4000-a000-000000000002: Second\\u{85} title\n"
+    );
+}
+
+#[test]
+fn operator_error_escapes_daemon_code_and_message() {
+    let error = OperatorReply {
+        status: StatusCode::FORBIDDEN,
+        body: Some(json!({"code": "refused\r", "message": "Résumé\nblocked\u{202e}"})),
+    }
+    .into_json()
+    .expect_err("403");
+    let output = OperatorOutput::from_error(error);
+    assert_eq!(output.exit, 1);
+    assert_eq!(output.stderr, "refused\\r: Résumé\\nblocked\\u{202e}\n");
+}

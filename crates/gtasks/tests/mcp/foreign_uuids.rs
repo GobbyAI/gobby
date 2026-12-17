@@ -63,6 +63,7 @@ fn claim_registry(url: &str) -> Result<ToolRegistry> {
         MACHINE.parse()?,
         None,
         None,
+        None,
     ))?)
 }
 
