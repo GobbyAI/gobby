@@ -66,7 +66,7 @@ fn overlay_served_hash_agrees_with_visibility_for_a_pinned_path() {
         "visibility serves the pinned content"
     );
     assert_eq!(
-        overlay_served_content_hash(&mut conn, &overlay_ctx, rel).expect("served hash"),
+        served_content_hash(&mut conn, &overlay_ctx, rel).expect("served hash"),
         Some(pinned.clone()),
         "explicit-file freshness must read the content visibility serves, not the parent's new row"
     );
@@ -714,29 +714,29 @@ mod serial_db {
         assert!(detail.contains("division by zero"), "{detail}");
     }
 
-    /// Forward the first hub connection and answer nothing afterwards.
+    /// Forward the first two hub connections and answer nothing afterwards.
     ///
-    /// A freshness refresh connects twice: once for the index locks, then
-    /// once for the indexing pipeline. Silencing every connection after the
-    /// first reproduces #22412 — the pipeline socket is ESTABLISHED and the
+    /// An explicit-file refresh connects three times: for the content check, for
+    /// the index locks, then for the indexing pipeline. Silencing every connection
+    /// after the second reproduces #22412 — the pipeline socket is ESTABLISHED and the
     /// startup handshake is never answered — while the lock connection
     /// keeps working, which is what put the project advisory lock at risk.
-    fn spawn_silent_after_first_hub_relay(database_url: &str) -> u16 {
+    fn spawn_silent_pipeline_hub_relay(database_url: &str) -> u16 {
         let upstream = hub_address(database_url);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the hub relay");
         let port = listener.local_addr().expect("hub relay address").port();
         std::thread::spawn(move || {
-            let mut forwarded = false;
+            let mut forwarded = 0;
             let mut silenced = Vec::new();
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
-                if forwarded {
+                if forwarded == 2 {
                     // Accepted, never answered, and held open so the client
                     // waits on the handshake instead of reading EOF.
                     silenced.push(stream);
                     continue;
                 }
-                forwarded = true;
+                forwarded += 1;
                 let hub = TcpStream::connect(upstream.as_str())
                     .expect("hub relay connect to the test hub");
                 pump(
@@ -798,7 +798,7 @@ mod serial_db {
             &test_project_id("gcode-freshness-lock-release"),
             tmp.path(),
         );
-        let port = spawn_silent_after_first_hub_relay(&ctx.database_url);
+        let port = spawn_silent_pipeline_hub_relay(&ctx.database_url);
         let relay_ctx = Context {
             database_url: relay_database_url(&ctx.database_url, port),
             ..ctx.clone()
