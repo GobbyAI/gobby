@@ -216,10 +216,7 @@ impl ChannelRuntime {
             .factory
             .adapter(&channel.channel_type)
             .ok_or_else(|| ActivationError::NoAdapter(channel.channel_type.clone()))?;
-        if let Err(error) = adapter
-            .connect(&channel.config_json, self.inner.secrets.as_ref())
-            .await
-        {
+        if let Err(error) = adapter.connect(channel, self.inner.secrets.as_ref()).await {
             // Python suppresses the shutdown's own failure (`lifecycle.py:283-288`).
             drop(adapter.disconnect().await);
             return Err(error.into());

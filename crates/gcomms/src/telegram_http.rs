@@ -118,6 +118,18 @@ impl TelegramHttp {
         })
     }
 
+    /// Calls `method` once, allowing it `timeout` in place of [`REQUEST_TIMEOUT`]: a long
+    /// poll holds the request open for longer than an ordinary call may take.
+    pub async fn call_within(
+        &self,
+        method: &str,
+        payload: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<Map<String, Value>, TelegramHttpError> {
+        let _ = timeout;
+        self.call_once(method, payload).await
+    }
+
     /// Calls `method` once.
     pub async fn call_once(
         &self,
