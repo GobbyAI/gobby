@@ -33,6 +33,10 @@ connect_timeout: 120
 env: {}
 headers: {}
 runtime_hook: chrome_executable_path   # optional; copied onto instances
+runtime_launch:                        # optional declaration kept in the template
+  config_file:
+    argument: --config
+    content: {options: {enabled: true}}
 override: false
 params:
   - name: token
@@ -54,6 +58,14 @@ require_when:
 `default_secret` applies when the param is omitted: the instance stores
 `$secret:<default_secret>` and reports the name as missing if the secret is
 unset.
+
+`runtime_launch.config_file` declares a command-line flag and exactly one
+source, either a JSON object in `content` or a nonblank string in `path`. The
+flag may use a single or double dash and must omit its value. Template sync
+preserves the declaration verbatim, including malformed data. The launch
+accessor validates the stored value separately and reports errors without
+echoing it. File access and argument injection belong to the launch consumer
+and remain disabled for the native loopback hook pending activation.
 
 ## Secret references
 

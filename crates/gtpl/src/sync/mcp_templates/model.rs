@@ -67,9 +67,51 @@ pub enum LaunchConfigSource<'a> {
 
 /// Reads a stored `runtime_launch` declaration without performing launch or file I/O.
 pub fn runtime_launch_config(
-    _declaration: Option<&Value>,
+    declaration: Option<&Value>,
 ) -> Result<Option<LaunchConfig<'_>>, &'static str> {
-    Ok(None)
+    let Some(declaration) = declaration else {
+        return Ok(None);
+    };
+    let launch = declaration
+        .as_object()
+        .filter(|launch| launch.len() == 1)
+        .ok_or("runtime_launch must contain only config_file")?;
+    let config = launch
+        .get("config_file")
+        .and_then(Value::as_object)
+        .ok_or("runtime_launch.config_file must be an object")?;
+    let argument = config
+        .get("argument")
+        .and_then(Value::as_str)
+        .filter(|argument| {
+            argument
+                .strip_prefix("--")
+                .or_else(|| argument.strip_prefix('-'))
+                .is_some_and(|name| {
+                    name.as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                        && name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                })
+        })
+        .ok_or("runtime_launch.config_file.argument must be a flag without a value")?;
+    if config.len() != 2 {
+        return Err(
+            "runtime_launch.config_file requires argument and exactly one of content or path",
+        );
+    }
+    let source = match (config.get("content"), config.get("path")) {
+        (Some(Value::Object(content)), None) => LaunchConfigSource::Content(content),
+        (None, Some(Value::String(path)))
+            if !path.trim().is_empty() && !path.chars().any(char::is_control) =>
+        {
+            LaunchConfigSource::Path(path)
+        }
+        _ => return Err("runtime_launch.config_file requires object content or a nonblank path"),
+    };
+    Ok(Some(LaunchConfig { argument, source }))
 }
 
 impl Template {
