@@ -38,6 +38,17 @@ async fn project_default_is_idempotent_and_scoped_to_machine_and_project() -> Re
     assert_eq!(other.machine_id, other_machine);
     assert_ne!(other.id, first.id);
     assert_eq!(other.name, "Synthetic project");
+    fixture.seed("INSERT INTO projects (id, name) VALUES ('00000000-0000-0000-0000-0000000000c7', 'default')").await?;
+    let (scoped, _) = rows::ensure_project_default(pool, machine, Uuid::from_u128(199)).await?;
+    let before = fixture.snapshot().await?;
+    let rename = rows::rename_workspace(pool, scoped.id, " default ").await;
+    assert!(matches!(rename, Err(Error::InvalidOp(_))));
+    assert_eq!(fixture.snapshot().await?, before);
+    let (node_default, created) = repository::create(pool, machine, None).await?;
+    assert_eq!(scoped.name, "default 2");
+    assert!(created);
+    assert_eq!(node_default.name, "default");
+    assert_eq!(node_default.default_project_id, None);
     let before = fixture.snapshot().await?;
     let missing = rows::ensure_project_default(pool, machine, Uuid::from_u128(99)).await;
     assert!(matches!(missing, Err(Error::NotFound(_))));

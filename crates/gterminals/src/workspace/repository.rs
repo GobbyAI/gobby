@@ -30,6 +30,20 @@ fn looks_like_ref(text: &str) -> bool {
     text.contains(':') || (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+fn workspace_name(raw_name: &str) -> Result<&str, Error> {
+    let name = raw_name.trim();
+    if name.is_empty() || looks_like_ref(name) || name.parse::<Uuid>().is_ok() {
+        return Err(Error::InvalidOp(
+            format!(
+                "Workspace name {} is empty or reads as a ref or uuid",
+                python_repr(raw_name)
+            )
+            .into(),
+        ));
+    }
+    Ok(name)
+}
+
 pub(crate) async fn resolve(pool: &Pool, local: Uuid, reference: &str) -> Result<Target, Error> {
     resolve_with_scope(pool, local, reference, false).await
 }
@@ -282,18 +296,7 @@ pub(crate) async fn create(
     machine: Uuid,
     name: Option<&str>,
 ) -> Result<(Workspace, bool), Error> {
-    let raw_name = name.unwrap_or("default");
-    let name = raw_name.trim();
-    if name.is_empty() || looks_like_ref(name) || name.parse::<Uuid>().is_ok() {
-        // workspaces.py:108–112
-        return Err(Error::InvalidOp(
-            format!(
-                "Workspace name {} is empty or reads as a ref or uuid",
-                python_repr(raw_name)
-            )
-            .into(),
-        ));
-    }
+    let name = workspace_name(name.unwrap_or("default"))?;
     pool.transaction(None, async |tx| {
         tx.query_opt(
             "SELECT id FROM machines WHERE id = $1 FOR UPDATE",
