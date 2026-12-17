@@ -15,4 +15,5 @@ pub mod rate_limiter;
 pub mod redaction;
 pub mod runtime;
 pub mod store;
+pub mod telegram_formatting;
 pub mod webhook;
