@@ -109,6 +109,18 @@ impl MemoryFamily {
         self.dream_binding().set(service).is_ok()
     }
 
+    pub async fn dispatch_dream_tool(
+        &self,
+        _tool: &str,
+        _context: &gobby_core::mcp::ToolContext,
+        _arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, gobby_core::mcp::ToolError> {
+        Ok(serde_json::json!({
+            "success": false,
+            "error": "memory dream coordinator is unavailable",
+        }))
+    }
+
     #[doc(hidden)]
     pub fn dream_http_fixture<P: dream::DreamPlanner + Send + 'static>(
         service: Option<Arc<dream::MemoryDreamService<P>>>,

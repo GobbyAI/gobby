@@ -18,6 +18,10 @@ impl MemoryWriteFamily {
     pub fn new(memory: Arc<MemoryFamily>) -> Self {
         Self { memory }
     }
+
+    pub fn with_dream_tools(self) -> Self {
+        self
+    }
 }
 
 impl ToolFamily for MemoryWriteFamily {
