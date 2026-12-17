@@ -4,16 +4,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
+use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{Extension, FromRequest, Request as HttpRequest, State};
 use axum::http::{Response, StatusCode, header::CONTENT_TYPE};
 use axum::response::IntoResponse;
 use gobby_core::admission::{Admission, Caller, json_media_type};
 use gobby_core::config::{ValuePolicy, decode_dynamic_segment, public_policy};
 use gobby_core::domain_error::{DomainError, DomainErrorClass, http};
-use gobby_core::family::{ConfigEpoch, FamilyContext};
+use gobby_core::family::{ConfigEpoch, ConfigEpochPublisher, FamilyContext};
 use gobby_core::grant::deployment_token;
-use gobby_core::postgres_pool::{Transaction, TransactionError};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::route_family::ProxiedCheck;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -29,7 +29,7 @@ use crate::json::Json;
 use crate::secrets::SecretStore;
 use crate::validation::candidate::{ConfigPatch, StoredConfig};
 use crate::validation::{ValueError, carrier};
-use crate::{NativeConfigPatch, RuntimeState};
+use crate::{NativeConfigPatch, RuntimeFamily, RuntimeState};
 
 /// The decision produced by the daemon for this admitted request alone.
 #[derive(Clone)]
@@ -79,40 +79,128 @@ pub(crate) async fn patch(
         Err(_) => return (StatusCode::BAD_REQUEST, "Malformed JSON body").into_response(),
     };
 
-    let Admission::Admitted(caller) = admission else {
-        return failure(
+    let authority = match admission {
+        Admission::Admitted(
+            Caller::ApiKey { .. } | Caller::Browser { .. } | Caller::BreakGlass,
+        ) => Some(ConfigPatchAuthority::Operator),
+        Admission::Admitted(Caller::Agent(_)) => Some(ConfigPatchAuthority::Decided(
+            decision.map_or(ConfigPatchDecision::Unavailable, |Extension(decision)| {
+                decision
+            }),
+        )),
+        _ => None,
+    };
+    match authorize(authority) {
+        Ok(source) => {
+            let publisher = state.context.get().map(FamilyContext::config_publisher);
+            apply(&state, publisher, source, request, &body).await
+        }
+        Err(refusal) => *refusal,
+    }
+}
+
+/// Who a public configuration patch is made for.
+pub enum ConfigPatchAuthority {
+    /// An operator credential; the write is the user's.
+    Operator,
+    /// Any other verified caller, with the installed policy's decision for this call.
+    Decided(ConfigPatchDecision),
+}
+
+/// The write's source for `authority`, or the refusal it answers.
+fn authorize(authority: Option<ConfigPatchAuthority>) -> Result<&'static str, Box<Response<Body>>> {
+    let refusal = match authority {
+        Some(ConfigPatchAuthority::Operator) => return Ok("user"),
+        Some(ConfigPatchAuthority::Decided(ConfigPatchDecision::Allow)) => return Ok("agent"),
+        Some(ConfigPatchAuthority::Decided(ConfigPatchDecision::Deny(reason))) => failure(
+            DomainErrorClass::Forbidden,
+            "config_patch_forbidden",
+            reason
+                .as_deref()
+                .unwrap_or("Installed policy does not permit this configuration patch"),
+        ),
+        Some(ConfigPatchAuthority::Decided(ConfigPatchDecision::Unavailable)) => {
+            policy_unavailable()
+        }
+        None => failure(
             DomainErrorClass::Forbidden,
             "route_not_permitted",
             "Configuration patch requires an admitted caller",
-        );
+        ),
     };
-    let context = state.context.get();
-    let source = match caller {
-        Caller::ApiKey { .. } | Caller::Browser { .. } | Caller::BreakGlass => "user",
-        Caller::Agent(_) => match decision.map(|Extension(decision)| decision) {
-            Some(ConfigPatchDecision::Allow) => "agent",
-            Some(ConfigPatchDecision::Deny(reason)) => {
-                return failure(
-                    DomainErrorClass::Forbidden,
-                    "config_patch_forbidden",
-                    reason
-                        .as_deref()
-                        .unwrap_or("Installed policy does not permit this configuration patch"),
-                );
-            }
-            Some(ConfigPatchDecision::Unavailable) | None => return policy_unavailable(),
-        },
-        _ => {
-            return failure(
-                DomainErrorClass::Forbidden,
-                "route_not_permitted",
-                "Configuration patch requires an admitted caller",
-            );
-        }
-    };
+    Err(Box::new(refusal))
+}
 
+/// The public patch for a caller outside the HTTP route: the route's validation, guards,
+/// writer and bodies, answered as the body's JSON.
+pub struct ConfigPatcher {
+    state: Arc<RuntimeState>,
+    publisher: Arc<ConfigEpochPublisher>,
+}
+
+impl ConfigPatcher {
+    /// A patcher over `pool` that publishes through `context`'s configuration publisher. It
+    /// keeps only that publisher, since the context's extensions may own the patcher.
+    pub fn new(pool: Arc<Pool>, context: &FamilyContext) -> Self {
+        Self {
+            state: RuntimeFamily::new(pool, context.home().to_owned()).state,
+            publisher: context.config_publisher(),
+        }
+    }
+
+    /// The tool input schema of the patch's fields, as Python publishes it.
+    pub fn input_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "expected_revision": {"anyOf": [{"type": "integer", "minimum": 0, "maximum": MAX_REVISION}]},
+                "values": {"type": "object", "default": {}},
+                "unset": {"type": "array", "items": {"type": "string"}, "default": []},
+            },
+            "required": ["expected_revision"],
+            "additionalProperties": false,
+        })
+    }
+
+    /// Patches with `arguments`, the HTTP body's fields, for `authority`.
+    pub async fn patch(&self, authority: ConfigPatchAuthority, arguments: &Value) -> Value {
+        let response = match authorize(Some(authority)) {
+            Err(refusal) => *refusal,
+            Ok(source) => {
+                let body = arguments.to_string().into_bytes();
+                match serde_json::from_slice::<Request>(&body) {
+                    Ok(request) => {
+                        let publisher = Some(Arc::clone(&self.publisher));
+                        apply(&self.state, publisher, source, request, &body).await
+                    }
+                    Err(_) => failure(
+                        DomainErrorClass::Validation,
+                        "validation_error",
+                        "Invalid config patch body",
+                    ),
+                }
+            }
+        };
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.ok();
+        bytes
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(|| {
+                json!({"error": {"code": "persistence_indeterminate", "message": "Configuration persistence outcome is indeterminate", "path": [], "retryable": false}})
+            })
+    }
+}
+
+/// The patch after its caller's authority is settled, from the request and its raw body,
+/// published through `publisher` once committed.
+async fn apply(
+    state: &RuntimeState,
+    publisher: Option<Arc<ConfigEpochPublisher>>,
+    source: &'static str,
+    request: Request,
+    body: &[u8],
+) -> Response<Body> {
     let mut values = FlatValues::new();
-    let entries = ordered_values(&body).unwrap_or_else(|| {
+    let entries = ordered_values(body).unwrap_or_else(|| {
         request
             .values
             .into_iter()
@@ -211,10 +299,11 @@ pub(crate) async fn patch(
     };
     match result {
         Ok(committed) => {
-            committed_response(&state, context, committed, |key| {
+            let body = published_body(state, publisher, committed, |key| {
                 public_policy(key).is_some()
             })
-            .await
+            .await;
+            json_response(StatusCode::OK, body)
         }
         Err(PatchError::Probe(refusal)) => {
             json_response(StatusCode::UNPROCESSABLE_ENTITY, refusal.body())
@@ -550,11 +639,21 @@ pub(crate) async fn committed_body(
     committed: Committed,
     includes_key: fn(&str) -> bool,
 ) -> Value {
+    let publisher = context.map(FamilyContext::config_publisher);
+    published_body(state, publisher, committed, includes_key).await
+}
+
+/// [`committed_body`] through `publisher`, the context's configuration publisher.
+async fn published_body(
+    state: &RuntimeState,
+    publisher: Option<Arc<ConfigEpochPublisher>>,
+    committed: Committed,
+    includes_key: fn(&str) -> bool,
+) -> Value {
     let mut failed = BTreeMap::new();
     let mut pending = Vec::new();
     let mut status = "reconcile_failed";
-    if let (Some(context), Ok(pool)) = (context, state.hub()) {
-        let publisher = context.config_publisher();
+    if let (Some(publisher), Ok(pool)) = (publisher, state.hub()) {
         let token = deployment_token(&state.home);
         let revision = committed.revision;
         let result = timeout(state.config_write_wait, async {
