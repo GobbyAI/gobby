@@ -15,9 +15,9 @@ use sha2::{Digest, Sha256};
 
 const CONTRACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contracts/");
 
-/// The recorded tools with no native handler yet.
+/// The recorded tools with no native handler yet; `create_worktree` is handled
+/// (`ag4_checkouts_create`).
 const UNHANDLED: &[&str] = &[
-    "create_worktree",
     "merge_worktree",
     "push_branch",
     "create_clone",

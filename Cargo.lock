@@ -3489,6 +3489,7 @@ dependencies = [
  "futures-util",
  "gobby-core",
  "gobby-runtime",
+ "gobby-voice-wire",
  "regex",
  "reqwest",
  "schemars",

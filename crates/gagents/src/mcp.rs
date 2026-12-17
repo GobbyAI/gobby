@@ -74,6 +74,10 @@ pub(crate) async fn dispatch(
     tool: &str,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
+    if (server, tool) == ("gobby-worktrees", "create_worktree") {
+        return crate::checkout_create::mcp(context, Some(project), caller, session, arguments)
+            .await;
+    }
     if let Some(result) =
         crate::checkout_cleanup::mcp(context, project, caller, server, tool, arguments).await
     {

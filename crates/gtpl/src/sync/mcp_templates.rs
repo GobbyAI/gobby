@@ -16,8 +16,10 @@ use super::BUNDLED_TAG;
 use super::revisions::pool_database_error;
 use crate::{rule_digest::compute_definition_hash, yaml};
 
-pub use model::Config as McpTemplateConfig;
 use model::Template;
+pub use model::{
+    Config as McpTemplateConfig, LaunchConfig, LaunchConfigSource, runtime_launch_config,
+};
 
 /// Detect credential-shaped MCP config fields that cannot be copied as stored.
 pub use instances::has_unprotected_credential;
