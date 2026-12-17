@@ -74,6 +74,17 @@ fn named_git_lookup_replays_only_a_live_admitted_session() {
             assert_eq!(
                 read_preparation_selection(
                     &rows,
+                    machine,
+                    PassProject::Project(AWAY.parse().unwrap()),
+                    &event,
+                    Selection::NamedLiveGit,
+                )
+                .await,
+                Ok(SelectedSession::Miss),
+            );
+            assert_eq!(
+                read_preparation_selection(
+                    &rows,
                     FOREIGN_MACHINE.parse().unwrap(),
                     project,
                     &event,
