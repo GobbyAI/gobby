@@ -82,6 +82,7 @@ mod metrics;
 pub mod preflight;
 pub mod proxy_backend;
 mod py_text;
+pub mod registry;
 pub mod registry_hook;
 pub mod rest;
 pub(crate) mod rest_shapes;
