@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use gobby_terminals::leases::Registry;
 use gobby_terminals::repository::{State, Terminal};
 use gobby_terminals::write::verified_submit::{
-    ComposerProbe, ComposerState, VerifiedSubmitOutcome, VerifiedSubmitRequest,
+    ComposerKey, ComposerProbe, ComposerState, VerifiedSubmitOutcome, VerifiedSubmitRequest,
+    VerifiedWrite, VerifiedWriteGuard,
 };
 use gobby_terminals::write::{
     BoxFuture, Coordinator, Delivery, Kind, Refusal, Runtime, Runtimes, Step, WriteFailure,
@@ -386,6 +387,14 @@ async fn held_retry_checks_the_entire_draft_and_preserves_conflict() -> anyhow::
     Ok(())
 }
 
+struct AllowComposerWrite;
+
+impl VerifiedWriteGuard for AllowComposerWrite {
+    fn allows<'a>(&'a self, _: &'a Terminal, _: VerifiedWrite) -> BoxFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+}
+
 #[tokio::test]
 async fn indeterminate_text_delivery_cannot_resume_by_enter() -> anyhow::Result<()> {
     let (hub, coordinator, script) = fixture(
@@ -419,6 +428,18 @@ async fn indeterminate_text_delivery_cannot_resume_by_enter() -> anyhow::Result<
             .submit_verified(request(id, TEXT), &probe)
             .await?,
         VerifiedSubmitOutcome::Unverified
+    );
+    let lease = coordinator.lock_verified_submit(id).await;
+    assert!(
+        lease
+            .composer_key(
+                &request(id, TEXT),
+                ComposerKey::Enter,
+                &probe,
+                &AllowComposerWrite
+            )
+            .await?
+            .is_none()
     );
     assert_eq!(script.events.lock().unwrap().len(), start);
     assert!(hub.get(id).await?.unresolved_writes.get(ACTION).is_some());
