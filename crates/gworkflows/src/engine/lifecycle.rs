@@ -475,6 +475,7 @@ impl NativeLifecycle {
                     let reason = proxy_reason(denial.reason.as_deref());
                     recovery::remember_block(&mut state, &data, Some(PROXY_STAGE), &reason, &[]);
                     denial.reason = Some(reason);
+                    response::scrub_block(&mut denial);
                     return Ok(outcome(*denial, state, Outcome::Block));
                 }
                 Recheck::EnforcementBlocked(denial) => {
@@ -527,6 +528,12 @@ impl NativeLifecycle {
                 mcp_calls,
             },
         );
+        if turn_end {
+            state.set(
+                "_blocked_turn_end_pending",
+                Value::Bool(response.decision == HookDecision::Block),
+            );
+        }
         // evaluation.py:384-395. A retry-limit escalation is not an original block, so a gate
         // list holding one keeps the recorded block.
         if before_tool

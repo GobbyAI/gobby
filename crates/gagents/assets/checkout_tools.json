@@ -1,0 +1,788 @@
+[
+  {
+    "server": "gobby-worktrees",
+    "name": "create_worktree",
+    "description": "Create a new git worktree for isolated development.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "branch_name": {
+          "type": "string"
+        },
+        "base_branch": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "worktree_path": {
+          "type": "string"
+        },
+        "create_branch": {
+          "type": "boolean",
+          "default": true
+        },
+        "project_path": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "claude",
+            "codex",
+            "droid"
+          ]
+        }
+      },
+      "required": [
+        "branch_name"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "get_worktree",
+    "description": "Get details of a specific worktree.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "worktree_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree_id"
+      ]
+    },
+    "read_only": true
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "list_worktrees",
+    "description": "List worktrees with optional filters. Accepts #N, N, UUID, or prefix for agent_session_id.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string"
+        },
+        "agent_session_id": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "default": 50
+        },
+        "project_id": {
+          "type": "string"
+        },
+        "project_path": {
+          "type": "string"
+        },
+        "machine_id": {
+          "type": "string"
+        }
+      },
+      "required": []
+    },
+    "read_only": true
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "get_worktree_stats",
+    "description": "Get worktree statistics for the project.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project_path": {
+          "type": "string"
+        }
+      },
+      "required": []
+    },
+    "read_only": true
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "get_worktree_by_task",
+    "description": "Get worktree linked to a specific task.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id"
+      ]
+    },
+    "read_only": true
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "claim_worktree",
+    "description": "Claim ownership of a worktree for an agent session. Accepts #N, N, UUID, or prefix for session_id.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "worktree_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree_id",
+        "session_id"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "release_worktree",
+    "description": "Release ownership of a worktree.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "worktree_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree_id"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "delete_worktree",
+    "description": "Delete a registered worktree by ID, or adopt and delete an existing linked worktree by path.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "worktree_id": {
+          "type": "string"
+        },
+        "worktree_path": {
+          "type": "string"
+        },
+        "force": {
+          "type": "boolean",
+          "default": false
+        },
+        "force_delete_branch": {
+          "type": "boolean",
+          "default": false
+        },
+        "project_path": {
+          "type": "string"
+        },
+        "merged_into": {
+          "type": "string",
+          "description": "Local final landing branch for verified deletion; defaults to the stored base"
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "worktree_id"
+          ],
+          "not": {
+            "required": [
+              "worktree_path"
+            ]
+          }
+        },
+        {
+          "required": [
+            "worktree_path"
+          ],
+          "not": {
+            "required": [
+              "worktree_id"
+            ]
+          }
+        }
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "mark_worktree_merged",
+    "description": "Mark a worktree as merged (ready for cleanup).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "worktree_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree_id"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "abandon_worktree",
+    "description": "Mark a worktree as abandoned.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "worktree_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree_id"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "reactivate_worktree",
+    "description": "Reactivate a worktree without merging or deleting it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "worktree_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree_id"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "link_task_to_worktree",
+    "description": "Link a task to an existing worktree.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "worktree_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree_id",
+        "task_id"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "set_worktree_note",
+    "description": "Record the owner, next action and blocker for a registered worktree. The status report shows the note only while it is newer than the tree's last commit or dirty change. An empty blocker records that nothing blocks the tree.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "worktree_id": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "next_action": {
+          "type": "string"
+        },
+        "blocker": {
+          "type": "string"
+        },
+        "eta": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree_id",
+        "owner",
+        "next_action",
+        "blocker"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "sync_worktree",
+    "description": "Sync a worktree with the main branch.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "worktree_id": {
+          "type": "string"
+        },
+        "strategy": {
+          "type": "string",
+          "default": "merge"
+        },
+        "source_branch": {
+          "type": "string"
+        },
+        "project_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree_id"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "merge_worktree",
+    "description": "Merge a worktree's branch into its base branch (or a specified target), reporting any required schema cutover without executing it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "worktree_id": {
+          "type": "string"
+        },
+        "source_branch": {
+          "type": "string"
+        },
+        "target_branch": {
+          "type": "string"
+        },
+        "push": {
+          "type": "boolean",
+          "default": false
+        },
+        "prefer_remote": {
+          "type": "boolean",
+          "default": false
+        },
+        "project_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree_id"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "push_branch",
+    "description": "Push a worktree branch to a remote branch.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "worktree_id": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "remote": {
+          "type": "string",
+          "default": "origin"
+        },
+        "target_branch": {
+          "type": "string"
+        },
+        "force_with_lease": {
+          "type": "boolean",
+          "default": false
+        },
+        "project_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree_id"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "detect_stale_worktrees",
+    "description": "Find worktrees with no activity for a period.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project_path": {
+          "type": "string"
+        },
+        "hours": {
+          "type": "integer",
+          "default": 24
+        },
+        "limit": {
+          "type": "integer",
+          "default": 50
+        }
+      },
+      "required": []
+    },
+    "read_only": true
+  },
+  {
+    "server": "gobby-worktrees",
+    "name": "cleanup_stale_worktrees",
+    "description": "Mark and optionally delete stale worktrees.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project_path": {
+          "type": "string"
+        },
+        "hours": {
+          "type": "integer",
+          "default": 24
+        },
+        "dry_run": {
+          "type": "boolean",
+          "default": true
+        },
+        "delete_git": {
+          "type": "boolean",
+          "default": false
+        },
+        "force_delete_branch": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": []
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-clones",
+    "name": "create_clone",
+    "description": "Create a new git clone for isolated development",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "branch_name": {
+          "type": "string",
+          "description": "Branch to create in the clone (external clones check it out)"
+        },
+        "clone_path": {
+          "type": "string",
+          "description": "Path directly under ~/.gobby/clones/{project}; any other path is refused. Omitted: ~/.gobby/clones/{project}/{branch_name}"
+        },
+        "remote_url": {
+          "type": "string",
+          "description": "External repository to shallow-clone; omit to clone the local repository"
+        },
+        "task_id": {
+          "type": "string",
+          "description": "Optional task ID to link"
+        },
+        "base_branch": {
+          "type": "string",
+          "description": "Local fork base: a branch or origin/<branch> (omitted: the caller's HEAD)"
+        },
+        "depth": {
+          "type": "integer",
+          "description": "External clone depth (default: 1)",
+          "default": 1
+        }
+      },
+      "required": [
+        "branch_name"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-clones",
+    "name": "get_clone",
+    "description": "Get clone by ID",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "clone_id": {
+          "type": "string",
+          "description": "Clone ID"
+        }
+      },
+      "required": [
+        "clone_id"
+      ]
+    },
+    "read_only": true
+  },
+  {
+    "server": "gobby-clones",
+    "name": "list_clones",
+    "description": "List clones with optional status filter",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "Filter by status",
+          "enum": [
+            "active",
+            "syncing",
+            "stale",
+            "merged",
+            "cleanup",
+            "deleting"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Maximum number of results",
+          "default": 50
+        },
+        "machine_id": {
+          "type": "string",
+          "description": "Machine whose clones to list. Omitted or this machine lists local rows; another machine lists its rows through the hub."
+        }
+      }
+    },
+    "read_only": true
+  },
+  {
+    "server": "gobby-clones",
+    "name": "claim_clone",
+    "description": "Claim ownership of a clone for an agent session",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "clone_id": {
+          "type": "string",
+          "description": "Clone ID to claim"
+        }
+      },
+      "required": [
+        "clone_id"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-clones",
+    "name": "release_clone",
+    "description": "Release ownership of a clone",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "clone_id": {
+          "type": "string",
+          "description": "Clone ID to release"
+        }
+      },
+      "required": [
+        "clone_id"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-clones",
+    "name": "get_clone_by_task",
+    "description": "Get clone linked to a specific task",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "description": "Task ID to look up"
+        }
+      },
+      "required": [
+        "task_id"
+      ]
+    },
+    "read_only": true
+  },
+  {
+    "server": "gobby-clones",
+    "name": "link_task_to_clone",
+    "description": "Link a task to an existing clone",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "clone_id": {
+          "type": "string",
+          "description": "Clone ID"
+        },
+        "task_id": {
+          "type": "string",
+          "description": "Task ID to link"
+        }
+      },
+      "required": [
+        "clone_id",
+        "task_id"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-clones",
+    "name": "get_clone_stats",
+    "description": "Get clone statistics (counts by status) for the project",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    },
+    "read_only": true
+  },
+  {
+    "server": "gobby-clones",
+    "name": "detect_stale_clones",
+    "description": "Find clones with no activity for a period",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "hours": {
+          "type": "integer",
+          "description": "Hours of inactivity threshold",
+          "default": 24
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Maximum results",
+          "default": 50
+        }
+      }
+    },
+    "read_only": true
+  },
+  {
+    "server": "gobby-clones",
+    "name": "cleanup_stale_clones",
+    "description": "Mark and optionally delete stale clones",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "hours": {
+          "type": "integer",
+          "description": "Hours of inactivity threshold",
+          "default": 24
+        },
+        "dry_run": {
+          "type": "boolean",
+          "description": "If true, only report what would be cleaned",
+          "default": true
+        },
+        "delete_files": {
+          "type": "boolean",
+          "description": "If true, also delete clone files on disk",
+          "default": false
+        }
+      }
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-clones",
+    "name": "delete_clone",
+    "description": "Delete a clone and its files",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "clone_id": {
+          "type": "string",
+          "description": "Clone ID to delete"
+        },
+        "clone_path": {
+          "type": "string",
+          "description": "Managed clone path to adopt and delete"
+        },
+        "force": {
+          "type": "boolean",
+          "description": "Force deletion even with uncommitted changes",
+          "default": false
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "clone_id"
+          ],
+          "not": {
+            "required": [
+              "clone_path"
+            ]
+          }
+        },
+        {
+          "required": [
+            "clone_path"
+          ],
+          "not": {
+            "required": [
+              "clone_id"
+            ]
+          }
+        }
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-clones",
+    "name": "sync_clone",
+    "description": "Sync a clone with its remote repository",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "clone_id": {
+          "type": "string",
+          "description": "Clone ID to sync"
+        },
+        "direction": {
+          "type": "string",
+          "description": "Sync direction",
+          "enum": [
+            "pull",
+            "push",
+            "both"
+          ],
+          "default": "pull"
+        }
+      },
+      "required": [
+        "clone_id"
+      ]
+    },
+    "read_only": false
+  },
+  {
+    "server": "gobby-clones",
+    "name": "merge_clone",
+    "description": "Merge clone branch to target branch in main repository",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "clone_id": {
+          "type": "string",
+          "description": "Clone ID to merge"
+        },
+        "target_branch": {
+          "type": "string",
+          "description": "Target branch to merge into",
+          "default": "main"
+        }
+      },
+      "required": [
+        "clone_id"
+      ]
+    },
+    "read_only": false
+  }
+]

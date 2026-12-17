@@ -18,6 +18,7 @@ gobby-ai = { path = "../gai" }
 gobby-core = { path = "../gcore", features = ["child-process", "route-family", "postgres-pool"] }
 gobby-runtime = { path = "../gruntime" }
 gobby-sessions = { path = "../gsessions" }
+gobby-tasks = { path = "../gtasks" }
 gobby-templates = { path = "../gtpl" }
 gobby-terminals = { path = "../gterminals" }
 gobby-workflows = { path = "../gworkflows" }
