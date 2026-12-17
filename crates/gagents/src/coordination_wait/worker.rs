@@ -24,8 +24,25 @@ pub struct CoordinationDelivery {
 }
 
 impl CoordinationDelivery {
-    pub async fn deliver(self, _mailbox: &Mailbox, _machine: Uuid) -> bool {
-        false
+    /// Deliver the completion notice to the waiter bound to the worker's trusted
+    /// machine. True once the notice is durable, which lets the worker acknowledge
+    /// the wait; a refused binding or a mailbox error leaves it pending for retry.
+    pub async fn deliver(self, mailbox: &Mailbox, machine: Uuid) -> bool {
+        match mailbox
+            .deliver_coordination_completion(&self.wait.id, self.waiter, machine)
+            .await
+        {
+            Ok(durable) => durable,
+            Err(error) => {
+                tracing::warn!(
+                    target: "gobby",
+                    waiter = %self.waiter,
+                    error_class = error.class().as_str(),
+                    "Coordination notice delivery failed; the worker will retry"
+                );
+                false
+            }
+        }
     }
 }
 
