@@ -448,9 +448,8 @@ pub(super) fn index_overlay_files(
             }
         }
     }
-    // Resolve cross-file local-import calls against the overlay's own symbols.
-    // Calls into inherited (not re-indexed) files miss and degrade to unresolved,
-    // matching pre-resolution behavior; no project-wide file scan is performed.
+    // Resolve cross-file local-import calls against active overlay symbols and
+    // the pinned versions of unshadowed inherited files.
     // A whole-project run also resolves rows an interrupted pass left on files it
     // now skips as current; a narrower run resolves only what it wrote.
     timings.phase("overlay.local_imports");

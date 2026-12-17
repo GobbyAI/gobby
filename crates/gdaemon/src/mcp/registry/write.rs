@@ -195,7 +195,14 @@ async fn write_config(
     Ok(written == 1)
 }
 
-fn validated_url(server: &ServerRow) -> Result<Option<String>> {
+pub(super) fn validate_transport(transport: &str) -> Result<()> {
+    if !matches!(transport, "stdio" | "http" | "sse") {
+        bail!("unsupported MCP transport; supported transports are stdio, http and sse");
+    }
+    Ok(())
+}
+
+pub(super) fn validated_url(server: &ServerRow) -> Result<Option<String>> {
     let url = match server.transport.as_str() {
         "http" | "sse" => {
             let raw = server

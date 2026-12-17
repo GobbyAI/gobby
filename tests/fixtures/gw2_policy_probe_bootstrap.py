@@ -2,7 +2,8 @@
 
 The full-daemon harness runs this script in the backend argv in place of
 ``readiness_bootstrap.py``, which it then runs unchanged. Before the runner starts it wraps the
-worker's ``mcp_tool_policy`` op, the proxy service's before-tool pass, the external dispatch
+worker's policy run (``run_policy``, which both the ``mcp_tool_policy`` op and the private HTTP
+policy pass reach), the proxy service's before-tool pass, the external dispatch
 and the compatibility endpoint's dispatch project, and appends one JSON line per event to
 ``<home>/gw2-policy.jsonl``:
 
@@ -215,26 +216,37 @@ def install(home: Path) -> None:
 
     patch.object(WorkerFacade, "_invoke", marking_invoke).start()
 
-    original_op = mcp_policy.mcp_tool_policy
+    # Both policy transports reach ``run_policy`` through the module: the worker op
+    # ``mcp_tool_policy`` and the private HTTP pass (``WorkerFacade.mcp_policy``).
+    original_op = mcp_policy.run_policy
 
     @functools.wraps(original_op)
-    async def recorded_op(request: dict[str, object]) -> dict[str, object]:
+    async def recorded_op(
+        request: dict[str, object], *, compact_before: bool = False
+    ) -> dict[str, object]:
+        # A compact before pass carries the tool identity under ``caller``.
+        caller = request.get("caller")
+        seen = (
+            {**request, **caller}
+            if compact_before and request.get("phase") == "before" and isinstance(caller, dict)
+            else request
+        )
         _append(
             home,
             {
                 "event": "op",
-                "phase": request.get("phase"),
-                "resolve": request.get("resolve"),
-                "server_name": request.get("server_name"),
-                "tool_name": request.get("tool_name"),
+                "phase": seen.get("phase"),
+                "resolve": seen.get("resolve"),
+                "server_name": seen.get("server_name"),
+                "tool_name": seen.get("tool_name"),
             },
         )
         token = _IN_OP.set(True)
         try:
-            reply = await original_op(request)
+            reply = await original_op(request, compact_before=compact_before)
         finally:
             _IN_OP.reset(token)
-        arguments = request.get("arguments")
+        arguments = seen.get("arguments")
         if (
             reply.get("decision") == "allow"
             and reply.get("tool_name") == "echo_payload"
@@ -255,7 +267,7 @@ def install(home: Path) -> None:
             home,
             {
                 "event": "op_reply",
-                "phase": request.get("phase"),
+                "phase": seen.get("phase"),
                 "decision": reply.get("decision"),
                 "server_name": reply.get("server_name"),
                 "tool_name": reply.get("tool_name"),
@@ -265,7 +277,7 @@ def install(home: Path) -> None:
         )
         return reply
 
-    patch.object(mcp_policy, "mcp_tool_policy", recorded_op).start()
+    patch.object(mcp_policy, "run_policy", recorded_op).start()
 
     original_pass = ToolProxyService._apply_before_tool_enforcement
 
