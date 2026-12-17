@@ -226,17 +226,20 @@ impl Quiet {
         let fd = file.as_raw_fd();
         let saved = settings(fd).ok_or(Stop::EchoStuck)?;
         let quiet = Self { file, saved };
-        let mut changed = saved;
         // With ISIG off, the interrupt, quit and suspend keys arrive as bytes, so no signal
         // from the keyboard can end the process while echo is off.
-        changed.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG);
+        const OFF: libc::tcflag_t = libc::ECHO | libc::ICANON | libc::ISIG;
+        let mut changed = saved;
+        changed.c_lflag &= !OFF;
         changed.c_cc[libc::VMIN] = 1;
         changed.c_cc[libc::VTIME] = 0;
         // SAFETY: `fd` is open for the call, and `changed` is a complete termios value.
         let set = unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &raw const changed) };
-        // tcsetattr succeeds when any change applies, so the result is read back.
-        let off = settings(fd).is_some_and(|now| now.c_lflag & libc::ECHO == 0);
-        if set != 0 || !off {
+        // tcsetattr succeeds when any change applies, so every change is read back.
+        let applied = settings(fd).is_some_and(|now| {
+            now.c_lflag & OFF == 0 && now.c_cc[libc::VMIN] == 1 && now.c_cc[libc::VTIME] == 0
+        });
+        if set != 0 || !applied {
             return Err(Stop::EchoStuck);
         }
         Ok(quiet)
