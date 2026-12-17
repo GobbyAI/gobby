@@ -41,6 +41,13 @@ enum GraphClearMode {
     BestEffort,
 }
 
+/// Install one in a family context's extensions before composing maintenance surfaces.
+#[derive(Default)]
+pub struct MaintenanceCoordination {
+    jobs: Arc<Jobs>,
+    graph_exclusion: Arc<tokio::sync::Mutex<()>>,
+}
+
 struct Maintenance {
     store: MemoryStore,
     context: FamilyContext,
@@ -52,11 +59,14 @@ struct Maintenance {
 impl Maintenance {
     fn new(context: &FamilyContext) -> Option<Arc<Self>> {
         let store = MemoryStore::new(context.serve_pool()?, context.clone());
+        let coordination = context
+            .extension::<MaintenanceCoordination>()
+            .unwrap_or_default();
         Some(Arc::new(Self {
             store,
             context: context.clone(),
-            jobs: Arc::new(Jobs::default()),
-            graph_exclusion: Arc::default(),
+            jobs: Arc::clone(&coordination.jobs),
+            graph_exclusion: Arc::clone(&coordination.graph_exclusion),
             reindex: Reindex::default(),
         }))
     }

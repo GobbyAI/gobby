@@ -6,6 +6,8 @@
 mod allow_audit;
 #[path = "hooks_policy/gateway_boundary.rs"]
 mod gateway_boundary;
+#[path = "hooks_policy/host_lending.rs"]
+mod host_lending;
 #[path = "hooks_policy/observer_host.rs"]
 mod observer_host;
 #[path = "hooks_policy/proxy_block_audit.rs"]
@@ -1299,6 +1301,7 @@ fn seams(hub: &Hub) -> PolicySeams {
 
 fn seams_with_config(hub: &Hub, config: watch::Receiver<ConfigEpoch>) -> PolicySeams {
     PolicySeams {
+        hub_paths: None,
         proxies: Arc::new(NoProxies),
         observer_host: ObserverHost {
             user_home: hub.home.clone(),

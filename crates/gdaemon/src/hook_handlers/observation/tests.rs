@@ -1,0 +1,50 @@
+use super::*;
+use crate::hook_handlers::test_support::{assert_unavailable, event};
+
+#[tokio::test]
+async fn scaffold_reports_unavailable() {
+    let kind = HookEventType::Setup;
+    assert_unavailable(kind, setup(&mut event(kind)).await);
+    let kind = HookEventType::UserPromptExpansion;
+    assert_unavailable(kind, user_prompt_expansion(&mut event(kind)).await);
+    let kind = HookEventType::PostToolBatch;
+    assert_unavailable(kind, post_tool_batch(&mut event(kind)).await);
+    let kind = HookEventType::Notification;
+    assert_unavailable(kind, notification(&mut event(kind)).await);
+    let kind = HookEventType::MessageDisplay;
+    assert_unavailable(kind, message_display(&mut event(kind)).await);
+    let kind = HookEventType::DirectoryAdded;
+    assert_unavailable(kind, directory_added(&mut event(kind)).await);
+    let kind = HookEventType::BeforeToolSelection;
+    assert_unavailable(kind, before_tool_selection(&mut event(kind)).await);
+    let kind = HookEventType::BeforeModel;
+    assert_unavailable(kind, before_model(&mut event(kind)).await);
+    let kind = HookEventType::AfterModel;
+    assert_unavailable(kind, after_model(&mut event(kind)).await);
+    let kind = HookEventType::PreModelSwitch;
+    assert_unavailable(kind, pre_model_switch(&mut event(kind)).await);
+    let kind = HookEventType::PostModelSwitch;
+    assert_unavailable(kind, post_model_switch(&mut event(kind)).await);
+    let kind = HookEventType::PermissionRequest;
+    assert_unavailable(kind, permission_request(&mut event(kind)).await);
+    let kind = HookEventType::PermissionDenied;
+    assert_unavailable(kind, permission_denied(&mut event(kind)).await);
+    let kind = HookEventType::TaskCreated;
+    assert_unavailable(kind, task_created(&mut event(kind)).await);
+    let kind = HookEventType::TaskCompleted;
+    assert_unavailable(kind, task_completed(&mut event(kind)).await);
+    let kind = HookEventType::TeammateIdle;
+    assert_unavailable(kind, teammate_idle(&mut event(kind)).await);
+    let kind = HookEventType::InstructionsLoaded;
+    assert_unavailable(kind, instructions_loaded(&mut event(kind)).await);
+    let kind = HookEventType::ConfigChange;
+    assert_unavailable(kind, config_change(&mut event(kind)).await);
+    let kind = HookEventType::CwdChanged;
+    assert_unavailable(kind, cwd_changed(&mut event(kind)).await);
+    let kind = HookEventType::FileChanged;
+    assert_unavailable(kind, file_changed(&mut event(kind)).await);
+    let kind = HookEventType::Elicitation;
+    assert_unavailable(kind, elicitation(&mut event(kind)).await);
+    let kind = HookEventType::ElicitationResult;
+    assert_unavailable(kind, elicitation_result(&mut event(kind)).await);
+}

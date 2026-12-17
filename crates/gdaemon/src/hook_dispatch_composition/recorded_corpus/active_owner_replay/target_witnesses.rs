@@ -69,10 +69,10 @@ async fn recorded_session_start_propagates_the_project_resolver_failure() -> Res
     Ok(())
 }
 
-struct ProjectResolverFault<'a> {
-    cwd: &'a str,
-    calls: AtomicUsize,
-    error: DispatchError,
+pub(super) struct ProjectResolverFault<'a> {
+    pub(super) cwd: &'a str,
+    pub(super) calls: AtomicUsize,
+    pub(super) error: DispatchError,
 }
 
 impl ProjectReads for ProjectResolverFault<'_> {
