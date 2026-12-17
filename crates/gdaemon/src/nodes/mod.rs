@@ -16,6 +16,7 @@ pub mod report_inbox;
 pub mod reported_panes;
 #[cfg(unix)]
 pub mod skills;
+pub mod terminate_verdict;
 
 use channel::ChannelTiming;
 use gobby_core::postgres_pool::Pool;
