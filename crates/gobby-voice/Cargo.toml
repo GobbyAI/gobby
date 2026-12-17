@@ -18,29 +18,47 @@ path = "src/bin/gvoice.rs"
 required-features = ["local-tts"]
 
 [features]
-local-tts = ["dep:hound"]
+local-tts = [
+    "dep:anyhow",
+    "dep:candle-core",
+    "dep:candle-nn",
+    "dep:candle-transformers",
+    "dep:hound",
+    "dep:libc",
+    "dep:rustfft",
+    "dep:tokenizers",
+    "tokio/io-std",
+]
+local-tts-metal = ["local-tts", "candle-transformers/metal"]
 
 [lints]
 workspace = true
 
 [dependencies]
+anyhow = { version = "1", optional = true }
 axum = { version = "0.8", default-features = false }
 base64 = "0.22"
 bytes = "1"
+candle-core = { version = "=0.11.1", optional = true }
+candle-nn = { version = "=0.11.1", optional = true }
+candle-transformers = { version = "=0.11.1", optional = true }
 fancy-regex = "=0.11.0"
 futures-util = "0.3"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process", "route-family"] }
 gobby-runtime = { path = "../gruntime" }
 gobby-voice-wire = { path = "../gvoice-wire" }
 hound = { version = "=3.5.1", optional = true }
+libc = { version = "0.2", optional = true }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+rustfft = { version = "=6.4.1", optional = true }
 schemars = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "=0.10.9"
 tempfile = "3"
 thiserror = "2"
+tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"], optional = true }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 

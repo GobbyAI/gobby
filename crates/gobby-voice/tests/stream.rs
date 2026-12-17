@@ -405,6 +405,8 @@ mod local_tts {
         let cancel = Instant::now();
         engine.send(Command::Cancel { id: 1 }).await;
         engine.send(request(2, REPLACEMENT)).await;
+        // Observe the worker interrupting its send while stdout is still unread.
+        wait_for_kind(&events, 1, "cancelled_during_backpressure").await;
         loop {
             match engine.recv().await {
                 Some(Event::Pcm { id: 1, .. }) => {}
