@@ -61,7 +61,7 @@ fn dormant_dispatch_replays_all_active_pipeline_cases() -> Result<()> {
             anyhow::ensure!(ids.insert(id.to_owned()), "duplicate active ID {id}");
             setup_count += row["setup"].as_array().context("ordered setup")?.len();
             // An assertion in a reused witness must not hide subsequent cases.
-            let result = match std::panic::catch_unwind(|| replay(row, &manifest)) {
+            let result = match std::panic::catch_unwind(|| replay(row, &manifest, false)) {
                 Ok(result) => result,
                 Err(_) => Err(anyhow::anyhow!("dispatch panicked")),
             };
@@ -89,6 +89,28 @@ fn dormant_dispatch_replays_all_active_pipeline_cases() -> Result<()> {
     anyhow::ensure!(
         harness_errors == 0,
         "active replay: {harness_errors} harness errors"
+    );
+    Ok(())
+}
+
+#[test]
+fn replay_accounts_for_consumed_fixture_startup_mark() -> Result<()> {
+    let manifest: Value = serde_json::from_str(corpus_file!("manifest.json"))?;
+    let corpus: Value = serde_json::from_str(corpus_file!("cases/edge.json"))?;
+    let case = corpus["cases"]
+        .as_array()
+        .context("recorded session start cases")?
+        .iter()
+        .find(|case| case["id"] == "claude-first-prompt-activates-deferred-session")
+        .context("recorded first prompt case")?;
+    let (_, _, details) = replay(case, &manifest, true)?;
+    assert!(
+        !details.contains("first stop for full proof: native session binding missing"),
+        "the target consumed the fixture mark and bound the session: {details}"
+    );
+    assert!(
+        details.contains("1 deferred setup"),
+        "account for the deferred setup separately from bound deliveries: {details}"
     );
     Ok(())
 }
@@ -137,7 +159,11 @@ fn identity(row: &Value) -> Result<(&str, &str)> {
     ))
 }
 
-fn replay(row: &Value, manifest: &Value) -> Result<(&'static str, Verdict, String)> {
+fn replay(
+    row: &Value,
+    manifest: &Value,
+    seed_fixture_startup_mark: bool,
+) -> Result<(&'static str, Verdict, String)> {
     if row["scenario"] == "node_session_missing_row" {
         return Ok((
             "none",
@@ -145,7 +171,7 @@ fn replay(row: &Value, manifest: &Value) -> Result<(&'static str, Verdict, Strin
             "node front-door session lookup precedes this admitted composition".into(),
         ));
     }
-    let (_, external) = identity(row)?;
+    let (source, external) = identity(row)?;
     let setup = row["setup"].as_array().context("recorded setup")?;
     let mut seed_row = row.clone();
     // Reuse the isolated project, machine and rule seed. Startup owns the local session.
@@ -243,6 +269,23 @@ fn replay(row: &Value, manifest: &Value) -> Result<(&'static str, Verdict, Strin
                 )
                 .await
                 .with_context(|| format!("setup delivery {index}"))?;
+                if seed_fixture_startup_mark && index == 0 {
+                    anyhow::ensure!(observed.event_type == HookEventType::SessionStart);
+                    anyhow::ensure!(observed.error.is_none());
+                    anyhow::ensure!(
+                        bound_session(&composition, source, external)
+                            .await?
+                            .is_none()
+                    );
+                    pool.get()
+                        .await?
+                        .execute(
+                            "INSERT INTO session_startup_marks (machine_id, source, external_id)
+                             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                            &[&HUB.to_string(), &source, &external],
+                        )
+                        .await?;
+                }
                 if let Some(error) = observed.error {
                     setup_errors.push(format!("{index}: {error}"));
                 } else {
@@ -263,6 +306,26 @@ fn replay(row: &Value, manifest: &Value) -> Result<(&'static str, Verdict, Strin
                 "active-corpus-target",
             )
             .await?;
+            if seed_fixture_startup_mark {
+                anyhow::ensure!(
+                    observed.session_bound,
+                    "fixture target must bind the session"
+                );
+                let mark_present: bool = pool
+                    .get()
+                    .await?
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM session_startup_marks
+                     WHERE machine_id = $1 AND source = $2 AND external_id = $3)",
+                        &[&HUB.to_string(), &source, &external],
+                    )
+                    .await?
+                    .get(0);
+                anyhow::ensure!(
+                    !mark_present,
+                    "fixture target must consume the startup mark"
+                );
+            }
             let trace = std::mem::take(&mut *fixture.steps.lock().unwrap());
             let rule_decision = rules
                 .decisions
