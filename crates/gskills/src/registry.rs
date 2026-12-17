@@ -205,6 +205,28 @@ impl Registry {
     }
 }
 
+/// Read metadata for each installed, enabled skill visible to the admitted project.
+pub async fn installed_trigger_metadata(
+    pool: &Pool,
+    project: Option<Uuid>,
+) -> Result<Vec<(String, Option<Value>)>, DomainError> {
+    let rows = pool
+        .transaction(None, async |tx| -> Result<_, Failure> {
+            Ok(repo::list_trigger_metadata(tx, project).await?)
+        })
+        .await?;
+    rows.into_iter()
+        .map(|(name, metadata)| {
+            let metadata = metadata
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(DomainError::internal)?;
+            Ok((name, metadata))
+        })
+        .collect()
+}
+
 /// Resolve presence into column changes. Python stores an empty `allowed_tools` list or
 /// an empty `metadata` mapping as NULL, and so does this.
 fn changes(request: SkillUpdate) -> Result<Changes, DomainError> {
