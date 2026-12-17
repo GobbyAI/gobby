@@ -714,10 +714,50 @@ fn spawn_workspace_grants_only_the_registered_checkout_with_external_authority()
         assert!(!admitted.reads.contains(&checkout));
         assert!(!admitted.writes.contains(&checkout));
 
+        #[cfg(unix)]
+        {
+            let alias = checkout.with_file_name("checkout-alias");
+            std::os::unix::fs::symlink(&checkout, &alias).unwrap();
+            for path in [&alias, &checkout] {
+                let connection = fixture.pool.get().await.unwrap();
+                connection
+                    .execute(
+                        "UPDATE worktrees SET worktree_path = $1 WHERE id = 'a7000000-0000-4000-8000-000000000001'",
+                        &[&path.to_str().unwrap()],
+                    )
+                    .await
+                    .unwrap();
+                drop(connection);
+                if path == &alias {
+                    let aliased = spawn_grants(&fixture, &request, &[], true, false)
+                        .await
+                        .unwrap();
+                    assert_eq!(aliased, restricted);
+                }
+            }
+        }
+
+        let connection = fixture.pool.get().await.unwrap();
+        connection
+            .batch_execute(
+                "INSERT INTO machines (id, hostname, owner_user_id)
+                 SELECT 'a4000000-0000-4000-8000-000000000002', 'foreign-workspace-fixture', owner_user_id
+                 FROM machines WHERE id = 'a4000000-0000-4000-8000-000000000001';
+                 UPDATE worktrees SET machine_id = 'a4000000-0000-4000-8000-000000000002'
+                 WHERE id = 'a7000000-0000-4000-8000-000000000001';",
+            )
+            .await
+            .unwrap();
+        drop(connection);
+        let foreign = spawn_grants(&fixture, &request, &[], true, false)
+            .await
+            .unwrap();
+        assert!(!foreign.extra_write_paths.contains(&checkout));
+
         let connection = fixture.pool.get().await.unwrap();
         connection
             .execute(
-                "UPDATE worktrees SET status = 'merged' WHERE id = 'a7000000-0000-4000-8000-000000000001'",
+                "UPDATE worktrees SET status = 'merged', machine_id = 'a4000000-0000-4000-8000-000000000001' WHERE id = 'a7000000-0000-4000-8000-000000000001'",
                 &[],
             )
             .await
@@ -727,5 +767,31 @@ fn spawn_workspace_grants_only_the_registered_checkout_with_external_authority()
             .await
             .unwrap();
         assert!(!stale.extra_write_paths.contains(&checkout));
+    });
+}
+
+#[test]
+fn spawn_workspace_uses_the_persistent_owner_and_read_only_history() {
+    fixture(async |fixture| {
+        let mut request = named_request();
+        request.persistent = true;
+        let project = fixture.root().join(NAME);
+        let definition = project.join(DEFINITION);
+        let current = definition.join("current");
+        let history = definition.join("history");
+        fixture
+            .bind(&fixture.root(), &request)
+            .await
+            .expect("seed persistent owner via the definition binder");
+        fs::create_dir_all(&history).unwrap();
+        let grants = spawn_grants(&fixture, &request, &[], false, false)
+            .await
+            .expect("the same seat reuses its persistent owner");
+        assert_eq!(
+            grants.reads,
+            [current.clone(), project.join("README.md"), history]
+        );
+        assert_eq!(grants.writes.as_slice(), std::slice::from_ref(&current));
+        assert_eq!(grants.extra_write_paths, [current]);
     });
 }
