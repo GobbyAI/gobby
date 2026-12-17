@@ -4,10 +4,10 @@ use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::model::{Error, Node, Workspace, python_repr};
+use super::model::{Error, Node, Pane, Workspace, python_repr};
 use super::read_ws::WorkspaceReadSelection;
 use super::ws::WorkspaceOpError;
-use super::{read_selection, repository, snapshot};
+use super::{STATEMENT_LIMIT, read_selection, repository, snapshot};
 
 /// Local workspace row access shared by the WebSocket and MCP readers.
 pub struct WorkspaceReadStore {
@@ -82,6 +82,32 @@ impl WorkspaceReadStore {
         })
     }
 
+    /// The workspace and current row of this machine's `pane`, projected as a snapshot
+    /// projects it.
+    pub async fn pane(&self, pane: Uuid) -> Result<Option<(String, Value)>, WorkspaceOpError> {
+        self.pool
+            .transaction_with_local(Some(STATEMENT_LIMIT), None, async |tx| {
+                let row = tx
+                    .query_opt(
+                        "SELECT w.id, to_jsonb(p)::text
+                         FROM workspace_panes p
+                         JOIN workspace_tabs t ON t.id = p.tab_id
+                         JOIN workspaces w ON w.id = t.workspace_id
+                         WHERE p.id = $1 AND w.machine_id = $2",
+                        &[&pane, &self.machine],
+                    )
+                    .await?;
+                let Some(row) = row else { return Ok(None) };
+                let pane: Pane = serde_json::from_str(row.get(1))?;
+                Ok(Some((
+                    row.get::<_, Uuid>(0).to_string(),
+                    serde_json::to_value(pane)?,
+                )))
+            })
+            .await
+            .map_err(operation_error)
+    }
+
     pub async fn list(&self, node: Option<&str>) -> Result<Value, WorkspaceOpError> {
         self.require_local_node(node, false).await?;
         self.list_rows(self.machine).await
@@ -95,7 +121,7 @@ impl WorkspaceReadStore {
 
     async fn list_rows(&self, machine: Uuid) -> Result<Value, WorkspaceOpError> {
         self.pool
-            .transaction(None, async |tx| {
+            .transaction_with_local(Some(STATEMENT_LIMIT), None, async |tx| {
                 let rows = tx
                     .query(
                         "SELECT to_jsonb(w)::text FROM workspaces w WHERE machine_id = $1 ORDER BY ref",
@@ -112,7 +138,7 @@ impl WorkspaceReadStore {
             .map_err(operation_error)
     }
 
-    async fn require_local_node(
+    pub(super) async fn require_local_node(
         &self,
         node: Option<&str>,
         confined: bool,
@@ -148,7 +174,7 @@ impl WorkspaceReadStore {
         let reference = node.parse::<i32>().ok();
         let name = (id.is_none() && reference.is_none()).then_some(node);
         self.pool
-            .transaction(None, async |tx| {
+            .transaction_with_local(Some(STATEMENT_LIMIT), None, async |tx| {
                 let nodes = tx
                     .query(
                         "SELECT m.id, m.ref, m.hostname FROM machines m

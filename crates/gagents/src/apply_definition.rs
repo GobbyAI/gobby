@@ -526,6 +526,7 @@ async fn apply_prepared<B: DefinitionWorkspaceBinding>(
             workspace: Some(WorkspaceChange {
                 binding,
                 persistent: plan.persistent,
+                preserve_injection_on_same_directory: false,
             }),
             reset_pane_label: true,
         },

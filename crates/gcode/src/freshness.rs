@@ -111,9 +111,9 @@ pub(crate) fn summarize_paths(paths: &[String]) -> String {
     }
 }
 
-/// The whole-project stale paths a `ProjectRead` pass computed, handed to grep so it
-/// does not walk the checkout again. `stale` is `None` when the pass did not compute
-/// that set; grep then computes it itself.
+/// The stale paths in scope after a freshness pass, handed to grep so it does not walk
+/// the checkout again. `stale` is `None` when the pass does not know that set; grep then
+/// computes it itself.
 pub(crate) struct ReadFreshness {
     pub(crate) status: FreshnessStatus,
     pub(crate) stale: Option<Vec<String>>,
@@ -143,7 +143,7 @@ pub(crate) fn ensure_read_fresh(
             FreshnessScope::Files(paths) => Some(paths.as_slice()),
         };
         let stale = stale_served_paths(&mut conn, ctx, files)?;
-        let known = matches!(scope, FreshnessScope::ProjectRead).then(|| stale.clone());
+        let known = Some(stale.clone());
         let status = if stale.is_empty() {
             FreshnessStatus::Checked
         } else {
@@ -160,8 +160,14 @@ pub(crate) fn ensure_read_fresh(
         FreshnessScope::Project => project_freshness(ctx)?,
         FreshnessScope::Files(paths) => files_freshness(ctx, &paths)?,
     };
-    // A busy refresh lock serves the index as it stands, so grep reads no stale path.
-    let stale = matches!(status, FreshnessStatus::SkippedBusy(_)).then(Vec::new);
+    // A completed refresh leaves nothing stale in scope, and a busy refresh lock serves the
+    // index as it stands. A degraded refresh may have stopped before changing rows, so its
+    // stale set stays unknown.
+    let stale = matches!(
+        status,
+        FreshnessStatus::Checked | FreshnessStatus::SkippedBusy(_)
+    )
+    .then(Vec::new);
     Ok(ReadFreshness { status, stale })
 }
 
@@ -228,16 +234,11 @@ fn refresh_project(ctx: &Context, deadline: Option<Instant>) -> anyhow::Result<F
     Ok(freshness_from_lock(result))
 }
 
-/// Explicit-file freshness. Overlay reads skip the refresh when every requested
-/// file matches the version the overlay serves for it, so no other file's refresh
+/// Explicit-file freshness. A read skips the lock and the refresh when every requested
+/// file matches the version the checkout serves for it, so no other file's refresh
 /// can certify it.
 fn files_freshness(ctx: &Context, paths: &[PathBuf]) -> anyhow::Result<FreshnessStatus> {
-    if matches!(ctx.index_scope, ProjectIndexScope::Overlay { .. })
-        && !overlay_files_need_refresh(ctx, paths)?
-    {
-        return Ok(FreshnessStatus::Checked);
-    }
-    if paths.is_empty() {
+    if !files_need_refresh(ctx, paths)? {
         return Ok(FreshnessStatus::Checked);
     }
     let _guard = FreshnessGuard::enter();
@@ -438,14 +439,17 @@ fn project_last_indexed_at(
     }
 }
 
-/// Read-only gate for explicit files in an overlay checkout. Each requested file
-/// is judged on its own content: the worktree copy must match the version the
-/// overlay serves for it, so no other file's refresh can certify it.
-fn overlay_files_need_refresh(ctx: &Context, paths: &[PathBuf]) -> anyhow::Result<bool> {
+/// Read-only gate for explicit files. Each requested file is judged on its own
+/// content: the copy on disk must match the version the checkout serves for it, so
+/// no other file's refresh can certify it.
+fn files_need_refresh(ctx: &Context, paths: &[PathBuf]) -> anyhow::Result<bool> {
+    if paths.is_empty() {
+        return Ok(false);
+    }
     let mut conn = db::connect_readonly(&ctx.database_url)?;
     for path in paths {
         let file = crate::index::normalize_storage_path(path);
-        let served = overlay_served_content_hash(&mut conn, ctx, &file)?;
+        let served = served_content_hash(&mut conn, ctx, &file)?;
         if api::explicit_file_changed(
             &ctx.project_root,
             &file,
@@ -461,28 +465,24 @@ fn overlay_files_need_refresh(ctx: &Context, paths: &[PathBuf]) -> anyhow::Resul
     Ok(false)
 }
 
-/// Content hash of the version an overlay serves for `file_path`: its own row,
-/// else the parent row it does not shadow. `None` when it serves no file there.
-fn overlay_served_content_hash(
+/// Content hash of the version the checkout serves for `file_path`: its own row,
+/// else, in an overlay, the pin it does not shadow. `None` when it serves no file there.
+fn served_content_hash(
     conn: &mut postgres::Client,
     ctx: &Context,
     file_path: &str,
 ) -> anyhow::Result<Option<String>> {
-    let ProjectIndexScope::Overlay {
-        overlay_project_id, ..
-    } = &ctx.index_scope
-    else {
-        return Ok(None);
-    };
     let Some(machine_id) = visibility::machine_uuid_or_invisible(&ctx.machine_id) else {
         return Ok(None);
     };
-    let Some(overlay_project_id) = visibility::project_uuid_or_invisible(overlay_project_id) else {
+    let Some(project_id) = visibility::project_uuid_or_invisible(visibility::scope_project_id(ctx))
+    else {
         return Ok(None);
     };
-    // The selectors visibility reads: the overlay's own rows, then the pins for
-    // paths it does not shadow. Parent rows never serve.
-    let selectors = visibility::file_selectors_sql("$1", "$2", true);
+    // The selectors visibility reads: the checkout's own rows, then an overlay's pins
+    // for paths it does not shadow. Parent rows never serve.
+    let include_pins = matches!(ctx.index_scope, ProjectIndexScope::Overlay { .. });
+    let selectors = visibility::file_selectors_sql("$1", "$2", include_pins);
     let row = conn.query_opt(
         &format!(
             "SELECT served.content_hash
@@ -490,7 +490,7 @@ fn overlay_served_content_hash(
              WHERE served.file_path = $3
              LIMIT 1"
         ),
-        &[&machine_id, &overlay_project_id, &file_path],
+        &[&machine_id, &project_id, &file_path],
     )?;
     Ok(row.map(|row| row.try_get::<_, String>(0)).transpose()?)
 }

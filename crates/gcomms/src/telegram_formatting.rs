@@ -464,7 +464,7 @@ fn escape_html(value: &str, quote: bool) -> String {
 }
 
 /// Python's `str.isspace`, which also counts the four C0 separators U+001C..U+001F.
-fn py_isspace(ch: char) -> bool {
+pub(crate) fn py_isspace(ch: char) -> bool {
     matches!(
         ch,
         '\t'..='\r'
@@ -489,7 +489,7 @@ fn py_isalnum(ch: char) -> bool {
     )
 }
 
-fn py_strip(value: &str) -> &str {
+pub(crate) fn py_strip(value: &str) -> &str {
     value.trim_matches(py_isspace)
 }
 

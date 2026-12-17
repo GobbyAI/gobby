@@ -53,10 +53,17 @@ fn json_number(parsed: &PyValue) -> Option<Value> {
     }
 }
 
-// `float()` strips Python whitespace, reads Unicode decimal digits as ASCII, and admits
-// underscores only between digits; the rest of its grammar (sign, exponent, `inf`, `nan`)
-// matches Rust's `f64` parse.
+/// [`parse_float`] as a JSON number; `None` for an infinity or a NaN, which JSON cannot hold.
 fn python_float(text: &str) -> Option<Value> {
+    Number::from_f64(parse_float(text)?).map(Value::Number)
+}
+
+/// Python `float(text)`, or `None` where it raises `ValueError`.
+///
+/// `float()` strips Python whitespace, reads Unicode decimal digits as ASCII, and admits
+/// underscores only between digits; the rest of its grammar (sign, exponent, `inf`, `nan`)
+/// matches Rust's `f64` parse. Infinities, NaN and overflow to an infinity are kept.
+pub(crate) fn parse_float(text: &str) -> Option<f64> {
     let ascii = pystr::strip(text)
         .chars()
         .map(|character| {
@@ -81,8 +88,7 @@ fn python_float(text: &str) -> Option<Value> {
         }
         digits.push(char::from(byte));
     }
-    let parsed: f64 = digits.parse().ok()?;
-    Number::from_f64(parsed).map(Value::Number)
+    digits.parse().ok()
 }
 
 /// The ASCII digit of a Unicode decimal digit, read through Python's `int()`.
@@ -98,7 +104,7 @@ fn unicode_digit(character: char) -> Option<char> {
 mod tests {
     use serde_json::json;
 
-    use super::{coerce_value, numeric};
+    use super::{coerce_value, numeric, parse_float};
 
     #[test]
     fn float_underscores_sit_between_digits() {
@@ -129,5 +135,34 @@ mod tests {
             numeric("18446744073709551618.5"),
             Some(json!(18446744073709551618.5))
         );
+    }
+
+    /// pipeline_executor_steps.py:157-166: a wait timeout goes through `float()`, which keeps
+    /// infinities, NaN and overflow. JSON has no such numbers, so the JSON form stays `None`.
+    #[test]
+    fn float_parse_keeps_infinity_nan_and_overflow() {
+        let nines = "9".repeat(400);
+        let wide = format!("{nines}.5");
+        let infinite = ["inf", " +Infinity ", "1e999", nines.as_str(), wide.as_str()];
+        assert_eq!(infinite.map(parse_float), [Some(f64::INFINITY); 5]);
+        assert_eq!(
+            ["-inf", "-1e999"].map(parse_float),
+            [Some(f64::NEG_INFINITY); 2]
+        );
+        for text in ["nan", "-NaN"] {
+            assert!(parse_float(text).is_some_and(f64::is_nan), "{text}");
+        }
+        assert_eq!(parse_float(" 1_0.5 "), Some(10.5));
+        assert_eq!(parse_float("\u{663}\u{660}"), Some(30.0));
+        assert_eq!(
+            ["", "abc", "1__0", "0x10", "infin"].map(parse_float),
+            [None; 5]
+        );
+        for text in infinite
+            .into_iter()
+            .chain(["-inf", "-1e999", "nan", "-NaN"])
+        {
+            assert_eq!(numeric(text), None, "{text}");
+        }
     }
 }

@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 
 use crate::{
     search::Search,
-    store::{ListFilter, MemoryStore, MemoryType, Visibility},
+    store::{ListFilter, MemoryLookup, MemoryStore, MemoryType, Visibility},
+    write::policy::py_strip,
 };
 
 pub(crate) const PREFIX: &str = "/api/memories";
@@ -61,6 +62,9 @@ struct ListQuery {
     memory_type: Option<MemoryType>,
     limit: Option<i64>,
     offset: Option<i64>,
+    tags_all: Option<String>,
+    tags_any: Option<String>,
+    tags_none: Option<String>,
     #[serde(default)]
     visibility: Visibility,
 }
@@ -68,16 +72,31 @@ struct ListQuery {
 async fn list(State(state): State<StoreState>, Query(query): Query<ListQuery>) -> Reply {
     let store = state.get().ok_or_else(unavailable)?;
     store
-        .list(ListFilter {
-            project_id: query.project_id.as_deref(),
-            memory_type: query.memory_type,
-            limit: query.limit.unwrap_or(50),
-            offset: query.offset.unwrap_or_default(),
-            visibility: query.visibility,
-        })
+        .list_with_tags(
+            ListFilter {
+                project_id: query.project_id.as_deref(),
+                memory_type: query.memory_type,
+                limit: query.limit.unwrap_or(50),
+                offset: query.offset.unwrap_or_default(),
+                visibility: query.visibility,
+            },
+            &parse_tags(query.tags_all.as_deref()),
+            &parse_tags(query.tags_any.as_deref()),
+            &parse_tags(query.tags_none.as_deref()),
+        )
         .await
         .map(Json)
         .map_err(|_| internal_error())
+}
+
+fn parse_tags(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .map(py_strip)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 async fn one(
@@ -86,13 +105,17 @@ async fn one(
     Query(query): Query<ProjectQuery>,
 ) -> Reply {
     let store = state.get().ok_or_else(unavailable)?;
-    let record = store
-        .get(&id, query.project_id.as_deref())
+    match store
+        .get_live_reference(&id, query.project_id.as_deref())
         .await
-        .map_err(|_| internal_error())?;
-    record
-        .map(Json)
-        .ok_or_else(|| error(StatusCode::NOT_FOUND, "Memory not found"))
+        .map_err(|_| internal_error())?
+    {
+        MemoryLookup::Found(record) => Ok(Json(record)),
+        MemoryLookup::Missing => Err(error(StatusCode::NOT_FOUND, "Memory not found")),
+        MemoryLookup::Ambiguous => {
+            Err(error(StatusCode::CONFLICT, "Memory reference is ambiguous"))
+        }
+    }
 }
 
 async fn stats(State(state): State<StoreState>, Query(query): Query<ProjectQuery>) -> Reply {

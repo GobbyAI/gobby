@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use gobby_agents::coordination_wait::{
     CoordinationWaits, WaitCondition, WaitError, WaitOutcome, WaitRequest,
@@ -21,6 +21,10 @@ const PROJECT: Uuid = Uuid::from_u128(5);
 const FOREIGN: Uuid = Uuid::from_u128(6);
 
 fn with_db(test: impl AsyncFnOnce(&Pool) -> Result<()>) -> Result<()> {
+    with_run_database(async |pool, _| test(pool).await)
+}
+
+fn with_run_database(test: impl AsyncFnOnce(&Pool, &str) -> Result<()>) -> Result<()> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
@@ -57,7 +61,7 @@ fn with_db(test: impl AsyncFnOnce(&Pool) -> Result<()>) -> Result<()> {
                    ('{OWNER}', 'owner', '{MACHINE}', 'codex', '{PROJECT}', 'active');"
             )).await?;
             drop(client);
-            test(&pool).await
+            test(&pool, database.url()).await
         });
     database.teardown()?;
     result
@@ -505,4 +509,386 @@ fn refresh_rechecks_machine_after_waiting_on_the_owner() -> Result<()> {
         );
         Ok(())
     })
+}
+
+#[test]
+fn recovery_lists_only_local_undelivered_waits() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        let waiting = waits
+            .register(request(WaitCondition::Key("pending")))
+            .await?;
+        let terminal = waits
+            .register(request(WaitCondition::Key("terminal")))
+            .await?;
+        waits.cancel(&terminal.id, WAITER).await?;
+        let delivered = waits
+            .register(request(WaitCondition::Key("delivered")))
+            .await?;
+        waits.cancel(&delivered.id, WAITER).await?;
+        let foreign = waits
+            .register(WaitRequest {
+                waiter: OWNER,
+                owner: WAITER,
+                ..request(WaitCondition::Key("foreign"))
+            })
+            .await?;
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+                &[&FOREIGN, &USER],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+                &[&FOREIGN, &OWNER],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE coordination_waits SET delivered_at = clock_timestamp() WHERE id = $1",
+                &[&delivered.id],
+            )
+            .await?;
+
+        let mut expected_local = [waiting.id, terminal.id];
+        expected_local.sort_unstable();
+        let mut local = waits.pending_ids(MACHINE).await?;
+        local.sort_unstable();
+        assert_eq!(local, expected_local);
+        assert_eq!(waits.pending_ids(FOREIGN).await?, [foreign.id]);
+        Ok(())
+    })
+}
+
+#[test]
+fn only_local_terminal_wait_can_be_acknowledged_and_only_once() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        let wait = waits.register(request(WaitCondition::Key("ack"))).await?;
+        assert!(!waits.mark_delivered(&wait.id, MACHINE).await?);
+        waits.cancel(&wait.id, WAITER).await?;
+        assert!(!waits.mark_delivered(&wait.id, FOREIGN).await?);
+        assert!(!waits.mark_delivered("missing-wait", MACHINE).await?);
+
+        let client = pool.get().await?;
+        let before: DateTime<Utc> = client
+            .query_one("SELECT clock_timestamp()", &[])
+            .await?
+            .get(0);
+        assert!(waits.mark_delivered(&wait.id, MACHINE).await?);
+        let after: DateTime<Utc> = client
+            .query_one("SELECT clock_timestamp()", &[])
+            .await?
+            .get(0);
+        let first: DateTime<Utc> = client
+            .query_one(
+                "SELECT delivered_at FROM coordination_waits WHERE id = $1",
+                &[&wait.id],
+            )
+            .await?
+            .get(0);
+        assert!((before..=after).contains(&first));
+
+        assert!(!waits.mark_delivered(&wait.id, MACHINE).await?);
+        let repeated: DateTime<Utc> = client
+            .query_one(
+                "SELECT delivered_at FROM coordination_waits WHERE id = $1",
+                &[&wait.id],
+            )
+            .await?
+            .get(0);
+        assert_eq!(repeated, first);
+        Ok(())
+    })
+}
+
+#[test]
+fn acknowledgment_rechecks_machine_after_waiting_on_the_waiter() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        let wait = waits
+            .register(request(WaitCondition::Key("moved-ack")))
+            .await?;
+        waits.cancel(&wait.id, WAITER).await?;
+        let mut mover = pool.get().await?;
+        mover
+            .execute(
+                "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+                &[&FOREIGN, &USER],
+            )
+            .await?;
+        let tx = mover.transaction().await?;
+        let mover_backend: i32 = tx.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+        tx.execute(
+            "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+            &[&FOREIGN, &WAITER],
+        )
+        .await?;
+        let observer = pool.get().await?;
+        let mut acknowledge = std::pin::pin!(waits.mark_delivered(&wait.id, MACHINE));
+        let waiter_lock_contended = async {
+            loop {
+                let blocked: bool = observer
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                        &[&mover_backend],
+                    )
+                    .await?
+                    .get(0);
+                if blocked {
+                    break Ok::<(), tokio_postgres::Error>(());
+                }
+            }
+        };
+        tokio::select! {
+            result = &mut acknowledge => panic!("acknowledgment returned while the waiter was locked: {result:?}"),
+            blocked = tokio::time::timeout(Duration::from_secs(5), waiter_lock_contended) => blocked??,
+        }
+        tx.commit().await?;
+        assert!(!acknowledge.await?);
+        let delivered_at: Option<DateTime<Utc>> = observer
+            .query_one(
+                "SELECT delivered_at FROM coordination_waits WHERE id = $1",
+                &[&wait.id],
+            )
+            .await?
+            .get(0);
+        assert_eq!(delivered_at, None);
+        Ok(())
+    })
+}
+
+mod delivery_worker {
+    use std::future::{Future, ready};
+    use std::sync::Arc;
+
+    use gobby_agents::coordination_wait::worker::{CoordinationDelivery, run};
+    use tokio::sync::{Notify, mpsc};
+    use tokio::time::{Instant, timeout};
+    use tokio_postgres::{Client, NoTls};
+
+    use super::*;
+
+    const EFFECT_DEADLINE: Duration = Duration::from_secs(10);
+
+    async fn exercise_worker<F, Fut>(
+        pool: &Pool,
+        wake: F,
+        test: impl Future<Output = Result<()>>,
+    ) -> Result<()>
+    where
+        F: FnMut(CoordinationDelivery) -> Fut + Send,
+        Fut: Future<Output = bool> + Send,
+    {
+        tokio::select! {
+            () = run(pool, MACHINE, wake) => anyhow::bail!("delivery worker exited early"),
+            result = test => result,
+        }
+    }
+
+    async fn receive<T>(receiver: &mut mpsc::Receiver<T>, witness: &'static str) -> Result<T> {
+        timeout(EFFECT_DEADLINE, receiver.recv())
+            .await
+            .context(witness)?
+            .context(witness)
+    }
+
+    async fn completed(waits: &CoordinationWaits<'_>, key: &str) -> Result<String> {
+        let wait = waits.register(request(WaitCondition::Key(key))).await?;
+        Ok(waits.cancel(&wait.id, WAITER).await?.id)
+    }
+
+    async fn listener_pid(observer: &Client) -> Result<i32> {
+        Ok(observer
+            .query_one(
+                "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+                   AND query = 'LISTEN \"gobby_coordination_wait\"' AND state = 'idle'",
+                &[],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
+    #[test]
+    fn recovers_then_handles_committed_local_notifications() -> Result<()> {
+        with_db(async |pool| {
+            let waits = CoordinationWaits(pool);
+            let recovered = completed(&waits, "recovered").await?;
+            let foreign = waits
+                .register(WaitRequest {
+                    waiter: OWNER,
+                    owner: WAITER,
+                    ..request(WaitCondition::Key("other-machine"))
+                })
+                .await?;
+            waits.cancel(&foreign.id, OWNER).await?;
+            let client = pool.get().await?;
+            client
+                .execute(
+                    "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+                    &[&FOREIGN, &USER],
+                )
+                .await?;
+            client
+                .execute(
+                    "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+                    &[&FOREIGN, &OWNER],
+                )
+                .await?;
+            let (attempts, mut effects) = mpsc::channel::<CoordinationDelivery>(8);
+            exercise_worker(
+                pool,
+                move |delivery| ready(attempts.try_send(delivery).is_ok()),
+                async {
+                    let first = receive(
+                        &mut effects,
+                        "initial recovery did not deliver the local wait",
+                    )
+                    .await?;
+                    assert_eq!(
+                        (first.wait.id.as_str(), first.waiter, first.owner),
+                        (recovered.as_str(), WAITER, OWNER)
+                    );
+                    assert_eq!(first.wait.outcome, WaitOutcome::Cancelled);
+                    for hint in [&recovered, &foreign.id] {
+                        client
+                            .query_one("SELECT pg_notify('gobby_coordination_wait', $1)", &[hint])
+                            .await?;
+                    }
+                    let notified = completed(&waits, "after-listen").await?;
+                    let second = receive(
+                        &mut effects,
+                        "committed notification did not deliver the new wait",
+                    )
+                    .await?;
+                    assert_eq!(second.wait.id, notified);
+                    assert!(!waits.pending_ids(MACHINE).await?.contains(&recovered));
+                    Ok(())
+                },
+            )
+            .await
+        })
+    }
+
+    #[test]
+    fn reconnect_recovers_completion_committed_without_a_listener() -> Result<()> {
+        with_run_database(async |pool, url| {
+            let waits = CoordinationWaits(pool);
+            let initial = completed(&waits, "reconnect-gate").await?;
+            let (observer, connection) = tokio_postgres::connect(url, NoTls).await?;
+            tokio::spawn(connection);
+            let gate = Arc::new(Notify::new());
+            let release = Arc::clone(&gate);
+            let (attempts, mut effects) = mpsc::channel(8);
+            let wake = move |delivery: CoordinationDelivery| {
+                let gate = Arc::clone(&gate);
+                let first = delivery.wait.id == initial;
+                let sent = attempts.try_send(delivery).is_ok();
+                async move {
+                    if first {
+                        gate.notified().await;
+                    }
+                    sent
+                }
+            };
+            exercise_worker(pool, wake, async {
+                let first = receive(
+                    &mut effects,
+                    "initial wake did not reach the reconnect gate",
+                )
+                .await?;
+                assert_eq!(first.wait.outcome, WaitOutcome::Cancelled);
+                let before = listener_pid(&observer).await?;
+                let terminated: bool = observer
+                    .query_one("SELECT pg_terminate_backend($1, 5000)", &[&before])
+                    .await?
+                    .try_get(0)?;
+                assert!(terminated);
+                let offline = waits
+                    .register(request(WaitCondition::Key("offline")))
+                    .await?;
+
+                waits.cancel(&offline.id, WAITER).await?;
+                release.notify_one();
+                let recovered = receive(
+                    &mut effects,
+                    "reconnect did not recover the offline completion",
+                )
+                .await?;
+                assert_eq!(recovered.wait.id, offline.id);
+                assert_ne!(listener_pid(&observer).await?, before);
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    #[test]
+    fn waiting_row_delivers_at_its_deadline_without_a_notification() -> Result<()> {
+        with_db(async |pool| {
+            let waits = CoordinationWaits(pool);
+            let wait = waits
+                .register(request(WaitCondition::Key("deadline")))
+                .await?;
+            pool.get().await?.execute(
+                "UPDATE coordination_waits SET expires_at = clock_timestamp() + interval '1 second' WHERE id = $1",
+                &[&wait.id],
+            ).await?;
+            let (attempts, mut effects) = mpsc::channel::<CoordinationDelivery>(8);
+            exercise_worker(
+                pool,
+                move |delivery| ready(attempts.try_send(delivery).is_ok()),
+                async {
+                    let expired = receive(
+                        &mut effects,
+                        "deadline did not resolve and deliver the waiting row",
+                    )
+                    .await?;
+                    assert_eq!(
+                        (expired.wait.id, expired.wait.outcome),
+                        (wait.id, WaitOutcome::Timeout)
+                    );
+                    Ok(())
+                },
+            )
+            .await
+        })
+    }
+
+    #[test]
+    fn unacknowledged_wake_retries_after_five_seconds() -> Result<()> {
+        with_db(async |pool| {
+            let waits = CoordinationWaits(pool);
+            let first_id = completed(&waits, "retry-me").await?;
+            let (attempts, mut effects) = mpsc::channel::<(Instant, CoordinationDelivery)>(8);
+            let mut accepted = false;
+            let wake = move |delivery| {
+                let sent = attempts.try_send((Instant::now(), delivery)).is_ok();
+                let acknowledged = accepted && sent;
+                accepted = true;
+                ready(acknowledged)
+            };
+            exercise_worker(pool, wake, async {
+                let (first_at, first) =
+                    receive(&mut effects, "first protected wake was not attempted").await?;
+                assert_eq!(first.wait.id, first_id);
+                assert!(waits.pending_ids(MACHINE).await?.contains(&first_id));
+                let (retry_at, retry) =
+                    receive(&mut effects, "undelivered wake did not retry").await?;
+                assert_eq!(retry.wait.id, first_id);
+                assert!(retry_at.duration_since(first_at) >= Duration::from_secs(5));
+                let barrier = completed(&waits, "after-retry").await?;
+                let (_, later) =
+                    receive(&mut effects, "worker did not continue after the retry").await?;
+                assert_eq!(later.wait.id, barrier);
+                assert!(!waits.pending_ids(MACHINE).await?.contains(&first_id));
+                Ok(())
+            })
+            .await
+        })
+    }
 }

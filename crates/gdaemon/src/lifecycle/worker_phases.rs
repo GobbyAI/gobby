@@ -12,7 +12,7 @@ use super::worker_handshake::{
     perform_initialize_with_cron_handlers,
 };
 use crate::startup::progress::StartupProgress;
-use crate::startup::sequence::NativeContentSteps;
+use crate::startup::sequence::{ContentStep, NativeContentSteps};
 use gobby_core::family::lifecycle::StartFailure;
 
 /// Why a Rust-mode worker's start did not finish.
@@ -27,7 +27,7 @@ pub enum WorkerStartError {
         phase: &'static str,
         message: String,
     },
-    /// The worker's `phase` failed.
+    /// The `phase` failed in the worker or in its native owner.
     PhaseFailed {
         phase: &'static str,
         message: String,
@@ -101,8 +101,29 @@ pub async fn initialize_phases_with_native_templates<C: WorkerChannel>(
     progress: &StartupProgress,
     native_templates: Option<&NativeContentSteps>,
 ) -> Result<(), WorkerStartError> {
-    initialize_phases_with_native_owners(channel, session, steps, progress, native_templates, &[])
+    initialize_phases_with_native_content(channel, session, steps, progress, native_templates, None)
         .await
+}
+
+/// Initialize a worker with independently selected native bundled and landed publishers.
+pub async fn initialize_phases_with_native_content<C: WorkerChannel>(
+    channel: &mut C,
+    session: &mut WorkerSession,
+    steps: ContentSteps,
+    progress: &StartupProgress,
+    native_templates: Option<&NativeContentSteps>,
+    native_landed_import: Option<&ContentStep>,
+) -> Result<(), WorkerStartError> {
+    initialize_phases_with_native_owners(
+        channel,
+        session,
+        steps,
+        progress,
+        native_templates,
+        native_landed_import,
+        &[],
+    )
+    .await
 }
 
 pub(super) async fn initialize_phases_with_native_owners<C: WorkerChannel>(
@@ -111,11 +132,15 @@ pub(super) async fn initialize_phases_with_native_owners<C: WorkerChannel>(
     mut steps: ContentSteps,
     progress: &StartupProgress,
     native_templates: Option<&NativeContentSteps>,
+    native_landed_import: Option<&ContentStep>,
     cron_handlers: &[&str],
 ) -> Result<(), WorkerStartError> {
     if native_templates.is_some() {
         steps.check_bundled_content = false;
         steps.sync_bundled = false;
+    }
+    if native_landed_import.is_some() {
+        steps.import_landed = false;
     }
     for phase in INIT_PHASES {
         let reply =
@@ -146,10 +171,11 @@ pub(super) async fn initialize_phases_with_native_owners<C: WorkerChannel>(
                 });
             }
         }
-        if phase == INIT_PHASES[1]
-            && let Some(native_templates) = native_templates
-        {
-            for publish in &native_templates.0 {
+        if phase == INIT_PHASES[1] {
+            for publish in native_templates
+                .into_iter()
+                .flat_map(|templates| &templates.0)
+            {
                 if let Err(error) = publish().await {
                     tracing::warn!(
                         target: "gobby.templates",
@@ -157,6 +183,19 @@ pub(super) async fn initialize_phases_with_native_owners<C: WorkerChannel>(
                         "Native startup publication failed"
                     );
                 }
+            }
+            if let Some(import_landed) = native_landed_import
+                && import_landed().await.is_err()
+            {
+                let phase = INIT_PHASES[2];
+                let message = "Native landed workflow import failed";
+                tracing::warn!(target: "gobby.templates", "{message}");
+                progress.record_phase_failed(phase);
+                return Err(WorkerStartError::PhaseFailed {
+                    phase,
+                    message: message.into(),
+                    error_type: "NativeLandedImport".into(),
+                });
             }
         }
     }

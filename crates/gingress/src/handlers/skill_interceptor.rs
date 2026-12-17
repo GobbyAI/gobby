@@ -13,6 +13,10 @@ use uuid::Uuid;
 
 use crate::seams::HandlerError;
 
+mod catalog;
+
+pub use catalog::load_catalog;
+
 /// The hook either falls back on source unavailability or propagates a handler fault.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SkillInterceptionError {

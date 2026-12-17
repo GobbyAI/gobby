@@ -10,7 +10,7 @@ use gobby_ingress::{
     },
 };
 use serde_json::Value;
-use tokio_postgres::{Client, Row};
+use tokio_postgres::Row;
 
 /// Reads terminal rows and startup marks for a claim, and writes its take-over and pin.
 pub struct HookCliClaimStore<'a> {
@@ -59,7 +59,14 @@ impl CliClaimStore for HookCliClaimStore<'_> {
     ) -> BoxFut<'a, Result<Option<StartupPin>, DispatchError>> {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(unavailable)?;
-            stored_pin(&client, key).await.map(Option::flatten)
+            let row = client
+                .query_opt(
+                    STORED_PIN,
+                    &[&key.machine_id, &key.source.as_str(), &key.external_id],
+                )
+                .await
+                .map_err(unavailable)?;
+            stored_pin(row).map(Option::flatten)
         })
     }
 
@@ -127,35 +134,37 @@ impl CliClaimStore for HookCliClaimStore<'_> {
             let Some(owner_pid) = row.owner_pid else {
                 return Ok(false);
             };
+            let cli_pid = pid_param(cli.cli_pid)?;
+            let owner_pid = pid_param(owner_pid)?;
             let swapped = self
                 .pool
-                .get()
-                .await
-                .map_err(unavailable)?
-                .execute(
-                    "UPDATE sessions
-                     SET terminal_context =
-                         (COALESCE(terminal_context, '{}'::jsonb) - 'parent_name')
-                         || jsonb_build_object(
-                             'parent_pid', $1::int, 'parent_create_time', $2::float8)
-                     WHERE id = $3::text::uuid
-                       AND terminal_context -> 'parent_pid' = to_jsonb($4::int)
-                       AND (terminal_context -> 'parent_create_time')
-                           IS NOT DISTINCT FROM $5::jsonb
-                       AND external_id = $6 AND source = $7 AND machine_id = $8::text::uuid
-                       AND session_type = 'terminal' AND status = ANY($9)",
-                    &[
-                        &pid_param(cli.cli_pid)?,
-                        &cli.cli_create_time,
-                        &row.session_id,
-                        &pid_param(owner_pid)?,
-                        &row.owner_create_time,
-                        &key.external_id,
-                        &key.source.as_str(),
-                        &key.machine_id,
-                        &&LIVE_SESSION_STATUSES[..],
-                    ],
-                )
+                .transaction(None, async |txn| {
+                    txn.execute(
+                        "UPDATE sessions
+                         SET terminal_context =
+                             (COALESCE(terminal_context, '{}'::jsonb) - 'parent_name')
+                             || jsonb_build_object(
+                                 'parent_pid', $1::int, 'parent_create_time', $2::float8)
+                         WHERE id = $3::text::uuid
+                           AND terminal_context -> 'parent_pid' = to_jsonb($4::int)
+                           AND (terminal_context -> 'parent_create_time')
+                               IS NOT DISTINCT FROM $5::jsonb
+                           AND external_id = $6 AND source = $7 AND machine_id = $8::text::uuid
+                           AND session_type = 'terminal' AND status = ANY($9)",
+                        &[
+                            &cli_pid,
+                            &cli.cli_create_time,
+                            &row.session_id,
+                            &owner_pid,
+                            &row.owner_create_time,
+                            &key.external_id,
+                            &key.source.as_str(),
+                            &key.machine_id,
+                            &&LIVE_SESSION_STATUSES[..],
+                        ],
+                    )
+                    .await
+                })
                 .await
                 .map_err(unavailable)?;
             Ok(swapped > 0)
@@ -171,70 +180,71 @@ impl StartupPinWriter for HookCliClaimStore<'_> {
         displaced: Option<StartupPin>,
     ) -> BoxFut<'a, Result<bool, DispatchError>> {
         Box::pin(async move {
-            let client = self.pool.get().await.map_err(unavailable)?;
             let cli_pid = pid_param(pin.cli_pid)?;
+            let dead = match displaced {
+                Some(dead) => Some((pid_param(dead.cli_pid)?, dead.cli_create_time)),
+                None => None,
+            };
             let source = key.source.as_str();
-            match displaced {
-                // The first writer wins: only an unpinned mark takes the pin.
-                None => {
-                    client
-                        .execute(
-                            "UPDATE session_startup_marks SET cli_pid = $1, cli_create_time = $2
-                             WHERE machine_id = $3 AND source = $4 AND external_id = $5
-                               AND cli_pid IS NULL",
-                            &[
-                                &cli_pid,
-                                &pin.cli_create_time,
-                                &key.machine_id,
-                                &source,
-                                &key.external_id,
-                            ],
-                        )
+            let row = self
+                .pool
+                .transaction(None, async |txn| {
+                    match &dead {
+                        // The first writer wins: only an unpinned mark takes the pin.
+                        None => {
+                            txn.execute(
+                                "UPDATE session_startup_marks
+                                 SET cli_pid = $1, cli_create_time = $2
+                                 WHERE machine_id = $3 AND source = $4 AND external_id = $5
+                                   AND cli_pid IS NULL",
+                                &[
+                                    &cli_pid,
+                                    &pin.cli_create_time,
+                                    &key.machine_id,
+                                    &source,
+                                    &key.external_id,
+                                ],
+                            )
+                            .await?
+                        }
+                        // Only the exact pin the caller proved dead is replaced, so of two
+                        // racing replacements one wins.
+                        Some((dead_pid, dead_create_time)) => {
+                            txn.execute(
+                                "UPDATE session_startup_marks
+                                 SET cli_pid = $1, cli_create_time = $2,
+                                     created_at = clock_timestamp()
+                                 WHERE machine_id = $3 AND source = $4 AND external_id = $5
+                                   AND cli_pid = $6 AND cli_create_time = $7",
+                                &[
+                                    &cli_pid,
+                                    &pin.cli_create_time,
+                                    &key.machine_id,
+                                    &source,
+                                    &key.external_id,
+                                    dead_pid,
+                                    dead_create_time,
+                                ],
+                            )
+                            .await?
+                        }
+                    };
+                    // Read back on the same checkout, so a writer never waits on a second one.
+                    txn.query_opt(STORED_PIN, &[&key.machine_id, &source, &key.external_id])
                         .await
-                }
-                // Only the exact pin the caller proved dead is replaced, so of two racing
-                // replacements one wins.
-                Some(dead) => {
-                    client
-                        .execute(
-                            "UPDATE session_startup_marks
-                             SET cli_pid = $1, cli_create_time = $2,
-                                 created_at = clock_timestamp()
-                             WHERE machine_id = $3 AND source = $4 AND external_id = $5
-                               AND cli_pid = $6 AND cli_create_time = $7",
-                            &[
-                                &cli_pid,
-                                &pin.cli_create_time,
-                                &key.machine_id,
-                                &source,
-                                &key.external_id,
-                                &pid_param(dead.cli_pid)?,
-                                &dead.cli_create_time,
-                            ],
-                        )
-                        .await
-                }
-            }
-            .map_err(unavailable)?;
-            // Read back on the same checkout, so a writer never waits on a second one.
-            Ok(stored_pin(&client, key).await? == Some(Some(pin)))
+                })
+                .await
+                .map_err(unavailable)?;
+            Ok(stored_pin(row)? == Some(Some(pin)))
         })
     }
 }
 
+const STORED_PIN: &str = "SELECT cli_pid, cli_create_time FROM session_startup_marks
+     WHERE machine_id = $1 AND source = $2 AND external_id = $3";
+
 /// The thread's unconsumed mark, if it has one, and the pin it holds, if any.
-async fn stored_pin(
-    client: &Client,
-    key: StartupKey<'_>,
-) -> Result<Option<Option<StartupPin>>, DispatchError> {
-    let row = client
-        .query_opt(
-            "SELECT cli_pid, cli_create_time FROM session_startup_marks
-             WHERE machine_id = $1 AND source = $2 AND external_id = $3",
-            &[&key.machine_id, &key.source.as_str(), &key.external_id],
-        )
-        .await
-        .map_err(unavailable)?;
+fn stored_pin(row: Option<Row>) -> Result<Option<Option<StartupPin>>, DispatchError> {
     let Some(row) = row else {
         return Ok(None);
     };

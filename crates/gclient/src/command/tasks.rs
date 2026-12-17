@@ -4,14 +4,60 @@ use std::path::Path;
 
 use reqwest::Method;
 use serde_json::{json, Value};
+use uuid::Uuid;
 
-use super::{OperatorClient, OperatorOutput};
+use super::{escape_terminal_multiline, escape_terminal_text, OperatorClient, OperatorOutput};
 use crate::command::CommandError;
 
 const TASK_TOOL: &[&str] = &["api", "mcp", "gobby-tasks", "tools", "get_task"];
+const RESOLVE_PATH: &[&str] = &["api", "operator", "tasks", "resolve"];
+
+#[path = "tasks_listing.rs"]
+mod listing;
+
+#[cfg(test)]
+#[path = "../../tests/tasks_ready_verb.rs"]
+mod ready_tests;
 
 /// Run the dormant tasks group using arguments after `tasks`.
 pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
+    run_in_terminal(arguments, cwd, client, None).await
+}
+
+#[cfg(test)]
+pub(crate) async fn run_recorded(
+    arguments: &[String],
+    cwd: &Path,
+    client: &OperatorClient,
+) -> OperatorOutput {
+    run_in_terminal(
+        arguments,
+        cwd,
+        client,
+        Some(listing::Terminal {
+            width: 80,
+            color: false,
+        }),
+    )
+    .await
+}
+
+async fn run_in_terminal(
+    arguments: &[String],
+    cwd: &Path,
+    client: &OperatorClient,
+    terminal: Option<listing::Terminal>,
+) -> OperatorOutput {
+    if let Some((verb, rest)) = arguments.split_first() {
+        let listing = match verb.as_str() {
+            "list" => Some(listing::Verb::List),
+            "ready" => Some(listing::Verb::Ready),
+            _ => None,
+        };
+        if let Some(verb) = listing {
+            return listing::run(verb, rest, cwd, client, terminal).await;
+        }
+    }
     let reference = match arguments {
         [verb, reference] if verb == "show" && !reference.starts_with('-') => reference,
         [verb, separator, reference] if verb == "show" && separator == "--" => reference,
@@ -38,22 +84,33 @@ async fn show(
     }
     let project = client.resolve_project(cwd, None).await?;
     let numeric = reference.bytes().all(|byte| byte.is_ascii_digit());
-    let scoped = reference.starts_with('#')
-        || numeric
-        || (reference.contains('.')
-            && reference
-                .split('.')
-                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())));
-    if scoped && project.is_none() {
-        return Ok(not_found(format!("Task '{reference}' not found")));
-    }
-    let normalized = numeric.then(|| format!("#{reference}"));
+    let scoped = project.is_some()
+        && (reference.starts_with('#')
+            || numeric
+            || (reference.contains('.')
+                && reference.split('.').all(|part| {
+                    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                })));
+    let normalized = if scoped && numeric {
+        Some(format!("#{reference}"))
+    } else if !scoped && Uuid::parse_str(reference).is_err() {
+        match resolve_prefix(client, reference).await? {
+            PrefixOutcome::Found(id) => Some(id),
+            PrefixOutcome::Unresolved(output) => return Ok(output),
+        }
+    } else {
+        None
+    };
     let reference = normalized.as_deref().unwrap_or(reference);
     let task = match get_task(client, project.as_deref(), reference, true).await? {
         TaskLookup::Found(task) => task,
         TaskLookup::Missing(error) => {
+            let reference = escape_terminal_text(reference);
             let message = if scoped {
-                format!("Task '{reference}' not found: {error}")
+                format!(
+                    "Task '{reference}' not found: {}",
+                    escape_terminal_text(&error)
+                )
             } else {
                 format!("Task '{reference}' not found")
             };
@@ -74,6 +131,58 @@ async fn show(
         None
     };
     render_show(&task, lifecycle.as_ref())
+}
+
+enum PrefixOutcome {
+    Found(String),
+    Unresolved(OperatorOutput),
+}
+
+async fn resolve_prefix(
+    client: &OperatorClient,
+    prefix: &str,
+) -> Result<PrefixOutcome, CommandError> {
+    let reply = client
+        .request(
+            Method::POST,
+            RESOLVE_PATH,
+            &[],
+            None,
+            Some(&json!({"prefix": prefix})),
+        )
+        .await?
+        .into_json()?;
+    let invalid = || CommandError::connection("invalid task prefix response");
+    let count = reply["count"].as_u64().ok_or_else(invalid)?;
+    let matches = reply["matches"].as_array().ok_or_else(invalid)?;
+    if u64::try_from(matches.len()).ok() != Some(count.min(5)) {
+        return Err(invalid());
+    }
+    if count == 0 {
+        let prefix = escape_terminal_text(prefix);
+        return Ok(PrefixOutcome::Unresolved(not_found(format!(
+            "Task '{prefix}' not found"
+        ))));
+    }
+    if count == 1 {
+        let id = required_text(&matches[0], "id")?;
+        return Ok(PrefixOutcome::Found(
+            Uuid::parse_str(id).map_err(|_| invalid())?.to_string(),
+        ));
+    }
+    let prefix = escape_terminal_text(prefix);
+    let mut lines = vec![format!(
+        "Ambiguous task ID '{prefix}' matches {count} tasks:"
+    )];
+    for row in matches {
+        let id = escape_terminal_text(required_text(row, "id")?);
+        let title = escape_terminal_text(required_text(row, "title")?);
+        lines.push(format!("  {id}: {title}"));
+    }
+    if count > 5 {
+        lines.push(format!("  ... and {} more", count - 5));
+    }
+    Ok(PrefixOutcome::Unresolved(not_found(lines.join("\n"))))
 }
 
 enum TaskLookup {
@@ -100,9 +209,8 @@ async fn get_task(
     if body["success"] != true {
         return Err(CommandError {
             code: 1,
-            message: text(result, "error")
-                .unwrap_or("task lookup failed")
-                .to_owned(),
+            message: escape_terminal_text(text(result, "error").unwrap_or("task lookup failed"))
+                .into_owned(),
         });
     }
     if !body["result"].is_object() {
@@ -114,14 +222,15 @@ async fn get_task(
 fn render_show(task: &Value, lifecycle: Option<&Value>) -> Result<OperatorOutput, CommandError> {
     let state = &task["state"];
     let yes_no = |key| if flag(state, key) { "yes" } else { "no" };
+    let field = |key| required_text(task, key).map(escape_terminal_text);
     let mut lines = vec![
-        format!("Task: {}", required_text(task, "title")?),
-        format!("ID: {}", required_text(task, "id")?),
+        format!("Task: {}", field("title")?),
+        format!("ID: {}", field("id")?),
     ];
     if let Some(sequence) = task["seq_num"].as_i64().filter(|sequence| *sequence != 0) {
         lines.push(format!("Ref: #{sequence}"));
     }
-    let owner = text(state, "claimed_by_session_id").unwrap_or("-");
+    let owner = escape_terminal_text(text(state, "claimed_by_session_id").unwrap_or("-"));
     let priority = task["priority"]
         .as_i64()
         .ok_or_else(|| CommandError::connection("invalid task priority in daemon response"))?;
@@ -131,9 +240,9 @@ fn render_show(task: &Value, lifecycle: Option<&Value>) -> Result<OperatorOutput
         format!("Escalated: {}", yes_no("is_escalated")),
         format!("Closed: {}", yes_no("is_closed")),
         format!("Priority: {priority}"),
-        format!("Type: {}", required_text(task, "task_type")?),
-        format!("Created: {}", required_text(task, "created_at")?),
-        format!("Updated: {}", required_text(task, "updated_at")?),
+        format!("Type: {}", field("task_type")?),
+        format!("Created: {}", field("created_at")?),
+        format!("Updated: {}", field("updated_at")?),
     ]);
     let detail = lifecycle.map_or(state, |detail| &detail["state"]);
     for (key, label) in [
@@ -144,7 +253,7 @@ fn render_show(task: &Value, lifecycle: Option<&Value>) -> Result<OperatorOutput
         ("escalated_at", "Escalated At"),
         ("escalation_reason", "Escalation Reason"),
     ] {
-        if let Some(value) = text(detail, key) {
+        if let Some(value) = text(detail, key).map(escape_terminal_text) {
             lines.push(format!("{label}: {value}"));
         }
     }
@@ -152,7 +261,11 @@ fn render_show(task: &Value, lifecycle: Option<&Value>) -> Result<OperatorOutput
         .as_array()
         .filter(|labels| !labels.is_empty())
     {
-        let labels = labels.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+        let labels = labels
+            .iter()
+            .filter_map(Value::as_str)
+            .map(escape_terminal_text)
+            .collect::<Vec<_>>();
         lines.push(format!("Labels: {}", labels.join(", ")));
     }
     if let Some(dependencies) = task["dependencies"]["blocked_by"].as_array() {
@@ -165,13 +278,16 @@ fn render_show(task: &Value, lifecycle: Option<&Value>) -> Result<OperatorOutput
         if !blockers.is_empty() {
             let references = blockers
                 .into_iter()
-                .map(|(_, reference)| reference)
+                .map(|(_, reference)| escape_terminal_text(reference))
                 .collect::<Vec<_>>();
             lines.push(format!("Blocked By: {}", references.join(", ")));
         }
     }
     if let Some(description) = text(task, "description") {
-        lines.extend([String::new(), description.to_owned()]);
+        lines.extend([
+            String::new(),
+            escape_terminal_multiline(description).into_owned(),
+        ]);
     }
     let mut stdout = lines.join("\n");
     stdout.push('\n');

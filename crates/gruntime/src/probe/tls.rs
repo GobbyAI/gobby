@@ -1,5 +1,6 @@
-//! What the chat probes trust: what Python's HTTP library trusts, accepted only when both
-//! rustls and the strict OpenSSL verifier of Python's `ssl` module accept it.
+//! What the chat probes and gdaemon's external MCP client trust: what Python's HTTP library
+//! trusts, accepted only when both rustls and the strict OpenSSL verifier of Python's `ssl`
+//! module accept it.
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -45,7 +46,7 @@ enum Source {
 /// bundled roots. Both are read from this process's environment, as the proxy is. A
 /// certificate from either variable is trusted only as far as Python's strict OpenSSL
 /// verifier trusts it too.
-pub(super) fn trusted(builder: ClientBuilder) -> Result<ClientBuilder, Failure> {
+pub fn trusted(builder: ClientBuilder) -> Result<ClientBuilder, Failure> {
     let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     let (source, anchors) = if let Some(file) = set("SSL_CERT_FILE") {
         let file = PathBuf::from(file);

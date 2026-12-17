@@ -11,6 +11,7 @@ use std::collections::HashSet;
 
 use crate::cli::{GraphViewArgs, GraphViewKind, GraphViewSeed};
 use crate::codewiki_facts::GraphAvailability;
+use crate::commands::indexed_paths::retain_held;
 use crate::config::Context;
 use crate::db;
 use crate::graph::code_graph::GraphReadError;
@@ -18,6 +19,7 @@ use crate::output::Format;
 use crate::search::fts::ResolvedGraphSymbol;
 use crate::visibility;
 
+use super::reachable_rows::{held_suggestions, held_symbol};
 use super::reads::{hint_for, hint_for_error, resolve_symbol_with_connection};
 use render::{
     NodeKey, ViewEdgeInput, ViewNodeInput, ViewPayload, ViewSeed, build_view_payload,
@@ -239,6 +241,9 @@ pub(super) fn visible_map_for_candidates(
     let paths = candidate_paths(candidates);
     let mut conn = db::connect_readonly(&ctx.database_url)?;
     let visible_paths = visibility::graph::visible_graph_paths(&mut conn, ctx, &paths)?;
+    let visible_paths = retain_held(visible_paths.into_iter().collect(), String::as_str)
+        .into_iter()
+        .collect();
     Ok(visible_map_from(
         candidates,
         visible_paths,
@@ -311,7 +316,7 @@ impl std::fmt::Display for SeedLookupError {
             Self::Missing { input, suggestions } => write!(
                 f,
                 "Ambiguous symbol '{input}'. Refine the query. Matches: {}",
-                suggestions.join(", ")
+                held_suggestions(suggestions)
             ),
         }
     }
@@ -338,7 +343,8 @@ fn resolve_view_seed(ctx: &Context, input: &str) -> anyhow::Result<ResolvedGraph
         db::connect_readonly(&ctx.database_url).map_err(SeedLookupError::Infrastructure)?;
     classify_seed_lookup(
         input,
-        resolve_symbol_with_connection(&mut conn, &ctx.project_id, input),
+        resolve_symbol_with_connection(&mut conn, &ctx.project_id, input)
+            .map(|(symbol, suggestions)| (held_symbol(symbol), suggestions)),
     )
     .map_err(anyhow::Error::from)
 }

@@ -1,20 +1,22 @@
-//! `create_task` in the dormant create candidate (RED 4314, #26636).
+//! `create_task` in the dormant create candidate (RED 4314, #26636; its claim RED 4385, #26666).
 //!
 //! Python's recorded calls replay through the recorded fixture of `update.rs`. The other cases
 //! follow `create_task` (`mcp_proxy/tools/tasks/_crud.py:65-332`) and
 //! `storage/tasks/_creation.py`: the session resolves, then the project, the label rule, the
 //! parent and the declared targets, and only then is the task written. A refusal writes nothing.
 //!
-//! Coordinator rulings b7bc9344 and 28e118a7 set where native differs: `claim=true` in the
-//! caller's own project is refused as unavailable before any write (so the recorded
-//! `tasks_mcp_create_task_with_claim` is not replayed), and the whole create is one transaction,
-//! so a step Python lets raise leaves no task. The `created` link stays best effort.
+//! Coordinator rulings b7bc9344 and 32194f9f set where native differs: the whole create, its
+//! claim included, is one transaction, so a step Python lets raise leaves no task. Only the
+//! session's activity commits before it, through the writer injected for a claim, and the
+//! claimed-task skill variables stay the hook observer's to write. The `created` link stays best
+//! effort.
 
 use std::fs;
 use std::path::PathBuf;
 
 use gobby_tasks::mcp::create_candidate_fragment;
 
+use super::claim::{Activity, seed_variables, stale_skill_variables, status_of, variables_of};
 use super::update::seed_recorded;
 use super::*;
 
@@ -47,6 +49,7 @@ const CLOSED_TASK: &str = "d9200000-0000-4000-8000-000000000022";
 const PEER_TASK: &str = "d9200000-0000-4000-8000-000000000023";
 
 const FOREIGN_CLAIM: &str = "claim=true ignored: cannot claim a task in a different project";
+const INACTIVE_CLAIM: &str = "claim=true ignored: current session could not be marked active";
 
 /// A temporary checkout, removed on drop.
 struct Checkout(PathBuf);
@@ -123,7 +126,30 @@ fn create_registry(url: &str, show_result: bool) -> Result<ToolRegistry> {
         pool(url)?,
         MACHINE.parse()?,
         show_result,
+        None,
+        None,
     )])?)
+}
+
+/// [`create_registry`] with the writer through which `claim=true` confirms the session's activity.
+fn claiming_registry(url: &str, activity: Option<Arc<Activity>>) -> Result<ToolRegistry> {
+    Ok(registry(vec![create_candidate_fragment(
+        pool(url)?,
+        MACHINE.parse()?,
+        false,
+        activity.map(|activity| activity as _),
+        None,
+    )])?)
+}
+
+async fn pause(client: &Client, session: &str) -> Result<()> {
+    client
+        .execute(
+            "UPDATE sessions SET status = 'paused' WHERE id = $1::text::uuid",
+            &[&session],
+        )
+        .await?;
+    Ok(())
 }
 
 /// Call `create_task` and answer as the REST transport does; an error the registry raises
@@ -558,43 +584,206 @@ fn create_task_reports_each_failed_dependency_and_keeps_the_rest() -> Result<()>
     })
 }
 
-/// Ruling 28e118a7: a claim in the caller's own project is refused before any write.
 #[test]
-fn create_task_refuses_a_claim_in_the_callers_project_before_any_write() -> Result<()> {
+fn create_task_replays_pythons_recorded_claim() -> Result<()> {
+    let case = create_case!(
+        "tasks_mcp_create_task_with_claim",
+        "edf17d44-e126-517e-8886-23558daca01f",
+        ""
+    );
+    with_database_url(async |url, client| {
+        let (context, _policy) = seed_recorded(&client, &case, None).await?;
+        let session = context.session_id.clone().expect("the recorded session");
+        let recording = parsed(case.json);
+        let arguments = recording["invocation"]["arguments"].clone();
+        let registry = claiming_registry(&url, Some(Activity::new(&url, true)?))?;
+        let answer = create(&registry, context, arguments).await;
+        let id = id_of(&client, "Synthetic claimed new task").await?;
+        // The task is the first id of the answer and of the `tasks` rows, the session the second.
+        let recorded = parsed(
+            &case
+                .json
+                .replace("@uuid:1@", &id)
+                .replace("@uuid:2@", &session),
+        );
+        assert_answer(&answer, &recorded["response"], case.name);
+        let added = |delta: usize| {
+            recorded["db_delta"][delta]["recorded"]["added"]
+                .as_array()
+                .expect("added rows")
+        };
+        let task = stored(&client, &id).await?;
+        for (column, value) in added(0)[0].as_object().expect("recorded row") {
+            assert_eq!(&task[column], value, "{column}");
+        }
+        // The link rows number the session first, so only their actions are read from them.
+        let links: Vec<_> = added(1)
+            .iter()
+            .map(|row| {
+                let action = row["action"].as_str().expect("action").to_owned();
+                (id.clone(), session.clone(), action)
+            })
+            .collect();
+        assert_eq!(session_task_links(&client).await?, links);
+        Ok(())
+    })
+}
+
+/// `create_task_for_agent` (`_creation.py:70-107`): the new task is claimed, linked and selected
+/// in the caller's variables as it is created. The session is marked active first, and its
+/// claimed-task skill variables stay the hook observer's to write (ruling 32194f9f).
+#[test]
+fn create_task_claims_in_the_callers_project() -> Result<()> {
     with_database_url(async |url, client| {
         seed(&client).await?;
-        let registry = create_registry(&url, false)?;
-        let before = rows(&client).await?;
-        for project in [None, Some("create"), Some(PROJECT)] {
-            let mut arguments = json!({"title": "Claimed", "category": "code", "claim": true});
+        pause(&client, CALLER).await?;
+        seed_variables(&client, CALLER, &stale_skill_variables()).await?;
+        let activity = Activity::new(&url, true)?;
+        let registry = claiming_registry(&url, Some(Arc::clone(&activity)))?;
+        let mut variables = stale_skill_variables();
+        variables["task_claimed"] = json!(true);
+        let mut links = Vec::new();
+        for (seq, project) in (3..).zip([None, Some("create"), Some(PROJECT)]) {
+            let title = format!("Claimed {seq}");
+            let reference = format!("#{seq}");
+            let mut arguments = json!({"title": title, "category": "code", "claim": true});
             if let Some(project) = project {
                 arguments["project"] = json!(project);
             }
+            let answer = create(&registry, as_session(CALLER), arguments).await;
+            let id = id_of(&client, &title).await?;
             assert_answer(
-                &create(&registry, as_session(CALLER), arguments).await,
-                &json!({
-                    "success": false,
-                    "status": "error",
-                    "error": "create_task cannot claim natively yet; no task was created",
-                    "error_code": "TASK_CLAIM_UNAVAILABLE",
-                }),
-                project.unwrap_or("the session's own"),
+                &answer,
+                &json!({"success": true, "result": {"id": id, "seq_num": seq, "ref": reference}}),
+                &title,
             );
-            assert_eq!(rows(&client).await?, before);
+            assert_eq!(activity.take_asked(), [CALLER], "{title}");
+            assert_eq!(
+                stored(&client, &id).await?["claimed_by_session_id"],
+                CALLER,
+                "{title}"
+            );
+            let started: Vec<String> = client
+                .query(
+                    "SELECT by_actor FROM task_lifecycle_events
+                     WHERE task_id = $1::text::uuid AND to_state = 'claim:started'",
+                    &[&id],
+                )
+                .await?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            assert_eq!(started, [CALLER], "{title}");
+            links.extend([link(&id, "claimed"), link(&id, "created")]);
+            variables["claimed_tasks"][&id] = json!(reference);
+            variables["active_task_id"] = json!(id);
         }
+        assert_eq!(status_of(&client, CALLER).await?, "active");
+        links.sort();
+        assert_eq!(session_task_links(&client).await?, links);
+        let written = variables_of(&client, CALLER).await?;
+        for (name, expected) in variables.as_object().expect("variables") {
+            assert_eq!(&written[name], expected, "{name}");
+        }
+        Ok(())
+    })
+}
+
+/// A session that cannot be marked active still files the task, unclaimed. The warning is set
+/// before the targets and the dependencies are checked, so it leads them, as the other claim
+/// warning does. With no writer bound no session can be marked active.
+#[test]
+fn create_task_drops_a_claim_it_cannot_confirm() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let _checkout = Checkout::register(&client, PROJECT).await?;
+        let refusing = Activity::new(&url, false)?;
+        let registry = claiming_registry(&url, Some(Arc::clone(&refusing)))?;
+        let claiming = |title: &str| json!({"title": title, "category": "code", "claim": true});
+        let answer = create(&registry, as_session(CALLER), claiming("Unclaimed")).await;
+        let first = id_of(&client, "Unclaimed").await?;
+        assert_answer(
+            &answer,
+            &json!({"success": true, "result": {
+                "id": first, "seq_num": 3, "ref": "#3", "warning": INACTIVE_CLAIM,
+            }}),
+            "refused alone",
+        );
+        assert_eq!(refusing.take_asked(), [CALLER]);
+
+        let mut arguments = claiming("Unclaimed again");
+        arguments["affected_files"] = json!(["missing.rs"]);
+        arguments["depends_on"] = json!(["#99"]);
+        let unbound = claiming_registry(&url, None)?;
+        let answer = create(&unbound, as_session(CALLER), arguments).await;
+        let second = id_of(&client, "Unclaimed again").await?;
+        assert_answer(
+            &answer,
+            &json!({"success": true, "result": {
+                "id": second,
+                "seq_num": 4,
+                "ref": "#4",
+                "warning": format!("{INACTIVE_CLAIM}; Task created but 1 dependency(s) failed"),
+                "targets_not_found": ["missing.rs"],
+                "dependency_errors": ["Task '#99' not found"],
+            }}),
+            "no writer bound, with the rest",
+        );
+        for id in [&first, &second] {
+            assert_eq!(
+                stored(&client, id).await?["claimed_by_session_id"],
+                Value::Null
+            );
+        }
+        let mut links = vec![link(&first, "created"), link(&second, "created")];
+        links.sort();
+        assert_eq!(session_task_links(&client).await?, links);
+        Ok(())
+    })
+}
+
+/// Python commits the activity before it creates, so a create refused later keeps it. A parent
+/// that does not resolve refuses before the session is confirmed.
+#[test]
+fn create_task_keeps_the_confirmed_activity_when_it_refuses() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        pause(&client, CALLER).await?;
+        let activity = Activity::new(&url, true)?;
+        let registry = claiming_registry(&url, Some(Arc::clone(&activity)))?;
+        let before = rows(&client).await?;
+        let under = |parent: &str| {
+            json!({
+                "title": "Refused", "category": "code", "claim": true, "parent_task_id": parent,
+            })
+        };
+        assert_answer(
+            &create(&registry, as_session(CALLER), under("#9090")).await,
+            &refused("Invalid parent_task_id: Task #9090 not found in project"),
+            "missing parent",
+        );
+        assert_eq!(activity.take_asked(), Vec::<String>::new());
+        assert_eq!(status_of(&client, CALLER).await?, "paused");
+
+        let answer = create(&registry, as_session(CALLER), under("#2")).await;
+        assert_eq!(answer["error_code"], "PARENT_TASK_CLOSED", "{answer}");
+        assert_eq!(activity.take_asked(), [CALLER]);
+        assert_eq!(status_of(&client, CALLER).await?, "active");
+        assert_eq!(rows(&client).await?, before);
         Ok(())
     })
 }
 
 /// A claim for another project is dropped with Python's warning. That warning is set first, so
 /// `warning` precedes `targets_not_found` and `dependency_errors`. The parent, the targets and
-/// the dependencies resolve in the task's project.
+/// the dependencies resolve in the task's project. The session is never confirmed.
 #[test]
 fn create_task_in_another_project_ignores_the_claim_and_resolves_there() -> Result<()> {
     with_database_url(async |url, client| {
         seed(&client).await?;
         let _checkout = Checkout::register(&client, PEER).await?;
-        let registry = create_registry(&url, false)?;
+        let activity = Activity::new(&url, true)?;
+        let registry = claiming_registry(&url, Some(Arc::clone(&activity)))?;
         let answer = create(
             &registry,
             as_session(CALLER),
@@ -646,6 +835,7 @@ fn create_task_in_another_project_ignores_the_claim_and_resolves_there() -> Resu
         assert_eq!(task["parent_task_id"], PEER_TASK);
         assert_eq!(task["created_in_session_id"], CALLER);
         assert_eq!(task["claimed_by_session_id"], Value::Null);
+        assert_eq!(activity.take_asked(), Vec::<String>::new());
         assert_eq!(
             edges(&client).await?,
             [(second.clone(), first.clone(), "blocks".to_owned())]

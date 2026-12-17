@@ -12,22 +12,27 @@
 //! `killed` field and a fresh, well-formed inventory in which no entry claims the slot
 //! or the terminal, settles the fenced row
 //! `exited`; any other outcome leaves the fence for the host health reconciliation.
-//! Python's `terminal_event` broadcast does not follow this settle (an activation item).
+//! Each state expiry commits is announced to subscribed clients as a `terminal_event`.
+//! A pane label a rebind clears is announced as the workspace event `pane.renamed`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::family::FramePublisher;
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::ports::{TerminalBinding, recorded_cli_runs, terminate_untracked};
 use gobby_sessions::terminal_kill::ExpiryTerminal;
+use gobby_terminals::WorkspaceRead;
 use gobby_terminals::control::{ControlClient, ControlError, Inventory};
 use gobby_terminals::host::{HostOptions, open_control};
-use gobby_terminals::repository::{self, RepositoryError, State, Terminal, session_binding};
+use gobby_terminals::repository::session_binding::{self, BindOutcome};
+use gobby_terminals::repository::{self, RepositoryError, State, Terminal};
+use gobby_terminals::ws::TerminalHandle;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
@@ -235,11 +240,12 @@ fn birth_second(value: &Value) -> Option<i64> {
 
 /// Fence, kill and settle one tracked terminal; see the module documentation.
 async fn terminate_fenced(
-    pool: &Pool,
+    owner: &SessionTerminals,
     host: &dyn ExpiryHost,
     session_id: Uuid,
     terminal_id: Uuid,
 ) -> Result<bool, DomainError> {
+    let pool = &owner.pool;
     // Another machine's row, or a slot the session does not hold, is refused unopened.
     let seen = pool
         .transaction(None, async |tx| -> Result<_, RepositoryError> {
@@ -283,6 +289,7 @@ async fn terminate_fenced(
     let Some(row) = fenced else {
         return Ok(false);
     };
+    owner.announce(terminal_id, State::Orphaned);
     let killed = timeout(
         KILL_DEADLINE,
         control.kill_reporting(&identity.slot, KILL_GRACE_MS),
@@ -299,11 +306,14 @@ async fn terminate_fenced(
     }
     // The kill is proven whatever this settle finds: Python's exit settlement may have
     // settled the row first, and a failed settle leaves the fence to the reconciliation.
-    let _settled: Result<bool, RepositoryError> = pool
+    let settled: Result<bool, RepositoryError> = pool
         .transaction(None, async |tx| {
             session_binding::settle_fenced_expiry(tx, &row).await
         })
         .await;
+    if matches!(settled, Ok(true)) {
+        owner.announce(terminal_id, State::Exited);
+    }
     Ok(true)
 }
 
@@ -311,19 +321,26 @@ async fn terminate_fenced(
 pub struct SessionTerminals {
     pool: Arc<Pool>,
     host: Option<Arc<dyn ExpiryHost>>,
+    events: Option<(Arc<TerminalHandle>, Arc<dyn FramePublisher>)>,
+    workspaces: Option<Arc<WorkspaceRead>>,
 }
 
 impl SessionTerminals {
     /// No host: tracked termination is unavailable.
     pub fn new(pool: Arc<Pool>) -> Self {
-        Self { pool, host: None }
+        Self {
+            pool,
+            host: None,
+            events: None,
+            workspaces: None,
+        }
     }
 
     /// Tracked termination through `host`.
     pub fn with_host(pool: Arc<Pool>, host: Arc<dyn ExpiryHost>) -> Self {
         Self {
-            pool,
             host: Some(host),
+            ..Self::new(pool)
         }
     }
 
@@ -342,6 +359,42 @@ impl SessionTerminals {
             machine,
         };
         Self::with_host(pool, Arc::new(host))
+    }
+
+    /// Announce expiry's committed terminal states through `publisher`, numbered by the
+    /// lease `handle` holds when each one commits.
+    pub fn announcing(
+        mut self,
+        handle: Arc<TerminalHandle>,
+        publisher: Arc<dyn FramePublisher>,
+    ) -> Self {
+        self.events = Some((handle, publisher));
+        self
+    }
+
+    /// Announce the pane labels a rebind clears through `workspaces`.
+    pub fn announcing_labels(mut self, workspaces: Arc<WorkspaceRead>) -> Self {
+        self.workspaces = Some(workspaces);
+        self
+    }
+
+    /// Broadcast the current row of `pane`, whose label a committed rebind cleared. It runs
+    /// detached, as Python's does: registration awaits the bind, and a workspace sweep can
+    /// hold the fence this waits for.
+    pub(crate) fn announce_label(&self, pane: Uuid) {
+        if let Some(workspaces) = self.workspaces.clone() {
+            tokio::spawn(async move { workspaces.publish_pane_label(pane).await });
+        }
+    }
+
+    /// Broadcast the `terminal_event` of a terminal whose row committed `state`. Without a
+    /// current lease nothing is sent.
+    pub(crate) fn announce(&self, terminal_id: Uuid, state: State) {
+        if let Some((handle, publisher)) = &self.events
+            && let Some(lease) = handle.current()
+        {
+            lease.publish_event(publisher.as_ref(), state.as_str(), terminal_id, None);
+        }
     }
 }
 
@@ -374,7 +427,7 @@ impl ExpiryTerminal for SessionTerminals {
             let Some(host) = host else {
                 return Err(DomainError::new(DomainErrorClass::Unavailable, UNAVAILABLE));
             };
-            terminate_fenced(&self.pool, host.as_ref(), session_id, terminal_id).await
+            terminate_fenced(self, host.as_ref(), session_id, terminal_id).await
         })
     }
 
@@ -424,15 +477,19 @@ impl TerminalBinding for SessionTerminals {
                 return;
             }
             let previous = holder.map(|holder| holder.session_id);
-            // A cleared pane label goes unannounced: no native publisher of Python's
-            // `pane.renamed` broadcast exists yet, and activation waits on one.
-            let _outcome = self
+            let outcome = self
                 .pool
                 .transaction(None, async |tx| -> Result<_, RepositoryError> {
                     session_binding::bind_session(tx, terminal, session_id, project_id, previous)
                         .await
                 })
                 .await;
+            if let Ok(BindOutcome::Bound {
+                cleared_pane: Some(pane),
+            }) = outcome
+            {
+                self.announce_label(pane);
+            }
         })
     }
 }

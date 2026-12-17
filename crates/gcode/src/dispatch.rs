@@ -64,11 +64,11 @@ fn ensure_files_fresh(
     ensure_scope_fresh(ctx, disabled, freshness::FreshnessScope::Files(files)).map(drop)
 }
 
-/// Checks freshness for `scope`. Returns the whole-project stale paths the check
-/// computed, so grep reads them rather than walking the checkout again; `None` when
-/// the check did not compute them. A busy refresh lock returns an empty set, so the
-/// read serves the existing index as it stands, and so does a held checkout, whose files no
-/// refresh may read by name.
+/// Checks freshness for `scope`. Returns the stale paths in scope, so grep reads them
+/// rather than walking the checkout again; `None` when the check does not know them. A
+/// disabled check and a busy refresh lock return an empty set, so the read serves the
+/// existing index as it stands, and so does a held checkout, whose files no refresh may
+/// read by name.
 pub(super) fn ensure_scope_fresh(
     ctx: &config::Context,
     disabled: bool,
@@ -79,7 +79,7 @@ pub(super) fn ensure_scope_fresh(
     }
     warn_if_freshness_skipped(ctx, disabled);
     if disabled {
-        return Ok(None);
+        return Ok(Some(Vec::new()));
     }
     let freshness::ReadFreshness { status, stale } = freshness::ensure_read_fresh(ctx, scope)?;
     warn_if_busy(ctx, status);
@@ -651,7 +651,9 @@ fn run() -> anyhow::Result<()> {
                 *file = resolve_exact_file(&ctx, &cwd, file)?;
             }
             ensure_project_read_fresh(&ctx, cli.allow_stale)?;
-            commands::graph::view(&ctx, &args, format)
+            commands::graph::view(&ctx, &args, format)?;
+            config::anchored::print_notes(ctx.quiet);
+            Ok(())
         }
 
         Command::Search { .. }

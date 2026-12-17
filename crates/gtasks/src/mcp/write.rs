@@ -24,6 +24,7 @@ use super::descriptors::*;
 use super::{Arguments, pool_failure, raised, recorded, scope, tool, write_failure};
 use crate::write::backup::{self, BackupFile};
 use crate::write::claim_transfer::CheckoutProbe;
+use crate::write::claims::SessionActivity;
 use crate::write::dependencies::{self, DependencyType};
 use crate::write::{WriteError, claims, ops};
 
@@ -241,15 +242,19 @@ pub(super) fn claim_candidate(
     current_machine: Uuid,
     publisher: Option<Arc<dyn FramePublisher>>,
     probe: Option<Arc<dyn CheckoutProbe>>,
+    activity: Option<Arc<dyn SessionActivity>>,
 ) -> Vec<ToolDefinition> {
     let escalate_publisher = publisher.clone();
+    let claim_probe = probe.clone();
     let mut tools = vec![
         tool::<ClaimTask, _, _>(
             pool,
             "claim_task",
             CLAIM_TASK_DESCRIPTION,
             CLAIM_TASK_BRIEF,
-            claim_task,
+            move |pool, context, args| {
+                claim_task(pool, activity.clone(), claim_probe.clone(), context, args)
+            },
         ),
         tool::<LinkTaskToSession, _, _>(
             pool,
@@ -299,8 +304,33 @@ pub(super) fn claim_candidate(
     tools
 }
 
+/// `confirm_claiming_session_activity` (`tasks/_claim_activity.py:15-37`). With no writer bound no
+/// session can be marked active.
+pub(super) async fn confirm_activity(
+    activity: Option<&dyn SessionActivity>,
+    session: Uuid,
+    project: Uuid,
+) -> bool {
+    match activity {
+        Some(activity) => activity.confirm(session, project).await,
+        None => false,
+    }
+}
+
+/// The answer when the session's pending edits changed while a claim read them
+/// (`WriteError::PendingEditsChanged`). Python reads them under its lock and has no such refusal.
+pub(super) fn pending_edits_changed() -> Value {
+    task_error(
+        WriteError::PendingEditsChanged.to_string(),
+        "PENDING_EDITS_CHANGED",
+    )
+}
+
+/// `claim_task` (`tasks/_lifecycle_claim.py:58-221`).
 async fn claim_task(
     pool: Arc<Pool>,
+    activity: Option<Arc<dyn SessionActivity>>,
+    probe: Option<Arc<dyn CheckoutProbe>>,
     context: ToolContext,
     arguments: Arguments<ClaimTask>,
 ) -> Result<Value, ToolError> {
@@ -321,38 +351,94 @@ async fn claim_task(
     }
     let session_id = Uuid::parse_str(session_id).map_err(|_| raised("Invalid claim session"))?;
     let project_id = Uuid::parse_str(project_id).map_err(|_| raised("Invalid claim project"))?;
-    if !matches!(arguments.value("force"), None | Some(Value::Bool(false))) {
-        return Err(raised(
-            "The native claim candidate accepts ordinary claims only",
-        ));
-    }
     let reference = arguments
         .str("task_id")
         .ok_or_else(|| raised("task_id is required"))?;
-    let task_id = match Uuid::parse_str(reference) {
-        Ok(id) => id.to_string(),
-        Err(_) => {
-            let project = project_id.to_string();
-            let client = pool.get().await.map_err(pool_failure)?;
-            match scope::task_id(&client, &context, reference, Some(&project)).await? {
-                Ok(id) => id,
-                Err(error) => return Ok(failure(error)),
+    // The connection is returned before the activity write takes its own.
+    let (task_id, task_project) = {
+        let client = pool.get().await.map_err(pool_failure)?;
+        let own = project_id.to_string();
+        let task_id = match scope::task_id(&client, &context, reference, Some(&own)).await? {
+            Ok(id) => Uuid::parse_str(&id).map_err(raised)?,
+            // Python's `TaskNotFoundError` from a project-scoped reference, else a `ValueError`.
+            Err(error) if crate::detail::is_scoped_reference(reference) => {
+                return Ok(task_error(error, "TASK_NOT_FOUND"));
             }
-        }
+            Err(error) => return Ok(json!({"error": error})),
+        };
+        let row = client
+            .query_opt("SELECT project_id FROM tasks WHERE id = $1", &[&task_id])
+            .await
+            .map_err(raised)?;
+        let Some(row) = row else {
+            return Ok(task_error(
+                format!("Task {reference} not found"),
+                "TASK_NOT_FOUND",
+            ));
+        };
+        let project: Option<Uuid> = row.try_get(0).map_err(raised)?;
+        (task_id, project)
     };
-    let task = claims::claim_guarded_in_project(&pool, &task_id, session_id, project_id)
-        .await
-        .map_err(write_failure)?;
+    // Refused before the session is touched; the claim transaction checks the project again
+    // under the row lock.
+    if task_project != Some(project_id) {
+        return Ok(json!({
+            "error": "Cannot claim a task from a different project",
+            "task_project": task_project.map(|project| project.to_string()),
+            "session_project": project_id.to_string(),
+        }));
+    }
+    if !confirm_activity(activity.as_deref(), session_id, project_id).await {
+        let mut answer = task_error(
+            "Current session could not be marked active; task was not claimed",
+            "SESSION_INACTIVE",
+        );
+        answer["session_id"] = json!(session_id.to_string());
+        return Ok(answer);
+    }
+    let claim = claims::SessionClaim {
+        task: task_id,
+        session: session_id,
+        project: project_id,
+        force: arguments.bool("force").unwrap_or(false),
+    };
+    let claimed = match claims::claim_for_session(&pool, &claim, probe.as_deref()).await {
+        Ok(claimed) => claimed,
+        Err(error @ WriteError::TaskClosed(_)) => {
+            return Ok(task_error(error.to_string(), "TASK_CLOSED"));
+        }
+        Err(WriteError::AlreadyClaimed { claimed_by, .. }) => {
+            let mut answer = task_error(
+                "Task already claimed by another session",
+                "TASK_CLAIM_CONFLICT",
+            );
+            answer["claimed_by"] = json!(claimed_by);
+            answer["message"] = json!(format!(
+                "Task is already claimed by session '{claimed_by}'. Use force=True to override."
+            ));
+            return Ok(answer);
+        }
+        Err(WriteError::PendingEditsChanged) => return Ok(pending_edits_changed()),
+        Err(error) => return Err(write_failure(error)),
+    };
+    let task = claimed.task;
     let reference = match task["seq_num"].as_i64() {
         Some(seq) if seq != 0 => format!("#{seq}"),
-        _ => task_id.clone(),
+        _ => task_id.to_string(),
     };
-    Ok(json!({
-        "task_id": task_id,
+    let mut answer = json!({
+        "task_id": task_id.to_string(),
         "ref": reference,
         "title": task["title"],
         "review_fail_count": task["review_fail_count"],
-    }))
+    });
+    if claimed.already_selected {
+        answer["already_claimed"] = json!(true);
+        answer["message"] = json!(format!(
+            "Task {reference} is selected. Use claim_task to select another owned task."
+        ));
+    }
+    Ok(answer)
 }
 
 pub(super) fn dependency(pool: &Arc<Pool>) -> Vec<ToolDefinition> {

@@ -236,7 +236,7 @@ fn reinjection_pending(variables: &Map<String, Value>) -> bool {
     truthy(variables.get(REINJECT)) || truthy(variables.get(REHYDRATE))
 }
 
-fn truthy(value: Option<&Value>) -> bool {
+pub(crate) fn truthy(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => false,
         Some(Value::Bool(flag)) => *flag,

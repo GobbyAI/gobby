@@ -191,6 +191,8 @@ async fn clear_index(
 pub enum Selection {
     /// Every visible project that is not deleted.
     Live,
+    /// Every visible project, led by the deleted ones.
+    LiveAndDeleted,
     /// [`Selection::Live`], led by the personal project when that one is deleted.
     LiveAndPersonal,
     /// One project that is not deleted, visible or not.
@@ -267,6 +269,7 @@ async fn read_projects(
     const VISIBLE: &str = "p.name NOT IN ('_orphaned', '_migrated', '_global')";
     let (selected, project) = match selection {
         Selection::Live => (format!("p.deleted_at IS NULL AND {VISIBLE}"), None),
+        Selection::LiveAndDeleted => (VISIBLE.to_owned(), None),
         Selection::LiveAndPersonal => (
             format!("(p.deleted_at IS NULL OR p.id = '{PERSONAL_PROJECT_ID}') AND {VISIBLE}"),
             None,

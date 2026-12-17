@@ -406,10 +406,12 @@ pub trait MachineEffects: Send + Sync {
 /// created it and its tip is still the fork commit.
 pub trait CreateEffects: Send + Sync {
     /// Writes the isolation marker for `checkout`, forked from `source_root` at
-    /// `base_commit`. An error answers "Failed to write isolation marker: {error}" with
+    /// `base_commit`. The source's metadata must name `project`, the admitted project. An
+    /// error answers "Failed to write isolation marker: {error}" with
     /// `isolation_marker_failed`.
     fn isolation_marker(
         &self,
+        project: Uuid,
         source_root: &Path,
         checkout: &Path,
         base_commit: &str,

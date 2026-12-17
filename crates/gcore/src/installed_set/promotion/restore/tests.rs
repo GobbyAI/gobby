@@ -3,6 +3,7 @@ use std::fs;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use super::cut::tests::Repo;
 use super::*;
 use crate::installed_set::promotion::release::file_digest;
 use crate::installed_set::{IDENTITY_STAMP_NAME, native_bin_name};
@@ -284,4 +285,104 @@ fn different_schema_requires_all_coherent_members_even_with_standalone_selection
     assert_eq!(member_names(&complete), ["gcode", "gdaemon", "ghook"]);
     let standalone = preflight_with_probe(fixture.request(&["gterm"]), version).unwrap();
     assert_eq!(member_names(&standalone), ["gterm"]);
+}
+
+#[test]
+fn runner_cut_refusal_precedes_native_probe() {
+    let repo = Repo::new();
+    let mut fixture = Fixture::new();
+    fixture.manifest["members"]["gdaemon"]["source_commit"] = json!(repo.before);
+    fixture.write_manifest();
+    let error = preflight_admitted_with_probe(fixture.request(&[]), repo.source(), |_| {
+        panic!("an unproven generation must never reach the native probe")
+    })
+    .unwrap_err();
+    assert!(error.contains("does not descend"), "{error}");
+}
+
+#[test]
+fn retention_refusal_precedes_native_probe_and_keeps_state_intact() {
+    let repo = Repo::new();
+    let mut fixture = Fixture::new();
+    fixture.manifest["members"]["gdaemon"]["source_commit"] = json!(repo.after);
+    fixture.write_manifest();
+    let state = json!({"format": 1, "next_seq": 0});
+    fixture.write_state(&state);
+    let error = preflight_admitted_with_probe(fixture.request(&[]), repo.source(), |_| {
+        panic!("retention must succeed before the native probe")
+    })
+    .unwrap_err();
+    assert!(
+        error.contains("generation retention unavailable"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.bin.join("generations/state.json")).unwrap(),
+        state.to_string()
+    );
+}
+
+#[test]
+fn admitted_restore_returns_checked_members_without_leaving_retention_probe_files() {
+    let repo = Repo::new();
+    let mut fixture = Fixture::new();
+    fixture.manifest["members"]["gdaemon"]["source_commit"] = json!(repo.cut);
+    fixture.write_manifest();
+    let members =
+        preflight_admitted_with_probe(fixture.request(&[]), repo.source(), version).unwrap();
+    assert_eq!(member_names(&members), ["gdaemon"]);
+    assert_eq!(
+        fs::read_dir(fixture.bin.join("generations"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read(fixture.bin.join(native_bin_name("gdaemon"))).unwrap(),
+        b"installed daemon"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn admitted_restore_stages_the_checked_executable_before_probing_it() {
+    let repo = Repo::new();
+    let mut fixture = Fixture::new();
+    fixture.manifest["members"]["gdaemon"]["source_commit"] = json!(repo.after);
+    fixture.write_manifest();
+    let mut probes = Vec::new();
+    let stage = stage_admitted_with_probe(fixture.request(&[]), repo.source(), |path| {
+        probes.push(path.to_owned());
+        version(path)
+    })
+    .unwrap();
+    let binary = native_bin_name("gdaemon");
+    assert_eq!(probes, [stage.directory().join(&binary)]);
+    assert_eq!(
+        stage.members()[0].sha256,
+        fixture.manifest["members"]["gdaemon"]["sha256"]
+            .as_str()
+            .unwrap()
+    );
+    assert_eq!(
+        fs::read(fixture.bin.join(binary)).unwrap(),
+        b"installed daemon"
+    );
+    assert_eq!(fs::read_dir(&fixture.retained).unwrap().count(), 9);
+}
+
+#[cfg(unix)]
+#[test]
+fn refused_restore_does_not_create_a_private_stage_or_probe() {
+    let repo = Repo::new();
+    let mut fixture = Fixture::new();
+    fixture.manifest["members"]["gdaemon"]["source_commit"] = json!(repo.before);
+    fixture.write_manifest();
+    let error = stage_admitted_with_probe(fixture.request(&[]), repo.source(), |_| {
+        panic!("unadmitted restore must not reach an executable probe")
+    })
+    .err()
+    .unwrap();
+    assert!(error.contains("does not descend"), "{error}");
+    assert_eq!(fs::read_dir(&fixture.bin).unwrap().count(), 3);
 }

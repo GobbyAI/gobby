@@ -64,6 +64,25 @@ impl Held {
         Ok(File::from(fs::openat(&self.0, name, flags, Mode::empty())?))
     }
 
+    pub(super) fn open_append(&self, name: &OsStr) -> io::Result<File> {
+        let flags = OFlags::RDWR
+            | OFlags::APPEND
+            | OFlags::CREATE
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC;
+        Ok(File::from(fs::openat(
+            &self.0,
+            name,
+            flags,
+            Mode::from_raw_mode(0o666),
+        )?))
+    }
+
+    pub(super) fn symlink(&self, target: &Path, name: &OsStr) -> io::Result<()> {
+        fs::symlinkat(target, &self.0, name).map_err(Into::into)
+    }
+
     pub(super) fn create_file(&self, name: &OsStr) -> io::Result<File> {
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;

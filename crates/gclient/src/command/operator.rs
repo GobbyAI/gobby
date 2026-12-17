@@ -1,5 +1,6 @@
 //! Shared HTTP and output boundary for dormant operator verbs.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use gobby_core::project::{find_project_root, read_project_id};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use reqwest::{Client, Method, StatusCode, Url};
 use serde_json::Value;
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use uuid::Uuid;
 
 use super::CommandError;
@@ -32,6 +34,46 @@ mod tests;
 const DEADLINE: Duration = Duration::from_secs(5);
 const PROJECT_HEADER: &str = "x-gobby-project-id";
 
+/// Escape control and format characters in an untrusted single-line value.
+pub(crate) fn escape_terminal_text(text: &str) -> Cow<'_, str> {
+    escape_terminal(text, is_terminal_control)
+}
+
+/// Escape controls in an untrusted text block while preserving its line breaks.
+pub(crate) fn escape_terminal_multiline(text: &str) -> Cow<'_, str> {
+    escape_terminal(text, |character| {
+        character != '\n' && is_terminal_control(character)
+    })
+}
+
+fn is_terminal_control(character: char) -> bool {
+    character.is_control()
+        || matches!(character, '\u{2028}' | '\u{2029}')
+        || character.general_category() == GeneralCategory::Format
+}
+
+fn escape_terminal(text: &str, should_escape: impl Fn(char) -> bool) -> Cow<'_, str> {
+    let Some(first) = text.find(&should_escape) else {
+        return Cow::Borrowed(text);
+    };
+    let (prefix, tail) = text.split_at(first);
+    let mut output = String::with_capacity(text.len());
+    output.push_str(prefix);
+    for character in tail.chars() {
+        if should_escape(character) {
+            match character {
+                '\n' => output.push_str(r"\n"),
+                '\r' => output.push_str(r"\r"),
+                '\t' => output.push_str(r"\t"),
+                _ => output.extend(character.escape_unicode()),
+            }
+        } else {
+            output.push(character);
+        }
+    }
+    Cow::Owned(output)
+}
+
 pub struct OperatorClient {
     http: Client,
     base_url: Url,
@@ -42,6 +84,8 @@ pub struct OperatorClient {
 pub struct OperatorReply {
     pub status: StatusCode,
     pub body: Option<Value>,
+    /// The body as sent. Escape it before printing.
+    pub text: String,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -97,8 +141,25 @@ impl OperatorClient {
         project: Option<&str>,
         body: Option<&Value>,
     ) -> Result<OperatorReply, CommandError> {
-        // URL parsers normalize literal dot segments rather than carrying them as data.
-        if path.iter().any(|segment| matches!(*segment, "." | "..")) {
+        self.request_with_deadline(method, path, query, project, body, DEADLINE)
+            .await
+    }
+
+    /// Set the total timeout for one request, including its response body.
+    pub(crate) async fn request_with_deadline(
+        &self,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, &str)],
+        project: Option<&str>,
+        body: Option<&Value>,
+        deadline: Duration,
+    ) -> Result<OperatorReply, CommandError> {
+        // URL parsing can normalize dot segments and discard tabs and newlines.
+        if path
+            .iter()
+            .any(|segment| matches!(*segment, "." | "..") || segment.contains(['\t', '\r', '\n']))
+        {
             return Err(CommandError::usage("invalid daemon path segment"));
         }
         let mut url = self.base_url.clone();
@@ -106,7 +167,7 @@ impl OperatorClient {
             .map_err(|_| CommandError::connection("invalid daemon address"))?
             .pop_if_empty()
             .extend(path);
-        let mut request = self.http.request(method, url);
+        let mut request = self.http.request(method, url).timeout(deadline);
         if let Some(authorization) = &self.authorization {
             request = request.header(AUTHORIZATION, authorization.clone());
         }
@@ -134,7 +195,8 @@ impl OperatorClient {
             .await
             .map_err(|_| CommandError::connection("could not read daemon response"))?;
         let body = serde_json::from_slice(&bytes).ok();
-        Ok(OperatorReply { status, body })
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(OperatorReply { status, body, text })
     }
 
     /// Resolve an explicit UUID or name, or the project marker above the working directory.
@@ -155,11 +217,12 @@ impl OperatorClient {
                 .as_array()
                 .ok_or_else(|| CommandError::connection("invalid project listing"))?;
             let mut matches = rows.iter().filter(|row| row["name"] == project);
+            let shown = escape_terminal_text(project);
             let row = matches
                 .next()
-                .ok_or_else(|| CommandError::usage(format!("unknown project: {project}")))?;
+                .ok_or_else(|| CommandError::usage(format!("unknown project: {shown}")))?;
             if matches.next().is_some() {
-                return Err(CommandError::usage(format!("ambiguous project: {project}")));
+                return Err(CommandError::usage(format!("ambiguous project: {shown}")));
             }
             let id = row["id"]
                 .as_str()
@@ -209,7 +272,7 @@ impl OperatorReply {
             } else {
                 1
             },
-            message,
+            message: escape_terminal_text(&message).into_owned(),
         })
     }
 }

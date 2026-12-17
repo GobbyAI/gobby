@@ -231,7 +231,34 @@ fn read_legacy_stamp(path: &Path) -> io::Result<Option<String>> {
 }
 
 pub(super) fn file_digest(path: &Path) -> io::Result<String> {
-    let mut file = open_regular(path)?;
+    digest_reader(open_regular(path)?)
+}
+
+pub(super) fn staged_file_digest(path: &Path) -> io::Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged executable must be a regular file",
+            ));
+        }
+        digest_reader(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+fn digest_reader(mut file: File) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0; 8192];
     loop {

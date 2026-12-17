@@ -1,6 +1,6 @@
 [package]
 name = "gobby-client"
-version = "0.1.163"
+version = "0.1.164"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -27,6 +27,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 base64 = "0.22.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 crossterm = "0.29"
 dark-light = { version = "3", default-features = false, features = ["tokio"] }
 futures-util = "0.3"

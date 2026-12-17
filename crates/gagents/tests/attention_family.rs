@@ -7,7 +7,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, Response, StatusCode};
 use chrono::Utc;
 use gobby_agents::attention::AttentionStore;
-use gobby_agents::attention_family::AttentionFamily;
+use gobby_agents::attention_family::{AttentionFamily, normalize_roster_comparison};
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement, ObjectScope, Refusal};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -207,6 +207,74 @@ async fn operator_roster_returns_current_entries_and_claimed_task() -> Result<()
 }
 
 #[tokio::test]
+async fn operator_roster_groups_blocked_reasons_from_the_full_snapshot() -> Result<()> {
+    let (family, db) = seeded_family().await?;
+    seed_blocked_snapshot(&db).await?;
+    let response = send(&family, request(Method::GET, ROSTER, Some(operator()))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let roster = body(response).await?;
+    let entries = roster["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["entry_id"], format!("session:{SESSION}"));
+    assert_eq!(entries[0]["attention"]["reason"], "Review");
+    assert_eq!(entries[1]["entry_id"], format!("session:{FOREIGN_SESSION}"));
+    assert_eq!(entries[1]["provider_error"]["message"], "Provider error");
+    assert_eq!(
+        roster["blocked_reasons_by_session"],
+        json!({
+            (SESSION.to_string()): ["  ", "Approval", "Review"],
+            (TERMINAL_ONLY_SESSION.to_string()): ["Attention required"],
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_api_key_rosters_omit_the_blocked_summary() -> Result<()> {
+    let (family, db) = seeded_family().await?;
+    seed_blocked_snapshot(&db).await?;
+    for caller in [
+        Caller::Browser {
+            user_id: USER.to_string(),
+        },
+        Caller::BrowserConfined(Confinement {
+            user_id: USER.to_string(),
+            project_id: PROJECT.to_string(),
+            session_id: Some(SESSION.to_string()),
+            run_id: None,
+            expires_at: i64::MAX,
+        }),
+        Caller::BreakGlass,
+    ] {
+        let response = send(
+            &family,
+            request(Method::GET, ROSTER, Some(Admission::Admitted(caller))),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let roster = body(response).await?;
+        assert_eq!(roster["entries"][0]["attention"]["reason"], "Review");
+        assert!(roster.get("blocked_reasons_by_session").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_roster_comparison_ignores_the_native_blocked_summary() {
+    let mut legacy =
+        json!({"epoch": "old", "seq": 1, "entries": [{"entry_id": "session:fixture"}]});
+    let mut native = legacy.clone();
+    native["blocked_reasons_by_session"] = json!({"fixture": ["Review"]});
+    normalize_roster_comparison(&mut legacy);
+    normalize_roster_comparison(&mut native);
+    assert_eq!(native, legacy);
+
+    native["entries"][0]["entry_id"] = json!("session:other");
+    normalize_roster_comparison(&mut native);
+    assert_ne!(native, legacy, "entry changes must still be compared");
+}
+
+#[tokio::test]
 async fn confined_browser_uses_verified_project_over_request_headers() -> Result<()> {
     let (family, _db) = seeded_family().await?;
     let caller = Caller::BrowserConfined(Confinement {
@@ -283,4 +351,28 @@ async fn seeded_family() -> Result<(AttentionFamily, RunDatabase)> {
         |_| Box::pin(async {}),
     );
     Ok((AttentionFamily::new(Some(Arc::new(store))), database))
+}
+
+async fn seed_blocked_snapshot(db: &RunDatabase) -> Result<()> {
+    let (client, connection) = tokio_postgres::connect(db.url(), NoTls).await?;
+    tokio::spawn(connection);
+    client.batch_execute(&format!(
+        r#"INSERT INTO attention_states
+            (entry_id, run_id, session_id, attention_id, state, reason, kind, fingerprint, since, payload)
+         VALUES
+            ('session:{SESSION}', NULL, '{SESSION}', 'fixture-session', 'blocked', 'Review', 'actionable', 'review', now(), '{{}}'),
+            ('run:{run}', '{run}', '{SESSION}', 'fixture-run', 'blocked', 'Approval', 'actionable', 'approval', now(), '{{}}'),
+            ('run:{duplicate}', '{duplicate}', '{SESSION}', 'fixture-duplicate', 'blocked', 'Review', 'actionable', 'review-copy', now(), '{{}}'),
+            ('run:{whitespace}', '{whitespace}', '{SESSION}', 'fixture-whitespace', 'blocked', '  ', 'actionable', 'space', now(), '{{}}'),
+            ('session:{TERMINAL_ONLY_SESSION}', NULL, '{TERMINAL_ONLY_SESSION}', 'fixture-hidden', 'blocked', '', 'actionable', 'default', now(), '{{}}'),
+            ('run:{unassociated}', '{unassociated}', NULL, 'fixture-unassociated', 'blocked', 'Unassociated', 'actionable', 'no-session', now(), '{{}}'),
+            ('session:{FOREIGN_SESSION}', NULL, '{FOREIGN_SESSION}', 'fixture-provider', NULL, 'Provider error', NULL, NULL, NULL,
+                '{{"turn_lifecycle": {{"provider_error": {{"error_type": "provider_error", "message": "Provider error",
+                    "attempts": 1, "retryable": false, "generation": 1}}}}}}');"#,
+        run = Uuid::from_u128(501),
+        duplicate = Uuid::from_u128(502),
+        whitespace = Uuid::from_u128(503),
+        unassociated = Uuid::from_u128(504),
+    )).await?;
+    Ok(())
 }

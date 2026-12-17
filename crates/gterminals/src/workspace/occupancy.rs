@@ -153,7 +153,7 @@ pub(super) async fn dead_candidates(
     pool: &Pool,
     workspace: Uuid,
 ) -> Result<Vec<(Uuid, Option<Uuid>)>, Error> {
-    pool.transaction(None, async |tx| {
+    pool.transaction_with_local(Some(super::STATEMENT_LIMIT), None, async |tx| {
         let rows = tx
             .query(
                 "SELECT p.id, p.terminal_id FROM workspace_panes p

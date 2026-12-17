@@ -369,10 +369,15 @@ fn grep_of_one_file_refreshes_that_file_and_leaves_siblings_alone() {
     std::fs::write(root.join("src/b.rs"), "pub fn b_new() {}\n").expect("dirty b");
 
     let scope = navigation::grep_freshness_scope(root, &["src/a.rs".to_string()]);
-    freshness::ensure_fresh(&ctx, scope).expect("grep freshness");
+    let stale = ensure_scope_fresh(&ctx, false, scope).expect("grep freshness");
 
     assert_eq!(visible_symbol_names(&ctx, "src/a.rs"), ["a_new"]);
     assert_eq!(visible_symbol_names(&ctx, "src/b.rs"), ["b_old"]);
+    assert_eq!(
+        stale,
+        Some(Vec::new()),
+        "a refreshed file leaves grep nothing to walk the checkout for"
+    );
 }
 
 fn visible_symbol_names(ctx: &Context, file_path: &str) -> Vec<String> {

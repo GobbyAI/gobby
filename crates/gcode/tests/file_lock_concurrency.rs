@@ -224,6 +224,75 @@ mod serial_db {
         assert_eq!(payload["busy_files"], serde_json::json!(["src/free.rs"]));
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn unchanged_primary_file_read_runs_one_git_command() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let project = TestProject::new("single-read-git-calls");
+        let indexed = project.run_index("json", false, &["src/free.rs"]);
+        assert!(
+            indexed.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&indexed.stderr)
+        );
+
+        let inherited_path = std::env::var_os("PATH").expect("PATH is set");
+        let real_git = std::env::split_paths(&inherited_path)
+            .map(|dir| dir.join("git"))
+            .find(|candidate| candidate.is_file())
+            .expect("git is on PATH");
+        let shim_dir = tempfile::tempdir().expect("create shim directory");
+        let shim = shim_dir.path().join("git");
+        let log = shim_dir.path().join("calls.log");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GIT_SHIM_LOG\"\nexec \"$GIT_SHIM_REAL\" \"$@\"\n",
+        )
+        .expect("write git shim");
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))
+            .expect("make git shim executable");
+        let shimmed_path = std::env::join_paths(
+            std::iter::once(shim_dir.path().to_path_buf())
+                .chain(std::env::split_paths(&inherited_path)),
+        )
+        .expect("join shimmed PATH");
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gcode"));
+        command
+            .current_dir(project.root.path())
+            .args(["--format", "json", "outline", "src/free.rs"])
+            .env("PATH", shimmed_path)
+            .env("GIT_SHIM_LOG", &log)
+            .env("GIT_SHIM_REAL", real_git);
+        attach_managed_grant(
+            &mut command,
+            &project.home,
+            &project.project_id,
+            gobby_core::grant::DirectConnections::postgres(project.principal.database_url()),
+        );
+        let read = command.output().expect("run gcode outline");
+        assert!(
+            read.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&read.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&read.stdout).contains("free"),
+            "the read should serve the indexed symbol"
+        );
+
+        let calls = std::fs::read_to_string(&log).expect("read git shim log");
+        let calls: Vec<&str> = calls.lines().collect();
+        assert_eq!(calls.len(), 1, "git calls: {calls:#?}");
+        assert!(calls[0].contains("rev-parse"), "git calls: {calls:#?}");
+    }
+
     #[test]
     #[cfg_attr(
         not(gcode_postgres_tests),
@@ -805,6 +874,29 @@ mod serial_db {
             lines.sort_unstable();
             assert_eq!(lines, expected, "CLI pattern={pattern}, fixed={fixed}");
         }
+    }
+
+    /// Only a walk of the checkout finds the changed file and the files no row serves.
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn linked_worktree_allow_stale_grep_answers_from_the_index_without_a_walk() {
+        let fixture = LinkedReadFixture::new("allow-stale-grep");
+        fixture.write_unindexed_files(3);
+        let (output, completed) = fixture.read_within(
+            fixture.command(&["--allow-stale", "grep", "-F", "pub fn", "-m", "50"]),
+            Duration::from_secs(20),
+        );
+        assert!(completed && output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("pub fn free() {}"), "{stdout}");
+        assert!(
+            !stdout.contains("refresh_pending") && !stdout.contains("unindexed_"),
+            "--allow-stale must not look for changed files: {stdout}"
+        );
     }
 
     /// Adds files `root` has not indexed, so every read sees stale paths.

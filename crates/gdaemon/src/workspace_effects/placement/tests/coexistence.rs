@@ -266,6 +266,130 @@ async fn joint_workspace_routes_share_the_restored_read_service() -> Result<()> 
     assert_eq!(ws["panes"], mcp["panes"]);
     assert_eq!(ws["snapshot"], lease.inventory_snapshot());
     assert!(ws["snapshot"]["seq"].as_u64().is_some_and(|seq| seq > 0));
+    assert_label_event(&broker, &read, &ws).await?;
+    assert_locked_read_frees_the_fence(&fixture, &read, &connection, &sender).await
+}
+
+/// While another session keeps the workspace rows locked, a sweeping snapshot answers with an
+/// error, and a publication waiting on the same fence goes out.
+async fn assert_locked_read_frees_the_fence(
+    fixture: &Fixture,
+    read: &gobby_terminals::WorkspaceRead,
+    connection: &gobby_core::family::websocket::WsConnection,
+    sender: &SnapshotSocket,
+) -> Result<()> {
+    let holder = fixture.pool.get().await?;
+    holder
+        .batch_execute("BEGIN; LOCK TABLE workspaces IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let request =
+        json!({"type": "workspace_snapshot", "request_id": "locked", "workspace": WORKSPACE});
+    let workspace = WORKSPACE.to_string();
+    let freed = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(
+            read.handle(connection, &request),
+            read.publish(
+                &workspace,
+                gobby_terminals::WorkspaceEventScope::Global,
+                json!({"type": "workspace_event", "kind": "marker"}),
+            ),
+        )
+    })
+    .await;
+    holder.batch_execute("ROLLBACK").await?;
+    let (answered, ()) = freed.context("a locked snapshot read must free the fence")?;
+    answered.map_err(|_| anyhow::anyhow!("the refusal was not delivered"))?;
+    let frame = sender.0.lock().unwrap().take().context("refusal frame")?;
+    assert_eq!(frame["type"], "workspace_error");
+    assert_eq!(frame["code"], "terminal_failed");
+    Ok(())
+}
+
+/// The served reader announces a pane's own row under the next lease sequence. A client
+/// confined to one project does not hear it, because the event names no project.
+async fn assert_label_event(
+    broker: &crate::websocket::broker::BroadcastBroker,
+    read: &gobby_terminals::WorkspaceRead,
+    snapshot: &serde_json::Value,
+) -> Result<()> {
+    use futures_util::sink;
+    use gobby_terminals::{WorkspaceEventScope, WorkspaceSubscription};
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use crate::websocket::broker::ConnectionId;
+    use crate::websocket::subscriptions::EntryMode;
+
+    let mut clients = Vec::new();
+    for (id, project_id) in [(41, None), (42, Some(PROJECT.to_string()))] {
+        let (frames, received) = mpsc::unbounded_channel::<Message>();
+        let registration = broker
+            .register(
+                ConnectionId::new(id),
+                EntryMode::Direct,
+                project_id.is_some(),
+                sink::unfold(frames, |frames, frame| async move {
+                    frames.send(frame).map_err(|_| ())?;
+                    Ok::<_, ()>(frames)
+                }),
+                || {},
+            )
+            .ok()
+            .context("a fresh connection")?;
+        broker
+            .subscribe_workspace(
+                &registration,
+                WorkspaceSubscription {
+                    workspace_id: WORKSPACE.to_string(),
+                    project_id,
+                },
+            )
+            .ok()
+            .context("a workspace subscription")?;
+        clients.push((registration, received));
+    }
+    read.publish_pane_label(PYTHON_PANE).await;
+    read.publish(
+        &WORKSPACE.to_string(),
+        WorkspaceEventScope::Global,
+        json!({"type": "workspace_event", "kind": "marker"}),
+    )
+    .await;
+
+    let mut heard = Vec::new();
+    for (_registration, received) in &mut clients {
+        let mut events = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), received.recv())
+                .await
+                .context("the marker arrives")?
+                .context("the connection stays open")?;
+            let event: serde_json::Value = serde_json::from_str(frame.to_text()?)?;
+            if event["kind"] == "marker" {
+                break;
+            }
+            events.push(event);
+        }
+        heard.push(events);
+    }
+    let row = snapshot["panes"]
+        .as_array()
+        .and_then(|panes| {
+            panes
+                .iter()
+                .find(|pane| pane["id"] == PYTHON_PANE.to_string())
+        })
+        .context("the snapshot lists the pane")?;
+    let [event] = heard[0].as_slice() else {
+        anyhow::bail!("an unconfined client hears one label event: {heard:?}");
+    };
+    assert_eq!(event["kind"], "pane.renamed");
+    assert_eq!(event["panes"], json!([row]));
+    assert_eq!(
+        event["seq"].as_u64(),
+        snapshot["snapshot"]["seq"].as_u64().map(|seq| seq + 1)
+    );
+    assert!(heard[1].is_empty(), "a confined client hears nothing");
     Ok(())
 }
 

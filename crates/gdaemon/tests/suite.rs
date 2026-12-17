@@ -74,10 +74,10 @@ mod ag4_checkouts_delete;
 
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;
-#[path = "ag4_checkouts_mcp_callers.rs"]
-mod ag4_checkouts_mcp_callers;
 #[path = "ag4_checkouts_create.rs"]
 mod ag4_checkouts_create;
+#[path = "ag4_checkouts_mcp_callers.rs"]
+mod ag4_checkouts_mcp_callers;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
 #[path = "ag4_checkouts_status.rs"]
@@ -172,6 +172,9 @@ mod hook_execution;
 #[path = "hook_inbox_drain.rs"]
 mod hook_inbox_drain;
 
+#[path = "hook_skill_metadata.rs"]
+mod hook_skill_metadata;
+
 #[path = "hooks_activation_reconcile.rs"]
 mod hooks_activation_reconcile;
 
@@ -265,6 +268,10 @@ mod mcp_cancel;
 #[cfg(all(unix, feature = "mcp-fixture"))]
 #[path = "mcp_client.rs"]
 mod mcp_client;
+
+#[cfg(all(unix, feature = "mcp-fixture"))]
+#[path = "mcp_client_http.rs"]
+mod mcp_client_http;
 
 #[cfg(all(unix, feature = "mcp-fixture"))]
 #[path = "mcp_client_stdio.rs"]
@@ -394,10 +401,16 @@ mod node_internal_route;
 #[path = "node_prompt_delivery_failure.rs"]
 mod node_prompt_delivery_failure;
 
+#[path = "node_remote_reconcile.rs"]
+mod node_remote_reconcile;
+
 #[path = "node_report_inbox.rs"]
 mod node_report_inbox;
 #[path = "node_reported_panes.rs"]
 mod node_reported_panes;
+
+#[path = "node_terminate_run.rs"]
+mod node_terminate_run;
 
 #[path = "node_terminate_verdict.rs"]
 mod node_terminate_verdict;

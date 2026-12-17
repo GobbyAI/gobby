@@ -1,6 +1,6 @@
 [package]
 name = "gobby-daemon"
-version = "0.4.192"
+version = "0.4.193"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -67,6 +67,7 @@ gobby-templates = { path = "../gtpl" }
 gobby-terminals = { path = "../gterminals" }
 gobby-voice = { path = "../gvoice" }
 gobby-workflows = { path = "../gworkflows" }
+http = "1"
 http-body-util = "0.1"
 hmac = "0.12"
 hyper = { version = "1", features = ["client", "http1", "server"] }
@@ -74,8 +75,11 @@ hyper-rustls = { version = "0.27.7", default-features = false, features = ["http
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", "tokio"] }
 # ring only, matching the workspace's rustls; aws-lc-rs stays out of the build.
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
-rmcp = { version = "3.5", default-features = false, features = ["client", "transport-async-rw"] }
+# No `stream` feature: it adds a package to the lock, and `Response::chunk` reads a body without it.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rmcp = { version = "3.5", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client"] }
 serde = { version = "1", features = ["derive"] }
+sse-stream = "=0.2.4"
 schemars = "1.2"
 fancy-regex = "0.11"
 flate2 = "1"

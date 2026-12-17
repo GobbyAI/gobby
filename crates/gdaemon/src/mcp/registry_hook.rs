@@ -147,12 +147,7 @@ fn production_families_with_broker(
     // One terminal owner serves the Sessions routes, through the extensions, and the tools.
     #[cfg(unix)]
     {
-        use crate::session_terminals::SessionTerminals;
-        let pool = Arc::clone(&deps.pool);
-        let owner = match deps.services.get::<TemplatesHome>() {
-            Some(home) => SessionTerminals::for_home(pool, &home.0),
-            None => SessionTerminals::new(pool),
-        };
+        let owner = terminal_owner(deps, broker.as_ref());
         let terminals = gobby_sessions::ports::SessionTerminalsPort(Arc::new(owner));
         deps.services.insert(terminals.clone());
         tools = tools.with_terminals(terminals);
@@ -201,6 +196,37 @@ fn production_families_with_broker(
     families
 }
 
+/// The Sessions terminal owner over the served home, announcing through the served terminal
+/// handle and `broker` when both exist, and cleared labels through the served workspace
+/// reader, which exists only when both workspace routes are Native.
+#[cfg(unix)]
+fn terminal_owner(
+    deps: &ServeDeps<'_>,
+    broker: Option<&crate::websocket::broker::BroadcastBroker>,
+) -> crate::session_terminals::SessionTerminals {
+    use crate::session_terminals::SessionTerminals;
+    use crate::websocket::broker::BroadcastBrokerPublisher;
+    let pool = Arc::clone(&deps.pool);
+    let owner = match deps.services.get::<TemplatesHome>() {
+        Some(home) => SessionTerminals::for_home(pool, &home.0),
+        None => SessionTerminals::new(pool),
+    };
+    let owner = match deps.services.get::<gobby_terminals::WorkspaceRead>() {
+        Some(workspaces) => owner.announcing_labels(workspaces),
+        None => owner,
+    };
+    match (
+        deps.services.get::<gobby_terminals::ws::TerminalHandle>(),
+        broker,
+    ) {
+        (Some(handle), Some(broker)) => owner.announcing(
+            handle,
+            Arc::new(BroadcastBrokerPublisher::new(broker.clone())),
+        ),
+        _ => owner,
+    }
+}
+
 /// The production registry: an empty `NativeToolsSlot` in the bag, then
 /// `production_families` compiled by `ToolRegistry::new`.
 pub fn production_registry(deps: &mut ServeDeps<'_>) -> Result<ToolRegistry, RegistryError> {
@@ -216,3 +242,7 @@ pub(crate) fn registry_with_broker(
     deps.services.insert(NativeToolsSlot::default());
     ToolRegistry::new(production_families_with_broker(deps, Some(broker)))
 }
+
+#[cfg(all(test, unix))]
+#[path = "registry_hook/tests.rs"]
+mod tests;

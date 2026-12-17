@@ -442,6 +442,42 @@ async fn project_name_resolves_before_new_tab() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn new_tab_compares_the_raw_project_argument_and_escapes_it_in_the_error() {
+    const NAME: &str = "a\u{1b}[31m\u{202e}\n";
+    let arguments = ["new-tab", "--workspace", "default", "--project", NAME];
+    let row = json!([{
+        "id": PROJECT,
+        "name": NAME,
+        "display_name": "Sample",
+        "checkout": null,
+        "session_count": 0,
+        "last_activity_at": null
+    }]);
+
+    let daemon = MockDaemon::start("command-token").await;
+    daemon.enqueue("GET", "/api/projects", 200, row);
+    let output = invoke(&daemon, &arguments).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        daemon.workspace_requests().last().unwrap()["project_id"],
+        PROJECT
+    );
+
+    let daemon = MockDaemon::start("command-token").await;
+    daemon.enqueue("GET", "/api/projects", 200, json!([]));
+    let output = invoke(&daemon, &arguments).await;
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(
+        stderr(&output),
+        concat!(
+            r"gclient new-tab: unknown project: a\u{1b}[31m\u{202e}\n",
+            "\n"
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn refused_op_exits_one_with_code_and_reason() {
     let daemon = MockDaemon::start("command-token").await;
     daemon.enqueue_workspace_refusal("forbidden", "pane is protected");
