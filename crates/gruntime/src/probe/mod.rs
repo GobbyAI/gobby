@@ -6,7 +6,7 @@
 mod app_server;
 mod chat;
 pub mod codex;
-mod tls;
+pub mod tls;
 
 use std::ffi::OsString;
 use std::future::Future;

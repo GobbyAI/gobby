@@ -1,3 +1,4 @@
+use super::operator::escape_terminal_text;
 use super::refs::{self, Rows, Target};
 use super::{CommandEnv, CommandError, Parsed};
 use crate::app::{plan_arrange, ArrangeLayout};
@@ -700,7 +701,10 @@ async fn resolve_project(url: &str, token: &str, project: &str) -> Result<String
         .into_iter()
         .find(|row| row.name == project || row.display_name == project)
         .map(|row| row.id)
-        .ok_or_else(|| CommandError::usage(format!("unknown project: {project}")))
+        .ok_or_else(|| {
+            let project = escape_terminal_text(project);
+            CommandError::usage(format!("unknown project: {project}"))
+        })
 }
 
 /// A named REF with a short ID swapped for the row it names in its workspace.
