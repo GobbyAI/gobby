@@ -47,7 +47,7 @@ pub enum StartMode {
 }
 
 impl StartMode {
-    fn from_reported(source: &str) -> Self {
+    pub(super) fn from_reported(source: &str) -> Self {
         match source {
             "startup" => Self::Startup,
             "new" => Self::New,
@@ -443,7 +443,7 @@ fn python_truthy(value: &Value) -> bool {
     }
 }
 
-fn strip_inherited_launch(event: &mut HookEvent) {
+pub(super) fn strip_inherited_launch(event: &mut HookEvent) {
     for key in [
         "parent_session_id",
         "workflow_name",

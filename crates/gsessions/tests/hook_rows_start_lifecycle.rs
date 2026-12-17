@@ -3,10 +3,21 @@ mod support;
 use std::sync::Arc;
 
 use anyhow::Result;
-use gobby_core::postgres_pool::{Pool, TransactionError};
-use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
+use gobby_core::{
+    domain_error::DomainError,
+    postgres_pool::{Pool, TransactionError},
+    route_family::BoxFut,
+};
+use gobby_sessions::clear_lineage::{
+    ClearSuccessorClaims, VerifiedClearSuccessor, bind_verified_clear_successor,
+};
+use gobby_sessions::hook_rows::{
+    HookMutationScope, HookRows, HookStartRefresh, StartRefreshKind,
+    start_refresh::{HookStartTarget, StartFact},
+};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
+use gobby_tasks::write::claims::release_retired_session_claim;
 use serde_json::{Value, json};
 use support::{MACHINE, PROJECT, SESSION, with_session};
 use uuid::Uuid;
@@ -69,36 +80,68 @@ const TARGET: RefreshTarget<'static> = RefreshTarget {
     kind: "terminal",
 };
 
-// The new entry points are intentionally unavailable in the tests-first tree.
-// GREEN connects these calls to the scoped storage owners.
 async fn canonical_refresh(
-    _rows: &HookRows<'_>,
+    rows: &HookRows<'_>,
     target: RefreshTarget<'_>,
 ) -> Result<Option<SessionRow>> {
-    anyhow::bail!(
-        "scoped canonical refresh unavailable for {} {} {} {} {}",
-        target.scope.machine_id,
-        target.scope.project_id,
-        target.source,
-        target.external,
-        target.kind,
-    )
+    Ok(rows
+        .refresh_session_start(HookStartRefresh {
+            target: start_target(target),
+            accepted_transcript_path: None,
+            kind: StartRefreshKind::CanonicalCompact,
+        })
+        .await?)
+}
+
+struct NoClaims;
+
+impl ClearSuccessorClaims for NoClaims {
+    fn release_if_owned(&self, _: Uuid, _: Uuid) -> BoxFut<'_, Result<bool, DomainError>> {
+        panic!("the fixture predecessor has no claims to release")
+    }
 }
 
 async fn verified_clear(
-    _pool: &Pool,
-    _predecessor_external: &str,
-    _status: &StatusSink,
+    pool: &Pool,
+    predecessor_external: &str,
+    status: &StatusSink,
 ) -> Result<Option<SessionRow>> {
-    anyhow::bail!("verified clear successor unavailable")
+    Ok(bind_verified_clear_successor(
+        pool,
+        VerifiedClearSuccessor {
+            scope: SCOPE,
+            source: TARGET.source,
+            predecessor_id: SESSION,
+            predecessor_external_id: predecessor_external,
+            successor_id: SUCCESSOR,
+            successor_external_id: "new-clear-thread",
+        },
+        &NoClaims,
+        status,
+    )
+    .await?)
 }
 
-async fn prepare_index(_rows: &HookRows<'_>) -> Result<()> {
-    anyhow::bail!("session start index availability unavailable")
+fn start_target(target: RefreshTarget<'_>) -> HookStartTarget<'_> {
+    HookStartTarget {
+        session_id: SESSION,
+        scope: target.scope,
+        source: target.source,
+        external_id: target.external,
+        session_type: target.kind,
+    }
 }
 
-async fn restore_found_work_gate(_rows: &HookRows<'_>) -> Result<()> {
-    anyhow::bail!("session start found-work restoration unavailable")
+async fn prepare_index(rows: &HookRows<'_>) -> Result<()> {
+    Ok(rows
+        .settle_start_fact(start_target(TARGET), StartFact::IndexAvailable)
+        .await?)
+}
+
+async fn restore_found_work_gate(rows: &HookRows<'_>) -> Result<()> {
+    Ok(rows
+        .settle_start_fact(start_target(TARGET), StartFact::RestoreFoundWork)
+        .await?)
 }
 
 #[test]
@@ -204,6 +247,37 @@ fn verified_clear_refuses_a_changed_predecessor_before_retirement() -> Result<()
         assert_eq!(after["session"]["status"], "expired");
         assert_eq!(after["variables"]["fresh_session_retired"], true);
         assert_eq!(after["variables"]["keep"], true);
+        Ok(())
+    })
+}
+
+#[test]
+fn retired_clear_releases_only_the_predecessors_open_claim() -> Result<()> {
+    with_session("expired", async |pool| {
+        let task_id = Uuid::new_v4();
+        pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+                 VALUES ($1, $2, 'fixture clear claim', 1, $3)",
+                &[&task_id, &PROJECT, &SESSION],
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+        assert!(!release_retired_session_claim(&pool, task_id, SESSION).await?);
+        pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "UPDATE session_variables SET variables = variables || $2 WHERE session_id = $1",
+                &[&SESSION, &json!({"fresh_session_retired": true})],
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+        assert!(!release_retired_session_claim(&pool, task_id, SUCCESSOR).await?);
+        assert!(release_retired_session_claim(&pool, task_id, SESSION).await?);
+        assert!(!release_retired_session_claim(&pool, task_id, SESSION).await?);
         Ok(())
     })
 }

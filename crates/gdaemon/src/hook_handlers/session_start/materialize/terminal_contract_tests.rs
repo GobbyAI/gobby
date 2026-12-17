@@ -3,21 +3,9 @@ use std::sync::Mutex;
 use gobby_workflows::event::{HookEventType, SessionSource};
 use serde_json::json;
 
+use super::native::{self, StartTerminalEffects, TerminalBindAttempt, TerminalBindOutcome};
 use super::*;
 use crate::hook_handlers::{session_start::admission::StartRowKind, test_support::event};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TerminalBindOutcome {
-    Bound,
-    HeldByAnother,
-    NoCandidate,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TerminalBindAttempt {
-    Initial,
-    RetryAfterExpiry,
-}
 
 #[derive(Debug, Eq, PartialEq)]
 enum TerminalCall {
@@ -32,18 +20,117 @@ fn pane(context: Option<&Map<String, Value>>) -> Option<String> {
         .map(str::to_owned)
 }
 
-// GREEN replaces this unavailable test boundary with the dormant native adapter.
+type BindTerminal<'a> = dyn Fn(&LifecycleRow, Option<&Map<String, Value>>, TerminalBindAttempt) -> TerminalBindOutcome
+    + Sync
+    + 'a;
+type ExpireTerminal<'a> =
+    dyn Fn(&LifecycleRow, Option<&Map<String, Value>>, TerminalBindOutcome) + Sync + 'a;
+
+struct TerminalWitness<'a> {
+    bind: &'a BindTerminal<'a>,
+    expire: &'a ExpireTerminal<'a>,
+}
+
+impl StartTerminalEffects for TerminalWitness<'_> {
+    fn bind<'a>(
+        &'a self,
+        row: &'a LifecycleRow,
+        current: Option<&'a Map<String, Value>>,
+        attempt: TerminalBindAttempt,
+    ) -> BoxFut<'a, Result<TerminalBindOutcome, HandlerError>> {
+        Box::pin(async move { Ok((self.bind)(row, current, attempt)) })
+    }
+
+    fn expire_stale<'a>(
+        &'a self,
+        row: &'a LifecycleRow,
+        current: Option<&'a Map<String, Value>>,
+        initial: TerminalBindOutcome,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        Box::pin(async move {
+            (self.expire)(row, current, initial);
+            Ok(())
+        })
+    }
+
+    fn record_clear_submit<'a>(
+        &'a self,
+        _: &'a LifecycleRow,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        panic!("the terminal witness does not clear a session")
+    }
+}
+
+impl StartLifecyclePorts for TerminalWitness<'_> {
+    fn derive_transcript<'a>(
+        &'a self,
+        _: &'a HookEvent,
+        _: Option<&'a StartRow>,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, HandlerError>> {
+        panic!("the terminal witness does not derive a transcript")
+    }
+
+    fn write<'a>(
+        &'a self,
+        _: &'a HookEvent,
+        _: &'a LifecycleScope,
+        _: SessionStartWrite<'a>,
+        _: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<Uuid>, HandlerError>> {
+        panic!("the terminal witness has an already settled row")
+    }
+
+    fn read(&self, _: Uuid) -> BoxFut<'_, Result<Option<LifecycleRow>, HandlerError>> {
+        panic!("the terminal witness has an already settled row")
+    }
+
+    fn bind_terminal<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        row: &'a LifecycleRow,
+        retry: bool,
+    ) -> BoxFut<'a, Result<TerminalBinding, HandlerError>> {
+        Box::pin(native::bind_terminal(self, event, row, retry))
+    }
+
+    fn expire_terminal<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        row: &'a LifecycleRow,
+        initial: TerminalBinding,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        native::expire_terminal(self, event, row, initial)
+    }
+
+    fn effect<'a>(
+        &'a self,
+        _: &'a HookEvent,
+        _: &'a LifecycleRow,
+        _: LifecycleEffect,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        panic!("the terminal witness only exercises bind and expiry")
+    }
+}
+
 async fn run_terminal_start(
-    _event: &HookEvent,
-    _row: &mut LifecycleRow,
-    _bind: impl Fn(
+    event: &HookEvent,
+    row: &mut LifecycleRow,
+    bind: impl Fn(
         &LifecycleRow,
         Option<&Map<String, Value>>,
         TerminalBindAttempt,
-    ) -> TerminalBindOutcome,
-    _expire: impl Fn(&LifecycleRow, Option<&Map<String, Value>>, TerminalBindOutcome),
+    ) -> TerminalBindOutcome
+    + Sync,
+    expire: impl Fn(&LifecycleRow, Option<&Map<String, Value>>, TerminalBindOutcome) + Sync,
 ) -> anyhow::Result<()> {
-    anyhow::bail!("native SessionStart terminal adapter unavailable")
+    let terminal = TerminalWitness {
+        bind: &bind,
+        expire: &expire,
+    };
+    let initial = native::bind_terminal(&terminal, event, row, false).await?;
+    expire_and_retry(event, row, initial, &terminal).await?;
+    Ok(())
 }
 
 fn materialized() -> LifecycleRow {
