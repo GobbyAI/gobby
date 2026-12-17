@@ -229,10 +229,6 @@ pub(crate) enum DeleteOutcomeKind {
         seq: Option<i32>,
         refusal: ClaimAuthorityRefusal,
     },
-    /// The cascade reaches a task outside the caller's project, named by the project's name.
-    OutsideProject {
-        project: String,
-    },
     /// Python's `TaskHasChildrenError`, with its message.
     HasChildren(String),
     /// Python's `TaskHasDependentsError`, with its message.
@@ -261,8 +257,9 @@ impl From<TransactionError> for DeleteRefusal {
 ///
 /// Python checks the caller's authority over the named task only, then deletes node by node
 /// (`_lifecycle_delete.py:36`, `_lifecycle.py:441-540`). Here every task the delete removes is
-/// locked FOR UPDATE, must be in the caller's project, and must pass the named task's
-/// authority rule before anything is written; one refusal rolls the whole delete back. The
+/// locked FOR UPDATE, in whatever project it is, as Python's walk reads none, and must pass
+/// the named task's authority rule before anything is written; one refusal rolls the whole
+/// delete back. A `manage_task_claims` grant counts only in the caller's project. The
 /// parent the open origin left is evaluated after commit, and a walk failure leaves the delete
 /// committed.
 pub(crate) async fn delete_claimed(
@@ -297,9 +294,8 @@ async fn authorized_delete_in(
     tx.acquire_lock(&ClaimedTransition).await?;
     let Some(origin) = tx
         .query_opt(
-            "SELECT seq_num, path_cache FROM tasks
-             WHERE id = $1 AND project_id = $2 FOR UPDATE",
-            &[&delete.task_id, &delete.project_id],
+            "SELECT seq_num, path_cache FROM tasks WHERE id = $1 FOR UPDATE",
+            &[&delete.task_id],
         )
         .await?
     else {
@@ -322,26 +318,14 @@ async fn authorized_delete_in(
             }
             let rows = tx
                 .query(
-                    "SELECT id, project_id, seq_num FROM tasks
+                    "SELECT id, seq_num FROM tasks
                      WHERE id = ANY($1) ORDER BY id FOR UPDATE",
                     &[&unlocked],
                 )
                 .await?;
             for row in &rows {
                 let id: Uuid = column(row, 0)?;
-                if column::<Uuid>(row, 1)? != delete.project_id {
-                    let project = tx
-                        .query_opt(
-                            "SELECT name FROM projects WHERE id = $1",
-                            &[&delete.project_id],
-                        )
-                        .await?
-                        .map(|row| column::<String>(&row, 0))
-                        .transpose()?
-                        .unwrap_or_else(|| delete.project_id.to_string());
-                    return Err(stopped(DeleteOutcomeKind::OutsideProject { project }));
-                }
-                seqs.insert(id, column(row, 2)?);
+                seqs.insert(id, column(row, 1)?);
                 locked.insert(id);
             }
         };
