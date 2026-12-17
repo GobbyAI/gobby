@@ -683,6 +683,12 @@ mod serial_db {
         let list = ["graph", "view", "--view", "communities", "--min-size", "1"];
         assert_lists_held_path(&fixture, &list, "community:");
         assert_drops_swapped_path(&fixture, &list, "community:");
+        let (output, completed) = fixture.tool_chat(fixture.checkout(), &list);
+        assert!(
+            completed && !printed(&output).contains("No stored import communities"),
+            "a stored partition reported as missing: {}",
+            safe_facts(&output, completed)
+        );
 
         let detail: &[&str] = &[
             "graph",

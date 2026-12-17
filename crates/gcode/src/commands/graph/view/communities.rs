@@ -284,7 +284,12 @@ fn read_held_communities(ctx: &Context) -> anyhow::Result<Vec<StoredCommunity>> 
 
 pub(super) fn run_list(ctx: &Context, args: &GraphViewArgs, format: Format) -> anyhow::Result<()> {
     let rows = read_held_communities(ctx)?;
-    let payload = build_list_payload(ctx, args, &rows).context("build communities list view")?;
+    let mut payload =
+        build_list_payload(ctx, args, &rows).context("build communities list view")?;
+    if anchored::dropped() {
+        // The hint says no partition is stored; here one is, and the dropped note explains the gap.
+        payload.hint = None;
+    }
     print_view(&payload, format)
 }
 

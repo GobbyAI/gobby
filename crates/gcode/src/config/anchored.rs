@@ -151,12 +151,17 @@ pub(crate) fn require(anchor: &Anchor, relative: &str) -> anyhow::Result<()> {
     }
 }
 
+/// Whether a read has left out an indexed file so far.
+pub(crate) fn dropped() -> bool {
+    DROPPED.load(Ordering::Relaxed)
+}
+
 /// Says when a many-file read left files out, and that the index was served without a refresh.
 pub(crate) fn print_notes(quiet: bool) {
     if current().is_none() {
         return;
     }
-    if DROPPED.load(Ordering::Relaxed) {
+    if dropped() {
         eprintln!(
             "note: files dropped: {DROPPED_NOTE} ({})",
             CliError::MANAGED_READ_UNANCHORED
