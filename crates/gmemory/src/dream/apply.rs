@@ -28,6 +28,8 @@ pub enum DreamApplyError {
     Timestamp(#[from] chrono::ParseError),
     #[error("unknown dream run: {0}")]
     UnknownRun(Uuid),
+    #[error("dream run {0} no longer accepts actions")]
+    InactiveRun(Uuid),
     #[error("unknown decision {decision_id} for dream run {run_id}")]
     UnknownDecision { run_id: Uuid, decision_id: Uuid },
     #[error("dream decision {0} does not match its planned action and selected memory")]
@@ -88,15 +90,15 @@ async fn apply_action(
     stamp: SystemTime,
 ) -> Result<Option<AppliedAction>, DreamApplyError> {
     // Take the run lock before the decision lock, as run finalization does.
-    if tx
+    let run = tx
         .query_opt(
-            "SELECT 1 FROM memory_dream_runs WHERE id = $1 FOR KEY SHARE",
+            "SELECT status FROM memory_dream_runs WHERE id = $1 FOR SHARE",
             &[&run_id],
         )
         .await?
-        .is_none()
-    {
-        return Err(DreamApplyError::UnknownRun(run_id));
+        .ok_or(DreamApplyError::UnknownRun(run_id))?;
+    if !matches!(run.get::<_, &str>(0), "started" | "running") {
+        return Err(DreamApplyError::InactiveRun(run_id));
     }
     let action = candidate.effective_action();
     if let Some(decision_id) = candidate.decision_id {

@@ -16,7 +16,7 @@ use crate::event::HookEvent;
 use crate::normalize::pyre::py_strip;
 use crate::seams::{
     CheckoutReadCode, CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply,
-    NodeRequest,
+    NodeRequest, PathKind,
 };
 use uuid::Uuid;
 
@@ -81,14 +81,17 @@ pub(super) async fn resolve<T: DriverStore>(
 /// `resolve_git_worktree_root_async(event.cwd, metadata.project_path)`: the first stripped,
 /// nonblank candidate that is a directory where `git rev-parse --show-toplevel` answers.
 /// Any failure skips the candidate, and Python's warning for a skipped candidate is not
-/// logged. A root is answered from `roots` when it is cached for the delivering machine;
-/// otherwise the `rev-parse` runs on the blocking pool, off the async worker, and its root is
-/// cached within `max_entries`.
+/// logged. The `rev-parse` runs in the directory the test found (see `directory`). An
+/// absolute directory's root is answered from `roots` when it is cached for the delivering
+/// machine; otherwise the `rev-parse` runs on the blocking pool, off the async worker, and an
+/// absolute directory's root is cached within `max_entries`. A relative hub spelling is never
+/// cached.
 ///
-/// The directory test is the hub's own for every origin (git_utils.py:388), and only the
-/// `rev-parse` goes to the admitted machine (daemon_git.py:460-519). So a node cwd that is no
-/// directory on the hub gives no worktree root and the node's row stands
-/// (hook_project_path.py:76-77), while a path present on both machines asks the node.
+/// The directory test and the `rev-parse` both read the delivering machine: the hub's disk for
+/// a hub-local delivery (git_utils.py:388), the admitted node's otherwise
+/// (daemon_git.py:460-519). A node delivery never stats the hub, so a node-only directory is a
+/// candidate, and a hub directory of the same spelling is none unless the node says so. A
+/// refused directory test skips the candidate, and its latch refuses the later candidates.
 pub(super) async fn worktree_root(
     roots: &Mutex<RootCache>,
     max_entries: usize,
@@ -98,54 +101,97 @@ pub(super) async fn worktree_root(
     deadline: Instant,
 ) -> Option<String> {
     let metadata = event.metadata.get("project_path").and_then(Value::as_str);
+    let cwd = event.cwd.clone().unwrap_or_default();
     for raw in [event.cwd.as_deref(), metadata].into_iter().flatten() {
         let path = py_strip(raw);
-        if path.is_empty() || !Path::new(path).is_dir() {
+        if path.is_empty() {
             continue;
         }
-        let cached = lock(roots).get(origin, path);
+        let candidate = path.to_owned();
+        let directory = on_node(node, origin, cwd.clone(), move |reads| {
+            directory(reads, candidate)
+        })
+        .await
+        .flatten();
+        let Some(directory) = directory else {
+            continue;
+        };
+        // A relative hub spelling names a directory under the process cwd of whichever
+        // reader asks, so only an absolute directory's root is shared between deliveries.
+        let shared = Path::new(&directory).is_absolute();
+        let cached = shared
+            .then(|| lock(roots).get(origin, &directory))
+            .flatten();
         if cached.is_some() {
             return cached;
         }
-        let cwd = event.cwd.clone().unwrap_or_default();
-        if let Some(root) = read_toplevel(node, origin, cwd, path.to_owned(), deadline).await {
-            lock(roots).insert(origin, path, root.clone(), max_entries);
-            return Some(root);
+        let probe = directory.clone();
+        let stdout = on_node(node, origin, cwd.clone(), move |reads| {
+            checkout_git(
+                reads,
+                Path::new(&probe),
+                ["rev-parse", "--show-toplevel"],
+                deadline,
+            )
+        })
+        .await
+        .flatten();
+        let root = stdout
+            .as_deref()
+            .and_then(|stdout| std::str::from_utf8(stdout).ok())
+            .map(py_strip)
+            .filter(|root| !root.is_empty());
+        if let Some(root) = root {
+            if shared {
+                lock(roots).insert(origin, &directory, root.to_owned(), max_entries);
+            }
+            return Some(root.to_owned());
         }
     }
     None
 }
 
-/// One `git rev-parse --show-toplevel` in `path` on the blocking pool. The delivery's node
-/// reader moves to the read and back. A read that latches the delivery leaves a reader that
-/// refuses with the same code, so the delivery's later node reads stay latched. A panic in
-/// the read resumes here; if the read is cancelled, the reader is gone and later node reads
-/// of this delivery refuse.
-async fn read_toplevel(
+/// The directory `candidate` names on the delivering machine, or `None` when it is none or the
+/// test is refused. A node resolves a relative candidate under the delivery's cwd, while each
+/// node request resolves its own cwd, so a node directory is the node's resolved path: the
+/// `rev-parse` and the cache then name the directory the test found. The hub's disk keeps the
+/// candidate's spelling (git_utils.py:388).
+fn directory(reads: &mut CheckoutReads<'_, DeliveryNode>, candidate: String) -> Option<String> {
+    if !reads.node_origin() {
+        return reads
+            .is_dir(Path::new(&candidate))
+            .unwrap_or(false)
+            .then_some(candidate);
+    }
+    let facts = reads.path_facts(None, &[candidate], None).ok()?;
+    let fact = facts.files.into_iter().next()?;
+    (fact.kind == PathKind::Dir).then_some(fact.resolved)
+}
+
+/// `read` on the delivery's checkout, on the blocking pool. The delivery's node reader moves
+/// to the read and back. A read that latches the delivery leaves a reader that refuses with
+/// the same code, so the delivery's later node reads stay latched. A panic in the read
+/// resumes here; if the read is cancelled, the answer is `None`, the reader is gone and later
+/// node reads of this delivery refuse.
+async fn on_node<R: Send + 'static>(
     node: &mut DeliveryNode,
     origin: EpochScope,
     cwd: String,
-    path: String,
-    deadline: Instant,
-) -> Option<String> {
+    read: impl FnOnce(&mut CheckoutReads<'_, DeliveryNode>) -> R + Send + 'static,
+) -> Option<R> {
     let backend = node.0.take();
-    let read = tokio::task::spawn_blocking(move || {
+    let task = tokio::task::spawn_blocking(move || {
         let local = LocalCheckout::default();
         let mut node = DeliveryNode(backend);
-        let (latched, stdout) = {
+        let (latched, answer) = {
             let mut reads = CheckoutReads::new(origin, &cwd, &local, &mut node);
-            let stdout = checkout_git(
-                &mut reads,
-                Path::new(&path),
-                ["rev-parse", "--show-toplevel"],
-                deadline,
-            );
-            (reads.latched(), stdout)
+            let answer = read(&mut reads);
+            (reads.latched(), answer)
         };
-        (node.0, latched, stdout)
+        (node.0, latched, answer)
     });
-    let (backend, latched, stdout) = match read.await {
-        Ok(read) => read,
+    let (backend, latched, answer) = match task.await {
+        Ok(done) => done,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(_) => return None,
     };
@@ -153,9 +199,7 @@ async fn read_toplevel(
         Some(code) => Some(Box::new(Latched(code)) as Box<dyn NodeCheckoutBackend + Send>),
         None => backend,
     };
-    let stdout = stdout?;
-    let root = py_strip(std::str::from_utf8(&stdout).ok()?);
-    (!root.is_empty()).then(|| root.to_owned())
+    Some(answer)
 }
 
 /// A node reader after a read latched its delivery: every read refuses with the latched code,
