@@ -67,48 +67,68 @@ fn read_json(path: &Path) -> Result<Value, Box<dyn Error>> {
 }
 
 #[test]
-fn project_hooks_merge_user_handlers_without_duplicates() -> TestResult {
-    for (provider, relative) in [
-        ("claude", ".claude/settings.json"),
-        ("codex", ".codex/hooks.json"),
-        ("droid", ".factory/hooks.json"),
-    ] {
-        let fixture = Fixture::new()?;
-        let path = fixture.project.join(relative);
-        let user_hook = json!({"type": "command", "command": "echo user"});
-        let old_hook = json!({"type": "command", "command": "ghook --gobby-owned stale"});
-        write_json(
-            &path,
-            &json!({"userSetting": true, "hooks": {
-                "PreToolUse": [{"matcher": "Read", "hooks": [&user_hook, old_hook]}]
-            }}),
-        )?;
-
-        let written = fixture.install(provider).expect("project hook install");
-        let settings = read_json(&path)?;
-        assert!(written.contains(&path), "{provider}: {written:?}");
-        assert!(
-            written
-                .iter()
-                .all(|path| path.starts_with(&fixture.project))
-        );
-        assert_eq!(settings["userSetting"], true);
-        let groups = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(groups[0]["matcher"], "Read");
-        assert_eq!(groups[0]["hooks"], json!([user_hook]));
-        let encoded = settings["hooks"].to_string();
-        assert!(!encoded.contains("--gobby-owned stale"));
-        assert!(encoded.contains("--gobby-owned"));
-        assert!(encoded.contains("provider home/bin/ghook"));
-
-        fixture
-            .install(provider)
-            .expect("repeated project hook install");
-        assert_eq!(read_json(&path)?, settings, "{provider}");
-        assert_eq!(fs::read_dir(&fixture.home)?.count(), 2);
-        assert_eq!(fs::read_dir(fixture.home.join("hooks"))?.count(), 0);
-    }
+fn claude_project_hooks_merge_user_handlers_without_duplicates() -> TestResult {
+    let settings = check_project_hooks_merge("claude", ".claude/settings.json")?;
+    assert_eq!(settings["userSetting"], true);
     Ok(())
+}
+
+#[test]
+fn codex_project_hooks_merge_user_handlers_without_duplicates() -> TestResult {
+    let settings = check_project_hooks_merge("codex", ".codex/hooks.json")?;
+    assert_eq!(settings["userSetting"], true);
+    Ok(())
+}
+
+#[test]
+fn droid_project_hooks_merge_user_handlers_into_flat_config() -> TestResult {
+    let settings = check_project_hooks_merge("droid", ".factory/hooks.json")?;
+    assert_eq!(settings["userSetting"], true);
+    assert!(settings.get("hooks").is_none());
+    Ok(())
+}
+
+fn check_project_hooks_merge(provider: &str, relative: &str) -> Result<Value, Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let path = fixture.project.join(relative);
+    let user_hook = json!({"type": "command", "command": "echo user"});
+    let old_hook = json!({"type": "command", "command": "ghook --gobby-owned stale"});
+    let user_groups = json!([{"matcher": "Read", "hooks": [&user_hook, old_hook]}]);
+    let existing = if provider == "droid" {
+        json!({"userSetting": true, "PreToolUse": user_groups})
+    } else {
+        json!({"userSetting": true, "hooks": {"PreToolUse": user_groups}})
+    };
+    write_json(&path, &existing)?;
+
+    let written = fixture.install(provider).expect("project hook install");
+    let settings = read_json(&path)?;
+    assert!(written.contains(&path), "{provider}: {written:?}");
+    assert!(
+        written
+            .iter()
+            .all(|path| path.starts_with(&fixture.project))
+    );
+    let hooks = if provider == "droid" {
+        &settings
+    } else {
+        &settings["hooks"]
+    };
+    let groups = hooks["PreToolUse"].as_array().unwrap();
+    assert_eq!(groups[0]["matcher"], "Read");
+    assert_eq!(groups[0]["hooks"], json!([user_hook]));
+    let encoded = hooks.to_string();
+    assert!(!encoded.contains("--gobby-owned stale"));
+    assert!(encoded.contains("--gobby-owned"));
+    assert!(encoded.contains("provider home/bin/ghook"));
+
+    fixture
+        .install(provider)
+        .expect("repeated project hook install");
+    assert_eq!(read_json(&path)?, settings, "{provider}");
+    assert_eq!(fs::read_dir(&fixture.home)?.count(), 2);
+    assert_eq!(fs::read_dir(fixture.home.join("hooks"))?.count(), 0);
+    Ok(settings)
 }
 
 #[test]
