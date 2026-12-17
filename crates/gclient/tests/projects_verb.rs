@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -518,6 +519,58 @@ async fn a_refused_purge_reports_the_daemon_and_no_success() {
         .await;
         assert_refused(&output, stderr);
     }
+}
+
+/// Purge `PROJECT` against a daemon that answers the purge only after `elapsed`.
+async fn purge_answered_after(elapsed: Duration) -> OperatorOutput {
+    let target = format!("/api/projects/{PROJECT}/purge");
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue(
+        "GET",
+        "/api/projects?include_deleted=true",
+        200,
+        json!([deleted_row(PROJECT, "synthetic-project")]),
+    );
+    let release = daemon.enqueue_held("POST", &target, 200, json!({"status": "purged"}));
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let place = Place::new();
+    let arguments = words(&["purge", PROJECT, "--confirm", "synthetic-project"]);
+    let answer = async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            daemon.wait_for_request(|request| request.method == "POST" && request.target == target),
+        )
+        .await
+        .expect("held purge request reached the mock daemon");
+        // Only the purge is in flight, so only its deadline sees the time pass.
+        tokio::time::pause();
+        tokio::time::advance(elapsed).await;
+        tokio::time::resume();
+        release.notify_one();
+    };
+    let purge = projects::run(&arguments, place.cwd.path(), place.home.path(), &client);
+    let (output, ()) = tokio::join!(purge, answer);
+    output
+}
+
+/// `purge_project` in `src/gobby/cli/projects.py` calls the daemon with `timeout=300.0`.
+#[tokio::test]
+async fn purge_waits_as_long_as_python_for_the_daemon() {
+    let output = purge_answered_after(Duration::from_secs(290)).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, "{\n  \"status\": \"purged\"\n}\n");
+}
+
+#[tokio::test]
+async fn purge_gives_up_after_the_python_deadline() {
+    let output = purge_answered_after(Duration::from_secs(301)).await;
+    assert_eq!(output.exit, 3, "{}", output.stderr);
+    assert_eq!(output.stdout, "");
+    assert!(
+        output.stderr.contains("daemon request timed out"),
+        "{}",
+        output.stderr
+    );
 }
 
 #[tokio::test]
