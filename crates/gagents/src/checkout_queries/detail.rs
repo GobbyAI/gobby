@@ -262,7 +262,7 @@ async fn status(worktree: &Checkout, row: &Value) -> Value {
 }
 
 /// A branch name fully qualified, so short-ref ambiguity cannot leak in.
-fn qualified(branch: &str) -> String {
+pub(crate) fn qualified(branch: &str) -> String {
     if branch.starts_with("refs/") {
         branch.to_owned()
     } else if branch.starts_with("origin/") {
