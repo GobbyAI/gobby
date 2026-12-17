@@ -148,6 +148,43 @@ async fn src_4348_commits_invalid_limit_and_option_like_ref_are_rejected() {
             }]})
         )
     );
+    for (raw, error_type, message, context) in [
+        (
+            "9".repeat(50),
+            "less_than_equal",
+            "Input should be less than or equal to 100",
+            Some(json!({"le": 100})),
+        ),
+        (
+            format!("-{}", "9".repeat(50)),
+            "greater_than_equal",
+            "Input should be greater than or equal to 1",
+            Some(json!({"ge": 1})),
+        ),
+        (
+            "9".repeat(4301),
+            "int_parsing_size",
+            "Unable to parse input string as an integer, exceeded maximum size",
+            None,
+        ),
+    ] {
+        let actual = list_with_git(Some(Path::new(CHECKOUT)), "trunk", Some(&raw), |_, _, _| {
+            panic!("out-of-range input must never call Git")
+        })
+        .await;
+        let mut detail =
+            json!({"type": error_type, "loc": ["query", "limit"], "msg": message, "input": raw});
+        if let Some(context) = context {
+            detail["ctx"] = context;
+        }
+        assert_eq!(
+            actual,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"detail": [detail]})
+            )
+        );
+    }
     let failed = list_with_git(Some(Path::new(CHECKOUT)), "--all", None, |_, _, _| {
         panic!("option-like refs must never call Git")
     })
