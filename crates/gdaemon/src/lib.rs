@@ -4,6 +4,8 @@
 
 pub mod admin_lifecycle;
 pub mod agent_effects;
+#[cfg(unix)]
+pub mod agent_prompt_sweep;
 pub mod agent_spawn_preview;
 mod agent_tools;
 pub use agent_tools::assignment_notifier;
@@ -15,6 +17,7 @@ pub mod ai_transport;
 mod ai_transport_tests;
 pub mod auth_family;
 mod casefold;
+pub mod checkout_create_effects;
 pub mod closure_evaluator;
 pub mod codex_thread_credential;
 pub mod codex_thread_hosts;
@@ -29,6 +32,7 @@ pub mod hook_cli_claim_store;
 pub mod hook_deferred_activation;
 pub mod hook_definition_reads;
 pub mod hook_dispatch_composition;
+pub mod hook_edit_owners;
 pub mod hook_fact_reads;
 pub mod hook_handlers;
 pub mod hook_handoff_delivery;
@@ -60,6 +64,7 @@ pub mod node_commands;
 pub mod nodes;
 pub mod pane_detection;
 pub mod periodic;
+pub mod provider_project_hooks;
 mod retention;
 pub mod serve;
 #[cfg(unix)]

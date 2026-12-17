@@ -1,8 +1,9 @@
 //! Task create under the per-project sequence lock
 //! (src/gobby/storage/tasks/_creation.py:28-67,110-274).
 
-use gobby_core::postgres_pool::{LockTarget, Pool, Transaction};
+use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
 
+use super::annotations::set_source_files_in;
 use super::{WriteError, column};
 use crate::mcp::{TASK_TYPE_ALIASES, TASK_TYPES};
 
@@ -19,7 +20,7 @@ const DOMAINS: [&str; 3] = ["backend", "frontend", "fullstack"];
 
 /// `TaskSeqAllocation` (src/gobby/storage/hub/protocol.py:130-134,
 /// src/gobby/storage/hub/postgres_pool.py:911-912).
-struct TaskSeqAllocation<'a>(&'a str);
+pub(crate) struct TaskSeqAllocation<'a>(pub(crate) &'a str);
 
 impl LockTarget for TaskSeqAllocation<'_> {
     fn priority(&self) -> i32 {
@@ -47,69 +48,163 @@ pub struct NewTask {
     pub implementation_domain: Option<String>,
 }
 
+/// What the MCP tool writes beyond [`NewTask`] (`_crud.py:196-246`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Extras {
+    pub created_in_session_id: Option<String>,
+    /// The owner the task is inserted with; its claim is recorded in the same transaction.
+    pub claimed_by_session_id: Option<String>,
+    /// Stored as given: an empty list stays a list, unlike labels.
+    pub additional_skills: Option<Vec<String>>,
+    pub start_date: Option<String>,
+    pub due_date: Option<String>,
+}
+
+/// A new task's validated enum fields.
+pub(crate) struct Checked {
+    task_type: String,
+    category: Option<String>,
+    domain: Option<String>,
+}
+
+/// A written task, not yet committed.
+pub(crate) struct Created {
+    pub id: String,
+    pub seq: i32,
+}
+
 /// Insert one task and return its id. The sequence number is the project's
 /// highest plus one under the project's sequence lock; a parent is held FOR UPDATE
 /// and refused when closed.
 pub async fn create_task(pool: &Pool, task: &NewTask) -> Result<String, WriteError> {
-    let task_type = validate_task_type(&task.task_type)?;
-    let category = task
-        .category
-        .as_deref()
-        .map(validate_category)
-        .transpose()?;
-    let domain = task
-        .implementation_domain
-        .as_deref()
-        .map(validate_domain)
-        .transpose()?;
+    let checked = checked(task)?;
+    let lock = TaskSeqAllocation(&task.project_id);
+    pool.transaction(Some(&lock), async |tx| {
+        Ok(create_in(tx, task, &checked, &Extras::default()).await?.id)
+    })
+    .await
+}
+
+/// Validate the enum fields in `_creation.py`'s order: task type, category, domain.
+pub(crate) fn checked(task: &NewTask) -> Result<Checked, WriteError> {
+    Ok(Checked {
+        task_type: validate_task_type(&task.task_type)?,
+        category: task
+            .category
+            .as_deref()
+            .map(validate_category)
+            .transpose()?,
+        domain: task
+            .implementation_domain
+            .as_deref()
+            .map(validate_domain)
+            .transpose()?,
+    })
+}
+
+/// [`create_task`] inside `tx`, which holds the project's [`TaskSeqAllocation`]. The parent row
+/// stays locked until `tx` ends, so a close cannot pass between its open check and the commit.
+pub(crate) async fn create_in(
+    tx: &Transaction<'_>,
+    task: &NewTask,
+    checked: &Checked,
+    extras: &Extras,
+) -> Result<Created, WriteError> {
     // Python stores `json.dumps(labels) if labels else None`: an empty list is NULL.
     let labels = task
         .labels
         .as_ref()
         .filter(|labels| !labels.is_empty())
         .map(|labels| serde_json::json!(labels));
-    let lock = TaskSeqAllocation(&task.project_id);
-    pool.transaction(Some(&lock), async |tx| {
-        if let Some(parent) = &task.parent_task_id {
-            lock_open_parent(tx, parent).await?;
-        }
-        let row = tx
-            .query_one(
-                "INSERT INTO tasks (
-                     id, project_id, title, description, parent_task_id,
-                     priority, task_type, labels, review_status, category,
-                     validation_criteria, review_fail_count, implementation_domain, seq_num
-                 )
-                 SELECT gen_random_uuid(), $1::text::uuid, $2, $3, $4::text::uuid,
-                        $5::bigint, $6, $7, 'pending', $8, $9, 0, $10,
-                        COALESCE(MAX(seq_num), 0) + 1
-                 FROM tasks WHERE project_id = $1::text::uuid
-                 RETURNING id::text, seq_num",
-                &[
-                    &task.project_id,
-                    &task.title,
-                    &task.description,
-                    &task.parent_task_id,
-                    &task.priority,
-                    &task_type,
-                    &labels,
-                    &category,
-                    &task.validation_criteria,
-                    &domain,
-                ],
-            )
-            .await?;
-        let id: String = column(&row, 0)?;
-        let seq: i32 = column(&row, 1)?;
-        let path = path_cache(tx, seq, task.parent_task_id.clone()).await?;
-        tx.execute(
-            "UPDATE tasks SET path_cache = $1 WHERE id = $2::text::uuid",
-            &[&path, &id],
+    let skills = extras
+        .additional_skills
+        .as_ref()
+        .map(|skills| serde_json::json!(skills));
+    if let Some(parent) = &task.parent_task_id {
+        lock_open_parent(tx, parent).await?;
+    }
+    let row = tx
+        .query_one(
+            "INSERT INTO tasks (
+                 id, project_id, title, description, parent_task_id,
+                 priority, task_type, labels, review_status, category,
+                 validation_criteria, review_fail_count, implementation_domain,
+                 created_in_session_id, additional_skills, start_date, due_date,
+                 claimed_by_session_id, seq_num
+             )
+             SELECT gen_random_uuid(), $1::text::uuid, $2, $3, $4::text::uuid,
+                    $5::bigint, $6, $7, 'pending', $8, $9, 0, $10,
+                    $11::text::uuid, $12::jsonb, $13::text::date, $14::text::date,
+                    $15::text::uuid,
+                    COALESCE(MAX(seq_num), 0) + 1
+             FROM tasks WHERE project_id = $1::text::uuid
+             RETURNING id::text, seq_num",
+            &[
+                &task.project_id,
+                &task.title,
+                &task.description,
+                &task.parent_task_id,
+                &task.priority,
+                &checked.task_type,
+                &labels,
+                &checked.category,
+                &task.validation_criteria,
+                &checked.domain,
+                &extras.created_in_session_id,
+                &skills,
+                &extras.start_date,
+                &extras.due_date,
+                &extras.claimed_by_session_id,
+            ],
         )
         .await?;
-        Ok(id)
-    })
-    .await
+    let id: String = column(&row, 0)?;
+    let seq: i32 = column(&row, 1)?;
+    let path = path_cache(tx, seq, task.parent_task_id.clone()).await?;
+    tx.execute(
+        "UPDATE tasks SET path_cache = $1 WHERE id = $2::text::uuid",
+        &[&path, &id],
+    )
+    .await?;
+    Ok(Created { id, seq })
+}
+
+/// The files a create declares, stored as `hypothesis` (`_crud.py:231-234`). No other
+/// transaction sees the new task yet, so its lifecycle lock is not needed.
+pub(crate) async fn declare_files(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    files: &[String],
+) -> Result<(), WriteError> {
+    set_source_files_in(tx, task_id, files, "hypothesis").await?;
+    Ok(())
+}
+
+/// Link the creating session (`_crud.py:247-255`), which Python treats as best effort: a failed
+/// link is logged and rolled back to its savepoint, and the create goes on.
+pub(crate) async fn link_creator(
+    tx: &mut Transaction<'_>,
+    task_id: &str,
+    session_id: &str,
+) -> Result<(), TransactionError> {
+    let linked = tx
+        .with_savepoint(async |link| {
+            link.execute(
+                "INSERT INTO session_tasks (session_id, task_id, action)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'created')
+                 ON CONFLICT (session_id, task_id, action) DO NOTHING",
+                &[&session_id, &task_id],
+            )
+            .await
+        })
+        .await?;
+    if let Err(error) = linked {
+        tracing::warn!(
+            target: "gobby.tasks", %task_id, %session_id, %error,
+            "could not link the creating session"
+        );
+    }
+    Ok(())
 }
 
 /// `_lock_open_parent` (`_creation.py:110-131`). A missing parent is left to the

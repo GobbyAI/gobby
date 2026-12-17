@@ -18,7 +18,8 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::control::{ControlClient, ControlError};
-pub(crate) use connect::{CONNECT_RETRY, dial_control, open_control};
+pub use connect::open_control;
+pub(crate) use connect::{CONNECT_RETRY, dial_control};
 
 mod recovery;
 use connect::{adopt_or_spawn, connect, handshake, read_pid, verify_pid};

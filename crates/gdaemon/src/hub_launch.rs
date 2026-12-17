@@ -10,6 +10,8 @@ use tokio::time::Instant;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOpClient};
 
+pub mod composition;
+
 const LAUNCH_OP: &str = "agent_runtime_spawn";
 
 /// Admitted launch facts, including the sandbox-wrapped command and replacement environment.

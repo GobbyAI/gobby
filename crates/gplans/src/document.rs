@@ -1,5 +1,13 @@
 //! Byte decoding and Markdown structure for plan documents.
 
+mod manifest;
+
+pub use manifest::{
+    PlanManifest, PlanManifestEntry, PlanManifestError, PlanManifestErrorKind, PlanManifestField,
+    PlanManifestInvariantError, PlanManifestInvariantErrorKind, collect_draft_manifest,
+    validate_manifest_invariants,
+};
+
 use std::{collections::HashSet, path::Path, sync::LazyLock};
 
 use regex::Regex;
@@ -322,7 +330,7 @@ pub fn collect_section_details<'a>(
                 });
             }
             PlanSectionKind::Deferred => {
-                let deferral = match find_deferral_block(body) {
+                let deferral = match find_yaml_block(body) {
                     Some((index, block)) => match parse_deferral(block) {
                         Ok(deferral) => Some(deferral),
                         Err(kind) => {
@@ -621,7 +629,7 @@ fn first_artifact(prose: &str) -> Option<(PlanArtifactKind, &str)> {
     None
 }
 
-fn find_deferral_block(lines: &[&str]) -> Option<(usize, String)> {
+fn find_yaml_block(lines: &[&str]) -> Option<(usize, String)> {
     let mut index = 0;
     while index < lines.len() {
         let Some((marker, width, suffix)) = fence_prefix(lines[index]) else {
@@ -700,6 +708,7 @@ enum YamlShape<M, S> {
     Mapping(M),
     Sequence(S),
     Text(String),
+    Boolean(bool),
     OtherScalar(Option<String>),
 }
 
@@ -731,7 +740,7 @@ impl<'de, M: Deserialize<'de>, S: Deserialize<'de>> Visitor<'de> for ShapeVisito
     }
 
     fn visit_bool<E: Error>(self, value: bool) -> Result<Self::Value, E> {
-        Ok(YamlShape::OtherScalar(value.then(|| "True".into())))
+        Ok(YamlShape::Boolean(value))
     }
 
     fn visit_i64<E: Error>(self, value: i64) -> Result<Self::Value, E> {
@@ -762,6 +771,7 @@ fn required_scalar(field: Option<Scalar>) -> Result<String, DetailError> {
         Some(YamlShape::Text(text) | YamlShape::OtherScalar(Some(text))) if !text.is_empty() => {
             Ok(text)
         }
+        Some(YamlShape::Boolean(true)) => Ok("True".into()),
         Some(YamlShape::Mapping(_) | YamlShape::Sequence(_)) => {
             Err(DetailError::InvalidDeferralField)
         }
@@ -772,7 +782,8 @@ fn required_scalar(field: Option<Scalar>) -> Result<String, DetailError> {
 fn original_ids(field: Option<OriginalItems>) -> Result<Vec<String>, DetailError> {
     let items = match field {
         Some(YamlShape::Sequence(items)) if !items.is_empty() => items,
-        Some(YamlShape::Sequence(_) | YamlShape::OtherScalar(None)) | None => {
+        Some(YamlShape::Sequence(_) | YamlShape::OtherScalar(None) | YamlShape::Boolean(false))
+        | None => {
             return Err(DetailError::MissingDeferralFields);
         }
         Some(YamlShape::Text(text)) if text.is_empty() => {

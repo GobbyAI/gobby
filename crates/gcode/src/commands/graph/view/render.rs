@@ -115,7 +115,8 @@ pub(super) struct ViewCommunity {
     pub id: String,
     pub label: String,
     pub size: usize,
-    pub cohesion: f64,
+    /// `None` when the view leaves out members the stored value was computed over.
+    pub cohesion: Option<f64>,
     pub label_source: String,
     pub label_stale: bool,
     /// Canonical node ids that are present in this view; `size` remains project-wide.

@@ -2998,6 +2998,7 @@ dependencies = [
  "gobby-ingress",
  "gobby-memory",
  "gobby-obs",
+ "gobby-pipelines",
  "gobby-projects",
  "gobby-runtime",
  "gobby-sessions",
@@ -3156,6 +3157,7 @@ name = "gobby-pipelines"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "chrono",
  "gobby-core",
  "gobby-runtime",
@@ -3163,6 +3165,7 @@ dependencies = [
  "gobby-test-support",
  "gobby-workflows",
  "postgres",
+ "rand 0.8.6",
  "serde_json",
  "tokio",
  "tokio-postgres",
@@ -3489,6 +3492,7 @@ dependencies = [
  "futures-util",
  "gobby-core",
  "gobby-runtime",
+ "gobby-voice-wire",
  "regex",
  "reqwest",
  "schemars",
@@ -3500,6 +3504,15 @@ dependencies = [
  "tokio",
  "tokio-util",
  "whisper-rs",
+]
+
+[[package]]
+name = "gobby-voice-wire"
+version = "0.5.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

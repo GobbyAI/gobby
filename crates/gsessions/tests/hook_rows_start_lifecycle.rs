@@ -1,0 +1,402 @@
+mod support;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use gobby_core::{
+    domain_error::DomainError,
+    postgres_pool::{Pool, TransactionError},
+    route_family::BoxFut,
+};
+use gobby_sessions::clear_lineage::{
+    ClearSuccessorClaims, VerifiedClearSuccessor, bind_verified_clear_successor,
+};
+use gobby_sessions::hook_rows::{
+    HookMutationScope, HookRows, HookStartRefresh, StartRefreshKind,
+    start_refresh::{HookStartTarget, StartFact},
+};
+use gobby_sessions::model::SessionRow;
+use gobby_sessions::mutate::StatusSink;
+use gobby_tasks::write::claims::release_retired_session_claim;
+use serde_json::{Value, json};
+use support::{MACHINE, PROJECT, SESSION, with_session};
+use uuid::Uuid;
+
+const EXTERNAL: &str = "fixture-session";
+const SUCCESSOR: Uuid = Uuid::from_u128(0x32000000000040008000000000000005);
+const SCOPE: HookMutationScope = HookMutationScope {
+    machine_id: MACHINE,
+    project_id: PROJECT,
+};
+
+async fn set_up_terminal(pool: &Pool) -> Result<()> {
+    let context = json!({"parent_pid": 73, "parent_create_time": 11, "tty": "/dev/fixture"});
+    pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        tx.execute(
+            "UPDATE sessions SET session_type = 'terminal', terminal_context = $2
+             WHERE id = $1",
+            &[&SESSION, &context],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE session_variables SET variables = variables || $2 WHERE session_id = $1",
+            &[&SESSION, &json!({"handoff_source": "compact"})],
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+async fn snapshot(pool: &Pool) -> Result<Value> {
+    Ok(pool
+        .transaction(None, async |tx| -> Result<_, TransactionError> {
+            let row = tx
+                .query_one(
+                    "SELECT jsonb_build_object('session', to_jsonb(s), 'variables', v.variables)
+                     FROM sessions s JOIN session_variables v ON v.session_id = s.id
+                     WHERE s.id = $1",
+                    &[&SESSION],
+                )
+                .await?;
+            Ok(row.try_get(0)?)
+        })
+        .await?)
+}
+
+#[derive(Clone, Copy)]
+struct RefreshTarget<'a> {
+    scope: HookMutationScope,
+    source: &'a str,
+    external: &'a str,
+    kind: &'a str,
+}
+
+const TARGET: RefreshTarget<'static> = RefreshTarget {
+    scope: SCOPE,
+    source: "codex",
+    external: EXTERNAL,
+    kind: "terminal",
+};
+
+async fn canonical_refresh(
+    rows: &HookRows<'_>,
+    target: RefreshTarget<'_>,
+) -> Result<Option<SessionRow>> {
+    Ok(rows
+        .refresh_session_start(HookStartRefresh {
+            target: start_target(target),
+            accepted_transcript_path: None,
+            kind: StartRefreshKind::CanonicalCompact,
+        })
+        .await?)
+}
+
+struct NoClaims;
+
+impl ClearSuccessorClaims for NoClaims {
+    fn release_if_owned(&self, _: Uuid, _: Uuid) -> BoxFut<'_, Result<bool, DomainError>> {
+        panic!("the fixture predecessor has no claims to release")
+    }
+}
+
+async fn verified_clear(
+    pool: &Pool,
+    predecessor_external: &str,
+    status: &StatusSink,
+) -> Result<Option<SessionRow>> {
+    Ok(bind_verified_clear_successor(
+        pool,
+        VerifiedClearSuccessor {
+            scope: SCOPE,
+            source: TARGET.source,
+            predecessor_id: SESSION,
+            predecessor_external_id: predecessor_external,
+            successor_id: SUCCESSOR,
+            successor_external_id: "new-clear-thread",
+        },
+        &NoClaims,
+        status,
+    )
+    .await?)
+}
+
+fn start_target(target: RefreshTarget<'_>) -> HookStartTarget<'_> {
+    HookStartTarget {
+        session_id: SESSION,
+        scope: target.scope,
+        source: target.source,
+        external_id: target.external,
+        session_type: target.kind,
+    }
+}
+
+async fn prepare_index(rows: &HookRows<'_>) -> Result<()> {
+    Ok(rows
+        .settle_start_fact(start_target(TARGET), StartFact::IndexAvailable)
+        .await?)
+}
+
+async fn restore_found_work_gate(rows: &HookRows<'_>) -> Result<()> {
+    Ok(rows
+        .settle_start_fact(start_target(TARGET), StartFact::RestoreFoundWork)
+        .await?)
+}
+
+#[test]
+fn canonical_start_refresh_preserves_every_mismatched_owner() -> Result<()> {
+    with_session("expired", async |pool| {
+        set_up_terminal(&pool).await?;
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, MACHINE);
+        let before = snapshot(&pool).await?;
+        for (mismatch, target) in [
+            (
+                "machine",
+                RefreshTarget {
+                    scope: HookMutationScope {
+                        machine_id: Uuid::nil(),
+                        ..SCOPE
+                    },
+                    ..TARGET
+                },
+            ),
+            (
+                "project",
+                RefreshTarget {
+                    scope: HookMutationScope {
+                        project_id: Uuid::nil(),
+                        ..SCOPE
+                    },
+                    ..TARGET
+                },
+            ),
+            (
+                "source",
+                RefreshTarget {
+                    source: "droid",
+                    ..TARGET
+                },
+            ),
+            (
+                "external ID",
+                RefreshTarget {
+                    external: "unverified-id",
+                    ..TARGET
+                },
+            ),
+            (
+                "kind",
+                RefreshTarget {
+                    kind: "web_chat",
+                    ..TARGET
+                },
+            ),
+        ] {
+            assert!(
+                canonical_refresh(&rows, target).await?.is_none(),
+                "{mismatch}"
+            );
+            assert_eq!(snapshot(&pool).await?, before, "{mismatch}");
+        }
+        assert_eq!(
+            canonical_refresh(&rows, TARGET).await?.map(|row| row.id),
+            Some(SESSION),
+        );
+        let after = snapshot(&pool).await?;
+        assert_eq!(after["session"]["status"], "active");
+        assert_eq!(after["session"]["external_id"], EXTERNAL);
+        assert!(after["variables"].get("handoff_source").is_none());
+        assert_eq!(after["variables"]["keep"], true);
+        Ok(())
+    })
+}
+
+#[test]
+fn verified_clear_refuses_a_changed_predecessor_before_retirement() -> Result<()> {
+    with_session("active", async |pool| {
+        set_up_terminal(&pool).await?;
+        pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                     status, session_type, terminal_context)
+                 SELECT $2, 'new-clear-thread', machine_id, source, project_id, 10,
+                     'active', session_type, terminal_context FROM sessions WHERE id = $1",
+                &[&SESSION, &SUCCESSOR],
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+        let status: StatusSink = Arc::new(|_| {});
+        let before = snapshot(&pool).await?;
+        assert!(
+            verified_clear(&pool, "stale-thread", &status)
+                .await?
+                .is_none()
+        );
+        assert_eq!(snapshot(&pool).await?, before);
+        assert_eq!(
+            verified_clear(&pool, EXTERNAL, &status)
+                .await?
+                .map(|row| row.id),
+            Some(SESSION),
+        );
+        let after = snapshot(&pool).await?;
+        assert_eq!(after["session"]["status"], "expired");
+        assert_eq!(after["variables"]["fresh_session_retired"], true);
+        assert_eq!(after["variables"]["keep"], true);
+        Ok(())
+    })
+}
+
+#[test]
+fn retired_clear_releases_only_the_predecessors_open_claim() -> Result<()> {
+    with_session("expired", async |pool| {
+        let task_id = Uuid::new_v4();
+        pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+                 VALUES ($1, $2, 'fixture clear claim', 1, $3)",
+                &[&task_id, &PROJECT, &SESSION],
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+        assert!(!release_retired_session_claim(&pool, task_id, SESSION).await?);
+        pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "UPDATE session_variables SET variables = variables || $2 WHERE session_id = $1",
+                &[&SESSION, &json!({"fresh_session_retired": true})],
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+        assert!(!release_retired_session_claim(&pool, task_id, SUCCESSOR).await?);
+        assert!(release_retired_session_claim(&pool, task_id, SESSION).await?);
+        assert!(!release_retired_session_claim(&pool, task_id, SESSION).await?);
+        Ok(())
+    })
+}
+
+#[test]
+fn start_index_availability_uses_local_project_stats_and_latches_true() -> Result<()> {
+    with_session("active", async |pool| {
+        set_up_terminal(&pool).await?;
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, MACHINE);
+        let index_state = |total: i32| {
+            let pool = &pool;
+            async move {
+                pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+                    tx.execute(
+                        "INSERT INTO code_indexed_projects (id) VALUES ($1)
+                         ON CONFLICT DO NOTHING",
+                        &[&PROJECT],
+                    )
+                    .await?;
+                    tx.execute(
+                        "INSERT INTO code_indexed_project_states
+                             (machine_id, project_id, root_path, total_symbols)
+                         VALUES ($1, $2, '/fixture/project', $3)
+                         ON CONFLICT (machine_id, project_id)
+                         DO UPDATE SET total_symbols = EXCLUDED.total_symbols",
+                        &[&MACHINE, &PROJECT, &total],
+                    )
+                    .await?;
+                    Ok(())
+                })
+                .await
+            }
+        };
+        prepare_index(&rows).await?;
+        assert!(
+            snapshot(&pool).await?["variables"]
+                .get("code_index_available")
+                .is_none()
+        );
+        index_state(4).await?;
+        prepare_index(&rows).await?;
+        assert_eq!(
+            snapshot(&pool).await?["variables"]["code_index_available"],
+            true
+        );
+        index_state(0).await?;
+        prepare_index(&rows).await?;
+        assert_eq!(
+            snapshot(&pool).await?["variables"]["code_index_available"],
+            true
+        );
+        Ok(())
+    })
+}
+
+const ARM: &str = "_found_work_gate_armed_at";
+const EARLIEST: &str = "2026-01-02T03:04:05+00:00";
+const OLDER: &str = "2026-01-01T03:04:05+00:00";
+const NEWER: &str = "2026-01-03T03:04:05+00:00";
+
+async fn write_arm(pool: &Pool, arm: &str) -> Result<()> {
+    pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        tx.execute(
+            "UPDATE session_variables SET variables = variables || $2 WHERE session_id = $1",
+            &[&SESSION, &json!({(ARM): arm})],
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+#[test]
+fn start_found_work_gate_uses_earliest_link_and_keeps_any_valid_latched_arm() -> Result<()> {
+    with_session("active", async |pool| {
+        set_up_terminal(&pool).await?;
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, MACHINE);
+        restore_found_work_gate(&rows).await?;
+        assert!(snapshot(&pool).await?["variables"].get(ARM).is_none());
+        let task = Uuid::new_v4();
+        pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num)
+                 VALUES ($1, $2, 'fixture work', 1)",
+                &[&task, &PROJECT],
+            )
+            .await?;
+            tx.execute(
+                "INSERT INTO session_tasks (session_id, task_id, action, created_at) VALUES
+                   ($1, $2, 'closed', $3::text::timestamptz),
+                   ($1, $2, 'claimed', $4::text::timestamptz),
+                   ($1, $2, 'worked_on', $5::text::timestamptz)",
+                &[&SESSION, &task, &EARLIEST, &NEWER, &OLDER],
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+        for (existing, expected) in [("bad timestamp", EARLIEST), (OLDER, OLDER), (NEWER, NEWER)] {
+            write_arm(&pool, existing).await?;
+            restore_found_work_gate(&rows).await?;
+            assert_eq!(snapshot(&pool).await?["variables"][ARM], expected);
+        }
+        pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "DELETE FROM session_tasks WHERE session_id = $1 AND action IN ('claimed', 'closed')",
+                &[&SESSION],
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+        restore_found_work_gate(&rows).await?;
+        let after = snapshot(&pool).await?;
+        assert_eq!(after["variables"].get(ARM), Some(&Value::Null));
+        assert_eq!(after["variables"]["keep"], true);
+        Ok(())
+    })
+}

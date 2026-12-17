@@ -446,10 +446,17 @@ pub(super) async fn dirty_paths(
         .filter(|output| output.status == GitExit::Code(0))
         .ok_or_else(|| unavailable("git status unavailable for owned paths"))?;
     read_status_paths(&output.stdout)
+        .map(|paths| {
+            paths
+                .iter()
+                .filter_map(|path| normalize_path(path))
+                .collect()
+        })
         .ok_or_else(|| unavailable("git status unavailable for owned paths"))
 }
 
-fn read_status_paths(stdout: &[u8]) -> Option<Paths> {
+/// Read literal paths, including both sides of renames and copies, from porcelain v1 status.
+pub fn read_status_paths(stdout: &[u8]) -> Option<BTreeSet<String>> {
     if stdout.is_empty() {
         return Some(Paths::new());
     }
@@ -461,10 +468,10 @@ fn read_status_paths(stdout: &[u8]) -> Option<Paths> {
         if bytes.len() < 4 || bytes[2] != b' ' {
             return None;
         }
-        paths.extend(normalize_path(record.get(3..)?));
+        paths.insert(record.get(3..)?.to_owned());
         if bytes[..2].iter().any(|byte| matches!(byte, b'R' | b'C')) {
             let original = records.next().filter(|record| !record.is_empty())?;
-            paths.extend(normalize_path(original));
+            paths.insert(original.to_owned());
         }
     }
     Some(paths)

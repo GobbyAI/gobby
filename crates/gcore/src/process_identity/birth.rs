@@ -72,6 +72,17 @@ fn recorded_seconds(value: &Value) -> Option<f64> {
     }
 }
 
+/// Signal one verified Unix process. Linux requires a kernel handle for this operation.
+/// Darwin checks immediately before signaling, but cannot bind the checked birth to kill(2).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn signal_verified_unix_process(pid: u32, force: bool, verify: impl Fn() -> bool) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+    pid > 0 && platform::signal_if(pid, signal, verify, false)
+}
+
 /// psutil's name rule on Unix: the kernel truncates names, so a name of 15 or more
 /// characters becomes the basename of `argv[0]` when that basename extends it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -168,12 +179,24 @@ mod platform {
         let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
             return false;
         };
+        signal_if(raw_pid, libc::SIGTERM, verified, true)
+    }
+
+    pub(super) fn signal_if(
+        raw_pid: libc::pid_t,
+        signal: libc::c_int,
+        verified: impl Fn() -> bool,
+        allow_legacy_term: bool,
+    ) -> bool {
         // SAFETY: pidfd_open takes a pid and a zero flags word and returns a new descriptor.
         let opened = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0) };
         if opened < 0 {
             // Kernels before 5.3 have no pidfd. Every other failure refuses.
             let error = std::io::Error::last_os_error().raw_os_error();
-            return error == Some(libc::ENOSYS) && verified() && send_sigterm(pid);
+            return allow_legacy_term
+                && error == Some(libc::ENOSYS)
+                && verified()
+                && send_sigterm(raw_pid as u32);
         }
         let Ok(raw_fd) = RawFd::try_from(opened) else {
             return false;
@@ -188,7 +211,7 @@ mod platform {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
                 process.as_raw_fd(),
-                libc::SIGTERM,
+                signal,
                 std::ptr::null::<libc::siginfo_t>(),
                 0,
             )
@@ -214,6 +237,16 @@ mod platform {
 
     pub(super) fn terminate_if(pid: u32, matches: impl Fn(&ProcessBirthIdentity) -> bool) -> bool {
         birth_identity(pid).is_some_and(|identity| matches(&identity)) && send_sigterm(pid)
+    }
+
+    pub(super) fn signal_if(
+        pid: libc::pid_t,
+        signal: libc::c_int,
+        verified: impl Fn() -> bool,
+        _allow_legacy_term: bool,
+    ) -> bool {
+        // SAFETY: pid is positive and verified immediately before signaling.
+        verified() && unsafe { libc::kill(pid, signal) == 0 }
     }
 }
 

@@ -373,7 +373,7 @@ async fn sync_file(
     }
 }
 
-fn prepare_for_sync(
+pub(crate) fn prepare_for_sync(
     name: &str,
     entry: &Map<String, Value>,
     defaults: &Map<String, Value>,

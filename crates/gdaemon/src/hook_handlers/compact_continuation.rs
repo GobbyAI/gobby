@@ -1,0 +1,285 @@
+//! Dormant owner for the continuation of a confirmed set_handoff compact.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use gobby_agents::messaging::mailbox::{HandoffContinuationTarget, Mailbox};
+use gobby_core::{
+    domain_error::DomainError,
+    postgres_pool::{Pool, TransactionError},
+    route_family::BoxFut,
+};
+use gobby_sessions::{
+    compact_continuation::{SameTerminal, TakenMarker, restore_marker, take_marker},
+    hook_rows::HookMutationScope,
+};
+use gobby_workflows::event::SessionSource;
+use serde_json::Value;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+// Same pull directive as the mailbox wake and Python's handoff continuation.
+const DEFAULT_PROMPT: &str = concat!(
+    "Call `get_handoff()` on `gobby-sessions`, follow the returned handoff, then continue. ",
+    "Consuming it is allowed and required during a restart or cutover hold; ",
+    "do not wait for DAEMON BACK. `wait_for_coordination` and `send_message` stay allowed ",
+    "during the hold; keep other held task work paused. ",
+    "The previous `set_handoff` succeeded and compacted this session even if the transcript ",
+    "shows that call as cancelled; do not call `set_handoff` again unless there is new ",
+    "context pressure."
+);
+
+/// Construct from the settled session row and trusted source for a confirmed compact.
+#[derive(Clone)]
+pub struct Target {
+    pub session_id: Uuid,
+    pub external_id: String,
+    pub scope: HookMutationScope,
+    pub source: SessionSource,
+    pub compact: bool,
+}
+
+#[derive(Debug)]
+pub enum ContinuationError {
+    Unavailable(&'static str),
+    Storage(TransactionError),
+    Mailbox(DomainError),
+}
+
+impl std::fmt::Display for ContinuationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(effect) => {
+                write!(formatter, "compact continuation {effect} is unavailable")
+            }
+            Self::Storage(error) => {
+                write!(formatter, "compact continuation storage failed: {error}")
+            }
+            Self::Mailbox(error) => {
+                write!(formatter, "compact continuation fallback failed: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ContinuationError {}
+
+pub type Effect<T> = Result<T, ContinuationError>;
+
+pub trait BoundaryWaiter: Send + Sync {
+    fn notify<'a>(
+        &'a self,
+        target: &'a Target,
+        proof: Option<&'a dyn SameTerminal>,
+    ) -> BoxFut<'a, Effect<()>>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypedDelivery {
+    ConfirmedBeforeAgent,
+    SubmittedUnconfirmed,
+    NotSent,
+}
+
+pub trait Delivery: Send + Sync {
+    /// Check for a live target pane and acknowledge only the matching daemon
+    /// command. Return false when there is no live pane.
+    fn acknowledge_command<'a>(
+        &'a self,
+        target: &'a Target,
+        command: &'static str,
+    ) -> BoxFut<'a, Effect<bool>>;
+
+    /// A terminal write receipt alone does not confirm delivery. Only the
+    /// continuation's own BEFORE_AGENT can yield `ConfirmedBeforeAgent`.
+    /// Revalidate the admitted target and its live pane before typing.
+    /// On shutdown the owner can drop this future and treat it as unconfirmed.
+    /// Do not leave detached work that can issue a new submit after that point.
+    fn submit<'a>(
+        &'a self,
+        target: &'a Target,
+        prompt: &'a str,
+    ) -> BoxFut<'a, Effect<TypedDelivery>>;
+}
+
+pub trait Scheduler: Send + Sync {
+    /// Track each accepted job and run it after the SessionStart response.
+    /// On shutdown signal the job and await it. Returning an error means the
+    /// job was not accepted and will never run.
+    fn enqueue(&self, job: ContinuationJob) -> Effect<()>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scheduled {
+    NoMarker,
+    Accepted,
+}
+
+pub struct Owner {
+    pool: Arc<Pool>,
+    mailbox: Arc<Mailbox>,
+    boundary: Arc<dyn BoundaryWaiter>,
+    delivery: Arc<dyn Delivery>,
+    scheduler: Arc<dyn Scheduler>,
+}
+
+pub struct ContinuationJob {
+    pool: Arc<Pool>,
+    mailbox: Arc<Mailbox>,
+    delivery: Arc<dyn Delivery>,
+    target: Target,
+    marker: Arc<TakenMarker>,
+}
+
+impl Owner {
+    pub fn new(
+        pool: Arc<Pool>,
+        mailbox: Arc<Mailbox>,
+        boundary: Arc<dyn BoundaryWaiter>,
+        delivery: Arc<dyn Delivery>,
+        scheduler: Arc<dyn Scheduler>,
+    ) -> Self {
+        Self {
+            pool,
+            mailbox,
+            boundary,
+            delivery,
+            scheduler,
+        }
+    }
+
+    /// Drive this future to settlement once started, even if the client
+    /// disconnects or times out. Join it during shutdown: a committed marker
+    /// take must reach either enqueue or restore.
+    pub async fn schedule(
+        &self,
+        target: &Target,
+        proof: Option<&dyn SameTerminal>,
+        now: DateTime<Utc>,
+    ) -> Effect<Scheduled> {
+        if !target.compact {
+            return Ok(Scheduled::NoMarker);
+        }
+        if let Err(error) = self.boundary.notify(target, proof).await {
+            tracing::warn!(session_id = %target.session_id, %error, "compact boundary notification failed");
+        }
+        let marker = take_marker(
+            &self.pool,
+            target.scope,
+            target.session_id,
+            target.source.as_str(),
+            &target.external_id,
+            proof,
+            now,
+        )
+        .await
+        .map_err(ContinuationError::Storage)?;
+        let Some(marker) = marker else {
+            return Ok(Scheduled::NoMarker);
+        };
+
+        let pane = self
+            .delivery
+            .acknowledge_command(target, compact_text(&target.source))
+            .await;
+        if !matches!(pane, Ok(true)) {
+            restore_marker(&self.pool, target.scope, &marker)
+                .await
+                .map_err(ContinuationError::Storage)?;
+            return pane.map(|_| Scheduled::NoMarker);
+        }
+
+        let marker = Arc::new(marker);
+        let job = ContinuationJob {
+            pool: self.pool.clone(),
+            mailbox: self.mailbox.clone(),
+            delivery: self.delivery.clone(),
+            target: target.clone(),
+            marker: marker.clone(),
+        };
+        if let Err(error) = self.scheduler.enqueue(job) {
+            restore_marker(&self.pool, target.scope, &marker)
+                .await
+                .map_err(ContinuationError::Storage)?;
+            return Err(error);
+        }
+        Ok(Scheduled::Accepted)
+    }
+}
+
+impl ContinuationJob {
+    pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Effect<()> {
+        let prompt = self
+            .marker
+            .payload
+            .get("prompt")
+            .and_then(Value::as_str)
+            .filter(|prompt| !prompt.trim().is_empty())
+            .unwrap_or(DEFAULT_PROMPT);
+        let mut started = false;
+        let outcome = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stopping| *stopping) => None,
+            outcome = async {
+                started = true;
+                self.delivery.submit(&self.target, prompt).await
+            } => Some(outcome),
+        };
+        if !started {
+            return restore_marker(&self.pool, self.target.scope, &self.marker)
+                .await
+                .map_err(ContinuationError::Storage);
+        }
+        if matches!(outcome, Some(Ok(TypedDelivery::ConfirmedBeforeAgent))) {
+            return Ok(());
+        }
+
+        // An unconfirmed send may already have typed the prompt. Queue a
+        // durable fallback once and leave the taken marker consumed.
+        let attempt = self
+            .marker
+            .payload
+            .get("attempt_id")
+            .and_then(Value::as_str);
+        let queued = self
+            .mailbox
+            .write_handoff_continuation(
+                HandoffContinuationTarget {
+                    session_id: self.target.session_id,
+                    machine_id: self.target.scope.machine_id,
+                    project_id: self.target.scope.project_id,
+                    source: self.target.source.as_str(),
+                    external_id: &self.target.external_id,
+                },
+                prompt,
+                attempt,
+            )
+            .await
+            .map_err(ContinuationError::Mailbox)?;
+        if queued.is_none() {
+            tracing::warn!(session_id = %self.target.session_id, "compact continuation fallback target left its settled scope");
+        }
+        Ok(())
+    }
+}
+
+fn compact_text(source: &SessionSource) -> &'static str {
+    macro_rules! guided {
+        ($command:literal) => {
+            concat!(
+                $command,
+                " Gobby saved a structured handoff. Skip the recap. Keep only essential ",
+                "user instructions, active holds and unsaved state. If the handoff is unavailable, ",
+                "stay paused."
+            )
+        };
+    }
+    match source {
+        SessionSource::Claude => guided!("/compact"),
+        SessionSource::Droid => guided!("/compress"),
+        _ => "/compact",
+    }
+}
+
+#[cfg(test)]
+mod tests;

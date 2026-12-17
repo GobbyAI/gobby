@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::repository::{self as terminals, State, Terminal};
 use crate::write::verified_submit::{ComposerProbe, VerifiedSubmitOutcome, VerifiedSubmitRequest};
-use crate::write::{Coordinator, Refusal};
+use crate::write::{Coordinator, Origin, Outcome, Refusal, Step, WriteRequest};
 
 use super::{model, repository};
 
@@ -104,12 +104,57 @@ pub struct WorkspacePaneIo<'a, C> {
     pub capture: &'a C,
 }
 
+pub(super) struct PaneTarget {
+    pub(super) pane_id: Uuid,
+    pub(super) terminal: Terminal,
+}
+
+impl PaneTarget {
+    pub(super) fn require_admitted(self, admitted: bool) -> Result<Self, PaneIoError> {
+        if !admitted {
+            return Err(PaneIoError::new(
+                "forbidden",
+                format!(
+                    "Terminal {} is outside the actor's project and agent tree",
+                    self.terminal.id
+                ),
+            ));
+        }
+        Ok(self)
+    }
+
+    fn has_live_binding(&self, other: &Self) -> bool {
+        let initial = &self.terminal;
+        let current = &other.terminal;
+        self.pane_id == other.pane_id
+            && matches!(current.state, State::Live | State::Pending)
+            && initial.id == current.id
+            && initial.machine_id == current.machine_id
+            && initial.project_id == current.project_id
+            && initial.session_id == current.session_id
+            && initial.agent_run_id == current.agent_run_id
+            && initial.ownership == current.ownership
+            && initial.backend == current.backend
+            && initial.attempt_generation == current.attempt_generation
+            && initial.attempt_started_at == current.attempt_started_at
+            && initial.host_epoch == current.host_epoch
+            && initial.locator_key == current.locator_key
+            && initial.locator == current.locator
+    }
+}
+
 impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
     async fn terminal(
         &self,
         pane: &str,
         admits: impl AsyncFn(&Terminal) -> bool,
-    ) -> Result<(Uuid, Terminal), PaneIoError> {
+    ) -> Result<PaneTarget, PaneIoError> {
+        let target = self.local_terminal(pane).await?;
+        let admitted = admits(&target.terminal).await;
+        target.require_admitted(admitted)
+    }
+
+    pub(super) async fn local_terminal(&self, pane: &str) -> Result<PaneTarget, PaneIoError> {
         let pane = repository::resolve(self.pool, self.local_machine, pane)
             .await?
             .require_local(self.local_machine)?
@@ -118,16 +163,26 @@ impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
         let terminal = fetch_terminal(self.pool, pane.terminal_id.ok_or_else(&missing)?)
             .await?
             .ok_or_else(missing)?;
-        if terminal.machine_id != self.local_machine || !admits(&terminal).await {
-            return Err(PaneIoError::new(
-                "forbidden",
-                format!(
-                    "Terminal {} is outside the actor's project and agent tree",
-                    terminal.id
-                ),
-            ));
+        let local = terminal.machine_id == self.local_machine;
+        PaneTarget {
+            pane_id: pane.id,
+            terminal,
         }
-        Ok((pane.id, terminal))
+        .require_admitted(local)
+    }
+
+    pub(super) async fn current_binding(
+        &self,
+        pinned: &PaneTarget,
+    ) -> Result<Option<PaneTarget>, PaneIoError> {
+        match self.local_terminal(&pinned.pane_id.to_string()).await {
+            Ok(current) if pinned.has_live_binding(&current) => Ok(Some(current)),
+            Ok(_) => Ok(None),
+            Err(error) if matches!(error.code, "not_found" | "forbidden" | "invalid_op") => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Submits text for an admitted pane. Retry with the same resolved key and text.
@@ -140,35 +195,69 @@ impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
         probe: &dyn ComposerProbe,
         admits: impl AsyncFn(&Terminal) -> bool,
     ) -> Result<VerifiedSubmitOutcome, PaneIoError> {
-        if idempotency_key.is_empty()
-            || idempotency_key.len() > 128
-            || !idempotency_key.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
-            })
-        {
-            return Err(PaneIoError::new(
-                "invalid_op",
-                "idempotency_key must be 1 to 128 characters from [A-Za-z0-9._:-]",
-            ));
-        }
-        let (pane_id, terminal) = self.terminal(pane, admits).await?;
+        Self::submit_to(
+            self.terminal(pane, admits),
+            text,
+            idempotency_key,
+            coordinator,
+            probe,
+        )
+        .await
+    }
+
+    pub(super) async fn submit_to(
+        target: impl Future<Output = Result<PaneTarget, PaneIoError>>,
+        text: &str,
+        idempotency_key: &str,
+        coordinator: &Coordinator,
+        probe: &dyn ComposerProbe,
+    ) -> Result<VerifiedSubmitOutcome, PaneIoError> {
+        validate_idempotency_key(idempotency_key)?;
+        let PaneTarget { pane_id, terminal } = target.await?;
         coordinator
             .submit_verified(
                 VerifiedSubmitRequest {
                     terminal_id: terminal.id,
-                    action_key: format!("workspace-pane-send:{pane_id}:{idempotency_key}"),
+                    action_key: action_key(pane_id, idempotency_key),
                     idempotency_key: idempotency_key.to_owned(),
                     text: text.to_owned(),
                 },
                 probe,
             )
             .await
-            .map_err(|error| match error {
-                Refusal::IdempotencyConflict => PaneIoError::new(
-                    "invalid_op",
-                    "idempotency key was already used with a different payload",
-                ),
-                _ => PaneIoError::new("terminal_failed", "Pane write failed"),
+            .map_err(write_error)
+    }
+
+    pub(super) async fn write_step(
+        target: impl Future<Output = Result<PaneTarget, PaneIoError>>,
+        step: Step,
+        idempotency_key: &str,
+        named_key: Option<&str>,
+        coordinator: &Coordinator,
+    ) -> Result<Outcome, PaneIoError> {
+        validate_idempotency_key(idempotency_key)?;
+        let PaneTarget { pane_id, terminal } = target.await?;
+        coordinator
+            .write(WriteRequest {
+                terminal_id: terminal.id,
+                action_key: action_key(pane_id, idempotency_key),
+                origin: Origin::Daemon,
+                step,
+                lease: None,
+                idempotency_key: Some(idempotency_key.to_owned()),
+                fence: None,
+            })
+            .await
+            .map_err(|error| {
+                if let Some(key) = named_key
+                    && matches!(&error, Refusal::Write(failure) if failure.code == "invalid_key")
+                {
+                    return PaneIoError::new(
+                        "invalid_op",
+                        format!("Unsupported named key for managed terminal: {key}"),
+                    );
+                }
+                write_error(error)
             })
     }
 
@@ -185,7 +274,7 @@ impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
                 format!("Pane read lines must be positive, not {lines}"),
             ));
         }
-        let (_, terminal) = self.terminal(pane, admits).await?;
+        let PaneTarget { terminal, .. } = self.terminal(pane, admits).await?;
         self.capture
             .capture(terminal.id, lines)
             .await
@@ -217,34 +306,78 @@ impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
         options: PaneWaitOptions<'_>,
         admits: impl AsyncFn(&Terminal) -> bool,
         elapsed: impl Fn() -> Duration,
-        mut sleep: impl AsyncFnMut(Duration),
+        sleep: impl AsyncFnMut(Duration),
     ) -> Result<PaneWaitResult, PaneIoError> {
-        if !(options.timeout_seconds.is_finite() && options.poll_interval_seconds.is_finite()) {
-            return Err(PaneIoError::new(
-                "invalid_op",
-                "Wait durations must be finite numbers",
-            ));
-        }
-        let matcher = Matcher::new(options.pattern)?;
-        let (_, terminal) = self.terminal(pane, admits).await?;
+        let matcher = wait_matcher(&options)?;
+        let PaneTarget { terminal, .. } = self.terminal(pane, admits).await?;
+        self.poll_wait(terminal.id, options, matcher, elapsed, sleep, || {
+            std::future::ready(Ok(None))
+        })
+        .await
+    }
+
+    pub(super) async fn wait_for_admitted<F>(
+        &self,
+        terminal_id: Uuid,
+        options: PaneWaitOptions<'_>,
+        still_admitted: impl Fn() -> F,
+    ) -> Result<PaneWaitResult, PaneIoError>
+    where
+        F: Future<Output = Result<Option<bool>, PaneIoError>>,
+    {
+        let matcher = wait_matcher(&options)?;
+        let start = tokio::time::Instant::now();
+        self.poll_wait(
+            terminal_id,
+            options,
+            matcher,
+            || start.elapsed(),
+            tokio::time::sleep,
+            still_admitted,
+        )
+        .await
+    }
+
+    async fn poll_wait<F>(
+        &self,
+        terminal_id: Uuid,
+        options: PaneWaitOptions<'_>,
+        matcher: Matcher,
+        elapsed: impl Fn() -> Duration,
+        mut sleep: impl AsyncFnMut(Duration),
+        still_admitted: impl Fn() -> F,
+    ) -> Result<PaneWaitResult, PaneIoError>
+    where
+        F: Future<Output = Result<Option<bool>, PaneIoError>>,
+    {
         let interval = Duration::from_secs_f64(options.poll_interval_seconds.clamp(0.1, 30.0));
+
         let deadline =
             elapsed() + Duration::from_secs_f64(options.timeout_seconds.clamp(0.0, 300.0));
         let mut failures = 0;
         loop {
-            let snapshot = self.capture.capture(terminal.id, WAIT_LINES).await.ok();
+            if still_admitted().await? == Some(false) {
+                return Ok(PaneWaitResult::new(PaneWaitState::PaneLost, None));
+            }
+            let snapshot = self.capture.capture(terminal_id, WAIT_LINES).await.ok();
+            let admitted = still_admitted().await?;
+            if admitted == Some(false) {
+                return Ok(PaneWaitResult::new(PaneWaitState::PaneLost, None));
+            }
             if let Some(capture) = &snapshot {
                 failures = 0;
                 if matcher.is_match(&capture.text) {
                     return Ok(PaneWaitResult::new(PaneWaitState::Matched, snapshot));
                 }
             }
-            let current = fetch_terminal(self.pool, terminal.id).await?;
-            if !current
-                .is_some_and(|terminal| matches!(terminal.state, State::Live | State::Pending))
+            if admitted.is_none()
+                && !fetch_terminal(self.pool, terminal_id)
+                    .await?
+                    .is_some_and(|terminal| matches!(terminal.state, State::Live | State::Pending))
             {
                 return Ok(PaneWaitResult::new(PaneWaitState::PaneLost, snapshot));
             }
+
             if snapshot.is_none() {
                 failures += 1;
                 if failures == WAIT_FAILURE_LIMIT {
@@ -261,6 +394,45 @@ impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
             sleep(interval.min(remaining)).await;
         }
     }
+}
+
+fn validate_idempotency_key(key: &str) -> Result<(), PaneIoError> {
+    if key.is_empty()
+        || key.len() > 128
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(PaneIoError::new(
+            "invalid_op",
+            "idempotency_key must be 1 to 128 characters from [A-Za-z0-9._:-]",
+        ));
+    }
+    Ok(())
+}
+
+fn action_key(pane: Uuid, key: &str) -> String {
+    format!("workspace-pane-send:{pane}:{key}")
+}
+
+fn write_error(error: Refusal) -> PaneIoError {
+    match error {
+        Refusal::IdempotencyConflict => PaneIoError::new(
+            "invalid_op",
+            "idempotency key was already used with a different payload",
+        ),
+        _ => PaneIoError::new("terminal_failed", "Pane write failed"),
+    }
+}
+
+fn wait_matcher(options: &PaneWaitOptions<'_>) -> Result<Matcher, PaneIoError> {
+    if !(options.timeout_seconds.is_finite() && options.poll_interval_seconds.is_finite()) {
+        return Err(PaneIoError::new(
+            "invalid_op",
+            "Wait durations must be finite numbers",
+        ));
+    }
+    Matcher::new(options.pattern)
 }
 
 async fn fetch_terminal(pool: &Pool, id: Uuid) -> Result<Option<Terminal>, PaneIoError> {

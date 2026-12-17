@@ -11,8 +11,14 @@
 //! (`B0-READ/evidence/compact_oracle.py`). Server descriptions have no recorded oracle and
 //! cite their Python declarations.
 
+#[path = "mcp/claim.rs"]
+mod claim;
 #[path = "mcp/closure.rs"]
 mod closure;
+#[path = "mcp/create.rs"]
+mod create;
+#[path = "mcp/delegate.rs"]
+mod delegate;
 #[path = "mcp/delete_claims.rs"]
 mod delete_claims;
 #[path = "mcp/foreign_uuids.rs"]
@@ -1127,6 +1133,7 @@ fn discovered_task_links_require_task_bound_delegation_for_other_sessions() -> R
             MACHINE.parse()?,
             None,
             None,
+            None,
         ))?;
         let call = |caller: &str, target: Option<&str>, task_ref: &str| {
             let context = ToolContext {
@@ -1253,6 +1260,7 @@ fn guarded_task_links_default_to_worked_on_and_admit_pending_delegation() -> Res
             MACHINE.parse()?,
             None,
             None,
+            None,
         ))?;
         assert_eq!(
             call_guarded_link(&registry, LINK_OWNER, json!({"task_id": "#1"})).await?,
@@ -1344,6 +1352,7 @@ fn reviewing_task_links_replace_only_the_target_sessions_current_review() -> Res
             MACHINE.parse()?,
             None,
             None,
+            None,
         ))?;
         let reviewing = |task| json!({"task_id": task, "action": "reviewing"});
         for (caller, task) in [(LINK_OWNER, "#1"), (LINK_CALLER, "#1"), (LINK_CALLER, "#2")] {
@@ -1424,6 +1433,7 @@ fn guarded_task_links_require_an_enabled_local_root_grant_for_claim_override() -
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
             None,
             None,
         ))?;
@@ -1510,6 +1520,7 @@ fn guarded_task_links_refuse_claim_conflict_before_invalid_target() -> Result<()
             MACHINE.parse()?,
             None,
             None,
+            None,
         ))?;
         let args = json!({"task_id": "#1", "session_id": "#99"});
         let denied = call_guarded_link(&registry, LINK_CALLER, args.clone()).await?;
@@ -1534,6 +1545,7 @@ fn guarded_task_links_refuse_during_installed_grant_revocation() -> Result<()> {
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
             None,
             None,
         ))?;
@@ -1602,6 +1614,7 @@ async fn assert_role_selection_held(
     let registry = &registry(gobby_tasks::mcp::claim_candidate_fragments(
         pool(url)?,
         MACHINE.parse()?,
+        None,
         None,
         None,
     ))?;
@@ -1711,6 +1724,7 @@ fn reopen_task_descriptor_matches_python_listing() -> Result<()> {
         MACHINE.parse()?,
         None,
         None,
+        None,
     ))?;
     let registered = registry.tool(TASKS, "reopen_task").expect("reopen_task");
     let schema = recorded_schema("reopen_task");
@@ -1754,6 +1768,7 @@ fn reopen_task_replays_pythons_recorded_cases() -> Result<()> {
             let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
                 pool(&url)?,
                 MACHINE.parse()?,
+                None,
                 None,
                 None,
             ))?;
@@ -1816,6 +1831,7 @@ fn reopen_task_overrides_another_sessions_claim_only_with_delegation_or_grant() 
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
             None,
             None,
         ))?;
@@ -1920,6 +1936,7 @@ fn reopen_task_without_a_session_answers_session_required() -> Result<()> {
             MACHINE.parse()?,
             None,
             None,
+            None,
         ))?;
         let context = ToolContext {
             project_id: Some(LINK_PROJECT.to_owned()),
@@ -2020,6 +2037,7 @@ fn concurrent_granted_reopens_by_callers_without_variables_both_succeed() -> Res
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
             None,
             None,
         ))?;
@@ -2158,6 +2176,7 @@ fn escalation_descriptors_match_python_listing() -> Result<()> {
         MACHINE.parse()?,
         None,
         None,
+        None,
     ))?;
     let listing = recorded_listing(TASKS);
     for name in ["escalate_task", "de_escalate_task"] {
@@ -2213,6 +2232,7 @@ fn escalation_tools_replay_pythons_recorded_cases() -> Result<()> {
             let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
                 pool(&url)?,
                 MACHINE.parse()?,
+                None,
                 None,
                 None,
             ))?;
@@ -2276,6 +2296,7 @@ fn escalate_task_overrides_another_sessions_claim_only_with_authority() -> Resul
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
             None,
             None,
         ))?;
@@ -2370,6 +2391,7 @@ fn de_escalate_task_admits_the_creator_and_delegator_and_keeps_the_claim() -> Re
             MACHINE.parse()?,
             None,
             None,
+            None,
         ))?;
         let de_escalate = |task: &'static str| {
             registry.call(
@@ -2455,6 +2477,7 @@ fn escalation_tools_answer_session_required_and_not_found() -> Result<()> {
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
             None,
             None,
         ))?;
@@ -2586,6 +2609,7 @@ fn concurrent_granted_escalate_and_reopen_by_callers_without_variables_succeed()
         let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
             pool(&url)?,
             MACHINE.parse()?,
+            None,
             None,
             None,
         ))?;
@@ -2741,6 +2765,7 @@ fn escalation_tools_send_python_task_progress_to_the_live_runs_parent() -> Resul
             pool(&url)?,
             MACHINE.parse()?,
             Some(publisher.clone()),
+            None,
             None,
         ))?;
         let call = |tool: &'static str, caller: &'static str, task: &'static str| {
@@ -2974,6 +2999,7 @@ fn transfer_registry(
         MACHINE.parse()?,
         Some(publisher.clone()),
         probe,
+        None,
     ))?;
     Ok((registry, publisher))
 }
@@ -3084,6 +3110,7 @@ fn claim_transfer_descriptors_match_python_listing() -> Result<()> {
     let registry = registry(gobby_tasks::mcp::claim_candidate_fragments(
         pool("postgresql://test@127.0.0.1:1/test")?,
         MACHINE.parse()?,
+        None,
         None,
         None,
     ))?;

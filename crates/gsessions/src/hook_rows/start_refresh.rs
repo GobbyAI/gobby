@@ -1,0 +1,236 @@
+//! Scoped status and transcript settlement for an already-bound SessionStart.
+
+use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation};
+
+use super::{
+    DomainError, HookCacheRefresh, HookMutationScope, HookRows, Map, Row, SessionRow,
+    TERMINAL_OWNER_STATUSES, Utc, Uuid, Value, locked_row, mutate_in, terminal_backfill,
+};
+use crate::{
+    handoff_state::{FOUND_WORK_GATE, found_work_gate_is_armed},
+    model::isoformat,
+};
+
+const COMPACT_MARKER: &str = "handoff_source";
+
+pub enum StartRefreshKind<'a> {
+    PreCreated {
+        terminal_context: Option<&'a Map<String, Value>>,
+    },
+    CanonicalCompact,
+}
+
+/// Settled identity rechecked before a SessionStart write.
+#[derive(Clone, Copy)]
+pub struct HookStartTarget<'a> {
+    pub session_id: Uuid,
+    pub scope: HookMutationScope,
+    pub source: &'a str,
+    pub external_id: &'a str,
+    pub session_type: &'a str,
+}
+
+impl HookStartTarget<'_> {
+    fn matches(&self, row: &SessionRow) -> bool {
+        self.scope.matches(row)
+            && row.source == self.source
+            && row.external_id == self.external_id
+            && row.session_type == self.session_type
+    }
+}
+
+/// Refreshes an already bound row without changing its external ID.
+pub struct HookStartRefresh<'a> {
+    pub target: HookStartTarget<'a>,
+    pub accepted_transcript_path: Option<&'a str>,
+    pub kind: StartRefreshKind<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub enum StartFact {
+    FreshIdentity,
+    IndexAvailable,
+    ParentTurn,
+    RestoreFoundWork,
+}
+
+impl HookRows<'_> {
+    pub fn is_local_session_start(&self, machine: Uuid) -> bool {
+        machine == self.local_machine
+    }
+
+    pub async fn refresh_session_start(&self, input: HookStartRefresh<'_>) -> Row {
+        let target = input.target;
+        if !self.is_local_session_start(target.scope.machine_id) || target.external_id.is_empty() {
+            return Ok(None);
+        }
+        let lock = SessionVariableMutation {
+            session_id: target.session_id,
+        };
+        let canonical_compact = matches!(input.kind, StartRefreshKind::CanonicalCompact);
+        let refreshed = self.pool
+            .transaction(Some(&lock), async |tx| -> Result<_, SessionVariableError> {
+                let Some(row) = locked_row(tx, target.session_id).await?.filter(|row| target.matches(row)) else {
+                    return Ok(None);
+                };
+                let status = row.status.as_deref();
+                let (patch, compact) = match input.kind {
+                    StartRefreshKind::PreCreated { terminal_context }
+                        if !matches!(status, Some("expired" | "deleted")) =>
+                    {
+                        (terminal_backfill(terminal_context, &row), false)
+                    }
+                    StartRefreshKind::CanonicalCompact
+                        if row.session_type == "terminal" && status.is_some_and(|status|
+                            TERMINAL_OWNER_STATUSES.contains(&status) || status == "expired") =>
+                    {
+                        let marked = mutate_in(tx, row.id, &[COMPACT_MARKER], false, |vars| {
+                            let marked = vars.get(COMPACT_MARKER).and_then(Value::as_str) == Some("compact");
+                            if marked {
+                                vars.remove(COMPACT_MARKER);
+                            }
+                            (marked, marked)
+                        }).await?;
+                        if status == Some("expired") && !marked {
+                            return Ok(None);
+                        }
+                        let new_transcript = input.accepted_transcript_path.is_some_and(|path|
+                            row.transcript_path.as_deref() != Some(path));
+                        if status == Some("active") && !marked && !new_transcript {
+                            return Ok(Some(row));
+                        }
+                        (None, true)
+                    }
+                    _ => return Ok(None),
+                };
+
+                let now = Utc::now();
+                tx.execute(
+                    "UPDATE sessions SET status = 'active',
+                        transcript_path = COALESCE($2, transcript_path),
+                        terminal_context = CASE WHEN $3::jsonb IS NULL THEN terminal_context
+                            ELSE COALESCE(terminal_context, '{}'::jsonb) || $3 END,
+                        transcript_processed = CASE WHEN $4 THEN FALSE ELSE transcript_processed END,
+                        last_activity = CASE WHEN $4 THEN $5 ELSE last_activity END,
+                        updated_at = $5 WHERE id = $1",
+                    &[&row.id, &input.accepted_transcript_path, &patch, &compact, &now],
+                ).await?;
+                Ok(self.updated_status_row(tx, &row, Some("active"), now).await?)
+            })
+            .await
+            .map_err(DomainError::internal)?;
+        if canonical_compact && let Some(row) = &refreshed {
+            self.apply_cache_refresh(HookCacheRefresh::for_row(row))
+                .await;
+        }
+        Ok(refreshed)
+    }
+
+    /// Reads the fact and updates variables under the same session fence.
+    pub async fn settle_start_fact(
+        &self,
+        target: HookStartTarget<'_>,
+        fact: StartFact,
+    ) -> Result<(), DomainError> {
+        if !self.is_local_session_start(target.scope.machine_id) || target.external_id.is_empty() {
+            return Ok(());
+        }
+        let session_id = target.session_id;
+        let lock = SessionVariableMutation { session_id };
+        self.pool
+            .transaction(Some(&lock), async |tx| -> Result<_, SessionVariableError> {
+                let Some(row) = locked_row(tx, session_id)
+                    .await?
+                    .filter(|row| target.matches(row) && row.status.as_deref() == Some("active"))
+                else {
+                    return Ok(());
+                };
+                match fact {
+                    StartFact::FreshIdentity if row.agent_run_id.is_none() => {
+                        const KEYS: &[&str] = &["_agent_type", "_clear_identity_reset"];
+                        mutate_in(tx, session_id, KEYS, true, |vars| {
+                            let changed = vars.get(KEYS[0]).and_then(Value::as_str)
+                                != Some("default")
+                                || vars.get(KEYS[1]) != Some(&Value::Bool(true));
+                            if changed {
+                                vars.insert(KEYS[0].into(), Value::String("default".into()));
+                                vars.insert(KEYS[1].into(), Value::Bool(true));
+                            }
+                            ((), changed)
+                        })
+                        .await?;
+                    }
+                    StartFact::FreshIdentity => {}
+                    StartFact::IndexAvailable => {
+                        let indexed = tx
+                            .query_opt(
+                                "SELECT 1 FROM code_indexed_project_states
+                             WHERE machine_id = $1 AND project_id = $2 AND total_symbols > 0",
+                                &[&target.scope.machine_id, &target.scope.project_id],
+                            )
+                            .await?
+                            .is_some();
+                        if indexed {
+                            let key = "code_index_available";
+                            mutate_in(tx, session_id, &[key], true, |vars| {
+                                let changed = vars.get(key) != Some(&Value::Bool(true));
+                                if changed {
+                                    vars.insert(key.into(), Value::Bool(true));
+                                }
+                                ((), changed)
+                            })
+                            .await?;
+                        }
+                    }
+                    StartFact::ParentTurn => {
+                        let key = "parent_turn_seq";
+                        mutate_in(tx, session_id, &[key], true, |vars| {
+                            let absent = !vars.contains_key(key);
+                            if absent {
+                                vars.insert(key.into(), Value::from(0));
+                            }
+                            ((), absent)
+                        })
+                        .await?;
+                    }
+                    StartFact::RestoreFoundWork => {
+                        let earliest = tx
+                            .query_one(
+                                "SELECT MIN(created_at) FROM session_tasks
+                             WHERE session_id = $1 AND action IN ('claimed', 'closed')",
+                                &[&session_id],
+                            )
+                            .await?
+                            .try_get::<_, Option<chrono::DateTime<Utc>>>(0)
+                            .map_err(super::TransactionError::from)?;
+                        mutate_in(
+                            tx,
+                            session_id,
+                            &[FOUND_WORK_GATE],
+                            earliest.is_some(),
+                            |vars| {
+                                let value = match earliest {
+                                    Some(at) if !found_work_gate_is_armed(vars) => {
+                                        Some(Value::String(isoformat(&at)))
+                                    }
+                                    None if vars.contains_key(FOUND_WORK_GATE) => Some(Value::Null),
+                                    _ => None,
+                                };
+                                let changed = value
+                                    .as_ref()
+                                    .is_some_and(|value| vars.get(FOUND_WORK_GATE) != Some(value));
+                                if changed && let Some(value) = value {
+                                    vars.insert(FOUND_WORK_GATE.into(), value);
+                                }
+                                ((), changed)
+                            },
+                        )
+                        .await?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(DomainError::internal)
+    }
+}

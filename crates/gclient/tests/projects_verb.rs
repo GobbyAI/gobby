@@ -1,0 +1,357 @@
+use serde_json::{json, Value};
+
+use super::cli_golden::CliGolden;
+use super::{projects, OperatorClient, OperatorOutput};
+use crate::mock_daemon::MockDaemon;
+
+const PROJECT: &str = "c5b00000-0000-4000-8000-000000000001";
+const CREATED: &str = "2026-01-01T00:00:00+00:00";
+const ROOT: &str = "/synthetic/checkout";
+
+/// A row as the native list serves it, with the fields the CLI does not print.
+fn row(id: &str, name: &str, root: Option<&str>) -> Value {
+    json!({
+        "id": id, "name": name, "display_name": name,
+        "created_at": CREATED, "updated_at": CREATED,
+        "session_count": 1, "open_task_count": 2, "last_activity_at": null,
+        "checkout": root.map(|root| json!({"machine_id": "synthetic-machine", "root_path": root})),
+        "approval_rules": [], "validation_detection": null
+    })
+}
+
+/// Run `arguments` against a daemon that serves `rows`, or that must not be asked when `None`.
+async fn run(arguments: &[String], rows: Option<Value>) -> OperatorOutput {
+    let daemon = MockDaemon::start("operator").await;
+    let expected = usize::from(rows.is_some());
+    if let Some(rows) = rows {
+        daemon.enqueue("GET", "/api/projects", 200, rows);
+    }
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let output = projects::run(arguments, &client).await;
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), expected, "requests sent");
+    for request in requests {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, "/api/projects");
+        assert_eq!(request.authorization.as_deref(), Some("Bearer operator"));
+    }
+    output
+}
+
+async fn run_words(arguments: &[&str], rows: Value) -> OperatorOutput {
+    let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+    run(&arguments, Some(rows)).await
+}
+
+async fn replay(case_name: &str, rows: Option<Value>) {
+    let golden = CliGolden::load(case_name).expect("recorded projects case");
+    let (group, arguments) = golden
+        .invocation
+        .argv
+        .split_first()
+        .expect("group and arguments");
+    assert_eq!(group, "projects");
+    let output = run(arguments, rows).await;
+    golden.assert_output(
+        output.exit,
+        &output
+            .stdout
+            .replace(ROOT, "@root:cwd@")
+            .replace(PROJECT, "@uuid:1@")
+            .replace(CREATED, "@ts:1@"),
+        &output.stderr,
+    );
+}
+
+#[tokio::test]
+async fn usage_cases_match_recorded_cli_without_a_request() {
+    for case_name in [
+        "cli_v5b_projects_help",
+        "cli_v5b_projects_unknown_subcommand",
+        "cli_v5b_projects_list_unknown_option",
+    ] {
+        replay(case_name, None).await;
+    }
+}
+
+#[tokio::test]
+async fn list_matches_recorded_cli_and_hides_system_projects() {
+    let mut rows: Vec<Value> = [
+        "cli-v5b-delete",
+        "cli-v5b-other",
+        "cli-v5b-plan-project",
+        "cli-v5b-project",
+        "cli-v5b-purge",
+        "cli-v5b-rename",
+        "cli-v5b-source",
+    ]
+    .into_iter()
+    .map(|name| {
+        let id = if name == "cli-v5b-plan-project" {
+            "5a4db0c5-0000-4000-8000-000000000001"
+        } else {
+            PROJECT
+        };
+        row(id, name, None)
+    })
+    .collect();
+    rows.push(row(
+        "00000000-0000-4000-8000-000000000001",
+        "E2E Test Project",
+        Some(ROOT),
+    ));
+    rows.push(row(PROJECT, "_personal", None));
+    replay("cli_v5b_projects_list", Some(Value::Array(rows))).await;
+}
+
+#[tokio::test]
+async fn list_all_includes_system_projects() {
+    let rows = json!([row(PROJECT, "_personal", None)]);
+    let output = run_words(&["list", "--all"], rows).await;
+    assert_eq!(output.exit, 0);
+    assert_eq!(
+        output.stdout,
+        "Found 1 project(s):\n\n  _personal            c5b00000-000\n"
+    );
+}
+
+#[tokio::test]
+async fn list_without_visible_projects_prints_the_registration_hint() {
+    let rows = json!([row(PROJECT, "_personal", None)]);
+    let output = run_words(&["list"], rows).await;
+    assert_eq!(output.exit, 0);
+    assert_eq!(
+        output.stdout,
+        "No projects found.\nUse 'gobby init' in a project directory to register it.\n"
+    );
+}
+
+#[tokio::test]
+async fn show_matches_recorded_cli() {
+    let rows = json!([row(PROJECT, "cli-v5b-project", None)]);
+    replay("cli_v5b_projects_show", Some(rows.clone())).await;
+    replay("cli_v5b_projects_show_unknown", Some(rows)).await;
+}
+
+#[tokio::test]
+async fn show_prefers_an_id_over_a_project_named_like_it() {
+    let rows = json!([
+        row("c5b00000-0000-4000-8000-000000000002", PROJECT, None),
+        row(PROJECT, "synthetic-project", Some(ROOT)),
+    ]);
+    let output = run_words(&["show", PROJECT], rows).await;
+    assert_eq!(output.exit, 0);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "Project: synthetic-project\n  ID: {PROJECT}\n  Checkout: {ROOT}\n  \
+             Created: {CREATED}\n  Updated: {CREATED}\n"
+        )
+    );
+}
+
+#[tokio::test]
+async fn json_output_keeps_only_the_recorded_cli_keys() {
+    let rows = json!([row(PROJECT, "synthetic-project", Some(ROOT))]);
+    let expected = json!({
+        "id": PROJECT, "name": "synthetic-project",
+        "created_at": CREATED, "updated_at": CREATED,
+        "checkout": {"machine_id": "synthetic-machine", "root_path": ROOT}
+    });
+    let list = run_words(&["list", "--json"], rows.clone()).await;
+    assert_eq!(list.exit, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&list.stdout).expect("list JSON"),
+        json!([expected])
+    );
+    let show = run_words(&["show", "synthetic-project", "--json"], rows).await;
+    assert_eq!(show.exit, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&show.stdout).expect("show JSON"),
+        expected
+    );
+}
+
+/// The write a verb must send for `PROJECT` after its read, and the daemon's answer.
+struct Write {
+    method: &'static str,
+    body: Option<Value>,
+    status: u16,
+    reply: Value,
+}
+
+/// Run a write verb against two projects: `name` under `PROJECT`, and `cli-v5b-other`.
+async fn run_write(arguments: &[String], name: &str, write: Option<Write>) -> OperatorOutput {
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue(
+        "GET",
+        "/api/projects",
+        200,
+        json!([
+            row(
+                "c5b00000-0000-4000-8000-000000000002",
+                "cli-v5b-other",
+                None
+            ),
+            row(PROJECT, name, None),
+        ]),
+    );
+    let target = format!("/api/projects/{PROJECT}");
+    if let Some(write) = &write {
+        daemon.enqueue(write.method, &target, write.status, write.reply.clone());
+    }
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let output = projects::run(arguments, &client).await;
+    let requests = daemon.requests();
+    assert_eq!(
+        requests.len(),
+        1 + usize::from(write.is_some()),
+        "requests sent"
+    );
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, "/api/projects");
+    if let Some(write) = write {
+        assert_eq!(requests[1].method, write.method);
+        assert_eq!(requests[1].target, target);
+        assert_eq!(
+            requests[1].authorization.as_deref(),
+            Some("Bearer operator")
+        );
+        assert_eq!(requests[1].body, write.body);
+    }
+    output
+}
+
+async fn replay_write(case_name: &str, name: &str, write: Option<Write>) {
+    let golden = CliGolden::load(case_name).expect("recorded projects case");
+    let output = run_write(&golden.invocation.argv[1..], name, write).await;
+    golden.assert_output(output.exit, &output.stdout, &output.stderr);
+}
+
+fn words(arguments: &[&str]) -> Vec<String> {
+    arguments.iter().map(ToString::to_string).collect()
+}
+
+fn deletion(status: u16, reply: Value) -> Option<Write> {
+    Some(Write {
+        method: "DELETE",
+        body: None,
+        status,
+        reply,
+    })
+}
+
+#[tokio::test]
+async fn rename_matches_recorded_cli() {
+    let write = Write {
+        method: "PATCH",
+        body: Some(json!({"name": "cli-v5b-renamed"})),
+        status: 200,
+        reply: row(PROJECT, "cli-v5b-renamed", None),
+    };
+    replay_write("cli_v5b_projects_rename", "cli-v5b-rename", Some(write)).await;
+}
+
+#[tokio::test]
+async fn delete_matches_recorded_cli() {
+    let reply = json!({"status": "deleted", "id": PROJECT});
+    replay_write(
+        "cli_v5b_projects_delete",
+        "cli-v5b-delete",
+        deletion(200, reply.clone()),
+    )
+    .await;
+    let joined = words(&["delete", PROJECT, "--confirm=synthetic-project"]);
+    let output = run_write(&joined, "synthetic-project", deletion(200, reply)).await;
+    assert_eq!(output.exit, 0);
+    assert_eq!(output.stdout, "Deleted project: synthetic-project\n");
+}
+
+#[tokio::test]
+async fn refused_writes_match_recorded_cli_without_a_write() {
+    for case_name in [
+        "cli_v5b_projects_rename_taken_name",
+        "cli_v5b_projects_delete_confirmation_mismatch",
+    ] {
+        replay_write(case_name, "cli-v5b-project", None).await;
+    }
+}
+
+#[tokio::test]
+async fn protected_reserved_and_unknown_projects_send_no_write() {
+    for (arguments, name, stderr) in [
+        (
+            &["rename", "gobby", "synthetic-project"][..],
+            "gobby",
+            "Cannot rename protected project: gobby\n",
+        ),
+        (
+            &["rename", "synthetic-project", "_global"],
+            "synthetic-project",
+            "Cannot use reserved name: _global\n",
+        ),
+        (
+            &["delete", "_personal", "--confirm", "_personal"],
+            "_personal",
+            "Cannot delete protected project: _personal\n",
+        ),
+        (
+            &["delete", "absent", "--confirm", "absent"],
+            "synthetic-project",
+            "Project not found: absent\n",
+        ),
+    ] {
+        let output = run_write(&words(arguments), name, None).await;
+        assert_eq!(output.exit, 1, "{arguments:?}");
+        assert_eq!(output.stdout, "", "{arguments:?}");
+        assert_eq!(output.stderr, stderr, "{arguments:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_delete_reports_the_daemon_and_no_success() {
+    let refusal = json!({"detail": "synthetic refusal"});
+    let arguments = words(&["delete", PROJECT, "--confirm", "synthetic-project"]);
+    let output = run_write(&arguments, "synthetic-project", deletion(403, refusal)).await;
+    assert_eq!(output.exit, 1);
+    assert_eq!(output.stdout, "");
+    assert!(output.stderr.contains("synthetic refusal"));
+}
+
+#[tokio::test]
+async fn write_usage_errors_match_python_without_a_request() {
+    const RENAME: &str = "Usage: gobby projects rename [OPTIONS] PROJECT_REF NEW_NAME\n\
+                          Try 'gobby projects rename --help' for help.\n\n";
+    const DELETE: &str = "Usage: gobby projects delete [OPTIONS] PROJECT_REF\n\
+                          Try 'gobby projects delete --help' for help.\n\n";
+    for (arguments, usage, message) in [
+        (&["rename"][..], RENAME, "Missing argument 'PROJECT_REF'."),
+        (&["rename", "a"], RENAME, "Missing argument 'NEW_NAME'."),
+        (
+            &["rename", "a", "b", "c"],
+            RENAME,
+            "Got unexpected extra argument (c)",
+        ),
+        (&["delete"], DELETE, "Missing argument 'PROJECT_REF'."),
+        (&["delete", "a"], DELETE, "Missing option '--confirm'."),
+        (
+            &["delete", "a", "--confirm"],
+            "",
+            "Option '--confirm' requires an argument.",
+        ),
+        (
+            &["list", "--json=1"],
+            "",
+            "Option '--json' does not take a value.",
+        ),
+    ] {
+        let output = run(&words(arguments), None).await;
+        assert_eq!(output.exit, 2, "{arguments:?}");
+        assert_eq!(output.stdout, "", "{arguments:?}");
+        assert_eq!(
+            output.stderr,
+            format!("{usage}Error: {message}\n"),
+            "{arguments:?}"
+        );
+    }
+}

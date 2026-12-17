@@ -13,7 +13,7 @@
 //! A checkout on this machine is removed through [`MachineEffects::local_workspace_remove`],
 //! because the per-tree removal lock it shares with node-local removal lives in gdaemon.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gobby_core::route_family::BoxFut;
 use uuid::Uuid;
@@ -396,6 +396,30 @@ pub trait MachineEffects: Send + Sync {
     fn prepare_retained_worktree_removal(&self) -> BoxFut<'_, Option<PreparedLocalRemoval>> {
         Box::pin(async { None })
     }
+}
+
+/// The machine effects a worktree create runs after its row is recorded, which this crate
+/// does not perform itself. The create handlers find it through
+/// `ctx.extension::<Arc<dyn CreateEffects>>()`; with none installed, a create answers
+/// unavailable before any effect, the origin fetch included. Either error makes the create
+/// roll back: the worktree is removed, and its branch is deleted only when this call
+/// created it and its tip is still the fork commit.
+pub trait CreateEffects: Send + Sync {
+    /// Writes the isolation marker for `checkout`, forked from `source_root` at
+    /// `base_commit`. The source's metadata must name `project`, the admitted project. An
+    /// error answers "Failed to write isolation marker: {error}" with
+    /// `isolation_marker_failed`.
+    fn isolation_marker(
+        &self,
+        project: Uuid,
+        source_root: &Path,
+        checkout: &Path,
+        base_commit: &str,
+    ) -> BoxFut<'_, Result<(), String>>;
+
+    /// Pins the code index for `checkout`; the MCP create only. An error answers
+    /// "Failed to pin code index: {error}" with `code_index_pin_failed`.
+    fn pin(&self, checkout: &Path) -> BoxFut<'_, Result<(), String>>;
 }
 
 /// A local removal whose configuration has already been resolved.

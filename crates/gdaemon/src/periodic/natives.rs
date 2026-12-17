@@ -358,6 +358,63 @@ const fn expiry(construct: Construct, step: &'static str) -> NativeEntry {
         .cohort(sessions_jobs::EXPIRY_COHORT)
 }
 
+const COMPACT_WORKFLOW_PRUNE: &str = "compact-workflow-prune";
+const PIPELINES_CUT: &str = "CP-WAVE4-CUT";
+
+fn pipelines_cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
+    id == PIPELINES_CUT
+}
+
+fn compact_workflow_prune(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    let fence = context
+        .fence
+        .ok_or_else(|| io::Error::other("Compact workflow prune requires a lease fence"))?;
+    let pool = context
+        .family
+        .and_then(|family| family.serve_pool())
+        .ok_or_else(|| io::Error::other("Compact workflow prune requires the shared serve pool"))?;
+    let capture = pool.capture_fence_for(fence).ok_or_else(|| {
+        io::Error::other("Compact workflow prune pool does not match the lease fence")
+    })?;
+    Ok(Arc::new(CompactWorkflowPrune { pool, capture }))
+}
+
+struct CompactWorkflowPrune {
+    pool: Arc<Pool>,
+    capture: FenceCapture,
+}
+
+impl NativeStep for CompactWorkflowPrune {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        let pool = Arc::clone(&self.pool);
+        let capture = self.capture.clone();
+        Box::pin(async move {
+            let result = capture
+                .scope(
+                    gobby_pipelines::maintenance::prune_stale_compact_workflow_instances(
+                        &pool, None,
+                    ),
+                )
+                .await;
+            let error = match result {
+                Ok(count) => {
+                    if count > 0 {
+                        tracing::info!(count, "pruned stale compact workflow instances");
+                    }
+                    None
+                }
+                Err(error) => Some(format!("compact workflow instance prune failed: {error}")),
+            };
+            NativeOutcome {
+                ok: error.is_none(),
+                error,
+                next_delay: None,
+                count: None,
+            }
+        })
+    }
+}
+
 /// Every native step, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
@@ -387,6 +444,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     .cut(SESSIONS_CUT, sessions_cut_active),
     expiry(sessions_jobs::idle_inactive, "idle-inactive-sessions"),
     expiry(sessions_jobs::orphaned_handoffs, "expire-orphaned-handoffs"),
+    NativeEntry::existing(
+        "session-expire",
+        COMPACT_WORKFLOW_PRUNE,
+        Some("pipelines"),
+        true,
+        compact_workflow_prune,
+    )
+    .cut(PIPELINES_CUT, pipelines_cut_active),
     expiry(sessions_jobs::stale_sessions, "expire-stale-sessions"),
     expiry(sessions_jobs::empty_sessions, "expire-empty-sessions"),
     expiry(sessions_jobs::prune_empty, "prune-empty-sessions"),
@@ -425,6 +490,56 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     .cadence(chat_attachment_cadence)
     .cut(CHAT_ATTACHMENT_CUT, chat_attachment_cut_active),
 ];
+
+#[cfg(test)]
+mod compact_workflow_prune_tests {
+    use std::path::Path;
+
+    use super::{COMPACT_WORKFLOW_PRUNE, NATIVE_STEPS, NativeContext};
+    use crate::periodic::registry::SegmentSpec;
+    use crate::periodic::steps::groups;
+
+    #[test]
+    fn compact_prune_overlays_the_worker_slot_only_with_an_admitted_lease() {
+        let registrations: Vec<_> = NATIVE_STEPS
+            .iter()
+            .filter(|entry| entry.step == COMPACT_WORKFLOW_PRUNE)
+            .collect();
+        let [entry] = registrations.as_slice() else {
+            panic!("expected one compact workflow prune registration");
+        };
+        assert_eq!(entry.group, "session-expire");
+        assert_eq!(entry.family, Some("pipelines"));
+        assert!(entry.hub_only);
+        assert!(entry.spec.is_none());
+        assert_eq!(entry.cut.as_ref().unwrap().id, "CP-WAVE4-CUT");
+
+        let group = groups()
+            .into_iter()
+            .find(|row| row.group == entry.group)
+            .unwrap();
+        let Some(SegmentSpec::Python { steps }) = group.segments.first() else {
+            panic!("expected the incumbent Python expiry segment");
+        };
+        assert!(steps.windows(3).any(|steps| {
+            steps
+                == [
+                    "expire-orphaned-handoffs",
+                    COMPACT_WORKFLOW_PRUNE,
+                    "expired-session-state",
+                ]
+        }));
+
+        let context = NativeContext {
+            database_url: "",
+            home: Path::new("/unused"),
+            fence: None,
+            family: None,
+            clock: None,
+        };
+        assert!((entry.construct)(&context).is_err());
+    }
+}
 
 #[cfg(test)]
 mod chat_attachment_cleanup_tests {

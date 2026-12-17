@@ -5,16 +5,35 @@
 //! - `fail_launches`, when present, holds N: a start whose launch count is at most N exits 1
 //!   before serving, so a connect fails;
 //! - `calls` gains the tool name on every `tools/call`, at receipt;
-//! - `cancelled` gains a line when a `sleep` call receives `notifications/cancelled`.
+//! - `cancelled` gains a line when a `sleep` call receives `notifications/cancelled`;
+//! - `pids` gains the server's pid and its grandchild's when `spawn_grandchild` runs.
 //!
-//! Tools: `echo`, `whoami` (pid, ppid and `GOBBY_HOME`), `getenv`, `sleep` and
-//! `invisible_error`. Resource: `fixture://hello`.
+//! Tools: `echo`, `whoami` (pid, ppid and `GOBBY_HOME`), `getenv`, `sleep`, `invisible_error`,
+//! `spawn_grandchild` (starts a lingering process in the server's group) and `stderr` (writes its
+//! `text` argument to stderr). Resource: `fixture://hello`.
+//!
+//! Two other command lines serve the supervision tests. `--linger [<dir>]` is the grandchild: it
+//! lives until it is signalled, `<dir>` is removed or [`LINGER_CAP`] passes, so a test that fails
+//! leaves no process behind without signalling one it cannot prove it owns. `--own-pool <dir> <mode> [<text>]` is the owner harness: it holds a
+//! [`Pool`] with the default policy, connects to this binary as a server recording into `<dir>`,
+//! calls `spawn_grandchild`, then acts by `<mode>` and appends the mode to `<dir>/ready`:
+//! - `hold` holds the pool until the harness is killed;
+//! - `disconnect` disconnects the server, then holds;
+//! - `idle` holds a pool whose idle timeout closes the connection;
+//! - `stderr` calls `stderr` with `<text>`, shuts the pool down and exits.
+//!
+//! The watchdog dispatch runs first, so this binary can host the private child watchdog.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
+
+use gobby_daemon::mcp_client::{
+    McpOp, McpReply, McpRequest, Pool, PoolConfig, ServerSpec, Transport,
+};
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
@@ -31,7 +50,41 @@ use serde_json::{Map, Value, json};
 /// The JSON-RPC code `invisible_error` answers with.
 const INVISIBLE_RPC_CODE: i32 = -32010;
 
+/// How long the `idle` owner's connection stays open with no request.
+const OWNER_IDLE_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// The longest a `--linger` grandchild lives.
+const LINGER_CAP: Duration = Duration::from_secs(120);
+
 fn main() -> ExitCode {
+    if let Some(code) = gobby_core::child::dispatch_watchdog() {
+        std::process::exit(code);
+    }
+    let mut args = std::env::args_os().skip(1);
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--linger") => linger(args.next().map(PathBuf::from).as_deref()),
+        Some("--own-pool") => {
+            let dir = args.next().map(PathBuf::from);
+            let mode = args.next().and_then(|mode| mode.into_string().ok());
+            let text = args.next().and_then(|text| text.into_string().ok());
+            match (dir, mode) {
+                (Some(dir), Some(mode)) => own_pool(&dir, &mode, text.unwrap_or_default()),
+                _ => ExitCode::FAILURE,
+            }
+        }
+        _ => serve(),
+    }
+}
+
+fn linger(dir: Option<&Path>) -> ExitCode {
+    let started = std::time::Instant::now();
+    while started.elapsed() < LINGER_CAP && dir.is_none_or(Path::exists) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    ExitCode::SUCCESS
+}
+
+fn serve() -> ExitCode {
     let dir = std::env::var_os("GDAEMON_MCP_FIXTURE_DIR").map(PathBuf::from);
     if let Some(dir) = &dir {
         let launches = append_line(dir, "launches", "launch");
@@ -63,6 +116,99 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The owner harness: see the module docs. It exits 1 when the server cannot be reached.
+fn own_pool(dir: &Path, mode: &str, text: String) -> ExitCode {
+    let Ok(exe) = std::env::current_exe() else {
+        return ExitCode::FAILURE;
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    else {
+        return ExitCode::FAILURE;
+    };
+    let server = ServerSpec {
+        id: "owned".to_owned(),
+        transport: Transport::Stdio,
+        command: Some(exe.display().to_string()),
+        args: Vec::new(),
+        env: BTreeMap::from([(
+            "GDAEMON_MCP_FIXTURE_DIR".to_owned(),
+            dir.display().to_string(),
+        )]),
+        runtime_hook: None,
+        url: None,
+        headers: BTreeMap::new(),
+        connect_timeout_ms: 60_000,
+    };
+    let config = if mode == "idle" {
+        PoolConfig {
+            idle_timeout: OWNER_IDLE_TIMEOUT,
+            ..PoolConfig::default()
+        }
+    } else {
+        PoolConfig::default()
+    };
+    runtime.block_on(async {
+        let pool = Pool::new(config);
+        if !call(&pool, &server, "spawn_grandchild", Map::new()).await {
+            return ExitCode::FAILURE;
+        }
+        match mode {
+            "hold" | "idle" => {}
+            "disconnect" => pool.disconnect(None).await,
+            "stderr" => {
+                let arguments = Map::from_iter([("text".to_owned(), Value::String(text))]);
+                let written = call(&pool, &server, "stderr", arguments).await;
+                pool.shutdown().await;
+                if !written {
+                    return ExitCode::FAILURE;
+                }
+                append_line(dir, "ready", mode);
+                return ExitCode::SUCCESS;
+            }
+            _ => return ExitCode::FAILURE,
+        }
+        append_line(dir, "ready", mode);
+        std::future::pending::<ExitCode>().await
+    })
+}
+
+/// Calls `tool` on `server` and answers whether it succeeded.
+async fn call(pool: &Pool, server: &ServerSpec, tool: &str, arguments: Map<String, Value>) -> bool {
+    let request = McpRequest {
+        call_id: format!("owner-{tool}"),
+        op: McpOp::CallTool,
+        server: server.clone(),
+        tool: Some(tool.to_owned()),
+        arguments: Some(arguments),
+        uri: None,
+        timeout_ms: 60_000,
+    };
+    matches!(pool.request(request).await, McpReply::Ok { .. })
+}
+
+/// Starts a lingering copy of this binary in the server's process group, with no stdio and tied
+/// to the record directory, and records both pids. A thread of the server reaps it if it exits while the server lives.
+fn spawn_grandchild(dir: Option<&Path>) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut command = Command::new(exe);
+    command.arg("--linger").args(dir);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    if let Some(dir) = dir {
+        append_line(dir, "pids", &std::process::id().to_string());
+        append_line(dir, "pids", &child.id().to_string());
+    }
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// Appends `line` to `dir/name` and answers the file's line count after the append.
@@ -138,6 +284,8 @@ impl ServerHandler for Fixture {
                 tool("getenv", "Answers the value of the variable named by `name`."),
                 tool("sleep", "Waits `ms` milliseconds, recording a cancel it receives."),
                 tool("invisible_error", "Answers a JSON-RPC error carrying invisible Unicode."),
+                tool("spawn_grandchild", "Starts a lingering process in the server's group."),
+                tool("stderr", "Writes its `text` argument to stderr."),
             ]
         });
         serde_json::from_value(tools)
@@ -202,6 +350,13 @@ impl ServerHandler for Fixture {
                         Err(ErrorData::internal_error("cancelled", None))
                     }
                 }
+            }
+            "spawn_grandchild" => spawn_grandchild(self.dir.as_deref())
+                .map(|()| text_result("spawned"))
+                .map_err(|error| ErrorData::internal_error(error, None)),
+            "stderr" => {
+                eprintln!("{}", string_argument(&arguments, "text"));
+                Ok(text_result("written"))
             }
             "invisible_error" => Err(ErrorData::new(
                 ErrorCode(INVISIBLE_RPC_CODE),
