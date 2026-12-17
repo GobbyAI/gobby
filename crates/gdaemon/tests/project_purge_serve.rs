@@ -38,14 +38,21 @@ fn seed_purge(context: &SeedContext<'_>) -> Result<String, String> {
             &[&PROJECT, &SIBLING],
         )
         .map_err(|error| format!("seed the purge and sibling projects: {error}"))?;
-    // Pin the Python fallback's documented code-index-disabled class (record.md, PROJ-2
-    // purge debt): without a maintenance launch its purge answers 500 after the soft delete.
-    database
-        .execute(
-            "INSERT INTO config_store (key, value) VALUES ('code_index.enabled', 'false')",
+    // The shared seed disables code indexing (tests/e2e/conftest.py `_seed_e2e_runtime_state`),
+    // which pins the Python fallback's documented class (record.md, PROJ-2 purge debt): without a
+    // maintenance launch its purge answers 500 after the soft delete. Refuse to run without it.
+    let code_index = database
+        .query_opt(
+            "SELECT value FROM config_store WHERE key = 'code_index.enabled'",
             &[],
         )
-        .map_err(|error| format!("disable code indexing in the isolated run: {error}"))?;
+        .map_err(|error| format!("read the isolated code-index setting: {error:?}"))?
+        .map(|row| row.get::<_, String>(0));
+    if code_index.as_deref() != Some("false") {
+        return Err(format!(
+            "the isolated run must disable code indexing, found {code_index:?}"
+        ));
+    }
     let status = Command::new(context.python)
         .arg("-c")
         .arg(NATIVE_PROJECTS)
