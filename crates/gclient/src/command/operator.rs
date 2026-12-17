@@ -84,6 +84,8 @@ pub struct OperatorClient {
 pub struct OperatorReply {
     pub status: StatusCode,
     pub body: Option<Value>,
+    /// The body as sent. Escape it before printing.
+    pub text: String,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -193,7 +195,8 @@ impl OperatorClient {
             .await
             .map_err(|_| CommandError::connection("could not read daemon response"))?;
         let body = serde_json::from_slice(&bytes).ok();
-        Ok(OperatorReply { status, body })
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(OperatorReply { status, body, text })
     }
 
     /// Resolve an explicit UUID or name, or the project marker above the working directory.

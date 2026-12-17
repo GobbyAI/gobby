@@ -84,6 +84,7 @@ pub(super) fn take(root_path: PathBuf) -> io::Result<Checkout> {
         snapshot,
         current_branch,
         holds_gitlink,
+        oid_hex_len: hex,
     })
 }
 

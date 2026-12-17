@@ -209,7 +209,7 @@ async fn list_text_applies_filters_and_shows_only_blocked_attention() {
         "GET",
         ATTENTION_PATH,
         200,
-        json!({"entries": [
+        json!({"blocked_reasons_by_session": {(SESSION): ["Approval"]}, "entries": [
             {"session_id": SESSION, "attention": {"state": "blocked", "reason": "Approval"}},
             {"session_id": other_id, "attention": null, "provider_error": {
                 "error_type": "provider_error", "message": "Provider failed",
@@ -254,6 +254,46 @@ async fn list_text_applies_filters_and_shows_only_blocked_attention() {
 }
 
 #[tokio::test]
+async fn list_text_shows_all_snapshot_reasons_even_without_roster_entries() {
+    let daemon = MockDaemon::start("operator").await;
+    let mut other = session();
+    let other_id = "a3120000-0000-4000-8000-000000000002";
+    other["id"] = json!(other_id);
+    other["ref"] = json!("E2E Test Project#32");
+    daemon.enqueue(
+        "GET",
+        LIST_PATH,
+        200,
+        json!({"sessions": [session(), other], "count": 2}),
+    );
+    daemon.enqueue(
+        "GET",
+        ATTENTION_PATH,
+        200,
+        json!({
+            "entries": [
+                {"session_id": SESSION, "attention": {"state": "blocked", "reason": "Review"}},
+            ],
+            "blocked_reasons_by_session": {
+                (SESSION): ["Approval", "Review"],
+                (other_id): ["Attention required"],
+            },
+        }),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = sessions::run(&["list".into()], cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "Found 2 sessions:\n\n✓ E2E Test Project#31 a3110000  {:<12} {:<28} \n✓ E2E Test Project#32 a3120000  {:<12} {:<28} \n",
+            "codex", "!2 Approval; Review", "codex", "! Attention required"
+        ),
+    );
+}
+
+#[tokio::test]
 async fn show_delegates_short_reference_and_renders_text() {
     let daemon = MockDaemon::start("operator").await;
     let mut row = session();
@@ -295,7 +335,7 @@ async fn list_escapes_terminal_references_and_attention_reasons() {
         "GET",
         ATTENTION_PATH,
         200,
-        json!({"entries": [
+        json!({"blocked_reasons_by_session": {(SESSION): ["Review\rrequired"]}, "entries": [
             {"session_id": SESSION, "attention": {"state": "blocked", "reason": "Review\rrequired"}}
         ]}),
     );

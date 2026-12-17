@@ -1,4 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+#[cfg(unix)]
+use std::path::Path;
+
+#[cfg(unix)]
+use gobby_core::git_checkout::Checkout;
 
 use crate::document::PlanSectionDetails;
 
@@ -92,4 +97,36 @@ pub fn classify_section_completion<'a>(
         }
     }
     Ok(result)
+}
+
+/// Check whether one supplied full task commit ID is an ancestor of both checkout HEADs.
+#[cfg(unix)]
+pub async fn has_landed_task_commit(
+    shared_checkout: &Path,
+    validated_checkout: &Path,
+    commit_ids: &[&str],
+) -> bool {
+    if commit_ids.is_empty() {
+        return false;
+    }
+    let Ok(shared) = Checkout::open(shared_checkout).await else {
+        return false;
+    };
+    let Ok(validated) = Checkout::open(validated_checkout).await else {
+        return false;
+    };
+
+    for &oid in commit_ids {
+        match shared.is_exact_commit_ancestor_of_head(oid).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => return false,
+        }
+        match validated.is_exact_commit_ancestor_of_head(oid).await {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }

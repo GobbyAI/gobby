@@ -59,7 +59,7 @@
     {
       "row": "HTTP GET /api/projects",
       "status": "done",
-      "evidence": "red 9f6d5c9483e7395b4690efeed2f4ff191b68f9f5 green 1313ab0a0851d980e350aa35c292c6ed583655a1 test cargo nextest run -p gobby-projects --test suite -E 'test(project_reads::list_matches_python)'. 3755 matched the recorded Compare cases."
+      "evidence": "red 9f6d5c9483e7395b4690efeed2f4ff191b68f9f5 green 1313ab0a0851d980e350aa35c292c6ed583655a1 test cargo nextest run -p gobby-projects --test suite -E 'test(project_reads::list_matches_python)'. 3755 matched the recorded Compare cases. Native addition (55f71724): include_deleted=true also lists deleted projects, for the gclient projects purge and rebind verbs; any other value, or none, lists live projects only. _orphaned, _migrated and _global stay hidden either way."
     },
     {
       "row": "HTTP GET /api/projects/{project_id}",
@@ -99,12 +99,12 @@
     {
       "row": "HTTP POST /api/projects/{project_id}/checkouts/{machine_id}/rebind",
       "status": "done",
-      "evidence": "red 1fc5043590b8b285cb1b6eb29ac8d612e30090fd green ad41ca8eb9f28a4077800b21553561a9c76d086c test cargo nextest run -p gobby-projects --test suite -E 'test(project_checkouts::rebind_preserves_guards_and_resets_index)'. 3755 verified persisted project, machine and root after one proxied write. Isolated proof covers index reset and events. 3871 matched original refusals."
+      "evidence": "red 1fc5043590b8b285cb1b6eb29ac8d612e30090fd green ad41ca8eb9f28a4077800b21553561a9c76d086c test cargo nextest run -p gobby-projects --test suite -E 'test(project_checkouts::rebind_preserves_guards_and_resets_index)'. 3755 verified persisted project, machine and root after one proxied write. Isolated proof covers index reset and events. 3871 matched original refusals. D17 difference: the gclient projects rebind verb prints the daemon's refusal messages, and prints `Local machine ID is unavailable` when this machine has no ID."
     },
     {
       "row": "HTTP POST /api/projects/{project_id}/purge",
       "status": "done",
-      "evidence": "red 4e0f37e15c79382a6c47423cf1b7bb06377701e9 green c79c559fbe76f3673fe3bc0a9fd005d3e3e8ec25 test cargo nextest run -p gobby-daemon --test suite -E 'test(project_purge_serve::)'. 4031/4032 prove the eligible hub-only correction: production 200 with durable cleanup, 401/403/404 and external-data refusal before soft-delete. Historical corpus 500 records Python code-index authority debt. Landed merge 0c79f30dca3708afb95fa5003ad249f1e91c40aa carries evidence forward. Activation gates remain."
+      "evidence": "red 4e0f37e15c79382a6c47423cf1b7bb06377701e9 green c79c559fbe76f3673fe3bc0a9fd005d3e3e8ec25 test cargo nextest run -p gobby-daemon --test suite -E 'test(project_purge_serve::)'. 4031/4032 prove the eligible hub-only correction: production 200 with durable cleanup, 401/403/404 and external-data refusal before soft-delete. Historical corpus 500 records Python code-index authority debt. Landed merge 0c79f30dca3708afb95fa5003ad249f1e91c40aa carries evidence forward. Activation gates remain. D17 differences in the gclient projects purge verb: it refuses a name that several projects have held and asks for a UUID (f0fc9e5f), where Python picks one of them; and after `Purge failed: ` it prints the daemon's message, where Python prints the detail dictionary."
     },
     {
       "row": "HTTP PUT /api/files/user-md",

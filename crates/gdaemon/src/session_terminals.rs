@@ -13,6 +13,7 @@
 //! or the terminal, settles the fenced row
 //! `exited`; any other outcome leaves the fence for the host health reconciliation.
 //! Each state expiry commits is announced to subscribed clients as a `terminal_event`.
+//! A pane label a rebind clears is announced as the workspace event `pane.renamed`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,9 +27,11 @@ use gobby_core::route_family::BoxFut;
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::ports::{TerminalBinding, recorded_cli_runs, terminate_untracked};
 use gobby_sessions::terminal_kill::ExpiryTerminal;
+use gobby_terminals::WorkspaceRead;
 use gobby_terminals::control::{ControlClient, ControlError, Inventory};
 use gobby_terminals::host::{HostOptions, open_control};
-use gobby_terminals::repository::{self, RepositoryError, State, Terminal, session_binding};
+use gobby_terminals::repository::session_binding::{self, BindOutcome};
+use gobby_terminals::repository::{self, RepositoryError, State, Terminal};
 use gobby_terminals::ws::TerminalHandle;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -319,6 +322,7 @@ pub struct SessionTerminals {
     pool: Arc<Pool>,
     host: Option<Arc<dyn ExpiryHost>>,
     events: Option<(Arc<TerminalHandle>, Arc<dyn FramePublisher>)>,
+    workspaces: Option<Arc<WorkspaceRead>>,
 }
 
 impl SessionTerminals {
@@ -328,6 +332,7 @@ impl SessionTerminals {
             pool,
             host: None,
             events: None,
+            workspaces: None,
         }
     }
 
@@ -365,6 +370,21 @@ impl SessionTerminals {
     ) -> Self {
         self.events = Some((handle, publisher));
         self
+    }
+
+    /// Announce the pane labels a rebind clears through `workspaces`.
+    pub fn announcing_labels(mut self, workspaces: Arc<WorkspaceRead>) -> Self {
+        self.workspaces = Some(workspaces);
+        self
+    }
+
+    /// Broadcast the current row of `pane`, whose label a committed rebind cleared. It runs
+    /// detached, as Python's does: registration awaits the bind, and a workspace sweep can
+    /// hold the fence this waits for.
+    pub(crate) fn announce_label(&self, pane: Uuid) {
+        if let Some(workspaces) = self.workspaces.clone() {
+            tokio::spawn(async move { workspaces.publish_pane_label(pane).await });
+        }
     }
 
     /// Broadcast the `terminal_event` of a terminal whose row committed `state`. Without a
@@ -457,15 +477,19 @@ impl TerminalBinding for SessionTerminals {
                 return;
             }
             let previous = holder.map(|holder| holder.session_id);
-            // A cleared pane label goes unannounced: no native publisher of Python's
-            // `pane.renamed` broadcast exists yet, and activation waits on one.
-            let _outcome = self
+            let outcome = self
                 .pool
                 .transaction(None, async |tx| -> Result<_, RepositoryError> {
                     session_binding::bind_session(tx, terminal, session_id, project_id, previous)
                         .await
                 })
                 .await;
+            if let Ok(BindOutcome::Bound {
+                cleared_pane: Some(pane),
+            }) = outcome
+            {
+                self.announce_label(pane);
+            }
         })
     }
 }

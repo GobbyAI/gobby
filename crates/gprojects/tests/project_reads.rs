@@ -162,6 +162,38 @@ async fn list_matches_python() {
 }
 
 #[tokio::test]
+async fn list_includes_deleted_projects_only_on_request() {
+    let Some((_db, inventory)) = fixture().await else {
+        return;
+    };
+    let requested = format!("{PROJECTS}?include_deleted=true");
+    let (status, mut body) = inventory.get(&requested, Caller::BreakGlass).await;
+    assert_eq!(status, StatusCode::OK);
+    let deleted_at = body[0]
+        .as_object_mut()
+        .expect("deleted project row")
+        .remove("deleted_at");
+    assert!(
+        deleted_at.is_some_and(|stamp| stamp.is_string()),
+        "the first row is deleted"
+    );
+    let mut expected = vec![project(DELETED, "Archived", Value::Null)];
+    expected.extend(inventory.all(STAMP).as_array().unwrap().iter().cloned());
+    assert_eq!(body, Value::Array(expected));
+
+    let declined = format!("{PROJECTS}?include_deleted=false");
+    assert_eq!(
+        inventory.get(&declined, Caller::BreakGlass).await,
+        (StatusCode::OK, inventory.all(STAMP))
+    );
+    assert_eq!(
+        inventory.get(&requested, confined_caller()).await,
+        (StatusCode::OK, json!([inventory.local_project(STAMP)])),
+        "a confined caller still sees only its own project"
+    );
+}
+
+#[tokio::test]
 async fn detail_matches_python() {
     let Some((_db, inventory)) = fixture().await else {
         return;
