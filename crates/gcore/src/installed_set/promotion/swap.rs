@@ -51,6 +51,7 @@ pub enum SwapFailure {
         cause: io::Error,
         earlier_swap: Option<(&'static str, io::Error)>,
     },
+    Finalization(io::Error),
 }
 
 impl fmt::Display for SwapFailure {
@@ -58,6 +59,7 @@ impl fmt::Display for SwapFailure {
         match self {
             Self::Preparation(cause) => write!(formatter, "cannot prepare binary swap: {cause}"),
             Self::Swap { member, cause } => write!(formatter, "{member} swap failed: {cause}"),
+            Self::Finalization(cause) => write!(formatter, "workspace stamps unsettled: {cause}"),
             Self::Settlement {
                 unsettled,
                 cause,
@@ -84,6 +86,7 @@ impl std::error::Error for SwapFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Preparation(cause)
+            | Self::Finalization(cause)
             | Self::Swap { cause, .. }
             | Self::Settlement { cause, .. } => Some(cause),
         }

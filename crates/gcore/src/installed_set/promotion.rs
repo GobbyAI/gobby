@@ -3,6 +3,7 @@
 pub mod generations;
 pub mod release;
 pub mod stage;
+pub mod stamps;
 pub mod swap;
 
 use std::collections::BTreeMap;
