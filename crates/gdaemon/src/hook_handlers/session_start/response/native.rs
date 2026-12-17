@@ -299,8 +299,24 @@ impl NativeSessionStartResponse<'_> {
 
     /// Repair the stored claim cache from the tasks the settled row owns in its own project.
     /// A cache that already matches is not written.
+    ///
+    /// The repair gets half the time left before the delivery's deadline: PostgreSQL ends its
+    /// lock and statement waits at that cutoff. The outer bound, halfway from the cutoff to the
+    /// deadline, covers the pool checkout and a run of slow statements. If it fires inside the
+    /// transaction, the blocked statement still ends on the server within one statement bound,
+    /// and its connection is clean after that. With no time left the repair is skipped.
     async fn reconcile_claims(&self, row: &StartRow) -> Result<(), HandlerError> {
+        let now = Instant::now();
+        let left = self.deadline.saturating_duration_since(now);
+        if left.is_zero() {
+            return Err(unavailable(
+                "skip SessionStart claim repair",
+                &"deadline spent",
+            ));
+        }
         let claims = ClaimMerge {
+            keep_matching: true,
+            deadline: Some(now + left / 2),
             reconcile: true,
             tdd_skill: self.tdd_skill.map(str::to_owned),
             binding: Some(SessionBinding {
@@ -312,10 +328,15 @@ impl NativeSessionStartResponse<'_> {
             }),
             ..ClaimMerge::default()
         };
-        HubDriverStore::new(self.pool)
-            .merge(row.id, &Map::new(), &claims)
-            .await
-            .map_err(|error| unavailable("reconcile SessionStart claims", &error))
+        let store = HubDriverStore::new(self.pool);
+        let changes = Map::new();
+        let repair = store.merge(row.id, &changes, &claims);
+        match tokio::time::timeout_at((now + left * 3 / 4).into(), repair).await {
+            Ok(merged) => {
+                merged.map_err(|error| unavailable("reconcile SessionStart claims", &error))
+            }
+            Err(elapsed) => Err(unavailable("reconcile SessionStart claims", &elapsed)),
+        }
     }
 }
 

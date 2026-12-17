@@ -242,6 +242,8 @@ pub struct ClaimMerge {
     pub binding: Option<SessionBinding>,
     /// Write nothing when the stored claims already match and there are no changes.
     pub keep_matching: bool,
+    /// The cutoff of a bounded merge: PostgreSQL ends its waits there and no attempt starts later.
+    pub deadline: Option<Instant>,
 }
 
 /// One persisted rule block. The telemetry record carries only the verdict metadata.
@@ -626,6 +628,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                 inherited_active_task_id: None,
                 binding: session_binding,
                 keep_matching: false,
+                deadline: None,
             };
             self.store
                 .merge(id, &outcome.eager_changes, &claims)

@@ -62,6 +62,10 @@ impl<'p> HubDriverStore<'p> {
     /// Writers that lock the session row first can deadlock with this one. PostgreSQL has rolled
     /// the loser back, so one lost deadlock per merge runs the whole transaction again, with the
     /// same binding and inside the caller's deadline.
+    ///
+    /// With `claims.deadline`, no attempt starts after the cutoff, and each attempt first sets
+    /// its lock and statement timeouts to the time left. A wait then ends on the server, which
+    /// rolls back and leaves the connection clean; a timeout is never retried.
     async fn merge_claims(
         &self,
         session_id: Uuid,
@@ -86,10 +90,20 @@ impl<'p> HubDriverStore<'p> {
         task_ids.extend(claim_ids(&self.load(session_id).await?));
         task_ids.extend(claims.observed_claim_task_id.clone());
         loop {
+            let bound = match claims.deadline {
+                None => None,
+                Some(cutoff) => match cutoff.checked_duration_since(Instant::now()) {
+                    Some(left) if !left.is_zero() => Some(format!("{}ms", left.as_millis().max(1))),
+                    _ => return Err(DriverError::DeadlineExceeded),
+                },
+            };
             let locked: Vec<&String> = task_ids.iter().collect();
             let attempt = self
                 .pool
                 .transaction(None, async |txn| -> Result<_, MergeFailure> {
+                    if let Some(bound) = &bound {
+                        txn.execute(SET_RELEASE_BOUNDS, &[bound, bound]).await?;
+                    }
                     let rows = txn
                         .query(LOCK_CLAIMS, &[&locked, &session, &project])
                         .await?;
@@ -140,7 +154,10 @@ impl<'p> HubDriverStore<'p> {
                         if !current.is_subset(&covered) {
                             return (Some(current), false);
                         }
-                        if changes.is_empty() && cache_matches(variables, &owned) {
+                        if claims.keep_matching
+                            && changes.is_empty()
+                            && cache_matches(variables, &owned)
+                        {
                             return (None, false);
                         }
                         // :77-83: with no claim state, a predecessor's selection that is still
@@ -320,8 +337,9 @@ fn lost_deadlock(error: &SessionVariableError) -> bool {
     )
 }
 
-/// Whether the stored claim cache already names exactly the `owned` claims, so a reconcile
-/// with no changes of its own writes nothing. An absent or null cache names none.
+/// Whether the stored claim cache already names exactly the `owned` claims, so a merge that
+/// sets `keep_matching` and has no changes of its own writes nothing. Other merges still
+/// rewrite the derived keys. An absent or null cache names none.
 fn cache_matches(variables: &Map<String, Value>, owned: &Map<String, Value>) -> bool {
     let claimed = match variables.get("claimed_tasks") {
         None | Some(Value::Null) => owned.is_empty(),

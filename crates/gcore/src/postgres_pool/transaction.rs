@@ -457,6 +457,21 @@ impl Pool {
             .await
     }
 
+    /// [`Self::transaction`] bounded by `deadline`; the deadline is not charged yet.
+    pub async fn transaction_until<T, E, F>(
+        &self,
+        deadline: Instant,
+        lock: Option<&dyn LockTarget>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        let _ = deadline;
+        self.transaction(lock, f).await
+    }
+
     /// Run an observational snapshot against a consistent database view.
     /// The database enforces read-only repeatable-read mode from the outset.
     /// Nested snapshot calls are unsupported. Registering an after-commit

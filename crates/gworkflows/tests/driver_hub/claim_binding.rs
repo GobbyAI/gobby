@@ -6,9 +6,9 @@
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys};
 use gobby_workflows::engine::driver::{
@@ -47,6 +47,7 @@ struct Fixture {
     subject: Pool,
     holders: Pool,
     reads: Pool,
+    url: String,
 }
 
 /// A backend waits on a lock the backend `pid` holds.
@@ -159,6 +160,7 @@ fn with_fixture<T>(stored: Value, body: impl AsyncFnOnce(&Fixture) -> T) -> Opti
         subject: fixture_pool(db.url()),
         holders: fixture_pool(db.url()),
         reads: fixture_pool(db.url()),
+        url: db.url().to_owned(),
     };
     Some(fixture_runtime().block_on(async {
         seed(&fixture.reads, &stored).await;
@@ -898,4 +900,332 @@ fn isolated_stop_merges_when_the_delivery_is_in_another_project() {
         (&after["fixture_seen"], &after["claimed_tasks"]),
         (&json!(true), &json!({OWNED.to_string(): "#401"}))
     );
+}
+
+/// A SessionStart-style repair bounded by `cutoff`, over the note change so it would write.
+fn bounded(cutoff: Instant) -> ClaimMerge {
+    ClaimMerge {
+        keep_matching: true,
+        deadline: Some(cutoff),
+        ..reconcile(Some(step_binding(SESSION)))
+    }
+}
+
+/// The fixture rows a holder locks in a transaction it keeps open.
+const TASK_ROW: &str = "SELECT 1 FROM tasks WHERE id = $1::text::uuid FOR UPDATE";
+const SESSION_ROW: &str = "SELECT 1 FROM sessions WHERE id = $1::text::uuid FOR UPDATE";
+
+/// A task id no row has, so no merge covers it until it is in the merge's own claim set.
+const GHOST: Uuid = Uuid::from_u128(0xb1d0_0009 << 96 | 9);
+
+fn ghost_claims() -> Value {
+    json!({"fixture_claim_note": "original", "claimed_tasks": {GHOST.to_string(): "#409"}})
+}
+
+/// A pool of `name` whose first slot stays taken by the returned client, so it lends one.
+async fn one_lendable(url: &str, name: &str) -> (Pool, impl Sized) {
+    let pool = Pool::build(
+        url,
+        PoolSettings {
+            max_size: 2,
+            application_name: name.into(),
+            acquire_timeout: Duration::from_secs(10),
+        },
+    )
+    .expect("build the subject pool");
+    let kept = pool.get().await.expect("take a slot");
+    (pool, kept)
+}
+
+/// Poll until exactly one future waits on `pool`; false when that does not happen in `WAIT`.
+async fn one_waits(pool: &Pool) -> bool {
+    tokio::time::timeout(WAIT, async {
+        while pool.status().waiting != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Make the merge's first attempt miss GHOST, and hand its connection to another caller.
+///
+/// The variable lock is held until the merge waits on it, past its task-row lock. GHOST is then
+/// stored, so the attempt finds a claim it does not cover and loops back. A competitor queues
+/// on the pool before the lock is released, so the connection the attempt returns goes to the
+/// competitor. Returns the competitor's client and whether the merge then queued its retry
+/// checkout behind it.
+async fn retry_behind_a_competitor(
+    fixture: &Fixture,
+    subject: &Pool,
+    release: impl Future<Output = ()>,
+) -> (impl Sized, bool) {
+    assert!(
+        becomes_true(fixture, &waits_for_variables(), WAIT).await,
+        "the merge reaches the variable lock"
+    );
+    let reads = fixture.reads.get().await.expect("fixture client");
+    reads
+        .execute(
+            "UPDATE session_variables SET variables = $2::text::jsonb \
+             WHERE session_id = $1::text::uuid",
+            &[&SESSION.to_string(), &ghost_claims().to_string()],
+        )
+        .await
+        .expect("store the ghost claim");
+    let mut competitor = pin!(subject.get());
+    tokio::select! {
+        taken = &mut competitor => panic!("the merge holds no connection: {}", taken.is_ok()),
+        queued = one_waits(subject) => assert!(queued, "the competitor queues on the pool"),
+    }
+    release.await;
+    let taken = tokio::time::timeout(WAIT, competitor)
+        .await
+        .expect("the first attempt returns its connection")
+        .expect("take the returned connection");
+    (taken, one_waits(subject).await)
+}
+
+// The first attempt misses a claim, and its retry's checkout waits until after the cutoff. The
+// retry must end at the cutoff and write nothing.
+#[test]
+fn isolated_bounded_merge_refuses_a_retry_checkout_past_its_cutoff() {
+    let Some((seen, elapsed)) = with_fixture(stored_claims(), async |fixture| {
+        let (subject, kept) = one_lendable(&fixture.url, "gobby-gdaemon-claim-retry").await;
+        let holder = fixture.holders.get().await.expect("fixture lock holder");
+        holder
+            .batch_execute(&lock_variables("pg_advisory_lock"))
+            .await
+            .expect("hold the variable lock");
+        let started = Instant::now();
+        let cutoff = started + Duration::from_secs(2);
+        let store = HubDriverStore::new(&subject);
+        let changes = note_change();
+        let claims = bounded(cutoff);
+        let mut merge = pin!(async {
+            let merged = tokio::time::timeout(WAIT, store.merge(SESSION, &changes, &claims)).await;
+            (merged.ok(), started.elapsed())
+        });
+        let mut finished = None;
+        let retried = alongside(&mut merge, &mut finished, async {
+            let unlock = async {
+                holder
+                    .batch_execute(&lock_variables("pg_advisory_unlock"))
+                    .await
+                    .expect("release the variable lock");
+            };
+            let (taken, retried) = retry_behind_a_competitor(fixture, &subject, unlock).await;
+            let until = tokio::time::Instant::from_std(cutoff);
+            tokio::time::sleep_until(until + Duration::from_millis(500)).await;
+            drop(taken);
+            retried
+        })
+        .await;
+        let (merged, elapsed) = finish(&mut merge, finished).await;
+        drop(kept);
+        (
+            (
+                merged,
+                retried,
+                claim_view(&variables(&fixture.reads).await),
+            ),
+            elapsed,
+        )
+    }) else {
+        return;
+    };
+    assert_eq!(
+        seen,
+        (
+            Some(Err(DriverError::DeadlineExceeded)),
+            true,
+            claim_view(&ghost_claims())
+        )
+    );
+    assert!(elapsed < Duration::from_millis(2250), "{elapsed:?}");
+}
+
+/// Backends of `name` waiting on a lock, in this database.
+const LOCK_WAITS: &str = "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1 \
+     AND datname = current_database() AND wait_event_type = 'Lock'";
+
+// The retry's checkout comes back 600 ms before the cutoff, and the variable lock is held past
+// it. The retry's bound must be measured after its checkout: one measured before it keeps the
+// abandoned backend waiting more than a second past the cutoff.
+#[test]
+fn isolated_bounded_merge_measures_its_retry_bound_after_the_checkout() {
+    let name = "gobby-gdaemon-claim-cutoff";
+    let Some(seen) = with_fixture(stored_claims(), async |fixture| {
+        let (subject, kept) = one_lendable(&fixture.url, name).await;
+        let holder = fixture.holders.get().await.expect("fixture lock holder");
+        holder
+            .batch_execute(&lock_variables("pg_advisory_lock"))
+            .await
+            .expect("hold the variable lock");
+        let cutoff = Instant::now() + Duration::from_secs(2);
+        let until = tokio::time::Instant::from_std(cutoff);
+        let store = HubDriverStore::new(&subject);
+        let changes = note_change();
+        let claims = bounded(cutoff);
+        let mut merge = pin!(tokio::time::timeout_at(
+            until + Duration::from_millis(250),
+            store.merge(SESSION, &changes, &claims),
+        ));
+        let mut finished = None;
+        let retried = alongside(&mut merge, &mut finished, async {
+            let unlock = async {
+                holder
+                    .batch_execute(&lock_variables("pg_advisory_unlock"))
+                    .await
+                    .expect("release the variable lock");
+            };
+            let (taken, retried) = retry_behind_a_competitor(fixture, &subject, unlock).await;
+            // The first attempt has committed, so its transaction lock is gone.
+            holder
+                .batch_execute(&lock_variables("pg_advisory_lock"))
+                .await
+                .expect("hold the variable lock again");
+            tokio::time::sleep_until(until - Duration::from_millis(600)).await;
+            drop(taken);
+            retried
+        })
+        .await;
+        let merged = match finished {
+            Some(merged) => merged,
+            None => merge.as_mut().await,
+        };
+        let reads = fixture.reads.get().await.expect("fixture client");
+        let mut waiting: i64;
+        loop {
+            waiting = reads
+                .query_one(LOCK_WAITS, &[&name])
+                .await
+                .expect("count lock waits")
+                .get(0);
+            if waiting == 0 || tokio::time::Instant::now() >= until + Duration::from_millis(400) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep_until(until + Duration::from_secs(3)).await;
+        holder
+            .batch_execute(&lock_variables("pg_advisory_unlock"))
+            .await
+            .expect("release the variable lock");
+        drop(kept);
+        (
+            merged.ok(),
+            retried,
+            waiting,
+            claim_view(&variables(&fixture.reads).await),
+        )
+    }) else {
+        return;
+    };
+    assert_eq!(
+        seen,
+        (
+            Some(Err(DriverError::DeadlineExceeded)),
+            true,
+            0,
+            claim_view(&ghost_claims())
+        )
+    );
+}
+
+// The task row frees at 1 s and the session row at 2.5 s, so each wait fits its own bound but
+// the locks are all held only after the 2 s cutoff: nothing may be written then.
+#[test]
+fn isolated_bounded_merge_rechecks_its_cutoff_before_the_write() {
+    let Some(seen) = with_fixture(stored_claims(), async |fixture| {
+        let task_holder = fixture.holders.get().await.expect("fixture task holder");
+        let session_holder = fixture.holders.get().await.expect("fixture session holder");
+        task_holder.batch_execute("BEGIN").await.expect("begin");
+        task_holder
+            .execute(TASK_ROW, &[&OWNED.to_string()])
+            .await
+            .expect("hold the task row");
+        session_holder.batch_execute("BEGIN").await.expect("begin");
+        session_holder
+            .execute(SESSION_ROW, &[&SESSION.to_string()])
+            .await
+            .expect("hold the session row");
+        let started = Instant::now();
+        let store = HubDriverStore::new(&fixture.subject);
+        let changes = note_change();
+        let claims = bounded(started + Duration::from_secs(2));
+        let until = tokio::time::Instant::from_std(started);
+        let (merged, (), ()) = tokio::join!(
+            tokio::time::timeout(WAIT, store.merge(SESSION, &changes, &claims)),
+            async {
+                tokio::time::sleep_until(until + Duration::from_secs(1)).await;
+                task_holder
+                    .batch_execute("ROLLBACK")
+                    .await
+                    .expect("roll back");
+            },
+            async {
+                tokio::time::sleep_until(until + Duration::from_millis(2500)).await;
+                session_holder
+                    .batch_execute("ROLLBACK")
+                    .await
+                    .expect("roll back");
+            },
+        );
+        (merged.ok(), claim_view(&variables(&fixture.reads).await))
+    }) else {
+        return;
+    };
+    assert_eq!(
+        seen,
+        (
+            Some(Err(DriverError::DeadlineExceeded)),
+            claim_view(&stored_claims())
+        )
+    );
+}
+
+// Every connection is taken until a second after the cutoff. A bounded merge must still return
+// by its cutoff: nothing before its first attempt may wait on the pool.
+#[test]
+fn isolated_bounded_merge_returns_by_its_cutoff_while_the_pool_is_busy() {
+    let Some((merged, elapsed, stored)) = with_fixture(stored_claims(), async |fixture| {
+        let taken = (
+            fixture.subject.get().await.expect("take a slot"),
+            fixture.subject.get().await.expect("take a slot"),
+        );
+        let store = HubDriverStore::new(&fixture.subject);
+        let changes = note_change();
+        let started = Instant::now();
+        let claims = bounded(started + Duration::from_millis(300));
+        let (merged, elapsed, ()) = {
+            let ((merged, elapsed), ()) = tokio::join!(
+                async {
+                    let merged =
+                        tokio::time::timeout(WAIT, store.merge(SESSION, &changes, &claims)).await;
+                    (merged.ok(), started.elapsed())
+                },
+                async {
+                    tokio::time::sleep(Duration::from_millis(1300)).await;
+                    drop(taken);
+                },
+            );
+            (merged, elapsed, ())
+        };
+        (
+            merged,
+            elapsed,
+            claim_view(&variables(&fixture.reads).await),
+        )
+    }) else {
+        return;
+    };
+    assert_eq!(
+        (merged, stored),
+        (
+            Some(Err(DriverError::DeadlineExceeded)),
+            claim_view(&stored_claims())
+        )
+    );
+    assert!(elapsed < Duration::from_millis(550), "{elapsed:?}");
 }
