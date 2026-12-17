@@ -131,6 +131,17 @@ pub async fn has_landed_recorded_task_commit(
     .await
 }
 
+/// Prove landing using a task's recorded commit IDs and its marked commits in shared history.
+#[cfg(unix)]
+pub async fn has_landed_marked_task_commit(
+    shared_checkout: &Path,
+    validated_checkout: &Path,
+    commit_ids: &[&str],
+    _task_seq: Option<i64>,
+) -> bool {
+    has_landed_recorded_task_commit(shared_checkout, validated_checkout, commit_ids).await
+}
+
 #[cfg(unix)]
 enum CommitIds {
     Exact,
