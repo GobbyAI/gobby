@@ -201,6 +201,25 @@ impl SttEngine for WhisperReadiness {
     }
 }
 
+#[cfg(test)]
+struct WhisperInferenceOptions {
+    task: TranscriptionTask,
+    language: Option<String>,
+    prompt: Option<String>,
+}
+
+#[cfg(test)]
+async fn infer_pcm(
+    _slot: &std::sync::Arc<tokio::sync::Mutex<()>>,
+    _pcm: Vec<u8>,
+    _request: TranscribeRequest<'_>,
+    _infer: impl FnOnce(Vec<f32>, WhisperInferenceOptions) -> Result<Transcription, SttError>
+    + Send
+    + 'static,
+) -> Result<Transcription, SttError> {
+    Err(SttError::Unavailable)
+}
+
 fn decode_output(outcome: RunOutcome, byte_limit: usize) -> Result<Vec<u8>, SttError> {
     match outcome {
         RunOutcome::Exited {
