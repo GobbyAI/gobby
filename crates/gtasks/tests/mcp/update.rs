@@ -576,6 +576,8 @@ fn update_task_writes_every_plain_field() -> Result<()> {
                 &[&UPDATE_CHILD],
             )
             .await?;
+        // The new affected file is a declared target; the checkout lacks it.
+        let _checkout = PolicyCheckout::create(&client, LINK_PROJECT, &json!({})).await?;
         let registry = armed_update_registry(&client, &url, &Vacated::new(true)).await?;
         assert_eq!(
             registry
@@ -601,7 +603,7 @@ fn update_task_writes_every_plain_field() -> Result<()> {
                     }),
                 )
                 .await?,
-            json!({})
+            json!({"targets_not_found": ["docs/synthetic/new.md"]})
         );
         let row = client
             .query_one(

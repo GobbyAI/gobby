@@ -46,6 +46,10 @@ const OTHER_SESSION: Uuid = Uuid::from_u128(48);
 const PROJECT: Uuid = Uuid::from_u128(45);
 const TASK: Uuid = Uuid::from_u128(50);
 const RUN: Uuid = Uuid::from_u128(101);
+/// The other session's own agent run.
+const OTHER_RUN: Uuid = Uuid::from_u128(102);
+/// The other session's step instance.
+const OTHER_INSTANCE: Uuid = Uuid::from_u128(103);
 /// The agent name `seed_step_fixture` stores.
 const AGENT: &str = "synthetic-fixture";
 const COUNTS: &str = "_enforcement_denial_counts";
@@ -461,6 +465,23 @@ impl Hub {
              SELECT '{RUN}', machine_id, '{OTHER_SESSION}', id, 'codex', 'synthetic', 'running',
                     {task}
              FROM sessions WHERE id = '{SESSION}'"
+        ))
+        .await;
+    }
+
+    /// A copy of the seeded step instance for the other session, and a running, autonomous agent
+    /// run of its own. Call after `add_run`, which adds the other session.
+    async fn add_other_run(&self) {
+        self.change(&format!(
+            "INSERT INTO agent_step_instances (id, session_id, agent_name, agent_step_workflow_id,
+                                               current_step, snapshot_json, variables)
+             SELECT '{OTHER_INSTANCE}', '{OTHER_SESSION}', agent_name, agent_step_workflow_id,
+                    current_step, snapshot_json, variables
+             FROM agent_step_instances WHERE session_id = '{SESSION}';
+             INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,
+                                     prompt, status)
+             SELECT '{OTHER_RUN}', machine_id, '{SESSION}', id, 'codex', 'synthetic', 'running'
+             FROM sessions WHERE id = '{OTHER_SESSION}'"
         ))
         .await;
     }
@@ -1275,6 +1296,28 @@ fn failed_run_ending_keeps_the_agent_refusal() {
             hub.endings(),
             [3, 4].map(|count| ending("agent-native-tool-block", count))
         );
+    });
+}
+
+/// :279 and :285-318 (`test_pending_terminal_denials_are_isolated_by_session`): a third identical
+/// refusal ends only its own session's run. Another session's refusals of the same call count on
+/// its own instance and end nothing.
+#[test]
+fn third_refusal_ends_only_its_own_sessions_run() {
+    with_hub(async |hub| {
+        let steps = json!([{"name": "polish", "blocked_tools": ["Write"]}]);
+        hub.on_step("polish", json!({}), steps).await;
+        hub.add_run(None).await;
+        hub.add_other_run().await;
+        for _ in 0..2 {
+            assert!(hub.refusal(write_file()).await.is_some());
+            let other = hub.check_as(Some(OTHER_SESSION), write_file()).await;
+            assert!(other.expect("the check answers").denial.is_some());
+        }
+        assert_eq!(hub.endings(), []);
+
+        assert!(hub.refusal(write_file()).await.is_some());
+        assert_eq!(hub.endings(), [ending("step-native-tool-block", 3)]);
     });
 }
 

@@ -14,7 +14,13 @@ use crate::store::session_row;
 /// Operations needed by expiry from the terminal runtime and activity trackers.
 pub trait ExpiryTerminal: Send + Sync {
     fn find_tracked(&self, session_id: Uuid) -> BoxFut<'_, Result<Option<Uuid>, DomainError>>;
-    fn terminate_tracked(&self, terminal_id: Uuid) -> BoxFut<'_, Result<bool, DomainError>>;
+    /// Terminate `terminal_id` only while `session_id`, the session being expired, still
+    /// holds it.
+    fn terminate_tracked(
+        &self,
+        session_id: Uuid,
+        terminal_id: Uuid,
+    ) -> BoxFut<'_, Result<bool, DomainError>>;
     fn verify_and_terminate_untracked<'a>(
         &'a self,
         context: &'a Map<String, Value>,
@@ -66,7 +72,10 @@ pub async fn expire_session(
 
     let terminal_killed = match terminal.find_tracked(session_id).await? {
         // Python logs a failed termination and expires the session anyway.
-        Some(tracked) => terminal.terminate_tracked(tracked).await.unwrap_or(false),
+        Some(tracked) => terminal
+            .terminate_tracked(session_id, tracked)
+            .await
+            .unwrap_or(false),
         None => match terminal_context(row.terminal_context.as_ref()) {
             Some(Value::Object(context)) if !context.is_empty() => {
                 terminal.verify_and_terminate_untracked(&context).await
