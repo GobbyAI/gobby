@@ -125,10 +125,11 @@ pub trait CliClaimStore: Send + Sync {
         cli: StartupPin,
     ) -> BoxFut<'a, Result<Option<String>, DispatchError>>;
 
-    /// Swap `row`'s owner to `cli` if it still stores the owner read; report whether
-    /// this caller won the swap.
+    /// Swap `row`'s owner to `cli` if it is still `key`'s live terminal row and still
+    /// stores the owner read; report whether this caller won the swap.
     fn take_over<'a>(
         &'a self,
+        key: StartupKey<'a>,
         row: &'a TerminalOwner,
         cli: StartupPin,
     ) -> BoxFut<'a, Result<bool, DispatchError>>;
@@ -161,15 +162,16 @@ pub trait StartupPinWriter: Send + Sync {
 
 /// Whether two create times name the same process, within the clock's resolution.
 pub fn create_time_matches(actual: f64, recorded: f64) -> bool {
-    let _ = (actual, recorded);
-    false
+    (actual - recorded).abs() < 1.0
 }
 
 /// Whether `cli` is the process a row or mark stores, by pid and start time. A stored
 /// start time that is not a number names no process.
 pub fn same_process(cli: StartupPin, other_pid: u32, other_time: Option<&Value>) -> bool {
-    let _ = (cli, other_pid, other_time);
-    false
+    cli.cli_pid == other_pid
+        && other_time
+            .and_then(Value::as_f64)
+            .is_some_and(|recorded| create_time_matches(cli.cli_create_time, recorded))
 }
 
 /// Decide a machine-bearer hook for its attested claimant.
@@ -189,8 +191,111 @@ pub fn decide_cli_claim<'a>(
     key: StartupKey<'a>,
     start: bool,
 ) -> BoxFut<'a, Result<ClaimDecision, DispatchError>> {
-    let _ = (store, liveness, revival, claimant, key, start);
-    Box::pin(async { Err(DispatchError::SeamUnavailable) })
+    Box::pin(async move {
+        let cli = match claimant {
+            None => return Ok(ClaimDecision::Refused(ClaimRefusal::ClaimantUnverified)),
+            Some(Claimant::Daemon) => return Ok(ClaimDecision::Unproven),
+            Some(Claimant::NoCli) => None,
+            Some(Claimant::Cli(cli)) => Some(cli),
+        };
+        let live = store.live_terminal(key).await?;
+        let Some(cli) = cli else {
+            // No CLI attests this hook: never mint, and never touch a live row.
+            if live.is_some() {
+                return Ok(ClaimDecision::Refused(ClaimRefusal::ClaimantUnverified));
+            }
+            tracing::warn!(
+                source = key.source.as_str(),
+                external_id = key.external_id,
+                "Hook mints nothing: its parent is missing or not inspectable"
+            );
+            return Ok(ClaimDecision::Unproven);
+        };
+        let proven = |displaced| Ok(ClaimDecision::Proven(ProvenCli { cli, displaced }));
+        if let Some(live) = live {
+            let Some(owner_pid) = live.owner_pid else {
+                // A replay stored this row with no proven owner: its hooks run, and it
+                // never mints.
+                return Ok(ClaimDecision::Unproven);
+            };
+            let owner_time = live.owner_create_time.as_ref();
+            if same_process(cli, owner_pid, owner_time) {
+                return proven(None);
+            }
+            let owner_dead = liveness.is_dead(owner_pid, owner_time.and_then(Value::as_f64));
+            if start && owner_dead && store.take_over(key, &live, cli).await? {
+                tracing::info!(
+                    source = key.source.as_str(),
+                    external_id = key.external_id,
+                    "Session rebound from its dead CLI"
+                );
+                return proven(None);
+            }
+            return Ok(refuse(
+                ClaimRefusal::ClaimantMismatch,
+                "another CLI owns the row",
+                key,
+            ));
+        }
+        let pin = store.startup_pin(key).await?;
+        if pin.is_some_and(|pin| pins_same_process(cli, pin)) {
+            return proven(None);
+        }
+        if !start {
+            if pin.is_none() {
+                if let Some(revival) = revival
+                    && let Some(expired) = store.own_expired_terminal(key, cli).await?
+                    && revival.revive(&expired).await?
+                {
+                    // An idle row expired while its CLI never left, and that CLI's hook
+                    // brought it back. Another CLI's start may have registered the row
+                    // meanwhile, so the hook is decided again from the row as it stands.
+                    tracing::info!(
+                        source = key.source.as_str(),
+                        external_id = key.external_id,
+                        "Session revived on a hook from its CLI"
+                    );
+                    return decide_cli_claim(store, liveness, None, claimant, key, start).await;
+                }
+                return Ok(refuse(
+                    ClaimRefusal::StartupUnpinned,
+                    "no startup pinned its CLI",
+                    key,
+                ));
+            }
+            return Ok(refuse(
+                ClaimRefusal::ClaimantMismatch,
+                "its startup pinned another CLI",
+                key,
+            ));
+        }
+        match pin {
+            None => proven(None),
+            Some(pin) if liveness.is_dead(pin.cli_pid, Some(pin.cli_create_time)) => {
+                proven(Some(pin))
+            }
+            Some(_) => Ok(refuse(
+                ClaimRefusal::ClaimantMismatch,
+                "a live CLI holds its pin",
+                key,
+            )),
+        }
+    })
+}
+
+/// Whether `cli` is the process a startup pin names.
+fn pins_same_process(cli: StartupPin, pin: StartupPin) -> bool {
+    cli.cli_pid == pin.cli_pid && create_time_matches(cli.cli_create_time, pin.cli_create_time)
+}
+
+fn refuse(refusal: ClaimRefusal, reason: &str, key: StartupKey<'_>) -> ClaimDecision {
+    tracing::warn!(
+        source = key.source.as_str(),
+        external_id = key.external_id,
+        reason,
+        "Machine hook refused"
+    );
+    ClaimDecision::Refused(refusal)
 }
 
 #[cfg(test)]

@@ -414,7 +414,7 @@ fn take_over_swaps_the_owner_only_while_the_row_stores_the_owner_read() -> anyho
         let id = insert(pool, Row::terminal("taken", "active", context)).await?;
         let read = store.live_terminal(key("taken")).await?.expect("live row");
 
-        assert!(store.take_over(&read, CLI).await?);
+        assert!(store.take_over(key("taken"), &read, CLI).await?);
         assert_eq!(
             terminal_context(pool, id).await?,
             json!({"parent_pid": 701, "parent_create_time": 1234.5, "cwd": "/fixture"})
@@ -425,8 +425,47 @@ fn take_over_swaps_the_owner_only_while_the_row_stores_the_owner_read() -> anyho
             cli_pid: 703,
             cli_create_time: 3456.5,
         };
-        assert!(!store.take_over(&read, racer).await?);
+        assert!(!store.take_over(key("taken"), &read, racer).await?);
         assert_eq!(terminal_context(pool, id).await?["parent_pid"], 701);
+        Ok(())
+    })
+}
+
+#[test]
+fn take_over_loses_once_the_row_read_is_no_longer_the_live_terminal_row() -> anyhow::Result<()> {
+    with_pool(async |pool| {
+        let store = HookCliClaimStore::new(pool);
+        let changes = [
+            (
+                "expired",
+                "UPDATE sessions SET status = 'expired' WHERE id = $1",
+            ),
+            (
+                "rethreaded",
+                "UPDATE sessions SET external_id = 'another-thread' WHERE id = $1",
+            ),
+            (
+                "moved",
+                "UPDATE sessions SET machine_id = '7c310000-0000-4000-8000-000000000004'
+                 WHERE id = $1",
+            ),
+            (
+                "retyped",
+                "UPDATE sessions SET session_type = 'web_chat' WHERE id = $1",
+            ),
+        ];
+        for (thread, change) in changes {
+            let id = insert(pool, Row::terminal(thread, "active", owner(OTHER_CLI))).await?;
+            let read = store.live_terminal(key(thread)).await?.expect("live row");
+            // The row changes between the read and the swap.
+            pool.get().await?.execute(change, &[&id]).await?;
+            assert!(!store.take_over(key(thread), &read, CLI).await?, "{thread}");
+            assert_eq!(
+                terminal_context(pool, id).await?,
+                owner(OTHER_CLI),
+                "{thread}"
+            );
+        }
         Ok(())
     })
 }
@@ -441,7 +480,7 @@ fn take_over_matches_an_owner_stored_with_no_start_time() -> anyhow::Result<()> 
             .live_terminal(key("timeless"))
             .await?
             .expect("live row");
-        assert!(store.take_over(&read, CLI).await?);
+        assert!(store.take_over(key("timeless"), &read, CLI).await?);
         assert_eq!(
             terminal_context(pool, id).await?,
             json!({"parent_pid": 701, "parent_create_time": 1234.5})
