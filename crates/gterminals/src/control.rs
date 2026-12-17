@@ -629,12 +629,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
     /// the group gone, false when it held no such slot.
     pub async fn kill_reporting(
         &mut self,
-        _host_terminal_id: &str,
-        _grace_ms: u64,
+        host_terminal_id: &str,
+        grace_ms: u64,
     ) -> Result<bool, ControlError> {
-        Err(ControlError::Malformed(
-            "kill_reporting is not implemented".into(),
-        ))
+        let fields = json!({
+            "host_terminal_id": host_terminal_id,
+            "grace_ms": grace_ms,
+            "signal": KillSignal::Term.as_str(),
+        });
+        self.mutating("kill", fields)
+            .await?
+            .get("killed")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| ControlError::Malformed("killed".into()))
     }
 
     pub async fn resize(

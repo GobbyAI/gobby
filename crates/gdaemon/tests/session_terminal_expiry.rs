@@ -139,6 +139,12 @@ enum Kill {
     Unproven,
     /// The connection closes after the host reads the kill, with no reply.
     Dropped,
+    /// `killed: true`, and the slot leaves, but the fresh inventory holds an entry with
+    /// no slot id, so it cannot prove the terminal absent.
+    MalformedAfter,
+    /// `killed: true`, and the slot leaves, but the fresh inventory holds an entry whose
+    /// slot and terminal ids are both empty, so nothing identifies it.
+    BlankAfter,
 }
 
 /// A point where the host stops until the test releases it.
@@ -237,6 +243,17 @@ impl FakeHost {
                         Kill::NotKilled => json!({"ok": true, "killed": false}),
                         Kill::Unproven => json!({"ok": false, "error": "kill_unproven"}),
                         Kill::Dropped => return,
+                        Kill::MalformedAfter => {
+                            *self.slots.lock().expect("slot lock") =
+                                vec![json!({"terminal_id": self.terminal, "pgid": PGID})];
+                            json!({"ok": true, "killed": true})
+                        }
+                        Kill::BlankAfter => {
+                            *self.slots.lock().expect("slot lock") = vec![
+                                json!({"host_terminal_id": "", "terminal_id": "", "pgid": PGID}),
+                            ];
+                            json!({"ok": true, "killed": true})
+                        }
                     }
                 }
                 other => panic!("the expiry host serves no {other:?}"),
@@ -402,7 +419,7 @@ fn expiry_refuses_a_slot_whose_identity_differs() -> anyhow::Result<()> {
     client.batch_execute(&live_terminal_sql(TERMINAL, HOLDER, None))?;
     let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
     let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
-    let mismatches: [(&str, Mismatch); 6] = [
+    let mismatches: [(&str, Mismatch); 10] = [
         ("epoch", |host| host.epoch = "epoch-other".to_owned()),
         ("terminal", |host| {
             host.slots.get_mut().expect("slots")[0]["terminal_id"] = json!(Uuid::nil());
@@ -418,6 +435,27 @@ fn expiry_refuses_a_slot_whose_identity_differs() -> anyhow::Result<()> {
         }),
         ("absent", |host| {
             host.slots.get_mut().expect("slots").clear()
+        }),
+        ("unreadable birth", |host| {
+            host.slots.get_mut().expect("slots")[0]["start_time"] = json!("soon");
+        }),
+        ("ambiguous", |host| {
+            let slots = host.slots.get_mut().expect("slots");
+            let mut twin = slots[0].clone();
+            twin["host_terminal_id"] = json!("slot-twin");
+            slots.push(twin);
+        }),
+        ("unnamed entry", |host| {
+            host.slots
+                .get_mut()
+                .expect("slots")
+                .push(json!({"terminal_id": Uuid::nil(), "pgid": PGID + 1}));
+        }),
+        ("blank entry", |host| {
+            host.slots
+                .get_mut()
+                .expect("slots")
+                .push(json!({"host_terminal_id": "", "terminal_id": "", "pgid": PGID + 1}));
         }),
     ];
     runtime()?.block_on(async {
@@ -472,6 +510,14 @@ fn an_unproven_kill_leaves_the_fence() -> anyhow::Result<()> {
             Uuid::from_u128(0x26354300_0000_4000_8000_000000000034),
             Kill::Dropped,
         ),
+        (
+            Uuid::from_u128(0x26354300_0000_4000_8000_000000000035),
+            Kill::MalformedAfter,
+        ),
+        (
+            Uuid::from_u128(0x26354300_0000_4000_8000_000000000036),
+            Kill::BlankAfter,
+        ),
     ];
     for (terminal, _) in cases {
         client.batch_execute(&live_terminal_sql(terminal, HOLDER, None))?;
@@ -506,6 +552,95 @@ fn an_unproven_kill_leaves_the_fence() -> anyhow::Result<()> {
                     "{kill:?}: no bind takes a fenced row"
                 );
             }
+        }
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// A retried expiry still tracks the fenced row, so it refuses it with no second kill and
+/// never reaches the untracked fallback that signals the recorded process.
+#[test]
+fn a_retried_expiry_tracks_and_refuses_the_fence() -> anyhow::Result<()> {
+    const TERMINAL: Uuid = Uuid::from_u128(0x26354300_0000_4000_8000_000000000091);
+    let (database, mut client) = database()?;
+    client.batch_execute(&live_terminal_sql(TERMINAL, HOLDER, None))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        let first = Arc::new(FakeHost::new(&other, TERMINAL, Kill::NotKilled));
+        let killed = terminals(&daemon, &first)
+            .terminate_tracked(HOLDER, TERMINAL)
+            .await;
+        assert!(matches!(killed, Ok(false)), "{killed:?}");
+        assert_eq!(
+            row(&other, TERMINAL).await,
+            ("orphaned".to_owned(), Some(HOLDER))
+        );
+
+        let retry = Arc::new(FakeHost::new(&other, TERMINAL, Kill::Proven));
+        let ports = terminals(&daemon, &retry);
+        let tracked = ports.find_tracked(HOLDER).await;
+        assert!(matches!(tracked, Ok(Some(TERMINAL))), "{tracked:?}");
+        let killed = ports.terminate_tracked(HOLDER, TERMINAL).await;
+        assert!(matches!(killed, Ok(false)), "{killed:?}");
+        assert_eq!(retry.kills(), 0, "no second kill");
+        assert_eq!(
+            row(&other, TERMINAL).await,
+            ("orphaned".to_owned(), Some(HOLDER))
+        );
+        anyhow::Ok(())
+    })?;
+    drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// A durable birth with a fraction matches the host's birth exactly: another fraction in
+/// the same second is a different process, refused with no kill, and the exact one kills.
+#[test]
+fn a_fractional_birth_matches_at_full_precision() -> anyhow::Result<()> {
+    let (database, mut client) = database()?;
+    let cases = [
+        (
+            Uuid::from_u128(0x26354300_0000_4000_8000_0000000000a1),
+            BORN as f64 + 0.25,
+            false,
+        ),
+        (
+            Uuid::from_u128(0x26354300_0000_4000_8000_0000000000a2),
+            HOST_BORN,
+            true,
+        ),
+    ];
+    for (terminal, born, _) in cases {
+        client.batch_execute(&live_terminal_sql(terminal, HOLDER, None))?;
+        client.batch_execute(&format!(
+            "UPDATE terminals SET process = jsonb_set(process, '{{start_time}}', '{born}'::jsonb)
+             WHERE id = '{terminal}';"
+        ))?;
+    }
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    runtime()?.block_on(async {
+        for (terminal, born, kills) in cases {
+            let host = Arc::new(FakeHost::new(&other, terminal, Kill::Proven));
+            let killed = terminals(&daemon, &host)
+                .terminate_tracked(HOLDER, terminal)
+                .await;
+            assert!(
+                matches!(killed, Ok(outcome) if outcome == kills),
+                "{born}: {killed:?}"
+            );
+            assert_eq!(host.kills(), usize::from(kills), "{born}: kills");
+            let state = if kills { "exited" } else { "live" };
+            assert_eq!(
+                row(&other, terminal).await,
+                (state.to_owned(), Some(HOLDER)),
+                "{born}: row"
+            );
         }
         anyhow::Ok(())
     })?;
