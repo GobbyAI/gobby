@@ -21,13 +21,25 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 ///
 /// Raised by the approval gate to pause a run. The executor and the nested handler pass it
 /// through untouched: the run is not marked failed (`pipeline_executor.py:815-817`,
-/// `pipeline_executor_steps.py:338`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `pipeline_executor_steps.py:338`). `Debug` never prints the token.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ApprovalRequired {
     pub execution_id: Uuid,
     pub step_id: String,
     pub token: String,
     pub message: String,
+}
+
+impl fmt::Debug for ApprovalRequired {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ApprovalRequired")
+            .field("execution_id", &self.execution_id)
+            .field("step_id", &self.step_id)
+            .field("token", &format_args!("<redacted>"))
+            .field("message", &self.message)
+            .finish()
+    }
 }
 
 impl fmt::Display for ApprovalRequired {
@@ -41,8 +53,8 @@ impl fmt::Display for ApprovalRequired {
 }
 
 /// Why an execution stopped with an error. `Display` is Python's `str(e)` for the matching
-/// exception, which is also the text the failure handler persists.
-#[derive(Debug)]
+/// exception, which is also the text the failure handler persists. That text can carry
+/// rendered step values (a failed exec step's stderr), so `Debug` prints only the variant.
 pub enum ExecError {
     /// Python `ValueError`: the disabled, missing-execution, terminal-resume and
     /// already-resuming refusals, and render failures.
@@ -60,6 +72,29 @@ pub enum ExecError {
     Store(DomainError),
     /// Any other collaborator failure, propagated with its own text and no prefix.
     Host(String),
+}
+
+impl fmt::Debug for ExecError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let variant = match self {
+            Self::Invalid(_) => "Invalid",
+            Self::Runtime(_) => "Runtime",
+            Self::StepFailed(_) => "StepFailed",
+            Self::StepRefusal(_) => "StepRefusal",
+            Self::Host(_) => "Host",
+            Self::ApprovalRequired(approval) => {
+                return formatter
+                    .debug_tuple("ApprovalRequired")
+                    .field(approval)
+                    .finish();
+            }
+            Self::Store(error) => return formatter.debug_tuple("Store").field(error).finish(),
+        };
+        formatter
+            .debug_tuple(variant)
+            .field(&format_args!("<redacted>"))
+            .finish()
+    }
 }
 
 impl fmt::Display for ExecError {

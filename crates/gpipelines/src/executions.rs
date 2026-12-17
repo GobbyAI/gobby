@@ -92,7 +92,9 @@ impl StepStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// One execution row. `Debug` shows whether the inputs, outputs, resume token,
+/// continuation prompt, `definition_json` and `review_json` are present, never their values.
+#[derive(Clone, PartialEq)]
 pub struct PipelineExecution {
     pub id: Uuid,
     pub pipeline_name: String,
@@ -109,6 +111,54 @@ pub struct PipelineExecution {
     pub continuation_prompt: Option<String>,
     pub definition_json: Option<Value>,
     pub review_json: Option<Value>,
+}
+
+impl std::fmt::Debug for PipelineExecution {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn present<T>(value: &Option<T>) -> &'static str {
+            if value.is_some() {
+                "<redacted>"
+            } else {
+                "None"
+            }
+        }
+        formatter
+            .debug_struct("PipelineExecution")
+            .field("id", &self.id)
+            .field("pipeline_name", &self.pipeline_name)
+            .field("project_id", &self.project_id)
+            .field("status", &self.status)
+            .field(
+                "inputs_json",
+                &format_args!("{}", present(&self.inputs_json)),
+            )
+            .field(
+                "outputs_json",
+                &format_args!("{}", present(&self.outputs_json)),
+            )
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .field("completed_at", &self.completed_at)
+            .field(
+                "resume_token",
+                &format_args!("{}", present(&self.resume_token)),
+            )
+            .field("session_id", &self.session_id)
+            .field("parent_execution_id", &self.parent_execution_id)
+            .field(
+                "continuation_prompt",
+                &format_args!("{}", present(&self.continuation_prompt)),
+            )
+            .field(
+                "definition_json",
+                &format_args!("{}", present(&self.definition_json)),
+            )
+            .field(
+                "review_json",
+                &format_args!("{}", present(&self.review_json)),
+            )
+            .finish()
+    }
 }
 
 impl PipelineExecution {

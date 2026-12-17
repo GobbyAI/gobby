@@ -19,18 +19,23 @@
 mod context;
 mod exec;
 mod host;
+mod nested;
 mod prompt;
+mod steps;
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
-use serde_json::{Map, Value};
+use gobby_core::json::{Json, PYTHON, dumps};
+use gobby_runtime::pystr;
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::executions::{ExecutionStatus, ExecutionStore, PipelineExecution};
+use crate::executions::{CreateExecution, ExecutionStatus, ExecutionStore, PipelineExecution};
 use crate::render::StepRenderer;
+
+use context::{RunSessions, truthy};
 
 pub use context::{ResolvedInputs, resolve_inputs, step_invocation_id};
 pub use exec::{
@@ -67,8 +72,9 @@ pub type ConfigSource = Arc<dyn Fn() -> PipelineConfig + Send + Sync>;
 /// Resolves the current LLM service at each prompt step; `None` means none is configured.
 pub type PromptRunnerSource = Arc<dyn Fn() -> Option<Arc<dyn PromptRunner>> + Send + Sync>;
 
-/// One call of [`Executor::execute`].
-#[derive(Debug, Clone, PartialEq)]
+/// One call of [`Executor::execute`]. `Debug` names the pipeline and the input keys, never
+/// the definition or the input values.
+#[derive(Clone, PartialEq)]
 pub struct ExecuteRequest {
     /// The normalized pipeline definition ([`crate::model::normalize`]).
     pub pipeline: Value,
@@ -85,6 +91,22 @@ pub struct ExecuteRequest {
     pub pipeline_stack: BTreeSet<String>,
     /// The original caller's session, passed down to nested runs.
     pub parent_session_id: Option<Uuid>,
+}
+
+impl fmt::Debug for ExecuteRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExecuteRequest")
+            .field("pipeline", &self.pipeline.get("name"))
+            .field("inputs", &self.inputs.keys().collect::<Vec<_>>())
+            .field("project_id", &self.project_id)
+            .field("execution_id", &self.execution_id)
+            .field("session_id", &self.session_id)
+            .field("depth", &self.depth)
+            .field("pipeline_stack", &self.pipeline_stack)
+            .field("parent_session_id", &self.parent_session_id)
+            .finish()
+    }
 }
 
 impl ExecuteRequest {
@@ -135,6 +157,24 @@ impl fmt::Debug for Executor {
             .field("delivery", &self.delivery.is_some())
             .finish_non_exhaustive()
     }
+}
+
+/// One run's state: what the step loop advances and the failure handler reads.
+struct Run<'a> {
+    pipeline: &'a Value,
+    name: String,
+    epoch: &'a PipelineConfig,
+    inputs: Map<String, Value>,
+    project_id: Uuid,
+    session_id: Option<Uuid>,
+    parent_session_id: Option<Uuid>,
+    depth: u32,
+    stack: BTreeSet<String>,
+    execution: PipelineExecution,
+    prior: Option<ExecutionStatus>,
+    sessions: RunSessions,
+    /// The step row marked RUNNING and not yet completed, skipped or abandoned.
+    running_step: Option<i32>,
 }
 
 impl Executor {
@@ -208,14 +248,8 @@ impl Executor {
     /// running step and the execution failed with `{"error": text}` before returning, except
     /// [`ExecError::ApprovalRequired`], which passes through untouched.
     pub async fn execute(&self, request: ExecuteRequest) -> Result<PipelineExecution, ExecError> {
-        let _ = (
-            request,
-            &self.store,
-            &self.approvals,
-            &self.runner,
-            &self.settings,
-        );
-        Ok(placeholder_execution())
+        let epoch = (self.settings)();
+        self.run(request, &epoch).await
     }
 
     /// Close a pipeline's child session: only when it differs from the caller's and a
@@ -226,27 +260,236 @@ impl Executor {
         pipeline_session_id: Option<Uuid>,
         caller_session_id: Option<Uuid>,
     ) {
-        let _ = (pipeline_session_id, caller_session_id);
+        let (Some(pipeline_session), Some(sessions)) = (pipeline_session_id, &self.sessions) else {
+            return;
+        };
+        if Some(pipeline_session) == caller_session_id {
+            return;
+        }
+        let _ = sessions.close(pipeline_session).await;
+    }
+
+    /// `_execute` under one settings epoch; nested runs re-enter here with the same epoch.
+    fn run<'a>(
+        &'a self,
+        request: ExecuteRequest,
+        epoch: &'a PipelineConfig,
+    ) -> BoxFuture<'a, Result<PipelineExecution, ExecError>> {
+        Box::pin(async move {
+            let ExecuteRequest {
+                pipeline,
+                inputs,
+                project_id,
+                execution_id,
+                session_id,
+                depth,
+                pipeline_stack: mut stack,
+                parent_session_id,
+            } = request;
+            let name = pipeline_name(&pipeline);
+            if pipeline
+                .get("enabled")
+                .is_some_and(|enabled| !truthy(enabled))
+            {
+                return Err(ExecError::Invalid(format!("Pipeline '{name}' is disabled")));
+            }
+            let limit = epoch.nesting_depth_limit;
+            if depth > limit {
+                return Err(ExecError::Runtime(format!(
+                    "Pipeline nesting depth limit exceeded ({depth} > {limit}). Pipeline \
+                     '{name}' would exceed maximum recursion depth."
+                )));
+            }
+            // A stack of only this pipeline is self-recursion, bounded by the depth limit.
+            if stack.contains(&name) && stack.len() > 1 {
+                let listed: Vec<String> = stack.iter().map(|entry| pystr::repr(entry)).collect();
+                return Err(ExecError::Runtime(format!(
+                    "Pipeline cycle detected: '{name}' is already in the call stack [{}].",
+                    listed.join(", ")
+                )));
+            }
+            stack.insert(name.clone());
+            let (execution, prior) = match execution_id {
+                Some(id) => {
+                    let Some(row) = self.store.get_execution(id).await? else {
+                        return Err(ExecError::Invalid(format!("Execution {id} not found")));
+                    };
+                    let prior = row.status;
+                    (row, Some(prior))
+                }
+                None => {
+                    let created = self
+                        .store
+                        .create_execution(CreateExecution {
+                            pipeline_name: name.clone(),
+                            inputs_json: Some(python_json(&Value::Object(inputs.clone()))),
+                            session_id,
+                            definition_json: Some(python_json(&pipeline)),
+                            project_id: Some(project_id),
+                            ..CreateExecution::default()
+                        })
+                        .await?;
+                    (created, None)
+                }
+            };
+            let mut run = Run {
+                pipeline: &pipeline,
+                name,
+                epoch,
+                inputs,
+                project_id,
+                session_id,
+                parent_session_id,
+                depth,
+                stack,
+                execution,
+                prior,
+                sessions: RunSessions {
+                    pipeline: session_id,
+                    caller: session_id,
+                    parent: parent_session_id,
+                },
+                running_step: None,
+            };
+            let outcome = match self.claim(&mut run).await {
+                Ok(Claim::Busy) => {
+                    return Err(ExecError::Invalid(format!(
+                        "Cannot resume execution {}: it is already being resumed",
+                        run.execution.id
+                    )));
+                }
+                Ok(Claim::Running) => self.drive(&mut run).await,
+                Err(error) => Err(error),
+            };
+            match outcome {
+                Err(error @ ExecError::ApprovalRequired(_)) => Err(error),
+                Err(error) => Err(self.fail(&mut run, error).await),
+                Ok(execution) => Ok(execution),
+            }
+        })
+    }
+
+    /// Refuse a terminal resume, claim a failed one, or mark the run RUNNING
+    /// (`pipeline_executor.py:372-419`).
+    async fn claim(&self, run: &mut Run<'_>) -> Result<Claim, ExecError> {
+        let id = run.execution.id;
+        let updated = match run.prior {
+            Some(status @ (ExecutionStatus::Cancelled | ExecutionStatus::Completed)) => {
+                return Err(ExecError::Invalid(format!(
+                    "Cannot resume execution {id}: status is {} (terminal). Start a new \
+                     execution instead.",
+                    status.as_str()
+                )));
+            }
+            Some(ExecutionStatus::Failed) => {
+                match self.store.claim_failed_execution_for_resume(id).await? {
+                    None => return Ok(Claim::Busy),
+                    claimed => claimed,
+                }
+            }
+            _ => {
+                self.store
+                    .update_execution_status(id, ExecutionStatus::Running, None, None)
+                    .await?
+            }
+        };
+        if let Some(updated) = updated {
+            run.execution = updated;
+        }
+        Ok(Claim::Running)
+    }
+
+    /// The failure handler (`pipeline_executor.py:819-892`): mark the running step and the
+    /// execution failed, then deliver, emit `pipeline_failed`, notify and close the session.
+    /// Storage failures inside the handler are ignored; the original error is returned.
+    async fn fail(&self, run: &mut Run<'_>, error: ExecError) -> ExecError {
+        let text = error.to_string();
+        if let Some(step) = run.running_step {
+            let update = crate::executions::StepUpdate {
+                status: Some(crate::executions::StepStatus::Failed),
+                error: Some(&text),
+                ..Default::default()
+            };
+            let _ = self.store.update_step_execution(step, update).await;
+        }
+        let outputs = python_json(&json!({"error": text}));
+        if let Ok(Some(failed)) = self
+            .store
+            .update_execution_status(
+                run.execution.id,
+                ExecutionStatus::Failed,
+                None,
+                Some(&outputs),
+            )
+            .await
+        {
+            run.execution = failed;
+        }
+        if let Some(delivery) = &self.delivery {
+            delivery
+                .webhook_failed(&run.execution, run.pipeline, &text)
+                .await;
+        }
+        let payload = fields([
+            ("pipeline_name", Value::String(run.name.clone())),
+            ("error", Value::String(text.clone())),
+        ]);
+        self.emit("pipeline_failed", run.execution.id, payload)
+            .await;
+        if let Some(delivery) = &self.delivery {
+            delivery
+                .notify_completion(run.execution.id, "failed", &run.name, None, Some(&text))
+                .await;
+        }
+        self.close_pipeline_session(run.sessions.pipeline, run.sessions.caller)
+            .await;
+        error
+    }
+
+    /// Emit one pipeline event; a failing callback is ignored
+    /// (`pipeline_executor_events.py:18-34`).
+    async fn emit(&self, event: &str, execution_id: Uuid, payload: Map<String, Value>) {
+        if let Some(events) = &self.events {
+            let _ = events.emit(event, execution_id, payload).await;
+        }
+    }
+
+    /// The execution row when a cancellation was persisted (`pipeline_executor.py:266-271`).
+    async fn cancelled(&self, execution_id: Uuid) -> Result<Option<PipelineExecution>, ExecError> {
+        Ok(self
+            .store
+            .get_execution(execution_id)
+            .await?
+            .filter(|execution| execution.status == ExecutionStatus::Cancelled))
     }
 }
 
-fn placeholder_execution() -> PipelineExecution {
-    let epoch = DateTime::<Utc>::default();
-    PipelineExecution {
-        id: Uuid::nil(),
-        pipeline_name: String::new(),
-        project_id: Uuid::nil(),
-        status: ExecutionStatus::Pending,
-        inputs_json: None,
-        outputs_json: None,
-        created_at: epoch,
-        updated_at: epoch,
-        completed_at: None,
-        resume_token: None,
-        session_id: None,
-        parent_execution_id: None,
-        continuation_prompt: None,
-        definition_json: None,
-        review_json: None,
+/// The outcome of [`Executor::claim`].
+enum Claim {
+    /// The run is RUNNING and owned by this call.
+    Running,
+    /// A concurrent caller already claimed the failed run.
+    Busy,
+}
+
+/// The pipeline's name as Python formats it.
+fn pipeline_name(pipeline: &Value) -> String {
+    match pipeline.get("name") {
+        Some(Value::String(name)) => name.clone(),
+        Some(other) => context::python_str(other),
+        None => "None".to_owned(),
     }
+}
+
+/// `json_dumps(value)`: Python's default `json.dumps`.
+fn python_json(value: &Value) -> String {
+    dumps(&Json::from(value), PYTHON).unwrap_or_else(|_| "null".to_owned())
+}
+
+/// An event payload in keyword order.
+fn fields<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, Value> {
+    pairs
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect()
 }
