@@ -42,6 +42,23 @@ pub async fn list(
         .collect())
 }
 
+/// Enabled trigger metadata, with the same project precedence as the registry list.
+pub(crate) async fn list_trigger_metadata(
+    tx: &Transaction<'_>,
+    project: Option<Uuid>,
+) -> Result<Vec<(String, Option<String>)>, TransactionError> {
+    let sql = format!(
+        "SELECT DISTINCT ON (name) name, metadata::text FROM skills
+           WHERE {VISIBLE} AND enabled = TRUE
+           ORDER BY name ASC, (project_id IS NOT NULL) DESC"
+    );
+    let rows = tx.query(&sql, &[&project]).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect())
+}
+
 /// Python `count_skills`: distinct names with a project, every row without one.
 /// Without a project, global names are unique among live rows (migration 499), so the
 /// distinct count equals Python's `COUNT(*)`.

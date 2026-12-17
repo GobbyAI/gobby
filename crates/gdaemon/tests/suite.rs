@@ -74,6 +74,8 @@ mod ag4_checkouts_delete;
 
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;
+#[path = "ag4_checkouts_mcp_callers.rs"]
+mod ag4_checkouts_mcp_callers;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
 #[path = "ag4_checkouts_status.rs"]
@@ -262,6 +264,10 @@ mod mcp_cancel;
 #[path = "mcp_client.rs"]
 mod mcp_client;
 
+#[cfg(all(unix, feature = "mcp-fixture"))]
+#[path = "mcp_client_stdio.rs"]
+mod mcp_client_stdio;
+
 #[path = "mcp_compat_client.rs"]
 mod mcp_compat_client;
 
@@ -283,6 +289,7 @@ mod mcp_discovery;
 #[path = "mcp_gateway.rs"]
 mod mcp_gateway;
 mod mem2_dispatch_gateway;
+mod memory_dream;
 
 #[cfg(unix)]
 mod config_patch_authorization;
@@ -357,6 +364,9 @@ mod native_ws_transport;
 
 #[path = "node_agents.rs"]
 mod node_agents;
+
+#[path = "node_checkouts.rs"]
+mod node_checkouts;
 
 #[path = "node_command_corpus.rs"]
 mod node_command_corpus;
@@ -516,6 +526,7 @@ mod ui_dispatch;
 #[cfg(unix)]
 mod ui_lifecycle;
 
+mod voice_cutover;
 mod voice_registration;
 
 #[cfg(unix)]
