@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use gobby_core::{
+    hook_ledger::EpochScope,
     postgres_pool::{Pool, Transaction},
     route_family::BoxFut,
 };
@@ -40,13 +41,68 @@ impl HubReceiptPreparation {
         Self { pool, clock }
     }
 
-    /// Prepare a receipt for a delivery without a bound session.
-    pub fn prepare_unbound(
+    /// Prepare a receipt for an unbound delivery with independently verified authority.
+    pub async fn prepare_unbound(
         &self,
-        _request: ReceiptRequest<'_>,
-        _identity: Option<&VerifiedSession>,
-    ) -> impl Future<Output = Result<Option<PreparedReceipt>, DispatchError>> {
-        std::future::ready(Ok(None))
+        request: ReceiptRequest<'_>,
+        identity: Option<&VerifiedSession>,
+    ) -> Result<Option<PreparedReceipt>, DispatchError> {
+        let Some(identity) = identity else {
+            return Ok(None);
+        };
+        self.prepare_request(request, Some(identity)).await
+    }
+
+    async fn prepare_request(
+        &self,
+        request: ReceiptRequest<'_>,
+        verified: Option<&VerifiedSession>,
+    ) -> Result<Option<PreparedReceipt>, DispatchError> {
+        let Some(session_id) = receipt_session_id(request.session_id) else {
+            return Ok(None);
+        };
+        if let Some(identity) = verified
+            && (request.scope != EpochScope::Local
+                || request.envelope_id.is_empty()
+                || session_id != identity.session_id().to_string())
+        {
+            return Ok(None);
+        }
+
+        let now = (self.clock)();
+        let stored = match self
+            .carry_forward(&session_id, request.envelope_id, now, verified)
+            .await
+        {
+            Ok(stored) => stored,
+            Err(_) => {
+                tracing::warn!(
+                    envelope_id = request.envelope_id,
+                    "Failed to carry undelivered hook receipt forward"
+                );
+                None
+            }
+        };
+        let carried = stored.is_some();
+        let payload =
+            staged_payload(stored.as_deref(), request.staged_effects).map_err(store_error)?;
+        if request.skip_empty_receipt
+            && payload.is_none()
+            && !carried
+            && request.execution_num.is_none()
+        {
+            return Ok(None);
+        }
+        self.prepare_receipt(
+            &session_id,
+            request.envelope_id,
+            payload.as_deref(),
+            request.execution_num,
+            now,
+            verified,
+        )
+        .await
+        .map_err(store_error)
     }
 
     /// `release_and_reprepare_for_session`: in its own transaction, move the session's
@@ -56,6 +112,7 @@ impl HubReceiptPreparation {
         session_id: &str,
         envelope_id: &str,
         now: DateTime<Utc>,
+        verified: Option<&VerifiedSession>,
     ) -> anyhow::Result<Option<String>> {
         if envelope_id.starts_with("live-") {
             return Ok(None);
@@ -64,6 +121,11 @@ impl HubReceiptPreparation {
         let grace = timestamp(now - REDELIVERY_GRACE);
         self.pool
             .transaction(None, async |txn: &Transaction<'_>| -> anyhow::Result<_> {
+                if let Some(identity) = verified
+                    && !identity.lock_matching_row(txn).await?
+                {
+                    return Ok(None);
+                }
                 let Some(candidate) = txn
                     .query_opt(
                         "SELECT receipt_id::text, state FROM hook_receipt_effects
@@ -126,11 +188,17 @@ impl HubReceiptPreparation {
         payload: Option<&str>,
         execution_num: Option<i64>,
         now: DateTime<Utc>,
-    ) -> anyhow::Result<PreparedReceipt> {
+        verified: Option<&VerifiedSession>,
+    ) -> anyhow::Result<Option<PreparedReceipt>> {
         let execution = execution_num.map(i32::try_from).transpose()?;
         let at = timestamp(now);
         self.pool
             .transaction(None, async |txn: &Transaction<'_>| -> anyhow::Result<_> {
+                if let Some(identity) = verified
+                    && !identity.lock_matching_row(txn).await?
+                {
+                    return Ok(None);
+                }
                 let existing = txn
                     .query_opt(
                         "SELECT receipt_id::text, original_envelope_id, delivery_generation, state,
@@ -180,7 +248,7 @@ impl HubReceiptPreparation {
                             .transpose()?,
                         None => None,
                     };
-                    return receipt(receipt_id, existing.try_get(1)?, generation, count);
+                    return receipt(receipt_id, existing.try_get(1)?, generation, count).map(Some);
                 }
                 let count = match execution {
                     Some(execution) => Some(
@@ -210,7 +278,7 @@ impl HubReceiptPreparation {
                         &[&envelope_id, &session_id, &payload.unwrap_or("{}"), &at],
                     )
                     .await?;
-                receipt(inserted.try_get(0)?, envelope_id.to_owned(), 1, count)
+                receipt(inserted.try_get(0)?, envelope_id.to_owned(), 1, count).map(Some)
             })
             .await
     }
@@ -221,45 +289,7 @@ impl ReceiptPreparation for HubReceiptPreparation {
         &'a self,
         request: ReceiptRequest<'a>,
     ) -> BoxFut<'a, Result<Option<PreparedReceipt>, DispatchError>> {
-        Box::pin(async move {
-            let Some(session_id) = receipt_session_id(request.session_id) else {
-                return Ok(None);
-            };
-            let now = (self.clock)();
-            let stored = match self
-                .carry_forward(&session_id, request.envelope_id, now)
-                .await
-            {
-                Ok(stored) => stored,
-                Err(_) => {
-                    tracing::warn!(
-                        envelope_id = request.envelope_id,
-                        "Failed to carry undelivered hook receipt forward"
-                    );
-                    None
-                }
-            };
-            let carried = stored.is_some();
-            let payload =
-                staged_payload(stored.as_deref(), request.staged_effects).map_err(store_error)?;
-            if request.skip_empty_receipt
-                && payload.is_none()
-                && !carried
-                && request.execution_num.is_none()
-            {
-                return Ok(None);
-            }
-            self.prepare_receipt(
-                &session_id,
-                request.envelope_id,
-                payload.as_deref(),
-                request.execution_num,
-                now,
-            )
-            .await
-            .map(Some)
-            .map_err(store_error)
-        })
+        Box::pin(self.prepare_request(request, None))
     }
 }
 
