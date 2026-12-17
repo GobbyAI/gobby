@@ -86,6 +86,12 @@ pub fn code_index_id_for_root(root: &Path) -> String {
     let canonical = root
         .canonicalize()
         .unwrap_or_else(|_| absolute_fallback(root));
+    code_index_id_for_canonical_root(&canonical)
+}
+
+/// The code-index ID of a root already in canonical form. The path is only hashed as a name;
+/// nothing on disk is consulted.
+pub fn code_index_id_for_canonical_root(canonical: &Path) -> String {
     Uuid::new_v5(
         &CODE_INDEX_UUID_NAMESPACE,
         canonical.to_string_lossy().as_bytes(),
@@ -100,8 +106,13 @@ pub fn code_index_id_for_root(root: &Path) -> String {
 /// rejected as a whole. A marker with none of them is a legacy overlay with no pin.
 pub fn read_isolation_marker(project_root: &Path) -> Option<IsolationMarker> {
     let path = project_root.join(".gobby").join("isolation.json");
-    let contents = std::fs::read_to_string(path).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&contents).ok()?;
+    parse_isolation_marker(&std::fs::read_to_string(path).ok()?)
+}
+
+/// The isolated-root marker the `contents` of a `.gobby/isolation.json` describe, by the same
+/// rules as [`read_isolation_marker`].
+pub fn parse_isolation_marker(contents: &str) -> Option<IsolationMarker> {
+    let json: serde_json::Value = serde_json::from_str(contents).ok()?;
     let parent_project_path = string_field(&json, "parent_project_path");
     let parent_project_id = string_field(&json, "parent_project_id");
     let pin = match (
@@ -195,10 +206,17 @@ fn read_project_id_from(path: &Path) -> anyhow::Result<String> {
         .with_context(|| format!("failed to read {}", path.display()))?;
     let json: serde_json::Value = serde_json::from_str(&contents)
         .with_context(|| format!("failed to parse {}", path.display()))?;
-    json.get("id")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .with_context(|| format!("'id' field not found in {}", path.display()))
+    project_id_field(&json).with_context(|| format!("'id' field not found in {}", path.display()))
+}
+
+/// The project id in the `contents` of a `.gobby/project.json` or `.gobby/gcode.json`.
+pub fn parse_project_id(contents: &str) -> anyhow::Result<String> {
+    let json: serde_json::Value = serde_json::from_str(contents).context("failed to parse")?;
+    project_id_field(&json).context("'id' field not found")
+}
+
+fn project_id_field(json: &serde_json::Value) -> Option<String> {
+    json.get("id").and_then(|v| v.as_str()).map(String::from)
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Configuration resolution for gcode.
 
+pub(crate) mod anchored;
 mod context;
 mod layers;
 mod managed_scope;

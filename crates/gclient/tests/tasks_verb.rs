@@ -22,7 +22,227 @@ fn project_dir() -> TempDir {
     cwd
 }
 
-async fn replay_show(case_name: &str, response: Value) {
+const LIST_PATH: &str = "/api/operator/tasks/list";
+const RESOLVE_PATH: &str = "/api/operator/tasks/resolve";
+
+fn recorded_list_rows() -> Value {
+    let golden = CliGolden::load("cli_v2_tasks_list_json").expect("recorded task list JSON");
+    serde_json::from_str(&golden.response.stdout).expect("recorded full task rows")
+}
+
+async fn replay_list(case: &str, rows: Value) -> usize {
+    let golden = CliGolden::load(case).expect("recorded task list case");
+    assert_eq!(golden.invocation.cwd.as_deref(), Some("project"));
+    let daemon = MockDaemon::start("operator").await;
+    let makes_request = case != "cli_v2_tasks_list_bad_state";
+    if makes_request {
+        daemon.enqueue(
+            "POST",
+            LIST_PATH,
+            200,
+            json!({"rows": rows, "ancestors": []}),
+        );
+    }
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = tasks::run_recorded(&golden.invocation.argv[1..], cwd.path(), &client).await;
+    golden.assert_output(output.exit, &output.stdout, &output.stderr);
+
+    let requests = daemon.requests();
+    if let Some(request) = requests.first() {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, LIST_PATH);
+        assert_eq!(request.authorization.as_deref(), Some("Bearer operator"));
+        let body = request.body.as_ref().expect("operator list request body");
+        assert_eq!(body["all_projects"], false);
+        assert_eq!(
+            body["closed"],
+            if case == "cli_v2_tasks_list_closed" {
+                json!(true)
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(
+            body["include_ancestors"],
+            case == "cli_v2_tasks_list_closed"
+        );
+    }
+    requests.len()
+}
+
+#[tokio::test]
+async fn list_replays_seeded_tasks() {
+    assert_eq!(
+        replay_list("cli_v2_tasks_list_seeded", recorded_list_rows()).await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn list_replays_closed_tasks() {
+    let rows = recorded_list_rows();
+    let closed = rows
+        .as_array()
+        .expect("full task rows")
+        .iter()
+        .filter(|row| row["state"]["is_closed"] == true)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        replay_list("cli_v2_tasks_list_closed", json!(closed)).await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn list_replays_full_row_json() {
+    assert_eq!(
+        replay_list("cli_v2_tasks_list_json", recorded_list_rows()).await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn list_replays_invalid_state_without_request() {
+    assert_eq!(
+        replay_list("cli_v2_tasks_list_bad_state", Value::Null).await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn list_keeps_filtered_ancestors_out_of_the_task_count() {
+    let daemon = MockDaemon::start("operator").await;
+    let rows = recorded_list_rows();
+    daemon.enqueue(
+        "POST",
+        LIST_PATH,
+        200,
+        json!({"rows": [&rows[1]], "ancestors": [&rows[0]]}),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = tasks::run(
+        &["list".into(), "--state".into(), "blocked".into()],
+        cwd.path(),
+        &client,
+    )
+    .await;
+    assert!(output.stdout.starts_with("Found 1 blocked tasks:\n"));
+    assert!(output.stdout.contains("Synthetic parent epic"));
+    assert!(output.stdout.contains("└── Synthetic child task"));
+    assert_eq!(output.exit, 0);
+    assert!(output.stderr.is_empty());
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    let body = requests[0]
+        .body
+        .as_ref()
+        .expect("operator list request body");
+    assert_eq!(body["state"], "blocked");
+    assert_eq!(body["include_ancestors"], true);
+}
+
+#[tokio::test]
+async fn show_resolves_abbreviated_id() {
+    let daemon = MockDaemon::start("operator").await;
+    let prefix = &TASK_ID[..8];
+    daemon.enqueue(
+        "POST",
+        RESOLVE_PATH,
+        200,
+        json!({"count": 1, "matches": [{"id": TASK_ID, "title": "Synthetic task"}]}),
+    );
+    daemon.enqueue(
+        "POST",
+        TOOL_PATH,
+        200,
+        json!({"success": true, "result": {
+            "id": TASK_ID,
+            "title": "Synthetic task",
+            "priority": 2,
+            "task_type": "task",
+            "created_at": CREATED,
+            "updated_at": CREATED,
+            "state": {}
+        }}),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = tasks::run(&["show".into(), prefix.into()], cwd.path(), &client).await;
+    assert!(
+        output.stdout.starts_with("Task: Synthetic task\n"),
+        "{}",
+        output.stderr
+    );
+    assert_eq!(output.exit, 0);
+    assert!(output.stderr.is_empty());
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body, Some(json!({"prefix": prefix})));
+    assert_eq!(
+        requests[1].body,
+        Some(json!({"task_id": TASK_ID, "brief": true}))
+    );
+}
+
+#[tokio::test]
+async fn show_reports_abbreviated_id_with_no_match() {
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue(
+        "POST",
+        RESOLVE_PATH,
+        200,
+        json!({"count": 0, "matches": []}),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = tasks::run(&["show".into(), "cafe".into()], cwd.path(), &client).await;
+    assert_eq!(output.stderr, "Task 'cafe' not found\n");
+    assert_eq!(output.exit, 0);
+    assert!(output.stdout.is_empty());
+    assert_eq!(daemon.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn show_reports_abbreviated_id_ambiguity() {
+    let daemon = MockDaemon::start("operator").await;
+    let matches = (1..=5)
+        .map(|i| {
+            json!({
+                "id": format!("cafe0000-0000-4000-a000-{i:012}"),
+                "title": format!("Synthetic task {i}")
+            })
+        })
+        .collect::<Vec<_>>();
+    daemon.enqueue(
+        "POST",
+        RESOLVE_PATH,
+        200,
+        json!({"count": 7, "matches": matches}),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = tasks::run(&["show".into(), "cafe".into()], cwd.path(), &client).await;
+    assert_eq!(
+        output.stderr,
+        concat!(
+            "Ambiguous task ID 'cafe' matches 7 tasks:\n",
+            "  cafe0000-0000-4000-a000-000000000001: Synthetic task 1\n",
+            "  cafe0000-0000-4000-a000-000000000002: Synthetic task 2\n",
+            "  cafe0000-0000-4000-a000-000000000003: Synthetic task 3\n",
+            "  cafe0000-0000-4000-a000-000000000004: Synthetic task 4\n",
+            "  cafe0000-0000-4000-a000-000000000005: Synthetic task 5\n",
+            "  ... and 2 more\n"
+        )
+    );
+    assert_eq!(output.exit, 0);
+    assert!(output.stdout.is_empty());
+    assert_eq!(daemon.requests().len(), 1);
+}
+
+async fn replay_show(case_name: &str, response: Value) -> usize {
     let golden = CliGolden::load(case_name).expect("recorded task show case");
     assert_eq!(golden.invocation.cwd.as_deref(), Some("project"));
     assert!(golden.invocation.stdin.is_none());
@@ -46,25 +266,27 @@ async fn replay_show(case_name: &str, response: Value) {
         &output.stderr,
     );
     let requests = daemon.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].method, "POST");
-    assert_eq!(requests[0].target, TOOL_PATH);
+    let request = requests.first().expect("task show request");
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.target, TOOL_PATH);
+    assert_eq!(request.authorization.as_deref(), Some("Bearer operator"));
     assert_eq!(
-        requests[0].authorization.as_deref(),
-        Some("Bearer operator")
-    );
-    assert_eq!(
-        requests[0].body,
+        request.body,
         Some(json!({"task_id": arguments[1], "brief": true}))
     );
     let missing_argument = tasks::run(&["show".into()], cwd.path(), &client).await;
     assert_eq!(missing_argument.exit, 2);
-    assert_eq!(daemon.requests().len(), 1, "usage error sent no request");
+    assert_eq!(
+        daemon.requests().len(),
+        requests.len(),
+        "usage error sent no request"
+    );
+    requests.len()
 }
 
 #[tokio::test]
 async fn show_child_matches_recorded_cli() {
-    replay_show(
+    let requests = replay_show(
         "cli_v2_tasks_show_child",
         json!({
             "success": true,
@@ -85,15 +307,17 @@ async fn show_child_matches_recorded_cli() {
         }),
     )
     .await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
 async fn show_missing_matches_recorded_cli() {
-    replay_show(
+    let requests = replay_show(
         "cli_v2_tasks_show_unknown_task",
         json!({"success": false, "found": false, "error": "Task #99 not found in project"}),
     )
     .await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
@@ -205,6 +429,26 @@ async fn operator_preserves_project_header_and_does_not_follow_redirect() {
             2
         );
     }
+}
+
+#[tokio::test]
+async fn operator_refuses_control_characters_in_path_segments() {
+    let daemon = MockDaemon::start("operator").await;
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("client");
+    for segment in ["one\ttwo", "one\rtwo", "one\ntwo"] {
+        let result = client
+            .request(Method::GET, &["probe", segment], &[], None, None)
+            .await;
+        assert_eq!(
+            result.err().map(|error| error.code),
+            Some(2),
+            "invalid segment {segment:?} must be rejected as usage"
+        );
+    }
+    assert!(
+        daemon.requests().is_empty(),
+        "invalid segments sent no request"
+    );
 }
 
 #[test]

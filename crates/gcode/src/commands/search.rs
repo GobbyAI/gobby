@@ -8,7 +8,7 @@ mod scoped_fetch;
 
 pub use scoped_fetch::{search_content, search_symbol, search_text};
 
-use crate::commands::{indexed_paths, scope, token_budget};
+use crate::commands::{indexed_paths, token_budget};
 use crate::config::Context;
 use crate::db;
 use crate::models::{SearchWarning, SearchWarningCause, SearchWarningLane, Symbol};
@@ -338,7 +338,7 @@ fn symbol_matches_local_filters(
     kind.is_none_or(|k| symbol.kind == k)
         && language.is_none_or(|lang| symbol.language == lang)
         && path_matches_filters(path_patterns, &symbol.file_path)
-        && scope::path_exists_in_current_project(ctx, &symbol.file_path)
+        && indexed_paths::present(ctx, &symbol.file_path)
 }
 
 /// Resolves graph-merged symbol IDs to visible symbols in merged order. IDs held
@@ -414,7 +414,7 @@ fn path_matches_filters(path_patterns: &[glob::Pattern], file_path: &str) -> boo
 
 fn filtered_fetch_cap_hint() -> String {
     format!(
-        "Path-filtered search hit the fetch cap of {}; refine the query or paths for complete totals.",
+        "Filtered search hit the fetch cap of {}; refine the query or paths for complete totals.",
         fts::FILTERED_FETCH_CAP
     )
 }
