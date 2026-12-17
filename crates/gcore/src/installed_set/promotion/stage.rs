@@ -15,7 +15,7 @@ use crate::installed_set::{
     OUTPUT_LIMIT, PROBE_TIMEOUT, ProbeError, SET_MEMBERS, capture_probe, exit_code, native_bin_name,
 };
 
-use super::release::file_digest;
+use super::release::{ReleaseIdentity, file_digest, native::probe_native_version};
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +27,14 @@ pub struct StageRequest<'a> {
     pub bin_dir: &'a Path,
     pub version: &'a str,
     pub allow_unstamped_ghook: bool,
+}
+
+/// A local companion component and its admitted unsigned release identity.
+pub struct ComponentStageRequest<'a> {
+    pub member: &'a str,
+    pub source: &'a Path,
+    pub bin_dir: &'a Path,
+    pub identity: &'a ReleaseIdentity,
 }
 
 /// Owns a private staging directory until the caller swaps or drops the copy.
@@ -100,6 +108,21 @@ pub fn stage_candidate(
     prepare: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<StagedCandidate, String> {
     stage_with(request, ad_hoc_sign, probe_runtime_stamp, prepare)
+}
+
+/// Prepare one companion component in an owning private directory.
+pub fn stage_component_candidate(
+    request: ComponentStageRequest<'_>,
+) -> Result<StagedCandidate, String> {
+    stage_component_with(request, ad_hoc_sign, probe_native_version)
+}
+
+fn stage_component_with(
+    _request: ComponentStageRequest<'_>,
+    _sign: impl FnOnce(&Path) -> Result<(), String>,
+    _probe_version: impl FnOnce(&Path) -> Option<String>,
+) -> Result<StagedCandidate, String> {
+    Err("component staging unavailable".to_owned())
 }
 
 pub(super) fn stage_with(
