@@ -13,6 +13,7 @@ use crate::installed_set::native_bin_name;
 use crate::version_pins::MANAGED_BIN_VERSION_PINS;
 
 pub mod native;
+pub mod workspace;
 
 #[cfg(test)]
 mod tests;

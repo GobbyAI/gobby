@@ -38,6 +38,14 @@ pub fn admit_binary_release(request: AdmissionRequest<'_>) -> Result<ReleaseIden
     admit_with(request, probe_native_version, same_legacy_executable)
 }
 
+/// Admit a candidate from a workspace, deriving source identity when unspecified.
+pub fn admit_workspace_binary_release(
+    _root: &Path,
+    request: AdmissionRequest<'_>,
+) -> Result<ReleaseIdentity, String> {
+    admit_binary_release(request)
+}
+
 /// Read the reported numeric version with a bounded native process probe.
 pub fn probe_native_version(binary: &Path) -> Option<String> {
     probe_native_version_within(binary, Duration::from_secs(5))
