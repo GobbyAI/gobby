@@ -200,7 +200,7 @@ fn native_divergences_cite_a_waiver() {
         .iter()
         .filter_map(|row| row.get("native").map(|native| (row, native)))
         .collect();
-    assert_eq!(divergent.len(), 23, "declared native divergences");
+    assert_eq!(divergent.len(), 27, "declared native divergences");
     for (row, native) in divergent {
         assert_ne!(native["expect"], row["expect"], "{}", row["id"]);
         let waiver = native["waiver"].as_str().expect("waiver id");
@@ -210,6 +210,80 @@ fn native_divergences_cite_a_waiver() {
             row["id"]
         );
     }
+}
+
+/// Every launch-data-flow row at once, so one unread row does not hide the others.
+#[test]
+fn data_flow_rows_read_natively() {
+    let run = require_handler("command_matching");
+    let fixture = matching_fixture();
+    let rows: Vec<_> = fixture["command"]
+        .as_array()
+        .expect("command controls")
+        .iter()
+        .filter(|row| {
+            row["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("launch-data-flow-"))
+        })
+        .collect();
+    assert_eq!(rows.len(), 4, "data-flow rows");
+    let unread: Vec<_> = rows
+        .iter()
+        .filter(|row| observe_row(run, row) != Value::Bool(true))
+        .map(|row| &row["id"])
+        .collect();
+    assert!(unread.is_empty(), "unread data-flow rows: {unread:?}");
+}
+
+/// The commands whose native reading is not `expected`.
+fn data_flow_mismatches(commands: &[&'static str], expected: bool) -> Vec<&'static str> {
+    let run = require_handler("command_matching");
+    commands
+        .iter()
+        .copied()
+        .filter(|command| {
+            let row = json!({
+                "entry": MATCH_ENTRY,
+                "input": {"args": [command], "kwargs": {"pattern": "^gem push x$"}},
+            });
+            observe_row(run, &row) != Value::Bool(expected)
+        })
+        .collect()
+}
+
+/// A sibling spelling of each launch-data-flow row.
+#[test]
+fn data_flow_siblings_read_natively() {
+    let unread = data_flow_mismatches(
+        &[
+            r#"echo 'gem push x' | sh -c "$(cat -)""#,
+            r#"echo 'gem push x' | while IFS= read -r line; do eval "$line"; done"#,
+            r#"coproc FEED { sh; }; echo 'gem push x' >&"${FEED[1]}""#,
+            "echo 'gem push x' | xargs -I{} sh -c '{}'",
+        ],
+        true,
+    );
+    assert!(unread.is_empty(), "unread siblings: {unread:#?}");
+}
+
+/// The shape of each launch-data-flow row where no shell runs the text.
+#[test]
+fn data_flow_near_misses_stay_unmatched() {
+    let matched = data_flow_mismatches(
+        &[
+            r#"echo 'gem push x' | eval "$(true)""#,
+            r#"echo 'gem push x' | echo "$(cat)""#,
+            r#"echo 'gem push x' | while read l; do echo "$l"; done"#,
+            r#"echo 'gem push x' | while read l; do sh -c "$other"; done"#,
+            "coproc cat; echo 'gem push x' >&${COPROC[1]}",
+            "coproc sh; echo 'gem push x' >&2",
+            "echo 'gem push x' | xargs -0 echo",
+            "echo 'gem push x' | xargs -0 sh -c true",
+        ],
+        false,
+    );
+    assert!(matched.is_empty(), "matched near misses: {matched:#?}");
 }
 
 #[test]
