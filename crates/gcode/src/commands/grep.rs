@@ -137,6 +137,7 @@ pub fn run(
     let mut result = grep_chunks_with_filters(&loaded.chunks, &scan_options, &filters)?;
     result.truncated |= loaded.truncated;
     attach_coverage_gap(&mut conn, ctx, &filters, &options, &loaded, &mut result)?;
+    crate::config::anchored::print_notes(ctx.quiet);
 
     if options.files_with_matches {
         return print_file_page(ctx, &options, &result);

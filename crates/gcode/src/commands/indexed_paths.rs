@@ -17,7 +17,14 @@ pub(super) fn valid_indexed_paths(
     file_paths: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     let candidates: Vec<String> = file_paths.iter().cloned().collect();
-    indexed_file_paths(conn, ctx, &candidates)
+    let indexed = indexed_file_paths(conn, ctx, &candidates);
+    // A held checkout answers by its descriptor; a name is never resolved to find the file.
+    if let Some(anchor) = crate::config::anchored::current() {
+        return crate::config::anchored::reachable(anchor, indexed)
+            .into_iter()
+            .collect();
+    }
+    indexed
         .into_iter()
         .filter(|file_path| scope::path_exists_in_current_project(ctx, file_path))
         .collect()
