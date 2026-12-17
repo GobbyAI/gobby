@@ -1,5 +1,7 @@
 //! Pipeline definition rows and storage operations.
 
+#[path = "import/write.rs"]
+pub(crate) mod landed_import;
 mod mutations;
 
 pub use mutations::DefinitionPatch;
@@ -141,43 +143,13 @@ impl PipelineStore {
 
     pub async fn create(
         &self,
-        input: CreateDefinition,
+        mut input: CreateDefinition,
     ) -> Result<PipelineDefinitionRow, DomainError> {
-        let mut definition = parse_definition(input.definition_json)?;
-        let canvas = parse_canvas(input.canvas_json)?;
-        let tags = input.tags.map(Value::from);
-        let source = input.source.as_str();
+        input.definition_json = parse_definition(input.definition_json.take())?;
+        input.canvas_json = parse_canvas(input.canvas_json.take())?;
 
         self.pool
-            .transaction(None, async |txn| {
-                validate_definition_regex(txn, &input.name, &definition).await?;
-                definition["name"] = Value::String(input.name.clone());
-                let row = txn
-                    .query_opt(
-                        "INSERT INTO pipeline_definitions
-                    (id, project_id, name, description, enabled, version, definition_json,
-                     canvas_json, source, tags)
-                 VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9)
-                 ON CONFLICT (name, project_id) WHERE deleted_at IS NULL DO NOTHING
-                 RETURNING *",
-                        &[
-                            &input.project_id,
-                            &input.name,
-                            &input.description,
-                            &input.enabled,
-                            &input.version,
-                            &definition,
-                            &canvas,
-                            &source,
-                            &tags,
-                        ],
-                    )
-                    .await?
-                    .ok_or_else(|| WriteError(live_name_conflict(&input.name, input.project_id)))?;
-                let row = PipelineDefinitionRow::from_row(&row).map_err(WriteError)?;
-                touch_revision_in_pool(txn, "pipelines").await?;
-                Ok(row)
-            })
+            .transaction(None, async |txn| insert_definition(txn, input).await)
             .await
             .map_err(|error: WriteError| error.0)
     }
@@ -251,6 +223,41 @@ impl PipelineStore {
             .map_err(DomainError::internal)?;
         rows.iter().map(PipelineDefinitionRow::from_row).collect()
     }
+}
+
+async fn insert_definition(
+    txn: &Transaction<'_>,
+    mut input: CreateDefinition,
+) -> Result<PipelineDefinitionRow, WriteError> {
+    let tags = input.tags.map(Value::from);
+    let source = input.source.as_str();
+    validate_definition_regex(txn, &input.name, &input.definition_json).await?;
+    input.definition_json["name"] = Value::String(input.name.clone());
+    let row = txn
+        .query_opt(
+            "INSERT INTO pipeline_definitions
+             (id, project_id, name, description, enabled, version, definition_json,
+              canvas_json, source, tags)
+             VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (name, project_id) WHERE deleted_at IS NULL DO NOTHING
+             RETURNING *",
+            &[
+                &input.project_id,
+                &input.name,
+                &input.description,
+                &input.enabled,
+                &input.version,
+                &input.definition_json,
+                &input.canvas_json,
+                &source,
+                &tags,
+            ],
+        )
+        .await?
+        .ok_or_else(|| WriteError(live_name_conflict(&input.name, input.project_id)))?;
+    let row = PipelineDefinitionRow::from_row(&row).map_err(WriteError)?;
+    touch_revision_in_pool(txn, "pipelines").await?;
+    Ok(row)
 }
 
 fn parse_definition(value: Value) -> Result<Value, DomainError> {

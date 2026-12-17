@@ -14,9 +14,11 @@ use uuid::Uuid;
 use super::{WriteError, column, task_json};
 
 mod authority;
+mod delegation;
 mod escalation;
 
 pub(crate) use authority::{ClaimAuthorityRefusal, require_claim_authority_locked};
+pub(crate) use delegation::{TaskDelegation, delegate_task};
 pub(crate) use escalation::{
     EscalationOutcome, ParentNotice, TaskEscalation, de_escalate_claimed, escalate_claimed,
 };

@@ -165,7 +165,14 @@ async fn attribute(tx: &Transaction<'_>, request: Request<'_>) -> Result<Value, 
                 return Ok(machine_mismatch("session", session, target_machine, local));
             }
             if current_session == Some(session)
-                && let Some(refusal) = frozen_refusal(tx, kind, id, session, local).await?
+                && let Some(refusal) = frozen_refusal(
+                    tx,
+                    &format!("claim_{}", kind.name()),
+                    Some((kind, id)),
+                    session,
+                    local,
+                )
+                .await?
             {
                 return Ok(refusal);
             }
@@ -225,10 +232,13 @@ async fn attribute(tx: &Transaction<'_>, request: Request<'_>) -> Result<Value, 
     }
 }
 
-async fn frozen_refusal(
+/// Python's `frozen_workspace_refusal` (`agents/frozen_workspace.py:44-86`) for a session
+/// in a live agent run: a claim of a checkout other than the run's bound one, or a create
+/// (`claimed` is `None`) the caller has already found to be for the session's own task.
+pub(crate) async fn frozen_refusal(
     tx: &Transaction<'_>,
-    kind: Kind,
-    checkout: Uuid,
+    action: &str,
+    claimed: Option<(Kind, Uuid)>,
     session: Uuid,
     local: Uuid,
 ) -> Result<Option<Value>, TransactionError> {
@@ -248,12 +258,14 @@ async fn frozen_refusal(
     let run: Uuid = row.try_get(0)?;
     let worktree: Option<Uuid> = row.try_get(1)?;
     let clone: Option<Uuid> = row.try_get(2)?;
-    let bound = match kind {
-        Kind::Worktree => worktree,
-        Kind::Clone => clone,
-    };
-    if bound == Some(checkout) {
-        return Ok(None);
+    if let Some((kind, checkout)) = claimed {
+        let bound = match kind {
+            Kind::Worktree => worktree,
+            Kind::Clone => clone,
+        };
+        if bound == Some(checkout) {
+            return Ok(None);
+        }
     }
     let workspace = if let Some(id) = worktree {
         row.try_get::<_, Option<String>>(3)?
@@ -264,14 +276,13 @@ async fn frozen_refusal(
     } else {
         "the checkout it launched in".to_owned()
     };
-    let label = kind.name();
     Ok(Some(json!({
         "success": false,
         "error_code": "run_workspace_frozen",
-        "error": format!("claim_{label} refused: agent run {run} has its gcode code-index overlay and \
+        "error": format!("{action} refused: agent run {run} has its gcode code-index overlay and \
             SRT write scope frozen at launch to {workspace}. A workspace it creates or claims mid-run \
             stays outside both (gcode code_overlay_mismatch, writes denied). Branch inside the bound \
-            workspace instead (`git switch -c <branch> <base>`), or ask the launch owner to resume this \
+            workspace instead (git switch -c <branch> <base>), or ask the launch owner to resume this \
             session bound to the other workspace."),
     })))
 }
@@ -329,7 +340,7 @@ fn session_refusal(outcome: SessionReference, reference: &str, project: Uuid) ->
     failure(error.to_string())
 }
 
-async fn resolve_task(
+pub(crate) async fn resolve_task(
     tx: &Transaction<'_>,
     reference: &str,
     project: Uuid,

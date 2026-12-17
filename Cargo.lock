@@ -2887,6 +2887,8 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing",
+ "unicode-normalization",
+ "unicode-properties",
  "uuid",
 ]
 
@@ -3487,6 +3489,7 @@ dependencies = [
  "futures-util",
  "gobby-core",
  "gobby-runtime",
+ "gobby-voice-wire",
  "regex",
  "reqwest",
  "schemars",
@@ -3498,6 +3501,15 @@ dependencies = [
  "tokio",
  "tokio-util",
  "whisper-rs",
+]
+
+[[package]]
+name = "gobby-voice-wire"
+version = "0.5.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

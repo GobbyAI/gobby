@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::{WriteError, column, isoformat};
 
 /// `LIVE_SESSION_STATUS_ORDER` (src/gobby/storage/sessions/_constants.py:43-52).
-const LIVE_STATUSES: &[&str] = &[
+pub(super) const LIVE_STATUSES: &[&str] = &[
     "active",
     "paused",
     "waiting",
