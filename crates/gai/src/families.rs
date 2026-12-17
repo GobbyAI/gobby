@@ -1,27 +1,84 @@
-//! The two dormant AI route families. Each owns its prefixes, mounts no route and claims
-//! no request, so the front door proxies every request under them to Python. AI-1B and AI-2
-//! mount their rows when they bind admission.
+//! Native AI routes and the dormant provider-management family.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use axum::Json;
 use axum::Router;
-use axum::http::Method;
 use axum::http::request::Parts;
+use axum::http::{Method, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use gobby_core::admission::grant::{
+    GrantRequirement, RequiredCapability, RuntimeGrantCaller, claims_row,
+};
 use gobby_core::family::lifecycle::{Activation, FamilyMode, HookError, StopFailure, StopMode};
 use gobby_core::route_family::{BoxFut, RouteFamily};
 
 use crate::AiState;
+use crate::llm::chat::{ChatCompletion, ChatRequest, ChatService, chat_router};
 use crate::llm::generate::generation_router;
+use crate::llm::generation::GenerationError;
+use crate::llm::status::{VoiceStatusSource, llm_status};
 use crate::providers::endpoint_composition::ComposedHealth;
+
+const LLM_STATUS: &str = "/api/llm/status";
+static GRANT_ROWS: [GrantRequirement; 6] = [
+    grant_row(Method::POST, "/api/embeddings", "embed", true),
+    grant_row(Method::GET, "/api/embeddings/status", "embed", false),
+    grant_row(Method::GET, "/api/embeddings/doctor", "embed", false),
+    grant_row(Method::GET, LLM_STATUS, "text_generate", false),
+    grant_row(Method::POST, "/api/llm/generate", "text_generate", true),
+    grant_row(Method::POST, "/api/llm/chat/completions", "tool_chat", true),
+];
+
+const fn grant_row(
+    method: Method,
+    path: &'static str,
+    capability: &'static str,
+    effectful: bool,
+) -> GrantRequirement {
+    GrantRequirement {
+        method,
+        path,
+        effectful,
+        required: RequiredCapability {
+            name: capability,
+            mode: Some("daemon"),
+            operation: None,
+        },
+    }
+}
 
 /// The refusal of an activation that a newer transition superseded.
 const SUPERSEDED: &str = "activation superseded by a newer lifecycle transition";
+
+struct UnconfiguredChat;
+
+impl ChatService for UnconfiguredChat {
+    fn complete(
+        &self,
+        _caller: RuntimeGrantCaller,
+        _request: ChatRequest,
+    ) -> BoxFut<'_, Result<ChatCompletion, GenerationError>> {
+        Box::pin(async {
+            Err(GenerationError::Unavailable(
+                crate::llm::generation::CapabilityUnavailable {
+                    provider: None,
+                    model: None,
+                    reason: Some("No available binding for tool_chat".into()),
+                },
+            ))
+        })
+    }
+}
 
 /// The native AI family adapter for daemon composition. Native activation also owns the
 /// configured endpoint health loop until deactivation joins it.
 pub struct AiFamily {
     state: Arc<AiState>,
+    chat: Arc<dyn ChatService>,
+    voice: Option<Arc<dyn VoiceStatusSource>>,
     native: AtomicBool,
     /// The endpoint health owner. Holding this lock is the lifecycle transition: each
     /// activation or deactivation retires the previous owner, installs its successor and
@@ -50,14 +107,28 @@ struct Transitions {
 }
 
 impl AiFamily {
-    /// Bind the configured AI state and start with generation ownership disabled.
+    /// Bind the configured AI state and start with native ownership disabled.
     pub fn new(state: Arc<AiState>) -> Self {
         Self {
             state,
+            chat: Arc::new(UnconfiguredChat),
+            voice: None,
             native: AtomicBool::new(false),
             health: tokio::sync::Mutex::new(Health::Idle),
             transitions: Mutex::new(Transitions::default()),
         }
+    }
+
+    /// Set the service that executes admitted tool chat.
+    pub fn with_chat_service(mut self, chat: Arc<dyn ChatService>) -> Self {
+        self.chat = chat;
+        self
+    }
+
+    /// Mount LLM status only when the daemon supplies its Voice status source.
+    pub fn with_voice_source(mut self, voice: Arc<dyn VoiceStatusSource>) -> Self {
+        self.voice = Some(voice);
+        self
     }
 
     /// Record a lifecycle transition at its entry and return its ticket.
@@ -127,13 +198,37 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AiFamily {
     }
 
     fn router(&self) -> Router<S> {
-        generation_router(Arc::clone(&self.state)).with_state(())
+        let mut router = crate::handlers::handlers(Arc::clone(&self.state))
+            .merge(generation_router(Arc::clone(&self.state)))
+            .merge(chat_router(Arc::clone(&self.chat)));
+        if let Some(voice) = &self.voice {
+            let voice = Arc::clone(voice);
+            let state = Arc::clone(&self.state);
+            router = router.route(
+                LLM_STATUS,
+                get(move || async move {
+                    match voice.status().await {
+                        Ok(voice) => Json(llm_status(&state, &voice)).into_response(),
+                        Err(error) => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({"detail": error.to_string()})),
+                        )
+                            .into_response(),
+                    }
+                }),
+            );
+        }
+        router.with_state(())
     }
 
     fn claims(&self, parts: &Parts) -> bool {
         self.native.load(Ordering::Acquire)
-            && parts.method == Method::POST
-            && parts.uri.path() == "/api/llm/generate"
+            && (parts.uri.path() != LLM_STATUS || self.voice.is_some())
+            && claims_row(parts, &GRANT_ROWS)
+    }
+
+    fn grant_requirements(&self) -> &'static [GrantRequirement] {
+        &GRANT_ROWS
     }
 
     fn activate<'a>(
@@ -149,7 +244,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AiFamily {
                 if let Some(outcome) = transitions.superseded(ticket, self.stopped(&health)) {
                     return outcome;
                 }
-                // The generation route stays unclaimed while the previous owner retires, so
+                // The routes stay unclaimed while the previous owner retires, so
                 // an activation dropped there leaves no claim, and its retirement stays in
                 // the slot.
                 self.native.store(false, Ordering::Release);

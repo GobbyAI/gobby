@@ -167,12 +167,14 @@ impl KeyResolver for StatusKey {
 struct StatusGrants;
 
 impl GrantService for StatusGrants {
-    fn context(&self) -> Option<GrantContext> {
-        Some(GrantContext {
-            deployment_token: STATUS_DEPLOYMENT.into(),
-            fencing_epoch: STATUS_EPOCH,
-            signing_secret: STATUS_SIGNING_SECRET.into(),
-            local_machine_id: Some(STATUS_MACHINE.into()),
+    fn context(&self) -> BoxFut<'_, Result<Option<GrantContext>, LookupError>> {
+        Box::pin(async {
+            Ok(Some(GrantContext {
+                deployment_token: STATUS_DEPLOYMENT.into(),
+                fencing_epoch: STATUS_EPOCH,
+                signing_secret: STATUS_SIGNING_SECRET.into(),
+                local_machine_id: Some(STATUS_MACHINE.into()),
+            }))
         })
     }
 

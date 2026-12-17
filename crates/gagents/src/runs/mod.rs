@@ -4,6 +4,7 @@
 //! [`store::HubRuns`] implements [`RunRowRead`] for the hub. Production callers
 //! will bind it when the run list and detail routes move to Rust.
 
+pub mod child_session;
 pub mod completion;
 pub mod row;
 pub mod store;

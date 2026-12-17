@@ -1,5 +1,7 @@
 //! Whether a presented grant's credential generation is revoked in the hub.
 
+use std::path::Path;
+
 use axum::body::Body;
 use axum::http::Response;
 use gobby_core::grant::{GrantBundle, PrincipalKind};
@@ -8,8 +10,23 @@ use gobby_core::postgres_pool::{Pool, quote_identifier};
 use gobby_core::schema::auth_schema_for;
 use uuid::Uuid;
 
-use crate::RuntimeState;
 use crate::grant::{grant_unavailable, hub_failed, internal, malformed_grant};
+
+/// The grant's revocation status could not be determined.
+#[derive(Debug, thiserror::Error)]
+#[error("grant revocation lookup failed")]
+pub struct GrantRevocationLookupError;
+
+/// Read revocation for a grant whose signature and deployment have been verified.
+pub async fn grant_principal_revoked(
+    home: &Path,
+    pool: &Pool,
+    grant: &GrantBundle,
+) -> Result<bool, GrantRevocationLookupError> {
+    principal_revoked(home, pool, grant)
+        .await
+        .map_err(|_| GrantRevocationLookupError)
+}
 
 /// Python's `_grant_principal_revoked` (runner_init/servers.py:577-595). A grant with no
 /// credential generation, and a managed grant with no execution, is not revoked. A generation
@@ -19,7 +36,7 @@ use crate::grant::{grant_unavailable, hub_failed, internal, malformed_grant};
 /// Python also keeps revoked executions in memory, and adds one only after the hub has marked
 /// its binding, so this read covers them.
 pub(crate) async fn principal_revoked(
-    state: &RuntimeState,
+    home: &Path,
     pool: &Pool,
     grant: &GrantBundle,
 ) -> Result<bool, Box<Response<Body>>> {
@@ -30,7 +47,7 @@ pub(crate) async fn principal_revoked(
     let parse = |id: &str| Uuid::parse_str(id).map_err(|_| Box::new(malformed_grant()));
     let subject = match principal.kind {
         PrincipalKind::Interactive => Subject::Interactive {
-            machine: local_machine(state)?,
+            machine: local_machine(home)?,
             project: parse(&principal.project_id)?,
         },
         PrincipalKind::AgentRun | PrincipalKind::ToolChat | PrincipalKind::Maintenance => {
@@ -87,8 +104,8 @@ enum Subject {
     Managed(Uuid),
 }
 
-fn local_machine(state: &RuntimeState) -> Result<Uuid, Box<Response<Body>>> {
-    let machine = read_machine_id_from_home(&state.home).map_err(|error| {
+fn local_machine(home: &Path) -> Result<Uuid, Box<Response<Body>>> {
+    let machine = read_machine_id_from_home(home).map_err(|error| {
         tracing::error!(target: "gobby.runtime", "gdaemon runtime: machine id unreadable: {error}");
         Box::new(grant_unavailable())
     })?;

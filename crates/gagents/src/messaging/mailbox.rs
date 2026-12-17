@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use super::attachments::{self, AttachmentDraft};
 
+mod completion;
 mod coordination;
 
 #[derive(Clone, Debug, PartialEq)]

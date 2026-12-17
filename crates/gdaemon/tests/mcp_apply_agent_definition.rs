@@ -9,9 +9,16 @@ use std::time::Duration;
 use gobby_core::family::Extensions;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+use gobby_terminals::{
+    WorkspaceEventScope, WorkspaceOpError, WorkspaceRead, WorkspaceReadPorts,
+    WorkspaceReadSelection, WorkspaceReadSnapshot,
+};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use uuid::Uuid;
 
 use crate::fixture_database::migrated_database;
 
@@ -252,10 +259,14 @@ async fn get_attachment(registry: &ToolRegistry, context: ToolContext, id: &str)
 }
 
 fn registry(pool: Arc<Pool>) -> ToolRegistry {
+    registry_with(pool, &mut Extensions::new())
+}
+
+fn registry_with(pool: Arc<Pool>, services: &mut Extensions) -> ToolRegistry {
     production_registry(&mut ServeDeps {
         composer_release: None,
         pool,
-        services: &mut Extensions::new(),
+        services,
         #[cfg(unix)]
         worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
             tokio::sync::watch::channel(None).1,
@@ -265,6 +276,10 @@ fn registry(pool: Arc<Pool>) -> ToolRegistry {
 }
 
 fn fixture(test: impl AsyncFnOnce(Arc<Pool>, ToolRegistry)) {
+    fixture_with(Extensions::new(), test);
+}
+
+fn fixture_with(mut services: Extensions, test: impl AsyncFnOnce(Arc<Pool>, ToolRegistry)) {
     let url = database_url_for_tests().expect("isolated hub URL");
     let guard =
         check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None).expect("isolated hub");
@@ -286,7 +301,7 @@ fn fixture(test: impl AsyncFnOnce(Arc<Pool>, ToolRegistry)) {
         .expect("definition activation fixture runtime")
         .block_on(async {
             seed(&pool).await;
-            let registry = registry(Arc::clone(&pool));
+            let registry = registry_with(Arc::clone(&pool), &mut services);
             test(pool, registry).await;
         });
     database
@@ -495,4 +510,106 @@ async fn apply_agent_definition_hides_the_unavailable_hub_endpoint() {
     };
     assert_eq!(code, "EXECUTION_ERROR");
     assert_eq!(message, "The Gobby PostgreSQL hub is unavailable");
+}
+
+const LABELED_PANE: Uuid = Uuid::from_u128(0x45600000_0000_4000_8000_000000000003);
+
+/// Workspace ports that report each pane the tool asks to announce, and know no pane.
+struct AnnouncedPanes(mpsc::UnboundedSender<Uuid>);
+
+impl WorkspaceReadPorts for AnnouncedPanes {
+    fn publish(&self, _: &str, _: WorkspaceEventScope<'_>, _: Value) {}
+
+    fn read(
+        &self,
+        _: WorkspaceReadSelection,
+        _: bool,
+    ) -> BoxFut<'_, Result<WorkspaceReadSnapshot, WorkspaceOpError>> {
+        panic!("a label announcement reads no snapshot")
+    }
+
+    fn pane(&self, pane: Uuid) -> BoxFut<'_, Result<Option<(String, Value)>, WorkspaceOpError>> {
+        self.0
+            .send(pane)
+            .expect("the test reads every announcement");
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// A pending terminal bound to the session whose pane carries a label.
+async fn seed_labeled_pane(pool: &Pool) {
+    let terminal = "a4560000-0000-4000-8000-000000000001";
+    let workspace = "a4560000-0000-4000-8000-000000000002";
+    let tab = "a4560000-0000-4000-8000-000000000004";
+    pool.get()
+        .await
+        .expect("label fixture connection")
+        .batch_execute(&format!(
+            "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                 project_id, session_id)
+               VALUES ('{terminal}', 'native', 'gobby', 'pending', 'fixture-label',
+                 'a3500000-0000-4000-8000-000000000001', '{PROJECT}', '{SESSION}');
+             INSERT INTO workspaces (id, machine_id, ref, name)
+               VALUES ('{workspace}', 'a3500000-0000-4000-8000-000000000001', 0, 'labels');
+             INSERT INTO workspace_tabs (id, workspace_id, ref, project_id, position, layout)
+               VALUES ('{tab}', '{workspace}', 0, '{PROJECT}', 0,
+                 '{{\"kind\": \"pane\", \"pane_id\": \"{LABELED_PANE}\"}}'::jsonb);
+             INSERT INTO workspace_panes (id, tab_id, ref, terminal_id, owns_terminal, label)
+               VALUES ('{LABELED_PANE}', '{tab}', 0, '{terminal}', true, 'before');"
+        ))
+        .await
+        .expect("seed a labeled pane");
+}
+
+/// A definition change announces each pane whose label it cleared, once, after its commit.
+/// Reapplying the same definition clears nothing and a failed change commits nothing, so
+/// neither announces (`apply_agent_definition.py:315-317`, `runner_broadcasting.py:142-163`).
+#[test]
+fn apply_agent_definition_announces_each_cleared_pane_label() {
+    if isolated_home("apply_agent_definition_announces_each_cleared_pane_label").is_none() {
+        return;
+    }
+    let (asked, mut announced) = mpsc::unbounded_channel();
+    let mut services = Extensions::new();
+    services.insert(WorkspaceRead::new(Arc::new(AnnouncedPanes(asked))));
+    fixture_with(services, async |pool, registry| {
+        seed_labeled_pane(&pool).await;
+        let ctx = || ToolContext {
+            session_id: Some(SESSION.into()),
+            ..ToolContext::default()
+        };
+
+        let answer = apply(&registry, ctx(), json!({"agent": DEFINITION})).await;
+        assert_eq!(answer["status"], "applied", "{answer}");
+        let first = tokio::time::timeout(Duration::from_secs(5), announced.recv()).await;
+        assert_eq!(
+            first.ok().flatten(),
+            Some(LABELED_PANE),
+            "the change announces the pane it cleared"
+        );
+
+        pool.get()
+            .await
+            .expect("relabel connection")
+            .execute(
+                "UPDATE workspace_panes SET label = 'after' WHERE id = $1",
+                &[&LABELED_PANE],
+            )
+            .await
+            .expect("relabel the pane");
+        apply(&registry, ctx(), json!({"agent": DEFINITION})).await;
+        let _ = registry
+            .call(
+                "gobby-agents",
+                "apply_agent_definition",
+                ctx(),
+                json!({"agent": "fixture-missing-definition"}),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            announced.try_recv().is_err(),
+            "only the change that cleared a label announces it, once"
+        );
+    });
 }

@@ -8,9 +8,12 @@ use gobby_core::presence::Presence;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::model::{RegistryEvent, SkillDetails, SkillStats, SkillSummary, SkillUpdate};
+use crate::model::{
+    RegistryEvent, SkillDetails, SkillMetadata, SkillStats, SkillSummary, SkillUpdate,
+};
 use crate::parser::validate_runtime_metadata;
 use crate::repo::{self, Changes};
+use crate::search::is_internal;
 
 pub(crate) mod http;
 pub(crate) mod mutations;
@@ -224,6 +227,36 @@ pub async fn installed_trigger_metadata(
                 .transpose()
                 .map_err(DomainError::internal)?;
             Ok((name, metadata))
+        })
+        .collect()
+}
+
+/// Read one row per skill name visible to `project`, its own row ahead of a global one,
+/// without skill bodies. Python's exclusion selectors also see disabled skills.
+pub async fn visible_skill_metadata(
+    pool: &Pool,
+    project: Option<Uuid>,
+    enabled_only: bool,
+) -> Result<Vec<SkillMetadata>, DomainError> {
+    let rows = pool
+        .transaction(None, async |tx| -> Result<_, Failure> {
+            Ok(repo::list_metadata(tx, project, enabled_only).await?)
+        })
+        .await?;
+    rows.into_iter()
+        .map(|(name, description, source_type, metadata)| {
+            let metadata: Option<Value> = metadata
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(DomainError::internal)?;
+            Ok(SkillMetadata {
+                name,
+                description,
+                internal: metadata.as_ref().is_some_and(is_internal),
+                source_type,
+                metadata,
+            })
         })
         .collect()
 }

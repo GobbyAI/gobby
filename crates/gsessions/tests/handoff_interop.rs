@@ -176,3 +176,136 @@ fn marker_transitions_leave_absent_state_absent() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn exact_dispatch_claim_rejects_duplicates_and_receipt_fences_restore() -> Result<()> {
+    use std::time::Duration;
+
+    use gobby_sessions::handoff_dispatch::{
+        ClaimSite, claim_staged_compact, fail_staged_compact, receipt_staged_compact,
+    };
+
+    with_fixture("active", async |pool, url| {
+        let staged = handoff_python::run(url, PYTHON_STAGE, &json!([CONSUME, false]))?;
+        let handoff_id: Uuid = serde_json::from_value(staged["id"].clone())?;
+        let owner = Uuid::new_v4();
+        let next_owner = Uuid::new_v4();
+        assert!(
+            claim_staged_compact(&pool, SESSION, RESTORE, owner, ClaimSite::Stop)
+                .await?
+                .is_none(),
+            "Stop cannot pick up a different attempt"
+        );
+        assert!(
+            claim_staged_compact(&pool, SESSION, CONSUME, owner, ClaimSite::AfterTool)
+                .await?
+                .is_none(),
+            "AfterTool cannot claim a marker without an armed dispatch gate"
+        );
+        let (first_stop, second_stop) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                claim_staged_compact(&pool, SESSION, CONSUME, owner, ClaimSite::Stop),
+                claim_staged_compact(&pool, SESSION, CONSUME, owner, ClaimSite::Stop),
+            )
+        })
+        .await?;
+        let (first_stop, second_stop) = (first_stop?, second_stop?);
+        assert_ne!(
+            first_stop.is_some(),
+            second_stop.is_some(),
+            "exactly one hook can claim the staged attempt"
+        );
+        let original = first_stop.or(second_stop).expect("one claim");
+        assert_eq!(original.handoff_id, handoff_id);
+        assert_eq!(original.attempt_id, CONSUME);
+        assert_eq!(original.reclaimed_dispatch_started_at, None);
+        let recovered = claim_staged_compact(&pool, SESSION, CONSUME, next_owner, ClaimSite::Stop)
+            .await?
+            .expect("restart can reclaim an abandoned dispatch");
+        assert_eq!(
+            recovered.reclaimed_dispatch_started_at,
+            Some(original.dispatch_started_at)
+        );
+        assert!(!receipt_staged_compact(&pool, &original, SESSION).await?);
+        assert!(
+            !fail_staged_compact(&pool, &original, "compact_unconfirmed", "stale worker").await?
+        );
+        assert_eq!(row(&pool, SESSION).await?["receipts"], 0);
+        assert!(receipt_staged_compact(&pool, &recovered, SESSION).await?);
+        assert!(receipt_staged_compact(&pool, &recovered, SESSION).await?);
+        assert_eq!(row(&pool, SESSION).await?["receipts"], 1);
+        assert!(
+            !fail_staged_compact(&pool, &recovered, "compact_unconfirmed", "late timeout").await?
+        );
+        assert!(!restore_staged_handoff(&pool, SESSION, CONSUME, None).await?);
+        Ok(())
+    })
+}
+
+#[test]
+fn unconfirmed_expiry_releases_only_the_retry_gate_and_preserves_the_payload() -> Result<()> {
+    use chrono::{TimeDelta, Utc};
+    use gobby_sessions::handoff_dispatch::{
+        ClaimSite, CompactExpiry, claim_staged_compact, expire_unconfirmed_compact,
+        fail_staged_compact, prepare_compact_continuation,
+    };
+
+    with_fixture("active", async |pool, url| {
+        let staged = handoff_python::run(url, PYTHON_STAGE, &json!([CONSUME, false]))?;
+        let claim = claim_staged_compact(&pool, SESSION, CONSUME, Uuid::new_v4(), ClaimSite::Stop)
+            .await?
+            .expect("staged attempt is claimed");
+        assert!(prepare_compact_continuation(&pool, &claim).await?);
+        assert!(fail_staged_compact(&pool, &claim, "compact_unconfirmed", "no boundary").await?);
+        let now = Utc::now();
+        assert!(matches!(
+            expire_unconfirmed_compact(&pool, SESSION, CONSUME, now).await?,
+            CompactExpiry::DueAt(_),
+        ));
+        assert!(matches!(
+            expire_unconfirmed_compact(&pool, SESSION, RESTORE, now + TimeDelta::minutes(21))
+                .await?,
+            CompactExpiry::Unchanged,
+        ));
+        let notification = "compact_notification_started_at";
+        pool.transaction(None, async |tx| {
+            tx.execute(
+                "UPDATE session_variables SET variables = variables || $2 WHERE session_id = $1",
+                &[&SESSION, &json!({(notification): now})],
+            )
+            .await
+        })
+        .await?;
+        assert!(matches!(
+            expire_unconfirmed_compact(&pool, SESSION, CONSUME, now + TimeDelta::minutes(21))
+                .await?,
+            CompactExpiry::Unchanged,
+        ));
+        pool.transaction(None, async |tx| {
+            tx.execute(
+                "UPDATE session_variables SET variables = variables - $2 WHERE session_id = $1",
+                &[&SESSION, &notification],
+            )
+            .await
+        })
+        .await?;
+        assert!(matches!(
+            expire_unconfirmed_compact(&pool, SESSION, CONSUME, now + TimeDelta::minutes(21))
+                .await?,
+            CompactExpiry::Released,
+        ));
+        let state = row(&pool, SESSION).await?;
+        assert_eq!(state["receipts"], 0);
+        assert!(state["variables"].get(GATE).is_none());
+        assert!(
+            state["variables"]
+                .get("handoff_compact_continue_pending")
+                .is_none()
+        );
+        assert_eq!(
+            state["variables"][FAILED]["handoff_record_id"],
+            staged["id"]
+        );
+        Ok(())
+    })
+}
