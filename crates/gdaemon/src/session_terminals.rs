@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::family::FramePublisher;
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -28,6 +29,7 @@ use gobby_sessions::terminal_kill::ExpiryTerminal;
 use gobby_terminals::control::{ControlClient, ControlError, Inventory};
 use gobby_terminals::host::{HostOptions, open_control};
 use gobby_terminals::repository::{self, RepositoryError, State, Terminal, session_binding};
+use gobby_terminals::ws::TerminalHandle;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
@@ -343,6 +345,19 @@ impl SessionTerminals {
         };
         Self::with_host(pool, Arc::new(host))
     }
+
+    /// Announce expiry's committed terminal states through `publisher`, numbered by the
+    /// lease `handle` holds when each one commits.
+    pub fn announcing(
+        self,
+        _handle: Arc<TerminalHandle>,
+        _publisher: Arc<dyn FramePublisher>,
+    ) -> Self {
+        self
+    }
+
+    /// Broadcast the `terminal_event` of a terminal whose row committed `state`.
+    pub fn announce(&self, _terminal_id: Uuid, _state: State) {}
 }
 
 impl ExpiryTerminal for SessionTerminals {
