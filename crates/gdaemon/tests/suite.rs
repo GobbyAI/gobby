@@ -267,6 +267,10 @@ mod mcp_cancel;
 mod mcp_client;
 
 #[cfg(all(unix, feature = "mcp-fixture"))]
+#[path = "mcp_client_http.rs"]
+mod mcp_client_http;
+
+#[cfg(all(unix, feature = "mcp-fixture"))]
 #[path = "mcp_client_stdio.rs"]
 mod mcp_client_stdio;
 
