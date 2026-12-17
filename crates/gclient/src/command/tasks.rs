@@ -48,11 +48,15 @@ async fn run_in_terminal(
     client: &OperatorClient,
     terminal: Option<listing::Terminal>,
 ) -> OperatorOutput {
-    if let Some((_, rest)) = arguments
-        .split_first()
-        .filter(|(verb, _)| verb.as_str() == "list")
-    {
-        return listing::run(rest, cwd, client, terminal).await;
+    if let Some((verb, rest)) = arguments.split_first() {
+        let listing = match verb.as_str() {
+            "list" => Some(listing::Verb::List),
+            "ready" => Some(listing::Verb::Ready),
+            _ => None,
+        };
+        if let Some(verb) = listing {
+            return listing::run(verb, rest, cwd, client, terminal).await;
+        }
     }
     let reference = match arguments {
         [verb, reference] if verb == "show" && !reference.starts_with('-') => reference,
