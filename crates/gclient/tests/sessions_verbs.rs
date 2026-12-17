@@ -530,6 +530,33 @@ async fn stats_rejects_unresolved_project_before_listing() {
     assert_eq!(requests[0].target, "/api/projects");
 }
 
+/// The project and usage errors that stats shares with list escape caller text.
+#[tokio::test]
+async fn list_escapes_caller_text_in_errors() {
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue("GET", "/api/projects", 200, json!([]));
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let args = ["list", "-p", "bad\nname"].map(str::to_owned);
+    let output = sessions::run(&args, cwd.path(), &client).await;
+    assert_eq!(output.exit, 1);
+    assert_eq!(output.stderr, "Project not found: bad\\nname\n");
+
+    let args = ["list", "--bad\u{1b}[2J"].map(str::to_owned);
+    let output = sessions::run(&args, cwd.path(), &client).await;
+    assert_eq!(output.exit, 2);
+    assert!(!output.stderr.contains('\u{1b}'), "{}", output.stderr);
+    assert!(
+        output
+            .stderr
+            .ends_with("Error: No such option '--bad\\u{1b}[2J'.\n"),
+        "{}",
+        output.stderr
+    );
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1, "only the project lookup was sent");
+}
+
 #[tokio::test]
 async fn stats_stops_at_ten_thousand_sessions() {
     let daemon = MockDaemon::start("operator").await;
