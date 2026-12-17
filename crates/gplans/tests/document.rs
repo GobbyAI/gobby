@@ -1,5 +1,5 @@
 use anyhow::Result;
-use gobby_plans::document::{compute_fence_mask, decode_plan};
+use gobby_plans::document::{PlanHeading, collect_headings, compute_fence_mask, decode_plan};
 
 #[test]
 fn hashes_original_bytes_and_removes_one_utf8_bom() -> Result<()> {
@@ -86,5 +86,99 @@ fn reports_the_one_based_line_of_an_unclosed_fence() {
     assert_eq!(
         compute_fence_mask(&lines),
         (vec![false, true, true, true], Some(2))
+    );
+}
+
+#[test]
+fn collects_heading_levels_and_source_lines_outside_fences() -> Result<()> {
+    let source = decode_plan(
+        concat!(
+            "# Document title\r\n",
+            "## Preface  \r\n",
+            "   ## Indented\r\n",
+            "##Missing whitespace\r\n",
+            "####### Too deep\r\n",
+            "~~~\r\n",
+            "## Hidden\r\n",
+            "~~~\r\n",
+            "######\tEnd\r\n",
+            "```\r\n",
+            "## Also hidden\r\n",
+        )
+        .as_bytes(),
+    )?;
+    assert_eq!(
+        collect_headings(&source.lines),
+        [
+            PlanHeading {
+                line_index: 1,
+                raw: "## Preface  ",
+                level: 2,
+                section_id: None,
+                title: "Preface"
+            },
+            PlanHeading {
+                line_index: 8,
+                raw: "######\tEnd",
+                level: 6,
+                section_id: None,
+                title: "End"
+            },
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn parses_canonical_section_ids_and_strips_one_title_separator() {
+    let lines = [
+        "## § A12b.3c.Z9 ) First",
+        "### 2.4.: Keep colon",
+        "#### 4a- Fourth  ",
+        "##### 5",
+        "###### 6: Sixth",
+    ];
+    let headings = collect_headings(&lines);
+    let fields: Vec<_> = headings
+        .iter()
+        .map(|heading| (heading.section_id, heading.title))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            (Some("A12b.3c.Z9"), "First"),
+            (Some("2.4"), ": Keep colon"),
+            (Some("4a"), "Fourth"),
+            (Some("5"), ""),
+            (Some("6"), "Sixth"),
+        ]
+    );
+}
+
+#[test]
+fn distinguishes_decimal_ids_from_noncanonical_headings() {
+    let lines = [
+        "##\u{1f}§\u{a0}٣.4\u{a0}: Decimal",
+        "## ² Superscript",
+        "## A٣ ASCII-only prefixed digits",
+        "## 1.2X Shorter matching prefix",
+        "## 8Z Noncanonical suffix",
+        "## \t",
+    ];
+    let headings = collect_headings(&lines);
+    let fields: Vec<_> = headings
+        .iter()
+        .map(|heading| (heading.section_id, heading.title))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            (Some("٣.4"), "Decimal"),
+            (None, "² Superscript"),
+            (None, "A٣ ASCII-only prefixed digits"),
+            (Some("1"), "2X Shorter matching prefix"),
+            (None, "8Z Noncanonical suffix"),
+            (None, ""),
+        ]
     );
 }

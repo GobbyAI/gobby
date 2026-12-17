@@ -6,6 +6,7 @@ mod attachment_view;
 mod cleanup;
 pub mod cli_attachments;
 pub mod family;
+pub mod lifecycle;
 mod query;
 pub mod resume_read;
 mod routes;

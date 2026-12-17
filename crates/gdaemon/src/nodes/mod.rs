@@ -9,6 +9,7 @@ pub mod machines_api;
 #[cfg(all(test, unix))]
 pub(crate) mod mid_spawn;
 pub mod registry;
+pub mod report_inbox;
 pub mod reported_panes;
 #[cfg(unix)]
 pub mod skills;
