@@ -409,8 +409,12 @@ impl NativeLifecycle {
         )
         .await?;
 
-        // core.py:627-669, then evaluation.py:270-291 ahead of the pass (core.py:693-695).
-        let decision = recovery::stop_override(&mut state, turn_end, subagent_stop, &token);
+        // core.py:622-669 records the override and still runs the rule pass.
+        let decision = if before_tool && is_discovery_call(event) {
+            recovery::Override::Allow
+        } else {
+            recovery::stop_override(&mut state, turn_end, subagent_stop, &token)
+        };
         if event.event_type == HookEventType::AfterTool {
             recovery::after_tool(&mut state, &data, &event.metadata);
         }
@@ -569,6 +573,37 @@ impl DriverLifecycle for NativeLifecycle {
 
     fn tdd_skill(&self) -> Option<String> {
         self.observers.tdd_skill()
+    }
+}
+
+/// Only native catalog tools and qualified Gobby schema/inventory calls survive rule gates.
+fn is_discovery_call(event: &HookEvent) -> bool {
+    let Some(tool) = event.data.get("tool_name").and_then(Value::as_str) else {
+        return false;
+    };
+    if super::agent_tools::is_provider_discovery(tool) {
+        return matches!(
+            (event.source, tool),
+            (SessionSource::Claude, "ToolSearch") | (SessionSource::Grok, "search_tool")
+        );
+    }
+    let Some(target @ ("get_tool_schema" | "list_tools")) = gobby_proxy_suffix(tool) else {
+        return false;
+    };
+    match event.source {
+        SessionSource::Claude | SessionSource::Codex | SessionSource::Droid => true,
+        // Grok's ACP adapter records the selected tool's original name before qualifying
+        // bare aliases. Require the same qualified target at both stages.
+        SessionSource::Grok => event
+            .metadata
+            .get("original_tool_name")
+            .and_then(Value::as_str)
+            .and_then(gobby_proxy_suffix)
+            .is_some_and(|original| original == target),
+        SessionSource::Agy
+        | SessionSource::Git
+        | SessionSource::Pipeline
+        | SessionSource::Unknown => false,
     }
 }
 
