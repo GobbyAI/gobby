@@ -229,12 +229,36 @@ pub struct MemoryDreamService<P> {
 }
 
 impl<P: DreamPlanner> MemoryDreamService<P> {
+    /// Return the restart-protected action settings for the configured sweep.
     pub fn nightly_action_config(&self) -> Result<Value, super::NightlyDreamError> {
-        Ok(Value::Null)
+        super::nightly::action_config(&self.config.sweep)
     }
 
+    /// Run the nightly aggregate inline, or report the run that already owns admission.
     pub async fn run_nightly(&self) -> Result<String, super::NightlyDreamError> {
-        Ok(String::new())
+        self.config
+            .sweep
+            .max_runtime
+            .ok_or(super::NightlyDreamError::Unbounded)?;
+        let id = match self
+            .admit_all_due_projects(&DreamRunRequest::default())
+            .await?
+        {
+            Admission::Admitted(id) | Admission::Resumed(id) => id,
+            Admission::Coalesced(active) => {
+                return Ok(format!(
+                    "memory dream coalesced onto active run {}",
+                    active.run_id
+                ));
+            }
+            Admission::Conflict(active) => {
+                return Ok(format!(
+                    "memory dream skipped: active run {}",
+                    active.run_id
+                ));
+            }
+        };
+        super::nightly::outcome(&self.execute_run(id).await?)
     }
 
     pub fn new(pool: Arc<Pool>, planner: P, mut config: DreamServiceConfig) -> Self {
