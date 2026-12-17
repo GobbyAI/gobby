@@ -4,6 +4,8 @@
 
 pub mod admin_lifecycle;
 pub mod agent_effects;
+#[cfg(unix)]
+pub mod agent_prompt_sweep;
 pub mod agent_spawn_preview;
 mod agent_tools;
 pub use agent_tools::assignment_notifier;
