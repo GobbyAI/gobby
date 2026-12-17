@@ -17,4 +17,5 @@ pub mod runtime;
 pub mod store;
 pub mod telegram_callbacks;
 pub mod telegram_formatting;
+pub mod telegram_inbound;
 pub mod webhook;
