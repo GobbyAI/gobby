@@ -394,6 +394,10 @@ mod pool_budget;
 #[path = "project_admission.rs"]
 mod project_admission;
 
+#[cfg(unix)]
+#[path = "project_purge_serve.rs"]
+mod project_purge_serve;
+
 #[path = "projects_browser_admission.rs"]
 mod projects_browser_admission;
 #[cfg(unix)]
