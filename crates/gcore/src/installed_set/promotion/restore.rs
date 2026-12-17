@@ -18,6 +18,9 @@ const RESTORE_ORDER: [&str; 6] = ["gcode", "gdaemon", "ghook", "gclient", "gmcp"
 const MAX_JSON_BYTES: u64 = 1024 * 1024;
 
 mod cut;
+mod stage;
+
+pub use stage::RestoreStage;
 
 #[cfg(test)]
 mod tests;
@@ -68,6 +71,22 @@ pub fn preflight_admitted_restore(
     source: RestoreSource<'_>,
 ) -> Result<Vec<RetainedMember>, String> {
     preflight_admitted_with_probe(request, source, probe_native_version)
+}
+
+/// Prepare a private copy of admitted retained files and probe the copy.
+pub fn stage_admitted_restore(
+    request: RestoreRequest<'_>,
+    source: RestoreSource<'_>,
+) -> Result<RestoreStage, String> {
+    stage_admitted_with_probe(request, source, probe_native_version)
+}
+
+fn stage_admitted_with_probe(
+    request: RestoreRequest<'_>,
+    _source: RestoreSource<'_>,
+    probe: impl FnMut(&Path) -> Option<String>,
+) -> Result<RestoreStage, String> {
+    stage::stage_checked_restore(request.bin_dir, request.generation_id, Vec::new(), probe)
 }
 
 fn preflight_admitted_with_probe(
