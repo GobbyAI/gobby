@@ -91,6 +91,8 @@ pub enum DreamStoreError {
     InvalidDecisionPage,
     #[error("Unknown Dream run: {0}")]
     UnknownRun(Uuid),
+    #[error("Dream run is inactive: {0}")]
+    InactiveRun(Uuid),
     #[error("Unknown Dream decision: {0}")]
     UnknownDecision(Uuid),
     #[error("older_than_days must be positive")]

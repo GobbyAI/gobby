@@ -13,8 +13,15 @@ use tokio_postgres::Row;
 use tokio_postgres::types::{FromSql, ToSql};
 use uuid::Uuid;
 
+mod history;
 mod recovery;
 mod search;
+mod steps;
+mod subscribers;
+
+pub use history::{HistoryBlocker, HistoryStatus, HistorySummary};
+pub use steps::{StepExecution, StepUpdate};
+pub use subscribers::CompletionSubscriberStore;
 
 /// Status of a pipeline execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
