@@ -43,21 +43,25 @@ kind: manifest
   task_type: task
   validation_criteria: Verify the contract
   source_section: A2
+  tdd: false
 ```
 ";
     let errors = validate(draft).expect_err("draft has missing acceptance and an orphan row");
-    assert!(matches!(
-        errors.as_slice(),
-        [PlanStructureError::Detail(detail),
-         PlanStructureError::ManifestInvariant(PlanManifestInvariantError {
-            kind: PlanManifestInvariantErrorKind::OrphanEntry { section_id: orphan }, ..
-         }),
-         PlanStructureError::ManifestInvariant(PlanManifestInvariantError {
-            kind: PlanManifestInvariantErrorKind::MissingEntry { section_id: missing }, ..
-         })]
-        if detail.kind == PlanSectionDetailErrorKind::MissingAcceptance
-            && orphan == "A2" && missing == "A1"
-    ));
+    assert!(
+        matches!(
+            errors.as_slice(),
+            [PlanStructureError::Detail(detail),
+             PlanStructureError::ManifestInvariant(PlanManifestInvariantError {
+                kind: PlanManifestInvariantErrorKind::OrphanEntry { section_id: orphan }, ..
+             }),
+             PlanStructureError::ManifestInvariant(PlanManifestInvariantError {
+                kind: PlanManifestInvariantErrorKind::MissingEntry { section_id: missing }, ..
+             })]
+            if detail.kind == PlanSectionDetailErrorKind::MissingAcceptance
+                && orphan == "A2" && missing == "A1"
+        ),
+        "unexpected structural diagnostics: {errors:#?}"
+    );
 
     let malformed = format!(
         "## P1 Setup\nkind: framing\n{DELIVERABLE}## M1 Manifest\nkind: manifest\n```yaml\n[]\n```\n"
