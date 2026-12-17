@@ -91,6 +91,8 @@ pub enum DreamStoreError {
     InvalidDecisionPage,
     #[error("Unknown Dream run: {0}")]
     UnknownRun(Uuid),
+    #[error("Dream run is inactive: {0}")]
+    InactiveRun(Uuid),
     #[error("Unknown Dream decision: {0}")]
     UnknownDecision(Uuid),
     #[error("older_than_days must be positive")]
@@ -187,13 +189,28 @@ impl DreamStore {
         summary: &Value,
         error: Option<&str>,
     ) -> Result<Option<DreamRun>, DreamStoreError> {
+        self.finish_run_with_plan(id, ending, summary, None, error)
+            .await
+    }
+
+    pub(super) async fn finish_run_with_plan(
+        &self,
+        id: Uuid,
+        ending: RunEnding,
+        summary: &Value,
+        plan: Option<&Value>,
+        error: Option<&str>,
+    ) -> Result<Option<DreamRun>, DreamStoreError> {
         let now = SystemTime::now();
         self.pool
             .transaction(None, async |tx| {
                 let Some(run) = lock_run(tx, id).await? else {
                     return Ok(None);
                 };
-                finish_run_row(tx, run, ending, Some(summary), error, now, false)
+                if plan.is_some() && !matches!(run.status.as_str(), "started" | "running") {
+                    return Err(DreamStoreError::InactiveRun(id));
+                }
+                finish_run_row(tx, run, ending, (Some(summary), plan), error, now, false)
                     .await
                     .map(Some)
             })
@@ -230,7 +247,7 @@ impl DreamStore {
                         tx,
                         run,
                         RunEnding::Interrupted,
-                        None,
+                        (None, None),
                         Some(INTERRUPTED_RESTART_ERROR),
                         completed_at,
                         restart_pending,
@@ -382,7 +399,7 @@ async fn finish_run_row(
     tx: &Transaction<'_>,
     mut run: DreamRun,
     ending: RunEnding,
-    summary: Option<&Value>,
+    (summary, plan): (Option<&Value>, Option<&Value>),
     error: Option<&str>,
     completed_at: SystemTime,
     restart_pending: bool,
@@ -413,6 +430,7 @@ async fn finish_run_row(
     let summary = summary
         .filter(|value| !value.is_null())
         .map(|value| value.to_string());
+    let plan = plan.map(Value::to_string);
     let options = restart_pending.then(|| {
         // This flag is set only for a run whose stored options contain aggregate: true.
         run.options[RESTART_RESUME_PENDING] = Value::Bool(true);
@@ -422,7 +440,8 @@ async fn finish_run_row(
     let sql = format!(
         "UPDATE memory_dream_runs SET status = $2, completed_at = $3, error = $4,
              summary = CASE WHEN $5 THEN $6::text::jsonb ELSE summary END,
-             options = COALESCE($7::text::jsonb, options), updated_at = $8
+             options = COALESCE($7::text::jsonb, options), updated_at = $8,
+             plan = COALESCE($9::text::jsonb, plan)
          WHERE id = $1 RETURNING {RUN_COLUMNS}"
     );
     let row = tx
@@ -437,6 +456,7 @@ async fn finish_run_row(
                 &summary,
                 &options,
                 &updated_at,
+                &plan,
             ],
         )
         .await?;

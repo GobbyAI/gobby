@@ -20,7 +20,7 @@ const GLOBAL_ONLY: Uuid = Uuid::from_u128(203);
 const PROJECT_ONLY: Uuid = Uuid::from_u128(204);
 const FOREIGN_ONLY: Uuid = Uuid::from_u128(205);
 
-async fn registry_database() -> Result<(RunDatabase, Pool)> {
+pub(super) async fn registry_database() -> Result<(RunDatabase, Pool)> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let database = tokio::task::spawn_blocking(move || {

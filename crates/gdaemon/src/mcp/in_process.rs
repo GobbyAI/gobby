@@ -34,6 +34,7 @@ use super::registry_hook::NativeToolsSlot;
 use super::routing::Dispatch;
 use crate::front_door::internal_call::VerifiedCredential;
 
+pub mod config;
 mod decisions;
 pub use decisions::DecisionsFamily;
 pub mod memory;

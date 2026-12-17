@@ -2681,6 +2681,7 @@ dependencies = [
  "gobby-core",
  "gobby-runtime",
  "gobby-sessions",
+ "gobby-tasks",
  "gobby-templates",
  "gobby-terminals",
  "gobby-test-support",
@@ -2753,7 +2754,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.162"
+version = "0.1.163"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2784,7 +2785,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.139"
+version = "1.9.140"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2871,6 +2872,7 @@ dependencies = [
  "form_urlencoded",
  "gobby-core",
  "gobby-test-support",
+ "regex",
  "schemars",
  "serde",
  "serde_json",
@@ -2920,6 +2922,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-postgres",
+ "toml",
  "unicode_names2",
  "ureq",
  "urlencoding",
@@ -2958,7 +2961,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.191"
+version = "0.4.192"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3010,6 +3013,7 @@ dependencies = [
  "rcgen",
  "regex",
  "ring",
+ "rmcp",
  "rustix",
  "schemars",
  "serde",
@@ -3033,7 +3037,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.102"
+version = "0.9.103"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3077,7 +3081,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.66"
+version = "0.1.67"
 dependencies = [
  "anyhow",
  "clap",
@@ -3137,6 +3141,7 @@ dependencies = [
 name = "gobby-pipelines"
 version = "0.5.0"
 dependencies = [
+ "axum",
  "chrono",
  "gobby-core",
  "gobby-runtime",
@@ -3147,6 +3152,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-postgres",
+ "url",
  "uuid",
 ]
 
@@ -3158,6 +3164,7 @@ dependencies = [
  "chrono",
  "gobby-core",
  "gobby-test-support",
+ "regex",
  "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.18",
@@ -5860,6 +5867,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tracing",
  "uuid",
@@ -6882,6 +6890,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1729aa945f29d91ba541258c8df89027d5792d85a8841fb65e8bf0f4ede4ef61"
 dependencies = [
  "rustls",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-stream"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
  "tokio",
 ]
 

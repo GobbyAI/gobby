@@ -345,6 +345,41 @@ impl NativeLifecycle {
             mcp_calls.extend(recovery::turn_start(&mut state));
         }
 
+        // core.py:697-702.
+        let mut facts = eval_context::facts(&context);
+        facts.extend(ownership);
+        facts.extend(review);
+        // core.py:296-304, blocked_tool_recovery.py:269-294: the retry_limit rules run alone,
+        // block effects only, ahead of enforcement. Their block is not an original block, so the
+        // recorded one stays (evaluation.py:385); the refused write settles its mark (493).
+        if before_tool {
+            let gates = pass
+                .retry_limit(&rule_events, &data, &state.vars, &facts)
+                .await?;
+            if !gates.is_empty() {
+                if armed {
+                    recovery::clear_edit_write(&mut state);
+                }
+                let tool_name = match recovery::tool_identity(&data) {
+                    name if name.is_empty() => "-".to_owned(),
+                    name => name,
+                };
+                let (response, result) = response::assemble(
+                    HookResponse::default(),
+                    Outcome::ZeroMatch,
+                    Assembly {
+                        decision: recovery::Override::None,
+                        gates: &gates,
+                        turn_end_event: false,
+                        state: &mut state,
+                        tool_name: &tool_name,
+                        mcp_calls,
+                    },
+                );
+                return Ok(outcome(response, state, result));
+            }
+        }
+
         // core.py:539-602: agent enforcement carries the base-merge admission; step follows.
         if before_tool {
             let input = EnforcementInput::new(&context, &data, &state.vars);
@@ -374,16 +409,16 @@ impl NativeLifecycle {
         )
         .await?;
 
-        // core.py:627-669, then evaluation.py:270-291 ahead of the pass (core.py:693-695).
-        let decision = recovery::stop_override(&mut state, turn_end, subagent_stop, &token);
+        // core.py:622-669 records the override and still runs the rule pass.
+        let decision = if before_tool && is_discovery_call(event) {
+            recovery::Override::Allow
+        } else {
+            recovery::stop_override(&mut state, turn_end, subagent_stop, &token)
+        };
         if event.event_type == HookEventType::AfterTool {
             recovery::after_tool(&mut state, &data, &event.metadata);
         }
 
-        // core.py:697-702.
-        let mut facts = eval_context::facts(&context);
-        facts.extend(ownership);
-        facts.extend(review);
         let target =
             eval_context::project_target_task(&context, pass, &data, &state.vars, None).await?;
         target.write_facts(&mut facts);
@@ -444,6 +479,7 @@ impl NativeLifecycle {
                     let reason = proxy_reason(denial.reason.as_deref());
                     recovery::remember_block(&mut state, &data, Some(PROXY_STAGE), &reason, &[]);
                     denial.reason = Some(reason);
+                    response::scrub_block(&mut denial);
                     return Ok(outcome(*denial, state, Outcome::Block));
                 }
                 Recheck::EnforcementBlocked(denial) => {
@@ -496,6 +532,12 @@ impl NativeLifecycle {
                 mcp_calls,
             },
         );
+        if turn_end {
+            state.set(
+                "_blocked_turn_end_pending",
+                Value::Bool(response.decision == HookDecision::Block),
+            );
+        }
         // evaluation.py:384-395. A retry-limit escalation is not an original block, so a gate
         // list holding one keeps the recorded block.
         if before_tool
@@ -531,6 +573,37 @@ impl DriverLifecycle for NativeLifecycle {
 
     fn tdd_skill(&self) -> Option<String> {
         self.observers.tdd_skill()
+    }
+}
+
+/// Only native catalog tools and qualified Gobby schema/inventory calls survive rule gates.
+fn is_discovery_call(event: &HookEvent) -> bool {
+    let Some(tool) = event.data.get("tool_name").and_then(Value::as_str) else {
+        return false;
+    };
+    if super::agent_tools::is_provider_discovery(tool) {
+        return matches!(
+            (event.source, tool),
+            (SessionSource::Claude, "ToolSearch") | (SessionSource::Grok, "search_tool")
+        );
+    }
+    let Some(target @ ("get_tool_schema" | "list_tools")) = gobby_proxy_suffix(tool) else {
+        return false;
+    };
+    match event.source {
+        SessionSource::Claude | SessionSource::Codex | SessionSource::Droid => true,
+        // Grok's ACP adapter records the selected tool's original name before qualifying
+        // bare aliases. Require the same qualified target at both stages.
+        SessionSource::Grok => event
+            .metadata
+            .get("original_tool_name")
+            .and_then(Value::as_str)
+            .and_then(gobby_proxy_suffix)
+            .is_some_and(|original| original == target),
+        SessionSource::Agy
+        | SessionSource::Git
+        | SessionSource::Pipeline
+        | SessionSource::Unknown => false,
     }
 }
 

@@ -202,6 +202,9 @@ mod http_contracts;
 mod sandbox_reaper;
 
 #[cfg(unix)]
+mod session_terminal_expiry;
+
+#[cfg(unix)]
 mod session_terminals;
 
 #[cfg(unix)]
@@ -254,6 +257,11 @@ mod mcp_caller_sessions;
 #[path = "mcp_cancel.rs"]
 mod mcp_cancel;
 
+// The pool tests drive the `gdaemon-mcp-fixture` binary, which only this feature builds.
+#[cfg(all(unix, feature = "mcp-fixture"))]
+#[path = "mcp_client.rs"]
+mod mcp_client;
+
 #[path = "mcp_compat_client.rs"]
 mod mcp_compat_client;
 
@@ -274,6 +282,7 @@ mod mcp_discovery;
 
 #[path = "mcp_gateway.rs"]
 mod mcp_gateway;
+mod mem2_dispatch_gateway;
 
 #[cfg(unix)]
 mod config_patch_authorization;
@@ -364,6 +373,8 @@ mod node_hub_ingress;
 #[path = "node_internal_route.rs"]
 mod node_internal_route;
 
+#[path = "node_report_inbox.rs"]
+mod node_report_inbox;
 #[path = "node_reported_panes.rs"]
 mod node_reported_panes;
 
@@ -529,3 +540,6 @@ mod ws_golden_proxy;
 
 #[path = "write_fence_scan.rs"]
 mod write_fence_scan;
+
+#[path = "ag4_checkouts_descriptors.rs"]
+mod ag4_checkouts_descriptors;

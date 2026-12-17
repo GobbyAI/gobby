@@ -100,6 +100,24 @@ pub async fn resolve_session_ref(
     reference: &str,
     project_id: Option<Uuid>,
 ) -> Result<SessionReference, TransactionError> {
+    resolve_session_ref_inner(tx, reference, project_id, None).await
+}
+
+/// Resolve a wrapper originator with every session lookup confined to its project.
+pub async fn resolve_session_ref_in_project(
+    tx: &Transaction<'_>,
+    reference: &str,
+    project: Uuid,
+) -> Result<SessionReference, TransactionError> {
+    resolve_session_ref_inner(tx, reference, Some(project), Some(project)).await
+}
+
+async fn resolve_session_ref_inner(
+    tx: &Transaction<'_>,
+    reference: &str,
+    project_id: Option<Uuid>,
+    bound_project: Option<Uuid>,
+) -> Result<SessionReference, TransactionError> {
     if reference.is_empty() {
         return Ok(SessionReference::NotFound);
     }
@@ -108,6 +126,9 @@ pub async fn resolve_session_ref(
         let Some(project) = resolve_project(tx, project_ref).await? else {
             return Ok(SessionReference::UnknownProject(project_ref.to_owned()));
         };
+        if bound_project.is_some_and(|bound| bound != project) {
+            return Ok(SessionReference::NotFound);
+        }
         return by_sequence(tx, project, sequence).await;
     }
 
@@ -119,9 +140,10 @@ pub async fn resolve_session_ref(
             let by_id = classify(
                 tx,
                 r"SELECT id, project_id::text FROM sessions
-                  WHERE id::text LIKE $1 ESCAPE '\' LIMIT 2",
-                &[&like_prefix(sequence)],
-                None,
+                  WHERE id::text LIKE $1 ESCAPE '\'
+                    AND ($2::uuid IS NULL OR project_id = $2) LIMIT 2",
+                &[&like_prefix(sequence), &bound_project],
+                bound_project,
             )
             .await?;
             if let SessionReference::Found(_) = by_id {
@@ -140,9 +162,10 @@ pub async fn resolve_session_ref(
     if let Some(canonical) = python_uuid(reference) {
         let by_id = classify(
             tx,
-            "SELECT id, project_id::text FROM sessions WHERE id = $1",
-            &[&canonical],
-            None,
+            "SELECT id, project_id::text FROM sessions
+             WHERE id = $1 AND ($2::uuid IS NULL OR project_id = $2)",
+            &[&canonical, &bound_project],
+            bound_project,
         )
         .await?;
         if by_id != SessionReference::NotFound {
@@ -162,9 +185,10 @@ pub async fn resolve_session_ref(
     let by_id = classify(
         tx,
         r"SELECT id, project_id::text FROM sessions
-          WHERE id::text LIKE $1 ESCAPE '\' LIMIT 5",
-        &[&prefix],
-        None,
+          WHERE id::text LIKE $1 ESCAPE '\'
+            AND ($2::uuid IS NULL OR project_id = $2) LIMIT 5",
+        &[&prefix, &bound_project],
+        bound_project,
     )
     .await?;
     if by_id != SessionReference::NotFound {

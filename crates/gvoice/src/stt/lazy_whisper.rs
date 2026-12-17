@@ -28,6 +28,14 @@ pub struct WhisperLoadControl {
 }
 
 impl WhisperLoadControl {
+    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    pub(super) fn new(deadline: Instant, cancellation: CancellationToken) -> Self {
+        Self {
+            deadline,
+            cancellation,
+        }
+    }
+
     /// Returns `TimedOut` at the deadline or `Interrupted` if the caller left earlier.
     pub fn check(&self) -> io::Result<()> {
         if Instant::now() >= self.deadline {

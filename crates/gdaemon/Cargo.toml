@@ -1,6 +1,6 @@
 [package]
 name = "gobby-daemon"
-version = "0.4.191"
+version = "0.4.192"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -19,6 +19,15 @@ path = "src/lib.rs"
 [[bin]]
 name = "gdaemon"
 path = "src/main.rs"
+
+# The stdio MCP server the mcp_client tests drive. Never built in release.
+[[bin]]
+name = "gdaemon-mcp-fixture"
+path = "tests/support/mcp_fixture.rs"
+required-features = ["mcp-fixture"]
+
+[features]
+mcp-fixture = ["rmcp/server", "rmcp/transport-io"]
 
 [dependencies]
 anyhow = "1"
@@ -63,6 +72,7 @@ hyper-rustls = { version = "0.27.7", default-features = false, features = ["http
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", "tokio"] }
 # ring only, matching the workspace's rustls; aws-lc-rs stays out of the build.
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+rmcp = { version = "3.5", default-features = false, features = ["client", "transport-async-rw"] }
 serde = { version = "1", features = ["derive"] }
 schemars = "1.2"
 fancy-regex = "0.11"

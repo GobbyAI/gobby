@@ -13,9 +13,11 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use super::native::{descriptor_path, load_model, load_vad};
+use super::native::{descriptor_path, inference_language, inference_params, load_model, load_vad};
 use super::{DownloadLimits, LazyWhisper, PinnedArtifact, WhisperLoadControl};
 use crate::stt::decode_output;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::stt::{SttError, TranscriptionTask};
 
 const MODEL: PinnedArtifact = PinnedArtifact {
     repository: "fixture/model",
@@ -234,6 +236,31 @@ async fn native_loader_rejects_invalid_model_and_vad() -> io::Result<()> {
         [io::ErrorKind::InvalidData; 3]
     );
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn native_inference_parameters_enable_vad_and_keep_translation() {
+    let params = inference_params(TranscriptionTask::Translate, Some("fr"), "/dev/fd/1", &[11]);
+    let debug = format!("{params:?}");
+    assert!(debug.contains("translate: true"));
+    assert!(debug.contains("print_realtime: false"));
+    assert!(debug.contains("prompt_n_tokens: 1"));
+    assert!(debug.contains("vad: true"));
+    assert!(debug.contains("min_silence_duration_ms: 500"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn native_inference_language_admits_only_known_hints() {
+    assert_eq!(inference_language(None), Ok(None));
+    assert_eq!(inference_language(Some("auto")), Ok(None));
+    assert_eq!(inference_language(Some("fr")), Ok(Some("fr")));
+    assert_eq!(inference_language(Some("french")), Ok(Some("fr")));
+    assert_eq!(
+        inference_language(Some("fr\0x")),
+        Err(SttError::InvalidAudio)
+    );
 }
 
 fn verified_cache() -> io::Result<(TempDir, PathBuf)> {

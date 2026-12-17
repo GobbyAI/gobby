@@ -97,6 +97,33 @@ pub(super) struct GraphRun {
     config: GraphRead,
     generation: Extractor,
     values: Arc<Map<String, Value>>,
+    selection: Selection,
+}
+
+/// Which memories one rebuild marks pending and extracts.
+#[derive(Clone, Copy)]
+enum Selection {
+    /// The default capped selector for other callers.
+    Capped,
+    /// The HTTP rebuild uses owned rows for a project and active rows across all projects.
+    Http,
+    /// Python's tool rebuild with its signed `limit` (rebuild.py:224-228).
+    Tool(i64),
+}
+
+impl GraphRun {
+    pub(super) fn for_http(mut self) -> Self {
+        self.selection = Selection::Http;
+        self
+    }
+
+    /// Python's tool rebuild takes its `limit` argument (tools/memory.py:643-646).
+    pub(super) fn with_limit(self, limit: i64) -> Self {
+        Self {
+            selection: Selection::Tool(limit),
+            ..self
+        }
+    }
 }
 
 impl Maintenance {
@@ -271,6 +298,7 @@ impl Maintenance {
             config,
             generation,
             values,
+            selection: Selection::Capped,
         }))
     }
 
@@ -281,7 +309,9 @@ impl Maintenance {
         reservation: Option<&Reservation>,
     ) -> Result<Value> {
         let guard = Arc::new(Arc::clone(&self.graph_exclusion).lock_owned().await);
-        let memories = self.pending_rebuild(project, Arc::clone(&guard)).await?;
+        let memories = self
+            .pending_rebuild(project, run.selection, Arc::clone(&guard))
+            .await?;
         let mut progress = Progress::new(memories.len());
         if let Some(reservation) = reservation {
             reservation.progress(&progress.snapshot());
@@ -317,24 +347,66 @@ impl Maintenance {
     async fn pending_rebuild(
         self: &Arc<Self>,
         project: Option<Uuid>,
+        selection: Selection,
         guard: Arc<OwnedMutexGuard<()>>,
     ) -> Result<Vec<Memory>> {
+        let (candidates, limit) = match selection {
+            Selection::Capped => (
+                "SELECT id FROM memories WHERE deleted_at IS NULL
+                   AND ($1::uuid IS NULL OR project_id = $1 OR is_global IS TRUE)
+                 ORDER BY created_at DESC, id LIMIT $2",
+                LIMIT,
+            ),
+            Selection::Http => (
+                "SELECT id, is_global, updated_at FROM memories WHERE deleted_at IS NULL
+                   AND ($1::uuid IS NULL OR project_id = $1)
+                 ORDER BY is_global, updated_at DESC, id LIMIT $2",
+                LIMIT,
+            ),
+            // Python lists active memories in `is_global, updated_at DESC` order
+            // (memories_query.py:87); `id` settles its unordered ties. A project
+            // reads only its own memories and slices `[:limit]`, so a negative
+            // limit drops that many from the end; all projects read `LIMIT`, so
+            // a negative limit reads none (rebuild.py:225-228, memories_query.py:71).
+            Selection::Tool(limit) => (
+                "SELECT id FROM (
+                   SELECT id, row_number() OVER (ORDER BY is_global, updated_at DESC, id) AS n,
+                          count(*) OVER () AS total
+                   FROM memories WHERE deleted_at IS NULL AND ($1::uuid IS NULL OR project_id = $1)
+                 ) ranked
+                 WHERE n <= CASE WHEN $1::uuid IS NULL OR $2::bigint >= 0 THEN $2::bigint ELSE total + $2::bigint END",
+                limit,
+            ),
+        };
+        let update = "UPDATE memories m SET graph_processed = false, graph_status = 'pending', graph_attempts = 0
+                      FROM candidates WHERE m.id = candidates.id AND m.deleted_at IS NULL";
+        let returning = "RETURNING m.id, m.project_id, coalesce(m.is_global, false), m.content, m.updated_at::text";
+        let statement = if matches!(selection, Selection::Http) {
+            // Match the Python list order using the values captured before the update.
+            format!(
+                "WITH candidates AS MATERIALIZED ({candidates}), pending AS (
+                   {update} AND ($1::uuid IS NULL OR m.project_id = $1) {returning}
+                 )
+                 SELECT pending.* FROM pending JOIN candidates USING (id)
+                 ORDER BY candidates.is_global, candidates.updated_at DESC, candidates.id"
+            )
+        } else {
+            format!("WITH candidates AS ({candidates}) {update} {returning}")
+        };
         let service = Arc::clone(self);
         // Once pending writes begin, a dropped request must wait for their effects
         // before another operation may acquire this guard.
         tokio::spawn(async move {
             let _guard = guard;
             let db = service.store.pool().get().await?;
-            db.query("WITH candidates AS (
-                        SELECT id FROM memories WHERE deleted_at IS NULL
-                          AND ($1::uuid IS NULL OR project_id = $1 OR is_global IS TRUE)
-                        ORDER BY created_at DESC, id LIMIT $2
-                      )
-                      UPDATE memories m SET graph_processed = false, graph_status = 'pending', graph_attempts = 0
-                      FROM candidates WHERE m.id = candidates.id AND m.deleted_at IS NULL
-                      RETURNING m.id, m.project_id, coalesce(m.is_global, false), m.content, m.updated_at::text",
-                &[&project, &LIMIT]).await?.into_iter().map(Memory::from_row).collect()
-        }).await.map_err(|_| StoreError::Projection("Graph pending update failed"))?
+            db.query(&statement, &[&project, &limit])
+                .await?
+                .into_iter()
+                .map(Memory::from_row)
+                .collect()
+        })
+        .await
+        .map_err(|_| StoreError::Projection("Graph pending update failed"))?
     }
 
     async fn process_memory(

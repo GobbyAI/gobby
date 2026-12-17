@@ -8,14 +8,36 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use gobby_assets::BUNDLED;
-use gobby_core::postgres_pool::{FenceCapture, Pool, Savepoint, TransactionError};
+use gobby_core::postgres_pool::{FenceCapture, Pool, Savepoint, Transaction, TransactionError};
 use gobby_runtime::secrets::SecretStore;
+use uuid::Uuid;
 
 use super::BUNDLED_TAG;
 use super::revisions::pool_database_error;
 use crate::{rule_digest::compute_definition_hash, yaml};
 
+pub use model::Config as McpTemplateConfig;
 use model::Template;
+
+/// Detect credential-shaped MCP config fields that cannot be copied as stored.
+pub use instances::has_unprotected_credential;
+
+/// The transport fields and saved values produced by one template expansion.
+pub struct McpTemplateExpansion {
+    pub config: McpTemplateConfig,
+    pub description: String,
+    pub values: BTreeMap<String, String>,
+}
+
+/// Expand an enabled template from the instance scope or the shared global scope.
+pub async fn expand_installed_template(
+    transaction: &Transaction<'_>,
+    template_id: Uuid,
+    project_id: Uuid,
+    values: &BTreeMap<String, String>,
+) -> Result<McpTemplateExpansion, String> {
+    instances::expand_installed(transaction, template_id, project_id, values).await
+}
 
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
 const MCP_TEMPLATES_ROOT: &str = "mcp/templates";
@@ -195,7 +217,15 @@ pub async fn refresh_template_instances(
     pool: &Pool,
     store: &SecretStore,
 ) -> McpTemplateRefreshReport {
-    instances::refresh(pool, store).await
+    instances::refresh(pool, store, instances::RefreshMode::TemplateSync).await
+}
+
+/// Reconcile instances using the native registry's transport and scope rules.
+pub async fn refresh_native_registry_instances(
+    pool: &Pool,
+    store: &SecretStore,
+) -> McpTemplateRefreshReport {
+    instances::refresh(pool, store, instances::RefreshMode::NativeRegistry).await
 }
 
 fn collect_yaml(directory: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {

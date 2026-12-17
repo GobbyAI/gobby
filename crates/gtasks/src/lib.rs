@@ -22,6 +22,7 @@ pub mod refs;
 pub mod search;
 pub mod session_refs;
 pub mod suggest;
+pub mod targets;
 pub mod write;
 
 pub use graph::{DependencyDirection, dependency_cycles, dependency_tree};
