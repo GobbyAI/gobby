@@ -791,6 +791,29 @@ mod serial_db {
         );
     }
 
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_kinds_reads_its_held_checkout() {
+        let fixture = ToolChatFixture::new("held-checkout-kinds");
+        assert_lists_held_path(&fixture, &["kinds"], "function");
+    }
+
+    /// The fixture's only function is in the swapped directory, so its kind is left out too.
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_kinds_drops_a_replaced_directory() {
+        let fixture = ToolChatFixture::new("replaced-directory-kinds");
+        assert_drops_swapped_path(&fixture, &["kinds"], "function");
+    }
+
     /// The fixture has no graph store, so a graph read answers empty. These cases show only that
     /// `callers` runs through the held checkout and exits 0 instead of being refused.
     fn assert_graph_read_runs(fixture: &ToolChatFixture, situation: &str) {
