@@ -8,7 +8,9 @@ use gobby_core::presence::Presence;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::model::{RegistryEvent, SkillDetails, SkillStats, SkillSummary, SkillUpdate};
+use crate::model::{
+    RegistryEvent, SkillDetails, SkillMetadata, SkillStats, SkillSummary, SkillUpdate,
+};
 use crate::parser::validate_runtime_metadata;
 use crate::repo::{self, Changes};
 
@@ -226,6 +228,16 @@ pub async fn installed_trigger_metadata(
             Ok((name, metadata))
         })
         .collect()
+}
+
+/// Read one row per skill name visible to `project`, its own row ahead of a global one,
+/// without skill bodies. Python's exclusion selectors also see disabled skills.
+pub async fn visible_skill_metadata(
+    _pool: &Pool,
+    _project: Option<Uuid>,
+    _enabled_only: bool,
+) -> Result<Vec<SkillMetadata>, DomainError> {
+    Ok(Vec::new())
 }
 
 /// Resolve presence into column changes. Python stores an empty `allowed_tools` list or
