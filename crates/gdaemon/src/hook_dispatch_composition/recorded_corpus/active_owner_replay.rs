@@ -974,17 +974,32 @@ fn project_response(response: &HookResponse) -> Value {
     if response.decision != HookDecision::Allow {
         fields.insert("decision".into(), json!(response.decision.as_str()));
     }
+    // The corpus masks UUIDs embedded in text, such as the session banner's `(<uuid>)`.
+    let embedded = regex::Regex::new(
+        "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+    )
+    .unwrap();
     for (key, value) in [
         ("reason", &response.reason),
         ("system_message", &response.system_message),
         ("context", &response.context),
     ] {
         if let Some(value) = value {
+            let value = if key == "system_message" {
+                embedded.replace_all(value, "<uuid>").into_owned()
+            } else {
+                value.clone()
+            };
             fields.insert(key.into(), json!(value));
         }
     }
     let mut metadata = response.metadata.clone();
     metadata.remove("_gobby_delivery_receipt");
+    if let Some(cwd) = metadata.get_mut("terminal_cwd")
+        && cwd.is_string()
+    {
+        *cwd = json!("<path>");
+    }
     for key in ["external_id", "machine_id", "project_id", "session_id"] {
         if let Some(value) = metadata.get_mut(key)
             && value
@@ -1046,7 +1061,31 @@ impl HookHandlers for ObservedHandlerBoundary<'_> {
         &'a self,
         event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
-        self.handle_event(event)
+        use gobby_ingress::handlers::responses::{
+            SessionStartResponseInput, compose_session_response,
+        };
+        self.0
+            .lock()
+            .unwrap()
+            .push(ReplayStep::EventHandler(event.event_type));
+        // Render through the native session-start producer from the event's identity.
+        // Row-derived inputs (reference, parent, task, terminal) stay unbound here.
+        let response = compose_session_response(SessionStartResponseInput {
+            session_id: event
+                .metadata
+                .get("_platform_session_id")
+                .and_then(Value::as_str),
+            session_ref: None,
+            external_id: &event.session_id,
+            parent_session_id: None,
+            machine_id: event.machine_id.as_deref().unwrap_or_default(),
+            project_id: event.project_id.as_deref(),
+            task_id: None,
+            additional_context: &[],
+            is_pre_created: false,
+            terminal_context: None,
+        });
+        Box::pin(async { Ok(response) })
     }
 
     fn handle_session_end<'a>(
