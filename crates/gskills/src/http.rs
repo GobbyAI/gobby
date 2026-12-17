@@ -21,6 +21,8 @@ use crate::registry::Registry;
 use crate::registry::http::{CreateSkill, ListSkills};
 use crate::scanner::Scanner;
 
+pub(crate) mod hubs;
+
 const ROOT: &str = "/api/skills";
 const SEARCH: &str = "/api/skills/search";
 const STATS: &str = "/api/skills/stats";
