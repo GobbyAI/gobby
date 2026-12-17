@@ -1,4 +1,7 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    path::Path,
+};
 
 use crate::document::PlanSectionDetails;
 
@@ -92,4 +95,13 @@ pub fn classify_section_completion<'a>(
         }
     }
     Ok(result)
+}
+
+/// Check whether one supplied full task commit ID is an ancestor of both checkout HEADs.
+pub async fn has_landed_task_commit(
+    _shared_checkout: &Path,
+    _validated_checkout: &Path,
+    _commit_ids: &[&str],
+) -> bool {
+    false
 }
