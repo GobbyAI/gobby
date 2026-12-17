@@ -122,7 +122,11 @@ async fn pin_fails_when_the_version_probe_fails() {
     let gcode = fake_gcode(dir.path(), "echo 'probe broke' >&2; exit 1", "exit 0");
     let pin = index_pin(Some(gcode), true, IndexPin::DEFAULT_TIMEOUT);
 
-    assert_eq!(pin_failure(&pin, checkout.path()).await, "probe broke");
+    assert_eq!(
+        pin_failure(&pin, checkout.path()).await,
+        "gcode version probe exited 1",
+        "the message carries the exit code, never what the probe printed"
+    );
     assert_eq!(pin_log(dir.path()), None, "no pin after a failed probe");
 }
 
@@ -135,7 +139,7 @@ async fn pin_fails_on_an_unparseable_version() {
 
     assert_eq!(
         pin_failure(&pin, checkout.path()).await,
-        "unable to parse gcode version from: gcode dev-build"
+        "unable to parse the gcode version"
     );
     assert_eq!(pin_log(dir.path()), None, "no pin after a failed probe");
 }
@@ -167,7 +171,8 @@ async fn pin_fails_when_gcode_pin_exits_non_zero() {
 
     assert_eq!(
         pin_failure(&pin, checkout.path()).await,
-        "gcode exited 7: index busy"
+        "gcode pin exited 7",
+        "the message carries the exit code, never what gcode printed"
     );
 }
 

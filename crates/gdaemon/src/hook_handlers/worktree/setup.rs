@@ -13,7 +13,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use gobby_core::child::{
-    BASE_ENV_ALLOW, CancelSignal, Capture, Captured, ChildError, ChildSpec, EnvPolicy, LeaderExit,
+    BASE_ENV_ALLOW, CancelSignal, Capture, ChildError, ChildSpec, EnvPolicy, LeaderExit,
     LookupMode, ProviderEnvironment, RunOutcome, RunSpec, resolve_executable, run,
 };
 use gobby_core::version_pins::MANAGED_BIN_VERSION_PINS;
@@ -23,10 +23,9 @@ use super::WorktreeFailure;
 
 /// The longest version probe; a pin's own timeout may be shorter.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// The most bytes of a child's stream kept for a message.
-const STREAM_KEEP: usize = 4096;
-/// The most characters of child output a message or log line carries.
-const MESSAGE_CHARS: usize = 400;
+/// The most bytes of `gcode --version` output read for the version. No other child output is
+/// kept: messages carry fixed failure classes and numbers only, never what the child printed.
+const VERSION_KEEP: usize = 256;
 /// Besides [`BASE_ENV_ALLOW`], the only variable `gcode` takes from the daemon: where its state
 /// lives. Daemon tokens and every other variable stay out.
 const GCODE_ENV_EXTRA: &[&str] = &["GOBBY_HOME"];
@@ -101,14 +100,14 @@ impl<I: ProviderHookInstaller> ProviderHookSetup<I> {
         let installer = Arc::clone(&self.installer);
         match tokio::task::spawn_blocking(move || installer.install(&request)).await {
             Ok(Ok(installed)) => {
-                if let Some(outside) = installed
+                let outside = installed
                     .written
                     .iter()
-                    .find(|file| !file.starts_with(path))
-                {
+                    .filter(|file| !file.starts_with(path))
+                    .count();
+                if outside > 0 {
                     tracing::warn!(
-                        "worktree: the {provider} hook installer wrote outside the checkout: {}",
-                        outside.display()
+                        "worktree: the {provider} hook installer reported {outside} file(s) outside the checkout"
                     );
                     return false;
                 }
@@ -118,11 +117,12 @@ impl<I: ProviderHookInstaller> ProviderHookSetup<I> {
                 );
                 true
             }
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    "worktree: {provider} hooks not installed: {}",
-                    safe_text(error.to_string().as_bytes())
-                );
+            Ok(Err(ProviderHookError::UnsupportedProvider(_))) => {
+                tracing::warn!("worktree: no hook installer for provider {provider}");
+                false
+            }
+            Ok(Err(ProviderHookError::Failed(_))) => {
+                tracing::warn!("worktree: the {provider} hook installer failed");
                 false
             }
             Err(_) => {
@@ -157,7 +157,7 @@ impl IndexPin {
         };
         if resolve_executable(gcode.as_os_str(), path, None, LookupMode::AbsolutePathOnly).is_none()
         {
-            return Err(not_found(gcode));
+            return Err(not_found());
         }
         self.check_version(gcode, path).await?;
 
@@ -169,16 +169,8 @@ impl IndexPin {
         ];
         match self.run_gcode(gcode, path, &args, self.timeout).await? {
             Ended::Exited(0, _) => Ok(()),
-            Ended::Exited(code, capture) => {
-                let detail = safe_text(&capture.stderr);
-                let detail = if detail.is_empty() {
-                    "<no stderr>".to_string()
-                } else {
-                    detail
-                };
-                Err(WorktreeFailure(format!("gcode exited {code}: {detail}")))
-            }
-            Ended::TimedOut(stderr) => Err(timed_out(&args, &stderr)),
+            Ended::Exited(code, _) => Err(WorktreeFailure(format!("gcode pin exited {code}"))),
+            Ended::TimedOut => Err(WorktreeFailure("gcode timed out during the pin".into())),
         }
     }
 
@@ -186,23 +178,22 @@ impl IndexPin {
     async fn check_version(&self, gcode: &Path, cwd: &Path) -> Result<(), WorktreeFailure> {
         let args = [OsStr::new("--version")];
         let timeout = self.timeout.min(PROBE_TIMEOUT);
-        let capture = match self.run_gcode(gcode, cwd, &args, timeout).await? {
-            Ended::Exited(0, capture) => capture,
-            Ended::Exited(code, capture) => {
-                let detail = safe_text(&capture.stderr);
-                return Err(WorktreeFailure(if detail.is_empty() {
-                    format!("gcode exited {code}")
-                } else {
-                    detail
-                }));
+        let stdout = match self.run_gcode(gcode, cwd, &args, timeout).await? {
+            Ended::Exited(0, stdout) => stdout,
+            Ended::Exited(code, _) => {
+                return Err(WorktreeFailure(format!(
+                    "gcode version probe exited {code}"
+                )));
             }
-            Ended::TimedOut(stderr) => return Err(timed_out(&args, &stderr)),
+            Ended::TimedOut => {
+                return Err(WorktreeFailure(
+                    "gcode timed out during the version probe".into(),
+                ));
+            }
         };
-        let text = safe_text(&capture.stdout);
+        let text = String::from_utf8_lossy(&stdout);
         let Some(found) = VERSION.captures(&text).map(|caps| caps[1].to_string()) else {
-            return Err(WorktreeFailure(format!(
-                "unable to parse gcode version from: {text}"
-            )));
+            return Err(WorktreeFailure("unable to parse the gcode version".into()));
         };
         let floor = MANAGED_BIN_VERSION_PINS
             .iter()
@@ -235,8 +226,8 @@ impl IndexPin {
                 },
             ),
             stdin: None,
-            stdout: Capture::Head(STREAM_KEEP),
-            stderr: Capture::Tail(STREAM_KEEP),
+            stdout: Capture::Head(VERSION_KEEP),
+            stderr: Capture::Head(0),
             leader_exit: LeaderExit::AwaitEof,
         };
         let now = Instant::now();
@@ -244,12 +235,12 @@ impl IndexPin {
             .checked_add(timeout)
             .unwrap_or(now + IndexPin::DEFAULT_TIMEOUT);
         match run(spec, deadline, CancelSignal::new()).await {
-            RunOutcome::Exited { code, capture, .. } => Ok(Ended::Exited(code, capture)),
-            RunOutcome::TimedOut { capture, .. } => Ok(Ended::TimedOut(capture.stderr)),
+            RunOutcome::Exited { code, capture, .. } => Ok(Ended::Exited(code, capture.stdout)),
+            RunOutcome::TimedOut { .. } => Ok(Ended::TimedOut),
             RunOutcome::Signaled { signal, .. } => {
                 Err(WorktreeFailure(format!("gcode stopped by signal {signal}")))
             }
-            RunOutcome::SpawnFailed(ChildError::ExecutableNotFound) => Err(not_found(gcode)),
+            RunOutcome::SpawnFailed(ChildError::ExecutableNotFound) => Err(not_found()),
             RunOutcome::SpawnFailed(error) => {
                 Err(WorktreeFailure(format!("gcode could not run: {error}")))
             }
@@ -260,40 +251,14 @@ impl IndexPin {
     }
 }
 
-/// How a `gcode` run ended when it ran.
+/// How a `gcode` run ended when it ran: its exit code and the head of its stdout, or its deadline.
 enum Ended {
-    Exited(i32, Captured),
-    TimedOut(Vec<u8>),
+    Exited(i32, Vec<u8>),
+    TimedOut,
 }
 
-fn not_found(gcode: &Path) -> WorktreeFailure {
-    WorktreeFailure(format!("gcode binary not found: {}", gcode.display()))
-}
-
-fn timed_out(args: &[&OsStr], stderr: &[u8]) -> WorktreeFailure {
-    let command = args
-        .iter()
-        .map(|arg| arg.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let tail = safe_text(stderr);
-    WorktreeFailure(if tail.is_empty() {
-        format!("gcode timed out: gcode {command}")
-    } else {
-        format!("gcode timed out: gcode {command}; stderr tail: {tail}")
-    })
-}
-
-/// Child output fit for a message or a log: lossy UTF-8, each run of whitespace and control
-/// characters folded to one space, and only the last [`MESSAGE_CHARS`] characters.
-fn safe_text(bytes: &[u8]) -> String {
-    let folded = String::from_utf8_lossy(bytes)
-        .split(|c: char| c.is_whitespace() || c.is_control())
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let skip = folded.chars().count().saturating_sub(MESSAGE_CHARS);
-    folded.chars().skip(skip).collect()
+fn not_found() -> WorktreeFailure {
+    WorktreeFailure("gcode binary not found".into())
 }
 
 fn version_parts(version: &str) -> Vec<u64> {
