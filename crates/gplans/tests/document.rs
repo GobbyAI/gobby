@@ -276,11 +276,16 @@ fn cleans_overrides_and_attributes_identity_errors_to_their_source() {
 
 #[test]
 fn falls_back_only_to_matching_task_filename_stems() {
-    for path in ["task-٣٤-subject.md", "notes/task-٣٤_extra.md", "task-٣٤"] {
+    for (path, expected_id) in [
+        ("task-٣٤-subject.md", "٣٤"),
+        ("notes/task-٣٤_extra.md", "٣٤"),
+        ("task-٣٤", "٣٤"),
+        ("task-123.", "123"), // Python 3.14 treats the final dot as a suffix.
+    ] {
         let identity = resolve_plan_identity(Path::new(path), &[], None, PlanKind::Implementation);
         assert_eq!(
             (identity.plan_id, identity.source_line, identity.source),
-            (Some("٣٤"), 1, PlanIdentitySource::Filename),
+            (Some(expected_id), 1, PlanIdentitySource::Filename),
             "{path}"
         );
         assert!(!identity.missing_implementation_id);
