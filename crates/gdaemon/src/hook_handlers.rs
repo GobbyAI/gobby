@@ -5,6 +5,7 @@ use gobby_workflows::event::HookEventType;
 
 pub mod after_tool;
 pub mod agent;
+pub mod compact_continuation;
 pub mod compaction;
 pub mod droid_compact_start;
 pub mod observation;
