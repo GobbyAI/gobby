@@ -1,4 +1,4 @@
-use gobby_core::git_child::GitExit;
+use gobby_core::git_child::run_git;
 
 use super::*;
 
@@ -173,5 +173,13 @@ async fn src_4387_branches_enclosing_repository_uses_admitted_start() {
     assert_eq!(
         git(enclosing.path(), &["status", "--porcelain"]),
         before_status
+    );
+
+    git(enclosing.path(), &["checkout", "--detach", "HEAD"]);
+    expected.1["current_branch"] = json!("");
+    expected.1["branches"][0]["is_current"] = json!(false);
+    assert_eq!(
+        list_branches(Some(&checkout), &HashMap::new()).await,
+        expected
     );
 }
