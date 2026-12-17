@@ -50,11 +50,15 @@ impl DreamStore {
         self.pool
             .transaction(None, async |tx| {
                 // The run row serializes ordinal allocation across overlapping batches.
-                tx.query_opt(
-                    "SELECT id FROM memory_dream_runs WHERE id = $1 FOR UPDATE",
+                let run = tx.query_opt(
+                    "SELECT status FROM memory_dream_runs WHERE id = $1 FOR UPDATE",
                     &[&run_id],
                 )
-                .await?;
+                .await?
+                .ok_or(DreamStoreError::UnknownRun(run_id))?;
+                if !matches!(run.try_get::<_, &str>(0)?, "started" | "running") {
+                    return Err(DreamStoreError::InactiveRun(run_id));
+                }
                 let row = tx
                     .query_one(
                         "SELECT COALESCE(MAX(ordinal), 0) FROM memory_dream_decisions

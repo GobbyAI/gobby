@@ -36,6 +36,8 @@ pub mod parked;
 pub mod personas;
 pub mod recovery;
 pub mod release;
+pub mod remote_report_sandbox;
+pub mod remote_report_workspace;
 pub mod retry;
 pub mod run_list_route;
 mod run_liveness;

@@ -70,6 +70,7 @@ use crate::{
 
 mod admitted_activation;
 mod dormant_assembly;
+mod manager_start;
 mod post_compact;
 mod recorded_receipt;
 mod summary;

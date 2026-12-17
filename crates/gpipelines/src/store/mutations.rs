@@ -24,13 +24,22 @@ pub struct DefinitionPatch {
     pub tags: Option<Option<Vec<String>>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateOrigin {
+    Store,
+    Sync,
+    Http,
+}
+
 impl PipelineStore {
+    pub(crate) const OWNERSHIP_TAG: &str = "gobby";
+
     pub async fn update(
         &self,
         id: Uuid,
         patch: DefinitionPatch,
     ) -> Result<PipelineDefinitionRow, DomainError> {
-        self.write_update(id, patch, false).await
+        self.write_update(id, patch, UpdateOrigin::Store).await
     }
 
     pub async fn update_from_sync(
@@ -38,20 +47,43 @@ impl PipelineStore {
         id: Uuid,
         patch: DefinitionPatch,
     ) -> Result<PipelineDefinitionRow, DomainError> {
-        self.write_update(id, patch, true).await
+        self.write_update(id, patch, UpdateOrigin::Sync).await
+    }
+
+    pub(crate) async fn update_from_http(
+        &self,
+        id: Uuid,
+        patch: DefinitionPatch,
+    ) -> Result<PipelineDefinitionRow, DomainError> {
+        self.write_update(id, patch, UpdateOrigin::Http).await
     }
 
     async fn write_update(
         &self,
         id: Uuid,
         mut patch: DefinitionPatch,
-        from_sync: bool,
+        origin: UpdateOrigin,
     ) -> Result<PipelineDefinitionRow, DomainError> {
         self.pool
             .transaction(None, async |txn| {
                 let mut current = lock_definition(txn, id, false).await?;
-                if from_sync && current.enabled_pinned {
+                if origin == UpdateOrigin::Sync && current.enabled_pinned {
                     patch.enabled = None;
+                }
+                if origin == UpdateOrigin::Http
+                    && let Some(tags) = &mut patch.tags
+                {
+                    if let Some(tags) = tags {
+                        tags.retain(|tag| tag != Self::OWNERSHIP_TAG);
+                    }
+                    if current
+                        .tags
+                        .as_ref()
+                        .is_some_and(|tags| tags.iter().any(|tag| tag == Self::OWNERSHIP_TAG))
+                    {
+                        tags.get_or_insert_with(Vec::new)
+                            .insert(0, Self::OWNERSHIP_TAG.into());
+                    }
                 }
                 let name = patch.name.as_deref().unwrap_or(&current.name);
                 let mut definition = patch
@@ -81,7 +113,7 @@ impl PipelineStore {
                 let canvas = parse_canvas(patch.canvas_json.flatten()).map_err(WriteError)?;
                 let set_tags = patch.tags.is_some();
                 let tags = patch.tags.flatten().map(Value::from);
-                let pin_enabled = !from_sync && patch.enabled.is_some();
+                let pin_enabled = origin != UpdateOrigin::Sync && patch.enabled.is_some();
                 let row = txn
                     .query_one(
                         "UPDATE pipeline_definitions SET

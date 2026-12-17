@@ -77,17 +77,8 @@ pub fn resolve_local_callee_symbol_ids(
             exact.push(slot, [file.clone(), name.clone()])?;
         }
     }
-    let exact_sql = format!(
-        "SELECT DISTINCT req.slot, s.id, s.kind, s.parent_symbol_id
-         FROM unnest($3::int8[], $4::text[], $5::text[]) AS req(slot, file_path, name)
-         CROSS JOIN LATERAL (
-             SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
-               AND s.name = req.name
-               AND s.file_path = req.file_path
-         ) s"
-    );
     let rows = conn.query(
-        &exact_sql,
+        &exact_callee_query(),
         &[
             &machine_id,
             &project_id,
@@ -112,19 +103,8 @@ pub fn resolve_local_callee_symbol_ids(
         return Ok(answers);
     }
     let kinds = ["function", "class", "type"];
-    let prefix_sql = format!(
-        "SELECT DISTINCT req.slot, s.id, s.kind, s.parent_symbol_id
-         FROM unnest($3::int8[], $4::text[], $5::text[]) AS req(slot, module_prefix, name)
-         CROSS JOIN LATERAL (
-             SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
-               AND s.name = req.name
-               AND s.file_path LIKE req.module_prefix ESCAPE '#'
-               AND s.parent_symbol_id IS NULL
-               AND s.kind = ANY($6)
-         ) s"
-    );
     let rows = conn.query(
-        &prefix_sql,
+        prefix_callee_query(),
         &[
             &machine_id,
             &project_id,
@@ -138,6 +118,64 @@ pub fn resolve_local_callee_symbol_ids(
         answers[slot] = select_local_callee_candidate_id(&candidates);
     }
     Ok(answers)
+}
+
+fn exact_callee_query() -> String {
+    // Keep the subquery correlated so the inherited leg can probe a pin by the
+    // requested path before looking up its symbols.
+    format!(
+        "SELECT DISTINCT req.slot, s.id, s.kind, s.parent_symbol_id
+         FROM unnest($3::int8[], $4::text[], $5::text[]) AS req(slot, file_path, name)
+         CROSS JOIN LATERAL (
+             SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
+               AND s.name = req.name
+               AND s.file_path = req.file_path
+             OFFSET 0
+         ) s"
+    )
+}
+
+fn prefix_callee_query() -> &'static str {
+    // Match each distinct prefix against the file selectors first. Materialize
+    // the file's matching symbols before restoring slots, so requests sharing
+    // a prefix don't repeat its file probes. The visibility rules are the same
+    // as LOCAL_SYMBOL_FROM, including shadowing without a symbol hit.
+    "WITH req AS MATERIALIZED (
+         SELECT * FROM unnest($3::int8[], $4::text[], $5::text[])
+              AS r(slot, module_prefix, name)
+     ), prefixes AS (
+         SELECT module_prefix, array_agg(DISTINCT name) AS names
+         FROM req
+         GROUP BY module_prefix
+     ), files AS MATERIALIZED (
+         SELECT r.module_prefix, r.names, c.project_id, c.file_path, c.content_hash
+         FROM prefixes r
+         JOIN code_indexed_file_states c ON c.file_path LIKE r.module_prefix ESCAPE '#'
+         WHERE c.machine_id = $1 AND c.project_id = $2
+         UNION ALL
+         SELECT r.module_prefix, r.names, p.source_project_id, p.file_path, p.content_hash
+         FROM prefixes r
+         JOIN code_overlay_pins p ON p.file_path LIKE r.module_prefix ESCAPE '#'
+         WHERE p.machine_id = $1 AND p.overlay_project_id = $2
+           AND NOT EXISTS (
+               SELECT 1 FROM code_indexed_file_states shadow
+               WHERE shadow.machine_id = $1 AND shadow.project_id = $2
+                 AND shadow.file_path = p.file_path
+           )
+     ), matches AS MATERIALIZED (
+         SELECT f.module_prefix, s.id, s.kind, s.parent_symbol_id, s.name
+         FROM files f
+         CROSS JOIN LATERAL (
+             SELECT s.id, s.kind, s.parent_symbol_id, s.name FROM code_symbols s
+             WHERE s.project_id = f.project_id AND s.file_path = f.file_path
+               AND s.file_content_hash = f.content_hash AND s.name = ANY(f.names)
+               AND s.parent_symbol_id IS NULL AND s.kind = ANY($6)
+             OFFSET 0
+         ) s
+     )
+     SELECT DISTINCT req.slot, s.id, s.kind, s.parent_symbol_id
+     FROM matches s
+     JOIN req ON req.module_prefix = s.module_prefix AND req.name = s.name"
 }
 
 /// Resolve Rust `Type::assoc()` calls whose UpperCamelCase qualifier came from a
@@ -425,6 +463,10 @@ fn unique_id(ids: &[&String]) -> Option<String> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "local_callee/plan_tests.rs"]
+mod plan_tests;
 
 #[cfg(test)]
 mod tests {

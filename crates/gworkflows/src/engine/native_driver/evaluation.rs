@@ -1,6 +1,12 @@
-//! One rule pass of an admitted delivery: agent selection, normalization and the pass input.
+//! A rule pass of an admitted delivery and its audit observations.
+
+use std::collections::HashSet;
 
 use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use crate::engine::driver::{DriverOutcome, RuleAuditRecord, RuleResult};
+use crate::event::HookEvent;
 
 use super::path_host::DeliveryPaths;
 use super::{
@@ -95,7 +101,7 @@ impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
                         .map(|queries| queries as &mut (dyn HelperQueries + Send)),
                     task_queries: None,
                 },
-                Some(&mut self.allow_evaluations),
+                Some(&mut self.observations),
             )
             .await
             .map_err(pass_error)?;
@@ -104,5 +110,76 @@ impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
             self.gates.extend(outcome.gates.iter().cloned());
         }
         Ok(outcome)
+    }
+
+    pub(super) async fn record_rule_audits(
+        &mut self,
+        outcome: &mut DriverOutcome,
+        event: &HookEvent,
+        session_id: Option<Uuid>,
+        latency_ms: f64,
+    ) {
+        let wire = event.event_type.as_str();
+        let audit_session = session_id.map(|id| id.to_string()).unwrap_or_default();
+        let record = |rule_name, result, latency_ms| RuleAuditRecord {
+            rule_name,
+            result,
+            event: wire.to_owned(),
+            session_id: audit_session.clone(),
+            latency_ms,
+        };
+        let records = &mut outcome.audit_records;
+        records.extend(self.observations.allows.drain(..).map(|evaluation| {
+            record(
+                evaluation.rule_name,
+                RuleResult::Allow,
+                evaluation.latency_ms,
+            )
+        }));
+        records.extend(
+            self.gates
+                .iter()
+                .map(|gate| record(gate.rule_name.clone(), RuleResult::Block, latency_ms)),
+        );
+        for suppression in self.observations.suppressions.drain(..) {
+            records.push(record(suppression.rule_name.into(), RuleResult::Allow, 0.0));
+            if let Some(session_id) = session_id {
+                let mut seen = HashSet::new();
+                let rules: Vec<_> = suppression
+                    .blocked_rules
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| seen.insert(*name))
+                    .collect();
+                // evaluation.py:450-465 and block_audit.py:59 cap the durable reason in characters.
+                let reason: String = format!(
+                    "Suppressed {} turn_end stop gate(s) for {} (session {session_id}): {}",
+                    suppression.gate_count,
+                    suppression.cause,
+                    rules.join(", ")
+                )
+                .chars()
+                .take(4096)
+                .collect();
+                let step = suppression
+                    .step
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|step| !step.is_empty())
+                    .unwrap_or("-");
+                let tool = tool_identity(&event.data);
+                let tool = if tool.is_empty() { "-" } else { tool.as_str() };
+                self.driver
+                    .store
+                    .audit_suppression(session_id, step, tool, suppression.rule_name, &reason)
+                    .await;
+            }
+            records.extend(
+                suppression
+                    .blocked_rules
+                    .into_iter()
+                    .map(|name| record(name, RuleResult::Block, latency_ms)),
+            );
+        }
     }
 }
