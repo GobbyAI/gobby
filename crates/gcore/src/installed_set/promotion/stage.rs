@@ -117,7 +117,7 @@ pub fn stage_component_candidate(
     stage_component_with(request, ad_hoc_sign, probe_native_version)
 }
 
-fn stage_component_with(
+pub(super) fn stage_component_with(
     request: ComponentStageRequest<'_>,
     sign: impl FnOnce(&Path) -> Result<(), String>,
     probe_version: impl FnOnce(&Path) -> Option<String>,

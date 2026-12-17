@@ -29,6 +29,24 @@ pub struct SwapRequest<'a> {
     pub hold_token: Option<&'a str>,
 }
 
+pub struct ComponentSwapRequest<'a> {
+    pub bin_dir: &'a Path,
+    pub staged: &'a StagedCandidate,
+    pub hold_token: Option<&'a str>,
+    pub source_commit: Option<&'a str>,
+}
+
+pub fn swap_staged_component(request: ComponentSwapRequest<'_>) -> SwapReport {
+    swap_component_with(request, super::release::native::probe_native_version)
+}
+
+fn swap_component_with(
+    _request: ComponentSwapRequest<'_>,
+    _probe_version: impl Fn(&Path) -> Option<String>,
+) -> SwapReport {
+    SwapReport::preparation_failed(io::Error::other("companion swap unavailable"))
+}
+
 #[derive(Debug, Default)]
 #[must_use]
 pub struct SwapReport {
