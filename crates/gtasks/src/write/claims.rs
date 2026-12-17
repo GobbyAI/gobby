@@ -4,6 +4,7 @@
 //! can adopt them (src/gobby/workflows/task_claim_state.py:802-848).
 
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
+use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{
     SessionVariableError, SessionVariableTransfer, load_defaults, mutate_in,
 };
@@ -52,6 +53,15 @@ pub struct Claim<'a> {
     pub path: ClaimPath,
     /// The claim was handed over (`claim_handed` origin row).
     pub handed: bool,
+}
+
+/// Confirms that a session is active before it claims a task. The sessions crate owns that write
+/// and depends on this one, so the daemon binds it.
+pub trait SessionActivity: Send + Sync {
+    /// Python's `update_session_status(session, "active", activity_confirmed=True)`
+    /// (src/gobby/storage/sessions/_manager.py:313-358), committed before this answers. False
+    /// means the session could not be marked active, whatever the cause.
+    fn confirm(&self, session: Uuid) -> BoxFut<'_, bool>;
 }
 
 /// The session-task links written by lifecycle observers.

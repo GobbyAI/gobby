@@ -26,6 +26,7 @@ use super::write::{CreateTask, task_error};
 use super::{Arguments, pool_failure, raised, scope, tool, write_failure};
 use crate::refs::{is_scoped_reference, resolve_mcp_task_reference_with};
 use crate::targets::{checkout, declared_targets, missing};
+use crate::write::claims::SessionActivity;
 use crate::write::create::{self, Extras, NewTask, TaskSeqAllocation};
 use crate::write::dependencies::{self, DependencyType, TaskDependencyMutation};
 use crate::write::labels::tool_rule;
@@ -35,6 +36,8 @@ pub(super) fn tools(
     pool: &Arc<Pool>,
     current_machine: Uuid,
     show_result: bool,
+    // Held for `claim=true`, which order 4386 implements.
+    _activity: Option<Arc<dyn SessionActivity>>,
 ) -> Vec<ToolDefinition> {
     vec![tool::<CreateTask, _, _>(
         pool,

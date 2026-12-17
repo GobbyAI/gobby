@@ -430,6 +430,15 @@ async fn python(log: Arc<Log>, script: Arc<Script>) -> SocketAddr {
 // ---------------------------------------------------------------------------------------
 // The Native fixture tools.
 
+/// The claim fixture's session is seeded active, so confirming its activity writes nothing.
+struct AlreadyActive;
+
+impl gobby_tasks::write::claims::SessionActivity for AlreadyActive {
+    fn confirm(&self, _session: uuid::Uuid) -> BoxFut<'_, bool> {
+        Box::pin(async { true })
+    }
+}
+
 /// The Native fixture tools, with the extra tool among them when one is named.
 struct Family(Arc<Log>, Extra);
 
@@ -903,6 +912,7 @@ impl Fixture {
                     AGENT_MACHINE.parse().expect("fixture machine UUID"),
                     None,
                     None,
+                    Some(Arc::new(AlreadyActive)),
                 ),
             ));
         }

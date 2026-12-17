@@ -24,6 +24,7 @@ use super::descriptors::*;
 use super::{Arguments, pool_failure, raised, recorded, scope, tool, write_failure};
 use crate::write::backup::{self, BackupFile};
 use crate::write::claim_transfer::CheckoutProbe;
+use crate::write::claims::SessionActivity;
 use crate::write::dependencies::{self, DependencyType};
 use crate::write::{WriteError, claims, ops};
 
@@ -241,6 +242,8 @@ pub(super) fn claim_candidate(
     current_machine: Uuid,
     publisher: Option<Arc<dyn FramePublisher>>,
     probe: Option<Arc<dyn CheckoutProbe>>,
+    // Held for `claim_task`, which order 4386 makes confirm the session's activity.
+    _activity: Option<Arc<dyn SessionActivity>>,
 ) -> Vec<ToolDefinition> {
     let escalate_publisher = publisher.clone();
     let mut tools = vec![
