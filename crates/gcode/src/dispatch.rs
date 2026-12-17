@@ -651,7 +651,9 @@ fn run() -> anyhow::Result<()> {
                 *file = resolve_exact_file(&ctx, &cwd, file)?;
             }
             ensure_project_read_fresh(&ctx, cli.allow_stale)?;
-            commands::graph::view(&ctx, &args, format)
+            commands::graph::view(&ctx, &args, format)?;
+            config::anchored::print_notes(ctx.quiet);
+            Ok(())
         }
 
         Command::Search { .. }

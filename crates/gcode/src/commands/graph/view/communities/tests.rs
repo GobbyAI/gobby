@@ -1,6 +1,5 @@
 use super::*;
 use crate::cli::{GraphViewArgs, GraphViewKind};
-use crate::communities::LabelSource;
 use crate::config::{CodeVectorSettings, ProjectIndexScope};
 use gobby_core::config::IndexingConfig;
 use gobby_core::mermaid::is_valid_mermaid;
@@ -287,7 +286,7 @@ fn mermaid_validates_for_list_and_detail() {
 
 /// Community 1 loses `gone.rs`, 2 and 4 are whole, and 3 has no reachable member.
 fn partly_reachable() -> Vec<StoredCommunity> {
-    let rows = vec![
+    let mut rows = vec![
         community(
             1,
             "Secret Core",
@@ -305,6 +304,7 @@ fn partly_reachable() -> Vec<StoredCommunity> {
         ),
         community(4, "four", "four", &["e.rs", "f.rs"], &[(2, 9), (3, 3)]),
     ];
+    rows[0].label_stale = true;
     retain_reachable_members(rows, |paths| {
         paths
             .into_iter()
@@ -330,6 +330,7 @@ fn list_describes_only_reachable_members() {
         ]
     );
     assert_eq!(payload.communities[0].label_source, "deterministic");
+    assert!(!payload.communities[0].label_stale);
     let edges = payload
         .edges
         .iter()

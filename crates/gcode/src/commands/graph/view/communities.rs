@@ -1,12 +1,12 @@
 //! Stored project import-community list and detail views.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Context as _;
 
 use crate::cli::GraphViewArgs;
 use crate::cli_error::CliError;
-use crate::communities::{self, MISSING_PARTITION_HINT, StoredCommunity};
+use crate::communities::{self, LabelSource, MISSING_PARTITION_HINT, StoredCommunity};
 use crate::config::{Context, anchored};
 use crate::output::Format;
 
@@ -227,11 +227,49 @@ fn resolve_selector<'a>(
 }
 
 /// Keeps the members `reachable` keeps, and only what still describes each community after that.
+///
+/// The stored labels, cohesion and import counts were computed over every member and cannot be
+/// recomputed here. A community that lost a member is therefore named by its ID alone and takes no
+/// part in an import edge, and its cohesion becomes NaN, which the view withholds. One with no
+/// member left is dropped.
 fn retain_reachable_members(
     rows: Vec<StoredCommunity>,
-    _reachable: impl FnOnce(Vec<String>) -> Vec<String>,
+    reachable: impl FnOnce(Vec<String>) -> Vec<String>,
 ) -> Vec<StoredCommunity> {
-    rows
+    let offered = rows
+        .iter()
+        .flat_map(|row| &row.members)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect();
+    let kept = reachable(offered).into_iter().collect::<HashSet<_>>();
+    let mut whole = HashSet::new();
+    let mut shown = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        let stored = row.members.len();
+        row.members.retain(|member| kept.contains(member));
+        if row.members.len() == stored {
+            whole.insert(row.community_id);
+        } else if row.members.is_empty() {
+            continue;
+        } else {
+            row.representatives.retain(|member| kept.contains(member));
+            row.member_count = row.members.len();
+            row.label = community_key(row.community_id).canonical();
+            row.label_deterministic = row.label.clone();
+            row.label_source = LabelSource::Deterministic;
+            row.label_stale = false;
+            row.cohesion = f64::NAN;
+            row.boundary.clear();
+        }
+        shown.push(row);
+    }
+    for row in &mut shown {
+        row.boundary
+            .retain(|(neighbor, _)| whole.contains(neighbor));
+    }
+    shown
 }
 
 /// The stored communities a read shows: under a held checkout, only what it still reaches.
@@ -279,7 +317,7 @@ fn view_community(row: &StoredCommunity, nodes: Vec<String>) -> ViewCommunity {
         id: community_key(row.community_id).canonical(),
         label: row.label.clone(),
         size: row.member_count,
-        cohesion: Some(row.cohesion),
+        cohesion: (!row.cohesion.is_nan()).then_some(row.cohesion),
         label_source: row.label_source.as_str().into(),
         label_stale: row.label_stale,
         nodes,
