@@ -67,6 +67,32 @@ fn refuses_a_symlinked_prompt_directory_without_touching_its_target() {
     symlink(&target, &link).unwrap();
 
     assert_eq!(sweep_prompt_files(&link, now), 0);
+    assert_eq!(sweep_prompt_files(&link.join("."), now), 0);
     assert!(link.is_symlink());
     assert!(stale.is_file());
+}
+
+#[test]
+fn ages_child_symlinks_by_their_targets_without_deleting_the_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let prompts = root.path().join("gobby-prompts");
+    fs::create_dir(&prompts).unwrap();
+    let now = UNIX_EPOCH + Duration::from_secs(100_000);
+    let stale = root.path().join("stale-target.txt");
+    let fresh = root.path().join("fresh-target.txt");
+    write_at(&stale, now - CUTOFF - ONE_SECOND);
+    write_at(&fresh, now);
+    let stale_link = prompts.join("stale-link");
+    let fresh_link = prompts.join("fresh-link");
+    let dangling = prompts.join("dangling-link");
+    symlink(&stale, &stale_link).unwrap();
+    symlink(&fresh, &fresh_link).unwrap();
+    symlink(root.path().join("missing-target"), &dangling).unwrap();
+
+    assert_eq!(sweep_prompt_files(&prompts, now), 1);
+    assert!(!stale_link.is_symlink());
+    assert!(stale.is_file());
+    assert!(fresh_link.is_symlink());
+    assert!(fresh.is_file());
+    assert!(dangling.is_symlink());
 }
