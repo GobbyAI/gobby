@@ -30,6 +30,8 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 pub mod agent_instructions;
+mod body;
+pub use body::HubMaterializedActivation;
 
 /// The session variable that holds a help-deferred startup (session_materialize.py:19).
 const DEFERRED: &str = "_help_deferred_activation";

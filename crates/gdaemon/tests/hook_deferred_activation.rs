@@ -9,10 +9,11 @@ use anyhow::Result;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::agent_workspaces::AgentWorkspaceBinding;
 use gobby_daemon::hook_deferred_activation::{
-    AgentInstructions, HubDeferredMaterialization, HubTranscriptRederive, MaterializedActivation,
-    STARTUP_STAGED_EFFECTS, StartupClaimCommit, TranscriptRederive, UnboundStep,
-    agent_instructions::HubAgentInstructions,
+    AgentInstructions, HubDeferredMaterialization, HubMaterializedActivation,
+    HubTranscriptRederive, MaterializedActivation, STARTUP_STAGED_EFFECTS, StartupClaimCommit,
+    TranscriptRederive, UnboundStep, agent_instructions::HubAgentInstructions,
 };
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
 use gobby_ingress::pipeline::DispatchError;
@@ -687,7 +688,12 @@ fn materialized_activation_binds_the_admitted_definition() -> Result<()> {
         "INSERT INTO config_store (key, value) VALUES ('default_agent', $1)",
         &[&json!(name).to_string()],
     )?;
-    world.service.body = Arc::new(UnboundStep);
+    let workspace = tempfile::tempdir()?;
+    world.service.body = Arc::new(HubMaterializedActivation::new(
+        Arc::clone(&world.hub.pool),
+        AgentWorkspaceBinding::new(workspace.path().to_owned()),
+        uuid(HUB)?,
+    ));
     let mut work = event(
         HookEventType::BeforeAgent,
         json!({"prompt": "Review the fixture project."}),
