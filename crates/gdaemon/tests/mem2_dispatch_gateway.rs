@@ -18,7 +18,7 @@ use gobby_core::{
     admission::{InternalCall, InternalCallError, OutboundRequest},
     family::{BackendStatus, ConfigEpoch, Extensions},
     mcp::{ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer},
-    postgres_pool::Pool,
+    postgres_pool::{Pool, PoolSettings},
     route_family::BoxFut,
 };
 use gobby_daemon::front_door::routes::FAMILIES;
@@ -34,8 +34,9 @@ use gobby_memory::mcp::mem2_tools::Mem2Tools;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::watch};
 
-use crate::common::channel::channel_database;
+use crate::common::channel::{ChannelDb, channel_database};
 use crate::common::fixture_args::fixture_args;
+use crate::fixture_database::ready_database;
 use crate::http_replay::corpus::load_manifest;
 use crate::http_replay::mcp_session::{session_call_as, session_door, stub_answer};
 use crate::http_replay::{
@@ -69,6 +70,11 @@ const SEARCH_RECORDING: &str = include_str!(concat!(
     "/../../tests/contracts/v3/memory_mcp_search_knowledge_graph_ok.json"
 ));
 
+const RELATED_RECORDING: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/contracts/v3/memory_mcp_get_related_memories_ok.json"
+));
+
 const MEMORY_SERVER: &str = "gobby-memory";
 const SEARCH_TOOL: &str = "search_knowledge_graph";
 const DISPATCH_REF: &str = "#41";
@@ -76,6 +82,50 @@ const DISPATCH_SESSION: &str = "4b000000-0000-4000-8000-0000000000ab";
 const DISPATCH_PROJECT: &str = "4b000000-0000-4000-8000-0000000000cc";
 
 fixture_args!(SearchArguments { "query", "limit" });
+fixture_args!(MemoryArguments {
+    "memory_id",
+    "query",
+    "limit",
+    "min_similarity",
+    "project_id"
+});
+
+/// The seven tools with Python's read-only annotations (tools/memory.py).
+const NATIVE_TOOLS: [(&str, bool); 7] = [
+    ("get_related_memories", true),
+    (SEARCH_TOOL, true),
+    ("recluster_knowledge_graph_entities", false),
+    ("densify_knowledge_graph_cooccurrence", false),
+    ("rebuild_crossrefs", false),
+    ("rebuild_knowledge_graph", false),
+    ("reindex_embeddings", false),
+];
+
+/// The seven tools over one dispatch, counting the calls that reach it.
+struct AllMemoryTools(Arc<Mem2Tools>, Arc<AtomicUsize>);
+
+impl ToolFamily for AllMemoryTools {
+    fn server(&self) -> ToolServer {
+        let tools = NATIVE_TOOLS
+            .iter()
+            .map(|&(name, read_only)| {
+                let memory = Arc::clone(&self.0);
+                let invoked = Arc::clone(&self.1);
+                ToolDefinition::new(
+                    name,
+                    "Memory dispatch fixture tool.",
+                    move |context: ToolContext, MemoryArguments(arguments)| {
+                        let memory = Arc::clone(&memory);
+                        invoked.fetch_add(1, Ordering::Relaxed);
+                        async move { memory.invoke(name, &context, arguments).await }
+                    },
+                )
+                .read_only(read_only)
+            })
+            .collect();
+        ToolServer::new(MEMORY_SERVER, "Memory dispatch fixture", tools)
+    }
+}
 
 struct SearchFamily(Arc<Mem2Tools>);
 
@@ -288,4 +338,240 @@ async fn default_memory_gateway_replays_python_corpus() {
             .unwrap_or_else(|error| panic!("{name}: {error:?}"));
         assert!(matches!(replay, Replay::Match), "{name}: {replay:?}");
     }
+}
+
+/// The replies to one gateway call per `(tool, arguments)` from the verified dispatch caller,
+/// with every Memory tool routed to one backend.
+struct Served {
+    memory: Arc<Mem2Tools>,
+    replies: Vec<Value>,
+    relayed: usize,
+    invoked: usize,
+}
+
+/// Gateway authority reads the channel schema. Memory reads `store` when given, otherwise
+/// the same channel schema.
+async fn serve(
+    database: &ChannelDb,
+    store: Option<Arc<Pool>>,
+    route: Backend,
+    calls: &[(&'static str, Value)],
+) -> anyhow::Result<Served> {
+    let (_backend, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
+    let mut handles = ContextHandles::new(Some(receiver), ConfigEpoch::unpublished());
+    let pool = database.pool()?;
+    handles.serve_pool = Some(Arc::clone(&pool));
+    let memory = Arc::new(Mem2Tools::new(match store {
+        Some(store) => {
+            let mut memory = ContextHandles::new(None, ConfigEpoch::unpublished());
+            memory.serve_pool = Some(store);
+            memory.context(Extensions::new())
+        }
+        None => handles.context(Extensions::new()),
+    }));
+    let invoked = Arc::new(AtomicUsize::new(0));
+    let registry = ToolRegistry::new(vec![Box::new(AllMemoryTools(
+        Arc::clone(&memory),
+        Arc::clone(&invoked),
+    ))])?;
+    let table = BackendTable::new(
+        NATIVE_TOOLS
+            .iter()
+            .map(|&(tool, _)| (ToolKey::new(MEMORY_SERVER, tool), route))
+            .collect::<Vec<_>>(),
+        Some(Arc::new(SearchPolicy)),
+    )
+    .expect("explicit test-only Memory routes");
+    {
+        let mut extensions = Extensions::new();
+        extensions.insert(Arc::new(SessionProbe) as Arc<dyn InternalCall>);
+        extensions.insert(NativeTools::new(
+            registry,
+            table,
+            Arc::new(DispatchSession(pool)),
+        ));
+        let context = handles
+            .install(extensions, GatewayMount::Native, no_node_name())
+            .await;
+        let door = Door {
+            families: GatewayMount::Native.families(FAMILIES),
+            context: Some(Arc::new(context)),
+            presents: Presents::ReplayKey,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let stub_address = listener.local_addr()?;
+        let relayed_calls = Arc::new(AtomicUsize::new(0));
+        let backend = Router::new()
+            .fallback(relay_stub)
+            .with_state(Arc::clone(&relayed_calls));
+        let stub = tokio::spawn(async move { axum::serve(listener, backend).await });
+        let home = tempfile::tempdir()?;
+        let (address, door_task) = session_door(&door, stub_address, home.path()).await;
+        let mut replies = Vec::new();
+        for (tool, arguments) in calls {
+            let invocation = json!({
+                "tool": "call_tool",
+                "arguments": {
+                    "server_name": MEMORY_SERVER,
+                    "tool_name": tool,
+                    "arguments": arguments,
+                    "session_id": DISPATCH_REF,
+                },
+            });
+            let reply = session_call_as(address, &address.to_string(), &invocation).await;
+            replies.push(reply.map_err(|error| anyhow::anyhow!("{tool}: {error:?}"))?);
+        }
+        door_task.abort();
+        stub.abort();
+        Ok(Served {
+            memory,
+            replies,
+            relayed: relayed_calls.load(Ordering::Relaxed),
+            invoked: invoked.load(Ordering::Relaxed),
+        })
+    }
+}
+
+/// Every MEM-2 tool reaches its typed native dispatch through the verified gateway, with no
+/// Python relay, and answers what the same dispatch answers directly for the dispatch
+/// project, success and failure carriers alike.
+#[tokio::test]
+async fn all_memory_tools_dispatch_natively_for_the_verified_caller() {
+    channel_database(async |database| {
+        let calls = [
+            (
+                "get_related_memories",
+                json!({"memory_id": "4b000000-0000-4000-8000-0000000000ee"}),
+            ),
+            (SEARCH_TOOL, json!({"query": "corpus"})),
+            ("recluster_knowledge_graph_entities", json!({})),
+            ("densify_knowledge_graph_cooccurrence", json!({})),
+            ("rebuild_crossrefs", json!({"project_id": DISPATCH_PROJECT})),
+            (
+                "rebuild_knowledge_graph",
+                json!({"project_id": DISPATCH_PROJECT, "limit": 3}),
+            ),
+            ("reindex_embeddings", json!({})),
+        ];
+        let served = serve(database, None, Backend::Native, &calls).await?;
+        assert_eq!(served.relayed, 0);
+        assert_eq!(served.invoked, calls.len());
+        let direct = ToolContext {
+            session_id: Some(DISPATCH_SESSION.into()),
+            project_id: Some(DISPATCH_PROJECT.into()),
+            caller: Some(ToolCaller::ApiKey {
+                user_id: "fixture-user".into(),
+            }),
+            ..ToolContext::default()
+        };
+        for ((tool, arguments), reply) in calls.iter().zip(&served.replies) {
+            let mut expected = served
+                .memory
+                .invoke(tool, &direct, arguments.clone())
+                .await
+                .unwrap_or_else(|error| panic!("{tool}: {error:?}"));
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{tool}: no text payload: {reply}"));
+            if expected["success"] == false {
+                // A failed result reaches the client as its error text.
+                assert_eq!(reply["result"]["isError"], true, "{tool}: {reply}");
+                let error = expected["error"].as_str().unwrap_or_default();
+                assert_eq!(text, format!("Error: {error}"), "{tool}");
+                continue;
+            }
+            // The gateway drops a true `success` from a native result.
+            if let Some(object) = expected.as_object_mut() {
+                object.remove("success");
+            }
+            assert_eq!(reply["result"]["isError"], false, "{tool}: {reply}");
+            assert_eq!(serde_json::from_str::<Value>(text)?, expected, "{tool}");
+        }
+        Ok(())
+    })
+    .await
+    .expect("isolated Memory dispatch fixture");
+}
+
+/// The related lookup answers Python's recording natively, from the recording's seed
+/// (`tests/contracts/v3/seeds/memory_mcp_get_related_memories_ok.sql`) in the dispatch project.
+/// The Memory store is a migrated run database; the channel schema holds only gateway authority.
+#[tokio::test]
+async fn verified_memory_related_dispatch_matches_python() {
+    let run = tokio::task::spawn_blocking(ready_database)
+        .await
+        .expect("join database fixture")
+        .expect("set isolated test hub URL");
+    let store = Arc::new(
+        Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-memory-related-test".into(),
+                acquire_timeout: Duration::from_secs(2),
+            },
+        )
+        .expect("build migrated Memory pool"),
+    );
+    channel_database(async |database| {
+        let recording: Value = serde_json::from_str(RELATED_RECORDING)?;
+        let arguments = recording["invocation"]["arguments"].clone();
+        let connection = store.get().await?;
+        connection
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, $1)",
+                &[&DISPATCH_PROJECT],
+            )
+            .await?;
+        connection
+            .execute(
+                "INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type,
+                     tags, rationale, created_at, updated_at)
+                 VALUES ($1::text::uuid, $2::text::uuid, false, 'fact',
+                     'Corpus memory for the memory_mcp_get_related_memories_ok case.', 'user',
+                     '[]'::jsonb, 'Recorded by the memory corpus.',
+                     '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00')",
+                &[&arguments["memory_id"].as_str(), &DISPATCH_PROJECT],
+            )
+            .await?;
+        drop(connection);
+        let served = serve(
+            database,
+            Some(Arc::clone(&store)),
+            Backend::Native,
+            &[("get_related_memories", arguments)],
+        )
+        .await?;
+        assert_eq!((served.relayed, served.invoked), (0, 1));
+        let reply = &served.replies[0];
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .expect("the native tool has a JSON text payload");
+        assert_eq!(
+            serde_json::from_str::<Value>(text)?,
+            recording["response"]["result"]
+        );
+        Ok(())
+    })
+    .await
+    .expect("isolated Memory related fixture");
+}
+
+/// A Memory mutation routed to Compare runs once, in Python. Only read-only tools get a
+/// native shadow, so the native dispatch never runs.
+#[tokio::test]
+async fn compared_memory_mutations_run_python_once() {
+    channel_database(async |database| {
+        let calls = [
+            ("rebuild_crossrefs", json!({"project_id": DISPATCH_PROJECT})),
+            ("reindex_embeddings", json!({})),
+        ];
+        let served = serve(database, None, Backend::Compare, &calls).await?;
+        assert_eq!(served.relayed, calls.len());
+        assert_eq!(served.invoked, 0);
+        Ok(())
+    })
+    .await
+    .expect("isolated Memory Compare fixture");
 }
