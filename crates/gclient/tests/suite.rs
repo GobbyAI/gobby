@@ -26,6 +26,9 @@ mod client_loop;
 #[path = "command_mode.rs"]
 mod command_mode;
 
+#[path = "sessions_verbs.rs"]
+mod sessions_verbs;
+
 #[path = "copy_paste.rs"]
 mod copy_paste;
 

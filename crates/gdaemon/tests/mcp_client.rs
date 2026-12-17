@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const FIXTURE: &str = env!("CARGO_BIN_EXE_gdaemon-mcp-fixture");
+const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
 /// A budget no test reaches.
 const LONG_MS: u64 = 60_000;
 /// The longest any awaited condition may take on a loaded host.
@@ -78,11 +79,21 @@ fn echo(call_id: &str, server: &ServerSpec) -> McpRequest {
     call(call_id, server, "echo", json!({"text": call_id}))
 }
 
+/// The production policy, with the daemon binary as watchdog host (a test binary cannot host
+/// it) and the server log in the test's record directory.
+fn local_config(dir: &Path) -> PoolConfig {
+    PoolConfig {
+        watchdog_host: GDAEMON.into(),
+        server_log: dir.join("mcp-servers.log"),
+        ..PoolConfig::default()
+    }
+}
+
 /// Connect retries short enough that a failing connect ends quickly.
-fn fast_config() -> PoolConfig {
+fn fast_config(dir: &Path) -> PoolConfig {
     PoolConfig {
         connect_retry_delays: vec![Duration::from_millis(10); 3],
-        ..PoolConfig::default()
+        ..local_config(dir)
     }
 }
 
@@ -156,7 +167,7 @@ fn connected(pool: &Pool, server_id: &str) -> bool {
 async fn stdio_round_trip_and_concurrent_calls() {
     let dir = record_dir();
     let server = spec("round-trip", dir.path());
-    let pool = Arc::new(Pool::new(fast_config()));
+    let pool = Arc::new(Pool::new(fast_config(dir.path())));
 
     let listed = ok(pool
         .request(request("list", McpOp::ListTools, &server, LONG_MS))
@@ -251,7 +262,7 @@ async fn stdio_round_trip_and_concurrent_calls() {
 async fn fingerprint_change_and_idle_close_replace_connection() {
     let dir = record_dir();
     let mut server = spec("fingerprint", dir.path());
-    let pool = Pool::new(fast_config());
+    let pool = Pool::new(fast_config(dir.path()));
 
     let first = whoami(&pool, "fp-1", &server).await;
     assert_eq!(
@@ -273,7 +284,7 @@ async fn fingerprint_change_and_idle_close_replace_connection() {
     let idle = spec("idle", idle_dir.path());
     let idle_pool = Pool::new(PoolConfig {
         idle_timeout: Duration::from_secs(1),
-        ..fast_config()
+        ..fast_config(idle_dir.path())
     });
     let pid = whoami(&idle_pool, "idle-1", &idle).await;
     let status = idle_pool.status();
@@ -305,7 +316,7 @@ async fn circuit_opens_after_three_failed_connects() {
     let window = Duration::from_millis(1_500);
     let pool = Pool::new(PoolConfig {
         circuit_window: window,
-        ..fast_config()
+        ..fast_config(dir.path())
     });
     let launches = || lines(dir.path(), "launches").len();
 
@@ -354,7 +365,7 @@ async fn circuit_opens_after_three_failed_connects() {
 async fn deadline_and_cancel_notify_upstream() {
     let dir = record_dir();
     let server = spec("deadline", dir.path());
-    let pool = Arc::new(Pool::new(fast_config()));
+    let pool = Arc::new(Pool::new(fast_config(dir.path())));
     // Connect first, so the deadline below spends its budget on the call alone.
     ok(pool.request(echo("warm", &server)).await);
 
@@ -403,7 +414,7 @@ async fn deadline_and_cancel_notify_upstream() {
 async fn no_replay_after_send() {
     let dir = record_dir();
     let server = spec("no-replay", dir.path());
-    let pool = Arc::new(Pool::new(fast_config()));
+    let pool = Arc::new(Pool::new(fast_config(dir.path())));
 
     let first = whoami(&pool, "r-1", &server).await;
     kill(first);
@@ -445,7 +456,7 @@ async fn shutdown_reaps_every_server() {
     let second_dir = record_dir();
     let first_server = spec("reap-a", first_dir.path());
     let second_server = spec("reap-b", second_dir.path());
-    let pool = Pool::new(fast_config());
+    let pool = Pool::new(fast_config(first_dir.path()));
 
     let first = whoami(&pool, "reap-1", &first_server).await;
     let second = whoami(&pool, "reap-2", &second_server).await;
@@ -469,15 +480,15 @@ async fn shutdown_reaps_every_server() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_orderings_never_reach_upstream() {
     let ttl = Duration::from_secs(2);
+    let dir = record_dir();
     let pool = Arc::new(Pool::new(PoolConfig {
         connect_retry_delays: vec![Duration::from_secs(20); 3],
         tombstone_ttl: ttl,
         tombstone_cap: 2,
-        ..PoolConfig::default()
+        ..local_config(dir.path())
     }));
 
     // A cancel that arrives first leaves a tombstone, and its request never connects.
-    let dir = record_dir();
     let server = spec("orderings", dir.path());
     assert!(
         !pool.cancel("early"),

@@ -3,3 +3,4 @@
 pub mod checkout;
 pub mod document;
 pub mod registry;
+pub mod validation;

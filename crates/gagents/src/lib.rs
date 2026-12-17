@@ -29,6 +29,7 @@ pub mod definition_changes;
 pub mod definitions;
 mod deletion;
 pub mod effects;
+pub mod failure_categories;
 pub mod family;
 pub mod host;
 pub mod idle_activity;

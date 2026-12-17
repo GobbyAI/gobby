@@ -1,11 +1,14 @@
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, de::IgnoredAny};
 
 use super::{
-    PlanKind, PlanSectionKind, Scalar, YamlShape, collect_section_outline, find_yaml_block,
-    is_plan_whitespace,
+    PlanKind, PlanOutline, PlanSectionDetails, PlanSectionKind, Scalar, YamlShape,
+    collect_section_outline, find_yaml_block, is_plan_whitespace,
 };
 use PlanManifestErrorKind as Error;
 use PlanManifestField as Field;
+use PlanManifestInvariantErrorKind as Invariant;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct PlanManifestEntry {
@@ -65,6 +68,240 @@ pub struct PlanManifestError {
 pub struct PlanManifest {
     pub entries: Vec<PlanManifestEntry>,
     pub errors: Vec<PlanManifestError>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlanManifestInvariantErrorKind {
+    OrphanEntry {
+        section_id: String,
+    },
+    MissingEntry {
+        section_id: String,
+    },
+    DuplicateEntries {
+        section_id: String,
+        count: usize,
+    },
+    SelfDependency {
+        section_id: String,
+    },
+    UnknownDependency {
+        section_id: String,
+        dependency: String,
+    },
+    DependencyCycle {
+        sections: Vec<String>,
+    },
+    UnexpectedCoverageLabel {
+        section_id: String,
+        label: String,
+    },
+    MissingCoverageLabel {
+        section_id: String,
+        label: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanManifestInvariantError {
+    pub line: usize,
+    pub kind: PlanManifestInvariantErrorKind,
+}
+
+/// Check the cross-entry contract after parsing an outline, details and manifest.
+pub fn validate_manifest_invariants(
+    entries: &[PlanManifestEntry],
+    outline: &PlanOutline<'_>,
+    details: &PlanSectionDetails<'_>,
+    plan_id: Option<&str>,
+) -> Vec<PlanManifestInvariantError> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+
+    let mut errors = Vec::new();
+    let mut deliverables: HashMap<_, Vec<usize>> = outline
+        .sections
+        .iter()
+        .filter(|section| section.kind == PlanSectionKind::Deliverable)
+        .map(|section| (section.section_id, Vec::new()))
+        .collect();
+    for entry in entries {
+        if let Some(lines) = deliverables.get_mut(entry.source_section.as_str()) {
+            lines.push(entry.source_line);
+        } else {
+            errors.push(PlanManifestInvariantError {
+                line: entry.source_line,
+                kind: Invariant::OrphanEntry {
+                    section_id: entry.source_section.clone(),
+                },
+            });
+        }
+    }
+
+    check_dependencies(entries, &mut errors);
+
+    for section in outline
+        .sections
+        .iter()
+        .filter(|section| section.kind == PlanSectionKind::Deliverable)
+    {
+        let Some(lines) = deliverables.get(section.section_id) else {
+            continue;
+        };
+        let (line, kind) = match lines.as_slice() {
+            [] => (
+                section.source_span.0,
+                Invariant::MissingEntry {
+                    section_id: section.section_id.to_owned(),
+                },
+            ),
+            [_] => continue,
+            [_, second, ..] => (
+                *second,
+                Invariant::DuplicateEntries {
+                    section_id: section.section_id.to_owned(),
+                    count: lines.len(),
+                },
+            ),
+        };
+        errors.push(PlanManifestInvariantError { line, kind });
+    }
+
+    let acceptance: HashMap<_, _> = details
+        .sections
+        .iter()
+        .map(|section| (section.section_id, section.acceptance_items.as_slice()))
+        .collect();
+    let plan_id = plan_id.filter(|id| !id.is_empty()).unwrap_or("unknown");
+    for entry in entries {
+        let section_id = entry.source_section.as_str();
+        if !deliverables.contains_key(section_id) {
+            continue;
+        }
+        let items = acceptance.get(section_id).copied().unwrap_or_default();
+        let expected: Vec<_> = items
+            .iter()
+            .map(|item| format!("covers:{plan_id}:{section_id}:{}", item.item_id))
+            .collect();
+        check_coverage(entry, expected, &mut errors);
+    }
+    errors
+}
+
+fn check_dependencies(entries: &[PlanManifestEntry], errors: &mut Vec<PlanManifestInvariantError>) {
+    // Each section's last row supplies its outgoing edges.
+    let graph: HashMap<_, _> = entries
+        .iter()
+        .map(|entry| (entry.source_section.as_str(), entry.depends_on.as_slice()))
+        .collect();
+    for entry in entries {
+        for dependency in &entry.depends_on {
+            let kind = if *dependency == entry.source_section {
+                Invariant::SelfDependency {
+                    section_id: entry.source_section.clone(),
+                }
+            } else if !graph.contains_key(dependency.as_str()) {
+                Invariant::UnknownDependency {
+                    section_id: entry.source_section.clone(),
+                    dependency: dependency.clone(),
+                }
+            } else {
+                continue;
+            };
+            errors.push(PlanManifestInvariantError {
+                line: entry.source_line,
+                kind,
+            });
+        }
+    }
+    if let Some(cycle) = first_dependency_cycle(entries, &graph) {
+        errors.push(cycle);
+    }
+}
+
+fn first_dependency_cycle<'a>(
+    entries: &'a [PlanManifestEntry],
+    graph: &HashMap<&'a str, &'a [String]>,
+) -> Option<PlanManifestInvariantError> {
+    let mut completed = HashSet::new();
+    let mut positions = HashMap::new();
+    let mut stack = Vec::new();
+
+    // Traversal starts at each section's first row, in manifest order.
+    for entry in entries {
+        let root = entry.source_section.as_str();
+        if completed.contains(root) {
+            continue;
+        }
+        positions.insert(root, 0);
+        stack.push((root, graph.get(root)?.iter()));
+        while let Some((section_id, edges)) = stack.last_mut() {
+            let Some(dependency) = edges.next().map(String::as_str) else {
+                positions.remove(*section_id);
+                completed.insert(*section_id);
+                stack.pop();
+                continue;
+            };
+            if dependency == *section_id || completed.contains(dependency) {
+                continue;
+            }
+            let Some(next_edges) = graph.get(dependency) else {
+                continue;
+            };
+            if let Some(&start) = positions.get(dependency) {
+                let mut sections = Vec::with_capacity(stack.len() - start + 1);
+                sections.extend(stack[start..].iter().map(|(id, _)| (*id).to_owned()));
+                sections.push(dependency.to_owned());
+                let first = entries
+                    .iter()
+                    .find(|entry| entry.source_section == dependency)?;
+                return Some(PlanManifestInvariantError {
+                    line: first.source_line,
+                    kind: Invariant::DependencyCycle { sections },
+                });
+            }
+            positions.insert(dependency, stack.len());
+            stack.push((dependency, next_edges.iter()));
+        }
+    }
+    None
+}
+
+fn check_coverage(
+    entry: &PlanManifestEntry,
+    expected: Vec<String>,
+    errors: &mut Vec<PlanManifestInvariantError>,
+) {
+    let expected_set: HashSet<_> = expected.iter().map(String::as_str).collect();
+    let mut actual = HashSet::new();
+    for label in entry
+        .labels
+        .iter()
+        .filter(|label| label.starts_with("covers:"))
+    {
+        actual.insert(label.as_str());
+        if !expected_set.contains(label.as_str()) {
+            errors.push(PlanManifestInvariantError {
+                line: entry.source_line,
+                kind: Invariant::UnexpectedCoverageLabel {
+                    section_id: entry.source_section.clone(),
+                    label: label.clone(),
+                },
+            });
+        }
+    }
+    for label in expected {
+        if !actual.contains(label.as_str()) {
+            errors.push(PlanManifestInvariantError {
+                line: entry.source_line,
+                kind: Invariant::MissingCoverageLabel {
+                    section_id: entry.source_section.clone(),
+                    label,
+                },
+            });
+        }
+    }
 }
 
 /// Read an optional contract manifest from an implementation draft.

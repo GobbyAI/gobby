@@ -55,39 +55,55 @@ pub async fn add_dependency(
     depends_on: &str,
     dep_type: DependencyType,
 ) -> Result<Dependency, WriteError> {
-    // src/gobby/storage/task_dependencies.py:59-60
+    refuse_self(task_id, depends_on)?;
+    let lock = (dep_type == DependencyType::Blocks).then_some(&TaskDependencyMutation);
+    pool.transaction(lock.map(|lock| lock as &dyn LockTarget), async |tx| {
+        add_in(tx, task_id, depends_on, dep_type).await
+    })
+    .await
+}
+
+/// src/gobby/storage/task_dependencies.py:59-60
+fn refuse_self(task_id: &str, depends_on: &str) -> Result<(), WriteError> {
     if task_id == depends_on {
         return Err(WriteError::SelfDependency);
     }
-    let lock = (dep_type == DependencyType::Blocks).then_some(&TaskDependencyMutation);
-    pool.transaction(lock.map(|lock| lock as &dyn LockTarget), async |tx| {
-        if dep_type == DependencyType::Blocks && would_create_cycle(tx, task_id, depends_on).await?
-        {
-            return Err(WriteError::Cycle {
-                task_id: task_id.to_owned(),
-                depends_on: depends_on.to_owned(),
-            });
-        }
-        let row = tx
-            .query_one(
-                "INSERT INTO task_dependencies (task_id, depends_on, dep_type)
-                 VALUES ($1::text::uuid, $2::text::uuid, $3)
-                 ON CONFLICT (task_id, depends_on, dep_type)
-                 DO UPDATE SET dep_type = excluded.dep_type
-                 RETURNING id::bigint, created_at",
-                &[&task_id, &depends_on, &dep_type.as_str()],
-            )
-            .await?;
-        touch(tx, task_id).await?;
-        Ok(Dependency {
-            id: column(&row, 0)?,
+    Ok(())
+}
+
+/// [`add_dependency`] inside `tx`, which holds [`TaskDependencyMutation`] for a `blocks` edge.
+/// A self edge or a cycle is refused before anything is written, so `tx` stays usable.
+pub(crate) async fn add_in(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    depends_on: &str,
+    dep_type: DependencyType,
+) -> Result<Dependency, WriteError> {
+    refuse_self(task_id, depends_on)?;
+    if dep_type == DependencyType::Blocks && would_create_cycle(tx, task_id, depends_on).await? {
+        return Err(WriteError::Cycle {
             task_id: task_id.to_owned(),
             depends_on: depends_on.to_owned(),
-            dep_type,
-            created_at: isoformat(column(&row, 1)?),
-        })
+        });
+    }
+    let row = tx
+        .query_one(
+            "INSERT INTO task_dependencies (task_id, depends_on, dep_type)
+             VALUES ($1::text::uuid, $2::text::uuid, $3)
+             ON CONFLICT (task_id, depends_on, dep_type)
+             DO UPDATE SET dep_type = excluded.dep_type
+             RETURNING id::bigint, created_at",
+            &[&task_id, &depends_on, &dep_type.as_str()],
+        )
+        .await?;
+    touch(tx, task_id).await?;
+    Ok(Dependency {
+        id: column(&row, 0)?,
+        task_id: task_id.to_owned(),
+        depends_on: depends_on.to_owned(),
+        dep_type,
+        created_at: isoformat(column(&row, 1)?),
     })
-    .await
 }
 
 /// Remove one edge. Returns whether a row was removed; a removal bumps the

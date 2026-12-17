@@ -21,7 +21,10 @@ backend and the node commands that use it arrive in later steps of
 | `Pool::shutdown()` | Refuses every later request and connect with `invalid_request`, closes every connection and stops every server process. It returns only after every connect that was in progress has finished and its server process has stopped. |
 
 `PoolConfig` is the timing seam: `connect_retry_delays`, `circuit_threshold`,
-`circuit_window`, `idle_timeout`, `tombstone_ttl` and `tombstone_cap`.
+`circuit_window`, `idle_timeout`, `tombstone_ttl` and `tombstone_cap`. It also names the
+stdio supervision paths (see [Stdio children](#stdio-children)): `watchdog_host`, by default this
+process's executable (`/proc/self/exe` on Linux), and `server_log`, by default
+`<gobby_home>/logs/mcp-servers.log`.
 
 ## Wire types
 
@@ -103,12 +106,32 @@ URL or URI. They never print a header value, an env value, an argument value, a 
 
 `stdio.rs` launches the command, args and environment that `launch_env::prepare` gives (see
 [Launch environment](#launch-environment)) through `gobby_core::child::OwnedChild`. No daemon
-variable reaches the child beyond the inherited ones listed there. Stderr goes to
-the null device, and stopping runs the graceful ladder: SIGTERM with 5 seconds to exit, then SIGKILL with 5
-seconds to be reaped. A launch failure carries no detail, because launch errors can name spec
-values. Until the
-supervision step adds the `gdaemon mcp-child` wrapper, a child launches with
-`OwnerLoss::Survive`, so the pool's `disconnect` and `shutdown` are what stop it.
+variable reaches the child beyond the inherited ones listed there. Stopping runs the graceful
+ladder: SIGTERM with 5 seconds to exit, then SIGKILL with 5 seconds to be reaped. A launch
+failure carries no detail, because launch errors can name spec values.
+
+- Supervision. A child launches with `OwnerLoss::ReapTree`, under gobby-core's private child
+  watchdog, which `PoolConfig::watchdog_host` hosts as `<host> --child-watchdog <endpoint>`.
+  `gdaemon`'s `main` dispatches it first. Disconnect, idle close and `shutdown` stop the
+  server's whole process group, grandchildren included. When the pool's process dies, even by
+  SIGKILL, the watchdog stops the group with the same ladder. Windows uses gobby-core's Windows
+  watchdog path; its runtime proof belongs to the 1.0 Windows work. An empty or unresolvable
+  host fails the connect, so no server runs unsupervised. On macOS, after a promote the host path
+  holds the new binary, so a launch depends on the watchdog wire version matching across that
+  promote until the daemon restarts.
+- Server log. On Unix, stderr is appended to `PoolConfig::server_log`. The log's directory must be
+  a real directory owned by the daemon's user. One that group or others can write is refused; any
+  other is set to 0700 before the log is opened, and a missing one is created 0700 below an
+  existing parent. The launch does not check the directories above it. The live caller must admit
+  the Gobby home as trusted (owned by the daemon's user, writable by no one else, under trusted
+  ancestors) before it creates the pool. A missing log is created mode 0600. An existing one must
+  be a regular file owned by that user with one link and no group or other permission, checked on
+  the open descriptor. A log others could read is refused, because a mode change revokes no
+  handle they already hold. The open never blocks, so a FIFO is refused. A log that cannot be opened or is refused fails the
+  launch. On other platforms stderr is discarded until an equivalent owner-only check exists. A
+  server's stderr is untrusted output and may carry resolved env values, which is why the log is
+  owner-only and is never copied into the daemon's own logs. The order is `prepare`, then the log
+  open, then the spawn, so a refused runtime hook starts no process and opens no log.
 
 ## Launch environment
 
