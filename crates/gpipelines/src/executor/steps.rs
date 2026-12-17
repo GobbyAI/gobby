@@ -316,7 +316,7 @@ impl Executor {
             .map_err(|failure| ExecError::Invalid(failure.to_string()))?;
         let set = |field: &str| step.get(field).is_some_and(truthy);
         if set("wait") {
-            return run_wait_step(self.wait_host.as_deref(), &rendered).await;
+            return run_wait_step(self.wait_host.as_deref(), &rendered, run).await;
         }
         if set("exec") {
             let command = rendered.get("exec").and_then(Value::as_str).unwrap_or("");

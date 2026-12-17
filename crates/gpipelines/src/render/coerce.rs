@@ -62,8 +62,8 @@ fn python_float(text: &str) -> Option<Value> {
 ///
 /// `float()` strips Python whitespace, reads Unicode decimal digits as ASCII, and admits
 /// underscores only between digits; the rest of its grammar (sign, exponent, `inf`, `nan`)
-/// matches Rust's `f64` parse.
-fn parse_float(text: &str) -> Option<f64> {
+/// matches Rust's `f64` parse. Infinities, NaN and overflow to an infinity are kept.
+pub(crate) fn parse_float(text: &str) -> Option<f64> {
     let ascii = pystr::strip(text)
         .chars()
         .map(|character| {
@@ -88,11 +88,7 @@ fn parse_float(text: &str) -> Option<f64> {
         }
         digits.push(char::from(byte));
     }
-    // RED stub: wrongly drops infinities and NaN.
-    digits
-        .parse()
-        .ok()
-        .filter(|parsed: &f64| parsed.is_finite())
+    digits.parse().ok()
 }
 
 /// The ASCII digit of a Unicode decimal digit, read through Python's `int()`.

@@ -6,9 +6,9 @@
 //! 264-345`: the entry refusals (disabled, nesting depth, call-stack cycle, missing or
 //! terminal resume, concurrent failed resume), execution create or resume, child-session
 //! setup, the execution context, the three cancellation checkpoints, step-row replay,
-//! conditions, rendering, the `exec`, `prompt` and `invoke_pipeline` handlers, step output
-//! classification, the failed-steps safety net, pipeline outputs, the failure handler and
-//! pipeline events.
+//! conditions, rendering, the `wait`, `exec`, `prompt` and `invoke_pipeline` handlers, step
+//! output classification, the failed-steps safety net, pipeline outputs, the failure handler
+//! and pipeline events.
 //!
 //! The approval gate, the approve and reject decisions and the expiry pass are in
 //! [`approvals`]; resuming an approved run is in [`decisions`].
