@@ -1,6 +1,7 @@
 //! Session delivery orchestration.
 
 pub mod activation;
+pub mod claim_hook;
 pub mod cli_claim;
 pub mod coordinator;
 pub mod lookup;
