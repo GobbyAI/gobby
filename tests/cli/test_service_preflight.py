@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import subprocess
 from collections.abc import Callable
@@ -13,6 +14,7 @@ import pytest
 from click.testing import CliRunner
 
 from gobby.cli import cli, cutover, daemon_preflight, service_preflight
+from gobby.cli.installers.docker_guard import DockerTestProtectError
 from gobby.cli.runtime import CliRuntime
 from gobby.config.app import DaemonConfig
 from gobby.servers.routes.admin import _lifecycle
@@ -361,3 +363,23 @@ def test_the_admin_restart_proof_warns_about_a_hung_service_and_passes(
     warnings = [r.getMessage() for r in caplog.records if r.name == _lifecycle.__name__]
     assert len(warnings) == 1
     assert "falkordb (Up 2 days (unhealthy))" in warnings[0]
+
+
+def test_the_docker_guard_refuses_the_query_when_the_real_runner_would_run_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under test protection the query refuses before Docker runs, as every Compose call does."""
+    calls: list[object] = []
+
+    @functools.wraps(subprocess.run)
+    def real_run(*args: object, **kwargs: object) -> None:
+        calls.append(args)
+        raise AssertionError("docker ran")
+
+    monkeypatch.setattr(subprocess, "run", real_run)
+    monkeypatch.setenv("GOBBY_TEST_PROTECT", "1")
+    monkeypatch.delenv("GOBBY_TEST_ALLOW_DOCKER", raising=False)
+
+    with pytest.raises(DockerTestProtectError):
+        service_preflight.managed_services_refusal()
+    assert calls == []

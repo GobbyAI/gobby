@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import re
 import threading
@@ -24,6 +26,7 @@ from tests.fixtures.falkor_store import isolated_falkor_or_skip
 pytestmark = pytest.mark.unit
 
 _CRATES = Path(__file__).resolve().parents[2] / "crates"
+_STALL_BOUND_SECONDS = 2.0
 
 
 def test_node_labels_match_the_rust_namespace_clear() -> None:
@@ -83,6 +86,29 @@ async def test_listing_builds_the_store_client_off_the_event_loop(
     assert store.connect_threads[0] != threading.get_ident()
 
 
+@pytest.mark.asyncio
+async def test_a_listing_cancelled_while_its_store_client_builds_still_closes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _StubStore()
+    store.connect_release.clear()
+    monkeypatch.setattr(falkordb.asyncio, "FalkorDB", store.connect)
+
+    listing = asyncio.create_task(
+        list_graph_namespaces(host="127.0.0.1", port=26379, password="secret")
+    )
+    assert await asyncio.to_thread(store.connect_entered.wait, _STALL_BOUND_SECONDS)
+    listing.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await listing
+    store.connect_release.set()
+
+    async with asyncio.timeout(_STALL_BOUND_SECONDS * 2):
+        await store.closed_event.wait()
+    assert listing.cancelled()
+    assert store.queried_labels == []
+
+
 class _StubResult:
     def __init__(self, rows: list[list[object]]) -> None:
         self.result_set = rows
@@ -115,6 +141,11 @@ class _StubStore:
         self.query_error = query_error
         self.connect_kwargs: dict[str, object] = {}
         self.connect_threads: list[int] = []
+        self.connect_entered = threading.Event()
+        # Set unless a test holds the constructor; a held one waits at most the bound.
+        self.connect_release = threading.Event()
+        self.connect_release.set()
+        self.closed_event = asyncio.Event()
         self.selected: list[str] = []
         self.queried_labels: list[str] = []
         self.closed = False
@@ -122,6 +153,8 @@ class _StubStore:
     def connect(self, **kwargs: object) -> _StubStore:
         self.connect_kwargs = kwargs
         self.connect_threads.append(threading.get_ident())
+        self.connect_entered.set()
+        self.connect_release.wait(_STALL_BOUND_SECONDS)
         return self
 
     async def list_graphs(self) -> list[str]:
@@ -133,6 +166,7 @@ class _StubStore:
 
     async def aclose(self) -> None:
         self.closed = True
+        self.closed_event.set()
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import inspect
 import logging
 import threading
@@ -201,6 +202,99 @@ async def test_a_closed_client_builds_nothing(monkeypatch: pytest.MonkeyPatch) -
     with pytest.raises(FalkorConnectionError):
         await client.query("RETURN 1")
     assert edge.build_threads == []
+
+
+async def test_a_closed_client_refuses_queries_after_a_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gobby.memory.falkor_client import FalkorConnectionError
+
+    client, fake_db = await _connected(monkeypatch)
+    await client.close()
+
+    with pytest.raises(FalkorConnectionError):
+        await client.query("RETURN 1")
+    assert fake_db.graph.queries == []
+
+
+async def test_a_first_query_still_waiting_when_close_begins_fails_and_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gobby.memory.falkor_client import FalkorConnectionError
+
+    client, edge = _client(monkeypatch)
+    edge.stall()
+    query = asyncio.create_task(client.query("RETURN 1"))
+    assert await asyncio.to_thread(edge.entered.wait, falkordb_fakes.STALL_BOUND_SECONDS)
+
+    closing = asyncio.create_task(client.close())
+    closed_early, _ = await asyncio.wait({closing}, timeout=0.05)
+    edge.release.set()
+    async with asyncio.timeout(falkordb_fakes.STALL_BOUND_SECONDS * 2):
+        await closing
+
+    assert closed_early == set(), "close waits while the build still runs"
+    with pytest.raises(FalkorConnectionError):
+        await query
+    assert edge.last.graph.queries == []
+    assert edge.last.closed is True
+
+
+async def test_a_cancelled_close_still_closes_what_the_build_makes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, edge = _client(monkeypatch)
+    edge.stall()
+    query = asyncio.create_task(client.query("RETURN 1"))
+    assert await asyncio.to_thread(edge.entered.wait, falkordb_fakes.STALL_BOUND_SECONDS)
+    query.cancel()
+    closing = asyncio.create_task(client.close())
+    closed_early, _ = await asyncio.wait({closing}, timeout=0.05)
+    closing.cancel()
+    for task in (query, closing):
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    build = client._connecting
+    assert build is not None, "the build outlives every caller"
+
+    edge.release.set()
+    await asyncio.wait({build}, timeout=falkordb_fakes.STALL_BOUND_SECONDS * 2)
+
+    assert closed_early == set()
+    assert build.done()
+    assert edge.last.closed is True, "no caller is left, so the build closes its own result"
+
+
+async def test_a_failed_build_that_every_caller_left_is_read_and_the_next_use_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    reports: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: reports.append(context))
+    try:
+        client, edge = _client(monkeypatch)
+        edge.stall()
+        edge.fail_next = redis.exceptions.ConnectionError("refused")
+        query = asyncio.create_task(client.query("RETURN 1"))
+        assert await asyncio.to_thread(edge.entered.wait, falkordb_fakes.STALL_BOUND_SECONDS)
+        query.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await query
+        build = client._connecting
+        assert build is not None
+        edge.release.set()
+        await asyncio.wait({build}, timeout=falkordb_fakes.STALL_BOUND_SECONDS * 2)
+        del build, query
+        # A task whose error nobody read reports it to the loop when it is collected.
+        gc.collect()
+    finally:
+        loop.set_exception_handler(previous)
+
+    assert reports == []
+    assert await client.ping() is True
+    assert len(edge.build_threads) == 2
+    await client.close()
 
 
 @pytest.mark.parametrize("timeout", [1.0, 0.5, 0.0])
