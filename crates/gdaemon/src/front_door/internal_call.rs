@@ -166,17 +166,20 @@ impl InternalCaller {
         self
     }
 
-    /// The family context extensions holding the service as an `Arc<dyn InternalCall>`:
-    /// the backend at `target`, over a proxy client built for the daemon's start `form`,
-    /// proving the front door with `auth`'s secret.
+    /// The loopback caller to `target` using the worker transport for `form`.
+    pub(crate) fn for_backend(target: SocketAddr, auth: Arc<AuthState>, form: StartForm) -> Self {
+        let mut state = FrontDoorState::new(target, BackendState::Down, auth);
+        state.client = proxy::client_for(form);
+        Self::new(state)
+    }
+
+    /// The family context extensions with the loopback caller as an `Arc<dyn InternalCall>`.
     pub(crate) fn extensions(
         target: SocketAddr,
         auth: Arc<AuthState>,
         form: StartForm,
     ) -> ContextExtensions {
-        let mut state = FrontDoorState::new(target, BackendState::Down, auth);
-        state.client = proxy::client_for(form);
-        let service: Arc<dyn InternalCall> = Arc::new(Self::new(state));
+        let service: Arc<dyn InternalCall> = Arc::new(Self::for_backend(target, auth, form));
         let mut extensions = ContextExtensions::new();
         extensions.insert(service);
         extensions
@@ -271,20 +274,44 @@ impl InternalCaller {
             call.insert("authority".to_owned(), authority.to_wire());
             let bytes = serde_json::to_vec(&call)
                 .map_err(|_| bad_gateway("the daemon-owned call is not JSON"))?;
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            headers.insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-            headers.insert(
-                CALLER_CLASS_HEADER,
-                HeaderValue::from_static("daemon_owned"),
-            );
-            self.state.auth.stamp_internal_call(&mut headers);
-            let mut request = Request::new(Body::from(bytes));
-            *request.method_mut() = Method::POST;
-            *request.uri_mut() = Uri::from_static(COMPAT_CALL_PATH);
-            *request.headers_mut() = headers;
-            self.send(request).await
+            self.daemon_owned_post(Uri::from_static(COMPAT_CALL_PATH), bytes)
+                .await
         })
+    }
+
+    /// Submit a policy pass to the fixed private worker route.
+    pub(crate) async fn forward_policy(
+        &self,
+        bytes: Vec<u8>,
+    ) -> Result<Response<Body>, InternalCallError> {
+        if !self.state.target.ip().is_loopback() {
+            return Err(InternalCallError::Unavailable);
+        }
+        self.daemon_owned_post(
+            Uri::from_static("/api/internal/mcp-compat/tools/policy"),
+            bytes,
+        )
+        .await
+    }
+
+    async fn daemon_owned_post(
+        &self,
+        path: Uri,
+        bytes: Vec<u8>,
+    ) -> Result<Response<Body>, InternalCallError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+        headers.insert(
+            CALLER_CLASS_HEADER,
+            HeaderValue::from_static("daemon_owned"),
+        );
+        self.state.auth.stamp_internal_call(&mut headers);
+        let mut request = Request::new(Body::from(bytes));
+        *request.method_mut() = Method::POST;
+        *request.uri_mut() = path;
+        *request.headers_mut() = headers;
+        self.send(request).await
     }
 
     /// Sends `request` through the backend proxy client.

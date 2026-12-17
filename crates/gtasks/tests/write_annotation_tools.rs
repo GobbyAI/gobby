@@ -6,8 +6,9 @@
 //! `tasks_mcp_schema_<tool>` and `tasks_mcp_list_tools_gobby_tasks_ops` cases; each tool's
 //! answer and table delta from its recorded REST cases (ok, claim authority required, and under
 //! protection, which Python does not gate). The rest pins Python's authority and source rules
-//! beyond the recordings, with one declared difference: a task reference resolves only in the
-//! caller's project, so another project's UUID answers not found.
+//! beyond the recordings. A UUID names a task of any project, as Python's
+//! `resolve_task_id_for_mcp` reads it (`tasks/_resolution.py:52-56`); `#N` and paths resolve
+//! in the caller's project.
 mod support;
 
 use std::collections::BTreeMap;
@@ -681,14 +682,6 @@ fn unresolved_references_answer_as_the_reads_do() -> Result<()> {
         fragments.extend(annotation_candidate_fragments(pool, MACHINE.parse()?));
         let registry = ToolRegistry::new(compose(fragments))?;
         let caller = || session_context(CALLER, PROJECT);
-        let untouched = annotations(&client, FOREIGN).await?;
-        // Another project's task answers as a UUID that names no task (declared difference).
-        let foreign = json!({"error": format!("Invalid task_id: Task {FOREIGN} not found")});
-        for (tool, args) in calls(FOREIGN) {
-            let refused = call(&registry, caller(), tool, args).await?;
-            assert_eq!(refused, foreign, "{tool}");
-        }
-        assert_eq!(annotations(&client, FOREIGN).await?, untouched);
         for reference in [ABSENT, "#99"] {
             let read = json!({"task_id": reference});
             let expected = call(&registry, caller(), "get_artifacts", read).await?;
@@ -700,6 +693,104 @@ fn unresolved_references_answer_as_the_reads_do() -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// A task of another project named by its UUID is written as Python writes it: the five
+/// handlers resolve it without project scope (`_artifacts.py:88-101`,
+/// `_affected_files.py:186-241`) and check claim authority on the task alone
+/// (`_authorization.py:87-129`). An unclaimed task answers and changes exactly as the
+/// caller's own unclaimed task does; a claimed one is refused by its `#N`, and the caller's
+/// `manage_task_claims` grant, read in the caller's own project, admits it.
+#[test]
+fn another_projects_task_named_by_uuid_is_written_as_python_writes_it() -> Result<()> {
+    const FOREIGN_CLAIMED: &str = "7c000000-0000-4000-8000-000000000033";
+    with_database_url(async |client, url| {
+        seed_project(&client).await?;
+        client
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num, path_cache, description,
+                                    claimed_by_session_id)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'annotation', 2, '2', 'Existing',
+                         $3::text::uuid)",
+                &[&FOREIGN_CLAIMED, &OTHER_PROJECT, &OWNER],
+            )
+            .await?;
+        let registry = candidate(&pool(&url)?)?;
+        let caller = || session_context(CALLER, PROJECT);
+        let as_foreign = |value: &Value| -> Result<Value> {
+            Ok(serde_json::from_str(
+                &value.to_string().replace(OPEN, FOREIGN),
+            )?)
+        };
+        for (tool, args) in calls(OPEN) {
+            let own = call(&registry, caller(), tool, args).await?;
+            assert!(own.get("error").is_none(), "{tool}: {own}");
+            let (_, foreign_args) = calls(FOREIGN)
+                .into_iter()
+                .find(|(name, _)| *name == tool)
+                .expect("each tool has a call");
+            let foreign = call(&registry, caller(), tool, foreign_args).await?;
+            assert_eq!(
+                without_times(&foreign),
+                without_times(&as_foreign(&own)?),
+                "{tool}"
+            );
+        }
+        assert_eq!(
+            annotations(&client, FOREIGN).await?,
+            as_foreign(&annotations(&client, OPEN).await?)?
+        );
+
+        let untouched = annotations(&client, FOREIGN_CLAIMED).await?;
+        for (tool, args) in calls(FOREIGN_CLAIMED) {
+            let refused = call(&registry, caller(), tool, args).await?;
+            assert_eq!(refused, claim_conflict(tool, "#2"), "{tool}");
+        }
+        assert_eq!(annotations(&client, FOREIGN_CLAIMED).await?, untouched);
+
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables)
+                 VALUES ($1::text::uuid, '{\"_agent_type\":\"annotation-claim-fixture\"}')",
+                &[&CALLER],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+                 VALUES (gen_random_uuid(), $1::text::uuid, 'annotation-claim-fixture',
+                         '{\"name\":\"annotation-claim-fixture\",
+                           \"capabilities\":[\"manage_task_claims\"],
+                           \"prompts\":{\"agent\":\"annotation claim fixture\"},
+                           \"workflows\":{\"rule_selectors\":{}}}', true)",
+                &[&PROJECT],
+            )
+            .await?;
+        let granted = json!({
+            "task_id": FOREIGN_CLAIMED,
+            "field": "plan_file_path",
+            "value": "plans/g.md",
+        });
+        let granted = call(&registry, caller(), "set_artifact", granted).await?;
+        assert_eq!(granted["ok"], true, "{granted}");
+        assert_eq!(granted["task_id"], FOREIGN_CLAIMED);
+        assert_eq!(granted["artifacts"]["plan_file_path"], "plans/g.md");
+        Ok(())
+    })
+}
+
+/// `value` without the write-time stamps two separate writes cannot share.
+fn without_times(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| !matches!(key.as_str(), "updated_at" | "created_at"))
+                .map(|(key, value)| (key.clone(), without_times(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_times).collect()),
+        other => other.clone(),
+    }
 }
 
 /// A call with no verified caller, or a daemon-owned one, has no provenance and writes nothing.

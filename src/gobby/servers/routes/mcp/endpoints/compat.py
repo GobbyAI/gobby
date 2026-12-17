@@ -71,13 +71,13 @@ logger = logging.getLogger(__name__)
 
 COMPAT_PREFIX = "/api/internal/mcp-compat"
 COMPAT_CALL_PATH = f"{COMPAT_PREFIX}/tools/call"
+COMPAT_POLICY_PATH = f"{COMPAT_PREFIX}/tools/policy"
 # Request bodies above this many bytes answer 413 before any parse.
 COMPAT_BODY_MAX_BYTES = 16 * 1024 * 1024
 # A tools/call reply whose JSON encoding passes this many bytes answers "ran, too large".
 COMPAT_CALL_REPLY_MAX_BYTES = 512 * 1024 * 1024
 # The context, list and schema replies answer 500 above this many bytes.
 COMPAT_ROUTE_REPLY_MAX_BYTES = 16 * 1024 * 1024
-# Strings are escaped and encoded in slices of this many code points.
 REPLY_STRING_SLICE = 65_536
 # Set by the gate on an admitted daemon-owned request; an inbound request cannot set it.
 COMPAT_DAEMON_OWNED_SCOPE_KEY = "gobby.compat.daemon_owned"
@@ -139,7 +139,8 @@ def _daemon_owned_admission(scope: Scope) -> bool | None:
         return False
     if classes != [_DAEMON_OWNED.encode("ascii")]:
         return None
-    if scope.get("method") != "POST" or request_path(HTTPConnection(scope)) != COMPAT_CALL_PATH:
+    path = request_path(HTTPConnection(scope))
+    if scope.get("method") != "POST" or path not in {COMPAT_CALL_PATH, COMPAT_POLICY_PATH}:
         return None
     if any(bytes(key).lower() in _CREDENTIAL_HEADERS for key, _ in scope.get("headers", [])):
         return None

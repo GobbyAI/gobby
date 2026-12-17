@@ -12,6 +12,8 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::native::{descriptor_path, load_model, load_vad};
 use super::{DownloadLimits, LazyWhisper, PinnedArtifact, WhisperLoadControl};
 use crate::stt::decode_output;
 
@@ -187,6 +189,50 @@ async fn dropping_the_caller_signals_cancellation_before_deadline() -> io::Resul
         .expect("loader checks cancellation")
         .expect_err("loader observes cancellation");
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn native_loader_uses_verified_descriptors() -> io::Result<()> {
+    let (_root, cache) = verified_cache()?;
+    let engine = fixture(&cache);
+    engine
+        .initialize(fixture_deadline(), move |model, vad, _| {
+            for artifact in [MODEL, VAD] {
+                let path = cache.join(artifact.filename);
+                fs::remove_file(&path)?;
+                fs::write(path, b"replacement")?;
+            }
+            assert_eq!(fs::read(descriptor_path(&model))?, b"abc");
+            assert_eq!(fs::read(descriptor_path(&vad))?, b"hello");
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn native_loader_rejects_invalid_model_and_vad() -> io::Result<()> {
+    let (_root, cache) = verified_cache()?;
+    fs::write(cache.join(MODEL.filename), b"invalid model header")?;
+    fs::write(cache.join(VAD.filename), b"invalid VAD header")?;
+    let model = File::open(cache.join(MODEL.filename))?;
+    let vad = File::open(cache.join(VAD.filename))?;
+    let (_verified_root, verified) = verified_cache()?;
+    let errors = [
+        load_model(&descriptor_path(&model), false).expect_err("invalid model"),
+        load_vad(&descriptor_path(&vad), false).expect_err("invalid VAD model"),
+        fixture(&verified)
+            .initialize_native(fixture_deadline(), false)
+            .await
+            .expect_err("verified bytes are still an invalid native model"),
+    ];
+    assert_eq!(
+        errors.map(|error| error.kind()),
+        [io::ErrorKind::InvalidData; 3]
+    );
     Ok(())
 }
 

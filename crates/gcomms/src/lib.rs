@@ -10,4 +10,6 @@ mod http;
 pub mod mcp;
 pub mod model;
 mod query;
+pub mod redaction;
+pub mod runtime;
 pub mod store;

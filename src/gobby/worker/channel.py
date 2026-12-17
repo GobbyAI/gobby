@@ -178,11 +178,18 @@ async def serve_worker(
     try:
         reader, writer = await asyncio.open_connection(sock=socket.socket(fileno=boot.channel_fd))
         serving = _Serving(writer, lease)
+
+        def on_ready(runner: object) -> None:
+            serving.arm(runner)
+            http_server = getattr(runner, "http_server", None)
+            if http_server is not None:
+                http_server.app.state.worker_mcp_policy = facade.mcp_policy
+
         facade = WorkerFacade(
             credential=boot.credential,
             config_path=config_path,
             verbose=verbose,
-            on_ready=serving.arm,
+            on_ready=on_ready,
         )
         # Whether serving ended on its own rather than by a cancel; see stop.settle_stop.
         channel_ended = False
