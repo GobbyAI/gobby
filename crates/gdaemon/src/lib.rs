@@ -33,6 +33,7 @@ pub mod hook_pre_compact;
 pub mod hook_preparation;
 pub mod hook_preparation_composition;
 pub mod hook_preparation_reads;
+pub mod hook_process_liveness;
 pub mod hook_receipt_ack;
 mod hook_receipt_settlement;
 pub mod hook_response_observers;
