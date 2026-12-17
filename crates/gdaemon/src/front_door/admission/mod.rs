@@ -18,7 +18,7 @@
 
 pub mod agent;
 pub mod browser;
-mod config_patch_policy;
+pub(crate) mod config_patch_policy;
 pub mod confine;
 pub mod cookie;
 pub mod grant;
@@ -175,7 +175,9 @@ pub async fn attach(state: &FrontDoorState, request: &mut Request<Body>) -> Opti
             .is_some()
     {
         let decision = match state.context.serve_pool() {
-            Some(pool) => config_patch_policy::decide(&pool, claims).await,
+            Some(pool) => {
+                config_patch_policy::decide(&pool, &claims.session_id, &claims.project_id).await
+            }
             None => gobby_runtime::ConfigPatchDecision::Unavailable,
         };
         request.extensions_mut().insert(decision);
