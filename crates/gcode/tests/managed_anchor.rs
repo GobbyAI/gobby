@@ -39,6 +39,11 @@ mod serial_db {
 
     impl ToolChatFixture {
         fn new(label: &str) -> Self {
+            Self::with_anchors_in(label, &["src"])
+        }
+
+        /// A checkout that declares `anchored_marker` once in each of `directories`.
+        fn with_anchors_in(label: &str, directories: &[&str]) -> Self {
             let database_url = test_env::postgres_test_database_url("managed anchor tests");
             let project_id = uuid::Uuid::new_v5(
                 &CODE_INDEX_UUID_NAMESPACE,
@@ -50,7 +55,9 @@ mod serial_db {
 
             let root = tempfile::tempdir().expect("create temp checkout");
             std::fs::create_dir_all(root.path().join(".gobby")).expect("create .gobby");
-            write_anchor(&root.path().join("src"), AUTHORIZED);
+            for directory in directories {
+                write_anchor(&root.path().join(directory), AUTHORIZED);
+            }
             std::fs::write(
                 root.path().join(".gobby/project.json"),
                 serde_json::json!({"id": project_id, "name": label}).to_string(),
@@ -371,6 +378,16 @@ mod serial_db {
     /// Each command answers for the indexed `id` exactly as for an id that was never indexed.
     /// `ID` in a command stands for the id asked about.
     fn assert_answers_as_unknown(fixture: &ToolChatFixture, id: &str, commands: &[&[&str]]) {
+        assert_answers_alike(fixture, id, UNKNOWN_ID, commands);
+    }
+
+    /// Each command answers for `excluded_id` exactly as for `unknown_id`, apart from the id.
+    fn assert_answers_alike(
+        fixture: &ToolChatFixture,
+        excluded_id: &str,
+        unknown_id: &str,
+        commands: &[&[&str]],
+    ) {
         let ask = |command: &[&str], id: &str| {
             let args: Vec<&str> = command
                 .iter()
@@ -379,11 +396,11 @@ mod serial_db {
             fixture.tool_chat(fixture.checkout(), &args)
         };
         for command in commands {
-            let (excluded, excluded_completed) = ask(command, id);
-            let (unknown, unknown_completed) = ask(command, UNKNOWN_ID);
+            let (excluded, excluded_completed) = ask(command, excluded_id);
+            let (unknown, unknown_completed) = ask(command, unknown_id);
             let same = excluded.status.code() == unknown.status.code()
-                && printed(&excluded).replace(id, "ID")
-                    == printed(&unknown).replace(UNKNOWN_ID, "ID");
+                && printed(&excluded).replace(excluded_id, "ID")
+                    == printed(&unknown).replace(unknown_id, "ID");
             assert!(
                 excluded_completed && unknown_completed && same,
                 "{} for an excluded symbol: {}; for an unknown one: {}",
@@ -561,17 +578,121 @@ mod serial_db {
         ignore = "requires PostgreSQL test database URL"
     )]
     #[serial_test::serial(serial_db)]
-    fn tool_chat_refuses_graph_view() {
-        let fixture = ToolChatFixture::new("graph-view");
-        let (output, completed) = fixture.tool_chat(
-            fixture.checkout(),
-            &["graph", "view", "--view", "communities", "--format", "json"],
-        );
+    fn tool_chat_refuses_graph_reads_that_open_files_by_pathname() {
+        let fixture = ToolChatFixture::new("graph-view-module");
+        for seed in [["--file", "src/anchor.rs"], ["--module", "anchor"]] {
+            let (output, completed) = fixture.tool_chat(
+                fixture.checkout(),
+                &["graph", "view", "--view", "mcg", seed[0], seed[1]],
+            );
+            assert!(
+                refused_without_replacement(&output, completed)
+                    && printed(&output).contains("by pathname"),
+                "graph view by {}: {}",
+                seed[0],
+                safe_facts(&output, completed)
+            );
+        }
+        let (output, completed) = fixture.tool_chat(fixture.checkout(), &["graph", "overview"]);
         assert!(
             refused_without_replacement(&output, completed),
-            "graph view: {}",
+            "graph overview: {}",
             safe_facts(&output, completed)
         );
+    }
+
+    /// The fixture has no graph store, so a symbol view prints its seed and no edges.
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_symbol_views_never_name_a_seed_in_a_replaced_directory() {
+        let fixture = ToolChatFixture::new("graph-view-symbol");
+        let id = fixture.symbol_id("anchored_marker");
+        let views: [&[&str]; 2] = [
+            &["graph", "view", "--view", "fcg", "--symbol", "ID"],
+            &[
+                "graph",
+                "view",
+                "--view",
+                "class-hierarchy",
+                "--symbol",
+                "ID",
+            ],
+        ];
+        for view in views {
+            let mut held = view.to_vec();
+            held[5] = &id;
+            assert_lists_held_path(&fixture, &held, "anchored_marker");
+        }
+        fixture.swap_source_for_replacement();
+        assert_answers_as_unknown(&fixture, &id, &views);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_ambiguous_view_seed_names_no_file() {
+        let fixture = ToolChatFixture::with_anchors_in("graph-view-ambiguous", &["src", "other"]);
+        let (output, completed) = fixture.tool_chat(
+            fixture.checkout(),
+            &[
+                "graph",
+                "view",
+                "--view",
+                "fcg",
+                "--symbol",
+                "anchored_marker",
+            ],
+        );
+        let printed = printed(&output);
+        assert!(
+            completed
+                && printed.contains("Ambiguous symbol")
+                && printed.contains("not listed for a held checkout")
+                && !printed.contains("anchor.rs"),
+            "an ambiguous seed: {}",
+            safe_facts(&output, completed)
+        );
+    }
+
+    /// The fixture's one file is a community of its own.
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn tool_chat_communities_leave_out_a_replaced_directory() {
+        let fixture = ToolChatFixture::new("graph-view-communities");
+        let held = [
+            "graph",
+            "view",
+            "--view",
+            "communities",
+            "--community",
+            "src/anchor.rs",
+        ];
+        assert_lists_held_path(&fixture, &held, "src/anchor.rs");
+
+        let list = ["graph", "view", "--view", "communities", "--min-size", "1"];
+        assert_lists_held_path(&fixture, &list, "community:");
+        assert_drops_swapped_path(&fixture, &list, "community:");
+
+        let detail: &[&str] = &[
+            "graph",
+            "view",
+            "--view",
+            "communities",
+            "--community",
+            "ID",
+        ];
+        assert_answers_alike(&fixture, "src/anchor.rs", "src/absent.rs", &[detail]);
     }
 
     #[test]

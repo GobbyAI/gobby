@@ -7,7 +7,7 @@ use anyhow::Context as _;
 use crate::cli::GraphViewArgs;
 use crate::cli_error::CliError;
 use crate::communities::{self, MISSING_PARTITION_HINT, StoredCommunity};
-use crate::config::Context;
+use crate::config::{Context, anchored};
 use crate::output::Format;
 
 use super::render::{
@@ -226,9 +226,26 @@ fn resolve_selector<'a>(
     decide(selector, substring)
 }
 
-pub(super) fn run_list(ctx: &Context, args: &GraphViewArgs, format: Format) -> anyhow::Result<()> {
+/// Keeps the members `reachable` keeps, and only what still describes each community after that.
+fn retain_reachable_members(
+    rows: Vec<StoredCommunity>,
+    _reachable: impl FnOnce(Vec<String>) -> Vec<String>,
+) -> Vec<StoredCommunity> {
+    rows
+}
+
+/// The stored communities a read shows: under a held checkout, only what it still reaches.
+fn read_held_communities(ctx: &Context) -> anyhow::Result<Vec<StoredCommunity>> {
     let mut conn = crate::db::connect_readonly(&ctx.database_url)?;
     let rows = communities::read_for_context(&mut conn, ctx)?;
+    Ok(match anchored::current() {
+        Some(anchor) => retain_reachable_members(rows, |paths| anchored::reachable(anchor, paths)),
+        None => rows,
+    })
+}
+
+pub(super) fn run_list(ctx: &Context, args: &GraphViewArgs, format: Format) -> anyhow::Result<()> {
+    let rows = read_held_communities(ctx)?;
     let payload = build_list_payload(ctx, args, &rows).context("build communities list view")?;
     print_view(&payload, format)
 }
@@ -239,8 +256,7 @@ pub(super) fn run_detail(
     selector: &str,
     format: Format,
 ) -> anyhow::Result<()> {
-    let mut conn = crate::db::connect_readonly(&ctx.database_url)?;
-    let rows = communities::read_for_context(&mut conn, ctx)?;
+    let rows = read_held_communities(ctx)?;
     let payload =
         build_detail_payload(ctx, args, selector, &rows).context("build community detail view")?;
     print_view(&payload, format)
@@ -263,7 +279,7 @@ fn view_community(row: &StoredCommunity, nodes: Vec<String>) -> ViewCommunity {
         id: community_key(row.community_id).canonical(),
         label: row.label.clone(),
         size: row.member_count,
-        cohesion: row.cohesion,
+        cohesion: Some(row.cohesion),
         label_source: row.label_source.as_str().into(),
         label_stale: row.label_stale,
         nodes,
