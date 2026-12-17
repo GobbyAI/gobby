@@ -8,11 +8,13 @@
 
 mod config;
 mod fence;
+mod listen;
 mod row;
 mod session;
 mod transaction;
 
 pub use fence::FenceCapture;
+pub use listen::{ListenError, NotificationListener};
 pub use row::{FromRow, RowError};
 pub use session::DedicatedSession;
 pub use transaction::{LockTarget, Savepoint, Transaction, TransactionError};
