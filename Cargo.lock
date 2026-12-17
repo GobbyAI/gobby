@@ -2758,6 +2758,7 @@ version = "0.1.164"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "crossterm",
  "dark-light",
  "futures-util",
