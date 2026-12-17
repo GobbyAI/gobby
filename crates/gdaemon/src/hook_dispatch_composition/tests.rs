@@ -621,6 +621,22 @@ fn dormant_hook_dispatch_runs_the_admitted_session_and_refuses_the_foreign_row()
                 )
             }));
             assert_eq!(fixture.seen.lock().unwrap().len(), 2);
+
+            let mut tool = event(LOCAL_SESSION);
+            tool.event_type = HookEventType::BeforeTool;
+            tool.data = serde_json::from_value(json!({
+                "tool_name": "mcp__gobby__call_tool",
+                "tool_input": {
+                    "session_id": LOCAL_SESSION,
+                    "arguments": {"session_id": "outside-dispatch-fixture#908"}
+                }
+            }))?;
+            let response = deliver_event(&composition, &mut manager, &mut tool).await?;
+            assert_eq!(response.decision, HookDecision::Allow);
+            assert_eq!(
+                tool.data["tool_input"]["arguments"]["session_id"],
+                json!(other_session)
+            );
             Ok(())
         })
 }

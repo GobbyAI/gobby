@@ -977,6 +977,13 @@ mod tests {
                 assert!(!miss.event.metadata.contains_key("_task_context"));
                 assert!(!miss.event.metadata.contains_key("_task_title"));
 
+                let mut event_with_task = event(LIVE, HookEventType::SessionEnd);
+                event_with_task.task_id = Some(foreign_task.to_string());
+                let foreign = prepare_event(&pool, LIVE, event_with_task).await?;
+                assert!(matches!(foreign.result, Ok(Some(_))));
+                assert_eq!(foreign.event.metadata["_task_id_origin"], "explicit");
+                assert!(!foreign.event.metadata.contains_key("_task_context"));
+
                 let no_link = prepare(&pool, STALE, HookEventType::Stop).await?;
                 assert!(matches!(no_link.result, Ok(Some(_))));
                 assert_eq!(no_link.event.task_id, None);
