@@ -1,9 +1,11 @@
-//! The composed terminal owner announces through the served lease and broker.
+//! The composed terminal owner announces through the served lease, broker and workspace
+//! reader.
 
 use std::time::Duration;
 
 use futures_util::sink;
 use gobby_core::postgres_pool::PoolSettings;
+use gobby_core::route_family::BoxFut;
 use gobby_terminals::control::Snapshot;
 use gobby_terminals::frames::RenderEncoding;
 use gobby_terminals::repository::{State, Terminal};
@@ -12,7 +14,11 @@ use gobby_terminals::ws::{
     AttachFailure, CreateOutcome, CreateTerminal, EffectUnavailable, FrameStream, Locator,
     TerminalEffects, TerminalHandle, TerminalLease,
 };
-use serde_json::Value;
+use gobby_terminals::{
+    WorkspaceEventScope, WorkspaceOpError, WorkspaceRead, WorkspaceReadPorts,
+    WorkspaceReadSelection, WorkspaceReadSnapshot,
+};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -60,10 +66,7 @@ impl TerminalEffects for NoEffects {
 
 /// The lease binds after composition, as serve's does, so the owner must read the bag's
 /// handle when it announces.
-#[tokio::test]
-async fn the_composed_terminal_owner_announces_through_the_served_lease_and_broker() {
-    let mut services = Extensions::new();
-    services.insert(TerminalHandle::default());
+fn unconnected_pool() -> Arc<Pool> {
     let pool = Pool::build(
         "postgresql://fixture@127.0.0.1:1/fixture",
         PoolSettings {
@@ -71,11 +74,17 @@ async fn the_composed_terminal_owner_announces_through_the_served_lease_and_brok
             application_name: "gobby-gdaemon-registry-hook-test".into(),
             acquire_timeout: Duration::from_secs(1),
         },
-    )
-    .expect("a pool that never connects");
+    );
+    Arc::new(pool.expect("a pool that never connects"))
+}
+
+#[tokio::test]
+async fn the_composed_terminal_owner_announces_through_the_served_lease_and_broker() {
+    let mut services = Extensions::new();
+    services.insert(TerminalHandle::default());
     let deps = ServeDeps {
         composer_release: None,
-        pool: Arc::new(pool),
+        pool: unconnected_pool(),
         services: &mut services,
         worker_ops: WorkerOps::new(tokio::sync::watch::channel(None).1),
     };
@@ -119,4 +128,49 @@ async fn the_composed_terminal_owner_announces_through_the_served_lease_and_brok
         (&event["seq"], &pin["seq"]),
         (&Value::from(1), &Value::from(1))
     );
+}
+
+/// A workspace reader holding one pane, with published events captured.
+struct OnePane(mpsc::UnboundedSender<(String, Value)>);
+
+impl WorkspaceReadPorts for OnePane {
+    fn publish(&self, workspace: &str, _: WorkspaceEventScope<'_>, event: Value) {
+        self.0
+            .send((workspace.to_owned(), event))
+            .expect("the test reads every event");
+    }
+
+    fn read(
+        &self,
+        _: WorkspaceReadSelection,
+        _: bool,
+    ) -> BoxFut<'_, Result<WorkspaceReadSnapshot, WorkspaceOpError>> {
+        panic!("a label announcement reads no snapshot")
+    }
+
+    fn pane(&self, pane: Uuid) -> BoxFut<'_, Result<Option<(String, Value)>, WorkspaceOpError>> {
+        Box::pin(async move { Ok(Some(("served".to_owned(), json!({"id": pane})))) })
+    }
+}
+
+#[tokio::test]
+async fn the_composed_terminal_owner_announces_labels_through_the_served_workspace_reader() {
+    let (published, mut events) = mpsc::unbounded_channel();
+    let mut services = Extensions::new();
+    services.insert(WorkspaceRead::new(Arc::new(OnePane(published))));
+    let deps = ServeDeps {
+        composer_release: None,
+        pool: unconnected_pool(),
+        services: &mut services,
+        worker_ops: WorkerOps::new(tokio::sync::watch::channel(None).1),
+    };
+
+    terminal_owner(&deps, None).announce_label(TERMINAL);
+
+    let Ok(Some((workspace, event))) = timeout(Duration::from_secs(5), events.recv()).await else {
+        panic!("the served workspace reader hears the label");
+    };
+    assert_eq!(workspace, "served");
+    assert_eq!(event["kind"], "pane.renamed");
+    assert_eq!(event["panes"], json!([{"id": TERMINAL}]));
 }

@@ -4,7 +4,7 @@ use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::model::{Error, Node, Workspace, python_repr};
+use super::model::{Error, Node, Pane, Workspace, python_repr};
 use super::read_ws::WorkspaceReadSelection;
 use super::ws::WorkspaceOpError;
 use super::{read_selection, repository, snapshot};
@@ -80,6 +80,32 @@ impl WorkspaceReadStore {
                 .collect::<Result<_, _>>()
                 .map_err(encode)?,
         })
+    }
+
+    /// The workspace and current row of this machine's `pane`, projected as a snapshot
+    /// projects it.
+    pub async fn pane(&self, pane: Uuid) -> Result<Option<(String, Value)>, WorkspaceOpError> {
+        self.pool
+            .transaction(None, async |tx| {
+                let row = tx
+                    .query_opt(
+                        "SELECT w.id, to_jsonb(p)::text
+                         FROM workspace_panes p
+                         JOIN workspace_tabs t ON t.id = p.tab_id
+                         JOIN workspaces w ON w.id = t.workspace_id
+                         WHERE p.id = $1 AND w.machine_id = $2",
+                        &[&pane, &self.machine],
+                    )
+                    .await?;
+                let Some(row) = row else { return Ok(None) };
+                let pane: Pane = serde_json::from_str(row.get(1))?;
+                Ok(Some((
+                    row.get::<_, Uuid>(0).to_string(),
+                    serde_json::to_value(pane)?,
+                )))
+            })
+            .await
+            .map_err(operation_error)
     }
 
     pub async fn list(&self, node: Option<&str>) -> Result<Value, WorkspaceOpError> {
