@@ -2754,7 +2754,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.162"
+version = "0.1.163"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2785,7 +2785,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.139"
+version = "1.9.140"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2961,7 +2961,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.191"
+version = "0.4.192"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3037,7 +3037,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.102"
+version = "0.9.103"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3081,7 +3081,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.66"
+version = "0.1.67"
 dependencies = [
  "anyhow",
  "clap",
