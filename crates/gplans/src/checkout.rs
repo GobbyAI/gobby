@@ -1,4 +1,4 @@
-//! Plan path validation after checkout selection.
+//! Registered checkout selection and plan path validation.
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -20,13 +20,61 @@ pub enum PlanPathError {
 }
 
 /// Select a root from the checkouts authorized for the plan's project and machine.
+/// Absolute paths use their nearest registered ancestor. Relative paths use the
+/// caller's workspace. If neither selects an overlay, use the primary checkout.
 pub fn select_plan_root(
-    _plan_path: &Path,
-    _caller_workspace: Option<&Path>,
-    _overlays: &[&Path],
-    _primary: Option<&Path>,
+    plan_path: &Path,
+    caller_workspace: Option<&Path>,
+    overlays: &[&Path],
+    primary: Option<&Path>,
 ) -> Result<PathBuf, PlanPathError> {
-    Err(PlanPathError::MissingCheckout)
+    let start = if plan_path.is_absolute() {
+        collapse_dot_segments(plan_path)
+            .parent()
+            .map(Path::to_path_buf)
+    } else {
+        caller_workspace
+            .filter(|workspace| workspace.is_absolute())
+            .map(collapse_dot_segments)
+    };
+    if let Some(start) = start
+        && !overlays.is_empty()
+    {
+        for ancestor in start.ancestors() {
+            let registered = registered_overlay(ancestor, overlays).or_else(|| {
+                let canonical = ancestor.canonicalize().ok()?;
+                registered_overlay(&canonical, overlays)
+            });
+            if let Some(root) = registered {
+                return canonical_checkout_root(root);
+            }
+        }
+    }
+    canonical_checkout_root(primary.ok_or(PlanPathError::MissingCheckout)?)
+}
+
+fn registered_overlay<'a>(candidate: &Path, overlays: &[&'a Path]) -> Option<&'a Path> {
+    #[cfg(windows)]
+    let candidate = dos_spelling(candidate);
+    overlays.iter().copied().find(|root| {
+        #[cfg(windows)]
+        let root = &dos_spelling(root);
+        *root == candidate
+    })
+}
+
+fn canonical_checkout_root(root: &Path) -> Result<PathBuf, PlanPathError> {
+    let checkout_error = |source| PlanPathError::Checkout {
+        path: root.to_path_buf(),
+        source,
+    };
+    let canonical = root.canonicalize().map_err(checkout_error)?;
+    if !canonical.metadata().map_err(checkout_error)?.is_dir() {
+        return Err(checkout_error(io::Error::from(
+            io::ErrorKind::NotADirectory,
+        )));
+    }
+    Ok(canonical)
 }
 
 /// Resolve an existing regular plan file within the already selected checkout.
