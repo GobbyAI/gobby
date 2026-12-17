@@ -311,7 +311,7 @@ pub(crate) async fn update_status(
 }
 
 /// The durable references that block a delete, as Python names them.
-async fn blocking_references(
+pub(crate) async fn blocking_references(
     transaction: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Vec<String>, TransactionError> {
@@ -387,10 +387,20 @@ pub async fn delete_session_in(
             ),
         ));
     }
+    delete_row_in(transaction, &row, sink)
+        .await
+        .map_err(DomainError::internal)
+}
+
+pub(crate) async fn delete_row_in(
+    transaction: &Transaction<'_>,
+    row: &SessionRow,
+    sink: StatusSink,
+) -> Result<bool, TransactionError> {
+    let session_id = row.id;
     let deleted = transaction
         .execute("DELETE FROM sessions WHERE id = $1", &[&session_id])
-        .await
-        .map_err(DomainError::internal)?;
+        .await?;
     if deleted == 0 {
         return Ok(false);
     }
@@ -398,7 +408,7 @@ pub async fn delete_session_in(
         session_id,
         project_id: row.project_id,
         event: "session_deleted",
-        transition: Some(status_transition(&row, "deleted", Utc::now())),
+        transition: Some(status_transition(row, "deleted", Utc::now())),
     };
     dispatch_after_commit(transaction, sink, effects);
     Ok(true)

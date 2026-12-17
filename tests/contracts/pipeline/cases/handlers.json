@@ -2802,6 +2802,7 @@
       "kind": "event",
       "provenance": "synthetic",
       "event_type": "worktree_create",
+      "checkout_head": "detached",
       "setup": [
         {
           "source": "claude",

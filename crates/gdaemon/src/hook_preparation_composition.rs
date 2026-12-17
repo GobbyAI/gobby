@@ -16,7 +16,7 @@ use gobby_sessions::{
 };
 use gobby_workflows::{
     engine::tool_class::ToolClassPolicy,
-    event::{HookEvent, HookEventType, HookResponse},
+    event::{HookDecision, HookEvent, HookEventType, HookResponse},
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -71,7 +71,6 @@ impl<'a> ComposedPreparationOwner<'a> {
         self
     }
 
-    #[cfg(test)]
     pub(crate) fn with_native_binding_reconciliation(
         mut self,
         reads: &'a ComposedObserverReads,
@@ -148,8 +147,16 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
         ) = (effect, scope, self.native_binding_reads, session)
         {
             return Box::pin(async move {
-                if let Ok(id) = Uuid::parse_str(&session.row().id) {
-                    reads.reconcile_native_bindings(id, event).await;
+                let abandoned = match Uuid::parse_str(&session.row().id) {
+                    Ok(id) => reads.reconcile_native_bindings(id, event).await,
+                    Err(_) => None,
+                };
+                if event.event_type == HookEventType::AfterTool && abandoned != Some(false) {
+                    // Unavailable completion is insufficient for adoption or validation credit.
+                    return Ok(Some(HookResponse {
+                        decision: HookDecision::Allow,
+                        ..Default::default()
+                    }));
                 }
                 Ok(None)
             });
@@ -159,6 +166,7 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
                 Box::pin(self.sessions.record_machine_ingress(event, scope))
             }
             PreparationEffect::BackfillTerminal
+            | PreparationEffect::RecoverCompact
             | PreparationEffect::ReviveExpired
             | PreparationEffect::EnrichTaskContext => {
                 self.sessions.effect(event, scope, session, effect)
@@ -213,6 +221,8 @@ pub(crate) use tests::test_processor;
 
 #[cfg(test)]
 mod activity_machine_tests;
+#[cfg(test)]
+mod compact_recovery_tests;
 
 #[cfg(test)]
 mod native_bindings_tests;

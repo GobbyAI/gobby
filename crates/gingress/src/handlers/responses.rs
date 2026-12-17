@@ -1,6 +1,7 @@
-//! Pure session-start response composition, independent of session storage.
+//! Pure hook response composition, independent of session storage.
 
-use gobby_workflows::event::HookResponse;
+use gobby_runtime::config::ActiveState;
+use gobby_workflows::event::{HookEventType, HookResponse};
 use serde_json::{Map, Value};
 
 /// Resolved session identifiers and context supplied by the lifecycle flow.
@@ -20,6 +21,47 @@ pub struct SessionStartResponseInput<'a> {
 fn optional_string(value: Option<&str>) -> Value {
     value.map(Value::from).unwrap_or(Value::Null)
 }
+
+/// Finalize a response using the trusted active config snapshot from runtime.
+pub fn apply_configured_debug_echo(
+    event: HookEventType,
+    config: Option<&ActiveState>,
+    response: &mut HookResponse,
+) {
+    let enabled = config
+        .and_then(|state| {
+            state
+                .document
+                .active_values
+                .get("workflow.debug_echo_context")
+        })
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    apply_debug_echo(event, enabled, response);
+}
+
+/// Echo the admitted recipient's final context when trusted workflow config enables it.
+pub fn apply_debug_echo(event: HookEventType, enabled: bool, response: &mut HookResponse) {
+    if !enabled
+        || !matches!(
+            event,
+            HookEventType::BeforeAgent
+                | HookEventType::AfterAgent
+                | HookEventType::Stop
+                | HookEventType::SessionStart
+        )
+    {
+        return;
+    }
+    if let Some(context) = response.context.as_deref().filter(|text| !text.is_empty()) {
+        let message = response.system_message.get_or_insert_with(String::new);
+        message.push_str("\n\n[DEBUG additionalContext]\n");
+        message.push_str(context);
+    }
+}
+
+#[cfg(test)]
+mod debug_echo_tests;
 
 pub fn compose_session_response(input: SessionStartResponseInput<'_>) -> HookResponse {
     let session_ref = input.session_ref.or(input.session_id);

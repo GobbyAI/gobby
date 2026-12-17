@@ -1,5 +1,7 @@
 //! Dormant assembly of the owners used by the hook manager.
 
+mod worktree_create;
+
 use std::path::Path;
 
 use gobby_agents::runs::store::HubRuns;
@@ -74,17 +76,16 @@ pub struct HookDispatchComposition<'a> {
     pub webhooks: &'a dyn Webhooks,
 }
 
-#[cfg(test)]
-struct DormantHookOwners<'a> {
-    processor: &'a Processor,
-    activity_pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
-    native_bindings: &'a crate::front_door::hook_runtime::observer_host::ComposedObserverReads,
-    activation: &'a dyn SessionActivation,
+/// Owner dependencies for explicit opt-in to the dormant dispatcher.
+pub struct DormantHookOwners<'a> {
+    pub processor: &'a Processor,
+    pub activity_pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
+    pub native_bindings: &'a crate::front_door::hook_runtime::observer_host::ComposedObserverReads,
+    pub activation: &'a dyn SessionActivation,
 }
 
 impl HookDispatchComposition<'_> {
-    #[cfg(test)]
-    fn dispatch_with_owners<'a>(
+    pub fn dispatch_with_owners<'a>(
         &'a self,
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
@@ -124,13 +125,7 @@ impl HookDispatchComposition<'_> {
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        self.dispatch_inner(
-            manager,
-            delivery,
-            None,
-            #[cfg(test)]
-            None,
-        )
+        self.dispatch_inner(manager, delivery, None, None)
     }
 
     fn dispatch_inner<'a>(
@@ -138,7 +133,7 @@ impl HookDispatchComposition<'_> {
         manager: &'a mut HookManager,
         delivery: AdmittedDelivery<'a>,
         activation: Option<&'a dyn SessionActivation>,
-        #[cfg(test)] owners: Option<DormantHookOwners<'a>>,
+        owners: Option<DormantHookOwners<'a>>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
         let before_tool = delivery.event.event_type == HookEventType::BeforeTool;
         let deadline = delivery.deadline;
@@ -158,7 +153,6 @@ impl HookDispatchComposition<'_> {
                 self.remaining_preparation,
             )
             .with_receipt_inbox(self.receipt_inbox);
-            #[cfg(test)]
             let owner = match owners {
                 Some(owners) => owner
                     .with_processor(owners.processor)
@@ -203,6 +197,14 @@ impl HookDispatchComposition<'_> {
                 pool: self.pool,
                 registry,
             });
+            let handlers = worktree_create::WorktreeCreateHandlers {
+                inner: self.handlers,
+                scope: delivery.scope,
+                project: self.project,
+                hub_machine: self.hub_machine,
+                pool: self.pool,
+                deadline,
+            };
             let ports = DispatchPorts {
                 project_reads: &project_reads,
                 hub_machine: &hub_machine,
@@ -210,7 +212,7 @@ impl HookDispatchComposition<'_> {
                 transcript: self.transcript,
                 sessions: &sessions,
                 deferred: self.deferred,
-                handlers: self.handlers,
+                handlers: &handlers,
                 grok: &grok,
                 rules,
                 discovery: discovery.as_ref().map(|owner| owner as &dyn HookDiscovery),

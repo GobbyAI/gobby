@@ -1,9 +1,8 @@
 //! Dormant database-only checkout attribution tools.
 
-use crate::checkout_gate::{Gate, admit, failure, machine_mismatch, resolve};
+use crate::checkout_gate::{Gate, Principal, admit, failure, machine_mismatch, resolve};
 use crate::deletion::Kind;
 use gobby_core::{
-    admission::Caller,
     domain_error::DomainError,
     family::FamilyContext,
     postgres_pool::{Transaction, TransactionError},
@@ -44,7 +43,7 @@ struct Request<'a> {
 pub(crate) async fn mcp(
     context: &FamilyContext,
     project: Uuid,
-    caller: &Caller,
+    caller: &Principal,
     current_session: Option<Uuid>,
     server: &str,
     tool: &str,
