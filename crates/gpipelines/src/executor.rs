@@ -10,13 +10,17 @@
 //! classification, the failed-steps safety net, pipeline outputs, the failure handler and
 //! pipeline events.
 //!
-//! `wait` and `mcp` steps, approvals, completion delivery and detached runs belong to later
-//! pairs. The approval gate and completion delivery seams are in [`host`]; until the `wait`
-//! and `mcp` hosts exist, those steps fail with Python's missing-collaborator text (no
-//! completion registry, no tool proxy). Nothing here is wired into the daemon yet. The
-//! executor never logs a rendered command.
+//! The approval gate, the approve and reject decisions and the expiry pass are in
+//! [`approvals`]; resuming an approved run is in [`decisions`].
+//!
+//! `wait` and `mcp` steps, completion delivery and detached runs belong to later pairs. The
+//! collaborator seams are in [`host`]; until the `wait` and `mcp` hosts exist, those steps
+//! fail with Python's missing-collaborator text (no completion registry, no tool proxy).
+//! Nothing here is wired into the daemon yet. The executor never logs a rendered command.
 
+mod approvals;
 mod context;
+mod decisions;
 mod exec;
 mod host;
 mod nested;
@@ -37,6 +41,9 @@ use crate::render::StepRenderer;
 
 use context::{RunSessions, truthy};
 
+pub use approvals::{
+    ApprovalManager, ExpiryPass, approve_step, expire_approval_timeouts, reject_step,
+};
 pub use context::{ResolvedInputs, resolve_inputs, step_invocation_id};
 pub use exec::{
     ChildEnvironment, ChildWorkingDirectory, CommandRunner, ExecOutcome, ExecRequest, run_exec_step,
