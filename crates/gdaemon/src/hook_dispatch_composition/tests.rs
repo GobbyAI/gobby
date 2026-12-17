@@ -70,7 +70,9 @@ use crate::{
 
 mod admitted_activation;
 mod dormant_assembly;
+mod manager_start;
 mod post_compact;
+mod project_reads;
 mod recorded_receipt;
 mod summary;
 mod typed_stop;
@@ -92,6 +94,7 @@ enum Seen {
 #[derive(Default)]
 struct Fixture {
     seen: Mutex<Vec<Seen>>,
+    active_project_read: Option<Result<Option<ProjectSession>, DispatchError>>,
     receipt_variable: Option<&'static str>,
     end_processor: Option<Processor>,
     block_end: AtomicBool,
@@ -253,7 +256,11 @@ impl ProjectReads for Fixture {
         &'a self,
         _: &'a HookEvent,
     ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
-        panic!("project is admitted")
+        Box::pin(async {
+            self.active_project_read
+                .clone()
+                .expect("project is admitted")
+        })
     }
     fn recover_session<'a>(
         &'a self,

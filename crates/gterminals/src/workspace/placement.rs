@@ -38,7 +38,8 @@ impl PlacementAttempt {
         format!("{KEY_PREFIX}{}:{}", self.pane_id, self.attempt_id)
     }
 
-    fn from_key(terminal_id: Uuid, key: &str) -> Result<Self, PlacementError> {
+    /// Decode the canonical key stored on the placement's native terminal row.
+    pub fn from_key(terminal_id: Uuid, key: &str) -> Result<Self, PlacementError> {
         let (pane, attempt) = key
             .strip_prefix(KEY_PREFIX)
             .and_then(|rest| rest.split_once(':'))

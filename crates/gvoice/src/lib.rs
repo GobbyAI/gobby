@@ -17,6 +17,8 @@ use gobby_core::family::FamilyContext;
 use gobby_core::route_family::RouteFamily;
 
 pub mod api;
+pub mod attached;
+
 pub mod audio_config;
 pub mod crane;
 pub mod engine;
@@ -24,6 +26,7 @@ mod http;
 pub mod stt;
 pub mod text;
 mod vocab;
+pub mod ws;
 
 pub use api::VoiceService;
 pub use gobby_core::voice::VoiceError;

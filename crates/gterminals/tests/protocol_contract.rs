@@ -301,6 +301,68 @@ async fn control_client_fails_closed_on_auth_version_and_ids() -> Result<()> {
     Ok(())
 }
 
+/// `kill_reporting` sends the same TERM kill as `kill` and hands back the host's `killed`
+/// field: a proven kill reads true, an unknown slot false, and a host refusal stays an
+/// error.
+#[tokio::test]
+async fn kill_reporting_returns_the_killed_field() -> Result<()> {
+    let (client_side, host_side) = duplex(64 * 1024);
+    let host = scripted_host(
+        host_side,
+        vec![
+            reply(hello_reply(1)),
+            reply(json!({"ok": true, "killed": true})),
+            reply(json!({"ok": true, "killed": false})),
+            reply(json!({"ok": false, "error": "kill_unproven"})),
+        ],
+    );
+    let mut client = ControlClient::new(client_side);
+    client.hello("token").await?;
+
+    assert!(client.kill_reporting("ht-1", 1000).await?, "a proven kill");
+    assert!(
+        !client.kill_reporting("ht-2", 1000).await?,
+        "an unknown slot"
+    );
+    let refused = client.kill_reporting("ht-3", 1000).await;
+    assert!(
+        matches!(&refused, Err(ControlError::Host { error, .. }) if error == "kill_unproven"),
+        "{refused:?}"
+    );
+    drop(client);
+
+    let requests = host.await??;
+    let kills: Vec<(Value, Value, Value, Value)> = requests[1..]
+        .iter()
+        .map(|request| {
+            (
+                request["method"].clone(),
+                request["host_terminal_id"].clone(),
+                request["grace_ms"].clone(),
+                request["signal"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kills,
+        vec![
+            (json!("kill"), json!("ht-1"), json!(1000), json!("TERM")),
+            (json!("kill"), json!("ht-2"), json!(1000), json!("TERM")),
+            (json!("kill"), json!("ht-3"), json!(1000), json!("TERM")),
+        ]
+    );
+    let seqs: Vec<Value> = requests[1..]
+        .iter()
+        .map(|request| request["operation_seq"].clone())
+        .collect();
+    assert_eq!(
+        seqs,
+        vec![json!(1), json!(2), json!(3)],
+        "each kill is one mutation"
+    );
+    Ok(())
+}
+
 /// Answer one hello with a valid reply padded to exactly `total` bytes,
 /// newline included, and return what the client made of it.
 async fn hello_against_reply_of(total: usize) -> Result<Result<Hello, ControlError>> {

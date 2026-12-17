@@ -36,8 +36,6 @@ pub(crate) enum ReadError {
     Failed(GraphQueryError),
     /// The database lookup of the entities' active memories failed.
     Backing,
-    /// The requested entity is absent or outside the caller's scope.
-    NotFound,
 }
 
 impl From<GraphQueryError> for ReadError {
@@ -210,17 +208,14 @@ pub(crate) async fn neighbors(
                 &params,
                 None,
             )?;
-            match center.first() {
-                Some(row) => graph.entities.push(entity(
+            if let Some(row) = center.first() {
+                graph.entities.push(entity(
                     &key,
                     nonempty(row, "name").unwrap_or(&key),
                     &row["props"],
                     &Value::Null,
                     &Value::Null,
-                )),
-                // A confined caller gets one refusal for an absent and a foreign center.
-                None if matches!(scope, Scope::Confined(_)) => return Err(ReadError::NotFound),
-                None => {}
+                ));
             }
         }
         Ok(graph)

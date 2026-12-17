@@ -7,6 +7,7 @@ use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_ingress::sessions::coordinator::{SessionCoordinator, register_startup};
 use gobby_ingress::sessions::lookup::{BindingOrigin, bind_lookup_row};
 use gobby_ingress::sessions::preparation::{PreparationEffect, PreparationOwner};
+use gobby_ingress::sessions::startup_deferral::record_deferred_startup;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
@@ -480,4 +481,126 @@ fn preparation_bounds_unresolved_transcript_rechecks_per_session() -> anyhow::Re
             }
             Ok(())
         })
+}
+
+fn mark_writer_runtime<T>(
+    database: &RunDatabase,
+    test: impl AsyncFnOnce(&Pool, &HookStartupRegistration<'_>, &HookRows<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-startup-mark-writer-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, Uuid::parse_str(MACHINE)?);
+            let owner = HookStartupRegistration::new(&pool, &rows);
+            test(&pool, &owner, &rows).await
+        })
+}
+
+async fn mark_created_at(pool: &Pool, thread: &str) -> anyhow::Result<Vec<String>> {
+    Ok(pool
+        .get()
+        .await?
+        .query(
+            "SELECT created_at::text FROM session_startup_marks
+             WHERE machine_id = $1 AND source = 'codex' AND external_id = $2",
+            &[&MACHINE, &thread],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
+#[test]
+fn startup_mark_write_is_unpinned_and_the_first_write_wins() -> anyhow::Result<()> {
+    const FRESH: &str = "startup-mark-writer-fresh";
+    const PINNED: &str = "startup-mark-writer-pinned";
+    let database = database()?;
+    mark_writer_runtime(&database, async |pool, owner, _rows| {
+        let key = |external_id| StartupKey {
+            machine_id: MACHINE,
+            source: SessionSource::Codex,
+            external_id,
+        };
+        owner.record_mark(key(FRESH)).await?;
+        assert_eq!(
+            owner.read_mark(key(FRESH)).await?,
+            Some(StartupMark { cli_pid: None }),
+            "the deferral writes an unpinned mark"
+        );
+        let first = mark_created_at(pool, FRESH).await?;
+        assert_eq!(first.len(), 1);
+        owner.record_mark(key(FRESH)).await?;
+        assert_eq!(
+            mark_created_at(pool, FRESH).await?,
+            first,
+            "a repeat keeps the first mark"
+        );
+
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO session_startup_marks
+                    (machine_id, source, external_id, cli_pid, cli_create_time)
+                 VALUES ($1, 'codex', $2, 703, 4567.5)",
+                &[&MACHINE, &PINNED],
+            )
+            .await?;
+        owner.record_mark(key(PINNED)).await?;
+        assert_eq!(
+            owner.read_mark(key(PINNED)).await?,
+            Some(StartupMark { cli_pid: Some(703) }),
+            "a later write never clears a pin"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_deferred_startup_mark_is_consumed_by_its_first_registration() -> anyhow::Result<()> {
+    const CHAIN: &str = "startup-mark-writer-chain";
+    let database = database()?;
+    mark_writer_runtime(&database, async |_pool, owner, rows| {
+        let key = StartupKey {
+            machine_id: MACHINE,
+            source: SessionSource::Codex,
+            external_id: CHAIN,
+        };
+        let mut start = event();
+        start.event_type = HookEventType::SessionStart;
+        start.session_id = CHAIN.into();
+        record_deferred_startup(owner, &start, EpochScope::Local, MACHINE, None).await;
+        assert_eq!(
+            owner.read_mark(key).await?,
+            Some(StartupMark { cli_pid: None }),
+            "the deferred startup left its mark"
+        );
+
+        let mut activity = event();
+        activity.session_id = CHAIN.into();
+        let binding = register_startup(owner, &activity, EpochScope::Local, MACHINE)
+            .await?
+            .expect("the first activity registers the thread");
+        let row = rows
+            .get(Uuid::parse_str(&binding.id)?)
+            .await?
+            .expect("registered row");
+        assert_eq!(row.external_id, CHAIN);
+        assert_eq!(
+            owner.read_mark(key).await?,
+            None,
+            "registration consumed the mark"
+        );
+        Ok(())
+    })
 }
