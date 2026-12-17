@@ -24,6 +24,7 @@ use super::descriptors::*;
 use super::{Arguments, pool_failure, raised, recorded, scope, tool, write_failure};
 use crate::write::backup::{self, BackupFile};
 use crate::write::claim_transfer::CheckoutProbe;
+use crate::write::claims::SessionActivity;
 use crate::write::dependencies::{self, DependencyType};
 use crate::write::{WriteError, claims, ops};
 
@@ -241,6 +242,7 @@ pub(super) fn claim_candidate(
     current_machine: Uuid,
     publisher: Option<Arc<dyn FramePublisher>>,
     probe: Option<Arc<dyn CheckoutProbe>>,
+    activity: Option<Arc<dyn SessionActivity>>,
 ) -> Vec<ToolDefinition> {
     let escalate_publisher = publisher.clone();
     let mut tools = vec![
@@ -249,7 +251,7 @@ pub(super) fn claim_candidate(
             "claim_task",
             CLAIM_TASK_DESCRIPTION,
             CLAIM_TASK_BRIEF,
-            claim_task,
+            move |pool, context, args| claim_task(pool, activity.clone(), context, args),
         ),
         tool::<LinkTaskToSession, _, _>(
             pool,
@@ -299,8 +301,22 @@ pub(super) fn claim_candidate(
     tools
 }
 
+/// `confirm_claiming_session_activity` (`tasks/_claim_activity.py:15-37`). With no writer bound no
+/// session can be marked active.
+pub(super) async fn confirm_activity(
+    activity: Option<&dyn SessionActivity>,
+    session: Uuid,
+    project: Uuid,
+) -> bool {
+    match activity {
+        Some(activity) => activity.confirm(session, project).await,
+        None => false,
+    }
+}
+
 async fn claim_task(
     pool: Arc<Pool>,
+    activity: Option<Arc<dyn SessionActivity>>,
     context: ToolContext,
     arguments: Arguments<ClaimTask>,
 ) -> Result<Value, ToolError> {
@@ -329,17 +345,42 @@ async fn claim_task(
     let reference = arguments
         .str("task_id")
         .ok_or_else(|| raised("task_id is required"))?;
-    let task_id = match Uuid::parse_str(reference) {
-        Ok(id) => id.to_string(),
-        Err(_) => {
-            let project = project_id.to_string();
-            let client = pool.get().await.map_err(pool_failure)?;
-            match scope::task_id(&client, &context, reference, Some(&project)).await? {
-                Ok(id) => id,
-                Err(error) => return Ok(failure(error)),
+    // The connection is returned before the activity write takes its own.
+    let task_id = {
+        let client = pool.get().await.map_err(pool_failure)?;
+        let task_id = match Uuid::parse_str(reference) {
+            Ok(id) => id.to_string(),
+            Err(_) => {
+                let project = project_id.to_string();
+                match scope::task_id(&client, &context, reference, Some(&project)).await? {
+                    Ok(id) => id,
+                    Err(error) => return Ok(failure(error)),
+                }
             }
+        };
+        // A task outside the caller's project refuses before the session is touched; the claim
+        // transaction checks it again under the row lock.
+        if client
+            .query_opt(
+                "SELECT 1 FROM tasks WHERE id = $1::text::uuid AND project_id = $2",
+                &[&task_id, &project_id],
+            )
+            .await
+            .map_err(raised)?
+            .is_none()
+        {
+            return Err(write_failure(WriteError::NotFound(task_id)));
         }
+        task_id
     };
+    if !confirm_activity(activity.as_deref(), session_id, project_id).await {
+        let mut answer = task_error(
+            "Current session could not be marked active; task was not claimed",
+            "SESSION_INACTIVE",
+        );
+        answer["session_id"] = json!(session_id.to_string());
+        return Ok(answer);
+    }
     let task = claims::claim_guarded_in_project(&pool, &task_id, session_id, project_id)
         .await
         .map_err(write_failure)?;
