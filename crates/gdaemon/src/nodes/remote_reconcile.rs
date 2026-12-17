@@ -105,3 +105,47 @@ impl RemoteReconcile {
         decisions
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitTerminalState {
+    Pending,
+    Started,
+    Exited,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExitTerminal<'a> {
+    pub machine_id: &'a str,
+    pub terminal_id: &'a str,
+    pub run_id: Option<&'a str>,
+    pub state: ExitTerminalState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitRunState {
+    Missing,
+    Active,
+    Terminal,
+    RecoveryProtected,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExitTransition {
+    FailPending,
+    MarkExited,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExitSettlement {
+    pub transition: ExitTransition,
+    pub cleanup_run: bool,
+}
+
+pub fn select_unlaunched_exit(
+    _machine_id: &str,
+    _report: &crate::node_commands::ReportExit,
+    _terminal: Option<ExitTerminal<'_>>,
+    _run: ExitRunState,
+) -> Option<ExitSettlement> {
+    None
+}
