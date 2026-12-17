@@ -1,0 +1,190 @@
+#![cfg(unix)]
+
+use std::{sync::Arc, time::Duration};
+
+use anyhow::Context;
+use axum::{body::to_bytes, http::Method};
+use gobby_core::{
+    admission::{
+        Admission, Caller, PeerClaimant, PendingSocketPeer, ProcessStart, SocketPeerProbe,
+        VerifiedCredentialIssuer, VerifiedSocketPeer,
+    },
+    capability_signing_key::read_capability_signing_key,
+    capability_token::{SESSION_TOKEN_KIND, classify_agent_token},
+    postgres::connect_readwrite_without_grant,
+    postgres_pool::PoolSettings,
+    schema::{SchemaRunner, schema_identity},
+};
+use gobby_test_support::{
+    credentials::write_capability_signing_key,
+    database::{RunDatabase, start_migrated_run_database},
+    hub_guard::{GuardMode, check_test_hub, database_url_for_tests},
+};
+use serde_json::{Value, json};
+
+use super::*;
+
+const HUB: &str = "75a00000-0000-4000-8000-000000000001";
+const PROJECT: &str = "75a00000-0000-4000-8000-000000000002";
+const SESSION: &str = "75a00000-0000-4000-8000-000000000003";
+const USER: &str = "75a00000-0000-4000-8000-000000000004";
+const THREAD: &str = "codex-thread-exchange-fixture";
+const WORKER_PID: u32 = 21;
+const WORKER_START: i64 = 100_250_000;
+
+struct FixturePeer(VerifiedSocketPeer);
+
+impl SocketPeerProbe for FixturePeer {
+    fn probe(&self) -> Option<VerifiedSocketPeer> {
+        Some(self.0.clone())
+    }
+}
+
+fn request(worker_start: Option<i64>) -> anyhow::Result<Request<Body>> {
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri(CODEX_THREAD_CREDENTIAL_PATH)
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"thread_id": THREAD}).to_string()))?;
+    request
+        .extensions_mut()
+        .insert(Admission::Admitted(Caller::ApiKey {
+            user_id: USER.into(),
+            machine_id: HUB.into(),
+            key_id: "fixture-machine-key".into(),
+        }));
+    request
+        .extensions_mut()
+        .insert(VerifiedCredentialIssuer::MachineOwner {
+            user_id: USER.into(),
+        });
+    if let Some(worker_start) = worker_start {
+        request
+            .extensions_mut()
+            .insert(PendingSocketPeer::new(Arc::new(FixturePeer(
+                VerifiedSocketPeer::new(
+                    22,
+                    ProcessStart::from_unix_micros(WORKER_START + 1),
+                    Some(PeerClaimant::SharedHost {
+                        parent_pid: WORKER_PID,
+                        start: ProcessStart::from_unix_micros(worker_start),
+                    }),
+                ),
+            ))));
+    }
+    Ok(request)
+}
+
+fn database() -> anyhow::Result<RunDatabase> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
+    anyhow::ensure!(
+        guard.mode == GuardMode::TestHub,
+        "use the isolated test hub"
+    );
+    let identity = schema_identity();
+    let database = start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )?;
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    client.execute("INSERT INTO users (id, email, name, password_hash) VALUES ($1::text::uuid, 'thread-owner@example.invalid', 'Fixture', 'unused')", &[&USER])?;
+    client.execute(
+        "INSERT INTO machines (id, owner_user_id) VALUES ($1::text::uuid, $2::text::uuid)",
+        &[&HUB, &USER],
+    )?;
+    client.execute(
+        "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'thread-exchange-fixture')",
+        &[&PROJECT],
+    )?;
+    client.execute("INSERT INTO sessions (id, machine_id, project_id, external_id, source, status, session_type) VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4, 'codex', 'active', 'terminal')", &[&SESSION, &HUB, &PROJECT, &THREAD])?;
+    client.execute("INSERT INTO codex_thread_hosts (machine_id, external_id, host_pid, host_create_time) VALUES ($1, $2, 21, 100.25)", &[&HUB, &THREAD])?;
+    Ok(database)
+}
+
+async fn assert_unbound(response: Response) -> anyhow::Result<()> {
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = to_bytes(response.into_body(), 4_096).await?;
+    let body: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(
+        body,
+        json!({"success": false, "error_code": "session_credential_unbound"})
+    );
+    Ok(())
+}
+
+#[test]
+fn thread_exchange_returns_the_client_contract_only_for_the_verified_worker() -> anyhow::Result<()>
+{
+    let database = database()?;
+    let home = tempfile::tempdir()?;
+    write_capability_signing_key(home.path(), &[42; 32])?;
+    let key = read_capability_signing_key(home.path())?;
+    let pool = Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-codex-thread-exchange-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            assert_unbound(exchange(&pool, HUB, Some(&key), request(None)?).await).await?;
+            assert_unbound(
+                exchange(
+                    &pool,
+                    HUB,
+                    Some(&key),
+                    request(Some(WORKER_START + 2_000_000))?,
+                )
+                .await,
+            )
+            .await?;
+            assert_unbound(exchange(&pool, HUB, None, request(Some(WORKER_START))?).await).await?;
+            let mut selected = request(Some(WORKER_START))?;
+            selected
+                .headers_mut()
+                .insert("x-gobby-session-id", SESSION.parse()?);
+            assert_unbound(exchange(&pool, HUB, Some(&key), selected).await).await?;
+
+            let response = exchange(&pool, HUB, Some(&key), request(Some(WORKER_START))?).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "verified worker can exchange"
+            );
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4_096).await?)?;
+            assert_eq!(body["success"], true);
+            assert_eq!(body["session_id"], SESSION);
+            assert_eq!(body["project_id"], PROJECT);
+            let token = body["token"].as_str().context("token missing")?;
+            let claims = classify_agent_token(token, Some(&key), chrono::Utc::now().timestamp())
+                .map_err(|_| anyhow::anyhow!("session credential failed verification"))?;
+            assert_eq!(claims.kind.as_deref(), Some(SESSION_TOKEN_KIND));
+            assert_eq!(claims.session_id, SESSION);
+            assert_eq!(claims.project_id, PROJECT);
+            assert_eq!(claims.machine_id, HUB);
+
+            let client = pool.get().await?;
+            client.execute("UPDATE sessions SET status = 'expired' WHERE id = $1::text::uuid", &[&SESSION]).await?;
+            assert_unbound(exchange(&pool, HUB, Some(&key), request(Some(WORKER_START))?).await).await?;
+            client.execute("UPDATE sessions SET status = 'active' WHERE id = $1::text::uuid", &[&SESSION]).await?;
+            client.execute(
+                "INSERT INTO session_startup_marks (machine_id, source, external_id, cli_pid, cli_create_time)
+                 VALUES ($1, 'codex', $2, 31, 110.5)",
+                &[&HUB, &THREAD],
+            ).await?;
+            assert_unbound(exchange(&pool, HUB, Some(&key), request(Some(WORKER_START))?).await).await?;
+            Ok(())
+        })
+}
