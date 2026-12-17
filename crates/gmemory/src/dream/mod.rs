@@ -17,10 +17,10 @@ pub use apply::{AppliedAction, DreamApplyError};
 pub use decisions::{DecisionDraft, DecisionStatus};
 pub use orchestrator::{
     DreamScope, DreamSweep, DreamSweepConfig, DreamSweepError, DreamSweepMode, DreamSweepOptions,
-    DreamSweepResult,
+    DreamSweepResult, DreamSweepState,
 };
 pub use plan::{DreamAction, PlannedAction};
 pub use planner::{DreamPlanner, DreamPlannerRequest};
 pub use purge::DreamHiddenAction;
-pub use related::{DreamVectorHits, DreamVectors};
+pub use related::{DreamStoredVectors, DreamVectorHits, DreamVectors};
 pub use store::{ActiveRun, Admission, DreamRun, DreamStore, DreamStoreError, RunEnding};
