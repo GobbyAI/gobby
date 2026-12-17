@@ -21,6 +21,13 @@ use crate::startup::{MAX_SKILL_TOTAL_BYTES, load_companion};
 
 const ENTRY: &str = "SKILL.md";
 
+/// Byte ceilings supplied by the ZIP acquisition caller.
+#[derive(Clone, Copy, Debug)]
+pub struct ZipLimits {
+    pub compressed_bytes: u64,
+    pub load_all_decoded_bytes: usize,
+}
+
 /// A selected skill document and its UTF-8 companions, keyed relative to the skill root.
 #[derive(Debug)]
 pub struct ZipSkill {
@@ -160,6 +167,7 @@ pub fn read_zip(
     source: impl Read + Seek,
     internal_path: Option<&str>,
     load_all: bool,
+    _limits: ZipLimits,
 ) -> Result<Vec<ZipSkill>, DomainError> {
     let mut buffer = vec![0; MAX_CENTRAL_DIRECTORY_RECORD_SIZE];
     let archive = ZipArchive::from_seekable(source, &mut buffer)
