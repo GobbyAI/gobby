@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use gobby_workflows::event::HookDecision;
+use gobby_workflows::event::{HookDecision, HookEventType};
 use serde_json::json;
 
 use super::*;
