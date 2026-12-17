@@ -235,6 +235,9 @@ pub(super) struct AllowEvaluation {
 pub enum PassMode {
     Full,
     BlockEffectsOnly,
+    /// The before-tool retry-limit lane (core.py:296-304): the retry_limit rules alone, block
+    /// effects only.
+    RetryLimit,
 }
 
 /// How far one rule loop goes.
@@ -326,7 +329,14 @@ impl PassDriver {
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
-        for rule in load.rules.iter() {
+        let lane = scope.mode == PassMode::RetryLimit;
+        // core.py:296-304: retry_limit rules run only in their own lane, never in the full pass
+        // or its replay (core.py:783 replays the filtered rules).
+        for rule in load
+            .rules
+            .iter()
+            .filter(|rule| rule.body.retry_limit == lane)
+        {
             if run
                 .rule_applies(rule, &mut gates, allow_evaluations.as_deref_mut())
                 .await?
@@ -387,7 +397,8 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
         if !self.condition(rule.when.as_ref(), fail_closed).await? {
             return Ok(false);
         }
-        let replay = self.mode == PassMode::BlockEffectsOnly;
+        // The replay and the retry-limit lane run block effects only.
+        let replay = self.mode != PassMode::Full;
         if replay || !gates.is_empty() {
             for effect in rule.effects.iter().filter(|effect| is_block(effect)) {
                 if effect_matches_event(effect, data)

@@ -345,6 +345,41 @@ impl NativeLifecycle {
             mcp_calls.extend(recovery::turn_start(&mut state));
         }
 
+        // core.py:697-702.
+        let mut facts = eval_context::facts(&context);
+        facts.extend(ownership);
+        facts.extend(review);
+        // core.py:296-304, blocked_tool_recovery.py:269-294: the retry_limit rules run alone,
+        // block effects only, ahead of enforcement. Their block is not an original block, so the
+        // recorded one stays (evaluation.py:385); the refused write settles its mark (493).
+        if before_tool {
+            let gates = pass
+                .retry_limit(&rule_events, &data, &state.vars, &facts)
+                .await?;
+            if !gates.is_empty() {
+                if armed {
+                    recovery::clear_edit_write(&mut state);
+                }
+                let tool_name = match recovery::tool_identity(&data) {
+                    name if name.is_empty() => "-".to_owned(),
+                    name => name,
+                };
+                let (response, result) = response::assemble(
+                    HookResponse::default(),
+                    Outcome::ZeroMatch,
+                    Assembly {
+                        decision: recovery::Override::None,
+                        gates: &gates,
+                        turn_end_event: false,
+                        state: &mut state,
+                        tool_name: &tool_name,
+                        mcp_calls,
+                    },
+                );
+                return Ok(outcome(response, state, result));
+            }
+        }
+
         // core.py:539-602: agent enforcement carries the base-merge admission; step follows.
         if before_tool {
             let input = EnforcementInput::new(&context, &data, &state.vars);
@@ -380,10 +415,6 @@ impl NativeLifecycle {
             recovery::after_tool(&mut state, &data, &event.metadata);
         }
 
-        // core.py:697-702.
-        let mut facts = eval_context::facts(&context);
-        facts.extend(ownership);
-        facts.extend(review);
         let target =
             eval_context::project_target_task(&context, pass, &data, &state.vars, None).await?;
         target.write_facts(&mut facts);
