@@ -1,11 +1,16 @@
+use chrono::{DateTime, TimeDelta, TimeZone, Utc};
+use gobby_agents::effects::{DeliveryStage, EffectFailure};
 use gobby_daemon::node_commands::{
-    CONTRACT_VERSION, ExitReason, ReportAgent, ReportBody, ReportExit,
+    CONTRACT_VERSION, CancelPayload, CancelSignal, ExitReason, ReplyResult, ReportAgent,
+    ReportBody, ReportExit,
 };
 use gobby_daemon::nodes::remote_reconcile::{
-    ExitRunState, ExitSettlement, ExitTerminal, ExitTerminalState, ExitTransition,
-    ReconcilableTerminal, ReconcileDecision, RemoteReconcile, TerminalKey, TerminalState,
+    AbsentSettlement, DeadRunState, ExitRunState, ExitSettlement, ExitTerminal, ExitTerminalState,
+    ExitTransition, ReconcilableTerminal, ReconcileDecision, RemoteReconcile, TerminalKey,
+    TerminalState, fence_proves_stop, select_absent_settlement, select_dead_cleanup,
     select_unlaunched_exit,
 };
+use serde_json::json;
 
 fn report(revision: u64, agents: &[(&str, &str)]) -> ReportBody {
     ReportBody {
@@ -324,5 +329,151 @@ fn unlaunched_exit_marks_started_terminal_and_only_cleans_an_active_run() {
             transition: ExitTransition::MarkExited,
             cleanup_run: false
         })
+    );
+}
+
+const ABSENT_KEY: TerminalKey<'static> = TerminalKey {
+    run_id: "run",
+    terminal_id: "term",
+};
+
+fn attempt_started_at() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 17, 12, 0, 0).unwrap()
+}
+
+fn in_doubt() -> TimeDelta {
+    TimeDelta::seconds(30)
+}
+
+fn tick() -> TimeDelta {
+    TimeDelta::microseconds(1)
+}
+
+fn absent_at(state: TerminalState<'_>, now: DateTime<Utc>) -> AbsentSettlement {
+    select_absent_settlement(ABSENT_KEY, state, attempt_started_at(), now, in_doubt())
+}
+
+fn reply(result: serde_json::Value) -> ReplyResult {
+    serde_json::from_value(result).unwrap()
+}
+
+fn failure(code: &str, stage: Option<DeliveryStage>) -> EffectFailure {
+    EffectFailure {
+        code: code.to_owned(),
+        stage,
+    }
+}
+
+#[test]
+fn pending_absent_row_requests_exact_kill_fence_once_past_the_in_doubt_cutoff() {
+    let cutoff = attempt_started_at() + in_doubt();
+    let fence = CancelPayload {
+        run_id: "run".to_owned(),
+        terminal_id: Some("term".to_owned()),
+        signal: CancelSignal::Kill,
+        close_terminal: Some(true),
+    };
+
+    assert_eq!(
+        absent_at(TerminalState::Pending, cutoff + tick()),
+        AbsentSettlement::Fence(fence.clone())
+    );
+    assert_eq!(
+        absent_at(TerminalState::Pending, cutoff + TimeDelta::days(1)),
+        AbsentSettlement::Fence(fence.clone())
+    );
+    assert_eq!(
+        serde_json::to_value(&fence).unwrap(),
+        json!({"run_id": "run", "terminal_id": "term", "signal": "KILL", "close_terminal": true})
+    );
+}
+
+#[test]
+fn pending_absent_row_waits_at_or_before_the_in_doubt_cutoff() {
+    let cutoff = attempt_started_at() + in_doubt();
+
+    assert_eq!(
+        absent_at(TerminalState::Pending, cutoff),
+        AbsentSettlement::Wait
+    );
+    assert_eq!(
+        absent_at(TerminalState::Pending, cutoff - tick()),
+        AbsentSettlement::Wait
+    );
+    assert_eq!(
+        absent_at(
+            TerminalState::Pending,
+            attempt_started_at() - TimeDelta::days(1)
+        ),
+        AbsentSettlement::Wait
+    );
+}
+
+#[test]
+fn started_absent_row_marks_exited_whatever_its_attempt_age() {
+    let cutoff = attempt_started_at() + in_doubt();
+    for host_epoch in [None, Some("7")] {
+        let started = TerminalState::Started { host_epoch };
+        for now in [cutoff - tick(), cutoff, cutoff + tick()] {
+            assert_eq!(absent_at(started, now), AbsentSettlement::MarkExited);
+        }
+    }
+}
+
+#[test]
+fn typed_stop_or_typed_not_found_proves_the_fence() {
+    let stopped = reply(json!({"stopped": true}));
+
+    assert!(fence_proves_stop(Ok(&stopped)));
+    assert!(fence_proves_stop(Err(&failure("not_found", None))));
+    assert!(fence_proves_stop(Err(&failure(
+        "not_found",
+        Some(DeliveryStage::Partial)
+    ))));
+}
+
+#[test]
+fn other_fence_outcomes_prove_nothing() {
+    for result in [
+        json!({"stopped": false}),
+        json!({"accepted": true}),
+        json!({}),
+    ] {
+        assert!(!fence_proves_stop(Ok(&reply(result))));
+    }
+    for (code, stage) in [
+        ("node_routing_unavailable", Some(DeliveryStage::None)),
+        ("node_reply_lost", None),
+        ("run_not_found", None),
+        ("NOT_FOUND", None),
+        ("not_found ", None),
+        ("internal", Some(DeliveryStage::Partial)),
+    ] {
+        assert!(!fence_proves_stop(Err(&failure(code, stage))));
+    }
+}
+
+#[test]
+fn present_nonterminal_run_cleans_up_with_its_supplied_dead_reason() {
+    assert_eq!(
+        select_dead_cleanup(DeadRunState::Active, Some("remote host lost run")),
+        Some("remote host lost run")
+    );
+    assert_eq!(
+        select_dead_cleanup(DeadRunState::Active, Some("")),
+        Some("")
+    );
+}
+
+#[test]
+fn dead_cleanup_needs_a_present_nonterminal_run_and_a_dead_reason() {
+    assert_eq!(select_dead_cleanup(DeadRunState::Active, None), None);
+    assert_eq!(
+        select_dead_cleanup(DeadRunState::Missing, Some("remote host lost run")),
+        None
+    );
+    assert_eq!(
+        select_dead_cleanup(DeadRunState::Terminal, Some("remote host lost run")),
+        None
     );
 }
