@@ -1,17 +1,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    path::{Path, PathBuf},
-    sync::Mutex,
+    path::Path,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use gobby_core::{
     postgres::connect_readwrite_without_grant,
-    postgres_pool::{Pool, PoolSettings},
+    postgres_pool::{Pool, PoolSettings, Transaction},
     schema::{SchemaRunner, schema_identity},
+    session_variables::SessionVariableMutation,
 };
-use gobby_sessions::hook_rows::HookMutationScope;
+use gobby_sessions::{hook_rows::HookMutationScope, mutate::update_status_in};
 use gobby_test_support::{
     database::{RunDatabase, start_migrated_run_database},
     hub_guard::{check_test_hub, database_url_for_tests},
@@ -107,13 +108,9 @@ fn background_receipt_retains_partial_proof_and_prefers_structured_identity() {
     for (data, want) in cases {
         let want = want.map(|(job, path)| BackgroundReceipt {
             job_id: job.map(str::to_owned),
-            output_path: path.map(PathBuf::from),
+            output_path: path.map(str::to_owned),
         });
-        assert_eq!(
-            background_receipt(data.as_object().unwrap()),
-            want,
-            "{data}"
-        );
+        assert_eq!(background_receipt(&data), want, "{data}");
     }
 }
 
@@ -304,6 +301,8 @@ async fn ledger_fixture() -> anyhow::Result<(RunDatabase, Pool)> {
              ('{MACHINE}', 'shell-local', '00000000-0000-0000-0000-000000000001'),
              ('{REMOTE}', 'shell-remote', '00000000-0000-0000-0000-000000000001');
          INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'shell-fixture');
+         INSERT INTO project_checkouts (machine_id, project_id, root_path)
+             VALUES ('{MACHINE}', '{PROJECT}', '/fixture/worktree');
          INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status) VALUES
              ('{OWNER}', 'shell-caller', '{MACHINE}', 'claude', '{PROJECT}', 1, 'active'),
              ('{PEER}', 'shell-peer', '{MACHINE}', 'claude', '{PROJECT}', 2, 'active'),
@@ -411,6 +410,192 @@ async fn registered_receipts_persist_and_overlap_only_on_the_bound_machine() -> 
         json!({"groups": {"21": 1021.0}, "sessions": {}})
     );
     assert_eq!(stored["pending_receipt"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_that_moves_while_registration_waits_stays_out_of_scope() -> anyhow::Result<()> {
+    let (_database, pool) = ledger_fixture().await?;
+    let other_project = Uuid::from_u128(97);
+    let root = "/fixture/worktree";
+    let peer_calls = json!({"worktree_shell_calls": {
+        "live": {"started_at": 60.0, "root": root, "overlapped": false}
+    }});
+    let mover = pool.get().await?;
+    mover
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'shell-peer-moved')",
+            &[&other_project],
+        )
+        .await?;
+    mover
+        .execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+            &[&PEER, &peer_calls],
+        )
+        .await?;
+    drop(mover);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let lock = SessionVariableMutation { session_id: PEER };
+    let move_peer = pool.transaction(Some(&lock), async move |movement| {
+        started
+            .send(())
+            .map_err(|_| anyhow::anyhow!("registration ended early"))?;
+        wait_for_advisory_waiter(movement).await?;
+        movement
+            .execute(
+                "UPDATE sessions SET project_id = $1 WHERE id = $2",
+                &[&other_project, &PEER],
+            )
+            .await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let caller = Store {
+        pool: &pool,
+        session: OWNER,
+        scope: HookMutationScope {
+            machine_id: MACHINE,
+            project_id: PROJECT,
+        },
+    };
+    let before = Digests::new();
+    let binding = Binding {
+        started_at: 60.0,
+        attributable: true,
+    };
+    let register = async {
+        ready.await?;
+        caller
+            .register(root, "caller", &before, binding, 61.0)
+            .await
+    };
+    tokio::try_join!(register, move_peer)?;
+
+    assert_eq!(variables(&pool, PEER).await?, peer_calls);
+    assert_eq!(
+        variables(&pool, OWNER).await?["worktree_shell_calls"]["caller"]["overlapped"],
+        false
+    );
+    Ok(())
+}
+
+async fn wait_for_advisory_waiter(txn: &Transaction<'_>) -> anyhow::Result<()> {
+    let blocker: i32 = txn.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = txn
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                     WHERE NOT granted AND locktype = 'advisory'
+                       AND $1 = ANY(pg_blocking_pids(pid)))",
+                    &[&blocker],
+                )
+                .await?
+                .get(0);
+            if waiting {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_status_and_receipt_share_the_variable_then_row_lock_order() -> anyhow::Result<()> {
+    let (_database, pool) = ledger_fixture().await?;
+    let store = Store {
+        pool: &pool,
+        session: OWNER,
+        scope: HookMutationScope {
+            machine_id: MACHINE,
+            project_id: PROJECT,
+        },
+    };
+    store
+        .register(
+            "/fixture/worktree",
+            "caller",
+            &Digests::new(),
+            Binding {
+                started_at: 60.0,
+                attributable: true,
+            },
+            61.0,
+        )
+        .await?;
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let lock = SessionVariableMutation { session_id: OWNER };
+    let change_status = pool.transaction(Some(&lock), async move |txn| {
+        started
+            .send(())
+            .map_err(|_| anyhow::anyhow!("receipt ended early"))?;
+        wait_for_advisory_waiter(txn).await?;
+        let updated = update_status_in(txn, OWNER, "paused", None, Arc::new(|_| {})).await?;
+        assert_eq!(
+            updated.and_then(|row| row.status).as_deref(),
+            Some("paused")
+        );
+        Ok::<_, anyhow::Error>(())
+    });
+    let defer = async {
+        ready.await?;
+        store.defer("caller", None, None).await
+    };
+    tokio::try_join!(defer, change_status)?;
+    assert_eq!(
+        variables(&pool, OWNER).await?["worktree_shell_calls"]["caller"]["pending_receipt"],
+        true
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkout_removed_after_admission_cannot_receive_a_receipt() -> anyhow::Result<()> {
+    let (_database, pool) = ledger_fixture().await?;
+    let caller = Store {
+        pool: &pool,
+        session: OWNER,
+        scope: HookMutationScope {
+            machine_id: MACHINE,
+            project_id: PROJECT,
+        },
+    };
+    let root = "/fixture/worktree";
+    assert!(caller.registered(root).await?);
+    let before = Digests::new();
+    let binding = Binding {
+        started_at: 60.0,
+        attributable: true,
+    };
+    caller
+        .register(root, "prior", &before, binding, 61.0)
+        .await?;
+    let initial = variables(&pool, OWNER).await?;
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let lock = SessionVariableMutation { session_id: OWNER };
+    let remove_checkout = pool.transaction(Some(&lock), async move |txn| {
+        started
+            .send(())
+            .map_err(|_| anyhow::anyhow!("registration ended early"))?;
+        wait_for_advisory_waiter(txn).await?;
+        txn.execute(
+            "DELETE FROM project_checkouts WHERE machine_id = $1 AND project_id = $2
+             AND root_path = $3",
+            &[&MACHINE, &PROJECT, &root],
+        )
+        .await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let register = async {
+        ready.await?;
+        caller.register(root, "stale", &before, binding, 62.0).await
+    };
+    tokio::try_join!(register, remove_checkout)?;
+
+    caller.defer("prior", None, None).await?;
+    assert_eq!(variables(&pool, OWNER).await?, initial);
     Ok(())
 }
 
@@ -577,18 +762,33 @@ fn graceful_stop_reports_only_verified_empty_calls_and_never_signals_host_or_own
         groups: BTreeMap::from([(leader.pid, leader.birth)]),
         sessions: BTreeMap::from([(leader.pid, leader.birth)]),
     };
-    let calls = BTreeMap::from([
-        ("ended".into(), tree.clone()),
-        ("same-job".into(), tree),
-        ("no-proof".into(), JobTree::default()),
-        (
-            "recycled".into(),
-            JobTree {
-                groups: BTreeMap::from([(leader.pid, leader.birth - 1.0)]),
-                sessions: BTreeMap::new(),
-            },
-        ),
-    ]);
+    let recycled = JobTree {
+        groups: BTreeMap::from([(leader.pid, leader.birth - 1.0)]),
+        sessions: BTreeMap::new(),
+    };
+    let job = json!({"output_path": "/fixture/output", "job_tree": tree});
+    let calls = store::waiting_trees(&json!({
+        "worktree_shell_calls": {
+            "ended": job,
+            "conflict": job,
+            "no-proof": {"output_path": "/fixture/output"}
+        },
+        "claimed_shell_snapshots": {
+            "ended": job,
+            "recycled": {"output_path": "/fixture/output", "job_tree": recycled},
+            "conflict": {"output_path": "/fixture/other-output", "job_tree": tree}
+        },
+        "git_operation_ownership": {
+            "operation": {"call_id": "same-job", "pending": true,
+                "output_path": "/fixture/output", "job_tree": tree},
+            "inactive": {"call_id": "inactive", "pending": false,
+                "output_path": "/fixture/output", "job_tree": tree}
+        }
+    }));
+    assert_eq!(
+        calls.keys().cloned().collect::<BTreeSet<_>>(),
+        names(&["ended", "recycled", "same-job"])
+    );
     assert_eq!(
         job_tree::stop(&jobs, Some(owner.pid), host.pid, &calls),
         names(&["ended", "same-job"])
@@ -597,6 +797,100 @@ fn graceful_stop_reports_only_verified_empty_calls_and_never_signals_host_or_own
         *jobs.signals.lock().unwrap(),
         [(leader.pid, false), (member.pid, false), (member.pid, true)]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graceful_stop_uses_proof_replaced_while_waiting_for_authorization() -> anyhow::Result<()> {
+    let (_database, pool) = ledger_fixture().await?;
+    let owner = process(11, 11, 11);
+    let leader = process(21, 21, 21);
+    let host = process(40, 40, 40);
+    let jobs = FakeJobs {
+        rows: [owner, leader, host]
+            .into_iter()
+            .map(|p| (p.pid, p))
+            .collect(),
+        ..FakeJobs::default()
+    };
+    let terminal = json!({
+        "parent_pid": owner.pid, "parent_create_time": owner.birth, "parent_name": "fixture"
+    });
+    let proof = |birth| {
+        json!({"worktree_shell_calls": {
+            "waiting": {"output_path": "/fixture/output", "job_tree": {
+                "groups": { leader.pid.to_string(): birth }, "sessions": {}
+            }}
+        }})
+    };
+    let client = pool.get().await?;
+    client
+        .execute(
+            "UPDATE sessions SET terminal_context = $2 WHERE id = $1",
+            &[&OWNER, &terminal],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+            &[&OWNER, &proof(leader.birth)],
+        )
+        .await?;
+    drop(client);
+
+    let caller = Store {
+        pool: &pool,
+        session: OWNER,
+        scope: HookMutationScope {
+            machine_id: MACHINE,
+            project_id: PROJECT,
+        },
+    };
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let lock = SessionVariableMutation { session_id: OWNER };
+    let replace_proof = pool.transaction(Some(&lock), async move |txn| {
+        started
+            .send(())
+            .map_err(|_| anyhow::anyhow!("teardown ended early"))?;
+        wait_for_advisory_waiter(txn).await?;
+        txn.execute(
+            "UPDATE session_variables SET variables = $2 WHERE session_id = $1",
+            &[&OWNER, &proof(leader.birth - 1.0)],
+        )
+        .await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let graceful_stop = async {
+        ready.await?;
+        caller.stop_waiting(&jobs, host.pid).await
+    };
+    let (empty, ()) = tokio::try_join!(graceful_stop, replace_proof)?;
+    assert!(empty.is_empty());
+    assert!(jobs.signals.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_fingerprints_hash_leaf_links_and_refuse_linked_ancestors() -> anyhow::Result<()> {
+    use std::{fs, os::unix::fs::symlink};
+
+    let checkout = tempfile::tempdir()?;
+    let foreign = tempfile::tempdir()?;
+    let root = checkout.path().canonicalize()?;
+    fs::write(foreign.path().join("secret"), b"foreign file")?;
+    symlink(foreign.path(), root.join("linked"))?;
+    assert_eq!(store::checkout_fingerprint(&root, "linked/secret"), None);
+    assert_eq!(
+        store::checkout_fingerprint(&root, "linked"),
+        Some(Some(gobby_sessions::git_blob_sha1(
+            foreign.path().as_os_str().as_encoded_bytes()
+        )))
+    );
+    assert_eq!(
+        store::checkout_fingerprint(&root, "missing/file"),
+        Some(None)
+    );
+    Ok(())
 }
 
 #[test]

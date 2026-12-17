@@ -8,8 +8,7 @@ pub mod compaction;
 pub mod observation;
 pub mod session_end;
 pub mod session_start;
-#[cfg(test)]
-mod shell_receipts;
+pub mod shell_receipts;
 pub mod stop;
 pub mod tool;
 pub mod worktree;
