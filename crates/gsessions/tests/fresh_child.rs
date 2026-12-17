@@ -1,5 +1,6 @@
 use anyhow::{Result, anyhow};
 use gobby_core::domain_error::DomainErrorClass;
+use gobby_core::hub_identity::system_session_id;
 use gobby_sessions::fresh_child::{FreshChild, create_fresh_child_in};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -54,6 +55,31 @@ async fn stored(pool: &gobby_core::postgres_pool::Pool, id: Uuid) -> Result<Valu
         )
         .await?;
     Ok(serde_json::from_str(&row.get::<_, String>(0))?)
+}
+
+/// Ages the machine's heartbeat past the touch interval and returns it, so a later
+/// write to it shows.
+async fn age_heartbeat(pool: &gobby_core::postgres_pool::Pool) -> Result<String> {
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE machines SET last_seen = now() - INTERVAL '1 day' WHERE id = $1",
+            &[&MACHINE],
+        )
+        .await?;
+    heartbeat(pool).await
+}
+
+async fn heartbeat(pool: &gobby_core::postgres_pool::Pool) -> Result<String> {
+    Ok(pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT last_seen::text FROM machines WHERE id = $1",
+            &[&MACHINE],
+        )
+        .await?
+        .get(0))
 }
 
 async fn all_sessions(pool: &gobby_core::postgres_pool::Pool) -> Result<Vec<String>> {
@@ -153,37 +179,51 @@ fn fresh_child_refuses_a_taken_id_or_external_identity_without_writing() -> Resu
                 &[&OTHER_PROJECT],
             )
             .await?;
+        let aged = age_heartbeat(&pool).await?;
         let before = all_sessions(&pool).await?;
+        let elsewhere = FreshChild {
+            external_id: Some("fixture-session"),
+            project_id: OTHER_PROJECT,
+            ..child(CHILD, SESSION)
+        };
+        // One create per transaction: each takes the session registration lock.
+        for (attempt, what) in [
+            (child(SESSION, SESSION), "a taken id"),
+            (elsewhere, "a taken external identity"),
+            (
+                child(SESSION, system_session_id(MACHINE)),
+                "a taken id under an absent system parent",
+            ),
+        ] {
+            pool.transaction(None, async |tx| -> Result<_> {
+                let refused = create_fresh_child_in(tx, &attempt)
+                    .await
+                    .err()
+                    .ok_or_else(|| anyhow!("{what} was accepted"))?;
+                assert_eq!(refused.class(), DomainErrorClass::Conflict, "{what}");
+                // The refusal left the caller's transaction usable.
+                tx.query_one("SELECT 1", &[]).await?;
+                Ok(())
+            })
+            .await?;
+        }
+        // Nothing was written: the system parent is still absent and the heartbeat
+        // is untouched.
+        assert_eq!(all_sessions(&pool).await?, before);
+        assert_eq!(heartbeat(&pool).await?, aged);
         let created = pool
             .transaction(None, async |tx| -> Result<_> {
-                let taken_id = create_fresh_child_in(tx, &child(SESSION, SESSION))
-                    .await
-                    .err()
-                    .ok_or_else(|| anyhow!("a taken id was accepted"))?;
-                assert_eq!(taken_id.class(), DomainErrorClass::Conflict);
-                let elsewhere = FreshChild {
-                    external_id: Some("fixture-session"),
-                    project_id: OTHER_PROJECT,
-                    ..child(CHILD, SESSION)
-                };
-                let taken_identity = create_fresh_child_in(tx, &elsewhere)
-                    .await
-                    .err()
-                    .ok_or_else(|| anyhow!("a taken external identity was accepted"))?;
-                assert_eq!(taken_identity.class(), DomainErrorClass::Conflict);
-                // The refusals left the caller's transaction usable.
                 Ok(create_fresh_child_in(tx, &child(CHILD, SESSION))
                     .await?
                     .into_row())
             })
             .await?;
         assert_eq!(created.seq_num, Some(10));
-        let after: Vec<String> = all_sessions(&pool)
-            .await?
-            .into_iter()
-            .filter(|row| !row.contains(&CHILD.to_string()))
-            .collect();
-        assert_eq!(after, before);
+        assert_ne!(
+            heartbeat(&pool).await?,
+            aged,
+            "a created child touches the machine"
+        );
         Ok(())
     })
 }
@@ -191,6 +231,7 @@ fn fresh_child_refuses_a_taken_id_or_external_identity_without_writing() -> Resu
 #[test]
 fn fresh_child_refuses_an_unknown_machine_or_parent_without_writing() -> Result<()> {
     with_session("active", async |pool| {
+        let aged = age_heartbeat(&pool).await?;
         let before = all_sessions(&pool).await?;
         pool.transaction(None, async |tx| -> Result<_> {
             let machine = FreshChild {
@@ -212,6 +253,45 @@ fn fresh_child_refuses_an_unknown_machine_or_parent_without_writing() -> Result<
         })
         .await?;
         assert_eq!(all_sessions(&pool).await?, before);
+        assert_eq!(heartbeat(&pool).await?, aged);
+        Ok(())
+    })
+}
+
+#[test]
+fn fresh_child_restores_an_absent_system_parent() -> Result<()> {
+    with_session("active", async |pool| {
+        let system = system_session_id(MACHINE);
+        let aged = age_heartbeat(&pool).await?;
+        let created = pool
+            .transaction(None, async |tx| -> Result<_> {
+                Ok(create_fresh_child_in(tx, &child(CHILD, system))
+                    .await?
+                    .into_row())
+            })
+            .await?;
+        assert_eq!(created.agent_depth, Some(1));
+        let restored = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT source, agent_depth, machine_id, parent_session_id IS NULL
+                 FROM sessions WHERE id = $1",
+                &[&system],
+            )
+            .await?;
+        assert_eq!(restored.get::<_, String>(0), "system");
+        assert_eq!(restored.get::<_, Option<i32>>(1), Some(0));
+        assert_eq!(restored.get::<_, Uuid>(2), MACHINE);
+        assert!(
+            restored.get::<_, bool>(3),
+            "the system session has no parent"
+        );
+        assert_ne!(
+            heartbeat(&pool).await?,
+            aged,
+            "a created child touches the machine"
+        );
         Ok(())
     })
 }
@@ -220,17 +300,18 @@ fn fresh_child_refuses_an_unknown_machine_or_parent_without_writing() -> Result<
 fn seed_variables_merge_into_the_fresh_child_only() -> Result<()> {
     with_session("active", async |pool| {
         let parent_before = stored_variables(&pool, SESSION).await?;
-        pool.transaction(None, async |tx| -> Result<_> {
-            let created = create_fresh_child_in(tx, &child(CHILD, SESSION)).await?;
-            let mut seed = Map::new();
-            seed.insert("_agent_type".into(), json!("synthetic"));
-            seed.insert("count".into(), json!(1));
-            created.seed_variables(&seed).await?;
-            let empty = create_fresh_child_in(tx, &child(GRANDCHILD, SESSION)).await?;
-            empty.seed_variables(&Map::new()).await?;
-            Ok(())
-        })
-        .await?;
+        let mut seed = Map::new();
+        seed.insert("_agent_type".into(), json!("synthetic"));
+        seed.insert("count".into(), json!(1));
+        // One create per transaction: each takes the session registration lock.
+        for (id, variables) in [(CHILD, seed), (GRANDCHILD, Map::new())] {
+            pool.transaction(None, async |tx| -> Result<_> {
+                let created = create_fresh_child_in(tx, &child(id, SESSION)).await?;
+                created.seed_variables(&variables).await?;
+                Ok(())
+            })
+            .await?;
+        }
         assert_eq!(
             stored_variables(&pool, CHILD).await?,
             Some(json!({"_agent_type": "synthetic", "count": 1})),
