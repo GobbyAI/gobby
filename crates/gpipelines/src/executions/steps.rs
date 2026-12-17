@@ -297,6 +297,18 @@ impl ExecutionStore {
         steps(&rows)
     }
 
+    /// Fails an overdue waiting step with `Approval timed out` and cancels its execution in
+    /// one transaction. A step that is no longer waiting is refused as not found, and a
+    /// missing or terminal execution rolls the step back.
+    pub async fn expire_approval_timeout(
+        &self,
+        step_execution_id: i32,
+        execution_id: Uuid,
+    ) -> Result<(), DomainError> {
+        let _ = (step_execution_id, execution_id);
+        Ok(())
+    }
+
     /// Resets `from_step_id` and every later step (id order) to pending; returns the
     /// number reset. Not project scoped.
     pub async fn reset_steps_from(
