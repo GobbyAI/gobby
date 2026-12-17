@@ -2998,6 +2998,7 @@ dependencies = [
  "gobby-ingress",
  "gobby-memory",
  "gobby-obs",
+ "gobby-pipelines",
  "gobby-projects",
  "gobby-runtime",
  "gobby-sessions",

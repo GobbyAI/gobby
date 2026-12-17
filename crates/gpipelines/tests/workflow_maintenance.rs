@@ -81,7 +81,7 @@ fn prunes_only_expired_compact_instances_beyond_the_cutoff() {
     let cutoff = Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
     let prune = || {
         runtime
-            .block_on(prune_stale_compact_workflow_instances(&pool, cutoff))
+            .block_on(prune_stale_compact_workflow_instances(&pool, Some(cutoff)))
             .unwrap()
     };
     assert_eq!(prune(), 2);
@@ -120,4 +120,31 @@ fn prunes_only_expired_compact_instances_beyond_the_cutoff() {
         (side_rows.get::<_, i64>(0), side_rows.get::<_, i64>(1)),
         (8, 7)
     );
+
+    db.batch_execute(
+        "UPDATE sessions
+         SET updated_at = NOW() - CASE external_id
+             WHEN 'boundary' THEN INTERVAL '25 hours' ELSE INTERVAL '23 hours' END
+         WHERE project_id = 'ffe00000-0000-4000-8000-000000000003'
+           AND external_id IN ('boundary', 'fresh')",
+    )
+    .unwrap();
+    assert_eq!(
+        runtime
+            .block_on(prune_stale_compact_workflow_instances(&pool, None))
+            .unwrap(),
+        1
+    );
+    let fresh_survives: bool = db
+        .query_one(
+            "SELECT EXISTS (
+                 SELECT 1 FROM agent_step_instances wi JOIN sessions s ON s.id = wi.session_id
+                 WHERE s.project_id = 'ffe00000-0000-4000-8000-000000000003'
+                   AND s.external_id = 'fresh'
+             )",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(fresh_survives);
 }
