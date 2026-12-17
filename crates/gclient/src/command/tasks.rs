@@ -18,6 +18,9 @@ mod listing;
 #[path = "tasks_blocked.rs"]
 mod blocked;
 
+#[path = "tasks_stats.rs"]
+mod stats;
+
 #[cfg(test)]
 #[path = "../../tests/tasks_ready_verb.rs"]
 mod ready_tests;
@@ -70,6 +73,9 @@ async fn run_in_terminal(
         }
         if verb == "blocked" {
             return blocked::run(rest, cwd, client).await;
+        }
+        if verb == "stats" {
+            return stats::run(rest, cwd, client).await;
         }
     }
     let reference = match arguments {
