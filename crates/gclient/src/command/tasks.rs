@@ -19,6 +19,10 @@ mod listing;
 #[path = "../../tests/tasks_ready_verb.rs"]
 mod ready_tests;
 
+#[cfg(test)]
+#[path = "../../tests/tasks_blocked_verb.rs"]
+mod blocked_tests;
+
 /// Run the dormant tasks group using arguments after `tasks`.
 pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
     run_in_terminal(arguments, cwd, client, None).await
