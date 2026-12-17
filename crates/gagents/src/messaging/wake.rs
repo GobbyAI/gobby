@@ -1,7 +1,11 @@
 //! Native live-wake decision. The terminal host binds this at activation.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
 use gobby_core::domain_error::DomainError;
 use gobby_core::route_family::BoxFut;
+use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::host::{
@@ -277,10 +281,10 @@ async fn wake_terminal(
     Ok(settle_wake(host, request.session, WakeMethod::Terminal, result).await)
 }
 
-/// Shared dispatcher for live wake callers in one daemon.
+/// Shared dispatcher that serializes live wakes for each session in one daemon.
 #[derive(Default)]
 pub struct LiveWakeDispatcher {
-    _placeholder: (),
+    sessions: Mutex<HashMap<Uuid, Weak<AsyncMutex<()>>>>,
 }
 
 impl LiveWakeDispatcher {
@@ -290,6 +294,19 @@ impl LiveWakeDispatcher {
         web_chat: &dyn WebChatWake,
         request: WakeRequest<'_>,
     ) -> Result<LiveWake, DomainError> {
+        let lock = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            sessions.retain(|_, lock| lock.strong_count() > 0);
+            sessions
+                .get(&request.session)
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let lock = Arc::new(AsyncMutex::new(()));
+                    sessions.insert(request.session, Arc::downgrade(&lock));
+                    lock
+                })
+        };
+        let _session = lock.lock_owned().await;
         dispatch_live_wake(host, web_chat, request).await
     }
 }
