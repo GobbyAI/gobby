@@ -99,6 +99,7 @@ pub fn resolve_gcode(_bin_dir: Option<&Path>, _path_env: Option<&str>) -> Option
     todo!()
 }
 
-#[cfg(test)]
+// The witnesses run shell-script stand-ins for gcode and set Unix file modes.
+#[cfg(all(test, unix))]
 #[path = "setup/tests.rs"]
 mod tests;
