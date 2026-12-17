@@ -192,9 +192,22 @@ impl StartupRegistration for HookStartupRegistration<'_> {
 }
 
 impl StartupMarkWriter for HookStartupRegistration<'_> {
-    fn record_mark<'a>(&'a self, _key: StartupKey<'a>) -> BoxFut<'a, Result<(), DispatchError>> {
-        // RED stub (order 4112): the write arrives with GREEN 4113.
-        Box::pin(async { Ok(()) })
+    fn record_mark<'a>(&'a self, key: StartupKey<'a>) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async move {
+            // The first write wins: a repeat keeps its creation time and any pin.
+            self.pool
+                .get()
+                .await
+                .map_err(unavailable)?
+                .execute(
+                    "INSERT INTO session_startup_marks (machine_id, source, external_id)
+                     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                    &[&key.machine_id, &key.source.as_str(), &key.external_id],
+                )
+                .await
+                .map_err(unavailable)?;
+            Ok(())
+        })
     }
 }
 

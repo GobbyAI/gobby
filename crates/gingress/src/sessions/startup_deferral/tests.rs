@@ -155,6 +155,10 @@ fn no_mark_without_a_local_cli_startup_and_its_ids() {
     record(&marks, &start(), EpochScope::Local, "", None);
     let node = EpochScope::Remote(Uuid::parse_str(OTHER).unwrap());
     record(&marks, &start(), node, HUB, None);
+    // Another hook kind, with the start's default source and ids, is no startup.
+    let activity = event(HookEventType::BeforeAgent, SessionSource::Claude);
+    assert!(!is_cli_startup(&activity, None));
+    record(&marks, &activity, EpochScope::Local, HUB, None);
     assert!(marks.written().is_empty());
     // The one admissible call in this row writes: the refusals above are not a dead writer.
     record(&marks, &start(), EpochScope::Local, HUB, Some("new"));
