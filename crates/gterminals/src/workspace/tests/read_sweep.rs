@@ -41,6 +41,7 @@ impl WorkspaceReadPorts for ReadPorts {
     fn read(
         &self,
         selection: WorkspaceReadSelection,
+        _confined: bool,
     ) -> BoxFut<'_, Result<WorkspaceReadSnapshot, WorkspaceOpError>> {
         Box::pin(async move {
             assert_eq!(selection.workspace.as_deref(), Some(HOME));
@@ -57,7 +58,12 @@ impl WorkspaceReadPorts for ReadPorts {
         })
     }
 
-    fn subscribe(&self, _: WsConnectionId, _: WorkspaceSubscription) -> Result<(), PublishRefused> {
+    fn subscribe(
+        &self,
+        _: WsConnectionId,
+        _: &dyn WsSender,
+        _: WorkspaceSubscription,
+    ) -> Result<(), PublishRefused> {
         panic!("snapshot must not subscribe");
     }
 }

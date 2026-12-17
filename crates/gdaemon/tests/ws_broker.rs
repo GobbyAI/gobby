@@ -372,28 +372,16 @@ async fn workspace_scope_selects_matching_project_and_proven_global_events() {
 async fn workspace_scope_rejects_retired_handles_and_unscoped_confined_registration() {
     let broker = BroadcastBroker::default();
     let stale = connect_scoped(&broker, 1, EntryMode::Browser, false, true);
+    let stale_sender = broker.sender(&stale.registration);
     broker.disconnect(&stale.registration);
     let mut browser = connect_scoped(&broker, 1, EntryMode::Browser, false, true);
-    let verified = WorkspaceSubscription {
-        workspace_id: "workspace-a".into(),
-        project_id: Some("project-a".into()),
-    };
+    let sender = broker.sender(&browser.registration);
     assert!(
-        broker
-            .subscribe_workspace(&stale.registration, verified.clone())
+        stale_sender
+            .subscribe_workspace("workspace-a", Some("project-a"))
             .is_err()
     );
-    assert!(
-        broker
-            .subscribe_workspace(
-                &browser.registration,
-                WorkspaceSubscription {
-                    project_id: None,
-                    ..verified.clone()
-                }
-            )
-            .is_err()
-    );
+    assert!(sender.subscribe_workspace("workspace-a", None).is_err());
 
     broker.publish_workspace(
         "workspace-a",
@@ -401,8 +389,8 @@ async fn workspace_scope_rejects_retired_handles_and_unscoped_confined_registrat
         &batch(&["global"]),
     );
     assert!(browser.drain().await.is_empty());
-    broker
-        .subscribe_workspace(&browser.registration, verified)
+    sender
+        .subscribe_workspace("workspace-a", Some("project-a"))
         .expect("register the fresh confined handle");
     broker.publish_workspace(
         "workspace-a",

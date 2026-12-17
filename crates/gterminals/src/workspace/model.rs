@@ -163,10 +163,6 @@ pub(super) struct Node {
     pub(super) hostname: Option<String>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
-)]
 impl Target {
     pub(crate) fn require_local(self, local_machine: Uuid) -> Result<Self, Error> {
         if self.node.id != local_machine {
