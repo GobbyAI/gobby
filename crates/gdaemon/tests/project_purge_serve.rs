@@ -3,11 +3,12 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_test_support::full_daemon::{FullDaemon, SeedContext, test_hub_url_or_skip};
-use gobby_test_support::http_sender::post_json;
-use serde_json::json;
+use gobby_test_support::http_sender::{agent, post_json};
+use serde_json::{Value, json};
 
 use super::full_daemon::python_seed;
 
@@ -73,6 +74,30 @@ fn seed_purge(context: &SeedContext<'_>) -> Result<String, String> {
     Ok(operator_key)
 }
 
+/// Readiness can pass while the worker's public admission is still pending, and a relayed
+/// request then answers 503. Wait until health reports admission open, as the gw2 stdio
+/// fixture does, so every purge meets a running backend.
+fn wait_for_open_admission(front_door: &str) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let open = agent()
+            .get(&format!("{front_door}/api/health"))
+            .call()
+            .ok()
+            .and_then(|response| response.into_string().ok())
+            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+            .is_some_and(|body| body["gdaemon"]["admission"]["state"] == "open");
+        if open {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the worker's admission did not open"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 #[test]
 fn admitted_purge_uses_production_adapter() {
     test_hub_url_or_skip(&|name| std::env::var(name).ok()).expect("isolated test hub required");
@@ -93,6 +118,7 @@ fn admitted_purge_uses_production_adapter() {
         .expect("the seed records the run database");
     let mut database =
         connect_readwrite_without_grant(database_url).expect("connect to isolated run database");
+    wait_for_open_admission(&daemon.front_door());
     let purge = |id, bearer| {
         post_json(
             &format!("{}/api/projects/{id}/purge", daemon.front_door()),
