@@ -4,7 +4,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction};
 use uuid::Uuid;
 
-use super::WriteError;
+use super::{WriteError, column};
 
 /// Delete every dispatch mutex lease held by `run_id` and return how many were deleted.
 ///
@@ -67,13 +67,56 @@ pub struct DispatchLeaseHeld;
 /// Take `lease` in the caller's transaction, as Python's `acquire_mutex` does
 /// (`storage/tasks/_dispatch_mutex.py:79-124`) with the run given up front.
 ///
-/// `Ok(Err(DispatchLeaseHeld))` writes nothing; the caller decides whether to roll back.
+/// An active lease (`lease_until` at or after `now`) refuses another holder, and refuses the
+/// same holder when it is bound to another run. Otherwise the lease is written, or rewritten
+/// for a renewal or an expired lease, bound to `lease.run_id`. `Ok(Err(DispatchLeaseHeld))`
+/// writes nothing; the caller decides whether to roll back.
 pub async fn acquire_dispatch_lease_in(
-    _tx: &Transaction<'_>,
-    _lease: &DispatchLease<'_>,
+    tx: &Transaction<'_>,
+    lease: &DispatchLease<'_>,
 ) -> Result<Result<(), DispatchLeaseHeld>, WriteError> {
-    // RED 3983: the acquire is not written yet.
-    Err(WriteError::Invalid(
-        "acquire_dispatch_lease_in is not implemented".to_owned(),
-    ))
+    // Taken before the lease is read, so the read and the write below see no other acquire.
+    tx.acquire_lock(&DispatchMutexRow {
+        task_id: lease.task_id,
+    })
+    .await?;
+    let existing = tx
+        .query_opt(
+            "SELECT lease_until, lease_holder, run_id FROM task_dispatch_mutex
+             WHERE task_id = $1",
+            &[&lease.task_id],
+        )
+        .await?;
+    if let Some(row) = existing {
+        let until: Option<DateTime<Utc>> = column(&row, 0)?;
+        let holder: Option<String> = column(&row, 1)?;
+        let run: Option<Uuid> = column(&row, 2)?;
+        if until.is_some_and(|until| until >= lease.now)
+            && (holder.as_deref() != Some(lease.holder)
+                || run.is_some_and(|run| run != lease.run_id))
+        {
+            return Ok(Err(DispatchLeaseHeld));
+        }
+    }
+    tx.execute(
+        "INSERT INTO task_dispatch_mutex
+            (task_id, lease_until, lease_holder, run_id, action_kind, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (task_id) DO UPDATE SET
+            lease_until = excluded.lease_until,
+            lease_holder = excluded.lease_holder,
+            run_id = excluded.run_id,
+            action_kind = excluded.action_kind,
+            updated_at = excluded.updated_at",
+        &[
+            &lease.task_id,
+            &(lease.now + lease.ttl),
+            &lease.holder,
+            &lease.run_id,
+            &lease.action_kind,
+            &lease.now,
+        ],
+    )
+    .await?;
+    Ok(Ok(()))
 }
