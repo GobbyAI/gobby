@@ -3,6 +3,7 @@
 use crate::commands::indexed_paths;
 use crate::config::anchored;
 use crate::models::{GraphPathStep, GraphResult};
+use crate::search::fts::ResolvedGraphSymbol;
 
 /// Keeps the rows whose file `reachable` keeps. Each distinct file is offered once, so the dropped
 /// note counts files, not rows.
@@ -19,6 +20,17 @@ pub(super) fn held_rows(rows: Vec<GraphResult>) -> Vec<GraphResult> {
         Some(anchor) => retain_reachable_rows(rows, |paths| anchored::reachable(anchor, paths)),
         None => rows,
     }
+}
+
+/// Under a held checkout, keeps a resolved symbol only while its declaring file is still reached,
+/// so a read never prints the ID or name of one that is not. A symbol with no file is kept.
+pub(super) fn held_symbol(symbol: Option<ResolvedGraphSymbol>) -> Option<ResolvedGraphSymbol> {
+    symbol.filter(
+        |symbol| match (anchored::current(), symbol.file_path.as_ref()) {
+            (Some(anchor), Some(file)) => !anchored::reachable(anchor, [file.clone()]).is_empty(),
+            _ => true,
+        },
+    )
 }
 
 /// Under a held checkout, keeps the rows a file's imports read returns only while the checkout

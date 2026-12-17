@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use super::reachable_rows::{held_import_rows, held_path, held_rows, held_suggestions};
+use super::reachable_rows::{
+    held_import_rows, held_path, held_rows, held_suggestions, held_symbol,
+};
 use crate::commands::token_budget;
 use crate::config::Context;
 use crate::db;
@@ -281,6 +283,7 @@ fn resolve_symbol_candidates(
         }
     };
     resolve_symbol_with_connection(&mut conn, &ctx.project_id, input)
+        .map(|(symbol, suggestions)| (held_symbol(symbol), suggestions))
 }
 
 fn print_symbol_resolution_failure(input: &str, suggestions: &[String]) {
