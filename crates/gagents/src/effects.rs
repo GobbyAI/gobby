@@ -390,4 +390,14 @@ pub trait MachineEffects: Send + Sync {
         &self,
         request: LocalWorkspaceRemove,
     ) -> BoxFut<'_, LocalRemoveOutcome>;
+
+    /// Resolves configuration before the caller reserves a retained worktree.
+    /// The prepared removal must not acquire a database connection.
+    fn prepare_retained_worktree_removal(&self) -> BoxFut<'_, Option<PreparedLocalRemoval>> {
+        Box::pin(async { None })
+    }
 }
+
+/// A local removal whose configuration has already been resolved.
+pub type PreparedLocalRemoval =
+    Box<dyn FnOnce(LocalWorkspaceRemove) -> BoxFut<'static, LocalRemoveOutcome> + Send>;

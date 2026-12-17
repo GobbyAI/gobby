@@ -325,7 +325,7 @@ pub async fn replace_declared_files(
     .await
 }
 
-async fn replace_declared_in(
+pub(crate) async fn replace_declared_in(
     tx: &Transaction<'_>,
     task_id: &str,
     files: &[String],

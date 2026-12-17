@@ -4,6 +4,7 @@ pub mod acp_lifecycle;
 mod admission;
 mod attachment_view;
 mod cleanup;
+pub mod cli_attachments;
 pub mod family;
 mod query;
 pub mod resume_read;
@@ -14,8 +15,10 @@ pub mod sweep;
 pub mod wire;
 pub mod ws_config;
 pub mod ws_decisions;
+pub mod ws_handoff;
 pub mod ws_heartbeat;
 pub mod ws_observe;
+pub mod ws_reconnect;
 pub mod ws_turn;
 
 pub use admission::NodeHistoryDelete;

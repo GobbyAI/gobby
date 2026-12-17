@@ -102,7 +102,7 @@ pub(super) async fn execute(request: AudioRequest<'_>) -> Result<AudioOutput, Up
 }
 
 fn endpoint(base: &str, path: &str) -> Result<Url, UpstreamError> {
-    let mut url = Url::parse(base).map_err(|_| UpstreamError)?;
+    let mut url = Url::parse(base.trim_end_matches('/')).map_err(|_| UpstreamError)?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host().is_none()
         || !url.username().is_empty()

@@ -2733,6 +2733,7 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "form_urlencoded",
  "gobby-core",
@@ -2745,13 +2746,14 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",
+ "unicode-normalization",
  "uuid",
  "yaml_serde",
 ]
 
 [[package]]
 name = "gobby-client"
-version = "0.1.160"
+version = "0.1.162"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2782,7 +2784,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.137"
+version = "1.9.139"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2869,6 +2871,7 @@ dependencies = [
  "form_urlencoded",
  "gobby-core",
  "gobby-test-support",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -2955,7 +2958,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.189"
+version = "0.4.191"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3030,7 +3033,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.100"
+version = "0.9.102"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3074,7 +3077,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.64"
+version = "0.1.66"
 dependencies = [
  "anyhow",
  "clap",
@@ -3131,6 +3134,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-pipelines"
+version = "0.5.0"
+dependencies = [
+ "chrono",
+ "gobby-core",
+ "gobby-runtime",
+ "gobby-templates",
+ "gobby-test-support",
+ "gobby-workflows",
+ "postgres",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+]
+
+[[package]]
+name = "gobby-plans"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "gobby-core",
+ "gobby-test-support",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+]
+
+[[package]]
 name = "gobby-port"
 version = "0.1.0"
 dependencies = [
@@ -3160,6 +3196,7 @@ dependencies = [
  "hyper-util",
  "log",
  "md-5",
+ "percent-encoding",
  "rustix",
  "serde_json",
  "shlex",
@@ -3348,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-terminal"
-version = "0.1.46"
+version = "0.1.48"
 dependencies = [
  "base64 0.22.1",
  "bincode",

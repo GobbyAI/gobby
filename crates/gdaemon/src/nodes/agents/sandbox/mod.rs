@@ -12,6 +12,8 @@ mod operator_account;
 mod paths;
 mod prewarm;
 mod ps_shim;
+pub mod reaper;
+pub mod runner_reap;
 pub mod runtime;
 mod settings;
 mod tables;

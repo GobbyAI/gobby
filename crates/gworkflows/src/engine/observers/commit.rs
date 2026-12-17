@@ -55,7 +55,7 @@ fn mark_committed(scratch: &mut Scratch<'_>) {
 
 /// Python's `AttributeError` from `.get` on a truthy non-dict `tool_input` or `arguments`
 /// (observer_commits.py:67-68).
-struct LinkInputError;
+pub(in crate::engine) struct LinkInputError;
 
 /// `x.get(key, {}) or {}` read as a mapping; a truthy non-mapping raises in Python.
 fn mapping_or_empty<'a>(
@@ -70,7 +70,7 @@ fn mapping_or_empty<'a>(
 }
 
 /// `commit_link_succeeded` (observer_commits.py:49-79).
-fn commit_link_succeeded(event: &HookEvent) -> Result<bool, LinkInputError> {
+pub(in crate::engine) fn commit_link_succeeded(event: &HookEvent) -> Result<bool, LinkInputError> {
     let data = &event.data;
     if data.is_empty() || data.get("mcp_server").and_then(Value::as_str) != Some("gobby-tasks") {
         return Ok(false);
@@ -227,9 +227,16 @@ fn detect_bash_commit(
         GitOperation::Commit => committed,
         GitOperation::MergeAbort | GitOperation::Add(_) => false,
     };
-    if may_have_authored_merge
-        && let Some(head) = read_merge_head(&Path::new(cwd).join(call.target.unwrap_or(".")))
-    {
+    if !may_have_authored_merge {
+        return;
+    }
+    // `Path(cwd) / (target or ".")` (observer_commits.py:125, :142): pathlib drops the `.`, so a
+    // command without `-C` reads the event's cwd as spelled.
+    let repo = match call.target {
+        Some(target) => Path::new(cwd).join(target),
+        None => Path::new(cwd).to_path_buf(),
+    };
+    if let Some(head) = read_merge_head(&repo) {
         record_authored_merge(scratch, &head);
     }
 }

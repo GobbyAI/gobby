@@ -1,7 +1,7 @@
 //! The gateway surface: whether the front door mounts the native `/mcp` claim rows.
 //!
-//! The compiled default, [`GatewayMount::Proxy`], registers nothing, so every `/mcp` and
-//! cancel request takes the unchanged fallback. [`GatewayMount::Native`] registers exact
+//! The explicit [`GatewayMount::Proxy`] registers nothing, so every `/mcp` and cancel
+//! request takes the fallback. The compiled default, [`GatewayMount::Native`], registers exact
 //! rows for `GET`, `POST` and `DELETE /mcp` and for `POST /api/mcp/tools/cancel`, all after
 //! the refusal gate and authentication, on the backend door only. OPTIONS and every other
 //! method on `/mcp` are left to the fallback.
@@ -100,10 +100,10 @@ static GATEWAY_CLAIMS: &[RouteClaim] = &[
 /// Which `/mcp` mount a front door is built with.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GatewayMount {
-    /// The compiled default: no gateway claim row is registered.
-    #[default]
+    /// No gateway claim row is registered.
     Proxy,
-    /// The native gateway's claim rows are registered.
+    /// The compiled default registers the native gateway's claim rows.
+    #[default]
     Native,
 }
 

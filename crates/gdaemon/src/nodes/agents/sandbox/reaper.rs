@@ -1,0 +1,463 @@
+//! Ports `sandbox_reaper.py`'s per-run reap: retain a run's monitor backlog, newest
+//! violation log and its settings under `logs/sandbox-violations`, then remove the run's
+//! roots under `run/sandbox` and `runtime/managed-executions` without following links.
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, DirBuilder, Metadata, OpenOptions},
+    io::{self, ErrorKind},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::io::AsRawFd,
+    path::{Path, PathBuf},
+};
+
+use gobby_agents::{release::SandboxRetention, retained_violation_count};
+use gobby_core::route_family::BoxFut;
+
+use super::monitor::{LOCK_NAME, current_uid, socket_directory, validate_run_key, violations_dir};
+use super::paths::managed_execution_root;
+use super::runner_reap::{RunnerWaits, reap_runner_tree};
+use super::runtime::{SRT_SETTINGS_RELATIVE_PATH, SRT_VIOLATIONS_RELATIVE_PATH};
+use crate::hook_session_end::{
+    ReapedSessionEndSandbox, SessionEndSandboxReaping, SessionEndSandboxRequest,
+};
+
+/// `SandboxReapResult`: what one reap removed, skipped and retained.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SandboxReap {
+    pub removed_roots: usize,
+    pub removed_bytes: u64,
+    pub skipped_roots: usize,
+    pub first_skipped_path: Option<PathBuf>,
+    pub retained_violation_log: Option<PathBuf>,
+    pub retained_settings: Option<PathBuf>,
+}
+
+/// The daemon's sandbox reaper for one Gobby home.
+#[derive(Debug, Clone)]
+pub struct SandboxReaper {
+    gobby_home: PathBuf,
+    socket_directory: PathBuf,
+}
+
+impl SandboxReaper {
+    /// `env` is the daemon environment, read for the SRT socket directory override as the
+    /// monitor reads it.
+    pub fn new(gobby_home: PathBuf, env: &BTreeMap<String, String>) -> Self {
+        let socket_directory = socket_directory(&gobby_home, env);
+        Self {
+            gobby_home,
+            socket_directory,
+        }
+    }
+
+    /// `_reap_run_roots`: reaps both roots of `run_id`. A run id that is empty, `.`, `..`
+    /// or not a single path component is refused as `InvalidInput`.
+    pub fn reap_roots(&self, run_id: &str) -> io::Result<SandboxReap> {
+        let single = Path::new(run_id).file_name().and_then(|name| name.to_str()) == Some(run_id);
+        if !single || run_id == "." || run_id == ".." {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid sandbox run id",
+            ));
+        }
+        // A backlog that cannot be retained stays for broker recovery, as in Python.
+        let _ = self.retain_monitor_backlog(run_id);
+        let roots = [
+            self.gobby_home.join("run").join("sandbox").join(run_id),
+            managed_execution_root(&self.gobby_home).join(run_id),
+        ];
+        Ok(self.reap_run_roots(run_id, &roots))
+    }
+
+    fn retention_root(&self) -> PathBuf {
+        violations_dir(&self.gobby_home)
+    }
+
+    /// `_reap_roots` after the backlog step.
+    fn reap_run_roots(&self, run_id: &str, roots: &[PathBuf]) -> SandboxReap {
+        let mut reap = SandboxReap::default();
+        let mut to_remove: Vec<&PathBuf> = Vec::new();
+        let mut logs: Vec<(PathBuf, Metadata, &PathBuf)> = Vec::new();
+        for root in roots {
+            let artifact = lstat(root).and_then(|found| match found {
+                None => Ok(None),
+                Some(_) => run_artifact(root, SRT_VIOLATIONS_RELATIVE_PATH).map(Some),
+            });
+            match artifact {
+                Ok(None) => {}
+                Ok(Some(log)) => {
+                    to_remove.push(root);
+                    if let Some((source, info)) = log {
+                        logs.push((source, info, root));
+                    }
+                }
+                Err(_) => skip(&mut reap, root),
+            }
+        }
+
+        let mut failed_root = None;
+        // Python's `max` keeps the first of equal candidates; `max_by_key` keeps the last.
+        let newest = logs
+            .into_iter()
+            .rev()
+            .max_by_key(|(_, info, _)| (info.mtime(), info.mtime_nsec()));
+        if let Some((source, _, source_root)) = newest {
+            // Retention is all or nothing per run: a partial copy would advertise
+            // diagnostics the record cannot pair, so a failure keeps the root.
+            match self.retain_log_and_settings(run_id, &source, source_root) {
+                Ok((log, settings)) => {
+                    reap.retained_violation_log = Some(log);
+                    reap.retained_settings = settings;
+                }
+                Err(_) => {
+                    failed_root = Some(source_root);
+                    reap.skipped_roots = 1;
+                    reap.first_skipped_path
+                        .get_or_insert_with(|| source_root.clone());
+                }
+            }
+        }
+
+        for root in to_remove {
+            if Some(root) == failed_root {
+                continue;
+            }
+            match remove_sized(root) {
+                Ok(Some(bytes)) => {
+                    reap.removed_roots += 1;
+                    reap.removed_bytes += bytes;
+                }
+                Ok(None) | Err(_) => {
+                    if !matches!(lstat(root), Ok(None)) {
+                        skip(&mut reap, root);
+                    }
+                }
+            }
+        }
+        reap
+    }
+
+    fn retain_log_and_settings(
+        &self,
+        run_id: &str,
+        source: &Path,
+        source_root: &Path,
+    ) -> io::Result<(PathBuf, Option<PathBuf>)> {
+        let settings = run_artifact(source_root, SRT_SETTINGS_RELATIVE_PATH)?;
+        let log = self.retain_artifact(source, run_id, &format!("{run_id}.jsonl"))?;
+        let settings = match settings {
+            Some((settings, _)) => {
+                Some(self.retain_artifact(&settings, run_id, &format!("{run_id}.settings.json"))?)
+            }
+            None => None,
+        };
+        Ok((log, settings))
+    }
+
+    /// `_retain_run_artifact`: copies `source` through a private temporary file renamed
+    /// over `<retention>/<filename>`.
+    fn retain_artifact(&self, source: &Path, run_id: &str, filename: &str) -> io::Result<PathBuf> {
+        let retention = self.retention_root();
+        make_retention_directory(&retention)?;
+        let destination = retention.join(filename);
+        // Python follows a link swapped in after its lstat; this open refuses one, and
+        // does not block on a FIFO swapped in.
+        let mut input = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(source)?;
+        if !input.metadata()?.file_type().is_file() {
+            return Err(io::Error::other("retained sandbox artifact is not a file"));
+        }
+        let mut temporary = tempfile::Builder::new()
+            .prefix(&format!(".{run_id}."))
+            .tempfile_in(&retention)?;
+        io::copy(&mut input, temporary.as_file_mut())?;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        temporary
+            .persist(&destination)
+            .map_err(|error| error.error)?;
+        Ok(destination)
+    }
+
+    /// `_retain_monitor_backlog`: appends a run's closed broker snapshot to its retained
+    /// backlog under the monitor's lock, then removes the snapshot.
+    fn retain_monitor_backlog(&self, run_id: &str) -> io::Result<Option<PathBuf>> {
+        if validate_run_key(run_id).is_err() {
+            return Ok(None);
+        }
+        let source = self
+            .socket_directory
+            .join(format!("{run_id}.srt-backlog.jsonl"));
+        if lstat(&source)?.is_none() {
+            return Ok(None);
+        }
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.socket_directory.join(LOCK_NAME))?;
+        owned_regular(&lock.metadata()?, "unsafe monitor recovery lock")?;
+        // SAFETY: `lock` owns a valid descriptor for this call; flock only reads it. The
+        // lock is released when `lock` is dropped at the end of this function.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let Some(info) = lstat(&source)? else {
+            return Ok(None);
+        };
+        owned_regular(&info, "unsafe monitor backlog")?;
+        let destination = self
+            .retention_root()
+            .join(format!("{run_id}.monitor-backlog.jsonl"));
+        make_retention_directory(&self.retention_root())?;
+        let mut evidence = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&source)?;
+        owned_regular(&evidence.metadata()?, "unsafe monitor backlog")?;
+        let mut retained = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&destination)?;
+        owned_regular(&retained.metadata()?, "unsafe monitor retention")?;
+        retained.set_permissions(fs::Permissions::from_mode(0o600))?;
+        io::copy(&mut evidence, &mut retained)?;
+        fs::remove_file(&source)?;
+        drop(lock);
+        Ok(Some(destination))
+    }
+}
+
+/// `reap_terminal_sandbox_run` followed by the count `record_sandbox_retention` stores:
+/// the runner tree first, then the roots, off the async runtime.
+impl SessionEndSandboxReaping for SandboxReaper {
+    fn reap(
+        &self,
+        request: SessionEndSandboxRequest,
+    ) -> BoxFut<'_, anyhow::Result<ReapedSessionEndSandbox>> {
+        let reaper = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let run_id = request.run_id.to_string();
+                reap_runner_tree(&reaper.gobby_home, &run_id, RunnerWaits::default());
+                let reap = reaper.reap_roots(&run_id)?;
+                let text =
+                    |path: Option<PathBuf>| path.map(|path| path.to_string_lossy().into_owned());
+                let retained = SandboxRetention {
+                    violation_path: text(reap.retained_violation_log),
+                    settings_path: text(reap.retained_settings),
+                };
+                let violations = retained
+                    .violation_path
+                    .as_deref()
+                    .map(|path| retained_violation_count(&reaper.gobby_home, path));
+                Ok::<_, anyhow::Error>(ReapedSessionEndSandbox {
+                    retained,
+                    violations,
+                })
+            })
+            .await?
+        })
+    }
+}
+
+fn skip(reap: &mut SandboxReap, root: &Path) {
+    reap.skipped_roots += 1;
+    reap.first_skipped_path
+        .get_or_insert_with(|| root.to_path_buf());
+}
+
+/// `_lstat`: `None` for a path that does not exist.
+fn lstat(path: &Path) -> io::Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(info) => Ok(Some(info)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn real_directory(info: Option<&Metadata>) -> bool {
+    info.is_some_and(|info| info.file_type().is_dir())
+}
+
+fn owned_regular(info: &Metadata, what: &str) -> io::Result<()> {
+    if info.file_type().is_file() && info.uid() == current_uid() {
+        Ok(())
+    } else {
+        Err(io::Error::other(what.to_owned()))
+    }
+}
+
+/// `_run_artifact`: a regular file at `relative` inside a real run root whose parent is
+/// a real directory.
+fn run_artifact(root: &Path, relative: &str) -> io::Result<Option<(PathBuf, Metadata)>> {
+    if !real_directory(lstat(root)?.as_ref()) {
+        return Ok(None);
+    }
+    let source = root.join(relative);
+    let Some(parent) = source.parent() else {
+        return Ok(None);
+    };
+    if !real_directory(lstat(parent)?.as_ref()) {
+        return Ok(None);
+    }
+    Ok(lstat(&source)?
+        .filter(|info| info.file_type().is_file())
+        .map(|info| (source, info)))
+}
+
+/// `mkdir(mode=0o700, parents=True, exist_ok=True)`: an existing directory is kept as it
+/// is; anything else in its place is an error.
+fn make_retention_directory(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match DirBuilder::new().mode(0o700).create(path) {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        result => result,
+    }
+}
+
+/// The root's size with its registered temporary directory, then its removal: the
+/// removed bytes, or `None` when the root could not be removed.
+fn remove_sized(root: &Path) -> io::Result<Option<u64>> {
+    let mut bytes = tree_size(root)?;
+    if real_directory(lstat(root)?.as_ref())
+        && let Some(run_tmp) = registered_run_tmp(root)?
+    {
+        bytes += tree_size(&run_tmp)?;
+    }
+    Ok(remove_root(root, true)?.then_some(bytes))
+}
+
+/// `_root_size`: logical bytes without following links.
+fn tree_size(path: &Path) -> io::Result<u64> {
+    let Some(info) = lstat(path)? else {
+        return Ok(0);
+    };
+    let mut total = info.len();
+    if info.file_type().is_dir() {
+        let mut pending = vec![path.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                // DirEntry metadata does not follow links.
+                if let Ok(child) = entry.metadata() {
+                    total += child.len();
+                    if child.file_type().is_dir() {
+                        pending.push(entry.path());
+                    }
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// `registered_run_tmp`: the daemon-owned short temporary directory a run root
+/// registers in its `tmp-path` file, validated without following links.
+fn registered_run_tmp(root: &Path) -> io::Result<Option<PathBuf>> {
+    let registration = root.join("tmp-path");
+    let Some(info) = lstat(&registration)? else {
+        return Ok(None);
+    };
+    owned_regular(&info, "invalid run temp registration")?;
+    let path = PathBuf::from(fs::read_to_string(&registration)?);
+    let parent = fs::canonicalize(std::env::temp_dir())?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if path.parent() != Some(parent.as_path())
+        || !name.starts_with("gobby-")
+        || name.len() != 14
+        || path == root
+    {
+        return Err(io::Error::other("invalid registered run temp directory"));
+    }
+    match lstat(&path)? {
+        None => Ok(Some(path)),
+        Some(info) if info.file_type().is_dir() && info.uid() == current_uid() => Ok(Some(path)),
+        Some(_) => Err(io::Error::other("invalid registered run temp directory")),
+    }
+}
+
+/// `_remove_root`: unlinks a link or file root, else removes the directory tree without
+/// following links, granting the owner access inside the root where removal needs it.
+/// `true` only when the root is gone.
+fn remove_root(path: &Path, remove_registered_tmp: bool) -> io::Result<bool> {
+    let Some(info) = lstat(path)? else {
+        return Ok(false);
+    };
+    if !info.file_type().is_dir() {
+        return Ok(fs::remove_file(path).is_ok());
+    }
+    if remove_registered_tmp
+        && let Some(run_tmp) = registered_run_tmp(path)?
+        && run_tmp.exists()
+        && !remove_root(&run_tmp, false)?
+    {
+        return Ok(false);
+    }
+    if fs::remove_dir_all(path).is_err() {
+        grant_owner_access(path);
+        if fs::remove_dir_all(path).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(lstat(path)?.is_none())
+}
+
+/// The `onexc` repair: every real directory left under `root`, `root` included, gains
+/// owner read, write and search, so the retried removal can list and empty it. Links
+/// are neither followed nor changed.
+fn grant_owner_access(root: &Path) {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(Some(info)) = lstat(&directory) else {
+            continue;
+        };
+        if !info.file_type().is_dir() {
+            continue;
+        }
+        chmod_no_follow(&directory, (info.mode() & 0o7777) | 0o700);
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push(entry.path());
+            }
+        }
+    }
+}
+
+fn chmod_no_follow(path: &Path, mode: u32) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let Ok(mode) = libc::mode_t::try_from(mode) else {
+        return;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string for the call; AT_SYMLINK_NOFOLLOW
+    // keeps a link swapped in after the check from redirecting the change.
+    unsafe {
+        libc::fchmodat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            mode,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+}

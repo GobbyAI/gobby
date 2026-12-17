@@ -842,8 +842,9 @@ async fn a_call_whose_reply_is_lost_after_it_was_sent_is_dispatch_unknown_and_se
     let mut actual = Vec::new();
     for (label, then) in [("held", Raw::Hold), ("closed", Raw::Close)] {
         let (backend, count) = raw_backend(then).await;
-        let client =
-            client(backend).with_deadlines(Duration::from_millis(300), Duration::from_millis(300));
+        let client = client(backend)
+            .with_deadlines(Duration::from_millis(300), Duration::from_millis(300))
+            .with_reply_budget(Duration::from_millis(300));
         let outcome = tokio::time::timeout(
             Duration::from_secs(10),
             client.call(&api_key_inbound(&[]), call_req(Some(0.0))),

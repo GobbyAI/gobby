@@ -21,13 +21,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
+use axum::http::{Request, request::Parts};
 use chrono::Utc;
+use gobby_core::admission::{Admission, Caller};
 use gobby_core::family::{
     ConfigEpoch, ConfigEpochPublisher, ContextParts, DegradedServices,
     Extensions as ContextExtensions, FamilyContext, FramePublisher, PublishRefused, config_channel,
 };
 use gobby_core::hook_ledger::EpochScope;
+use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::{
     CwdMarkerCheckouts, RulePass, UnboundCheckoutBackend, session_codex_observations,
@@ -39,9 +43,14 @@ use gobby_daemon::front_door::hook_runtime::policy::{
     PendingToolContexts, PolicySeams, UnboundActivation, adapter_execution, rule_pass, status_sink,
 };
 use gobby_daemon::front_door::hook_runtime::proxy_hooks::native_proxy_hooks;
+use gobby_daemon::front_door::internal_call::VerifiedCredential;
 use gobby_daemon::hook_rule_queries::HookRuleSessionQueries;
-use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome};
+use gobby_daemon::mcp::authority::EffectAuthority;
+use gobby_daemon::mcp::cancel::{CallEntry, EntryCall, Registry, Upstream};
+use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome, PostDispatch};
+use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::preflight::PREFLIGHT_TIMEOUT;
+use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_ingress::adapter_execution::{AdapterExecutionPort, AdapterOutcome};
 use gobby_sessions::StatusWorker;
 use gobby_sessions::events::{StatusEffects, StatusTransition};
@@ -80,6 +89,167 @@ const HOOK_TOOL: &str = "fixture-hook-tool";
 const GATE: &str = "fixture_gate";
 const AGY_ENVELOPE: &str = "n-1767225600000-fifo";
 const WAIT: Duration = Duration::from_secs(10);
+
+struct RewriteTool;
+
+impl ToolFamily for RewriteTool {
+    fn server(&self) -> ToolServer {
+        ToolServer::new(
+            MCP_SERVER,
+            "Synthetic rewrite test",
+            vec![ToolDefinition::from_input_schema(
+                GATEWAY_TOOL,
+                "Return the final arguments and scope",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string", "enum": ["after"]},
+                        "removed": {"type": "string"},
+                    },
+                    "required": ["label"],
+                }),
+                |context: ToolContext, arguments: Value| async move {
+                    Ok(json!({
+                        "arguments": arguments,
+                        "session_id": context.session_id,
+                        "project_id": context.project_id,
+                    }))
+                },
+            )],
+        )
+    }
+}
+
+struct RewriteProbe {
+    pool: Arc<Pool>,
+    completion: Mutex<Option<Value>>,
+}
+
+impl CallerSessions for RewriteProbe {
+    fn resolve<'a>(
+        &'a self,
+        inbound: &'a Parts,
+        session: &'a str,
+        project: Option<&'a str>,
+    ) -> BoxFut<'a, Option<CallContext>> {
+        Box::pin(async move {
+            let authority = EffectAuthority::from_verified(inbound, &self.pool)
+                .await
+                .ok()?;
+            Some(CallContext::new(session, project.map(str::to_owned)).with_authority(authority))
+        })
+    }
+}
+
+impl PostDispatch for RewriteProbe {
+    fn after<'a>(
+        &'a self,
+        context: &'a CallContext,
+        call: &'a CanonicalCall,
+        _: &'a Value,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let scope = context.authorized_scope.get();
+            *self.completion.lock().expect("record the completion") = Some(json!({
+                "arguments": call.arguments,
+                "session_id": scope.and_then(|scope| scope.session_id()),
+                "project_id": scope.and_then(|scope| scope.project_id()),
+                "dispatch_project_id": scope.and_then(|scope| scope.dispatch_project_id()),
+                "same_authority": scope.map(|scope| Some(scope.authority()) == context.effect_authority.as_ref()),
+                "stamped": context.native_rewrite_stamp() == Some(call),
+            }));
+        })
+    }
+}
+
+impl Upstream for RewriteProbe {
+    fn send<'a>(
+        &'a self,
+        _: &'a Parts,
+        _: &'a CallContext,
+        _: &'a CanonicalCall,
+    ) -> BoxFut<'a, Value> {
+        Box::pin(async { panic!("the fixture tool should dispatch natively") })
+    }
+}
+
+#[test]
+fn gateway_rewrite_reaches_native_dispatch_with_verified_scope() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    seed_rule(
+        &hub,
+        "fixture-gateway-replacement",
+        10,
+        json!({"event": "before_tool", "effects": [{
+            "type": "rewrite_input",
+            "input_updates": {"arguments": {"label": "after"}},
+        }]}),
+    )?;
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let probe = Arc::new(RewriteProbe {
+        pool: Arc::clone(&hub.pool),
+        completion: Mutex::new(None),
+    });
+    let table = BackendTable::new(
+        [(ToolKey::new(MCP_SERVER, GATEWAY_TOOL), Backend::Native)],
+        Some(passes.gateway),
+    )?;
+    let registry = ToolRegistry::new(vec![Box::new(RewriteTool)])?;
+    let native = NativeTools::new(registry, table, probe.clone()).with_post_dispatch(probe.clone());
+    let entry = CallEntry::new(Arc::new(native), Arc::new(Registry::new()), probe.clone());
+    let (mut inbound, ()) = Request::new(()).into_parts();
+    inbound
+        .extensions
+        .insert(Admission::Admitted(Caller::Browser {
+            user_id: "fixture-user".into(),
+        }));
+    inbound
+        .extensions
+        .insert(VerifiedCredential::BrowserCookie("fixture-cookie".into()));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime
+        .block_on(entry.call(EntryCall {
+            inbound: &inbound,
+            scope: None,
+            call_id: None,
+            session_ref: SESSION,
+            project: Some(PROJECT),
+            call: CanonicalCall {
+                server: MCP_SERVER.into(),
+                tool: GATEWAY_TOOL.into(),
+                arguments: Map::from_iter([
+                    ("label".into(), json!("before")),
+                    ("removed".into(), json!("old optional value")),
+                ]),
+            },
+        }))
+        .context("resolve the admitted fixture caller")?;
+    assert_eq!(
+        result,
+        json!({
+            "arguments": {"label": "after"},
+            "session_id": SESSION,
+            "project_id": PROJECT,
+        }),
+        "the native tool receives the complete replacement",
+    );
+    assert_eq!(
+        probe.completion.lock().expect("read the completion").take(),
+        Some(json!({
+            "arguments": {"label": "after"},
+            "session_id": SESSION,
+            "project_id": PROJECT,
+            "dispatch_project_id": PROJECT,
+            "same_authority": true,
+            "stamped": true,
+        })),
+        "completion observes the verified scope and stamp for the dispatched call",
+    );
+    Ok(())
+}
 /// Each CLI's before-tool hook type and its hub session.
 const FIFO_CLIS: [(&str, &str, &str); 5] = [
     ("claude", "pre-tool-use", SESSION),
