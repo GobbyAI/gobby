@@ -13,6 +13,9 @@ pub struct OwnerRecord {
     pub is_epic: bool,
     pub is_closed: bool,
     pub closed_reason: Option<String>,
+    /// The task's recorded commit IDs; a NULL column reads as none.
+    pub commits: Vec<String>,
+    pub seq_num: Option<i64>,
 }
 
 impl FromRow for OwnerRecord {
@@ -24,6 +27,8 @@ impl FromRow for OwnerRecord {
             is_epic: row.try_get("is_epic")?,
             is_closed: row.try_get("is_closed")?,
             closed_reason: row.try_get("closed_reason")?,
+            commits: Vec::new(),
+            seq_num: None,
         })
     }
 }

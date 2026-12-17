@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(unix)]
 use std::{borrow::Cow, path::Path};
 
@@ -23,6 +23,9 @@ pub struct CoverageOwner<'a> {
 pub struct SectionCompletion<'a> {
     pub completed: BTreeSet<&'a str>,
     pub executed: BTreeSet<&'a str>,
+    /// Sections not yet completed whose sole, undelivered owner would complete them with a
+    /// landed commit, mapped to that owner's task ID.
+    pub awaiting_proof: BTreeMap<&'a str, String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

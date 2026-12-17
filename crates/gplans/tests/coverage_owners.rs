@@ -102,6 +102,8 @@ fn owner(last: u128, labels: &[&str], is_epic: bool, closed_reason: Option<&str>
         is_epic,
         is_closed: closed_reason.is_some(),
         closed_reason: closed_reason.map(str::to_owned),
+        commits: Vec::new(),
+        seq_num: None,
     }
 }
 
@@ -161,6 +163,39 @@ fn every_owner_past_one_python_page_is_returned() -> Result<()> {
         assert_eq!(
             owners.iter().map(|owner| owner.task_id).collect::<Vec<_>>(),
             expected
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn owners_carry_recorded_commits_and_sequence_number() -> Result<()> {
+    let extra = "
+        INSERT INTO tasks (id, project_id, title, validation_criteria, labels, commits, seq_num,
+                           created_at)
+        VALUES ('50000000-0000-0000-0000-000000000001', '10000000-0000-0000-0000-000000000001',
+                'Recorded owner', 'Criteria', '[\"covers:7:A9:A9.1\"]',
+                '[\"abc1234\", \"def5678\"]', 41, TIMESTAMPTZ '2026-03-01 00:00:00Z'),
+               ('50000000-0000-0000-0000-000000000002', '10000000-0000-0000-0000-000000000001',
+                'Empty owner', 'Criteria', '[\"covers:7:A9:A9.1\"]', '[]', NULL,
+                TIMESTAMPTZ '2026-03-02 00:00:00Z');";
+    with_tasks(extra, async |pool| {
+        let recorded = |last: u128, commits: &[&str], seq_num: Option<i64>| OwnerRecord {
+            task_id: Uuid::from_u128(0x5000_0000_0000_0000_0000_0000_0000_0000 | last),
+            project_id: PRIMARY,
+            labels: vec!["covers:7:A9:A9.1".to_owned()],
+            is_epic: false,
+            is_closed: false,
+            closed_reason: None,
+            commits: commits.iter().map(|&oid| oid.to_owned()).collect(),
+            seq_num,
+        };
+        assert_eq!(
+            coverage_owners(&pool, PRIMARY, &["covers:7:A9:A9.1"]).await?,
+            [
+                recorded(0x1, &["abc1234", "def5678"], Some(41)),
+                recorded(0x2, &[], None),
+            ]
         );
         Ok(())
     })
