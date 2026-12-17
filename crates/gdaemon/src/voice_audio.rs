@@ -2,13 +2,36 @@
 
 use std::path::{Path, PathBuf};
 
+use gobby_ai::AiState;
 use gobby_ai::llm::status::{
-    OpenAiAudioStatus, VoiceAudioStatus, WhisperAudioStatus, WhisperAvailability,
+    OpenAiAudioStatus, VoiceAudioStatus, WhisperAudioStatus, WhisperAvailability, llm_status,
 };
+use gobby_core::bootstrap::{RouteBackend, RunMode};
+use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::postgres_pool::Pool;
-use gobby_runtime::config::active_state;
+use gobby_runtime::config::{ActiveState, active_state};
 use gobby_voice::audio_config::{AudioConfig, AudioConfigError, WhisperAvailability as Readiness};
 use gobby_voice::stt::whisper_engine;
+use serde_json::Value;
+
+/// Bind the dormant Voice readiness service in the route service bag.
+pub fn bind_voice_probe(
+    _services: &mut Extensions,
+    _mode: RunMode,
+    _backend: RouteBackend,
+    _home: &Path,
+    _search_path: &[PathBuf],
+) {
+}
+
+/// Project AI status with the Voice readiness service selected in the family context.
+pub fn composed_llm_status(
+    _ctx: &FamilyContext,
+    ai: &AiState,
+    _active: Option<&ActiveState>,
+) -> Result<Value, AudioConfigError> {
+    Ok(llm_status(ai, &VoiceAudioStatus::default()))
+}
 
 /// Read Voice audio status for the active deployment. The local availability
 /// probe is invoked only when Voice and STT are enabled.
