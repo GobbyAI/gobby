@@ -1,5 +1,8 @@
-//! Dormant project hard-purge core. No route or scheduled entrypoint binds it.
+//! Project hard-purge core. The native Projects route binds it with the hub-only ports of
+//! [`hub`]; no scheduled entrypoint binds it.
 
+#[path = "purge_hub.rs"]
+mod hub;
 #[path = "purge_rows.rs"]
 mod rows;
 
@@ -191,6 +194,36 @@ pub(crate) async fn check_proxied(
         return Mismatch("project remains after purge".into());
     }
     Verified
+}
+
+/// Answer an admitted `POST /api/projects/{project}/purge`. The attempt runs in its own task, so
+/// a dropped request cannot cancel it between irreversible steps.
+pub(crate) async fn serve(
+    services: Option<&ProjectServices>,
+    parts: &Parts,
+    project_id: String,
+) -> Response<Body> {
+    let (services, pool) = match mutation_access(services, parts).await {
+        Ok(access) => access,
+        Err(refusal) => return *refusal,
+    };
+    let values = services.config_epoch().active_values;
+    let pool = Arc::clone(pool);
+    let attempt = tokio::spawn(async move {
+        let grants = hub::admit(&pool, &values, Uuid::parse_str(&project_id).ok()).await;
+        let cleanup = hub::HubCleanup {
+            pool: Arc::clone(&pool),
+        };
+        purge(&pool, &project_id, &cleanup, grants.as_ref()).await
+    });
+    match attempt.await {
+        Ok(outcome) => PurgeOutcome::response(Some(outcome)),
+        Err(_) => Refused::detail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Project purge stopped unexpectedly",
+        )
+        .into_response(),
+    }
 }
 
 /// Run one hard-purge attempt against the hub.

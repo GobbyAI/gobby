@@ -16,6 +16,8 @@ const PROJECT: &str = "21000000-0000-4000-8000-000000000430";
 const SIBLING: &str = "21000000-0000-4000-8000-000000000431";
 const UNKNOWN: &str = "21000000-0000-4000-8000-000000000432";
 const PERSONAL: &str = "00000000-0000-0000-0000-000000060887";
+const REFUSED: &str = "21000000-0000-4000-8000-000000000433";
+const REFUSED_MEMORY: &str = "21000000-0000-4000-8000-000000000434";
 const NATIVE_PROJECTS: &str = r#"
 import sys
 from pathlib import Path
@@ -39,6 +41,13 @@ fn seed_purge(context: &SeedContext<'_>) -> Result<String, String> {
             &[&PROJECT, &SIBLING],
         )
         .map_err(|error| format!("seed the purge and sibling projects: {error}"))?;
+    database
+        .batch_execute(&format!(
+            "INSERT INTO projects (id, name) VALUES ('{REFUSED}', 'Purge refused');
+             INSERT INTO memories (id, project_id, content)
+             VALUES ('{REFUSED_MEMORY}', '{REFUSED}', 'Purge refusal witness');"
+        ))
+        .map_err(|error| format!("seed the refused project: {error:?}"))?;
     // The shared seed disables code indexing (tests/e2e/conftest.py `_seed_e2e_runtime_state`),
     // which pins the Python fallback's documented class (record.md, PROJ-2 purge debt): without a
     // maintenance launch its purge answers 500 after the soft delete. Refuse to run without it.
@@ -98,8 +107,9 @@ fn wait_for_open_admission(front_door: &str) {
     }
 }
 
-#[test]
-fn admitted_purge_uses_production_adapter() {
+/// Start the isolated front door with Projects routed native, and connect to its run database
+/// once the worker's admission is open.
+fn start() -> (FullDaemon, postgres::Client) {
     test_hub_url_or_skip(&|name| std::env::var(name).ok()).expect("isolated test hub required");
     let database_url = Arc::new(OnceLock::<String>::new());
     let seeded_url = Arc::clone(&database_url);
@@ -116,9 +126,60 @@ fn admitted_purge_uses_production_adapter() {
     let database_url = database_url
         .get()
         .expect("the seed records the run database");
-    let mut database =
+    let database =
         connect_readwrite_without_grant(database_url).expect("connect to isolated run database");
     wait_for_open_admission(&daemon.front_door());
+    (daemon, database)
+}
+
+fn deleted(database: &mut postgres::Client, project: &str) -> Option<bool> {
+    database
+        .query_opt(
+            "SELECT deleted_at IS NOT NULL FROM projects WHERE id = $1::text::uuid",
+            &[&project],
+        )
+        .expect("read the project row")
+        .map(|row| row.get(0))
+}
+
+/// A project whose memory lives in the vector store is refused before the soft delete. Python
+/// soft-deletes first and then fails its cleanup (src/gobby/projects/purge.py `_purge_project`),
+/// so a live row after the refusal shows the native route answered.
+#[test]
+fn purge_with_external_data_refuses_before_soft_delete() {
+    let (daemon, mut database) = start();
+    let (status, response) = post_json(
+        &format!("{}/api/projects/{REFUSED}/purge", daemon.front_door()),
+        Some(daemon.operator_key()),
+        &json!(null),
+    )
+    .expect("purge request returns JSON");
+    assert_eq!(status, 500, "{response}");
+    assert_eq!(
+        response,
+        json!({"detail": {
+            "project_id": REFUSED,
+            "status": "failed",
+            "message": "Project purge maintenance authority is unavailable",
+        }})
+    );
+    assert_eq!(deleted(&mut database, REFUSED), Some(false));
+    assert_eq!(
+        database
+            .query_one(
+                "SELECT count(*) FROM memories WHERE project_id = $1::text::uuid",
+                &[&REFUSED],
+            )
+            .unwrap()
+            .get::<_, i64>(0),
+        1,
+        "the refused project's memory is kept"
+    );
+}
+
+#[test]
+fn admitted_purge_uses_production_adapter() {
+    let (daemon, mut database) = start();
     let purge = |id, bearer| {
         post_json(
             &format!("{}/api/projects/{id}/purge", daemon.front_door()),
