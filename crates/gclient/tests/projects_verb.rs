@@ -497,7 +497,10 @@ async fn a_refused_purge_reports_the_daemon_and_no_success() {
     let protected = json!({"detail": {
         "project_id": PROJECT, "status": "protected", "message": "Project 'gobby' is protected"
     }});
-    let unavailable = json!({"detail": "Project purge service is unavailable"});
+    // A 502 or 503 can quote backend output, so its text is never shown, whatever its shape.
+    let unavailable = json!({"detail": "synthetic backend text"});
+    let gateway = json!({"error": "synthetic backend text", "backend": {}});
+    let oversized = json!({"detail": "x".repeat(16 * 1024)});
     for (status, reply, stderr) in [
         (
             403,
@@ -507,7 +510,17 @@ async fn a_refused_purge_reports_the_daemon_and_no_success() {
         (
             503,
             unavailable,
-            "Purge failed: Project purge service is unavailable\n",
+            "Purge failed: daemon backend unavailable (HTTP 503)\n",
+        ),
+        (
+            502,
+            gateway,
+            "Purge failed: daemon backend unavailable (HTTP 502)\n",
+        ),
+        (
+            500,
+            oversized,
+            "Purge failed: daemon returned non-JSON HTTP 500\n",
         ),
     ] {
         let output = run_retained(

@@ -50,24 +50,25 @@ where
     let output = exchange(policy).await?;
     let result: Value = serde_json::from_str(&output.result)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let stop_reason = match result["stopReason"].as_str() {
+        Some("EndTurn" | "end_turn") => Some(StopReason::Completed),
+        Some("MaxTurnRequests" | "max_turn_requests") => Some(StopReason::MaxTurns),
+        _ => None,
+    };
     let text = result["text"]
         .as_str()
         .map(str::trim)
         .filter(|text| !text.is_empty())
+        .or_else(|| (stop_reason == Some(StopReason::MaxTurns)).then_some(""))
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "Grok omitted a final message")
         })?;
-    let stop_reason = match result["stopReason"].as_str() {
-        Some("EndTurn") => Some(StopReason::Completed),
-        Some("MaxTurnRequests") => Some(StopReason::MaxTurns),
-        _ => None,
-    };
     let mut outcome = GrokToolChatOutcome {
         text: text.to_owned(),
         stop_reason,
         tool_use_count: 0,
         tools: BTreeMap::new(),
-        turns: None,
+        turns: optional_count(&result["num_turns"]),
     };
     if let Some(log) = output.session_log.filter(|log| {
         !log.session_id.is_empty() && result["sessionId"].as_str() == Some(log.session_id.as_str())
