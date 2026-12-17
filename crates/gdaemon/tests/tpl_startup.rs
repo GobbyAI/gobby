@@ -141,6 +141,38 @@ async fn native_landed_import_skips_only_the_workers_landed_import() {
 }
 
 #[tokio::test]
+async fn failed_native_landed_import_stops_before_worker_startup_content() {
+    let mut peer = Peer::default();
+    let importer: ContentStep =
+        Box::new(|| Box::pin(async { anyhow::bail!("synthetic private importer detail") }));
+    let mut session = WorkerSession::new(7).unwrap();
+
+    let error = initialize_phases_with_native_content(
+        &mut peer,
+        &mut session,
+        ContentSteps::ALL,
+        &progress(),
+        None,
+        Some(&importer),
+    )
+    .await
+    .expect_err("a failed native landed import must stop startup");
+
+    let WorkerStartError::PhaseFailed { phase, message, .. } = error else {
+        panic!("expected startup content phase failure, got {error:?}");
+    };
+    assert_eq!(phase, "startup_content");
+    assert_eq!(message, "Native landed workflow import failed");
+    assert_eq!(
+        *peer.events.lock().unwrap(),
+        [
+            request(7, "storage_and_config"),
+            request(7, "content_refusal")
+        ]
+    );
+}
+
+#[tokio::test]
 async fn native_content_runs_on_every_generation_before_worker_startup_content() {
     let generations = GenerationSource::default();
     let events = Events::default();
