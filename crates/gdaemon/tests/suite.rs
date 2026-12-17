@@ -361,6 +361,9 @@ mod node_command_corpus;
 #[path = "node_command_parity.rs"]
 mod node_command_parity;
 
+#[path = "node_detection_manifests.rs"]
+mod node_detection_manifests;
+
 #[path = "node_hooks.rs"]
 mod node_hooks;
 
