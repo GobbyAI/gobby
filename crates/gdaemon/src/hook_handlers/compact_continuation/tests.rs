@@ -218,6 +218,7 @@ impl Fixture {
 fn target() -> Target {
     Target {
         session_id: SESSION,
+        external_id: SESSION.to_string(),
         scope: SCOPE,
         source: SessionSource::Codex,
         compact: true,
@@ -470,6 +471,15 @@ fn guided_acknowledgement_trace(
         let owner = fixture.owner(&ports);
         let target = Target { source, ..target() };
         fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE sessions SET source = $2 WHERE id = $1",
+                &[&target.session_id, &target.source.as_str()],
+            )
+            .await?;
+        fixture
             .set(SESSION, fixture.marker("guided compact"))
             .await?;
         assert_eq!(
@@ -642,6 +652,234 @@ fn shutdown_during_submit_queues_the_target_without_restoring_the_source() -> an
             messages[0].metadata.as_ref().expect("attempt metadata")["attempt_id"],
             "fixture"
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn stale_own_marker_leaves_a_fresh_verified_sibling_eligible() -> anyhow::Result<()> {
+    with_fixture(async |fixture| {
+        let ports = Arc::new(Ports::default());
+        let owner = fixture.owner(&ports);
+        let mut stale = fixture.marker("expired prompt");
+        stale["created_at"] = json!(fixture.now - TimeDelta::seconds(601));
+        fixture.set(SESSION, stale).await?;
+        fixture
+            .set(SIBLING, fixture.marker("fresh sibling prompt"))
+            .await?;
+        let target = target();
+        let proof = Proof(true);
+        assert_eq!(
+            owner.schedule(&target, Some(&proof), fixture.now).await?,
+            Scheduled::Accepted
+        );
+        assert_eq!(fixture.get(SESSION).await?, None);
+        assert_eq!(fixture.get(SIBLING).await?, None);
+        assert_eq!(
+            owner.schedule(&target, Some(&proof), fixture.now).await?,
+            Scheduled::NoMarker
+        );
+        ports.run_job(false).await?;
+        assert_eq!(
+            ports.trace().last().map(String::as_str),
+            Some("submit fresh sibling prompt")
+        );
+        assert!(fixture.mailbox.pending(SESSION).await?.is_empty());
+        Ok(())
+    })
+}
+
+struct FailedBoundary(Arc<Ports>);
+
+impl BoundaryWaiter for FailedBoundary {
+    fn notify<'a>(
+        &'a self,
+        _: &'a Target,
+        _: Option<&'a dyn SameTerminal>,
+    ) -> BoxFut<'a, Effect<()>> {
+        Box::pin(async move {
+            self.0.record("boundary failed");
+            Err(ContinuationError::Unavailable("boundary notice"))
+        })
+    }
+}
+
+#[test]
+fn failed_boundary_notice_still_schedules_the_continuation_once() -> anyhow::Result<()> {
+    with_fixture(async |fixture| {
+        let ports = Arc::new(Ports::default());
+        let owner = Owner::new(
+            fixture.pool.clone(),
+            fixture.mailbox.clone(),
+            Arc::new(FailedBoundary(ports.clone())),
+            ports.clone(),
+            ports.clone(),
+        );
+        fixture
+            .set(SESSION, fixture.marker("continue after notice error"))
+            .await?;
+        assert_eq!(
+            owner.schedule(&target(), None, fixture.now).await?,
+            Scheduled::Accepted
+        );
+        assert_eq!(fixture.get(SESSION).await?, None);
+        ports.run_job(false).await?;
+        assert_eq!(
+            ports.trace(),
+            [
+                "boundary failed",
+                "ack /compact",
+                "enqueue",
+                "submit continue after notice error"
+            ]
+        );
+        assert!(fixture.mailbox.pending(SESSION).await?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn fallback_refuses_a_target_that_changed_project_during_submit() -> anyhow::Result<()> {
+    let pending = pending_after_target_change(async |pool| {
+        let changed = pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE sessions SET project_id = $2 WHERE id = $1",
+                &[&SESSION, &FOREIGN.project_id],
+            )
+            .await?;
+        Ok(changed)
+    })?;
+    assert!(pending.is_empty());
+    Ok(())
+}
+
+#[test]
+fn fallback_refuses_a_target_that_changed_external_id_during_submit() -> anyhow::Result<()> {
+    let pending = pending_after_target_change(async |pool| {
+        let changed = pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE sessions SET external_id = $2 WHERE id = $1",
+                &[&SESSION, &"different-provider-session"],
+            )
+            .await?;
+        Ok(changed)
+    })?;
+    assert!(pending.is_empty());
+    Ok(())
+}
+
+fn pending_after_target_change(
+    change: impl AsyncFnOnce(&Pool) -> anyhow::Result<u64>,
+) -> anyhow::Result<Vec<Message>> {
+    with_fixture(async |fixture| {
+        let ports = Arc::new(Ports {
+            submit_started: Some(tokio::sync::Notify::new()),
+            ..Ports::default()
+        });
+        let owner = fixture.owner(&ports);
+        fixture
+            .set(SIBLING, fixture.marker("settled terminal prompt"))
+            .await?;
+        assert_eq!(
+            owner
+                .schedule(&target(), Some(&Proof(true)), fixture.now)
+                .await?,
+            Scheduled::Accepted
+        );
+
+        let job = ports.pop_job();
+        let started = ports.submit_started.as_ref().expect("submit signal");
+        let (shutdown, stop) = watch::channel(false);
+        let (result, moved) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(job.run(stop), async {
+                started.notified().await;
+                let changed = change(&fixture.pool).await?;
+                shutdown.send(true)?;
+                Ok::<_, anyhow::Error>(changed)
+            })
+        })
+        .await?;
+        assert_eq!(moved?, 1);
+        result?;
+        assert_eq!(fixture.get(SIBLING).await?, None);
+        assert_eq!(fixture.get(SESSION).await?, None);
+        assert!(fixture.mailbox.pending(SIBLING).await?.is_empty());
+        Ok(fixture.mailbox.pending(SESSION).await?)
+    })
+}
+
+#[test]
+fn rotated_or_expired_target_does_not_take_any_marker() -> anyhow::Result<()> {
+    with_fixture(async |fixture| {
+        let ports = Arc::new(Ports::default());
+        let owner = fixture.owner(&ports);
+        let target = target();
+        let own = fixture.marker("new target's prompt");
+        let sibling = fixture.marker("existing sibling prompt");
+        fixture.set(SIBLING, sibling.clone()).await?;
+        for (external_id, status) in [
+            ("replaced-provider-id", "idle"),
+            (target.external_id.as_str(), "expired"),
+        ] {
+            fixture
+                .pool
+                .get()
+                .await?
+                .execute(
+                    "UPDATE sessions SET external_id = $2, status = $3 WHERE id = $1",
+                    &[&SESSION, &external_id, &status],
+                )
+                .await?;
+            fixture.set(SESSION, own.clone()).await?;
+            assert_eq!(
+                owner
+                    .schedule(&target, Some(&Proof(true)), fixture.now)
+                    .await?,
+                Scheduled::NoMarker
+            );
+            assert_eq!(fixture.get(SESSION).await?, Some(own.clone()));
+            assert_eq!(fixture.get(SIBLING).await?, Some(sibling.clone()));
+        }
+        assert_eq!(ports.trace(), ["boundary", "boundary"]);
+        assert!(fixture.mailbox.pending(SESSION).await?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn shutdown_does_not_restore_to_a_rotated_source_row() -> anyhow::Result<()> {
+    with_fixture(async |fixture| {
+        let ports = Arc::new(Ports::default());
+        let owner = fixture.owner(&ports);
+        fixture
+            .set(SIBLING, fixture.marker("earlier sibling prompt"))
+            .await?;
+        assert_eq!(
+            owner
+                .schedule(&target(), Some(&Proof(true)), fixture.now)
+                .await?,
+            Scheduled::Accepted
+        );
+        assert_eq!(fixture.get(SIBLING).await?, None);
+        fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE sessions SET external_id = $2 WHERE id = $1",
+                &[&SIBLING, &"different-sibling-provider-id"],
+            )
+            .await?;
+
+        ports.run_job(true).await?;
+        assert_eq!(fixture.get(SIBLING).await?, None);
+        assert_eq!(fixture.get(SESSION).await?, None);
+        assert_eq!(ports.trace(), ["boundary", "ack /compact", "enqueue"]);
+        assert!(fixture.mailbox.pending(SESSION).await?.is_empty());
         Ok(())
     })
 }
