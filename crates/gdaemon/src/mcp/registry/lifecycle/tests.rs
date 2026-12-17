@@ -73,6 +73,11 @@ fn registry_mutations_select_warm_or_disconnect() {
         effect(Some(&previous), Some(&current)),
         LifecycleEffect::Disconnect(previous.id)
     );
+    current.project_id = Uuid::from_u128(4178);
+    assert_eq!(
+        effect(Some(&previous), Some(&current)),
+        LifecycleEffect::None
+    );
 }
 
 #[tokio::test]
@@ -101,19 +106,17 @@ async fn warm_uses_the_first_reply_and_preserves_full_schemas() {
 
 #[test]
 fn status_reports_configuration_from_backend_outcomes() {
-    let missing = ServerHealth::from(ListToolsOutcome::MissingSecrets(vec!["API_TOKEN".into()]));
+    let missing = ServerHealth::from(ListToolsOutcome::MissingSecrets {
+        names: vec!["API_TOKEN".into(), "invalid; command".into()],
+        global: true,
+    });
     assert!(
         missing.needs_configuration,
         "missing secrets need configuration"
     );
     assert!(!missing.connected);
     assert!(missing.full_tool_schemas.is_empty());
-    assert!(
-        missing
-            .configure
-            .iter()
-            .any(|line| line.contains("API_TOKEN"))
-    );
+    assert_eq!(missing.configure, ["gobby secrets set API_TOKEN --global"]);
     let auth = ServerHealth::from(ListToolsOutcome::AuthorizationRequired {
         command: "gobby mcp auth registry-fixture".into(),
     });
@@ -201,6 +204,9 @@ async fn generated_description_is_saved_once_for_the_exact_row() -> Result<()> {
         let mut wrong_scope = server();
         wrong_scope.project_id = Uuid::from_u128(4178);
         assert!(!save_description(tx, &wrong_scope, "Cross-scope text").await?);
+        let mut stale = server();
+        stale.command = Some("stale-command".into());
+        assert!(!save_description(tx, &stale, "Stale description").await?);
         assert!(
             save_description(tx, &row, "Generated text").await?,
             "description persists for the exact absent row"
