@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import uuid
 from pathlib import Path
 
@@ -68,6 +69,20 @@ async def test_wired_lister_reads_the_code_graph_of_the_configured_store(
     assert store.closed
 
 
+@pytest.mark.asyncio
+async def test_listing_builds_the_store_client_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The store client's constructor sends a blocking INFO, so it never runs on the loop."""
+    store = _StubStore({"CodeModule": [[str(uuid.uuid4())]]})
+    monkeypatch.setattr(falkordb.asyncio, "FalkorDB", store.connect)
+
+    await list_graph_namespaces(host="127.0.0.1", port=26379, password="secret")
+
+    assert len(store.connect_threads) == 1
+    assert store.connect_threads[0] != threading.get_ident()
+
+
 class _StubResult:
     def __init__(self, rows: list[list[object]]) -> None:
         self.result_set = rows
@@ -99,12 +114,14 @@ class _StubStore:
         self.graphs = graphs
         self.query_error = query_error
         self.connect_kwargs: dict[str, object] = {}
+        self.connect_threads: list[int] = []
         self.selected: list[str] = []
         self.queried_labels: list[str] = []
         self.closed = False
 
     def connect(self, **kwargs: object) -> _StubStore:
         self.connect_kwargs = kwargs
+        self.connect_threads.append(threading.get_ident())
         return self
 
     async def list_graphs(self) -> list[str]:

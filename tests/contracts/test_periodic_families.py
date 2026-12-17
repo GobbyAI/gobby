@@ -42,10 +42,12 @@ from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.hub.write_fence import RawRoute
 from gobby.worker.gate import owner_scope
 from gobby.worker.periodic import families, runtime, steps
+from tests import falkordb_fakes
 from tests.config_runtime_helpers import static_runtime_capture
 from tests.contracts import periodic_corpus
 from tests.contracts.periodic_corpus import IsShutdownRequested, LoopRun, Sleep
 from tests.contracts.recorder_v3 import RunDatabase
+from tests.falkordb_fakes import FalkorEdge
 
 PERIODIC = Path(__file__).parent / "periodic"
 CASES: dict[str, Any] = json.loads((PERIODIC / "cases" / "families.json").read_text())
@@ -616,6 +618,12 @@ async def test_oauth_keepalive_pass_failure_is_caught_and_the_next_iteration_run
 # Service health.
 
 
+@pytest.fixture(autouse=True)
+def falkordb(monkeypatch: pytest.MonkeyPatch) -> FalkorEdge:
+    """No test here reaches the graph service: every client builds on the fake package."""
+    return falkordb_fakes.install(monkeypatch)
+
+
 def graph_config(password: str | None = "synthetic-graph-password") -> DaemonConfig:
     config = DaemonConfig()
     config.databases.falkordb.password = password
@@ -728,6 +736,37 @@ async def test_service_health_keeps_one_probe_while_the_last_one_is_still_closin
     assert ping.await_count == 2, "a closed probe lets the next attempt ping again"
     assert owner.degraded_services == set()
     assert [reply["ok"] for reply in (*stuck, *recovered)] == [True, True]
+
+
+async def test_service_health_keeps_one_probe_while_the_client_is_still_being_built(
+    monkeypatch: pytest.MonkeyPatch, falkordb: FalkorEdge
+) -> None:
+    """The client's build blocks in a thread; the bound still holds and no second probe opens."""
+    bound = families.GRAPH_PING_TIMEOUT_SECONDS
+    monkeypatch.setattr(families, "GRAPH_PING_TIMEOUT_SECONDS", 0.05)
+    owner = owner_of(config=graph_config())
+    falkordb.stall()
+
+    async with scheduled(owner) as plan:
+        try:
+            first = await plan.run_attempt(SERVICE_HEALTH, 1)
+            stuck = await plan.run_attempt(SERVICE_HEALTH, 2)
+            while_stuck = (len(falkordb.build_threads), set(owner.degraded_services))
+            probes = set(families._GRAPH_PINGS)
+        finally:
+            falkordb.release.set()
+        if probes:
+            # The probe's own done callback, added first, releases its slot before this wakes.
+            await asyncio.wait(probes, timeout=FINISH_BOUND_SECONDS)
+        # The recovering probe builds in a thread too, so it gets the real bound.
+        monkeypatch.setattr(families, "GRAPH_PING_TIMEOUT_SECONDS", bound)
+        recovered = await plan.run_attempt(SERVICE_HEALTH, 3)
+
+    assert while_stuck == (1, {"falkordb"}), "the second attempt opens no second probe"
+    assert falkordb.builds[0].closed is True, "the probe closes what its build made"
+    assert len(falkordb.build_threads) == 2, "a finished probe lets the next attempt build again"
+    assert owner.degraded_services == set()
+    assert [reply["ok"] for reply in (*first, *stuck, *recovered)] == [True, True, True]
 
 
 async def test_service_health_logs_a_failed_ping_without_the_client_error(
