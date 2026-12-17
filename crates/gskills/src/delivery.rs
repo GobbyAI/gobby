@@ -8,7 +8,7 @@ mod cursor;
 mod page;
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::mcp::ToolContext;
@@ -16,6 +16,7 @@ use gobby_core::session_skills::record_skills_used;
 use gobby_core::session_variables::{
     SessionVariableError, SessionVariableMutation, append_to_set_variable_in, merge_variables_in,
 };
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -31,6 +32,22 @@ const RESTART_ENTRY: &str = "Call get_skill again without cursor to restart.";
 const RESTART_FILE: &str = "Call get_skill_file again without cursor to restart.";
 const CONTINUATION_WITH_LOOKUP: &str =
     "Cursor continuation cannot include initial lookup arguments";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeliveryRequest {
+    name: Option<String>,
+    skill_id: Option<String>,
+    cursor: Option<String>,
+    level: Option<String>,
+    names: Option<Vec<String>>,
+    levels: Option<BTreeMap<String, String>>,
+    #[serde(rename = "brief")]
+    _brief: Option<bool>,
+    // Completion credit uses the gateway's verified ToolContext.
+    #[serde(rename = "session_id")]
+    _session_id: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum DeliveryTool {
@@ -200,7 +217,9 @@ impl crate::registry::Registry {
         context: &ToolContext,
         name: &str,
     ) -> Result<Option<DeliverySnapshot>, DomainError> {
-        let snapshot = self.delivery_snapshot_for_names(context, &[name]).await?;
+        let snapshot = self
+            .delivery_snapshot_for_owners(context, None, &[name])
+            .await?;
         Ok((!snapshot.documents.is_empty()).then_some(snapshot))
     }
 
@@ -208,21 +227,31 @@ impl crate::registry::Registry {
     pub(crate) async fn delivery_entry_snapshot(
         &self,
         context: &ToolContext,
-        name: Option<&str>,
-        names: Option<&[String]>,
-        cursor: Option<&str>,
+        request: &DeliveryRequest,
     ) -> Result<DeliverySnapshot, DomainError> {
-        let identities = match cursor {
-            Some(cursor) if name.is_none() && names.is_none() => decode_batch_cursor(cursor)
-                .ok()
-                .map(|state| Cow::Owned(state.names)),
-            Some(_) => None,
-            None => names.map(Cow::Borrowed),
-        };
-        if let Some(identities) = identities {
-            if identities.len() > batch::MAX_BATCH_NAMES {
+        let cursor = request.cursor.as_deref();
+        let has_lookup =
+            request.name.is_some() || request.skill_id.is_some() || request.level.is_some();
+        if request.names.is_some()
+            || request.levels.is_some()
+            || cursor.is_some_and(|cursor| cursor.starts_with(BATCH_PREFIX))
+        {
+            if has_lookup {
                 return Ok(DeliverySnapshot::default());
             }
+            let identities = match cursor {
+                Some(cursor) if request.names.is_none() && request.levels.is_none() => {
+                    decode_batch_cursor(cursor)
+                        .ok()
+                        .map(|state| Cow::Owned(state.names))
+                }
+                Some(_) => None,
+                None => request.names.as_deref().map(Cow::Borrowed),
+            };
+            let Some(identities) = identities.filter(|names| names.len() <= batch::MAX_BATCH_NAMES)
+            else {
+                return Ok(DeliverySnapshot::default());
+            };
             let mut seen = HashSet::new();
             let owners: Vec<&str> = identities
                 .iter()
@@ -230,19 +259,41 @@ impl crate::registry::Registry {
                 .map(|requirement| requirement.skill)
                 .filter(|name| seen.insert(*name))
                 .collect();
-            return self.delivery_snapshot_for_names(context, &owners).await;
+            return self
+                .delivery_snapshot_for_owners(context, None, &owners)
+                .await;
         }
-        match name.filter(|_| cursor.is_none()) {
-            Some(name) => self.delivery_snapshot_for_names(context, &[name]).await,
-            None => Ok(DeliverySnapshot::default()),
-        }
+        let continuation;
+        let (id, name) = match cursor {
+            Some(_) if has_lookup => return Ok(DeliverySnapshot::default()),
+            Some(cursor) => {
+                let Ok(state) = decode_cursor(cursor, Kind::Skill) else {
+                    return Ok(DeliverySnapshot::default());
+                };
+                continuation = state.skill_id;
+                (Some(continuation.as_str()), None)
+            }
+            None => (request.skill_id.as_deref(), request.name.as_deref()),
+        };
+        // Match the stored ID's exact text while keeping the indexed UUID lookup.
+        let id = id.and_then(|text| {
+            Uuid::parse_str(text)
+                .ok()
+                .filter(|id| id.to_string() == text)
+        });
+        self.delivery_snapshot_for_owners(context, id, name.as_slice())
+            .await
     }
 
-    async fn delivery_snapshot_for_names(
+    async fn delivery_snapshot_for_owners(
         &self,
         context: &ToolContext,
+        id: Option<Uuid>,
         names: &[&str],
     ) -> Result<DeliverySnapshot, DomainError> {
+        if id.is_none() && names.is_empty() {
+            return Ok(DeliverySnapshot::default());
+        }
         let project = context
             .project_id
             .as_deref()
@@ -252,12 +303,23 @@ impl crate::registry::Registry {
         let snapshot = self
             .pool()
             .read_snapshot(async |tx| -> Result<_, Failure> {
+                let mut owners = Vec::new();
+                if let Some(id) = id
+                    && let Some(owner) = repo::delivery_owner(tx, id).await?
+                {
+                    owners.push(owner);
+                }
+                if owners.is_empty() {
+                    for name in names {
+                        if let Some(skill) = repo::by_name(tx, project, name).await?
+                            && let Some(owner) = repo::delivery_owner(tx, skill.id).await?
+                        {
+                            owners.push(owner);
+                        }
+                    }
+                }
                 let mut documents = Vec::new();
-                for name in names {
-                    let Some(skill) = repo::by_name(tx, project, name).await? else {
-                        continue;
-                    };
-                    let owner = repo::delivery_owner(tx, skill).await?;
+                for owner in owners {
                     let files = delivery_companions(tx, owner.id).await?;
                     let owner_index = documents.len();
                     documents.push(owner);
