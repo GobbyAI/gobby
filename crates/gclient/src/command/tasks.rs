@@ -1,0 +1,203 @@
+//! Dormant operator task reads.
+
+use std::path::Path;
+
+use reqwest::Method;
+use serde_json::{json, Value};
+
+use super::{OperatorClient, OperatorOutput};
+use crate::command::CommandError;
+
+const TASK_TOOL: &[&str] = &["api", "mcp", "gobby-tasks", "tools", "get_task"];
+
+/// Run the dormant tasks group using arguments after `tasks`.
+pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
+    let reference = match arguments {
+        [verb, reference] if verb == "show" && !reference.starts_with('-') => reference,
+        [verb, separator, reference] if verb == "show" && separator == "--" => reference,
+        _ => {
+            return OperatorOutput::from_error(CommandError::usage(
+                "usage: gobby tasks show TASK_ID",
+            ))
+        }
+    };
+    show(reference.trim(), cwd, client)
+        .await
+        .unwrap_or_else(OperatorOutput::from_error)
+}
+
+async fn show(
+    reference: &str,
+    cwd: &Path,
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
+    if reference.is_empty() {
+        return Ok(not_found(
+            "Error: Task reference cannot be empty".to_owned(),
+        ));
+    }
+    let project = client.resolve_project(cwd, None).await?;
+    let numeric = reference.bytes().all(|byte| byte.is_ascii_digit());
+    let scoped = reference.starts_with('#')
+        || numeric
+        || (reference.contains('.')
+            && reference
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())));
+    if scoped && project.is_none() {
+        return Ok(not_found(format!("Task '{reference}' not found")));
+    }
+    let normalized = numeric.then(|| format!("#{reference}"));
+    let reference = normalized.as_deref().unwrap_or(reference);
+    let task = match get_task(client, project.as_deref(), reference, true).await? {
+        TaskLookup::Found(task) => task,
+        TaskLookup::Missing(error) => {
+            let message = if scoped {
+                format!("Task '{reference}' not found: {error}")
+            } else {
+                format!("Task '{reference}' not found")
+            };
+            return Ok(not_found(message));
+        }
+    };
+
+    // The discovery card resolves blocker refs. Read full lifecycle fields only
+    // for a card that shows a closed or escalated task.
+    let state = &task["state"];
+    let lifecycle = if flag(state, "is_closed") || flag(state, "is_escalated") {
+        let id = required_text(&task, "id")?;
+        match get_task(client, project.as_deref(), id, false).await? {
+            TaskLookup::Found(details) => Some(details),
+            TaskLookup::Missing(_) => None,
+        }
+    } else {
+        None
+    };
+    render_show(&task, lifecycle.as_ref())
+}
+
+enum TaskLookup {
+    Found(Value),
+    Missing(String),
+}
+
+async fn get_task(
+    client: &OperatorClient,
+    project: Option<&str>,
+    reference: &str,
+    brief: bool,
+) -> Result<TaskLookup, CommandError> {
+    let arguments = json!({"task_id": reference, "brief": brief});
+    let mut body = client
+        .request(Method::POST, TASK_TOOL, &[], project, Some(&arguments))
+        .await?
+        .into_json()?;
+    let result = body.get("result").unwrap_or(&body);
+    if result.get("found") == Some(&Value::Bool(false)) {
+        let error = text(result, "error").unwrap_or("task not found");
+        return Ok(TaskLookup::Missing(error.to_owned()));
+    }
+    if body["success"] != true {
+        return Err(CommandError {
+            code: 1,
+            message: text(result, "error")
+                .unwrap_or("task lookup failed")
+                .to_owned(),
+        });
+    }
+    if !body["result"].is_object() {
+        return Err(CommandError::connection("invalid task response"));
+    }
+    Ok(TaskLookup::Found(body["result"].take()))
+}
+
+fn render_show(task: &Value, lifecycle: Option<&Value>) -> Result<OperatorOutput, CommandError> {
+    let state = &task["state"];
+    let yes_no = |key| if flag(state, key) { "yes" } else { "no" };
+    let mut lines = vec![
+        format!("Task: {}", required_text(task, "title")?),
+        format!("ID: {}", required_text(task, "id")?),
+    ];
+    if let Some(sequence) = task["seq_num"].as_i64().filter(|sequence| *sequence != 0) {
+        lines.push(format!("Ref: #{sequence}"));
+    }
+    let owner = text(state, "claimed_by_session_id").unwrap_or("-");
+    let priority = task["priority"]
+        .as_i64()
+        .ok_or_else(|| CommandError::connection("invalid task priority in daemon response"))?;
+    lines.extend([
+        format!("Owner Session: {owner}"),
+        format!("Blocked: {}", yes_no("is_blocked")),
+        format!("Escalated: {}", yes_no("is_escalated")),
+        format!("Closed: {}", yes_no("is_closed")),
+        format!("Priority: {priority}"),
+        format!("Type: {}", required_text(task, "task_type")?),
+        format!("Created: {}", required_text(task, "created_at")?),
+        format!("Updated: {}", required_text(task, "updated_at")?),
+    ]);
+    let detail = lifecycle.map_or(state, |detail| &detail["state"]);
+    for (key, label) in [
+        ("closed_at", "Closed At"),
+        ("closed_reason", "Closed Reason"),
+        ("closed_in_session_id", "Closed In Session"),
+        ("closed_commit_sha", "Closed Commit"),
+        ("escalated_at", "Escalated At"),
+        ("escalation_reason", "Escalation Reason"),
+    ] {
+        if let Some(value) = text(detail, key) {
+            lines.push(format!("{label}: {value}"));
+        }
+    }
+    if let Some(labels) = task["labels"]
+        .as_array()
+        .filter(|labels| !labels.is_empty())
+    {
+        let labels = labels.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+        lines.push(format!("Labels: {}", labels.join(", ")));
+    }
+    if let Some(dependencies) = task["dependencies"]["blocked_by"].as_array() {
+        let mut blockers = dependencies
+            .iter()
+            .filter(|row| !flag(&row["state"], "is_closed"))
+            .filter_map(|row| Some((text(row, "id").unwrap_or_default(), text(row, "ref")?)))
+            .collect::<Vec<_>>();
+        blockers.sort_by_key(|(id, _)| *id);
+        if !blockers.is_empty() {
+            let references = blockers
+                .into_iter()
+                .map(|(_, reference)| reference)
+                .collect::<Vec<_>>();
+            lines.push(format!("Blocked By: {}", references.join(", ")));
+        }
+    }
+    if let Some(description) = text(task, "description") {
+        lines.extend([String::new(), description.to_owned()]);
+    }
+    let mut stdout = lines.join("\n");
+    stdout.push('\n');
+    Ok(OperatorOutput {
+        stdout,
+        ..OperatorOutput::default()
+    })
+}
+
+fn flag(value: &Value, key: &str) -> bool {
+    value[key].as_bool().unwrap_or(false)
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value[key].as_str().filter(|text| !text.is_empty())
+}
+
+fn required_text<'a>(value: &'a Value, key: &str) -> Result<&'a str, CommandError> {
+    value[key]
+        .as_str()
+        .ok_or_else(|| CommandError::connection(format!("invalid task {key} in daemon response")))
+}
+
+fn not_found(message: String) -> OperatorOutput {
+    OperatorOutput {
+        stderr: format!("{message}\n"),
+        ..OperatorOutput::default()
+    }
+}
