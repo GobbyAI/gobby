@@ -21,6 +21,11 @@ use tokio::sync::Semaphore;
 /// Longest any row waits on a barrier before failing instead of hanging.
 const GUARD: Duration = Duration::from_secs(30);
 
+/// Budget for a barrier that must expire on a held, failing or refused hook: long enough for
+/// the unheld work ahead of it (earlier settlements, the dispatch itself, a pass's database
+/// reads) to finish on a loaded host, so the expiry is always the held hook's.
+const EXPIRY: Duration = Duration::from_secs(3);
+
 /// How the gated dispatcher answers one envelope; `Settled` when unscripted.
 enum Step {
     Fail,
@@ -231,7 +236,7 @@ fn stalled_dispatch_times_out_and_its_pass_finishes_later() {
     let release = Arc::new(Semaphore::new(0));
     let gate = Gate::new(&inbox, [(c.clone(), Step::Hold(release.clone()))]);
     let drain = drain(&hub, &inbox, &gate);
-    let fields_after = barrier(&runtime, &drain, Duration::from_millis(300));
+    let fields_after = barrier(&runtime, &drain, EXPIRY);
     assert_eq!(
         fields_after,
         timed_out(2, &["run-held"], &[LOCAL], (1, 0, 0))
@@ -243,7 +248,7 @@ fn stalled_dispatch_times_out_and_its_pass_finishes_later() {
     // A second barrier that expires waiting on the held pass reports the same residue, has
     // replayed nothing, and leaves no pass queued behind the held one.
     assert_eq!(
-        barrier(&runtime, &drain, Duration::from_millis(300)),
+        barrier(&runtime, &drain, EXPIRY),
         timed_out(0, &["run-held"], &[LOCAL], (1, 0, 0))
     );
     let late = residue_id("late");
@@ -321,11 +326,7 @@ fn retained_hook_is_retried_until_the_budget_ends() {
     let id = residue_id("failing");
     let path = inbox.put(&id, &hook(LOCAL));
     let gate = Gate::new(&inbox, [(id.clone(), Step::Fail)]);
-    let fields_after = barrier(
-        &runtime,
-        &drain(&hub, &inbox, &gate),
-        Duration::from_secs(1),
-    );
+    let fields_after = barrier(&runtime, &drain(&hub, &inbox, &gate), EXPIRY);
     assert_eq!(fields_after, timed_out(0, &[], &[LOCAL], (1, 0, 0)));
     assert!(gate.calls().len() >= 2, "each pass dispatches it again");
     assert!(path.exists());
@@ -446,7 +447,7 @@ fn stop_ends_the_leftover_pass_and_admits_no_more() {
     let never = Arc::new(Semaphore::new(0));
     let gate = Gate::new(&inbox, [(a.clone(), Step::HoldClaimed(never))]);
     let drain = drain(&hub, &inbox, &gate);
-    assert!(barrier(&runtime, &drain, Duration::from_millis(300)).timed_out);
+    assert!(barrier(&runtime, &drain, EXPIRY).timed_out);
     let waiting = runtime.spawn({
         let drain = drain.clone();
         async move {
@@ -503,7 +504,7 @@ fn stop_reports_a_pass_it_could_not_end() {
     let (release, blocked) = mpsc::channel();
     let gate = Gate::new(&inbox, [(a.clone(), Step::Blocking(Mutex::new(blocked)))]);
     let drain = drain(&hub, &inbox, &gate);
-    assert!(barrier(&runtime, &drain, Duration::from_millis(300)).timed_out);
+    assert!(barrier(&runtime, &drain, EXPIRY).timed_out);
     let stopped = runtime.block_on(guarded(drain.stop(Duration::from_millis(200))));
     release.send(()).unwrap();
     assert!(
@@ -586,11 +587,7 @@ fn refusal_whose_file_was_replaced_counts_nothing() {
     let inbox = Inbox::new();
     inbox.put(&id, &hook(LOCAL));
     let gate = Gate::new(&inbox, [(id.clone(), Step::ReplaceRejected(replacement))]);
-    let fields_after = barrier(
-        &runtime,
-        &drain(&hub, &inbox, &gate),
-        Duration::from_millis(300),
-    );
+    let fields_after = barrier(&runtime, &drain(&hub, &inbox, &gate), EXPIRY);
     assert_eq!(fields_after, timed_out(0, &[], &[LOCAL_TWO], (1, 0, 0)));
     assert_eq!(gate.calls(), vec![id]);
 }

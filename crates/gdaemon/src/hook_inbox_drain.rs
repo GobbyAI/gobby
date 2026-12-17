@@ -3,7 +3,9 @@
 //! [`DrainFields`], and the startup barrier over such passes (`barrier`).
 //!
 //! Dormant: nothing registers it for `RecoverySlot::HookInboxDrain` until the flip.
-//! The machine is the hub's own, given at construction and never read from an envelope.
+//! The machine is the hub's own: the drain reads its Gobby home's `machine_id` at each pass,
+//! refuses the pass when that read fails, and never takes the machine from a caller or an
+//! envelope. An envelope is admitted only when it names that machine exactly.
 //! Hook envelopes run through an injected [`ReplayDispatch`] and delivery receipts through
 //! the injected [`ReceiptAck`]; this module makes no HTTP call.
 
@@ -17,7 +19,8 @@ use anyhow::{Context, Result};
 use gobby_core::{
     durable_file::FileLock,
     family::{FamilyContext, lifecycle::HookError},
-    hook_ledger::{Ledger, envelope_timestamp_ms_from_inbox_path},
+    hook_ledger::{EpochScope, Ledger, envelope_timestamp_ms_from_inbox_path},
+    machine::read_machine_id_from_home,
     postgres_pool::{Pool, TransactionError},
     recovery_step::{DrainFields, NativeRecoveryStep, StepInput, StepOutput},
     route_family::BoxFut,
@@ -131,7 +134,8 @@ pub struct HubInboxDrain {
 
 struct Core {
     pool: Arc<Pool>,
-    hub_machine: Uuid,
+    /// The Gobby home whose `machine_id` names the hub, read at each pass.
+    gobby_home: PathBuf,
     inbox: PathBuf,
     ledger: Ledger,
     dispatch: Arc<dyn ReplayDispatch>,
@@ -142,6 +146,35 @@ struct Core {
     passes: Mutex<barrier::Passes>,
     /// The budgets of the barriers now waiting, renewed by each hook a pass settles.
     budgets: Mutex<Vec<Arc<barrier::Budget>>>,
+}
+
+/// The hub's machine for one pass: the home's `machine_id` text as written, and its UUID.
+struct Hub {
+    text: String,
+    id: Uuid,
+}
+
+impl Hub {
+    /// Reads the hub's machine from `gobby_home`. A missing, empty, unreadable or non-UUID
+    /// machine id refuses the pass.
+    async fn read(gobby_home: &Path) -> Result<Self, HookError> {
+        let home = gobby_home.to_owned();
+        let text = tokio::task::spawn_blocking(move || read_machine_id_from_home(&home))
+            .await
+            .map_err(ordinary)?
+            .map_err(|error| ordinary(format!("hub machine unavailable: {}", error.code())))?;
+        let id = Uuid::try_parse(&text)
+            .map_err(|_| ordinary("hub machine unavailable: machine_id is not a UUID"))?;
+        Ok(Self { text, id })
+    }
+
+    /// Admits an envelope naming this machine exactly, with no verified node identity.
+    fn admits(&self, envelope_machine: Option<&str>) -> bool {
+        matches!(
+            EpochScope::admit(envelope_machine, None, Ok(self.text.as_str())),
+            Ok(EpochScope::Local)
+        )
+    }
 }
 
 /// What a supported envelope is, as Python's `load_envelope` validates it.
@@ -161,15 +194,10 @@ impl HubInboxDrain {
         dispatch: Arc<dyn ReplayDispatch>,
         receipts: Arc<dyn ReceiptAck>,
     ) -> Self {
-        // RED stub (order 4024): the signature only; the GREEN reads the machine per pass.
-        let hub_machine = gobby_core::machine::read_machine_id_from_home(&gobby_home)
-            .ok()
-            .and_then(|machine| Uuid::try_parse(&machine).ok())
-            .unwrap_or_default();
         Self {
             core: Arc::new(Core {
                 pool,
-                hub_machine,
+                gobby_home,
                 ledger: Ledger::new(inbox.clone()),
                 inbox,
                 dispatch,
@@ -190,6 +218,8 @@ impl Core {
         if self.stopping() {
             return Err(ordinary("the drain is stopping"));
         }
+        // The hub is the home's machine, read before the pass touches the inbox.
+        let hub = Hub::read(&self.gobby_home).await?;
         let inbox = self.inbox.clone();
         let lock = tokio::task::spawn_blocking(move || {
             let lock = prepare_drain(&inbox)?;
@@ -211,7 +241,7 @@ impl Core {
                 break;
             }
             match self
-                .drain_file(&path, restart_horizon_ms, &lock, &mut timed_out)
+                .drain_file(&hub, &path, restart_horizon_ms, &lock, &mut timed_out)
                 .await
             {
                 Ok(0) => (),
@@ -291,6 +321,7 @@ impl Core {
     /// the file for the next pass.
     async fn drain_file(
         &self,
+        hub: &Hub,
         path: &Path,
         horizon_ms: i64,
         lock: &Arc<FileLock>,
@@ -317,7 +348,7 @@ impl Core {
             generation,
         } = shape
         {
-            self.settle_receipt(path, id, receipt_id, generation, &identity)
+            self.settle_receipt(hub, path, id, receipt_id, generation, &identity)
                 .await?;
             return Ok(0);
         }
@@ -331,20 +362,19 @@ impl Core {
         }
         let live = self.ledger.is_active(id, None).await?;
         let processed = self.ledger.is_processed(id).await?;
-        let disposition = self.decide(id, map, age, processed, live).await;
+        let disposition = self.decide(hub, id, map, age, processed, live).await;
         if disposition != "execute" {
             return self.apply(id, path, disposition, &identity).await;
         }
-        if text(
+        if !hub.admits(text(
             map.get("input_data")
                 .and_then(|data| data.get("machine_id")),
-        ) != Some(self.hub_machine.to_string().as_str())
-        {
+        )) {
             return Ok(quarantine(path, "hook_machine_mismatch", &identity)
                 .await?
                 .into());
         }
-        let Some(binding) = self.binding_on_hub(map).await else {
+        let Some(binding) = self.binding_on_hub(hub, map).await else {
             return Ok(0);
         };
         self.ledger.clear_stale(id, None).await?;
@@ -356,7 +386,7 @@ impl Core {
                     self.ledger
                         .mark_processed(id, None, text(map.get("hook_type")))
                         .await?;
-                    let disposition = self.decide(id, map, age, true, false).await;
+                    let disposition = self.decide(hub, id, map, age, true, false).await;
                     self.apply(id, path, disposition, &identity).await
                 };
                 if let Err(error) = settled.await {
@@ -399,6 +429,7 @@ impl Core {
 
     async fn decide(
         &self,
+        hub: &Hub,
         id: &str,
         envelope: &Map<String, Value>,
         age_seconds: f64,
@@ -407,8 +438,8 @@ impl Core {
     ) -> &'static str {
         decide_replay(
             &self.pool,
-            self.hub_machine,
-            self.hub_machine,
+            hub.id,
+            hub.id,
             ReplayRequest {
                 envelope_id: id,
                 envelope,
@@ -476,19 +507,27 @@ impl Core {
     /// the hub after its match. This recheck reads the fence's session by id alone under a
     /// row lock and compares its machine here, so a session that moved is retained. The
     /// lock ends with the read; the dispatcher's mutation fence holds every effect to the
-    /// binding answered here. `None` retains, a failed read included.
-    async fn binding_on_hub(&self, envelope: &Map<String, Value>) -> Option<ReplayBinding> {
+    /// binding answered here. `None` retains, a failed read included. A named session with
+    /// no row is authorized absence and replays unbound: its provider id never finds a
+    /// different row, which could bind another session.
+    async fn binding_on_hub(
+        &self,
+        hub: &Hub,
+        envelope: &Map<String, Value>,
+    ) -> Option<ReplayBinding> {
+        let unbound = ReplayBinding {
+            hub_machine: hub.id,
+            session: None,
+        };
         let checked = async {
             if let Some(session) =
                 named_session(envelope).and_then(|named| Uuid::try_parse(named).ok())
-                && let Some(owner) = self.owner_of(session).await?
             {
-                return Ok::<_, anyhow::Error>(self.bind(session, owner));
+                return Ok::<_, anyhow::Error>(match self.owner_of(session).await? {
+                    Some(owner) => Self::bind(hub, session, owner),
+                    None => Some(unbound),
+                });
             }
-            let unbound = ReplayBinding {
-                hub_machine: self.hub_machine,
-                session: None,
-            };
             let (Some(external_id), Some(source)) = (
                 provider_session_id(envelope.get("input_data")),
                 text(envelope.get("source")),
@@ -496,7 +535,7 @@ impl Core {
                 return Ok(Some(unbound));
             };
             let status: StatusSink = Arc::new(|_| {});
-            let rows = HookRows::new(&self.pool, &status, None, self.hub_machine);
+            let rows = HookRows::new(&self.pool, &status, None, hub.id);
             let Some(session) = rows
                 .find_by_external_id_any_project(external_id, source, Some(TERMINAL_SESSION_TYPE))
                 .await?
@@ -504,7 +543,7 @@ impl Core {
                 return Ok(Some(unbound));
             };
             Ok(match self.owner_of(session.id).await? {
-                Some(owner) => self.bind(session.id, owner),
+                Some(owner) => Self::bind(hub, session.id, owner),
                 None => Some(unbound),
             })
         };
@@ -515,9 +554,9 @@ impl Core {
     }
 
     /// A binding for a session row on the hub; another machine's row has none.
-    fn bind(&self, id: Uuid, (machine, project_id): (Uuid, Uuid)) -> Option<ReplayBinding> {
-        (machine == self.hub_machine).then_some(ReplayBinding {
-            hub_machine: self.hub_machine,
+    fn bind(hub: &Hub, id: Uuid, (machine, project_id): (Uuid, Uuid)) -> Option<ReplayBinding> {
+        (machine == hub.id).then_some(ReplayBinding {
+            hub_machine: hub.id,
             session: Some(CheckedSession { id, project_id }),
         })
     }
@@ -545,6 +584,7 @@ impl Core {
     /// not definitively settled: the file stays, with no acknowledgment.
     async fn settle_receipt(
         &self,
+        hub: &Hub,
         path: &Path,
         id: &str,
         receipt_id: &str,
@@ -564,7 +604,7 @@ impl Core {
         };
         let carriers = match self
             .receipts
-            .acknowledge(self.hub_machine, receipt_id, generation, id)
+            .acknowledge(hub.id, receipt_id, generation, id)
             .await
         {
             ReceiptAckOutcome::Committed {
