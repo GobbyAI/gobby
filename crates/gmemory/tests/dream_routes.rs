@@ -6,6 +6,7 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use gobby_core::{
+    admission::{Admission as HttpAdmission, AgentClaims, Caller, Confinement, Refusal},
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
     schema::{SchemaRunner, schema_identity},
@@ -27,20 +28,29 @@ use uuid::Uuid;
 
 const ROOT: &str = "/memory/dream";
 const PROJECT: Uuid = Uuid::from_u128(0x29dd00aa_3014_4e59_8bbb_73000bf26552);
-const FAILED: Uuid = Uuid::from_u128(0x29dd00aa_3014_4e59_8bbb_73000ca26552);
 const FORFEITED: Uuid = Uuid::from_u128(0x29dd00aa_3014_4e59_8bbb_73000cb26552);
 const COMPLETED: Uuid = Uuid::from_u128(0x29dd00aa_3014_4e59_8bbb_73000cc26552);
+const REVERT_FAILURE: Uuid = Uuid::from_u128(0x29dd00aa_3014_4e59_8bbb_73000ce26552);
 const UNKNOWN: Uuid = Uuid::from_u128(0x29dd00aa_3014_4e59_8bbb_73000cd26552);
 const FIXTURE: &str = r#"
 INSERT INTO projects (id, name) VALUES
   ('29dd00aa-3014-4e59-8bbb-73000bf26552', 'dream route fixture');
-INSERT INTO memory_dream_runs (id, project_id, status, error) VALUES
+INSERT INTO memories (id, project_id, content, created_at, updated_at, tags) VALUES
   ('29dd00aa-3014-4e59-8bbb-73000ca26552', '29dd00aa-3014-4e59-8bbb-73000bf26552',
-   'failed', 'invalid dream prompt'),
+   'dream route fixture memory', '2025-01-01 00:00:00+00', '2025-01-01 00:00:00+00', '[]');
+INSERT INTO prompts (id, name, content, variables, scope, project_id) VALUES
+  (gen_random_uuid(), 'memory/dream', '{% if candidates %}{{ candidates }}{% endif %}', '{}',
+   'project', '29dd00aa-3014-4e59-8bbb-73000bf26552');
+INSERT INTO memory_dream_runs (id, project_id, status, error) VALUES
   ('29dd00aa-3014-4e59-8bbb-73000cb26552', '29dd00aa-3014-4e59-8bbb-73000bf26552',
    'revert_forfeited', NULL),
   ('29dd00aa-3014-4e59-8bbb-73000cc26552', '29dd00aa-3014-4e59-8bbb-73000bf26552',
+   'completed', NULL),
+  ('29dd00aa-3014-4e59-8bbb-73000ce26552', '29dd00aa-3014-4e59-8bbb-73000bf26552',
    'completed', NULL);
+INSERT INTO memory_dream_snapshots (run_id, memory_id, action, before_data, applied)
+VALUES ('29dd00aa-3014-4e59-8bbb-73000ce26552', '29dd00aa-3014-4e59-8bbb-73000ca26552',
+        'keep', '[]', TRUE);
 "#;
 
 struct Planner;
@@ -90,12 +100,30 @@ async fn setup() -> (RunDatabase, Arc<MemoryDreamService<Planner>>) {
 }
 
 async fn request(router: &Router, method: Method, path: &str, input: Value) -> (StatusCode, Value) {
+    request_as(
+        router,
+        method,
+        path,
+        input,
+        HttpAdmission::Admitted(Caller::BreakGlass),
+    )
+    .await
+}
+
+async fn request_as(
+    router: &Router,
+    method: Method,
+    path: &str,
+    input: Value,
+    admission: HttpAdmission,
+) -> (StatusCode, Value) {
     let response = router
         .clone()
         .oneshot(
             Request::builder()
                 .method(method)
                 .uri(path)
+                .extension(admission)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(input.to_string()))
                 .expect("build HTTP request"),
@@ -193,33 +221,44 @@ async fn dream_status_matches_python() {
 #[tokio::test]
 async fn unsupported_dream_prompt_status_is_waived() {
     let (_db, service) = setup().await;
-    let router = MemoryFamily::dream_http_fixture(Some(Arc::clone(&service)));
+    let run = service
+        .run(&DreamRunRequest {
+            project_id: Some(PROJECT),
+            dry_run: true,
+            ..DreamRunRequest::default()
+        })
+        .await
+        .expect("execute the run with the fixture prompt override");
+    assert_eq!(run.error.as_deref(), Some("invalid dream prompt"));
+    let router = MemoryFamily::dream_http_fixture(Some(service));
     let (status, body) = request(
         &router,
         Method::GET,
-        &format!("{ROOT}/{FAILED}"),
+        &format!("{ROOT}/{}", run.id),
         Value::Null,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["run"]["status"], "failed");
     assert_eq!(body["run"]["error"], "invalid dream prompt: memory/dream");
-    assert_eq!(
-        service
-            .status(FAILED)
-            .await
-            .unwrap()
-            .unwrap()
-            .error
-            .as_deref(),
-        Some("invalid dream prompt")
-    );
 }
 
 #[tokio::test]
 async fn dream_revert_status_is_waived() {
     let (_db, service) = setup().await;
     let router = MemoryFamily::dream_http_fixture(Some(service));
+    let (status, body) = request(
+        &router,
+        Method::POST,
+        &format!("{ROOT}/{REVERT_FAILURE}/revert"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body["detail"],
+        "Failed to revert 1 memory dream snapshot(s)"
+    );
     let (status, body) = request(
         &router,
         Method::POST,
@@ -284,4 +323,103 @@ async fn dream_failed_launch_returns_internal_server_error() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(body["success"], false);
     assert_eq!(body["status"], "failed");
+}
+
+#[tokio::test]
+async fn dream_admission_refuses_agents_before_body_or_run_access() {
+    let (db, service) = setup().await;
+    let router = MemoryFamily::dream_http_fixture(Some(service));
+    let agent = HttpAdmission::Admitted(Caller::Agent(AgentClaims {
+        kind: "session".into(),
+        session_id: Uuid::new_v4().to_string(),
+        project_id: PROJECT.to_string(),
+        machine_id: Uuid::new_v4().to_string(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 0,
+        exp: i64::MAX,
+    }));
+    let (status, body) = request_as(&router, Method::POST, ROOT, json!({}), agent.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "route_not_permitted");
+    let (status, body) = request_as(
+        &router,
+        Method::POST,
+        ROOT,
+        json!({"project_id": "invalid"}),
+        agent,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "route_not_permitted");
+    let count: i64 = tokio::task::spawn_blocking(move || {
+        connect_readwrite_without_grant(db.url())
+            .expect("open private run database")
+            .query_one("SELECT count(*) FROM memory_dream_runs", &[])
+            .expect("count the original seeded runs")
+            .get(0)
+    })
+    .await
+    .expect("read private run count");
+    assert_eq!(count, 3);
+}
+
+#[tokio::test]
+async fn dream_front_door_refusals_take_precedence() {
+    let router = MemoryFamily::dream_http_fixture::<Planner>(None);
+    let (status, body) = request_as(
+        &router,
+        Method::POST,
+        ROOT,
+        json!({"project_id": "invalid"}),
+        HttpAdmission::Unauthenticated,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "missing_auth");
+    let rejection = Refusal::new(StatusCode::FORBIDDEN, Some("fixture_refused"));
+    let (status, body) = request_as(
+        &router,
+        Method::POST,
+        ROOT,
+        json!({}),
+        HttpAdmission::Rejected(rejection),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "fixture_refused");
+}
+
+#[tokio::test]
+async fn dream_confined_browser_can_read_status_but_cannot_trigger_or_revert() {
+    let (_db, service) = setup().await;
+    let router = MemoryFamily::dream_http_fixture(Some(service));
+    let browser = HttpAdmission::Admitted(Caller::BrowserConfined(Confinement {
+        user_id: Uuid::new_v4().to_string(),
+        project_id: Uuid::new_v4().to_string(),
+        session_id: Some(Uuid::new_v4().to_string()),
+        run_id: None,
+        expires_at: i64::MAX,
+    }));
+    let (status, body) = request_as(
+        &router,
+        Method::GET,
+        &format!("{ROOT}/{COMPLETED}"),
+        Value::Null,
+        browser.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["run"]["id"], json!(COMPLETED));
+    let (status, _) = request_as(&router, Method::POST, ROOT, json!({}), browser.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = request_as(
+        &router,
+        Method::POST,
+        &format!("{ROOT}/{COMPLETED}/revert"),
+        Value::Null,
+        browser,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

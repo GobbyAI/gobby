@@ -4,6 +4,8 @@ pub mod background;
 mod backup;
 mod config;
 pub mod dream;
+#[path = "http/dream.rs"]
+mod dream_http;
 pub mod graph;
 mod http;
 pub mod mcp;
@@ -22,7 +24,7 @@ use axum::{
     http::{Method, request::Parts},
 };
 use gobby_core::{
-    admission::{Admission, Caller},
+    admission::{Admission, BrowserScope, Caller, ObjectScope},
     family::{
         FamilyContext,
         lifecycle::{Activation, FamilyMode, HookError},
@@ -35,6 +37,7 @@ use store::MemoryStore;
 /// Memory's lifecycle supplies the store after the front door builds its router.
 pub struct MemoryFamily {
     state: OnceLock<Arc<OnceLock<MemoryStore>>>,
+    dream: OnceLock<dream_http::DreamBinding>,
     records_bound: bool,
     /// Set by the record fixture's first start. Without it the family admits nothing.
     gate: OnceLock<Gate>,
@@ -43,6 +46,7 @@ pub struct MemoryFamily {
 /// The memory family registered with the front door.
 pub static MEMORY: MemoryFamily = MemoryFamily {
     state: OnceLock::new(),
+    dream: OnceLock::new(),
     records_bound: false,
     gate: OnceLock::new(),
 };
@@ -97,18 +101,35 @@ impl MemoryFamily {
         mcp::write_tools::WriteTool::from_name(tool).is_some()
     }
 
-    /// Bind the record handlers for an isolated contract fixture that supplies admission.
-    #[doc(hidden)]
-    pub fn dream_http_fixture<P: dream::DreamPlanner>(
-        _service: Option<Arc<dream::MemoryDreamService<P>>>,
-    ) -> Router {
-        Router::new()
+    /// Bind the dream service to routers already constructed for this family.
+    pub fn bind_dream_http<P: dream::DreamPlanner + Send + 'static>(
+        &self,
+        service: Arc<dream::MemoryDreamService<P>>,
+    ) -> bool {
+        self.dream_binding().set(service).is_ok()
     }
 
+    #[doc(hidden)]
+    pub fn dream_http_fixture<P: dream::DreamPlanner + Send + 'static>(
+        service: Option<Arc<dream::MemoryDreamService<P>>>,
+    ) -> Router {
+        let family = Self::record_fixture();
+        if let Some(service) = service {
+            family.bind_dream_http(service);
+        }
+        <Self as RouteFamily<()>>::router(&family)
+    }
+
+    fn dream_binding(&self) -> &dream_http::DreamBinding {
+        self.dream.get_or_init(Arc::default)
+    }
+
+    /// Bind the record handlers for an isolated contract fixture that supplies admission.
     #[doc(hidden)]
     pub fn record_fixture() -> Self {
         Self {
             state: OnceLock::new(),
+            dream: OnceLock::new(),
             records_bound: true,
             gate: OnceLock::new(),
         }
@@ -286,10 +307,13 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
     }
 
     fn prefixes(&self) -> &'static [&'static str] {
-        &[http::PREFIX]
+        &[http::PREFIX, dream_http::PREFIX]
     }
 
     fn claims(&self, parts: &Parts) -> bool {
+        if dream_http::claims(&parts.method, parts.uri.path()) {
+            return true;
+        }
         self.records_bound
             && self.state().get().is_some()
             && self.gate.get().is_some_and(Gate::admits)
@@ -302,11 +326,16 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
     }
 
     fn router(&self) -> Router<S> {
+        let router = dream_http::router(Arc::clone(self.dream_binding()));
         if self.records_bound {
-            http::router(Arc::clone(self.state()))
+            router.merge(http::router(Arc::clone(self.state())))
         } else {
-            Router::new()
+            router
         }
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(self)
     }
 
     fn start<'a>(&'a self, context: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
@@ -335,5 +364,11 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
             }
             Ok(())
         })
+    }
+}
+
+impl BrowserScope for MemoryFamily {
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
+        dream_http::status_request(method, path).then_some(ObjectScope::ProjectSelector)
     }
 }

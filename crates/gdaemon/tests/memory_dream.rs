@@ -1,6 +1,9 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use axum::http::Method;
+use axum::{
+    body::Body,
+    http::{Method, StatusCode},
+};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_daemon::front_door::{
     FrontDoorState, auth::AuthState, health::BackendState, routes::RouteTable,
@@ -21,4 +24,9 @@ async fn dream_routes_use_the_dormant_memory_family() {
     assert!(!default_table.native_path(&state, &Method::POST, "/memory/dream", false));
     assert!(native_table.native_path(&state, &Method::POST, "/memory/dream", false));
     assert!(!native_table.native_path(&state, &Method::POST, "/memory/dreaming", false));
+    let request = axum::http::Request::post("/memory/dream")
+        .body(Body::from("malformed request body"))
+        .expect("build unauthenticated trigger request");
+    let response = native_table.dispatch(&state, request).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
