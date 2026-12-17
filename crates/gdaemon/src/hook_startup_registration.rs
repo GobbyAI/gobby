@@ -6,6 +6,7 @@ use gobby_ingress::{
     sessions::{
         coordinator::{StartupKey, StartupMark, StartupRegistration},
         lookup::BindingRow,
+        startup_deferral::StartupMarkWriter,
     },
 };
 use gobby_sessions::hook_rows::{HookRegistration, HookRows, RegistrationParent};
@@ -187,6 +188,13 @@ impl StartupRegistration for HookStartupRegistration<'_> {
                 .await
                 .map_err(unavailable)
         })
+    }
+}
+
+impl StartupMarkWriter for HookStartupRegistration<'_> {
+    fn record_mark<'a>(&'a self, _key: StartupKey<'a>) -> BoxFut<'a, Result<(), DispatchError>> {
+        // RED stub (order 4112): the write arrives with GREEN 4113.
+        Box::pin(async { Ok(()) })
     }
 }
 
