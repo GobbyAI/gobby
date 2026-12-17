@@ -695,6 +695,41 @@ async def test_service_health_marks_by_its_bound_when_the_client_never_closes(
     assert [reply["ok"] for reply in finished] == [True]
 
 
+async def test_service_health_keeps_one_probe_while_the_last_one_is_still_closing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(families, "GRAPH_PING_TIMEOUT_SECONDS", 0.05)
+    owner = owner_of(config=graph_config())
+    ping = mock.AsyncMock(return_value=True)
+    release, closed = asyncio.Event(), asyncio.Event()
+
+    async def close(_client: FalkorClient) -> None:
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+        closed.set()
+
+    with (
+        mock.patch.object(FalkorClient, "ping", ping),
+        mock.patch.object(FalkorClient, "close", close),
+    ):
+        async with scheduled(owner) as plan:
+            try:
+                await plan.run_attempt(SERVICE_HEALTH, 1)
+                stuck = await plan.run_attempt(SERVICE_HEALTH, 2)
+                while_stuck = (ping.await_count, set(owner.degraded_services))
+            finally:
+                release.set()
+            async with asyncio.timeout(FINISH_BOUND_SECONDS):
+                await closed.wait()
+            recovered = await plan.run_attempt(SERVICE_HEALTH, 3)
+
+    assert while_stuck == (1, {"falkordb"}), "the second attempt opens no second probe"
+    assert ping.await_count == 2, "a closed probe lets the next attempt ping again"
+    assert owner.degraded_services == set()
+    assert [reply["ok"] for reply in (*stuck, *recovered)] == [True, True]
+
+
 async def test_service_health_logs_a_failed_ping_without_the_client_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
