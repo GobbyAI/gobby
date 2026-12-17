@@ -8,6 +8,7 @@ pub mod preparation;
 pub mod refs;
 pub mod startup_deferral;
 pub mod terminal_context;
+pub mod verified_identity;
 
 #[cfg(test)]
 mod test_support;

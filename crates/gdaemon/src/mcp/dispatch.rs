@@ -66,12 +66,12 @@ impl CallContext {
             .map_or(cap, |deadline| cap.min(deadline))
     }
 
-    /// The final call authorized by the in-process hook rewrite.
+    /// The final call authorized by the in-process hook policy.
     pub fn native_rewrite_stamp(&self) -> Option<&CanonicalCall> {
         self.native_rewrite_stamp.get()
     }
 
-    pub(super) fn authorize_native_rewrite(
+    pub(crate) fn authorize_native_rewrite(
         &self,
         call: &CanonicalCall,
         scope: AuthorizedScope,
