@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_agents::effects::EffectFailure;
 
-use crate::node_commands::{CancelPayload, ReplyResult, ReportAgent, ReportBody, ReportExit};
+use crate::node_commands::{
+    CancelPayload, CancelSignal, ReplyResult, ReportAgent, ReportBody, ReportExit, StoppedResult,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TerminalKey<'a> {
@@ -193,20 +195,52 @@ pub enum DeadRunState {
     Terminal,
 }
 
+/// Select the settlement for a row that `consume` confirmed absent.
+/// A pending row stays pending until its attempt is strictly older than `in_doubt`;
+/// it then fails only after the fence's reply proves the spawn stopped.
 pub fn select_absent_settlement(
-    _key: TerminalKey<'_>,
-    _state: TerminalState<'_>,
-    _attempt_started_at: DateTime<Utc>,
-    _now: DateTime<Utc>,
-    _in_doubt: TimeDelta,
+    key: TerminalKey<'_>,
+    state: TerminalState<'_>,
+    attempt_started_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    in_doubt: TimeDelta,
 ) -> AbsentSettlement {
-    AbsentSettlement::Wait
+    match state {
+        TerminalState::Started { .. } => AbsentSettlement::MarkExited,
+        TerminalState::Pending => {
+            let in_doubt = now
+                .checked_sub_signed(in_doubt)
+                .is_some_and(|cutoff| attempt_started_at < cutoff);
+            if !in_doubt {
+                return AbsentSettlement::Wait;
+            }
+            AbsentSettlement::Fence(CancelPayload {
+                run_id: key.run_id.to_owned(),
+                terminal_id: Some(key.terminal_id.to_owned()),
+                signal: CancelSignal::Kill,
+                close_terminal: Some(true),
+            })
+        }
+    }
 }
 
-pub fn fence_proves_stop(_reply: Result<&ReplyResult, &EffectFailure>) -> bool {
-    false
+/// Whether a fence reply proves the spawn stopped: a typed `stopped` true, or the
+/// node's `not_found` because it runs nothing for the run. Anything else proves nothing.
+pub fn fence_proves_stop(reply: Result<&ReplyResult, &EffectFailure>) -> bool {
+    match reply {
+        Ok(result) => matches!(
+            result,
+            ReplyResult::Stopped(StoppedResult { stopped: true })
+        ),
+        Err(failure) => failure.code == "not_found",
+    }
 }
 
-pub fn select_dead_cleanup(_run: DeadRunState, _dead_reason: Option<&str>) -> Option<&str> {
-    None
+/// The cleanup reason for a settled row's run: only a present nonterminal run with
+/// a dead reason from the shared remote idle owner, passed through unchanged.
+pub fn select_dead_cleanup(run: DeadRunState, dead_reason: Option<&str>) -> Option<&str> {
+    match run {
+        DeadRunState::Active => dead_reason,
+        DeadRunState::Missing | DeadRunState::Terminal => None,
+    }
 }
