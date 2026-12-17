@@ -40,11 +40,19 @@ GraphNamespaceLister = Callable[[], Awaitable[list[str]]]
 _ABANDONED_CLOSES: set[asyncio.Task[Any]] = set()
 
 
+def _build_store(build: Callable[[], Any]) -> Any:
+    """The store client, or the error building it: a shield whose caller left logs a raise."""
+    try:
+        return build()
+    except Exception as exc:
+        return exc
+
+
 def _close_abandoned_store(build: asyncio.Task[Any]) -> None:
-    """Close the store a cancelled listing left building, or read the build's error, unlogged."""
-    if build.cancelled() or build.exception() is not None:
+    """Close the store a cancelled listing left building; a failed build has nothing to close."""
+    if build.cancelled() or isinstance(store := build.result(), Exception):
         return
-    closing = asyncio.ensure_future(build.result().aclose())
+    closing = asyncio.ensure_future(store.aclose())
     _ABANDONED_CLOSES.add(closing)
     closing.add_done_callback(_abandoned_close_ended)
 
@@ -68,12 +76,15 @@ async def list_graph_namespaces(
     # The constructor sends a blocking INFO, so it runs in a thread, off the event loop.
     build = asyncio.create_task(
         asyncio.to_thread(
-            FalkorDB,
-            host=host,
-            port=port,
-            password=password,
-            socket_timeout=_SOCKET_TIMEOUT_SECONDS,
-            socket_connect_timeout=_CONNECT_TIMEOUT_SECONDS,
+            _build_store,
+            functools.partial(
+                FalkorDB,
+                host=host,
+                port=port,
+                password=password,
+                socket_timeout=_SOCKET_TIMEOUT_SECONDS,
+                socket_connect_timeout=_CONNECT_TIMEOUT_SECONDS,
+            ),
         )
     )
     try:
@@ -81,6 +92,8 @@ async def list_graph_namespaces(
     except asyncio.CancelledError:
         build.add_done_callback(_close_abandoned_store)
         raise
+    if isinstance(store, Exception):
+        raise store
     project_ids: set[str] = set()
     try:
         if graph_name not in await store.list_graphs():
