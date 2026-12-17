@@ -10,6 +10,8 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
 const SERVER: &str = "gobby-skills";
 const TOOL: &str = "get_skill";
 const GET_FILE: &str = "get_skill_file";
@@ -175,7 +177,14 @@ fn routed_companion_reference_continues_and_credits_only_on_completion() {
     let (mut reply, phases) = hub.runtime.block_on(selected_tool(
         &skills,
         GET_FILE,
-        Map::from_iter([("name".into(), json!(NAME)), ("path".into(), json!(PATH))]),
+        Map::from_iter([
+            (
+                "skill_id".into(),
+                json!("4e000000-0000-4000-8000-000000000011"),
+            ),
+            ("name".into(), json!(SECOND)),
+            ("path".into(), json!(PATH)),
+        ]),
     ));
     assert_eq!(
         reply["result"]["view"], "brief",
@@ -183,9 +192,95 @@ fn routed_companion_reference_continues_and_credits_only_on_completion() {
     );
     assert_eq!(phases, ["before"]);
     assert_eq!(reply["result"]["page"]["complete"], false);
+    let cursor = reply["result"]["page"]["next_cursor"]
+        .as_str()
+        .expect("first reference cursor");
+    let refusal = json!({"success":false,"error":"fixture policy refused reference continuation"});
+    let (denied_reply, phases) = hub.runtime.block_on(async {
+        let denied = Worker::new([Step::Result(json!({"decision":"deny","payload":refusal}))]);
+        let tools = NativeTools::new(
+            registry(&skills),
+            selected(&denied, GET_FILE),
+            Arc::new(FixtureSessions),
+        );
+        let reply = call_on(
+            tools,
+            GET_FILE,
+            Map::from_iter([("cursor".into(), json!(cursor))]),
+        )
+        .await;
+        (reply, denied.script.phases())
+    });
+    assert_eq!(denied_reply, refusal);
+    assert_eq!(phases, ["before"]);
+    assert_eq!(completion_state(&mut db), (vec![], json!({})));
+
+    let (mixed, phases) = hub.runtime.block_on(selected_tool(
+        &skills,
+        GET_FILE,
+        Map::from_iter([
+            ("cursor".into(), json!(cursor)),
+            ("path".into(), json!(PATH)),
+        ]),
+    ));
+    assert_eq!(mixed["error_code"], "invalid_cursor");
+    assert_eq!(phases, ["before"]);
+
+    let mut payload: Json =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor).expect("cursor encoding"))
+            .expect("cursor payload");
+    let mut wrong_kind = payload.clone();
+    wrong_kind["kind"] = json!("skill");
+    let wrong_kind =
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&wrong_kind).expect("wrong tool cursor"));
+    let (wrong, phases) = hub.runtime.block_on(selected_tool(
+        &skills,
+        GET_FILE,
+        Map::from_iter([("cursor".into(), json!(wrong_kind))]),
+    ));
+    assert_eq!(wrong["error_code"], "invalid_cursor");
+    assert_eq!(wrong["message"], "Cursor belongs to a different tool");
+    assert_eq!(phases, ["before"]);
+
+    payload["path"] = json!("references/absent.md");
+    let forged = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("forged path cursor"));
+    let (stale, phases) = hub.runtime.block_on(selected_tool(
+        &skills,
+        GET_FILE,
+        Map::from_iter([("cursor".into(), json!(forged))]),
+    ));
+    assert_eq!(
+        stale,
+        json!({
+            "success": false, "error_code": "stale_cursor", "message": "Cursor file no longer exists",
+            "restart": "Call get_skill_file again without cursor to restart."
+        })
+    );
+    assert_eq!(phases, ["before"]);
+    assert_eq!(completion_state(&mut db), (vec![], json!({})));
+
+    let (full, phases) = hub.runtime.block_on(selected_tool(
+        &skills,
+        GET_FILE,
+        Map::from_iter([
+            ("name".into(), json!(NAME)),
+            ("path".into(), json!(PATH)),
+            ("brief".into(), json!(false)),
+        ]),
+    ));
+    assert_eq!(phases, ["before"]);
+    assert_eq!(full["result"]["view"], "full");
+    assert_eq!(full["result"]["file"]["file_type"], "reference");
+    assert_eq!(full["result"]["file"]["size_bytes"], len);
+    assert_eq!(full["result"]["file"]["content_hash"], "fixture-long");
+    assert_ne!(full["result"]["page"]["content_hash"], "fixture-long");
+    assert_eq!(full["result"]["page"]["complete"], false);
+    assert_eq!(completion_state(&mut db), (vec![], json!({})));
+
     let mut remaining = content.as_str();
     loop {
         let page = &reply["result"]["page"];
+        assert_eq!(reply["result"]["file"]["skill_name"], NAME);
         assert_eq!(reply["result"]["file"]["path"], PATH);
         let chunk = reply["result"]["file"]["content"]
             .as_str()
@@ -243,6 +338,40 @@ fn routed_companion_manifest_matches_managed_files() {
         "the managed manifest is routed: {reply}"
     );
     assert_eq!(phases, ["before"]);
+    assert_eq!(completion_state(&mut db), (vec![], json!({})));
+
+    let oversized_path = format!("references/{}.md", "long".repeat(260));
+    db.execute(
+        "INSERT INTO skill_files (id, skill_id, path, file_type, content, content_hash, size_bytes)
+         VALUES ('4e000000-0000-4000-8000-000000000066', '4e000000-0000-4000-8000-000000000011',
+                 $1, 'reference', 'Private fixture bytes', 'private-fixture-hash', 21),
+                ('4e000000-0000-4000-8000-000000000077', '4e000000-0000-4000-8000-000000000022',
+                 'references/other.md', 'reference', 'Other skill bytes', 'other-fixture-hash', 17)",
+        &[&oversized_path],
+    )
+    .expect("seed omitted and unrelated manifest entries");
+    let (filtered, phases) = hub.runtime.block_on(selected_tool(
+        &skills,
+        GET_FILES,
+        Map::from_iter([
+            ("name".into(), json!(NAME)),
+            ("path_prefix".into(), json!("references/")),
+            ("after_path".into(), json!("references/guide.md")),
+        ]),
+    ));
+    assert_eq!(phases, ["before"]);
+    assert_eq!(filtered["result"]["files"], json!([]));
+    assert_eq!(filtered["result"]["total_files"], 0);
+    assert_eq!(filtered["result"]["omitted_oversized_path_count"], 1);
+    let filtered = filtered.to_string();
+    for private in [
+        oversized_path.as_str(),
+        "references/other.md",
+        "Private fixture bytes",
+        "private-fixture-hash",
+    ] {
+        assert!(!filtered.contains(private));
+    }
     assert_eq!(completion_state(&mut db), (vec![], json!({})));
 }
 
@@ -395,7 +524,11 @@ fn selected_skill_delivery_uses_verified_dispatch_project() {
         let default = BackendTable::compiled_default(&tools);
         assert_eq!(
             default.entries().collect::<Vec<_>>(),
-            [(&ToolKey::new(SERVER, TOOL), Backend::Proxy)]
+            [
+                (&ToolKey::new(SERVER, TOOL), Backend::Proxy),
+                (&ToolKey::new(SERVER, GET_FILE), Backend::Proxy),
+                (&ToolKey::new(SERVER, GET_FILES), Backend::Proxy),
+            ]
         );
         assert_eq!(
             call(tools, default, arguments.clone()).await,
