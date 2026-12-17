@@ -149,3 +149,119 @@ fn audit_rows(hub: &Hub) -> Result<Vec<AuditRow>> {
         })
         .collect()
 }
+
+#[test]
+fn unchanged_gateway_allow_binds_the_verified_scope() -> Result<()> {
+    use axum::http::Request;
+    use gobby_core::admission::{Admission, Caller};
+    use gobby_daemon::front_door::internal_call::VerifiedCredential;
+    use gobby_daemon::mcp::authority::EffectAuthority;
+
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let (mut inbound, ()) = Request::new(()).into_parts();
+    inbound
+        .extensions
+        .insert(Admission::Admitted(Caller::Browser {
+            user_id: "fixture-user".into(),
+        }));
+    inbound
+        .extensions
+        .insert(VerifiedCredential::BrowserCookie("fixture-cookie".into()));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let authority = runtime
+        .block_on(EffectAuthority::from_verified(&inbound, &hub.pool))
+        .map_err(|error| anyhow!("verify fixture authority: {error:?}"))?;
+    let caller = CallContext::new(SESSION, None).with_authority(authority);
+    let call = call();
+    let result = runtime.block_on(passes.gateway.before(&caller, &call));
+    assert!(matches!(result, Ok(PolicyOutcome::Allow)), "{result:?}");
+    let scope = caller.authorized_scope.get();
+    assert_eq!(
+        scope.map(|scope| (
+            scope.session_id(),
+            scope.project_id(),
+            scope.dispatch_project_id()
+        )),
+        Some((Some(SESSION), Some(PROJECT), Some(PROJECT))),
+        "the allowed call carries the session and inferred project to dispatch",
+    );
+    assert_eq!(
+        caller.native_rewrite_stamp(),
+        Some(&call),
+        "the decision is bound to the exact canonical call",
+    );
+    Ok(())
+}
+
+#[test]
+fn gateway_uses_only_a_registered_local_overlay_as_working_directory() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let primary = tempfile::tempdir()?;
+    let overlay = tempfile::tempdir()?;
+    let primary = primary.path().to_str().expect("UTF-8 fixture checkout");
+    let overlay = overlay.path().to_str().expect("UTF-8 fixture overlay");
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+         VALUES ($1::text::uuid, $2::text::uuid, $3)",
+        &[&HUB, &PROJECT, &primary],
+    )?;
+    admin.execute(
+        "UPDATE sessions SET workspace_path = $1 WHERE id = $2::text::uuid",
+        &[&overlay, &SESSION],
+    )?;
+    seed_rule(
+        &hub,
+        "fixture-gateway-overlay-cwd",
+        10,
+        json!({"event": "before_tool", "effects": [
+            {"type": "set_variable", "variable": "fixture_gateway_seen", "value": true},
+            {"type": "set_variable", "variable": "fixture_gateway_cwd",
+             "value": "{{ event.metadata.project_path }}"}
+        ]}),
+    )?;
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let call = call();
+    let decided = || {
+        runtime.block_on(
+            passes
+                .gateway
+                .before(&CallContext::new(SESSION, Some(PROJECT.to_owned())), &call),
+        )
+    };
+    let overlay_id = "cde047c5-470a-4501-bc32-ece24ad4205f";
+    admin.execute(
+        "INSERT INTO worktrees (id, machine_id, project_id, worktree_path)
+         VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4)",
+        &[&overlay_id, &HUB, &PROJECT, &overlay],
+    )?;
+    assert!(matches!(decided(), Ok(PolicyOutcome::Allow)));
+    assert_eq!(
+        super::session_variables(&hub)?.get("fixture_gateway_cwd"),
+        Some(&json!(overlay)),
+        "the registered overlay supplies the gateway policy's path",
+    );
+    admin.execute(
+        "DELETE FROM worktrees WHERE id = $1::text::uuid",
+        &[&overlay_id],
+    )?;
+    admin.execute(
+        "UPDATE session_variables SET variables = variables - 'fixture_gateway_seen'
+         WHERE session_id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    assert!(
+        matches!(decided(), Err(PolicyError::Refused)),
+        "the recorded workspace cannot become a working directory after its registration ends",
+    );
+    assert!(!super::session_variables(&hub)?.contains_key("fixture_gateway_seen"));
+    Ok(())
+}
