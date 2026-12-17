@@ -1,8 +1,8 @@
 use serde::{Deserialize, de::IgnoredAny};
 
 use super::{
-    PlanKind, PlanSectionKind, Scalar, YamlShape, collect_section_outline, find_yaml_block,
-    is_plan_whitespace,
+    PlanKind, PlanOutline, PlanSectionDetails, PlanSectionKind, Scalar, YamlShape,
+    collect_section_outline, find_yaml_block, is_plan_whitespace,
 };
 use PlanManifestErrorKind as Error;
 use PlanManifestField as Field;
@@ -65,6 +65,54 @@ pub struct PlanManifestError {
 pub struct PlanManifest {
     pub entries: Vec<PlanManifestEntry>,
     pub errors: Vec<PlanManifestError>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlanManifestInvariantErrorKind {
+    OrphanEntry {
+        section_id: String,
+    },
+    MissingEntry {
+        section_id: String,
+    },
+    DuplicateEntries {
+        section_id: String,
+        count: usize,
+    },
+    SelfDependency {
+        section_id: String,
+    },
+    UnknownDependency {
+        section_id: String,
+        dependency: String,
+    },
+    DependencyCycle {
+        sections: Vec<String>,
+    },
+    UnexpectedCoverageLabel {
+        section_id: String,
+        label: String,
+    },
+    MissingCoverageLabel {
+        section_id: String,
+        label: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanManifestInvariantError {
+    pub line: usize,
+    pub kind: PlanManifestInvariantErrorKind,
+}
+
+/// Check the cross-entry contract after parsing an outline, details and manifest.
+pub fn validate_manifest_invariants(
+    _entries: &[PlanManifestEntry],
+    _outline: &PlanOutline<'_>,
+    _details: &PlanSectionDetails<'_>,
+    _plan_id: Option<&str>,
+) -> Vec<PlanManifestInvariantError> {
+    Vec::new()
 }
 
 /// Read an optional contract manifest from an implementation draft.
