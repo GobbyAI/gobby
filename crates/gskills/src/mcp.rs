@@ -2,6 +2,7 @@
 
 mod companions;
 mod hubs;
+mod install;
 
 use std::sync::Arc;
 
@@ -20,11 +21,13 @@ use crate::registry::Registry;
 pub struct DeliveryFamily {
     registry: Arc<Registry>,
     hubs: Option<Arc<HubReads>>,
+    install: Option<Arc<InstallFixture>>,
 }
 
 impl DeliveryFamily {
     /// Select the fixture install composition.
-    pub fn with_install_fixture(self, _install: Arc<InstallFixture>) -> Self {
+    pub fn with_install_fixture(mut self, install: Arc<InstallFixture>) -> Self {
+        self.install = Some(install);
         self
     }
 
@@ -32,6 +35,7 @@ impl DeliveryFamily {
         Self {
             registry,
             hubs: None,
+            install: None,
         }
     }
 
@@ -74,6 +78,9 @@ impl ToolFamily for DeliveryFamily {
         tools.extend(companions::tools(&self.registry));
         if let Some(hubs) = &self.hubs {
             tools.extend(hubs::tools(hubs));
+        }
+        if let Some(install) = &self.install {
+            tools.push(install::tool(install));
         }
         ToolServer::new("gobby-skills", "Skills registry and delivery", tools)
     }

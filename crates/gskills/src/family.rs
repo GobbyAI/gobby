@@ -10,7 +10,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::RouteFamily;
 use uuid::Uuid;
 
-use crate::http::{HttpServices, claims, hubs as hub_http, router};
+use crate::http::{HttpServices, claims, hubs as hub_http, install as install_http, router};
 use crate::hubs::HubReads;
 use crate::install::InstallFixture;
 use crate::registry::Registry;
@@ -20,16 +20,19 @@ use crate::scanner::Scanner;
 pub struct SkillsFamily {
     http: Option<HttpServices>,
     hubs: Option<Arc<HubReads>>,
+    install: Option<Arc<InstallFixture>>,
 }
 
 pub static SKILLS: SkillsFamily = SkillsFamily {
     http: None,
     hubs: None,
+    install: None,
 };
 
 impl SkillsFamily {
     /// Select the fixture install and import composition.
-    pub fn with_install_fixture(self, _install: Arc<InstallFixture>) -> Self {
+    pub fn with_install_fixture(mut self, install: Arc<InstallFixture>) -> Self {
+        self.install = Some(install);
         self
     }
 
@@ -52,17 +55,22 @@ impl SkillsFamily {
                 default_project,
             }),
             hubs: None,
+            install: None,
         }
     }
 
     fn owns_hub_read(&self, method: &Method, path: &str) -> bool {
         self.hubs.is_some() && hub_http::claims(method, path)
     }
+
+    fn owns_install(&self, method: &Method, path: &str) -> bool {
+        self.install.is_some() && install_http::claims(method, path)
+    }
 }
 
 impl BrowserScope for SkillsFamily {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        if self.owns_hub_read(method, path) {
+        if self.owns_hub_read(method, path) || self.owns_install(method, path) {
             Some(ObjectScope::Refuse)
         } else if method == Method::GET && claims(method, path) {
             Some(ObjectScope::ProjectSelector)
@@ -86,11 +94,14 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for SkillsFamily {
     }
 
     fn router(&self) -> Router<S> {
-        let routes = router(self.http.clone());
-        match &self.hubs {
-            Some(hubs) => routes.merge(hub_http::router(Arc::clone(hubs))),
-            None => routes,
+        let mut routes = router(self.http.clone());
+        if let Some(hubs) = &self.hubs {
+            routes = routes.merge(hub_http::router(Arc::clone(hubs)));
         }
+        if let Some(install) = &self.install {
+            routes = routes.merge(install_http::router(Arc::clone(install)));
+        }
+        routes
     }
 
     fn claims(&self, parts: &Parts) -> bool {
@@ -98,7 +109,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for SkillsFamily {
     }
 
     fn preflight_owned(&self, method: &Method, path: &str) -> bool {
-        self.owns_hub_read(method, path) || claims(method, path)
+        self.owns_hub_read(method, path) || self.owns_install(method, path) || claims(method, path)
     }
 
     fn browser_scope(&self) -> Option<&dyn BrowserScope> {

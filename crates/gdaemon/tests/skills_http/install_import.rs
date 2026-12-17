@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -6,8 +7,9 @@ use anyhow::Result;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
-use gobby_core::admission::{Admission, Caller};
+use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
@@ -132,6 +134,7 @@ fn mcp(install: Option<Arc<InstallFixture>>) -> Result<ToolRegistry> {
 
 fn caller() -> ToolContext {
     ToolContext {
+        project_id: Some(Uuid::from_u128(99).to_string()),
         caller: Some(ToolCaller::Session {
             session_id: "fixture-session".into(),
             user_id: Some("fixture-user".into()),
@@ -263,5 +266,200 @@ async fn bound_mcp_install_matches_descriptor_and_project_scope() -> Result<()> 
         *acquired.lock().expect("acquisition trace"),
         [(InstallSource::Import("field-notes".into()), Some(PROJECT))]
     );
+    Ok(())
+}
+
+fn guarded_fixture(
+    scanner: Scanner,
+    acquire: impl Fn() -> Result<Vec<InstallSnapshot>, DomainError> + Send + Sync + 'static,
+) -> (Arc<InstallFixture>, Arc<AtomicUsize>) {
+    let publishes = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&publishes);
+    let install = InstallFixture::new(
+        scanner,
+        move |_, _| std::future::ready(acquire()),
+        move |_, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(Ok(InstallReceipt {
+                id: SKILL,
+                record: Value::Null,
+            }))
+        },
+    );
+    (Arc::new(install), publishes)
+}
+
+#[tokio::test]
+async fn bound_install_blocks_rejected_companions_before_publish() -> Result<()> {
+    const RULE: &str =
+        r#"[{"id":"fixture-marker","severity":"HIGH","pattern":"FIXTURE_REVIEW_MARKER"}]"#;
+    for (rules, path, status, message) in [
+        (
+            RULE,
+            COMPANION,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Skill failed security scan",
+        ),
+        (
+            "[]",
+            COMPANION,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Security scanner unavailable",
+        ),
+        (
+            RULE,
+            "references//notes.md",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Security scanner unavailable",
+        ),
+    ] {
+        let (install, publishes) = guarded_fixture(Scanner::from_rules_json(rules), move || {
+            Ok(vec![InstallSnapshot {
+                skill: ParsedSkill {
+                    name: "field-notes".into(),
+                    body: "Record the location.".into(),
+                    ..ParsedSkill::default()
+                },
+                files: BTreeMap::from([(path.into(), b"FIXTURE_REVIEW_MARKER".to_vec())]),
+                origin: InstallOrigin::Hub,
+                source_path: "fixture-hub/field-notes".into(),
+                source_ref: None,
+            }])
+        });
+        let family = SkillsFamily::default().with_install_fixture(Arc::clone(&install));
+        assert_eq!(
+            post(
+                &family,
+                HUB_INSTALL,
+                json!({"hub_name":"fixture-hub","slug":"field-notes"})
+            )
+            .await?,
+            (status, json!({"detail":message}))
+        );
+        let registry = mcp(Some(install))?;
+        assert_eq!(
+            registry
+                .call(
+                    SERVER,
+                    INSTALL_TOOL,
+                    caller(),
+                    json!({"source":"fixture-hub:field-notes"})
+                )
+                .await?,
+            json!({"success":false,"error":message})
+        );
+        assert_eq!(publishes.load(Ordering::Relaxed), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bound_install_checks_admission_before_acquisition() -> Result<()> {
+    let acquired = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&acquired);
+    let (install, publishes) = guarded_fixture(Scanner::embedded(), move || {
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok(Vec::new())
+    });
+    let family = SkillsFamily::default().with_install_fixture(Arc::clone(&install));
+    let mut router: Router = family.router();
+    for (admission, status) in [
+        (Admission::Unauthenticated, StatusCode::UNAUTHORIZED),
+        (
+            Admission::Admitted(Caller::BrowserConfined(Confinement {
+                user_id: "fixture-user".into(),
+                project_id: PROJECT.to_string(),
+                session_id: None,
+                run_id: None,
+                expires_at: i64::MAX,
+            })),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Admission::Admitted(Caller::Agent(AgentClaims {
+                kind: "session".into(),
+                session_id: "fixture-session".into(),
+                project_id: PROJECT.to_string(),
+                machine_id: "fixture-machine".into(),
+                agent_run_id: None,
+                managed_execution_id: None,
+                exp: i64::MAX,
+                iat: 0,
+            })),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        for (path, body) in [
+            (IMPORT, json!({"source":"field-notes","project_id":PROJECT})),
+            (
+                HUB_INSTALL,
+                json!({"hub_name":"fixture-hub","slug":"field-notes","project_id":PROJECT}),
+            ),
+        ] {
+            let mut request = request(path, body)?;
+            request.extensions_mut().insert(admission.clone());
+            assert_eq!(router.call(request).await?.status(), status);
+        }
+    }
+    let registry = mcp(Some(install))?;
+    assert!(
+        matches!(registry.call(SERVER, INSTALL_TOOL, ToolContext::default(), json!({"source":"field-notes"})).await,
+        Err(ToolError::Failed { code, .. }) if code == "CALLER_REQUIRED")
+    );
+    let key = ToolContext {
+        caller: Some(ToolCaller::ApiKey {
+            user_id: "fixture-user".into(),
+        }),
+        project_id: Some(PROJECT.to_string()),
+        ..ToolContext::default()
+    };
+    let result = registry
+        .call(
+            SERVER,
+            INSTALL_TOOL,
+            key,
+            json!({"source":"field-notes","project_scoped":true}),
+        )
+        .await?;
+    assert_eq!(result["success"], false);
+    assert_eq!(acquired.load(Ordering::Relaxed), 0);
+    assert_eq!(publishes.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bound_hub_install_projects_safe_acquisition_errors() -> Result<()> {
+    let (install, publishes) = guarded_fixture(Scanner::embedded(), || {
+        Err(DomainError::new(
+            DomainErrorClass::Unavailable,
+            "fixture provider diagnostic",
+        ))
+    });
+    let family = SkillsFamily::default().with_install_fixture(Arc::clone(&install));
+    assert_eq!(
+        post(
+            &family,
+            HUB_INSTALL,
+            json!({"hub_name":"fixture-hub","slug":"field-notes"})
+        )
+        .await?,
+        (
+            StatusCode::BAD_GATEWAY,
+            json!({"detail":"Download failed: skill source unavailable"})
+        )
+    );
+    let registry = mcp(Some(install))?;
+    assert_eq!(
+        registry
+            .call(
+                SERVER,
+                INSTALL_TOOL,
+                caller(),
+                json!({"source":"fixture-hub:field-notes"})
+            )
+            .await?,
+        json!({"success":false,"error":"Skill source unavailable"})
+    );
+    assert_eq!(publishes.load(Ordering::Relaxed), 0);
     Ok(())
 }
