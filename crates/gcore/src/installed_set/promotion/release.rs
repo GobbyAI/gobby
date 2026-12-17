@@ -12,6 +12,8 @@ use crate::durable_file::durable_replace;
 use crate::installed_set::native_bin_name;
 use crate::version_pins::MANAGED_BIN_VERSION_PINS;
 
+pub mod native;
+
 #[cfg(test)]
 mod tests;
 
@@ -49,6 +51,41 @@ pub fn check_binary_release(
     require_managed_binary(name).map_err(|error| error.to_string())?;
     let version = probe_version(candidate)
         .ok_or_else(|| format!("{name}: candidate did not report a version; rebuild it"))?;
+    check_reported_release(
+        ReleaseCandidate {
+            name,
+            candidate,
+            bin_dir,
+            workspace,
+            source_identity,
+        },
+        version,
+        probe_version,
+        same_legacy_executable,
+    )
+}
+
+struct ReleaseCandidate<'a> {
+    name: &'a str,
+    candidate: &'a Path,
+    bin_dir: &'a Path,
+    workspace: bool,
+    source_identity: Option<&'a str>,
+}
+
+fn check_reported_release(
+    candidate: ReleaseCandidate<'_>,
+    version: String,
+    probe_version: impl Fn(&Path) -> Option<String>,
+    same_legacy_executable: impl FnOnce(&Path, &Path) -> bool,
+) -> Result<ReleaseIdentity, String> {
+    let ReleaseCandidate {
+        name,
+        candidate,
+        bin_dir,
+        workspace,
+        source_identity,
+    } = candidate;
     let source_identity = source_identity.filter(|source| !source.is_empty());
     if workspace && source_identity.is_none() {
         return Err(format!(

@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::{
     control::Inventory,
     repository::{self, Backend, State, Terminal},
+    workspace_placement::PlacementAttempt,
 };
 
 const RUNTIME_DEADLINE: Duration = Duration::from_secs(5);
@@ -40,6 +41,71 @@ pub enum ReconcileError {
 pub enum Observation<'a> {
     Accepted(&'a Inventory),
     Refused,
+}
+
+/// Match a post-reconciliation inventory to durable rows for occupancy recovery.
+/// The caller must authenticate the observation and fence the startup lease.
+pub fn match_reconciled_inventory<'a>(
+    machine: Uuid,
+    epochs: &crate::host::EpochSnapshot,
+    observation: Observation<'_>,
+    rows: &'a [Terminal],
+) -> Result<Vec<&'a Terminal>, ReconcileError> {
+    let Observation::Accepted(inventory) = observation else {
+        return Err(ReconcileError::Inventory("host observation refused".into()));
+    };
+    if epochs.machine_id != machine
+        || epochs.current_epoch.as_deref() != Some(inventory.epoch.as_str())
+        || epochs.exited_epochs.contains(&inventory.epoch)
+    {
+        return Err(ReconcileError::Inventory(
+            "host epoch is not current".into(),
+        ));
+    }
+    let entries = complete_entries(inventory)?;
+    let mut matched = Vec::with_capacity(entries.len());
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        if row.machine_id != machine || row.backend != Backend::Native || !seen.insert(row.id) {
+            return Err(ReconcileError::Inventory(
+                "invalid durable terminal set".into(),
+            ));
+        }
+        if let Some(entry) = entries.get(&row.id) {
+            if !entry.matches_reconciled(row, &inventory.epoch) {
+                return Err(ReconcileError::Inventory(format!(
+                    "host and durable identity differ for terminal {}",
+                    row.id
+                )));
+            }
+            matched.push(row);
+        } else if !undispatched_workspace_placement(row) {
+            return Err(ReconcileError::Inventory(format!(
+                "durable terminal {} is absent from the host",
+                row.id
+            )));
+        }
+    }
+    if matched.len() != entries.len() {
+        return Err(ReconcileError::Inventory(
+            "host contains a child without a reconciled durable terminal".into(),
+        ));
+    }
+    Ok(matched)
+}
+
+// Placement restore separately claims the durable attempt even if it never
+// reached the host. Any record of dispatch requires a matching child here.
+fn undispatched_workspace_placement(row: &Terminal) -> bool {
+    row.state == State::Pending
+        && row.host_epoch.is_none()
+        && row.locator.is_none()
+        && row.locator_key.is_none()
+        && row.process.is_none()
+        && row
+            .spawn_key
+            .as_deref()
+            .is_some_and(|key| PlacementAttempt::from_key(row.id, key).is_ok())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +174,53 @@ struct HostEntry {
 }
 
 impl HostEntry {
+    fn matches_reconciled(&self, row: &Terminal, epoch: &str) -> bool {
+        let Some(slot) = self.host_terminal_id.as_deref() else {
+            return false;
+        };
+        let process = row.process.as_ref();
+        let locator_slot = row
+            .locator
+            .as_ref()
+            .and_then(|locator| locator["host_terminal_id"].as_str());
+        let locator_key_matches = row
+            .locator_key
+            .as_ref()
+            .is_some_and(|key| *key == format!("native:{epoch}:{slot}"));
+        let state_matches = match (self.commit_state, row.state) {
+            (CommitState::Committed, State::Live) => {
+                row.host_epoch.as_deref() == Some(epoch)
+                    && locator_slot == Some(slot)
+                    && locator_key_matches
+            }
+            (CommitState::Prepared, State::Pending) => {
+                // Before commit, the durable process can precede the live epoch and locator.
+                row.host_epoch.as_deref().is_none_or(|bound| bound == epoch)
+                    && (row.locator.is_none() || locator_slot == Some(slot))
+                    && (row.locator_key.is_none() || locator_key_matches)
+            }
+            _ => false,
+        };
+        state_matches
+            && row.spawn_key.as_deref() == Some(self.spawn_key.as_str())
+            && process.and_then(|value| value["host_terminal_id"].as_str()) == Some(slot)
+            && process.and_then(|value| value["pgid"].as_i64()) == self.pgid.map(i64::from)
+            && self.matches_start_time(process.and_then(|value| value.get("start_time")))
+    }
+
+    fn matches_start_time(&self, stored: Option<&Value>) -> bool {
+        let Some(observed) = self.start_time.as_ref().and_then(Value::as_f64) else {
+            return false;
+        };
+        // The Python launcher persists integer seconds. Preserve full precision
+        // when the durable value carries a fractional timestamp.
+        match stored {
+            Some(value) if value.is_i64() => value.as_f64() == Some(observed.trunc()),
+            Some(value) => value.as_f64() == Some(observed),
+            None => false,
+        }
+    }
+
     fn slot(&self, id: Uuid) -> String {
         self.host_terminal_id
             .clone()
@@ -165,6 +278,30 @@ fn inventory_entries(inventory: &Inventory) -> Result<BTreeMap<Uuid, HostEntry>,
                 "duplicate durable identity {id}"
             )));
         }
+    }
+    Ok(entries)
+}
+
+fn complete_entries(inventory: &Inventory) -> Result<BTreeMap<Uuid, HostEntry>, ReconcileError> {
+    let entries = inventory_entries(inventory)?;
+    if entries.len() != inventory.terminals.len()
+        || inventory
+            .terminals
+            .iter()
+            .any(|value| value.get("commit_state").is_none())
+        || entries.values().any(|entry| {
+            entry.host_terminal_id.is_none()
+                || entry.pgid.is_none()
+                || !entry
+                    .start_time
+                    .as_ref()
+                    .and_then(Value::as_f64)
+                    .is_some_and(|time| time > 0.0)
+        })
+    {
+        return Err(ReconcileError::Inventory(
+            "incomplete host child identity".into(),
+        ));
     }
     Ok(entries)
 }

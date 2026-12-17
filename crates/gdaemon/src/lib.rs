@@ -45,6 +45,7 @@ pub mod lease;
 pub mod lifecycle;
 pub mod logging;
 pub mod mcp;
+pub mod mcp_client;
 pub mod native_pools;
 pub mod node_commands;
 pub mod nodes;

@@ -573,7 +573,7 @@ pub(super) async fn policy_route(
 ) -> Result<(CanonicalCall, Target), Value> {
     let not_after = *context
         .policy_not_after
-        .get_or_init(|| tokio::time::Instant::now() + policy.deadline());
+        .get_or_init(|| context.policy_deadline(policy.deadline()));
     let decided = tokio::time::timeout_at(not_after, policy.before(context, &call)).await;
     let native =
         |server: &str, tool: &str| matches!(table.dispatch(server, tool), Dispatch::Native(_));
