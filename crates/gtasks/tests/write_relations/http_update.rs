@@ -7,9 +7,10 @@
 //! names its task in any project (ruling 50). Statuses and bodies are the recordings', 500
 //! included (coordinator ruling fde6a478), except that a recorded 422 answers the same body with
 //! the `Validation` class's 400 under the fixture waivers in
-//! `tests/fixtures/tasks_validation_waivers.json`. Labels wait for the labels pair and refuse
-//! the whole request until then (a declared difference). Cases marked source-derived have no
-//! recording.
+//! `tests/fixtures/tasks_validation_waivers.json`. Labels (RED 4197) replace the whole list
+//! with no claim authority or live-session rule; only storage's security-review removal rule
+//! (`_label_policy.py:37-73`) applies, and an operator principal passes it
+//! (`tasks.py:374-379`). Cases marked source-derived have no recording.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +19,7 @@ use anyhow::{Result, anyhow, ensure};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
-use gobby_core::admission::{Admission, Caller, Confinement};
+use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
 use gobby_core::route_family::BoxFut;
 use gobby_tasks::closure::{
     ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
@@ -54,8 +55,9 @@ struct UpdateCase {
     sql: &'static str,
 }
 
-/// The answer the route gives to any `labels` key until the labels pair lands.
-const LABELS_WAIT: &str = "PATCH /api/tasks/{id} cannot change labels yet.";
+/// Storage's answer to a security-review removal by a caller that is not the operator.
+const SECURITY_REVIEW_OWNER: &str =
+    "Removing security-review requires the operator or authorized policy owner.";
 const UNIT_TEXT: &str = "synthetic large body text. ";
 
 fn recorded_cases() -> Vec<UpdateCase> {
@@ -462,7 +464,7 @@ async fn replay(
     Ok(())
 }
 
-/// Python's 21 recorded admitted PATCH calls other than the deferred labels pair.
+/// Python's 21 recorded admitted PATCH calls other than the two label calls.
 #[test]
 fn patch_replays_pythons_recorded_updates() -> Result<()> {
     for case in recorded_cases() {
@@ -471,10 +473,11 @@ fn patch_replays_pythons_recorded_updates() -> Result<()> {
     Ok(())
 }
 
-/// Labels wait for the labels pair: a body naming `labels`, null included, refuses the whole
-/// request with one fixed 400 answer, writes nothing and publishes nothing.
+/// Python's two recorded label calls (RED 4197): a list replaces the task's labels and `null`
+/// clears them, replayed as every other recorded update is, row delta and `task_updated` frame
+/// included.
 #[test]
-fn patch_refuses_labels_until_the_labels_pair() -> Result<()> {
+fn patch_replays_pythons_recorded_label_updates() -> Result<()> {
     for case in [
         update_case!(
             "tasks_http_update_labels",
@@ -487,42 +490,154 @@ fn patch_refuses_labels_until_the_labels_pair() -> Result<()> {
             None
         ),
     ] {
-        with_relations(async |client, pool, url| {
-            seed(&client, &case).await?;
-            let recording: Value = serde_json::from_str(case.json)?;
-            let columns: Vec<String> = ["id", "title", "labels", "updated_at"]
-                .map(str::to_owned)
-                .to_vec();
-            let before = table_rows(&client, "tasks", &columns).await?;
-            let publisher = Arc::new(RecordingPublisher::new(url.clone(), "tasks"));
-            let mut router = family_router(pool, Arc::clone(&publisher)).await?;
-            let mut body = recording["request"]["body"].clone();
-            body["title"] = json!("Unused");
-            let answer = patch(
-                &mut router,
-                recording["request"]["path"].as_str().unwrap_or_default(),
-                &body,
-            )
-            .await?;
-            ensure!(
-                answer == (StatusCode::BAD_REQUEST, json!({"detail": LABELS_WAIT})),
-                "{}: answered {answer:?}",
-                case.name
-            );
-            ensure!(
-                table_rows(&client, "tasks", &columns).await? == before,
-                "{}: a refused request changed a task",
-                case.name
-            );
-            ensure!(
-                publisher.publications.lock().unwrap().is_empty(),
-                "{}: a refused request published",
-                case.name
-            );
-            Ok(())
-        })?;
+        with_relations(async |client, pool, url| replay(&client, &url, pool, &case).await)?;
     }
     Ok(())
+}
+
+/// Overwrite one task's labels and drop any claim, as a fixture step.
+async fn set_labels(client: &Client, task: &str, labels: &Value) -> Result<()> {
+    client
+        .execute(
+            "UPDATE tasks SET labels = $2, claimed_by_session_id = NULL
+             WHERE id = $1::text::uuid",
+            &[&task, labels],
+        )
+        .await?;
+    Ok(())
+}
+
+/// The recorded label case's task path and id, seeded with security-review beside one label.
+async fn seed_reviewed(client: &Client) -> Result<(String, String)> {
+    let case = update_case!(
+        "tasks_http_update_labels",
+        "7a3c23a3-fa66-5f77-9ff0-8032948c879b",
+        None
+    );
+    seed(client, &case).await?;
+    let recording: Value = serde_json::from_str(case.json)?;
+    let path = recording["request"]["path"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let task = path.trim_start_matches("/api/tasks/").to_owned();
+    set_labels(client, &task, &json!(["security-review", "synthetic-red"])).await?;
+    Ok((path, task))
+}
+
+/// Source-derived (`tasks.py:374-379`, `_updates.py:260-268`, `_label_policy.py:37-73`,
+/// `auth_service.py:488-499, 581-598`, RED 4197): every caller the front door lets reach this
+/// route is the operator to storage's security-review rule. Python's request principal is
+/// `None` for break-glass, a verified front-door identity such as an API key, and a valid
+/// browser session; a managed agent bearer never reaches the route, because neither Python's
+/// `_AGENT_CAPABILITY_MATRIX` nor native's `AGENT_CAPABILITY_MATRIX`/`NATIVE_ONLY_ROWS` lists
+/// `/api/tasks` (pinned at admission by `crates/gdaemon/tests/admission_agent.rs`
+/// `every_matrix_row_equals_python_s_table_in_order` and
+/// `a_verified_token_off_the_matrix_is_route_not_permitted_with_no_liveness_read`). Each such
+/// caller drops security-review with a list or with `null`, and the removal is written.
+#[test]
+fn patch_removes_security_review_for_every_admitted_caller() -> Result<()> {
+    with_relations(async |client, pool, url| {
+        let (path, task) = seed_reviewed(&client).await?;
+        let publisher = Arc::new(RecordingPublisher::new(url.clone(), "tasks"));
+        let mut router = family_router(pool, Arc::clone(&publisher)).await?;
+        let callers = [
+            (
+                "api key",
+                Admission::Admitted(Caller::ApiKey {
+                    user_id: "update-user".into(),
+                    machine_id: "update-machine".into(),
+                    key_id: "update-key".into(),
+                }),
+            ),
+            ("break-glass", Admission::Admitted(Caller::BreakGlass)),
+            (
+                "browser",
+                Admission::Admitted(Caller::Browser {
+                    user_id: "update-user".into(),
+                }),
+            ),
+        ];
+        for (name, admission) in callers {
+            for (body, kept) in [
+                (
+                    json!({"labels": ["synthetic-red"]}),
+                    json!(["synthetic-red"]),
+                ),
+                (json!({"labels": null}), json!([])),
+            ] {
+                set_labels(&client, &task, &json!(["security-review", "synthetic-red"])).await?;
+                let (status, answer) =
+                    patch_as(&mut router, admission.clone(), &path, &body).await?;
+                ensure!(
+                    status == StatusCode::OK && answer["labels"] == kept,
+                    "{name} {body}: answered {status} {answer}"
+                );
+                let stored: Value = client
+                    .query_one(
+                        "SELECT labels FROM tasks WHERE id = $1::text::uuid",
+                        &[&task],
+                    )
+                    .await?
+                    .get(0);
+                ensure!(stored == kept, "{name} {body}: stored {stored}");
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Defense in depth only, not transport parity: Python's route is never reached by a managed
+/// agent bearer (see [`patch_removes_security_review_for_every_admitted_caller`]). Handed one
+/// directly, past the front door, the handler still treats it as no operator, so storage's rule
+/// refuses its security-review removal with the 400 Python's handler would give a non-`None`
+/// principal (`_label_policy.py:58-73`), whatever else the body sets, and nothing is written or
+/// published.
+#[test]
+fn patch_handler_refuses_a_managed_agents_security_review_removal() -> Result<()> {
+    with_relations(async |client, pool, url| {
+        let (path, _task) = seed_reviewed(&client).await?;
+        let columns: Vec<String> = ["id", "title", "labels", "updated_at"]
+            .map(str::to_owned)
+            .to_vec();
+        let publisher = Arc::new(RecordingPublisher::new(url.clone(), "tasks"));
+        let mut router = family_router(pool, Arc::clone(&publisher)).await?;
+        let agent = || {
+            Admission::Admitted(Caller::Agent(AgentClaims {
+                kind: "session".into(),
+                session_id: "0d6b1f3e-7a51-4c2e-9f80-3b4c5d6e7f01".into(),
+                project_id: "7a3c23a3-fa66-5f77-9ff0-8032948c879b".into(),
+                machine_id: "update-machine".into(),
+                agent_run_id: None,
+                managed_execution_id: None,
+                iat: 0,
+                exp: i64::MAX,
+            }))
+        };
+
+        let before = table_rows(&client, "tasks", &columns).await?;
+        for body in [
+            json!({"labels": ["synthetic-red"]}),
+            json!({"labels": null}),
+            json!({"labels": ["synthetic-red"], "title": "Unused"}),
+        ] {
+            let answer = patch_as(&mut router, agent(), &path, &body).await?;
+            let refused = (
+                StatusCode::BAD_REQUEST,
+                json!({"detail": SECURITY_REVIEW_OWNER}),
+            );
+            ensure!(answer == refused, "agent {body}: answered {answer:?}");
+        }
+        ensure!(
+            table_rows(&client, "tasks", &columns).await? == before,
+            "a refused security-review removal changed a task"
+        );
+        ensure!(
+            publisher.publications.lock().unwrap().is_empty(),
+            "a refused security-review removal published"
+        );
+        Ok(())
+    })
 }
 
 /// Source-derived (`tasks.py:350-393`, `_models.py:90-110`): an unknown task answers 404 with

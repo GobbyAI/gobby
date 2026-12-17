@@ -2,8 +2,12 @@
 
 mod companions;
 mod hubs;
+mod install;
+mod registry_mutations;
 mod registry_reads;
 
+pub use crate::refresh::RefreshOrigin;
+pub use registry_mutations::RefreshAcquisition;
 pub use registry_reads::DiscoveryExclusions;
 
 use std::sync::Arc;
@@ -16,6 +20,7 @@ use uuid::Uuid;
 
 use crate::delivery::{Completion, DeliveryRequest, DeliverySnapshot, DeliveryTool};
 use crate::hubs::HubReads;
+use crate::install::InstallFixture;
 use crate::registry::Registry;
 
 /// Explicitly composed delivery entry for the native gateway.
@@ -23,14 +28,24 @@ pub struct DeliveryFamily {
     registry: Arc<Registry>,
     exclusions: Option<Arc<dyn DiscoveryExclusions>>,
     hubs: Option<Arc<HubReads>>,
+    install: Option<Arc<InstallFixture>>,
+    refresh: Option<Arc<dyn RefreshAcquisition>>,
 }
 
 impl DeliveryFamily {
+    /// Select the fixture install composition.
+    pub fn with_install_fixture(mut self, install: Arc<InstallFixture>) -> Self {
+        self.install = Some(install);
+        self
+    }
+
     pub fn new(registry: Arc<Registry>) -> Self {
         Self {
             registry,
             exclusions: None,
             hubs: None,
+            install: None,
+            refresh: None,
         }
     }
 
@@ -43,6 +58,12 @@ impl DeliveryFamily {
     /// Bind hub reads supplied by a trusted MCP composition.
     pub fn with_hub_reads(mut self, hubs: Arc<HubReads>) -> Self {
         self.hubs = Some(hubs);
+        self
+    }
+
+    /// Bind acquisition from a trusted composition for admitted refreshes.
+    pub fn with_refresh_acquisition(mut self, refresh: Arc<dyn RefreshAcquisition>) -> Self {
+        self.refresh = Some(refresh);
         self
     }
 }
@@ -84,6 +105,13 @@ impl ToolFamily for DeliveryFamily {
         if let Some(hubs) = &self.hubs {
             tools.extend(hubs::tools(hubs));
         }
+        if let Some(install) = &self.install {
+            tools.push(install::tool(install));
+        }
+        tools.extend(registry_mutations::tools(
+            &self.registry,
+            self.refresh.clone(),
+        ));
         ToolServer::new("gobby-skills", "Skills registry and delivery", tools)
     }
 }

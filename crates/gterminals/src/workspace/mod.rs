@@ -10,18 +10,11 @@ mod ops;
 pub mod pane_io;
 pub(crate) mod pane_labels;
 pub mod placement;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "dormant until workspace read composition")
-)]
 mod read_selection;
+pub(crate) mod read_store;
 pub(crate) mod read_sweep;
 pub(crate) mod read_ws;
 mod repository;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "dormant until workspace snapshot composition")
-)]
 mod snapshot;
 pub(crate) mod ws;
 

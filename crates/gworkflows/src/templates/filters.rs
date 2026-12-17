@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use gobby_runtime::classifier::shlex;
 use minijinja::value::{Kwargs, Rest};
-use minijinja::{Environment, Error, ErrorKind, Value};
+use minijinja::{Environment, Error, ErrorKind, State, UndefinedBehavior, Value};
 use serde_json::{Map, Value as Json};
 
 use super::sandbox::py_str;
@@ -311,8 +311,14 @@ fn compile(pattern: &str) -> Result<patterns::CompiledPattern, Error> {
 /// `re.search(pattern, str(value))`, returning `group` (default 1), group 0 when
 /// that group does not exist, None for a group that did not participate, and an
 /// empty string when nothing matches.
-fn regex_search(value: Value, args: Rest<Value>, kwargs: Kwargs) -> Result<Value, Error> {
+fn regex_search(
+    state: &State,
+    value: Value,
+    args: Rest<Value>,
+    kwargs: Kwargs,
+) -> Result<Value, Error> {
     let mut bound = bind("regex_search", &["pattern", "group"], 1, &args, &kwargs)?;
+    strict_subject(state, &value)?;
     let pattern = string_arg("regex_search", bound[0].take())?;
     let compiled = compile(&pattern)?;
     let subject = py_str(&value);
@@ -341,7 +347,12 @@ fn regex_search(value: Value, args: Rest<Value>, kwargs: Kwargs) -> Result<Value
 }
 
 /// `re.sub(pattern, replacement, str(value))` with Python's replacement syntax.
-fn regex_replace(value: Value, args: Rest<Value>, kwargs: Kwargs) -> Result<Value, Error> {
+fn regex_replace(
+    state: &State,
+    value: Value,
+    args: Rest<Value>,
+    kwargs: Kwargs,
+) -> Result<Value, Error> {
     let mut bound = bind(
         "regex_replace",
         &["pattern", "replacement"],
@@ -349,6 +360,7 @@ fn regex_replace(value: Value, args: Rest<Value>, kwargs: Kwargs) -> Result<Valu
         &args,
         &kwargs,
     )?;
+    strict_subject(state, &value)?;
     let pattern = string_arg("regex_replace", bound[0].take())?;
     let replacement = string_arg("regex_replace", bound[1].take())?;
     let compiled = compile(&pattern)?;
@@ -505,8 +517,17 @@ fn is_identifier(name: &str) -> bool {
 }
 
 /// `shlex.quote(str(value))`.
-fn shlex_quote(value: Value) -> String {
-    shlex::quote(&py_str(&value))
+fn shlex_quote(state: &State, value: Value) -> Result<String, Error> {
+    strict_subject(state, &value)?;
+    Ok(shlex::quote(&py_str(&value)))
+}
+
+/// Python's `str(value)` raises on a `StrictUndefined` and yields `""` for a lenient one.
+fn strict_subject(state: &State, value: &Value) -> Result<(), Error> {
+    if value.is_undefined() && state.undefined_behavior() == UndefinedBehavior::Strict {
+        return Err(Error::new(ErrorKind::UndefinedError, "undefined value"));
+    }
+    Ok(())
 }
 
 /// Counts of removed hidden characters; never the payload itself.

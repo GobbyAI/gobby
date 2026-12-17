@@ -10,7 +10,7 @@ description = "Pipeline definitions for the Gobby daemon"
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 gobby-core = { path = "../gcore", default-features = false, features = ["route-family"] }
 gobby-runtime = { path = "../gruntime" }
 gobby-templates = { path = "../gtpl" }

@@ -36,7 +36,8 @@ use gobby_core::{
     schema::{SchemaRunner, schema_identity},
 };
 use gobby_memory::graph::{
-    GraphQueue, maintenance_queue_fixture, maintenance_tool_fixture, render_prompt_fixture,
+    GraphQueue, MaintenanceCoordination, maintenance_queue_fixture, maintenance_tool_fixture,
+    render_prompt_fixture,
 };
 use gobby_runtime::{config::ActiveState, secrets::SecretError};
 use gobby_test_support::{
@@ -358,6 +359,7 @@ impl Fixture {
         let mut values = generation_config();
         let mut extensions = Extensions::new();
         extensions.insert_shared(ai_state(&values, Arc::clone(&generator)));
+        extensions.insert(MaintenanceCoordination::default());
         let revision = if let Some(vectors) = &vectors {
             let (slot, revision) = vectors.configure(&pool, &mut values).await;
             extensions.insert(slot);
@@ -479,13 +481,17 @@ impl Drop for Fixture {
 }
 
 async fn request(fixture: &Fixture, method: Method, uri: &str) -> (StatusCode, Value) {
+    graph_request(&fixture.router, method, uri).await
+}
+
+async fn graph_request(router: &Router, method: Method, uri: &str) -> (StatusCode, Value) {
     let request = Request::builder()
         .method(method)
         .uri(uri)
         .extension(Admission::Admitted(Caller::BreakGlass))
         .body(Body::empty())
         .expect("build graph fixture request");
-    let response = timeout(BUDGET, fixture.router.clone().oneshot(request))
+    let response = timeout(BUDGET, router.clone().oneshot(request))
         .await
         .expect("graph fixture response deadline")
         .expect("graph fixture response");
@@ -581,6 +587,7 @@ async fn graph_rebuild_matches_python() {
     let gate = Arc::new(GenerationGate::default());
     let cancelled = Fixture::new([json!({"entities": []})], Some(Arc::clone(&gate)), None).await;
     cancelled.seed(&cases, false).await;
+    let (peer, _) = maintenance_queue_fixture(&cancelled.context).expect("second router");
     let uri = format!("{REBUILD}?project_id={PROJECT}");
     {
         let mut attempt = std::pin::pin!(request(&cancelled, Method::POST, &uri));
@@ -595,7 +602,7 @@ async fn graph_rebuild_matches_python() {
         !cancelled.processed(LIVE).await,
         "abandoned extraction stays pending"
     );
-    let (status, result) = request(&cancelled, Method::POST, &uri).await;
+    let (status, result) = graph_request(&peer, Method::POST, &uri).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -603,6 +610,197 @@ async fn graph_rebuild_matches_python() {
     );
     assert_eq!(result["memories_marked_processed"], 1);
     assert!(cancelled.processed(LIVE).await);
+}
+
+#[tokio::test]
+async fn graph_rebuild_selects_only_owned_memories_for_a_project() {
+    assert_rebuild_inputs(
+        &format!("{REBUILD}?project_id={PROJECT}"),
+        &["Newest private fixture", "Older private fixture"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn graph_rebuild_orders_all_projects_like_python() {
+    assert_rebuild_inputs(
+        REBUILD,
+        &[
+            "Newest private fixture",
+            "Older private fixture",
+            "Foreign global fixture",
+        ],
+    )
+    .await;
+}
+
+async fn assert_rebuild_inputs(uri: &str, expected: &[&str]) {
+    let fixture = Fixture::new((0..3).map(|_| json!({"entities": []})), None, None).await;
+    fixture.seed(&cases(), false).await;
+    let db = fixture
+        .pool
+        .get()
+        .await
+        .expect("fixture database connection");
+    db.execute(
+        "UPDATE memories SET content = 'Older private fixture',
+             created_at = '2026-01-02', updated_at = '2026-02-01'
+         WHERE id = $1::text::uuid",
+        &[&LIVE],
+    )
+    .await
+    .expect("set the older private memory's timestamps");
+    db.execute(
+        "UPDATE memories SET content = 'Foreign global fixture', is_global = true,
+             created_at = '2026-01-03', updated_at = '2026-02-03'
+         WHERE id = $1::text::uuid",
+        &[&OTHER],
+    )
+    .await
+    .expect("set the foreign global memory's timestamps");
+    db.execute(
+        "INSERT INTO memories (id, project_id, content, rationale, created_at, updated_at)
+         VALUES (gen_random_uuid(), $1::text::uuid, 'Newest private fixture', 'Synthetic graph test',
+                 '2026-01-01', '2026-02-02')",
+        &[&PROJECT],
+    )
+    .await
+    .expect("seed the newer private memory");
+    drop(db);
+
+    let (status, body) = request(&fixture, Method::POST, uri).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["success"], true, "{body}");
+    let calls = fixture.generator.requests.lock().expect("generation calls");
+    let prompts: Vec<_> = calls
+        .iter()
+        .map(|call| {
+            call["messages"]
+                .as_array()
+                .expect("generation messages")
+                .iter()
+                .find(|message| message["role"] == "user")
+                .expect("user prompt")["content"]
+                .as_str()
+                .expect("rendered extraction prompt")
+        })
+        .collect();
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|content| format!("Synthetic entities: {}", json!(content)))
+        .collect();
+    assert_eq!(prompts, expected);
+}
+
+#[tokio::test]
+async fn graph_rebuild_job_is_shared_only_within_one_context() {
+    let gate = Arc::new(GenerationGate::default());
+    let fixture = Fixture::new(
+        [json!({"entities": []}), json!({"entities": []})],
+        Some(Arc::clone(&gate)),
+        None,
+    )
+    .await;
+    fixture.seed(&cases(), false).await;
+    let independent = Fixture::new([json!({"entities": []})], None, None).await;
+    independent.seed(&cases(), false).await;
+    let (peer, _) = maintenance_queue_fixture(&fixture.context).expect("second router");
+    let uri = format!("{REBUILD}?project_id={PROJECT}");
+    let mut rebuild = std::pin::pin!(request(&fixture, Method::POST, &uri));
+    tokio::select! {
+        result = &mut rebuild => panic!("rebuild ended before extraction: {result:?}"),
+        entered = timeout(BUDGET, gate.entered.notified()) => entered.expect("rebuild entered extraction"),
+    }
+
+    let (_, active) = request(&fixture, Method::GET, STATUS).await;
+    let job_id = active["job_id"].as_str().expect("active rebuild job ID");
+    let job_uri = format!("{STATUS}?job_id={job_id}");
+    let (peer_status, peer_job) = graph_request(&peer, Method::GET, &job_uri).await;
+    let (coalesced_status, coalesced) = graph_request(&peer, Method::POST, &uri).await;
+    let (independent_status, independent_result) = request(&independent, Method::POST, &uri).await;
+
+    gate.release.notify_one();
+    assert_eq!(rebuild.await.0, StatusCode::OK);
+    assert_eq!(independent_status, StatusCode::OK, "{independent_result}");
+    assert_eq!(independent_result["memories_marked_processed"], 1);
+    assert_eq!(peer_status, StatusCode::OK, "{peer_job}");
+    assert_eq!(peer_job["job_id"], job_id);
+    assert_eq!(coalesced_status, StatusCode::ACCEPTED, "{coalesced}");
+    assert_eq!(coalesced["job_id"], job_id);
+    let (_, completed) = graph_request(&peer, Method::GET, &job_uri).await;
+    assert_eq!(completed["status"], "completed");
+}
+
+#[tokio::test]
+async fn graph_tool_rebuild_waits_for_http_graph_write() {
+    let gate = Arc::new(GenerationGate::default());
+    let fixture = Fixture::new(
+        [json!({"entities": []}), json!({"entities": []})],
+        Some(Arc::clone(&gate)),
+        None,
+    )
+    .await;
+    fixture.seed(&cases(), false).await;
+    let uri = format!("{REBUILD}?project_id={PROJECT}");
+    let mut rebuild = std::pin::pin!(request(&fixture, Method::POST, &uri));
+    tokio::select! {
+        result = &mut rebuild => panic!("rebuild ended before extraction: {result:?}"),
+        entered = timeout(BUDGET, gate.entered.notified()) => entered.expect("rebuild entered extraction"),
+    }
+
+    let arguments = json!({"project_id": OTHER_PROJECT, "limit": 1});
+    let mut tool = std::pin::pin!(maintenance_tool_fixture(
+        &fixture.context,
+        "rebuild_knowledge_graph",
+        &arguments,
+    ));
+    let early = timeout(Duration::from_millis(500), &mut tool).await;
+    gate.release.notify_one();
+    assert_eq!(rebuild.await.0, StatusCode::OK);
+    assert!(
+        early.is_err(),
+        "MCP rebuild finished during HTTP extraction: {early:?}"
+    );
+    let result = timeout(BUDGET, tool)
+        .await
+        .expect("MCP rebuild acquires graph exclusion")
+        .expect("MCP rebuild fixture");
+    assert_eq!(result["success"], true, "{result}");
+    assert_eq!(result["result"]["memories_marked_processed"], 1);
+    assert!(fixture.processed(OTHER).await);
+}
+
+#[tokio::test]
+async fn graph_reconcile_waits_for_http_graph_write() {
+    let gate = Arc::new(GenerationGate::default());
+    let mut fixture = Fixture::new([json!({"entities": []})], Some(Arc::clone(&gate)), None).await;
+    fixture.seed(&cases(), false).await;
+    fixture
+        .graph
+        .query("CREATE (:Memory {memory_id: 'fixture-orphan'})", None)
+        .expect("seed a graph node absent from storage");
+    let (peer, _) = maintenance_queue_fixture(&fixture.context).expect("second router");
+    let uri = format!("{REBUILD}?project_id={PROJECT}");
+    let mut rebuild = std::pin::pin!(request(&fixture, Method::POST, &uri));
+    tokio::select! {
+        result = &mut rebuild => panic!("rebuild ended before extraction: {result:?}"),
+        entered = timeout(BUDGET, gate.entered.notified()) => entered.expect("rebuild entered extraction"),
+    }
+
+    let mut reconcile = std::pin::pin!(graph_request(&peer, Method::POST, RECONCILE));
+    let early = timeout(Duration::from_millis(500), &mut reconcile).await;
+    gate.release.notify_one();
+    assert_eq!(rebuild.await.0, StatusCode::OK);
+    assert!(
+        early.is_err(),
+        "reconcile finished during HTTP extraction: {early:?}"
+    );
+    let (status, result) = timeout(BUDGET, reconcile)
+        .await
+        .expect("reconcile acquires graph exclusion");
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["falkordb"]["orphan_memories_deleted"], 1);
 }
 
 #[tokio::test]

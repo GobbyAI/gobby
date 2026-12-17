@@ -1,5 +1,8 @@
-//! Dormant project hard-purge core. No route or scheduled entrypoint binds it.
+//! Project hard-purge core. The native Projects route binds it with the hub-only ports of
+//! [`hub`]; no scheduled entrypoint binds it.
 
+#[path = "purge_hub.rs"]
+mod hub;
 #[path = "purge_rows.rs"]
 mod rows;
 
@@ -11,7 +14,7 @@ use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{Response, StatusCode};
 use gobby_core::admission::scoped_get;
-use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::project::PERSONAL_PROJECT_ID;
 use gobby_core::project_fence::{ProjectFenceError, ProjectWriteFence};
 use gobby_core::route_family::ProxiedCheck;
@@ -54,6 +57,16 @@ pub trait PurgeCleanup: Sync {
 /// Issues one invocation-scoped credential for the specified project.
 pub trait PurgeGrants: Sync {
     type Lease: PurgeLease;
+
+    /// Decide, inside the transaction that soft-deletes the project, whether this attempt may
+    /// proceed; a refusal leaves the project live. Asked again under the final parent lock,
+    /// where a refusal fails the purge before any row is hard-deleted. Required, so no grant
+    /// admits by omission.
+    fn admits(
+        &self,
+        tx: &Transaction<'_>,
+        project: Uuid,
+    ) -> impl Future<Output = Result<bool, TransactionError>> + Send;
 
     fn issue(
         &self,
@@ -193,6 +206,46 @@ pub(crate) async fn check_proxied(
     Verified
 }
 
+/// Answer an admitted `POST /api/projects/{project}/purge`. The attempt runs in its own task, so
+/// a dropped request cannot cancel it between irreversible steps.
+pub(crate) async fn serve(
+    services: Option<&ProjectServices>,
+    parts: &Parts,
+    project_id: String,
+) -> Response<Body> {
+    let (services, pool) = match mutation_access(services, parts).await {
+        Ok(access) => access,
+        Err(refusal) => return *refusal,
+    };
+    let epoch = services.config_epoch();
+    // Before the first published configuration, no store can be shown absent; answer as
+    // retryable without touching the project.
+    if epoch.revision == 0 {
+        return Refused::detail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Project purge is waiting for the active configuration",
+        )
+        .into_response();
+    }
+    let values = epoch.active_values;
+    let pool = Arc::clone(pool);
+    let attempt = tokio::spawn(async move {
+        let grants = hub::admit(&values);
+        let cleanup = hub::HubCleanup {
+            pool: Arc::clone(&pool),
+        };
+        purge(&pool, &project_id, &cleanup, grants.as_ref()).await
+    });
+    match attempt.await {
+        Ok(outcome) => PurgeOutcome::response(Some(outcome)),
+        Err(_) => Refused::detail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Project purge stopped unexpectedly",
+        )
+        .into_response(),
+    }
+}
+
 /// Run one hard-purge attempt against the hub.
 ///
 /// A production caller must supervise this future through completion if any
@@ -219,7 +272,7 @@ async fn purge_project(
     cleanup: &impl PurgeCleanup,
     grants: Option<&impl PurgeGrants>,
 ) -> Result<(), PurgeError> {
-    rows::archive(pool, project, grants.is_some()).await?;
+    rows::archive(pool, project, grants).await?;
     let grants = grants.ok_or(NO_AUTHORITY)?;
     if rows::has_active_terminals(pool, project).await? {
         return Err(rows::ACTIVE_TERMINAL);
@@ -247,7 +300,7 @@ async fn purge_project(
                 .await
                 .map_err(PurgeError::Failed)?;
             rows::delete_projection_rows(pool, project).await?;
-            rows::delete_project_rows(guard, project).await
+            rows::delete_project_rows(guard, project, grants).await
         })
         .await
 }

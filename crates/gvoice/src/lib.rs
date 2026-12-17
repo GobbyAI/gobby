@@ -17,15 +17,20 @@ use gobby_core::family::FamilyContext;
 use gobby_core::route_family::RouteFamily;
 
 pub mod api;
+pub mod attached;
+
 pub mod audio_config;
+mod compose;
 pub mod crane;
 pub mod engine;
 mod http;
 pub mod stt;
 pub mod text;
 mod vocab;
+pub mod ws;
 
 pub use api::VoiceService;
+pub use compose::VoiceSttProbe;
 pub use gobby_core::voice::VoiceError;
 pub use vocab::{bind_vocabulary_config, vocabulary_tools};
 
