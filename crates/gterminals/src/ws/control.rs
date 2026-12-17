@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use gobby_core::family::FamilyContext;
+use gobby_core::family::FramePublisher;
 use gobby_core::family::websocket::WsHandlerError;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -236,7 +236,8 @@ pub(super) async fn create(request: Request<'_>) -> Result<(), WsHandlerError> {
         && let Ok(Some(row)) = lease.effects().terminal(id).await
     {
         let item = Value::Object(inventory_item(&row, None));
-        publish_event(request.context, lease, "created", id, Some(item));
+        let publisher = request.context.publisher();
+        lease.publish_event(publisher.as_ref(), "created", id, Some(item));
     }
     Ok(())
 }
@@ -255,7 +256,8 @@ pub(super) async fn kill(request: Request<'_>) -> Result<(), WsHandlerError> {
                 Ok(_) => match effects.kill(&row).await {
                     Ok(true) => {
                         lease.finalize_terminal(id, "terminal_killed").await;
-                        publish_event(request.context, lease, "killed", id, None);
+                        let publisher = request.context.publisher();
+                        lease.publish_event(publisher.as_ref(), "killed", id, None);
                         None
                     }
                     Ok(false) => failure,
@@ -278,26 +280,28 @@ pub(super) async fn kill(request: Request<'_>) -> Result<(), WsHandlerError> {
     Ok(())
 }
 
-/// Broadcast a terminal event to subscribed clients. A refused broadcast does not
-/// change the answer to the request that caused it.
-fn publish_event(
-    context: &FamilyContext,
-    lease: &TerminalLease,
-    event: &str,
-    terminal: Uuid,
-    item: Option<Value>,
-) {
-    let mut message = json!({
-        "type": "terminal_event",
-        "event": event,
-        "terminal_id": terminal,
-        "timestamp": isoformat(&Utc::now()),
-    });
-    if let Some(item) = item {
-        message["terminal"] = item;
+impl TerminalLease {
+    /// Broadcast a terminal event to subscribed clients. A refused broadcast does not
+    /// change the answer to the request that caused it.
+    pub fn publish_event(
+        &self,
+        publisher: &dyn FramePublisher,
+        event: &str,
+        terminal: Uuid,
+        item: Option<Value>,
+    ) {
+        let mut message = json!({
+            "type": "terminal_event",
+            "event": event,
+            "terminal_id": terminal,
+            "timestamp": isoformat(&Utc::now()),
+        });
+        if let Some(item) = item {
+            message["terminal"] = item;
+        }
+        let _ = self.publish(message, |message| {
+            let frame = message.to_string();
+            publisher.publish_frames(&message, vec![frame])
+        });
     }
-    let _ = lease.publish(message, |message| {
-        let frame = message.to_string();
-        context.publisher().publish_frames(&message, vec![frame])
-    });
 }

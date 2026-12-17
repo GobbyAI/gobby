@@ -116,7 +116,7 @@ pub(crate) struct GrepResult {
     pub(crate) coverage_gap: Option<String>,
 }
 
-/// Runs a grep for the CLI. `known_stale` is the whole-project stale set the
+/// Runs a grep for the CLI. `known_stale` is the stale set in scope that the
 /// freshness pass already computed; `None` computes it here. An empty set serves
 /// the indexed rows as they stand, which the freshness pass returns when another run
 /// holds the project's refresh lock, so no stale worktree file is read under it.

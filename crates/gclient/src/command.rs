@@ -4,6 +4,7 @@ mod help;
 pub mod memory;
 pub mod operator;
 mod refs;
+pub mod sessions;
 mod verbs;
 
 use std::collections::{BTreeMap, BTreeSet};

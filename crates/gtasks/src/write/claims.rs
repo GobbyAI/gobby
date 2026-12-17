@@ -341,6 +341,45 @@ pub async fn release_task_claim(pool: &Pool, task_id: &str) -> Result<Value, Wri
     .await
 }
 
+/// Releases only a claim still held by an expired, freshly retired clear predecessor.
+pub async fn release_retired_session_claim(
+    pool: &Pool,
+    task_id: Uuid,
+    predecessor: Uuid,
+) -> Result<bool, WriteError> {
+    pool.transaction(None, async |tx| {
+        let claimed = tx
+            .query_opt(
+                "SELECT 1 FROM tasks
+             WHERE id = $1 AND claimed_by_session_id = $2 AND closed_at IS NULL FOR UPDATE",
+                &[&task_id, &predecessor],
+            )
+            .await?
+            .is_some();
+        if !claimed {
+            return Ok(false);
+        }
+        tx.acquire_lock(&SessionVariableTransfer::new([predecessor]))
+            .await?;
+        let retired = tx
+            .query_opt(
+                "SELECT 1 FROM sessions s JOIN session_variables v ON v.session_id = s.id
+             WHERE s.id = $1 AND s.status = 'expired'
+                AND v.variables -> 'fresh_session_retired' = 'true'::jsonb
+             FOR NO KEY UPDATE OF s",
+                &[&predecessor],
+            )
+            .await?
+            .is_some();
+        if !retired {
+            return Ok(false);
+        }
+        release_locked(tx, &task_id.to_string(), Some(predecessor)).await?;
+        Ok(true)
+    })
+    .await
+}
+
 /// Clear the claim of a task whose row is locked with owner `prior`, under the prior
 /// owner's session-variable transfer lock, and release that owner's projection of it.
 pub(super) async fn release_locked(

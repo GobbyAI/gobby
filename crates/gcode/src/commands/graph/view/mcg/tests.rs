@@ -332,7 +332,7 @@ fn mcg_labels_nodes_from_stored_communities() {
     assert_eq!(labeled.communities[0].id, "community:7");
     assert_eq!(labeled.communities[0].label, "Core API");
     assert_eq!(labeled.communities[0].size, 5);
-    assert_eq!(labeled.communities[0].cohesion, 0.75);
+    assert_eq!(labeled.communities[0].cohesion, Some(0.75));
     assert_eq!(labeled.communities[0].label_source, "deterministic");
     assert!(!labeled.communities[0].label_stale);
     assert_eq!(labeled.communities[0].nodes, ["file:src/a.py", "module:p"]);

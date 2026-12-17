@@ -224,13 +224,17 @@ class _LoggedDaemon:
 
     pid = 4343
 
-    def __init__(self, home: Path, started: datetime) -> None:
+    def __init__(self, home: Path, started: datetime, *, start_line: str | None = None) -> None:
         self.home = home
         logs = home / "logs"
         logs.mkdir(parents=True, exist_ok=True)
-        stamp = started.strftime("%Y-%m-%d %H:%M:%S")
-        line = f"{stamp} - INFO     - sessions.liveness_monitor.start - "
-        (logs / "daemon.log").write_text(f"{line}SessionLivenessMonitor started (interval=30s)\n")
+        if start_line is None:
+            stamp = started.strftime("%Y-%m-%d %H:%M:%S")
+            start_line = (
+                f"{stamp} - INFO     - sessions.liveness_monitor.start - "
+                "SessionLivenessMonitor started (interval=30s)"
+            )
+        (logs / "daemon.log").write_text(f"{start_line}\n")
 
     def operator_headers(self) -> dict[str, str]:
         return {}
@@ -242,7 +246,7 @@ def _late_start() -> datetime:
 
 
 def _record_probe(
-    root: Path, monkeypatch: pytest.MonkeyPatch, started: datetime
+    root: Path, monkeypatch: pytest.MonkeyPatch, started: datetime, *, start_line: str | None = None
 ) -> pilot_replay.FamilyRecording:
     """Record a one-case probe corpus through the family recorder on a daemon started then."""
     from tests.contracts import recorder_v3, recorder_v3_isolation
@@ -261,7 +265,7 @@ def _record_probe(
 
     @contextmanager
     def started_daemon(run: object, **_: Any) -> Iterator[Any]:
-        yield _LoggedDaemon(root / "daemon-home", started)
+        yield _LoggedDaemon(root / "daemon-home", started, start_line=start_line)
 
     @contextmanager
     def nothing(*_: Any, **__: Any) -> Iterator[Any]:
@@ -282,6 +286,21 @@ def _record_probe(
         scratch=root / "scratch",
         real_home=root / "home",
         edge=pilot_replay.FakeEdge(root / "edge"),
+    )
+
+
+def test_the_family_recorder_accepts_a_native_monitor_start_for_an_isolated_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = datetime.now()
+    stamp = started.strftime("%Y-%m-%d %H:%M:%S")
+    start_line = (
+        f"{stamp} - INFO     - gdaemon::lifecycle::session_liveness - "
+        "session liveness monitor started"
+    )
+    recorded = _record_probe(tmp_path, monkeypatch, started, start_line=start_line)
+    assert [entry.name for entry in recorded.cases] == ["pilot_probe_hook"], (
+        f"the isolated case was not recorded: {recorded.cases}"
     )
 
 

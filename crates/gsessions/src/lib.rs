@@ -8,6 +8,7 @@ mod browser;
 mod claim_hold;
 pub mod clear_lineage;
 pub mod composer;
+pub mod context_reuse;
 pub mod detail;
 pub mod end_status;
 pub mod events;

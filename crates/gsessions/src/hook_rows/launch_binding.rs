@@ -61,6 +61,21 @@ pub struct HookCacheRefresh {
     key: MappingKey,
 }
 
+impl HookCacheRefresh {
+    pub(super) fn for_row(row: &crate::model::SessionRow) -> Self {
+        Self {
+            session_id: row.id,
+            machine_id: row.machine_id,
+            key: MappingKey::new(
+                &row.external_id,
+                &row.source,
+                row.project_id,
+                &row.session_type,
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum LaunchChange {
     Bind,

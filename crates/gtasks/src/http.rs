@@ -574,8 +574,8 @@ async fn owner_refs(client: Option<&Client>, tasks: &mut [Value]) {
 }
 
 /// `Session.ref` and the source of each session: `<project>#N`, or the id without a number.
-async fn session_refs(
-    client: &Client,
+pub(crate) async fn session_refs(
+    client: &impl tokio_postgres::GenericClient,
     ids: Vec<String>,
 ) -> Result<HashMap<String, (String, Option<String>)>, tokio_postgres::Error> {
     let rows = client
