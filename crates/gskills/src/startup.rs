@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::files::{file_type, sha256_hex};
 use crate::local::{BINARY_SAMPLE_BYTES, MAX_LOADED_FILE_BYTES};
+use crate::model::BundledSyncReport;
 use crate::parser::{ParsedSkill, parse_skill};
 use crate::registry::{Failure, Registry};
 
@@ -39,7 +40,8 @@ impl Registry {
     pub async fn reconcile_bundled_skills<'a>(
         &self,
         assets: impl IntoIterator<Item = (&'a str, &'a [u8])>,
-    ) -> Result<(), DomainError> {
+        _max_content_size: Option<usize>,
+    ) -> Result<BundledSyncReport, DomainError> {
         let snapshots = bundled_snapshots(assets)?;
         // Missing bundled rows retire only after the host completes the
         // instruction-reference migration, outside this publication step.
@@ -52,7 +54,7 @@ impl Registry {
                 Ok(())
             })
             .await?;
-        Ok(())
+        Ok(BundledSyncReport::default())
     }
 
     /// Reconcile a project from its already-admitted checkout.

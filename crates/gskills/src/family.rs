@@ -42,6 +42,17 @@ impl SkillsFamily {
         self
     }
 
+    /// Bind the embedded assets that restoring the defaults publishes. A bundled text
+    /// above the host's configured size draws a warning.
+    pub fn with_bundled_assets(
+        self,
+        _registry: Arc<Registry>,
+        _assets: Vec<(&'static str, &'static [u8])>,
+        _max_content_size: Option<usize>,
+    ) -> Self {
+        self
+    }
+
     /// Bind the services supplied by a trusted HTTP composition.
     pub fn with_http_services(
         registry: Arc<Registry>,

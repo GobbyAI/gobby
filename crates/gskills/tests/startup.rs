@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
+use gobby_skills::model::BundledSyncReport;
 use gobby_skills::registry::Registry;
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
@@ -66,6 +67,19 @@ impl Fixture {
             .await?;
         Ok(row.try_get(0)?)
     }
+
+    async fn snapshot(&self) -> Result<String> {
+        let row = self
+            .client
+            .query_one(
+                "SELECT jsonb_build_array(
+                     (SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM skills s),
+                     (SELECT jsonb_agg(to_jsonb(f) ORDER BY f.id) FROM skill_files f))::text",
+                &[],
+            )
+            .await?;
+        Ok(row.try_get(0)?)
+    }
 }
 
 struct Checkout(PathBuf);
@@ -113,7 +127,7 @@ async fn bundled_sync_uses_embedded_tree_and_preserves_overrides() -> Result<()>
 
     fixture
         .registry
-        .reconcile_bundled_skills(assets)
+        .reconcile_bundled_skills(assets, None)
         .await
         .context("expected embedded Skills reconciliation to succeed")?;
     let restored_row = fixture.client.query_one(
@@ -132,7 +146,10 @@ async fn bundled_sync_uses_embedded_tree_and_preserves_overrides() -> Result<()>
         "{source_path}"
     );
     assert!(restored_row.try_get::<_, bool>(3)?);
-    assert!(!restored_row.try_get::<_, bool>(4)?);
+    assert!(
+        restored_row.try_get::<_, bool>(4)?,
+        "a restored bundled row is enabled"
+    );
     let files = fixture.client.query(
         "SELECT path, content FROM skill_files WHERE skill_id = $1 AND deleted_at IS NULL ORDER BY path",
         &[&restored],
@@ -159,6 +176,186 @@ async fn bundled_sync_uses_embedded_tree_and_preserves_overrides() -> Result<()>
         .await?;
     assert_eq!(override_row.try_get::<_, String>(0)?, "User override");
     assert_eq!(override_row.try_get::<_, String>(1)?, "Keep me");
+    Ok(())
+}
+
+type Asset<'a> = (&'a str, &'a [u8]);
+
+const KEPT: &[u8] =
+    b"---\nname: synthetic-kept\ndescription: Kept asset\nmetadata:\n  gobby: {}\n---\n\nNew body.\n";
+const FREED: &[u8] =
+    b"---\nname: synthetic-freed\ndescription: Bundled\nmetadata:\n  gobby: {}\n---\n\nBundled.\n";
+
+#[tokio::test]
+async fn bundled_sync_reports_counts_and_retires_only_missing_bundled_rows() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let [project, kept, gone, user, scoped, freed] = std::array::from_fn(|_| Uuid::new_v4());
+    fixture
+        .client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'synthetic-skills-project')",
+            &[&project],
+        )
+        .await?;
+    fixture
+        .client
+        .execute(
+            "INSERT INTO skills (id, name, description, content, source, project_id, metadata, deleted_at, enabled)
+             VALUES ($1, 'synthetic-kept', 'Old', 'Old', 'installed', NULL, '{\"gobby\":{}}', NULL, false),
+                    ($2, 'synthetic-gone', 'Old', 'Old', 'installed', NULL, '{\"gobby\":{}}', NULL, true),
+                    ($3, 'synthetic-user', 'Mine', 'Mine', 'installed', NULL, '{}', NULL, true),
+                    ($4, 'synthetic-scoped', 'Mine', 'Mine', 'project', $6, '{\"gobby\":{}}', NULL, true),
+                    ($5, 'synthetic-freed', 'Mine', 'Mine', 'installed', NULL, '{}', now(), true)",
+            &[&kept, &gone, &user, &scoped, &freed, &project],
+        )
+        .await?;
+    let assets: [Asset; 2] = [
+        ("skills/synthetic-kept/SKILL.md", KEPT),
+        ("skills/synthetic-freed/SKILL.md", FREED),
+    ];
+
+    let first = fixture
+        .registry
+        .reconcile_bundled_skills(assets, None)
+        .await?;
+    assert_eq!(
+        first,
+        BundledSyncReport {
+            synced: 1,
+            updated: 1,
+            orphaned: 1,
+            ..BundledSyncReport::default()
+        }
+    );
+    for (label, id, retired) in [
+        ("kept", kept, false),
+        ("gone", gone, true),
+        ("user", user, false),
+        ("scoped", scoped, false),
+        ("freed", freed, true),
+    ] {
+        assert_eq!(fixture.retired(id).await?, retired, "{label}");
+    }
+    let live = fixture
+        .client
+        .query_one(
+            "SELECT content LIKE '%New body.%', enabled FROM skills WHERE id = $1",
+            &[&kept],
+        )
+        .await?;
+    assert!(live.try_get::<_, bool>(0)?);
+    assert!(
+        !live.try_get::<_, bool>(1)?,
+        "a live row keeps its own toggle"
+    );
+
+    let before = fixture.snapshot().await?;
+    let second = fixture
+        .registry
+        .reconcile_bundled_skills(assets, None)
+        .await?;
+    assert_eq!(
+        second,
+        BundledSyncReport {
+            skipped: 2,
+            ..BundledSyncReport::default()
+        }
+    );
+    assert_eq!(fixture.snapshot().await?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bundled_sync_refuses_unusable_assets_without_writes() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    fixture
+        .client
+        .execute(
+            "INSERT INTO skills (id, name, description, content, source, metadata)
+             VALUES ($1, 'synthetic-present', 'Old', 'Old', 'installed', '{\"gobby\":{}}')",
+            &[&Uuid::new_v4()],
+        )
+        .await?;
+    let before = fixture.snapshot().await?;
+    let unusable: [(&str, &[Asset]); 3] = [
+        (
+            "one malformed document",
+            &[
+                ("skills/synthetic-kept/SKILL.md", KEPT),
+                ("skills/synthetic-torn/SKILL.md", b"---\nname: [\n---\n"),
+            ],
+        ),
+        ("no assets", &[]),
+        (
+            "no entry document",
+            &[("skills/synthetic-kept/notes.txt", b"Companion text")],
+        ),
+    ];
+    for (label, assets) in unusable {
+        let outcome = fixture
+            .registry
+            .reconcile_bundled_skills(assets.iter().copied(), None)
+            .await;
+        assert!(outcome.is_err(), "{label}: {outcome:?}");
+        assert_eq!(fixture.snapshot().await?, before, "{label}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bundled_sync_warns_about_texts_over_the_supplied_limit() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    // Two-byte characters put the document over the limit in bytes only.
+    let document = format!(
+        "---\nname: synthetic-wide\ndescription: Wide\n---\n\n{}\n",
+        "\u{e9}".repeat(40)
+    );
+    let limit = document.chars().count();
+    let long = "x".repeat(limit + 1);
+    let assets: [Asset; 4] = [
+        ("skills/synthetic-wide/SKILL.md", document.as_bytes()),
+        ("skills/synthetic-wide/notes.txt", long.as_bytes()),
+        (
+            "skills/synthetic-wide/references/deep/long.md",
+            long.as_bytes(),
+        ),
+        ("skills/synthetic-wide/references/short.md", b"Short"),
+    ];
+
+    let silent = fixture
+        .registry
+        .reconcile_bundled_skills(assets, None)
+        .await?;
+    assert!(silent.warnings.is_empty(), "{:?}", silent.warnings);
+    let report = fixture
+        .registry
+        .reconcile_bundled_skills(assets, Some(limit))
+        .await?;
+    let expected = [
+        format!(
+            "gobby/install/shared/skills/synthetic-wide/SKILL.md: {limit} characters, {} UTF-8 bytes; configured limit {limit}. Decompose",
+            document.len()
+        ),
+        format!(
+            "gobby/install/shared/skills/synthetic-wide/references/deep/long.md: {0} characters, {0} UTF-8 bytes; configured limit {limit}. Decompose",
+            limit + 1
+        ),
+    ];
+    assert_eq!(
+        report.warnings.len(),
+        expected.len(),
+        "{:?}",
+        report.warnings
+    );
+    for (warning, prefix) in report.warnings.iter().zip(&expected) {
+        assert!(warning.starts_with(prefix.as_str()), "{warning}");
+    }
     Ok(())
 }
 
