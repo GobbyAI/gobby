@@ -764,10 +764,10 @@ async fn deferred_block_gate_carries_its_effect_metadata() {
     );
 }
 
-// A gate made by a `retry_limit` rule says so, so the lifecycle can keep it from replacing the
-// recorded original block (evaluation.py:385; blocked_tool_recovery.py:293).
+// A `retry_limit` rule runs only in its own before-tool lane (core.py:296-304), so the full
+// pass leaves it out (core.py:783 replays the same filtered rules).
 #[tokio::test]
-async fn retry_limit_gate_carries_its_provenance() {
+async fn full_pass_leaves_retry_limit_rules_to_their_lane() {
     let retry = json!({"event": "before_tool", "retry_limit": true, "effects": [{
         "type": "block",
         "reason": "Retry sample"
@@ -785,10 +785,7 @@ async fn retry_limit_gate_carries_its_provenance() {
         .iter()
         .map(|gate| (gate.rule_name.as_str(), gate.retry_limit))
         .collect();
-    assert_eq!(
-        provenance,
-        [("fixture-retry", true), ("fixture-ordinary", false)]
-    );
+    assert_eq!(provenance, [("fixture-ordinary", false)]);
 }
 
 // Fill red (ruling 4fd24de1): once a gate is set, a later rule's inline gate carries no
