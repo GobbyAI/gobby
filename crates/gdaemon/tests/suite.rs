@@ -559,6 +559,8 @@ mod waivers;
 
 mod workspace_family;
 
+mod workflow_reload_adapters;
+
 #[path = "ws_broker.rs"]
 mod ws_broker;
 

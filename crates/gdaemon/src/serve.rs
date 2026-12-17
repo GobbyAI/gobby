@@ -964,6 +964,7 @@ mod doors;
 #[cfg(unix)]
 pub(crate) mod ending;
 mod entry;
+pub mod native_reload;
 #[cfg(unix)]
 mod native_templates;
 #[cfg(unix)]
