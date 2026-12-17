@@ -188,6 +188,18 @@ impl CoordinationWaits<'_> {
             .await
     }
 
+    pub async fn pending_ids(&self, _waiter_machine: Uuid) -> Result<Vec<String>, WaitError> {
+        std::future::ready(Ok(Vec::new())).await
+    }
+
+    pub async fn mark_delivered(
+        &self,
+        _id: &str,
+        _waiter_machine: Uuid,
+    ) -> Result<bool, WaitError> {
+        std::future::ready(Ok(false)).await
+    }
+
     pub async fn cancel(&self, id: &str, waiter: Uuid) -> Result<CoordinationWait, WaitError> {
         self.0.transaction_with_local(Some(READ_COMMITTED), None, async |tx| {
             if tx.query_opt(
