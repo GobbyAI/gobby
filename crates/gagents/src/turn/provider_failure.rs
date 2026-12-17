@@ -3,6 +3,7 @@
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::json::Json;
 use gobby_core::postgres_pool::{Pool, Transaction};
+use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::mutate::StatusSink;
 use uuid::Uuid;
 
@@ -11,6 +12,25 @@ use super::{
     discard_reservation, field, lock_session_status, lock_turn_lifecycle, provider_error,
     put_field, text_field, turn_generation, write_turn_lifecycle, write_turn_status,
 };
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct CurrentProviderFailure {
+    pub generation: i64,
+    pub attempts: u64,
+    pub error_type: String,
+    pub terminal: bool,
+}
+
+/// Read the provider failure belonging to an admitted session binding.
+pub async fn current_provider_failure(
+    _pool: &Pool,
+    _session: Uuid,
+    _scope: HookMutationScope,
+    _source: &str,
+    _external_id: &str,
+) -> Result<Option<CurrentProviderFailure>, DomainError> {
+    Ok(None)
+}
 
 /// Open a provider-error attention episode for the current terminal failure.
 /// Returns whether the episode or its provider error metadata changed.
@@ -196,4 +216,102 @@ async fn write_failure_block(
         &[&entry_id, &fingerprint, &attention_id, &error_type, &message],
     ).await?;
     Ok(updated != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use gobby_core::{postgres::connect_readwrite_without_grant, postgres_pool::PoolSettings};
+    use gobby_test_support::{
+        database::start_run_database,
+        hub_guard::{GuardMode, check_test_hub, database_url_for_tests},
+    };
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn provider_failure_reads_only_the_admitted_session() -> anyhow::Result<()> {
+        let url = database_url_for_tests()?;
+        let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
+        anyhow::ensure!(
+            guard.mode == GuardMode::TestHub,
+            "use the isolated test hub"
+        );
+        let database = start_run_database(&guard)?;
+        let mut admin = connect_readwrite_without_grant(database.url())?;
+        admin.batch_execute(
+            "CREATE TABLE sessions (id uuid PRIMARY KEY, machine_id uuid, project_id uuid,
+                                    source text, external_id text, status text);
+             CREATE TABLE attention_states (entry_id text PRIMARY KEY, session_id text, payload jsonb);
+             GRANT SELECT ON sessions, attention_states TO gobby_daemon_runtime;",
+        )?;
+        let scope = HookMutationScope {
+            machine_id: Uuid::from_u128(1),
+            project_id: Uuid::from_u128(2),
+        };
+        let admitted = Uuid::from_u128(3);
+        let neighbor = Uuid::from_u128(4);
+        for (id, external, attempts) in [(admitted, "owned", 2), (neighbor, "neighbor", 9)] {
+            admin.execute(
+                "INSERT INTO sessions VALUES ($1, $2, $3, 'claude', $4, 'idle')",
+                &[&id, &scope.machine_id, &scope.project_id, &external],
+            )?;
+            admin.execute(
+                "INSERT INTO attention_states VALUES ($1, $2, $3)",
+                &[
+                    &format!("session:{id}"),
+                    &id.to_string(),
+                    &json!({ "turn_lifecycle": {
+                        "generation": 8, "turn_state":"terminal", "provider_error": {
+                            "generation":8, "attempts":attempts, "error_type":"server_error",
+                            "message":"do not expose this", "retryable":true,
+                        }
+                    }}),
+                ],
+            )?;
+        }
+        let pool = Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-provider-failure-read-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?;
+        let other_project = HookMutationScope {
+            project_id: Uuid::from_u128(5),
+            ..scope
+        };
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                assert_eq!(
+                    current_provider_failure(&pool, neighbor, scope, "claude", "owned").await?,
+                    None
+                );
+                assert_eq!(
+                    current_provider_failure(&pool, admitted, other_project, "claude", "owned")
+                        .await?,
+                    None
+                );
+                assert_eq!(
+                    current_provider_failure(&pool, admitted, scope, "codex", "owned").await?,
+                    None
+                );
+                assert_eq!(
+                    current_provider_failure(&pool, admitted, scope, "claude", "owned").await?,
+                    Some(CurrentProviderFailure {
+                        generation: 8,
+                        attempts: 2,
+                        error_type: "server_error".into(),
+                        terminal: true
+                    })
+                );
+                Ok(())
+            })
+    }
 }

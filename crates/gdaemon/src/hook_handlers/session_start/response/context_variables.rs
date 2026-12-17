@@ -31,6 +31,10 @@ pub async fn seed_user_profile(
     write_variables(pool, row, &[("user_profile_content", json!(content))]).await
 }
 
+pub async fn prepare_context_loss(_pool: &Pool, _row: &StartRow) -> Result<(), HandlerError> {
+    Ok(())
+}
+
 pub async fn reset_agent_context(pool: &Pool, row: &StartRow) -> Result<(), HandlerError> {
     write_variables(
         pool,

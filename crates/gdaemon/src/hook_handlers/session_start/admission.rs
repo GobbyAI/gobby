@@ -159,6 +159,16 @@ pub trait StartAdmissionPorts: Sync {
     ) -> BoxFut<'a, Result<(), HandlerError>>;
 }
 
+/// Return the admission decision and whether the compact owner confirmed its row.
+pub async fn admit_session_start_with_compact_witness(
+    event: &mut HookEvent,
+    ports: &impl StartAdmissionPorts,
+) -> Result<(StartDisposition, bool), HandlerError> {
+    admit_session_start(event, ports)
+        .await
+        .map(|disposition| (disposition, false))
+}
+
 pub async fn admit_session_start(
     event: &mut HookEvent,
     ports: &impl StartAdmissionPorts,

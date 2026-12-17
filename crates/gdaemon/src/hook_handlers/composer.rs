@@ -6,6 +6,9 @@ use gobby_workflows::event::{HookEvent, HookEventType, HookResponse};
 
 use super::{session_start, unavailable};
 
+pub mod provider_recovery;
+pub mod worker_compact;
+
 pub struct DormantHookHandlers;
 
 impl HookHandlers for DormantHookHandlers {
@@ -34,3 +37,7 @@ impl HookHandlers for DormantHookHandlers {
         Box::pin(async move { Err(unavailable(event.event_type)) })
     }
 }
+
+#[cfg(test)]
+#[path = "composer/tests.rs"]
+mod tests;

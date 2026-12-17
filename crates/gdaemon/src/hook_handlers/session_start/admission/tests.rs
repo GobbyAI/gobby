@@ -521,6 +521,150 @@ async fn launch_bind_failure_keeps_the_scoped_lookup_path_available() {
     );
 }
 
+#[test]
+fn bound_precreated_admission_carries_the_settled_external_id() -> anyhow::Result<()> {
+    use std::sync::Arc;
+
+    use gobby_sessions::{
+        hook_rows::{
+            HookLaunchBinding, HookLaunchRowKind, HookMutationScope, HookRegistration, HookRows,
+            RegistrationParent,
+        },
+        mutate::StatusSink,
+        transcripts::paths::TranscriptFolders,
+    };
+
+    use crate::hook_handlers::{
+        session_start::materialize::{LifecycleScope, SessionStartWrite, native::NativeStartRows},
+        test_support::with_hook_database,
+    };
+
+    with_hook_database(async |pool| {
+        let user = Uuid::from_u128(207);
+        let db = pool.get().await?;
+        db.execute("INSERT INTO users (id, email, name, password_hash) VALUES ($1, 'launch@example.invalid', 'Fixture', 'unused')", &[&user]).await?;
+        db.execute(
+            "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+            &[&HUB, &user],
+        )
+        .await?;
+        db.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'fixture')",
+            &[&PROJECT],
+        )
+        .await?;
+        let old = LAUNCH.to_string();
+        db.execute("INSERT INTO sessions (id, external_id, machine_id, project_id, source, session_type, status)
+                    VALUES ($1, $2, $3, $4, 'claude', 'terminal', 'active')", &[&LAUNCH, &old, &HUB, &PROJECT]).await?;
+        drop(db);
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, HUB);
+        let observed = EXTERNAL.to_string();
+        assert!(
+            rows.bind_launch(HookLaunchBinding {
+                session_id: LAUNCH,
+                scope: HookMutationScope {
+                    machine_id: HUB,
+                    project_id: PROJECT
+                },
+                source: "claude",
+                kind: HookLaunchRowKind::Terminal,
+                expected_external_id: &old,
+                observed_external_id: &observed,
+            })
+            .await?
+        );
+
+        // The admission port returns the row read before the successful launch CAS.
+        let mut delivery = start(SessionSource::Claude, "startup");
+        let ports = Script::local([
+            succeeds(Call::Enrich(None), json!({"verified_owner": LAUNCH})),
+            miss(Call::Get(EXTERNAL)),
+            succeeds(Call::Get(LAUNCH), row(LAUNCH, LAUNCH, "active")),
+            miss(Call::Bind(LAUNCH)),
+        ]);
+        let StartDisposition::PreCreated(admitted) =
+            admit_session_start(&mut delivery, &ports).await?
+        else {
+            anyhow::bail!("the verified launch was not admitted")
+        };
+        let home = tempfile::tempdir()?;
+        let folders = TranscriptFolders::new(home.path(), None);
+        let owner = NativeStartRows {
+            pool: &pool,
+            rows: &rows,
+            transcript_folders: &folders,
+        };
+        let scope = LifecycleScope {
+            machine: HUB,
+            project: PROJECT,
+            verified_precreated: Some(LAUNCH),
+            verified_resume: None,
+            verified_compact: None,
+        };
+        let id = owner
+            .write(
+                &delivery,
+                &scope,
+                SessionStartWrite::Refresh(&admitted),
+                None,
+                HookRegistration {
+                    external_id: &observed,
+                    source: "claude",
+                    project_id: Some(PROJECT),
+                    machine_id: Some(HUB),
+                    parent: RegistrationParent::Infer,
+                    transcript_path: None,
+                    git_branch: None,
+                    project_path: None,
+                    terminal_context: None,
+                    workflow_name: None,
+                    agent_depth: 0,
+                    sandbox_enabled: None,
+                },
+            )
+            .await?;
+        assert_eq!(
+            id,
+            Some(LAUNCH),
+            "materialization must recheck the settled launch ID"
+        );
+        assert_eq!(admitted.external_id, observed);
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn compact_lookup_error_yields_no_compact_witness() -> Result<(), HandlerError> {
+    for (reply, expected) in [
+        (Err(fault("compact row unavailable")), false),
+        (Ok(Value::Null), false),
+        (Ok(row(LAUNCH, EXTERNAL, "awaiting_handoff")), true),
+    ] {
+        let mut steps = fresh_miss();
+        steps.truncate(5);
+        steps[4] = succeeds(
+            exact(StartRowKind::Terminal),
+            row(LAUNCH, EXTERNAL, "awaiting_handoff"),
+        );
+        steps.push((Call::Compact(Some(LAUNCH)), reply));
+        let ports = Script::local(steps);
+        let (disposition, verified) = admit_session_start_with_compact_witness(
+            &mut start(SessionSource::Claude, "compact"),
+            &ports,
+        )
+        .await?;
+        assert!(matches!(disposition, StartDisposition::Materialize {
+            mode: StartMode::Compact, row: Some(row), ..
+        } if row.id == LAUNCH));
+        assert_eq!(
+            verified, expected,
+            "only a canonical compact match grants proof"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_scoped_web_chat_row_bypasses_terminal_selection() {
     let mut lookup = row(LAUNCH, EXTERNAL, "active");
