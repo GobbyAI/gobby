@@ -221,6 +221,51 @@ async fn list_never_prints_an_incomplete_listing() {
 }
 
 #[tokio::test]
+async fn list_encodes_cursors_and_stops_when_they_cycle() {
+    let second = format!("{FIRST_PAGE}&cursor=a%26limit%3D1");
+    let third = format!("{FIRST_PAGE}&cursor=b");
+    let output = run_reads(
+        &["list"],
+        &[
+            (FIRST_PAGE, 200, page(&[], Some("a&limit=1"))),
+            (second.as_str(), 200, page(&[], Some("b"))),
+            (third.as_str(), 200, page(&[], Some("a&limit=1"))),
+        ],
+    )
+    .await;
+    assert_eq!(output.exit, 3);
+    assert_eq!(output.stdout, "");
+    assert_eq!(output.stderr, "invalid cron job listing\n");
+}
+
+#[tokio::test]
+async fn list_refuses_an_unreadable_run_time() {
+    let mut once = job("b", "once");
+    once["schedule_type"] = json!("once");
+    once["run_at"] = json!("soon");
+    let rows = [job("a", "first"), once];
+    let output = run_reads(&["list"], &[(FIRST_PAGE, 200, page(&rows, None))]).await;
+    assert_eq!(output.exit, 3);
+    assert_eq!(output.stdout, "");
+    assert_eq!(output.stderr, "invalid cron job listing\n");
+}
+
+#[tokio::test]
+async fn ambiguous_project_keeps_its_own_message_escaped() {
+    let name = "bad\u{1b}[2J";
+    let row = json!({"id": PROJECT, "name": name});
+    let output = run_reads(
+        &["list", "-p", name],
+        &[("/api/projects", 200, json!([row, row]))],
+    )
+    .await;
+    assert_eq!(output.exit, 2);
+    assert_eq!(output.stdout, "");
+    assert!(output.stderr.starts_with("ambiguous project: bad"));
+    assert!(!output.stderr.contains('\u{1b}'), "{:?}", output.stderr);
+}
+
+#[tokio::test]
 async fn list_prints_each_schedule_and_escapes_daemon_text() {
     let mut zoned = job("a", "zoned");
     zoned["schedule_type"] = json!("cron");
@@ -234,7 +279,11 @@ async fn list_prints_each_schedule_and_escapes_daemon_text() {
     idle["interval_seconds"] = json!(null);
     let mut unset = job("d", "unset");
     unset["schedule_type"] = json!("once");
-    let hostile = job("e", "bad\u{1b}[2J");
+    let mut hostile = job("e\u{1b}[2J", "bad\u{1b}[2J");
+    hostile["schedule_type"] = json!("cron");
+    for field in ["cron_expr", "timezone", "last_status"] {
+        hostile[field] = json!("bad\u{1b}[2J");
+    }
     let output = run_reads(
         &["list"],
         &[(
