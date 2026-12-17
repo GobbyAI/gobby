@@ -1,9 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 #[cfg(unix)]
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 #[cfg(unix)]
-use gobby_core::git_checkout::Checkout;
+use gobby_core::git_checkout::{Checkout, Unavailable};
 
 use crate::document::PlanSectionDetails;
 
@@ -106,6 +106,44 @@ pub async fn has_landed_task_commit(
     validated_checkout: &Path,
     commit_ids: &[&str],
 ) -> bool {
+    prove_landed_task_commit(
+        shared_checkout,
+        validated_checkout,
+        commit_ids,
+        CommitIds::Exact,
+    )
+    .await
+}
+
+/// Prove landing using commit IDs recorded on a task, including legacy short IDs.
+#[cfg(unix)]
+pub async fn has_landed_recorded_task_commit(
+    shared_checkout: &Path,
+    validated_checkout: &Path,
+    commit_ids: &[&str],
+) -> bool {
+    prove_landed_task_commit(
+        shared_checkout,
+        validated_checkout,
+        commit_ids,
+        CommitIds::Recorded,
+    )
+    .await
+}
+
+#[cfg(unix)]
+enum CommitIds {
+    Exact,
+    Recorded,
+}
+
+#[cfg(unix)]
+async fn prove_landed_task_commit(
+    shared_checkout: &Path,
+    validated_checkout: &Path,
+    commit_ids: &[&str],
+    kind: CommitIds,
+) -> bool {
     if commit_ids.is_empty() {
         return false;
     }
@@ -117,16 +155,40 @@ pub async fn has_landed_task_commit(
     };
 
     for &oid in commit_ids {
-        match shared.is_exact_commit_ancestor_of_head(oid).await {
+        let full = match kind {
+            CommitIds::Exact => Cow::Borrowed(oid),
+            CommitIds::Recorded => match expand_in_both(&shared, &validated, oid).await {
+                Ok(Some(full)) => full,
+                Ok(None) => continue,
+                Err(_) => return false,
+            },
+        };
+        match shared.is_exact_commit_ancestor_of_head(&full).await {
             Ok(true) => {}
             Ok(false) => continue,
             Err(_) => return false,
         }
-        match validated.is_exact_commit_ancestor_of_head(oid).await {
+        match validated.is_exact_commit_ancestor_of_head(&full).await {
             Ok(true) => return true,
             Ok(false) => {}
             Err(_) => return false,
         }
     }
     false
+}
+
+#[cfg(unix)]
+async fn expand_in_both<'a>(
+    shared: &Checkout,
+    validated: &Checkout,
+    oid: &'a str,
+) -> Result<Option<Cow<'a, str>>, Unavailable> {
+    let Some(full) = shared.expand_object_id(oid).await? else {
+        return Ok(None);
+    };
+    if validated.expand_object_id(oid).await?.as_deref() == Some(full.as_ref()) {
+        Ok(Some(full))
+    } else {
+        Ok(None)
+    }
 }

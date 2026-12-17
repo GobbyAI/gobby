@@ -11,6 +11,7 @@
 
 mod snapshot;
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -175,7 +176,7 @@ impl Checkout {
 
     /// Check a full commit object ID against this snapshot's HEAD.
     pub async fn is_exact_commit_ancestor_of_head(&self, oid: &str) -> Result<bool, Unavailable> {
-        if oid.len() != self.oid_hex_len || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if !self.is_full_oid(oid) {
             return Ok(false);
         }
         // A quiet exit 1 from the existence check means this candidate is absent.
@@ -201,6 +202,49 @@ impl Checkout {
             return Ok(false);
         }
         self.is_ancestor(oid, "HEAD").await
+    }
+
+    /// Expand a unique hexadecimal object prefix. Full IDs pass through without a lookup.
+    pub async fn expand_object_id<'a>(
+        &self,
+        oid: &'a str,
+    ) -> Result<Option<Cow<'a, str>>, Unavailable> {
+        // Git requires four hexadecimal digits to disambiguate an object prefix.
+        if !(4..=self.oid_hex_len).contains(&oid.len())
+            || !oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Ok(None);
+        }
+        if oid.len() == self.oid_hex_len {
+            return Ok(Some(Cow::Borrowed(oid)));
+        }
+
+        let disambiguate = format!("--disambiguate={oid}");
+        let output = self.run(&["rev-parse", &disambiguate], REF_TIMEOUT).await?;
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Err(Unavailable);
+        }
+        if output.stdout.is_empty() {
+            return Ok(None);
+        }
+        let matches = std::str::from_utf8(&output.stdout)
+            .map_err(|_| Unavailable)?
+            .strip_suffix('\n')
+            .ok_or(Unavailable)?;
+        let mut full_id = None;
+        for full in matches.split('\n') {
+            if !self.is_full_oid(full) || !full[..oid.len()].eq_ignore_ascii_case(oid) {
+                return Err(Unavailable);
+            }
+            if full_id.replace(full).is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(full_id.map(|full| Cow::Owned(full.to_owned())))
+    }
+
+    fn is_full_oid(&self, oid: &str) -> bool {
+        oid.len() == self.oid_hex_len && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
     }
 
     /// `git for-each-ref --format=%(refname:short)`, one name per ref.
