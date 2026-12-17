@@ -327,6 +327,27 @@ impl ToolFamily for UpdateCandidate {
     }
 }
 
+/// The dormant create candidate, separate from the production registry until activation, where
+/// its `create_task` replaces the waiting one of [`write_fragments`]. `show_result_on_create` is
+/// the admitted `gobby-tasks.show_result_on_create`: the whole task answers instead of its ids.
+pub fn create_candidate_fragment(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    show_result_on_create: bool,
+) -> Fragment {
+    // The waiting tool until the create lands (order 4315).
+    let _ = (current_machine, show_result_on_create);
+    Fragment {
+        slot: Slot::TasksCrud,
+        family: Box::new(Reads {
+            server: TASKS_SERVER,
+            description: TASKS_DESCRIPTION,
+            pool,
+            build: write::crud,
+        }),
+    }
+}
+
 /// The operator extensions on `gobby-tasks-ops`. They have no Python MCP equivalent, so no
 /// production listing composes them; each admits only the operator.
 pub fn operator_fragments(pool: Arc<Pool>) -> Vec<Fragment> {

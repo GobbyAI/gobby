@@ -1,0 +1,732 @@
+//! `create_task` in the dormant create candidate (RED 4314, #26636).
+//!
+//! Python's recorded calls replay through the recorded fixture of `update.rs`. The other cases
+//! follow `create_task` (`mcp_proxy/tools/tasks/_crud.py:65-332`) and
+//! `storage/tasks/_creation.py`: the session resolves, then the project, the label rule, the
+//! parent and the declared targets, and only then is the task written. A refusal writes nothing.
+//!
+//! Coordinator rulings b7bc9344 and 28e118a7 set where native differs: `claim=true` in the
+//! caller's own project is refused as unavailable before any write (so the recorded
+//! `tasks_mcp_create_task_with_claim` is not replayed), and the whole create is one transaction,
+//! so a step Python lets raise leaves no task. The `created` link stays best effort.
+
+use std::fs;
+use std::path::PathBuf;
+
+use gobby_tasks::mcp::create_candidate_fragment;
+
+use super::update::seed_recorded;
+use super::*;
+
+macro_rules! create_case {
+    ($name:literal, $project:literal, $sql:expr) => {
+        Case {
+            name: $name,
+            project: $project,
+            json: include_str!(concat!("../../../../tests/contracts/v3/", $name, ".json")),
+            sql: $sql,
+        }
+    };
+}
+
+const PROJECT: &str = "d9200000-0000-4000-8000-000000000001";
+/// Another project, named [`PEER_NAME`].
+const PEER: &str = "d9200000-0000-4000-8000-000000000002";
+const PEER_NAME: &str = "create peer";
+/// Sessions of [`PROJECT`]: an unspawned terminal (`#1`), a headless one (`#2`) and a spawned
+/// one (`#3`).
+const CALLER: &str = "d9200000-0000-4000-8000-000000000011";
+const HEADLESS: &str = "d9200000-0000-4000-8000-000000000012";
+const SPAWNED: &str = "d9200000-0000-4000-8000-000000000013";
+/// A session id no session row carries, and a task id no task row carries.
+const UNKNOWN_SESSION: &str = "d9200000-0000-4000-8000-0000000000fe";
+const MISSING_TASK: &str = "d9200000-0000-4000-8000-0000000000ff";
+/// Tasks of [`PROJECT`]: open (`#1`) and closed (`#2`); and the open `#1` of [`PEER`].
+const OPEN_TASK: &str = "d9200000-0000-4000-8000-000000000021";
+const CLOSED_TASK: &str = "d9200000-0000-4000-8000-000000000022";
+const PEER_TASK: &str = "d9200000-0000-4000-8000-000000000023";
+
+const FOREIGN_CLAIM: &str = "claim=true ignored: cannot claim a task in a different project";
+
+/// A temporary checkout, removed on drop.
+struct Checkout(PathBuf);
+
+impl Checkout {
+    /// An empty directory registered as the checkout of `project` on [`MACHINE`].
+    async fn register(client: &Client, project: &str) -> Result<Self> {
+        let root = std::env::temp_dir().join(format!("gobby-task-create-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let checkout = Self(root);
+        let path = checkout.0.to_str().expect("utf-8 temp dir").to_owned();
+        client
+            .execute(
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3)",
+                &[&MACHINE, &project, &path],
+            )
+            .await?;
+        Ok(checkout)
+    }
+}
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn seed(client: &Client) -> Result<()> {
+    seed_machine(client).await?;
+    for (id, name) in [(PROJECT, "create"), (PEER, PEER_NAME)] {
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, $2)",
+                &[&id, &name],
+            )
+            .await?;
+    }
+    for (id, seq, kind, depth) in [
+        (CALLER, 1, "terminal", 0),
+        (HEADLESS, 2, "headless", 0),
+        (SPAWNED, 3, "terminal", 1),
+    ] {
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status,
+                                       seq_num, session_type, agent_depth)
+                 VALUES ($1::text::uuid, $1, $2::text::uuid, 'codex', $3::text::uuid, 'active',
+                         $4, $5, $6)",
+                &[&id, &MACHINE, &PROJECT, &seq, &kind, &depth],
+            )
+            .await?;
+    }
+    for (id, project, seq, path, closed) in [
+        (OPEN_TASK, PROJECT, 1, "1", false),
+        (CLOSED_TASK, PROJECT, 2, "2", true),
+        (PEER_TASK, PEER, 1, "1", false),
+    ] {
+        client
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num, path_cache, closed_at,
+                                    closed_reason)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'create fixture', $3, $4,
+                         CASE WHEN $5 THEN now() END, CASE WHEN $5 THEN 'done' END)",
+                &[&id, &project, &seq, &path, &closed],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+fn create_registry(url: &str, show_result: bool) -> Result<ToolRegistry> {
+    Ok(registry(vec![create_candidate_fragment(
+        pool(url)?,
+        MACHINE.parse()?,
+        show_result,
+    )])?)
+}
+
+/// Call `create_task` and answer as the REST transport does; an error the registry raises
+/// answers `{"raised": <its text>}`, so an assertion reports it.
+async fn create(registry: &ToolRegistry, context: ToolContext, arguments: Value) -> Value {
+    match registry
+        .call(TASKS, "create_task", context, arguments)
+        .await
+    {
+        Ok(output) => rest_payload(output),
+        Err(error) => json!({"raised": error.to_string()}),
+    }
+}
+
+fn as_session(session: &str) -> ToolContext {
+    session_context(session, PROJECT)
+}
+
+fn refused(error: &str) -> Value {
+    json!({"error": error, "success": false})
+}
+
+/// Compare an answer and its text: an agent reads JSON text, so the key order is part of it.
+fn assert_answer(answer: &Value, expected: &Value, name: &str) {
+    assert_eq!(answer, expected, "{name}");
+    assert_eq!(answer.to_string(), expected.to_string(), "{name}");
+}
+
+/// The id of the one task titled `title`; empty when none is stored, so the answer's own
+/// assertion reports a create that wrote nothing.
+async fn id_of(client: &Client, title: &str) -> Result<String> {
+    Ok(client
+        .query_opt("SELECT id::text FROM tasks WHERE title = $1", &[&title])
+        .await?
+        .map_or_else(String::new, |row| row.get(0)))
+}
+
+/// The stored row of `task` as JSON.
+async fn stored(client: &Client, task: &str) -> Result<Value> {
+    Ok(client
+        .query_one(
+            "SELECT to_jsonb(t) FROM tasks t WHERE id = $1::text::uuid",
+            &[&task],
+        )
+        .await?
+        .get(0))
+}
+
+/// Every task, link, declared file and dependency row: what a refused create leaves unchanged.
+async fn rows(client: &Client) -> Result<Vec<String>> {
+    Ok(client
+        .query(
+            "SELECT 'task ' || to_jsonb(t)::text FROM tasks t
+             UNION ALL SELECT 'link ' || to_jsonb(s)::text FROM session_tasks s
+             UNION ALL SELECT 'file ' || to_jsonb(f)::text FROM task_affected_files f
+             UNION ALL SELECT 'edge ' || to_jsonb(d)::text FROM task_dependencies d
+             ORDER BY 1",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
+/// Every dependency edge as (task, depends on, type), sorted.
+async fn edges(client: &Client) -> Result<Vec<(String, String, String)>> {
+    let mut edges: Vec<_> = client
+        .query(
+            "SELECT task_id::text, depends_on::text, dep_type FROM task_dependencies",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    edges.sort();
+    Ok(edges)
+}
+
+fn link(task: &str, action: &str) -> (String, String, String) {
+    (task.to_owned(), CALLER.to_owned(), action.to_owned())
+}
+
+/// Replay one recorded create: the answer with the new task's id in place of the recording's
+/// normalised one, its text, and each recorded added row.
+fn replay_create(case: &Case, checkout: bool) -> Result<()> {
+    with_database_url(async |url, client| {
+        let (context, _policy) = seed_recorded(&client, case, None).await?;
+        let _checkout = if checkout {
+            Some(Checkout::register(&client, case.project).await?)
+        } else {
+            None
+        };
+        let recording = parsed(case.json);
+        let arguments = recording["invocation"]["arguments"].clone();
+        let title = arguments["title"].as_str().expect("title").to_owned();
+        let answer = create(&create_registry(&url, false)?, context, arguments).await;
+        let id = id_of(&client, &title).await?;
+        let recorded = parsed(&case.json.replace("@uuid:1@", &id));
+        assert_answer(&answer, &recorded["response"], case.name);
+        for delta in recorded["db_delta"].as_array().expect("recorded delta") {
+            let added = delta["recorded"]["added"].as_array().expect("added rows");
+            if delta["table"] == "task_dependencies" {
+                let expected: Vec<_> = added
+                    .iter()
+                    .map(|row| {
+                        let text = |key: &str| row[key].as_str().expect("edge text").to_owned();
+                        (text("task_id"), text("depends_on"), text("dep_type"))
+                    })
+                    .collect();
+                assert_eq!(edges(&client).await?, expected, "{}", case.name);
+                continue;
+            }
+            assert_eq!(added.is_empty(), id.is_empty(), "{}", case.name);
+            for row in added {
+                let task = stored(&client, &id).await?;
+                for (column, value) in row.as_object().expect("recorded row") {
+                    assert_eq!(&task[column], value, "{}: {column}", case.name);
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn create_task_replays_pythons_recorded_calls() -> Result<()> {
+    replay_create(
+        &create_case!(
+            "tasks_mcp_create_task_ok",
+            "6ccaa446-7b3b-565f-94f1-036e07b364bf",
+            ""
+        ),
+        false,
+    )?;
+    replay_create(
+        &create_case!(
+            "tasks_mcp_create_task_parent_not_found",
+            "8151f265-1ebd-5f70-a515-7c07f0632439",
+            ""
+        ),
+        false,
+    )?;
+    replay_create(
+        &create_case!(
+            "tasks_mcp_create_task_targets_not_found",
+            "01447393-6b9a-5ff3-a8c0-eae20317d8ae",
+            ""
+        ),
+        true,
+    )?;
+    // With no earlier warning, `dependency_errors` precedes `warning`.
+    replay_create(
+        &create_case!(
+            "tasks_mcp_create_task_dependency_cycle",
+            "f4315847-47dc-52f3-b997-c11aea5330af",
+            include_str!(
+                "../../../../tests/contracts/v3/seeds/tasks_mcp_create_task_dependency_cycle.sql"
+            )
+        ),
+        false,
+    )
+}
+
+#[test]
+fn create_task_writes_every_field_the_link_and_the_declared_files() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let checkout = Checkout::register(&client, PROJECT).await?;
+        fs::write(checkout.0.join("present.rs"), "synthetic")?;
+        let answer = create(
+            &create_registry(&url, false)?,
+            as_session(CALLER),
+            json!({
+                "title": "Every field",
+                "category": "code",
+                "description": "Targets: present.rs",
+                "priority": 1,
+                "task_type": "bug",
+                "parent_task_id": "#1",
+                "labels": ["alpha", "security-review"],
+                "validation_criteria": "It works.",
+                "implementation_domain": "backend",
+                "start_date": "2026-03-01",
+                "due_date": "2026-03-15",
+                "additional_skills": ["synthetic-skill"],
+                "affected_files": ["present.rs", "present.rs"],
+            }),
+        )
+        .await;
+        let id = id_of(&client, "Every field").await?;
+        assert_answer(
+            &answer,
+            &json!({"success": true, "result": {"id": id, "seq_num": 3, "ref": "#3"}}),
+            "every field",
+        );
+        let task = stored(&client, &id).await?;
+        for (column, expected) in [
+            ("project_id", json!(PROJECT)),
+            ("description", json!("Targets: present.rs")),
+            ("priority", json!(1)),
+            ("task_type", json!("bug")),
+            ("category", json!("code")),
+            ("parent_task_id", json!(OPEN_TASK)),
+            ("path_cache", json!("1.3")),
+            ("labels", json!(["alpha", "security-review"])),
+            ("validation_criteria", json!("It works.")),
+            ("implementation_domain", json!("backend")),
+            ("start_date", json!("2026-03-01")),
+            ("due_date", json!("2026-03-15")),
+            ("additional_skills", json!(["synthetic-skill"])),
+            ("created_in_session_id", json!(CALLER)),
+            ("claimed_by_session_id", Value::Null),
+        ] {
+            assert_eq!(task[column], expected, "{column}");
+        }
+        let files: Vec<(String, String)> = client
+            .query(
+                "SELECT file_path, annotation_source FROM task_affected_files
+                 WHERE task_id = $1::text::uuid",
+                &[&id],
+            )
+            .await?
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        assert_eq!(files, [("present.rs".to_owned(), "hypothesis".to_owned())]);
+        assert_eq!(session_task_links(&client).await?, [link(&id, "created")]);
+        Ok(())
+    })
+}
+
+/// The configured full answer is `Task.to_dict()`, as the native read serves it.
+#[test]
+fn create_task_answers_the_whole_task_when_configured() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let answer = create(
+            &create_registry(&url, true)?,
+            as_session(CALLER),
+            json!({"title": "Whole task", "category": "docs", "due_date": "2026-03-15"}),
+        )
+        .await;
+        let id = id_of(&client, "Whole task").await?;
+        let task = gobby_tasks::detail::load_task(&client, &id).await?;
+        assert_answer(
+            &answer,
+            &json!({"success": true, "result": task}),
+            "whole task",
+        );
+        assert_eq!(answer["result"]["due_date"], "2026-03-15");
+        Ok(())
+    })
+}
+
+/// Each call would also trip refusals below it, so the answers pin Python's order.
+#[test]
+fn create_task_refuses_in_pythons_order_and_writes_nothing() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let registry = create_registry(&url, false)?;
+        let before = rows(&client).await?;
+        let sessionless = ToolContext {
+            project_id: Some(PROJECT.to_owned()),
+            machine_id: Some(MACHINE.to_owned()),
+            ..Default::default()
+        };
+        let with_targets = |extra: Value| {
+            let mut arguments = json!({
+                "title": "Refused",
+                "category": "code",
+                "affected_files": ["missing.rs"],
+            });
+            for (key, value) in extra.as_object().expect("an object") {
+                arguments[key] = value.clone();
+            }
+            arguments
+        };
+        let everything = json!({
+            "project": "nowhere", "labels": ["live-session"], "parent_task_id": "#9090"
+        });
+        let cases = [
+            (
+                "no session",
+                sessionless,
+                with_targets(everything.clone()),
+                refused("No session context available. Ensure session_id is set."),
+            ),
+            (
+                "unknown session",
+                as_session(UNKNOWN_SESSION),
+                with_targets(everything.clone()),
+                refused(&format!(
+                    "Cannot resolve session '{UNKNOWN_SESSION}': \
+                     Session '{UNKNOWN_SESSION}' not found"
+                )),
+            ),
+            (
+                "unknown project",
+                as_session(HEADLESS),
+                with_targets(everything),
+                refused("Project not found: nowhere"),
+            ),
+            (
+                "headless live-session label",
+                as_session(HEADLESS),
+                with_targets(json!({"labels": ["live-session"], "parent_task_id": "#9090"})),
+                refused(
+                    "Changing the live-session label requires an interactive terminal session.",
+                ),
+            ),
+            (
+                "spawned live-session label",
+                as_session(SPAWNED),
+                with_targets(json!({"labels": ["live-session"], "parent_task_id": "#9090"})),
+                refused("Spawned and automated sessions cannot change the live-session label."),
+            ),
+            (
+                "missing parent",
+                as_session(CALLER),
+                with_targets(json!({"parent_task_id": "#9090"})),
+                refused("Invalid parent_task_id: Task #9090 not found in project"),
+            ),
+            (
+                "no checkout for the targets, before the closed parent",
+                as_session(CALLER),
+                with_targets(json!({"parent_task_id": "#2"})),
+                json!({
+                    "success": false,
+                    "error": format!("no checkout for machine {MACHINE} project {PROJECT}"),
+                    "error_type": "checkout_unresolved",
+                }),
+            ),
+            (
+                "closed parent",
+                as_session(CALLER),
+                json!({"title": "Refused", "category": "code", "parent_task_id": "#2"}),
+                json!({
+                    "success": false,
+                    "status": "error",
+                    "error": "Parent task #2 is closed. Reopen it, or choose an open parent, \
+                              before attaching work to it.",
+                    "error_code": "PARENT_TASK_CLOSED",
+                    "parent_task_id": CLOSED_TASK,
+                    "parent_task_ref": "#2",
+                    "message": "Task was not created. Parent task #2 is closed. Reopen it, or \
+                                choose an open parent, before attaching work to it. Use \
+                                reopen_task(task_id=\"#2\") if this work belongs under it, or \
+                                create it under an open parent.",
+                }),
+            ),
+        ];
+        for (name, context, arguments, expected) in cases {
+            let answer = create(&registry, context, arguments).await;
+            assert_answer(&answer, &expected, name);
+            assert_eq!(rows(&client).await?, before, "{name}");
+        }
+        Ok(())
+    })
+}
+
+/// An unspawned terminal session may file a live-session task (ruling c09988f7: without
+/// Python's instruction-loaded gate).
+#[test]
+fn create_task_files_a_live_session_task_from_a_terminal() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let answer = create(
+            &create_registry(&url, false)?,
+            as_session(CALLER),
+            json!({"title": "Live", "category": "manual", "labels": ["live-session"]}),
+        )
+        .await;
+        let id = id_of(&client, "Live").await?;
+        assert_answer(
+            &answer,
+            &json!({"success": true, "result": {"id": id, "seq_num": 3, "ref": "#3"}}),
+            "live",
+        );
+        assert_eq!(
+            stored(&client, &id).await?["labels"],
+            json!(["live-session"])
+        );
+        Ok(())
+    })
+}
+
+/// A project-scoped reference that finds nothing reads `not found`; any other refusal, an
+/// unknown UUID included, is Python's `ValueError` and reads `Invalid ref`. The good edges stay.
+#[test]
+fn create_task_reports_each_failed_dependency_and_keeps_the_rest() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let answer = create(
+            &create_registry(&url, false)?,
+            as_session(CALLER),
+            json!({
+                "title": "Dependencies",
+                "category": "code",
+                "blocks": ["#1", "#99", MISSING_TASK, "#3"],
+                "depends_on": ["2", "1.9", "bogus", "#x", "#3", "#1"],
+            }),
+        )
+        .await;
+        let id = id_of(&client, "Dependencies").await?;
+        assert_answer(
+            &answer,
+            &json!({"success": true, "result": {
+                "id": id,
+                "seq_num": 3,
+                "ref": "#3",
+                "dependency_errors": [
+                    "Task '#99' not found (blocks)",
+                    format!("Invalid ref '{MISSING_TASK}' (blocks): Task {MISSING_TASK} not found"),
+                    "Invalid ref '#3' (blocks): Task cannot depend on itself",
+                    "Task '1.9' not found",
+                    "Invalid ref 'bogus': Task bogus not found",
+                    "Task '#x' not found",
+                    "Invalid ref '#3': Task cannot depend on itself",
+                    "Cycle detected for '#1'",
+                ],
+                "warning": "Task created but 8 dependency(s) failed",
+            }}),
+            "dependencies",
+        );
+        let edge = |task: &str, on: &str| (task.to_owned(), on.to_owned(), "blocks".to_owned());
+        let mut expected = vec![edge(OPEN_TASK, &id), edge(&id, CLOSED_TASK)];
+        expected.sort();
+        assert_eq!(edges(&client).await?, expected);
+        Ok(())
+    })
+}
+
+/// Ruling 28e118a7: a claim in the caller's own project is refused before any write.
+#[test]
+fn create_task_refuses_a_claim_in_the_callers_project_before_any_write() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let registry = create_registry(&url, false)?;
+        let before = rows(&client).await?;
+        for project in [None, Some("create"), Some(PROJECT)] {
+            let mut arguments = json!({"title": "Claimed", "category": "code", "claim": true});
+            if let Some(project) = project {
+                arguments["project"] = json!(project);
+            }
+            assert_answer(
+                &create(&registry, as_session(CALLER), arguments).await,
+                &json!({
+                    "success": false,
+                    "status": "error",
+                    "error": "create_task cannot claim natively yet; no task was created",
+                    "error_code": "TASK_CLAIM_UNAVAILABLE",
+                }),
+                project.unwrap_or("the session's own"),
+            );
+            assert_eq!(rows(&client).await?, before);
+        }
+        Ok(())
+    })
+}
+
+/// A claim for another project is dropped with Python's warning. That warning is set first, so
+/// `warning` precedes `targets_not_found` and `dependency_errors`. The parent, the targets and
+/// the dependencies resolve in the task's project.
+#[test]
+fn create_task_in_another_project_ignores_the_claim_and_resolves_there() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let _checkout = Checkout::register(&client, PEER).await?;
+        let registry = create_registry(&url, false)?;
+        let answer = create(
+            &registry,
+            as_session(CALLER),
+            json!({
+                "title": "Elsewhere",
+                "category": "code",
+                "project": PEER_NAME,
+                "claim": true,
+            }),
+        )
+        .await;
+        let first = id_of(&client, "Elsewhere").await?;
+        assert_answer(
+            &answer,
+            &json!({"success": true, "result": {
+                "id": first, "seq_num": 2, "ref": "#2", "warning": FOREIGN_CLAIM,
+            }}),
+            "claim alone",
+        );
+        let answer = create(
+            &registry,
+            as_session(CALLER),
+            json!({
+                "title": "Elsewhere again",
+                "category": "code",
+                "project": PEER,
+                "claim": true,
+                "parent_task_id": "#1",
+                "affected_files": ["missing.rs"],
+                "depends_on": ["#2", "#99"],
+            }),
+        )
+        .await;
+        let second = id_of(&client, "Elsewhere again").await?;
+        assert_answer(
+            &answer,
+            &json!({"success": true, "result": {
+                "id": second,
+                "seq_num": 3,
+                "ref": "#3",
+                "warning": format!("{FOREIGN_CLAIM}; Task created but 1 dependency(s) failed"),
+                "targets_not_found": ["missing.rs"],
+                "dependency_errors": ["Task '#99' not found"],
+            }}),
+            "claim with the rest",
+        );
+        let task = stored(&client, &second).await?;
+        assert_eq!(task["project_id"], PEER);
+        assert_eq!(task["parent_task_id"], PEER_TASK);
+        assert_eq!(task["created_in_session_id"], CALLER);
+        assert_eq!(task["claimed_by_session_id"], Value::Null);
+        assert_eq!(
+            edges(&client).await?,
+            [(second.clone(), first.clone(), "blocks".to_owned())]
+        );
+        let mut links = session_task_links(&client).await?;
+        links.sort();
+        let mut expected = vec![link(&first, "created"), link(&second, "created")];
+        expected.sort();
+        assert_eq!(links, expected);
+        Ok(())
+    })
+}
+
+/// Refuse every insert into `table` that satisfies `condition`.
+async fn refuse_inserts(client: &Client, table: &str, condition: &str) -> Result<()> {
+    client
+        .batch_execute(&format!(
+            "CREATE FUNCTION refuse_insert() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE EXCEPTION 'synthetic refusal'; END $$;
+             CREATE TRIGGER refuse_insert BEFORE INSERT ON {table}
+                 FOR EACH ROW WHEN ({condition}) EXECUTE FUNCTION refuse_insert();"
+        ))
+        .await?;
+    Ok(())
+}
+
+/// Python logs a failed `created` link and goes on; the savepoint keeps the rest of the create.
+#[test]
+fn create_task_survives_a_failed_created_link() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        refuse_inserts(&client, "session_tasks", "NEW.action = 'created'").await?;
+        let answer = create(
+            &create_registry(&url, false)?,
+            as_session(CALLER),
+            json!({"title": "Unlinked", "category": "code", "depends_on": ["#1"]}),
+        )
+        .await;
+        let id = id_of(&client, "Unlinked").await?;
+        assert_answer(
+            &answer,
+            &json!({"success": true, "result": {"id": id, "seq_num": 3, "ref": "#3"}}),
+            "unlinked",
+        );
+        assert!(session_task_links(&client).await?.is_empty());
+        assert_eq!(
+            edges(&client).await?,
+            [(id, OPEN_TASK.to_owned(), "blocks".to_owned())]
+        );
+        Ok(())
+    })
+}
+
+/// Ruling b7bc9344: one transaction. A failed declared-file write raises as in Python, but
+/// leaves no task, where Python has already committed one.
+#[test]
+fn create_task_leaves_no_task_when_a_required_step_fails() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let _checkout = Checkout::register(&client, PROJECT).await?;
+        let registry = create_registry(&url, false)?;
+        refuse_inserts(
+            &client,
+            "task_affected_files",
+            "NEW.file_path = 'refused.rs'",
+        )
+        .await?;
+        let declaring = |file: &str| json!({"title": format!("Files {file}"), "category": "code", "affected_files": [file]});
+        let answer = create(&registry, as_session(CALLER), declaring("stored.rs")).await;
+        let id = id_of(&client, "Files stored.rs").await?;
+        assert_answer(
+            &answer,
+            &json!({"success": true, "result": {
+                "id": id, "seq_num": 3, "ref": "#3", "targets_not_found": ["stored.rs"],
+            }}),
+            "stored",
+        );
+        let before = rows(&client).await?;
+        let answer = create(&registry, as_session(CALLER), declaring("refused.rs")).await;
+        assert!(answer.get("raised").is_some(), "{answer}");
+        assert_eq!(rows(&client).await?, before);
+        Ok(())
+    })
+}
