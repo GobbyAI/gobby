@@ -181,6 +181,30 @@ async fn the_authorization_header_matches_in_any_case_and_must_be_there() {
 }
 
 #[tokio::test]
+async fn a_second_authorization_header_is_refused() {
+    let verifier = verifier(&Keys::new([key_set(&[])]));
+    let mut request = Request::named("valid");
+    assert!(request.accepted_by(&verifier).await);
+    let token = request.headers[1].1.clone();
+    request.headers.push(("authorization".to_owned(), token));
+    assert!(!request.accepted_by(&verifier).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn webhooks_arriving_together_share_one_fetch() {
+    let keys = Keys::delayed([key_set(&["main"])], Duration::from_secs(1));
+    let verifier = verifier(&keys);
+    let (valid, unknown) = (Request::named("valid"), Request::named("second key"));
+    let answers = tokio::join!(
+        valid.accepted_by(&verifier),
+        unknown.accepted_by(&verifier),
+        valid.accepted_by(&verifier),
+    );
+    assert_eq!(answers, (true, false, true));
+    assert_eq!(keys.fetches(), 1);
+}
+
+#[tokio::test]
 async fn a_bot_without_an_id_accepts_nothing() {
     let request = Request::named("valid");
     let keys = Keys::new([key_set(&[])]);
@@ -255,6 +279,34 @@ async fn a_failed_search_for_an_unknown_key_keeps_the_current_set() {
     assert_eq!(keys.fetches(), 2);
     assert!(request.accepted_by(&verifier).await);
     assert_eq!(keys.fetches(), 2);
+}
+
+/// Requests naming unknown keys must not queue a fetch each while the platform is down.
+#[tokio::test(start_paused = true)]
+async fn a_failed_search_for_an_unknown_key_is_not_repeated_for_30_seconds() {
+    let keys = Keys::delayed(
+        [key_set(&["main"]), down(), key_set(&["main", "other"])],
+        Duration::from_secs(1),
+    );
+    let verifier = verifier(&keys);
+    let (valid, unknown) = (Request::named("valid"), Request::named("second key"));
+    assert!(valid.accepted_by(&verifier).await);
+    tokio::time::advance(TEAMS_KEYS_COOLDOWN).await;
+    let searched = tokio::time::Instant::now();
+    let answers = tokio::join!(
+        unknown.accepted_by(&verifier),
+        unknown.accepted_by(&verifier),
+        valid.accepted_by(&verifier),
+    );
+    assert_eq!(answers, (false, false, true));
+    assert_eq!(keys.fetches(), 2);
+    let left = TEAMS_KEYS_COOLDOWN - searched.elapsed();
+    tokio::time::advance(left - Duration::from_millis(1)).await;
+    assert!(!unknown.accepted_by(&verifier).await);
+    assert_eq!(keys.fetches(), 2);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(unknown.accepted_by(&verifier).await);
+    assert_eq!(keys.fetches(), 3);
 }
 
 #[tokio::test(start_paused = true)]
