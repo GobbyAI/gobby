@@ -432,6 +432,125 @@ fn isolated_workflow_audit_records_only_the_blocking_rule() {
     });
 }
 
+#[test]
+fn isolated_suppression_audit_is_bound_and_best_effort() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let session = Uuid::from_u128(702);
+    seed_step_fixture(db.url(), session);
+    let pool = fixture_pool(db.url());
+    let block = StoredRule {
+        id: Uuid::from_u128(2),
+        name: "fixture-block".into(),
+        priority: 20,
+        definition: Some(json!({
+            "event": "turn_end",
+            "mandatory": true,
+            "effects": [{"type": "block", "reason": "Synthetic observation declined"}]
+        })),
+        ..note_row()
+    };
+    let driver = subject_with_store(
+        vec![note_row(), block],
+        Arc::new(Probe::default()),
+        Arc::new(lifecycle_rewrite::subject(
+            lifecycle_rewrite::Seams::default(),
+        )),
+        HubDriverStore::new(&pool),
+    );
+    let id = session.to_string();
+    fixture_runtime().block_on(async {
+        let client = pool.get().await.expect("fixture client");
+        let variables = json!({
+            "_handoff_turn_end_pending": true,
+            "current_step": "  fixture-step  "
+        });
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables, updated_at) \
+                 VALUES ($1::text::uuid, $2::text::jsonb, CURRENT_TIMESTAMP) \
+                 ON CONFLICT (session_id) DO UPDATE SET variables = EXCLUDED.variables",
+                &[&id, &variables.to_string()],
+            )
+            .await
+            .expect("seed trusted handoff variables");
+
+        let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+        let mut hook = event(SessionSource::Codex);
+        let mut admission = Admission(0);
+        let outcome = driver
+            .evaluate(input(&mut hook, Some(session), &classes, &mut admission))
+            .await
+            .expect("completed handoff Stop");
+        assert_eq!(outcome.response.decision, HookDecision::Allow);
+
+        let audit = client
+            .query_one(
+                "SELECT result, event_type, rule_id, step, tool_name, condition, reason \
+                 FROM workflow_audit_log WHERE session_id = $1::text::uuid",
+                &[&id],
+            )
+            .await
+            .expect("exactly one audit row for the suppressed Stop");
+        for (column, expected) in [
+            ("result", "allow"),
+            ("event_type", "rule_eval"),
+            ("rule_id", "pending-handoff-delivery"),
+            ("step", "fixture-step"),
+            ("tool_name", "-"),
+            ("condition", "-"),
+        ] {
+            assert_eq!(audit.get::<_, String>(column), expected, "{column}");
+        }
+        assert_eq!(
+            audit.get::<_, String>("reason"),
+            format!("Suppressed 1 turn_end stop gate(s) for pending handoff delivery (session {session}): fixture-block")
+        );
+
+        client
+            .batch_execute(
+                "RESET ROLE; ALTER TABLE workflow_audit_log ADD CONSTRAINT fixture_reject_allow \
+                 CHECK (result <> 'allow') NOT VALID",
+            )
+            .await
+            .expect("reject future allow inserts in the isolated database");
+        let cleared = client
+            .query_one(
+                "UPDATE session_variables SET variables = variables - 'fixture_seen' \
+                 WHERE session_id = $1::text::uuid RETURNING variables ? 'fixture_seen'",
+                &[&id],
+            )
+            .await
+            .expect("clear the first Stop's effect");
+        assert!(!cleared.get::<_, bool>(0));
+
+        let mut hook = event(SessionSource::Codex);
+        let outcome = driver
+            .evaluate(input(&mut hook, Some(session), &classes, &mut admission))
+            .await
+            .expect("completed handoff Stop despite audit failure");
+        assert_eq!(outcome.response.decision, HookDecision::Allow);
+        let persisted = client
+            .query_one(
+                "SELECT (variables -> 'fixture_seen')::text FROM session_variables \
+                 WHERE session_id = $1::text::uuid",
+                &[&id],
+            )
+            .await
+            .expect("read the second Stop's effect");
+        assert_eq!(persisted.get::<_, Option<String>>(0).as_deref(), Some("true"));
+        let count = client
+            .query_one(
+                "SELECT count(*) FROM workflow_audit_log WHERE session_id = $1::text::uuid",
+                &[&id],
+            )
+            .await
+            .expect("count audit rows after the rejected insert");
+        assert_eq!(count.get::<_, i64>(0), 1);
+    });
+}
+
 /// The stored block row's descriptive columns.
 #[derive(Debug, PartialEq)]
 struct BlockRow {

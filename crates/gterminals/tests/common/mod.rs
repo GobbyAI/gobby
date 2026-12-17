@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::write_fence::WriteFence;
 use gobby_terminals::host::PostgresEpochAuthority;
 use gobby_terminals::repository::{self, Backend, Ownership, State, Terminal};
 use serde_json::json;
@@ -48,6 +49,29 @@ pub struct Hub {
 }
 
 impl Hub {
+    pub async fn recovery_pool(&self, epoch: i64) -> anyhow::Result<(&Pool, WriteFence)> {
+        let token = Uuid::new_v4().simple().to_string();
+        let fence = WriteFence::new(&token, epoch);
+        let url = self.url.clone();
+        let schema = self.schema.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut admin = gobby_core::postgres::connect_readwrite(&url)?;
+            admin.batch_execute(&format!(
+                "CREATE TABLE {schema}.deployment_runtime (
+                    deployment_token text PRIMARY KEY, fencing_epoch bigint NOT NULL);
+                 GRANT SELECT ON {schema}.deployment_runtime TO gobby_daemon_runtime;"
+            ))?;
+            admin.execute(
+                &format!("INSERT INTO {schema}.deployment_runtime VALUES ($1, $2)"),
+                &[&token, &epoch],
+            )?;
+            anyhow::Ok(())
+        })
+        .await??;
+        self.pool.rebind_fence(fence.clone());
+        Ok((&self.pool, fence))
+    }
+
     pub async fn new() -> anyhow::Result<Self> {
         let url = test_database_url()?;
         let schema = format!("gobby_terminal_reconcile_{}", Uuid::new_v4().simple());

@@ -6,6 +6,7 @@ use gobby_ingress::{
     sessions::{
         coordinator::{StartupKey, StartupMark, StartupRegistration},
         lookup::BindingRow,
+        startup_deferral::StartupMarkWriter,
     },
 };
 use gobby_sessions::hook_rows::{HookRegistration, HookRows, RegistrationParent};
@@ -186,6 +187,26 @@ impl StartupRegistration for HookStartupRegistration<'_> {
                 })
                 .await
                 .map_err(unavailable)
+        })
+    }
+}
+
+impl StartupMarkWriter for HookStartupRegistration<'_> {
+    fn record_mark<'a>(&'a self, key: StartupKey<'a>) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async move {
+            // The first write wins: a repeat keeps its creation time and any pin.
+            self.pool
+                .get()
+                .await
+                .map_err(unavailable)?
+                .execute(
+                    "INSERT INTO session_startup_marks (machine_id, source, external_id)
+                     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                    &[&key.machine_id, &key.source.as_str(), &key.external_id],
+                )
+                .await
+                .map_err(unavailable)?;
+            Ok(())
         })
     }
 }
