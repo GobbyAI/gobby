@@ -1,19 +1,21 @@
-//! A hand-off recipient's adoption of its pre-claim edits (`adopt_unclaimed_edits`,
-//! src/gobby/workflows/task_claim_state.py:824-870 at fa7fa2a83f).
+//! A claimant's adoption of its pre-claim edits (`adopt_unclaimed_edits`,
+//! src/gobby/workflows/task_claim_state.py:824-870 at fa7fa2a83f): a hand-off's recipient, or
+//! the session that `claim_task` or `create_task` claims for. Below, the recipient is any of them.
 //!
 //! [`observe`] reads the recipient's candidate inputs before any lock. It asks the probe for
-//! fingerprints only when the candidates lie in one root that equals the checkout trusted code
-//! binds the recipient to ([`CheckoutProbe::recipient_checkout`]) and every candidate path
-//! stays inside it; anything else is no observation. [`adopt`] runs under the transfer lock.
-//! It rereads those inputs through the session-variable mutation and refuses
-//! [`TransferRefusal::RecipientEditsChanged`] if any moved. With no observation, a ledger entry
+//! fingerprints only when the candidates lie in one root that equals both the checkout the
+//! recipient's stored rows select ([`CheckoutBinding`]) and the one trusted code binds it to
+//! ([`CheckoutProbe::recipient_checkout`]), and every candidate path stays inside it; anything
+//! else is no observation. [`adopt`] runs under the transfer lock. It rereads the binding's
+//! rows, then those inputs through the session-variable mutation, and answers false if any
+//! moved, which every caller refuses. With no observation, a ledger entry
 //! of a shape Python's adoption raises on, or an adopted record whose `edited_at` Python could
 //! not convert or persist, it writes nothing, so the shared claim body refuses the unadopted
 //! edits. Otherwise it attributes each root's unchanged candidates to the task
 //! (`attribute_paths_to_task`, :720-800) and settles every pending record.
 //!
-//! Fingerprints are snapshots: the recheck catches ledger drift, not a later change on disk,
-//! which Python's adoption cannot see either. Roots and paths are compared as the ledger
+//! Fingerprints are snapshots: the recheck catches ledger and binding drift, not a later change
+//! on disk, which Python's adoption cannot see either. Roots and paths are compared as the ledger
 //! stores them (`record_unclaimed_edits` normalized each root when it wrote it). Confinement
 //! here is lexical; the probe owns containment at the actual read, symlinks included. Two
 //! refusals are deliberate differences: a non-finite `edited_at`, although Python persists one
@@ -28,7 +30,8 @@ use gobby_core::session_variables::mutate_in;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::{CheckoutProbe, TransferError, TransferRefusal};
+use super::CheckoutProbe;
+use super::checkout_binding::CheckoutBinding;
 use crate::write::{WriteError, column};
 
 const PENDING: &str = "session_unclaimed_edits";
@@ -73,10 +76,12 @@ pub enum FingerprintRead {
 }
 
 /// What the recipient's ledger held before any lock, with the probe's answers.
-pub(super) struct Observed {
+pub(crate) struct Observed {
     inputs: Map<String, Value>,
     /// Each candidate root's answers; `None` when any candidate root went unobserved.
     current: Option<BTreeMap<String, BTreeMap<String, Fingerprint>>>,
+    /// The binding that chose the checkout the probe read; `None` when it read nothing.
+    binding: Option<CheckoutBinding>,
 }
 
 /// One root's pending records that are still dirty and held by no other task's live
@@ -84,39 +89,49 @@ pub(super) struct Observed {
 type Candidates = Vec<(String, Vec<(String, Map<String, Value>)>)>;
 
 /// Read the recipient's candidate inputs and fingerprint every candidate, before any lock.
-pub(super) async fn observe(
+pub(crate) async fn observe(
     pool: &Pool,
     recipient: Option<Uuid>,
     task_id: &str,
     probe: Option<&dyn CheckoutProbe>,
 ) -> Result<Observed, WriteError> {
-    let Some(recipient) = recipient else {
-        return Ok(Observed {
-            inputs: Map::new(),
-            current: None,
-        });
+    let mut observed = Observed {
+        inputs: Map::new(),
+        current: None,
+        binding: None,
     };
-    let inputs = pool
+    let Some(recipient) = recipient else {
+        return Ok(observed);
+    };
+    observed.inputs = pool
         .transaction(None, async |tx| read_inputs(tx, recipient).await)
         .await?;
-    let current = match (candidates(&inputs, task_id), probe) {
-        (Some(chosen), _) if chosen.is_empty() => Some(BTreeMap::new()),
-        (Some(chosen), Some(probe)) => fingerprints(probe, &recipient.to_string(), chosen).await,
-        _ => None,
-    };
-    Ok(Observed { inputs, current })
+    match (candidates(&observed.inputs, task_id), probe) {
+        (Some(chosen), _) if chosen.is_empty() => observed.current = Some(BTreeMap::new()),
+        (Some(chosen), Some(probe)) => {
+            if let Some(binding) = CheckoutBinding::read(pool, recipient).await? {
+                observed.current =
+                    fingerprints(probe, &recipient.to_string(), binding.path(), chosen).await;
+                observed.binding = observed.current.is_some().then_some(binding);
+            }
+        }
+        _ => {}
+    }
+    Ok(observed)
 }
 
-/// The probe's answers for the one candidate root, asked only when that root is the checkout
-/// trusted code binds `recipient` to and every candidate path is confined to it.
+/// The probe's answers for the one candidate root, asked only when that root is `stored`, the
+/// checkout `recipient`'s rows select, and the one trusted code binds it to, and every
+/// candidate path is confined to it.
 async fn fingerprints(
     probe: &dyn CheckoutProbe,
     recipient: &str,
+    stored: &str,
     chosen: Candidates,
 ) -> Option<BTreeMap<String, BTreeMap<String, Fingerprint>>> {
     let [(root, records)] = <[_; 1]>::try_from(chosen).ok()?;
     let paths: BTreeSet<String> = records.into_iter().map(|(path, _)| path).collect();
-    if !paths.iter().all(|path| confined(path)) {
+    if root != stored || !paths.iter().all(|path| confined(path)) {
         return None;
     }
     let bound = probe.recipient_checkout(recipient).await?;
@@ -138,20 +153,27 @@ fn confined(path: &str) -> bool {
             .all(|segment| !matches!(segment, "" | "." | ".."))
 }
 
-/// Under the transfer lock: refuse drift since [`observe`], keep everything when a candidate
-/// went unobserved, else adopt the unchanged candidates and settle the pending ledger.
-pub(super) async fn adopt(
+/// Under the transfer lock: keep everything when a candidate went unobserved, else adopt the
+/// unchanged candidates and settle the pending ledger. False, with nothing written, when the
+/// ledger or the observed checkout's binding has changed since [`observe`], or the binding
+/// cannot be proven; the caller refuses.
+pub(crate) async fn adopt(
     tx: &Transaction<'_>,
     recipient: Uuid,
     task_id: &str,
     observed: &Observed,
-) -> Result<(), TransferError> {
+) -> Result<bool, WriteError> {
+    if let Some(binding) = &observed.binding
+        && !binding.holds(tx).await?
+    {
+        return Ok(false);
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_secs_f64());
-    let outcome = mutate_in(tx, recipient, KEYS, false, |variables| {
+    let unmoved = mutate_in(tx, recipient, KEYS, false, |variables| {
         if inputs(variables) != observed.inputs {
-            return (Err(TransferRefusal::RecipientEditsChanged), false);
+            return (false, false);
         }
         // Python raises before its mutation commits, so a refusal anywhere keeps every write out.
         let settled = observed.current.as_ref().and_then(|current| {
@@ -162,14 +184,13 @@ pub(super) async fn adopt(
         match settled {
             Some((draft, changed)) => {
                 *variables = draft;
-                (Ok(()), changed)
+                (true, changed)
             }
-            None => (Ok(()), false),
+            None => (true, false),
         }
     })
-    .await
-    .map_err(WriteError::from)?;
-    Ok(outcome?)
+    .await?;
+    Ok(unmoved)
 }
 
 async fn read_inputs(

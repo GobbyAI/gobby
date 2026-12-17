@@ -216,8 +216,9 @@ pub fn backup_candidate_fragment(pool: Arc<Pool>) -> Fragment {
 /// The dormant claim candidate, separate from the production registry until activation.
 /// `publisher` carries the `task_progress` frames an escalation or de-escalation sends.
 /// `probe` inspects a claim holder's checkout before a release or hand-off; without one, both
-/// refuse as an unresolved checkout. `activity` marks the calling session active before
-/// `claim_task` claims; without one, no session can be, and the claim is refused.
+/// refuse as an unresolved checkout. It also reads the edits a session made before `claim_task`;
+/// without one, a session that has any is refused. `activity` marks the calling session active
+/// before `claim_task` claims; without one, no session can be, and the claim is refused.
 pub fn claim_candidate_fragments(
     pool: Arc<Pool>,
     current_machine: Uuid,

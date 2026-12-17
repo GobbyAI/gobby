@@ -76,9 +76,12 @@ pub enum WriteError {
     ClaimUnresolved(String),
     /// The task is already escalated (`TaskAlreadyEscalatedError`, HTTP 400).
     AlreadyEscalated(String),
-    /// The claimant has unclaimed edits a claim would adopt; adoption is not ported (S8).
+    /// The claimant has unclaimed edits that this claim does not adopt, or could not read.
     /// Nothing is written.
     UnadoptedEdits { session_id: String },
+    /// The claimant's unclaimed edits changed while they were read for adoption. Nothing is
+    /// written; the caller may retry.
+    PendingEditsChanged,
     /// A backup could not be written (`TaskBackupError`); the text is Python's message.
     Backup(String),
     /// A backup file failed validation or could not be applied (`TaskRestoreError`); the
@@ -146,8 +149,11 @@ impl fmt::Display for WriteError {
             ),
             Self::UnadoptedEdits { session_id } => write!(
                 f,
-                "Session {session_id} has unclaimed edits; native claims cannot adopt them \
-                 until the shared edit ledger lands"
+                "Session {session_id} has unclaimed edits that this claim cannot adopt"
+            ),
+            Self::PendingEditsChanged => f.write_str(
+                "The session's pending edits changed during the claim. No task or claim changes \
+                 were saved.",
             ),
             Self::Backup(message) | Self::Restore(message) => f.write_str(message),
             Self::BackupMissing(path) => {
