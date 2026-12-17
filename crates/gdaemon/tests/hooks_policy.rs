@@ -12,6 +12,8 @@ mod observer_host;
 mod proxy_block_audit;
 #[path = "hooks_policy/step_helper_reads.rs"]
 mod step_helper_reads;
+#[path = "hooks_policy/terminal_denial_recheck.rs"]
+mod terminal_denial_recheck;
 
 use std::collections::{BTreeSet, HashMap};
 use std::os::unix::fs::PermissionsExt;
