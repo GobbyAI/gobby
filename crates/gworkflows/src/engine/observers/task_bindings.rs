@@ -13,6 +13,12 @@ use super::{ObserverRead, ObserverReads, ObserverResult};
 use crate::event::{HookEvent, HookEventType, SessionSource};
 use crate::normalize::segments::truthy;
 
+mod lifecycle;
+pub use lifecycle::{BindingStart, complete, start};
+
+#[cfg(test)]
+mod tests;
+
 const BINDINGS: &str = "task_tool_bindings";
 const SELECTIONS: &str = "task_selection_history";
 const TURN: &str = "task_tool_turn";
