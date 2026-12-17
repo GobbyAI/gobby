@@ -5,7 +5,8 @@ use gobby_daemon::lifecycle::worker_handshake::{
     ChannelError, ContentSteps, GenerationSource, WorkerCallError, WorkerChannel, WorkerSession,
 };
 use gobby_daemon::lifecycle::worker_phases::{
-    WorkerStartError, initialize_phases, initialize_phases_with_native_templates,
+    WorkerStartError, initialize_phases, initialize_phases_with_native_content,
+    initialize_phases_with_native_templates,
 };
 use gobby_daemon::startup::progress::StartupProgress;
 use gobby_daemon::startup::sequence::{ContentStep, NativeContentSteps};
@@ -23,6 +24,7 @@ const PHASES: [&str; 5] = [
 enum Event {
     Request { generation: u64, phase: String },
     NativePublication,
+    NativeLandedImport,
 }
 
 type Events = Arc<Mutex<Vec<Event>>>;
@@ -94,6 +96,48 @@ fn request(generation: u64, phase: &str) -> Event {
 
 fn progress() -> StartupProgress {
     StartupProgress::with_clock(|| Duration::ZERO)
+}
+
+#[tokio::test]
+async fn native_landed_import_skips_only_the_workers_landed_import() {
+    let mut peer = Peer::default();
+    let events = peer.events.clone();
+    let importer: ContentStep = Box::new(move || {
+        let events = events.clone();
+        Box::pin(async move {
+            events.lock().unwrap().push(Event::NativeLandedImport);
+            Ok(())
+        })
+    });
+    let mut session = WorkerSession::new(7).unwrap();
+
+    initialize_phases_with_native_content(
+        &mut peer,
+        &mut session,
+        ContentSteps::ALL,
+        &progress(),
+        None,
+        Some(&importer),
+    )
+    .await
+    .expect("initialize with a native landed importer");
+
+    assert_eq!(
+        peer.body(2),
+        json!({"phase": "startup_content", "import_landed": false})
+    );
+    assert_eq!(peer.body(1), json!({"phase": "content_refusal"}));
+    assert_eq!(
+        *peer.events.lock().unwrap(),
+        [
+            request(7, "storage_and_config"),
+            request(7, "content_refusal"),
+            Event::NativeLandedImport,
+            request(7, "startup_content"),
+            request(7, "config_runtime"),
+            request(7, "runtime_services"),
+        ],
+    );
 }
 
 #[tokio::test]

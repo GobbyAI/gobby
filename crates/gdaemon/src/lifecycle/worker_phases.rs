@@ -12,7 +12,7 @@ use super::worker_handshake::{
     perform_initialize_with_cron_handlers,
 };
 use crate::startup::progress::StartupProgress;
-use crate::startup::sequence::NativeContentSteps;
+use crate::startup::sequence::{ContentStep, NativeContentSteps};
 use gobby_core::family::lifecycle::StartFailure;
 
 /// Why a Rust-mode worker's start did not finish.
@@ -102,6 +102,18 @@ pub async fn initialize_phases_with_native_templates<C: WorkerChannel>(
     native_templates: Option<&NativeContentSteps>,
 ) -> Result<(), WorkerStartError> {
     initialize_phases_with_native_owners(channel, session, steps, progress, native_templates, &[])
+        .await
+}
+
+pub async fn initialize_phases_with_native_content<C: WorkerChannel>(
+    channel: &mut C,
+    session: &mut WorkerSession,
+    steps: ContentSteps,
+    progress: &StartupProgress,
+    native_templates: Option<&NativeContentSteps>,
+    _native_landed_import: Option<&ContentStep>,
+) -> Result<(), WorkerStartError> {
+    initialize_phases_with_native_templates(channel, session, steps, progress, native_templates)
         .await
 }
 
