@@ -71,6 +71,7 @@ pub struct ChatRuntime {
     state: Mutex<ChatState>,
     pub(crate) config_host: Option<Arc<dyn ConfigHost>>,
     pub(crate) decision_host: Option<Arc<dyn DecisionHost>>,
+    pub(crate) reconnect_host: Option<Arc<dyn crate::ws_reconnect::ReconnectHost>>,
     pub(crate) turn_host: Option<Arc<dyn TurnHost>>,
     pub(crate) observation: ObserveRuntime,
 }
