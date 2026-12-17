@@ -5,8 +5,8 @@ use std::{
 };
 
 use gobby_chat::lifecycle::{
-    BoundedLifecycleOp, LifecycleDecision, LifecycleEvent, LifecycleFuture, LifecyclePort,
-    LifecycleSession, WEB_CHAT_LIFECYCLE_OP, WorkerLifecycle, WorkerLifecycleError,
+    BoundedLifecycleOp, LifecycleDecision, LifecycleError, LifecycleEvent, LifecycleFuture,
+    LifecyclePort, LifecycleSession, WEB_CHAT_LIFECYCLE_OP, WorkerLifecycle,
 };
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -22,7 +22,7 @@ struct Call {
 struct Worker {
     calls: Mutex<Vec<Call>>,
     settled_deliveries: Mutex<HashSet<Uuid>>,
-    replies: Mutex<VecDeque<Result<Value, WorkerLifecycleError>>>,
+    replies: Mutex<VecDeque<Result<Value, LifecycleError>>>,
 }
 
 impl BoundedLifecycleOp for &Worker {
@@ -31,7 +31,7 @@ impl BoundedLifecycleOp for &Worker {
         op: &'static str,
         params: Value,
         deadline: Instant,
-    ) -> LifecycleFuture<'_, Result<Value, WorkerLifecycleError>> {
+    ) -> LifecycleFuture<'_, Result<Value, LifecycleError>> {
         Box::pin(async move {
             if params["phase"] == "acknowledge_prompt" {
                 // Model a receipt committed before the reply can time out.
@@ -118,7 +118,7 @@ async fn managed_and_native_hook_authority_matrix() {
         for (event, _, runs_for_native) in EVENTS {
             let pass = port.evaluate(&session, event, Map::new(), expires).await;
             let expected = if provider == "codex" || runs_for_native {
-                LifecycleDecision::WorkerResult(data(json!({"decision": "allow"})))
+                LifecycleDecision::Response(data(json!({"decision": "allow"})))
             } else {
                 LifecycleDecision::NoDecision
             };
@@ -161,23 +161,30 @@ async fn only_before_tool_blocks_on_worker_failure() {
     let session = session("codex");
     for (event, _, _) in EVENTS {
         let worker = Worker::default();
-        worker.replies.lock().unwrap().extend([
-            Err(WorkerLifecycleError::Unavailable),
-            Err(WorkerLifecycleError::Deadline),
+        let failures = [
+            Err(LifecycleError::Unavailable),
+            Err(LifecycleError::Deadline),
             Ok(json!({"result": "invalid"})),
-        ]);
+            Ok(json!([{"decision": "allow"}, null])),
+            Ok(json!({"prompt": {"staged": {}, "pending_message_ids": []}})),
+            Ok(json!({"result": {"decision": "invalid"}})),
+        ];
+        let failure_count = failures.len();
+        worker.replies.lock().unwrap().extend(failures);
         let port = WorkerLifecycle::new(&worker);
-        for attempt in 0..3 {
+        for attempt in 0..failure_count {
             let pass = port.evaluate(&session, event, Map::new(), deadline()).await;
             let expected = if event == LifecycleEvent::BeforeTool {
-                LifecycleDecision::Blocked
+                LifecycleDecision::Blocked {
+                    reason: "Web-chat lifecycle evaluation failed. The tool did not run.",
+                }
             } else {
                 LifecycleDecision::NoDecision
             };
             assert_eq!(pass.decision, expected, "{event:?}, failure {attempt}");
             assert!(pass.prompt_delivery.is_none());
         }
-        assert_eq!(worker.calls.lock().unwrap().len(), 3);
+        assert_eq!(worker.calls.lock().unwrap().len(), failure_count);
     }
 }
 
@@ -198,7 +205,7 @@ async fn whole_tool_payload_reaches_the_worker() {
         .await;
     assert_eq!(
         pass.decision,
-        LifecycleDecision::WorkerResult(data(json!({"decision": "allow"})))
+        LifecycleDecision::Response(data(json!({"decision": "allow"})))
     );
     let calls = worker.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
@@ -215,10 +222,11 @@ async fn delivered_prompt_acknowledges_once_and_retries_the_same_delivery() {
     worker.replies.lock().unwrap().extend([
         Ok(
             json!({"result": {"decision": "allow", "context": "test"}, "prompt": {
-                "staged": staged, "pending_message_ids": ["message-1"]
+                "session_id": Uuid::new_v4(), "staged": staged, "pending_message_ids": ["message-1"]
             }}),
         ),
-        Err(WorkerLifecycleError::Deadline),
+        Err(LifecycleError::Deadline),
+        Ok(json!({"acknowledged": false})),
         Ok(json!({"acknowledged": true})),
     ]);
     let session = session("codex");
@@ -232,10 +240,18 @@ async fn delivered_prompt_acknowledges_once_and_retries_the_same_delivery() {
         )
         .await;
     let mut delivery = pass.prompt_delivery.expect("staged prompt delivery");
+    assert_eq!(
+        pass.decision,
+        LifecycleDecision::Response(data(json!({"decision": "allow", "context": "test"})))
+    );
     assert_eq!(worker.calls.lock().unwrap().len(), 1);
     assert_eq!(
         port.acknowledge_prompt(&mut delivery, deadline()).await,
-        Err(WorkerLifecycleError::Deadline)
+        Err(LifecycleError::Deadline)
+    );
+    assert_eq!(
+        port.acknowledge_prompt(&mut delivery, deadline()).await,
+        Err(LifecycleError::InvalidReply)
     );
     assert_eq!(
         port.acknowledge_prompt(&mut delivery, deadline()).await,
@@ -246,12 +262,14 @@ async fn delivered_prompt_acknowledges_once_and_retries_the_same_delivery() {
         Ok(())
     );
     let calls = worker.calls.lock().unwrap();
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 4);
     assert_eq!(worker.settled_deliveries.lock().unwrap().len(), 1);
     let ack = &calls[1].params;
     assert_eq!(ack, &calls[2].params);
+    assert_eq!(ack, &calls[3].params);
     assert_eq!(calls[1].op, WEB_CHAT_LIFECYCLE_OP);
     assert_eq!(calls[2].op, WEB_CHAT_LIFECYCLE_OP);
+    assert_eq!(calls[3].op, WEB_CHAT_LIFECYCLE_OP);
     assert_eq!(ack["phase"], "acknowledge_prompt");
     assert_eq!(ack["session_id"], session.session_id.to_string());
     assert!(Uuid::parse_str(ack["delivery_id"].as_str().unwrap()).is_ok());
