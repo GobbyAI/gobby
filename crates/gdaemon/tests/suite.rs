@@ -399,6 +399,9 @@ mod node_report_inbox;
 #[path = "node_reported_panes.rs"]
 mod node_reported_panes;
 
+#[path = "node_terminate_run.rs"]
+mod node_terminate_run;
+
 #[path = "node_terminate_verdict.rs"]
 mod node_terminate_verdict;
 
