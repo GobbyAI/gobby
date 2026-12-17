@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use gobby_core::admission::Caller;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::family::{FramePublisher, PublishRefused};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
@@ -20,9 +21,15 @@ use gobby_daemon::session_terminals::{ExpiryControl, ExpiryHost, SessionTerminal
 use gobby_sessions::events::StatusEffects;
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::terminal_kill::{ExpiryTerminal, expire_session};
-use gobby_terminals::control::{ControlClient, ControlError};
-use gobby_terminals::repository::RepositoryError;
+use gobby_terminals::control::{ControlClient, ControlError, Snapshot};
+use gobby_terminals::frames::RenderEncoding;
 use gobby_terminals::repository::session_binding::{self, BindOutcome};
+use gobby_terminals::repository::{RepositoryError, Terminal};
+use gobby_terminals::write::BoxFuture;
+use gobby_terminals::ws::{
+    AttachFailure, CreateOutcome, CreateTerminal, EffectUnavailable, FrameStream, Locator,
+    TerminalEffects, TerminalHandle, TerminalLease,
+};
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Map, Value, json};
@@ -1078,6 +1085,253 @@ fn expiry_rechecks_the_holder_under_the_row_lock() -> anyhow::Result<()> {
         anyhow::Ok(())
     })?;
     drop((daemon, client));
+    database.teardown()?;
+    Ok(())
+}
+
+/// A lease whose effects no announcement may use.
+struct NoEffects;
+
+impl TerminalEffects for NoEffects {
+    fn terminal(&self, _: Uuid) -> BoxFuture<'_, Result<Option<Terminal>, EffectUnavailable>> {
+        panic!("an announcement reads no terminal")
+    }
+    fn machine_owner(&self, _: Uuid) -> BoxFuture<'_, Result<Option<Uuid>, EffectUnavailable>> {
+        panic!("an announcement reads no machine owner")
+    }
+    fn locate<'a>(&'a self, _: &'a Terminal) -> BoxFuture<'a, Result<Locator, AttachFailure>> {
+        panic!("an announcement locates no terminal")
+    }
+    fn open<'a>(
+        &'a self,
+        _: &'a Locator,
+        _: RenderEncoding,
+    ) -> BoxFuture<'a, Result<Box<dyn FrameStream>, AttachFailure>> {
+        panic!("an announcement opens no terminal")
+    }
+    fn history<'a>(
+        &'a self,
+        _: &'a Terminal,
+    ) -> BoxFuture<'a, Result<Snapshot, EffectUnavailable>> {
+        panic!("an announcement reads no history")
+    }
+    fn create(&self, _: CreateTerminal) -> BoxFuture<'_, CreateOutcome> {
+        panic!("an announcement creates no terminal")
+    }
+    fn kill<'a>(&'a self, _: &'a Terminal) -> BoxFuture<'a, Result<bool, String>> {
+        panic!("an announcement kills no terminal")
+    }
+}
+
+/// Records each broadcast beside the state a separate connection reads when it is made.
+struct Broadcasts {
+    reader: Mutex<postgres::Client>,
+    seen: Mutex<Vec<(Value, String)>>,
+    refuse: bool,
+}
+
+impl Broadcasts {
+    fn new(reader: postgres::Client, refuse: bool) -> Arc<Self> {
+        Arc::new(Self {
+            reader: Mutex::new(reader),
+            seen: Mutex::new(Vec::new()),
+            refuse,
+        })
+    }
+
+    /// The event, number and committed state of each broadcast about `terminal`, after
+    /// checking what every one carries.
+    fn events(&self, terminal: Uuid, epoch: &Value) -> Vec<(String, u64, String)> {
+        let seen = self.seen.lock().expect("broadcasts");
+        seen.iter()
+            .filter(|(event, _)| event["terminal_id"] == terminal.to_string())
+            .map(|(event, state)| {
+                assert_eq!(event["type"], "terminal_event");
+                assert_eq!(&event["daemon_epoch"], epoch);
+                assert!(event["timestamp"].is_string(), "{event}");
+                let name = event["event"].as_str().expect("an event name").to_owned();
+                (
+                    name,
+                    event["seq"].as_u64().expect("a number"),
+                    state.clone(),
+                )
+            })
+            .collect()
+    }
+}
+
+impl FramePublisher for Broadcasts {
+    fn publish_frames(&self, filter: &Value, frames: Vec<String>) -> Result<(), PublishRefused> {
+        assert_eq!(frames, [filter.to_string()], "the frame is the event");
+        let terminal = filter["terminal_id"].as_str().expect("a terminal id");
+        // The blocking client needs a thread outside the test's runtime.
+        let state: String = std::thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                self.reader
+                    .lock()
+                    .expect("reader")
+                    .query_one(
+                        "SELECT state FROM terminals WHERE id = $1::text::uuid",
+                        &[&terminal],
+                    )
+                    .expect("the terminal row")
+                    .get(0)
+            });
+            read.join().expect("the read ends")
+        });
+        let mut seen = self.seen.lock().expect("broadcasts");
+        seen.push((filter.clone(), state));
+        if self.refuse {
+            Err(PublishRefused)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// A handle whose lease is bound, and the epoch that lease stamps. Needs a runtime.
+fn leased() -> (Arc<TerminalHandle>, Value) {
+    let lease = TerminalLease::new(Arc::new(NoEffects));
+    let epoch = lease.inventory_snapshot()["daemon_epoch"].clone();
+    let handle = Arc::new(TerminalHandle::default());
+    handle.bind(lease);
+    (handle, epoch)
+}
+
+/// The broadcast of `state`, made once a separate connection could read it.
+fn announced(state: &str, seq: u64) -> (String, u64, String) {
+    (state.to_owned(), seq, state.to_owned())
+}
+
+/// Python announces every row it commits `exited` or `orphaned`
+/// (`storage/terminal_settlement.py`, `_cas`): here the fence, then a proven settle.
+#[test]
+fn expiry_announces_each_state_it_commits() -> anyhow::Result<()> {
+    const PROVEN: Uuid = Uuid::from_u128(0x26657300_0000_4000_8000_000000000011);
+    const UNPROVEN: Uuid = Uuid::from_u128(0x26657300_0000_4000_8000_000000000012);
+    let (database, mut client) = database()?;
+    for terminal in [PROVEN, UNPROVEN] {
+        client.batch_execute(&live_terminal_sql(terminal, HOLDER, None))?;
+    }
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    let broadcasts = Broadcasts::new(client, false);
+    runtime()?.block_on(async {
+        let (handle, epoch) = leased();
+        for (terminal, kill, proven, expected) in [
+            (
+                PROVEN,
+                Kill::Proven,
+                true,
+                vec![announced("orphaned", 1), announced("exited", 2)],
+            ),
+            (
+                UNPROVEN,
+                Kill::NotKilled,
+                false,
+                vec![announced("orphaned", 3)],
+            ),
+        ] {
+            let host = Arc::new(FakeHost::new(&other, terminal, kill));
+            let publisher: Arc<dyn FramePublisher> = broadcasts.clone();
+            let killed = terminals(&daemon, &host)
+                .announcing(Arc::clone(&handle), publisher)
+                .terminate_tracked(HOLDER, terminal)
+                .await;
+            assert!(
+                matches!(killed, Ok(answer) if answer == proven),
+                "{kill:?}: {killed:?}"
+            );
+            assert_eq!(broadcasts.events(terminal, &epoch), expected, "{kill:?}");
+        }
+    });
+    drop((daemon, broadcasts));
+    database.teardown()?;
+    Ok(())
+}
+
+/// Python announces the row it settles while the host kills, so expiry does not.
+#[test]
+fn expiry_announces_no_settle_it_did_not_commit() -> anyhow::Result<()> {
+    const TERMINAL: Uuid = Uuid::from_u128(0x26657300_0000_4000_8000_000000000013);
+    let (database, mut client) = database()?;
+    client.batch_execute(&live_terminal_sql(TERMINAL, HOLDER, None))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    let broadcasts = Broadcasts::new(client, false);
+    runtime()?.block_on(async {
+        let (handle, epoch) = leased();
+        let mut host = FakeHost::new(&other, TERMINAL, Kill::Proven);
+        host.kill_gate = Some(Gate::default());
+        let host = Arc::new(host);
+        let publisher: Arc<dyn FramePublisher> = broadcasts.clone();
+        let ports = terminals(&daemon, &host).announcing(handle, publisher);
+        let expiry = tokio::spawn(async move { ports.terminate_tracked(HOLDER, TERMINAL).await });
+        let gate = host.kill_gate.as_ref().expect("kill gate");
+        timeout(DEADLINE, gate.entered.notified())
+            .await
+            .expect("the kill reaches the host");
+        let (pid, _waiter) = oneshot::channel();
+        assert_eq!(python_mark_exited(&other, TERMINAL, pid).await, 1);
+        gate.release.notify_one();
+        let killed = timeout(DEADLINE, expiry).await.expect("expiry ends")?;
+        assert!(matches!(killed, Ok(true)), "{killed:?}");
+        assert_eq!(
+            broadcasts.events(TERMINAL, &epoch),
+            [announced("orphaned", 1)]
+        );
+        anyhow::Ok(())
+    })?;
+    drop((daemon, broadcasts));
+    database.teardown()?;
+    Ok(())
+}
+
+/// An announcement is best effort: without a lease nothing is sent, and a refused broadcast
+/// changes nothing. A refused expiry commits no state, so it announces none.
+#[test]
+fn expiry_answers_the_same_whatever_it_announces() -> anyhow::Result<()> {
+    const UNLEASED: Uuid = Uuid::from_u128(0x26657300_0000_4000_8000_000000000014);
+    const FOREIGN: Uuid = Uuid::from_u128(0x26657300_0000_4000_8000_000000000015);
+    const REFUSED: Uuid = Uuid::from_u128(0x26657300_0000_4000_8000_000000000016);
+    let (database, mut client) = database()?;
+    client.batch_execute(&format!(
+        "{}{}{}",
+        live_terminal_sql(UNLEASED, HOLDER, None),
+        live_terminal_sql(FOREIGN, RIVAL, None),
+        live_terminal_sql(REFUSED, HOLDER, None),
+    ))?;
+    let daemon = pool(&database, "gobby-gdaemon-expiry", 2)?;
+    let other = pool(&database, "gobby-gdaemon-expiry-other", 4)?;
+    let broadcasts = Broadcasts::new(client, true);
+    runtime()?.block_on(async {
+        let (handle, epoch) = leased();
+        for (terminal, handle, proven, state, expected) in [
+            (UNLEASED, Arc::default(), true, "exited", vec![]),
+            (FOREIGN, Arc::clone(&handle), false, "live", vec![]),
+            (
+                REFUSED,
+                handle,
+                true,
+                "exited",
+                vec![announced("orphaned", 1), announced("exited", 2)],
+            ),
+        ] {
+            let host = Arc::new(FakeHost::new(&other, terminal, Kill::Proven));
+            let publisher: Arc<dyn FramePublisher> = broadcasts.clone();
+            let killed = terminals(&daemon, &host)
+                .announcing(handle, publisher)
+                .terminate_tracked(HOLDER, terminal)
+                .await;
+            assert!(
+                matches!(killed, Ok(answer) if answer == proven),
+                "{terminal}: {killed:?}"
+            );
+            assert_eq!(row(&other, terminal).await.0, state, "{terminal}");
+            assert_eq!(broadcasts.events(terminal, &epoch), expected, "{terminal}");
+        }
+    });
+    drop((daemon, broadcasts));
     database.teardown()?;
     Ok(())
 }

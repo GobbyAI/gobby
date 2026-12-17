@@ -366,6 +366,12 @@ impl ComposerLedger {
         }
     }
 
+    /// Whether a tracked terminal has observed a submit after its clean point.
+    pub fn has_pending_submit(&self, terminal_id: &str) -> Option<bool> {
+        let entry = self.terminals.get(terminal_id)?;
+        Some(entry.flagged_seq.max(entry.unflagged_seq) > entry.clean_seq)
+    }
+
     pub fn record_queued_submit(&mut self, terminal_id: &str, consumed_at: f64) {
         let Some(entry) = self.terminals.get_mut(terminal_id) else {
             return;

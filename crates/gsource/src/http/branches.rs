@@ -125,7 +125,7 @@ fn branch_rows(snapshot: &BranchSnapshot, worktree_ids: &HashMap<String, Uuid>) 
     rows
 }
 
-fn tracking_count(value: &str, prefix: &str) -> i64 {
+pub(super) fn tracking_count(value: &str, prefix: &str) -> i64 {
     value
         .split_once(prefix)
         .and_then(|(_, count)| count.split([',', ']']).next())

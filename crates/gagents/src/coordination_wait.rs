@@ -188,6 +188,67 @@ impl CoordinationWaits<'_> {
             .await
     }
 
+    /// Return waits for this machine that still need scheduling or delivery.
+    pub async fn pending_ids(&self, waiter_machine: Uuid) -> Result<Vec<String>, WaitError> {
+        self.0
+            .transaction(None, async |tx| {
+                tx.query(
+                    "SELECT w.id FROM coordination_waits w
+                     JOIN sessions s ON s.id = w.waiter_session_id
+                     WHERE s.machine_id = $1 AND w.delivered_at IS NULL",
+                    &[&waiter_machine],
+                )
+                .await?
+                .into_iter()
+                .map(|row| row.try_get(0).map_err(WaitError::from))
+                .collect()
+            })
+            .await
+    }
+
+    /// Acknowledge a terminal wait after protected delivery succeeds.
+    /// Pass the trusted local machine ID as `waiter_machine`.
+    pub async fn mark_delivered(&self, id: &str, waiter_machine: Uuid) -> Result<bool, WaitError> {
+        self.0
+            .transaction_with_local(Some(READ_COMMITTED), None, async |tx| {
+                let Some(row) = tx
+                    .query_opt(
+                        "SELECT w.waiter_session_id FROM coordination_waits w
+                         JOIN sessions s ON s.id = w.waiter_session_id
+                         WHERE w.id = $1 AND s.machine_id = $2
+                           AND w.outcome <> 'waiting' AND w.delivered_at IS NULL",
+                        &[&id, &waiter_machine],
+                    )
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                let waiter: Uuid = row.try_get(0)?;
+                let sessions = session_rows(
+                    tx,
+                    SessionSelector::SessionIds(&[waiter]),
+                    RowLock::ForUpdate,
+                )
+                .await?;
+                if !sessions
+                    .iter()
+                    .any(|session| session.machine_id == waiter_machine)
+                {
+                    return Ok(false);
+                }
+                let updated = tx
+                    .execute(
+                        "UPDATE coordination_waits SET delivered_at = clock_timestamp()
+                         WHERE id = $1 AND waiter_session_id = $2
+                           AND outcome <> 'waiting' AND delivered_at IS NULL",
+                        &[&id, &waiter],
+                    )
+                    .await?;
+                Ok(updated == 1)
+            })
+            .await
+    }
+
     pub async fn cancel(&self, id: &str, waiter: Uuid) -> Result<CoordinationWait, WaitError> {
         self.0.transaction_with_local(Some(READ_COMMITTED), None, async |tx| {
             if tx.query_opt(

@@ -97,8 +97,11 @@ impl OperatorClient {
         project: Option<&str>,
         body: Option<&Value>,
     ) -> Result<OperatorReply, CommandError> {
-        // URL parsers normalize literal dot segments rather than carrying them as data.
-        if path.iter().any(|segment| matches!(*segment, "." | "..")) {
+        // URL parsing can normalize dot segments and discard tabs and newlines.
+        if path
+            .iter()
+            .any(|segment| matches!(*segment, "." | "..") || segment.contains(['\t', '\r', '\n']))
+        {
             return Err(CommandError::usage("invalid daemon path segment"));
         }
         let mut url = self.base_url.clone();

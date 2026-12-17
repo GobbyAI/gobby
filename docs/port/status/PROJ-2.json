@@ -74,7 +74,7 @@
     {
       "row": "HTTP PATCH /api/projects/{project_id}",
       "status": "done",
-      "evidence": "red 9f6ace196f2976a86ba4c04a16b6fd53a2689a39 green 972c4939a4768ff53757afc8e4c4c2e110c6882a test cargo nextest run -p gobby-projects --test suite -E 'test(compare_verifies_project_updates_without_replaying)'. 3755 verified successful mutations and 3871 matched original refusals."
+      "evidence": "red 9f6ace196f2976a86ba4c04a16b6fd53a2689a39 green 972c4939a4768ff53757afc8e4c4c2e110c6882a test cargo nextest run -p gobby-projects --test suite -E 'test(compare_verifies_project_updates_without_replaying)'. 3755 verified successful mutations and 3871 matched original refusals. Activation condition (e1ed59a4): this PATCH checks neither protected, reserved nor taken names, so any caller other than the gclient projects rename verb must enforce those rules first. D17 difference: that verb sends the PATCH only, so the checkout marker keeps the old name until the next checkout registration."
     },
     {
       "row": "HTTP POST /api/chat/attachments",

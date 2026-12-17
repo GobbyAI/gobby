@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gobby_core::grant::{self, PrincipalKind};
 
-use crate::cli::Cli;
+use crate::cli::{Cli, Command, GraphCommand, GraphViewKind};
 use crate::cli_error::CliError;
 use crate::config::Context;
 use crate::config::context::ProjectIdentity;
@@ -60,12 +60,20 @@ pub(crate) fn admit(cli: &Cli) -> anyhow::Result<()> {
         .into_iter()
         .flatten()
         .collect();
-    // `graph view` is an admitted read that does not go through the held checkout yet.
-    if !PrincipalKind::admits_tool_chat_gcode(&words) || command == "graph" {
+    if !PrincipalKind::admits_tool_chat_gcode(&words) {
         return Err(unanchored(&format!(
             "`{}` does not read through the held checkout",
             words.join(" ")
         )));
+    }
+    if let Command::Graph {
+        command: GraphCommand::View(view),
+    } = &cli.command
+        && view.view == GraphViewKind::Mcg
+    {
+        return Err(unanchored(
+            "`graph view --view=mcg` opens source files and manifests by pathname",
+        ));
     }
     let anchor = Anchor::hold()?;
     // The process admits once; a second set cannot happen and would keep the first anchor.
@@ -143,12 +151,17 @@ pub(crate) fn require(anchor: &Anchor, relative: &str) -> anyhow::Result<()> {
     }
 }
 
+/// Whether a read has left out an indexed file so far.
+pub(crate) fn dropped() -> bool {
+    DROPPED.load(Ordering::Relaxed)
+}
+
 /// Says when a many-file read left files out, and that the index was served without a refresh.
 pub(crate) fn print_notes(quiet: bool) {
     if current().is_none() {
         return;
     }
-    if DROPPED.load(Ordering::Relaxed) {
+    if dropped() {
         eprintln!(
             "note: files dropped: {DROPPED_NOTE} ({})",
             CliError::MANAGED_READ_UNANCHORED
