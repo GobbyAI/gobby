@@ -93,6 +93,15 @@ pub struct Mailbox {
     dispatcher: Arc<dyn WakeDispatcher>,
 }
 
+#[derive(Clone, Copy)]
+pub struct HandoffContinuationTarget<'a> {
+    pub session_id: Uuid,
+    pub machine_id: Uuid,
+    pub project_id: Uuid,
+    pub source: &'a str,
+    pub external_id: &'a str,
+}
+
 pub(crate) struct BackFence<'a> {
     pub(crate) sender: Uuid,
     pub(crate) generation_started_at: DateTime<Utc>,
@@ -279,19 +288,44 @@ impl Mailbox {
             .map_err(DomainError::internal)
     }
 
+    /// Queue a fallback only while the target still belongs to the settled terminal scope.
     pub async fn write_handoff_continuation(
         &self,
-        session_id: Uuid,
+        target: HandoffContinuationTarget<'_>,
         prompt: &str,
         attempt_id: Option<&str>,
-    ) -> Result<Uuid, DomainError> {
-        self.write_queued_self_message(
-            session_id,
+    ) -> Result<Option<Uuid>, DomainError> {
+        let row = queued_self_message(
+            target.session_id,
             prompt,
             "handoff_continuation",
             Some(json!({"attempt_id": attempt_id, "compact_continuation": true})),
-        )
-        .await
+        );
+        self.pool
+            .transaction(None, async |tx| -> Result<_, TransactionError> {
+                let locked = tx
+                    .query_opt(
+                        "SELECT 1 FROM sessions
+                          WHERE id = $1 AND machine_id = $2 AND project_id = $3 AND source = $4
+                            AND external_id = $5 AND session_type = 'terminal'
+                            AND status NOT IN ('deleted', 'expired') FOR UPDATE",
+                        &[
+                            &target.session_id,
+                            &target.machine_id,
+                            &target.project_id,
+                            &target.source,
+                            &target.external_id,
+                        ],
+                    )
+                    .await?;
+                if locked.is_none() {
+                    return Ok(None);
+                }
+                insert_in(tx, &row).await?;
+                Ok(Some(row.id))
+            })
+            .await
+            .map_err(DomainError::internal)
     }
 
     pub async fn write_command_result(
@@ -322,17 +356,7 @@ impl Mailbox {
         message_type: &str,
         metadata: Option<Value>,
     ) -> Result<Uuid, DomainError> {
-        let row = Message {
-            id: Uuid::new_v4(),
-            from_session: session_id,
-            to_session: session_id,
-            content: content.to_owned(),
-            priority: "normal".to_owned(),
-            sent_at: Utc::now(),
-            message_type: message_type.to_owned(),
-            metadata,
-            delivered_at: None,
-        };
+        let row = queued_self_message(session_id, content, message_type, metadata);
         self.pool
             .transaction(None, async |tx| insert_in(tx, &row).await)
             .await
@@ -551,6 +575,25 @@ impl Mailbox {
                 })
                 .collect()),
         }
+    }
+}
+
+fn queued_self_message(
+    session_id: Uuid,
+    content: &str,
+    message_type: &str,
+    metadata: Option<Value>,
+) -> Message {
+    Message {
+        id: Uuid::new_v4(),
+        from_session: session_id,
+        to_session: session_id,
+        content: content.to_owned(),
+        priority: "normal".to_owned(),
+        sent_at: Utc::now(),
+        message_type: message_type.to_owned(),
+        metadata,
+        delivered_at: None,
     }
 }
 
