@@ -21,6 +21,9 @@ use uuid::Uuid;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
+#[path = "skills_delivery/registry_mutations.rs"]
+mod registry_mutations;
+
 const SERVER: &str = "gobby-skills";
 const TOOL: &str = "get_skill";
 const GET_FILE: &str = "get_skill_file";
@@ -848,7 +851,18 @@ fn selected_skill_delivery_uses_verified_dispatch_project() {
                 (&ToolKey::new(SERVER, GET_FILE), Backend::Proxy),
                 (&ToolKey::new(SERVER, GET_FILES), Backend::Proxy),
                 (&ToolKey::new(SERVER, LIST), Backend::Proxy),
+                (
+                    &ToolKey::new(SERVER, "move_skill_to_installed"),
+                    Backend::Proxy
+                ),
+                (
+                    &ToolKey::new(SERVER, "move_skill_to_project"),
+                    Backend::Proxy
+                ),
+                (&ToolKey::new(SERVER, "remove_skill"), Backend::Proxy),
+                (&ToolKey::new(SERVER, "restore_skill"), Backend::Proxy),
                 (&ToolKey::new(SERVER, SEARCH), Backend::Proxy),
+                (&ToolKey::new(SERVER, "update_skill"), Backend::Proxy),
             ]
         );
         assert_eq!(
