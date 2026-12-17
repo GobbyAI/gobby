@@ -377,3 +377,55 @@ fn the_helper_refusal_names_the_parent_session() {
         })
     );
 }
+
+/// A definition store that is down for every role.
+struct BrokenDefinitions;
+
+impl DefinitionSource for BrokenDefinitions {
+    fn enabled<'a>(
+        &'a self,
+        _role: &'a str,
+        _project_id: Uuid,
+    ) -> BoxFut<'a, Result<Option<DefinitionFacts>, DomainError>> {
+        Box::pin(async {
+            Err(DomainError::new(
+                DomainErrorClass::Internal,
+                "definition store is down",
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_operator_terminal_is_admitted_while_every_definition_lookup_fails() -> Result<()> {
+    let tree = Tree::open().await?;
+    let spawner = tree.seat(None).await?;
+    let mut decisions = Vec::new();
+    for (depth, role) in [(0, None), (0, Some("default")), (1, Some("default"))] {
+        let caller = tree.session(None, depth, role).await?;
+        let decision = caller_may_terminate(
+            &tree.fixture.pool,
+            &BrokenDefinitions,
+            Some(caller),
+            spawner,
+            None,
+        )
+        .await
+        .map_err(|error| error.message().to_owned());
+        decisions.push((depth, role, decision));
+    }
+    assert_eq!(
+        decisions,
+        [
+            (0, None, Ok(true)),
+            (0, Some("default"), Ok(true)),
+            (
+                1,
+                Some("default"),
+                Err("definition store is down".to_owned())
+            ),
+        ],
+        "the operator needs no definition; a spawned seat does"
+    );
+    Ok(())
+}
