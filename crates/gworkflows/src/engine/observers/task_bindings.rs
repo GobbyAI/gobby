@@ -2,6 +2,10 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use gobby_sessions::execution_chain::{
+    FUNCTIONS_EXEC_NAMES, WAIT_NAMES, WRITE_STDIN_NAMES, extract_direct_write_stdin_session_id,
+    extract_functions_write_stdin_session_id, extract_wait_cell_id,
+};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -9,14 +13,22 @@ use super::{ObserverRead, ObserverReads, ObserverResult};
 use crate::event::{HookEvent, HookEventType, SessionSource};
 use crate::normalize::segments::truthy;
 
+mod lifecycle;
+pub use lifecycle::{BindingStart, complete, start};
+
+#[cfg(test)]
+mod tests;
+
 const BINDINGS: &str = "task_tool_bindings";
+const SELECTIONS: &str = "task_selection_history";
 const TURN: &str = "task_tool_turn";
 /// git_operation_ownership.py:26 `OPERATIONS_VARIABLE`.
 const OPERATIONS: &str = "git_operation_ownership";
 const SNAPSHOTS: [&str; 2] = ["claimed_shell_snapshots", "worktree_shell_calls"];
 /// The keys `clear_pending` declares, in its order (task_tool_bindings.py:422-431).
 const KEYS: [&str; 5] = [BINDINGS, TURN, OPERATIONS, SNAPSHOTS[0], SNAPSHOTS[1]];
-const NATIVE_FAILURE_KEYS: [&str; 4] = [BINDINGS, SNAPSHOTS[0], SNAPSHOTS[1], OPERATIONS];
+const NATIVE_FAILURE_KEYS: [&str; 5] =
+    [BINDINGS, SNAPSHOTS[0], SNAPSHOTS[1], OPERATIONS, SELECTIONS];
 
 /// Return the outer call IDs eligible for transcript failure verification.
 ///
@@ -29,12 +41,13 @@ pub async fn pending_native_failure_candidates(
     if !is_native_tool_hook(event) {
         return ObserverRead::Available(BTreeSet::new());
     }
-    match reads.variable_subset(session_id, &[BINDINGS]).await {
-        ObserverRead::Available(variables) => ObserverRead::Available(
-            eligible_native_bindings(&variables, event)
-                .map(|(outer, _, _)| outer.to_owned())
-                .collect(),
-        ),
+    match reads
+        .variable_subset(session_id, &[BINDINGS, SELECTIONS])
+        .await
+    {
+        ObserverRead::Available(variables) => {
+            ObserverRead::Available(native_failure_candidates(&variables, event))
+        }
         ObserverRead::Missing => ObserverRead::Missing,
         ObserverRead::Unavailable => ObserverRead::Unavailable,
         ObserverRead::Deadline => ObserverRead::Deadline,
@@ -63,6 +76,108 @@ pub async fn retire_native_failures(
         .await
 }
 
+/// Find candidate calls in a snapshot already scoped to the admitted session.
+pub fn native_failure_candidates(
+    variables: &Map<String, Value>,
+    event: &HookEvent,
+) -> BTreeSet<String> {
+    eligible_native_bindings(variables, event)
+        .map(|(outer, _, _)| outer.to_owned())
+        .collect()
+}
+
+/// Check whether the current hook resolves to an abandoned task-tool binding.
+pub fn native_completion_abandoned(variables: &Map<String, Value>, event: &HookEvent) -> bool {
+    variables
+        .get(BINDINGS)
+        .and_then(Value::as_object)
+        .and_then(|bindings| matching_binding(variables, bindings, event))
+        .is_some_and(|(_, call)| is_true(call, "abandoned"))
+}
+
+fn execution_id(event: &HookEvent) -> Option<&str> {
+    event
+        .data
+        .get("verification_execution_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .or(event.lifecycle.request_id.as_deref())
+}
+
+fn continuation_alias(event: &HookEvent) -> Option<String> {
+    let name = event
+        .data
+        .get("_original_tool_name")
+        .or_else(|| event.data.get("tool_name"))
+        .and_then(Value::as_str)?;
+    let arguments = event
+        .data
+        .get("arguments")
+        .or_else(|| event.data.get("tool_input"))?;
+    let (kind, token) = if WRITE_STDIN_NAMES.contains(&name) {
+        ("session", extract_direct_write_stdin_session_id(arguments)?)
+    } else if FUNCTIONS_EXEC_NAMES.contains(&name) {
+        (
+            "session",
+            extract_functions_write_stdin_session_id(arguments)?,
+        )
+    } else if WAIT_NAMES.contains(&name) {
+        let data = Map::from_iter([("tool_input".into(), arguments.clone())]);
+        ("cell", extract_wait_cell_id(&data)?)
+    } else if matches!(name, "TaskOutput" | "TaskStop") {
+        let token = arguments.get("task_id").filter(|token| !token.is_null())?;
+        ("job", py_str(token))
+    } else {
+        return None;
+    };
+    Some(format!("{}:{kind}:{token}", event.source.as_str()))
+}
+
+fn matching_binding<'a>(
+    variables: &Map<String, Value>,
+    bindings: &'a Map<String, Value>,
+    event: &HookEvent,
+) -> Option<(&'a str, &'a Value)> {
+    let key = execution_id(event).map(|id| format!("{}:{id}", event.source.as_str()));
+    if let Some((key, call)) = key.as_ref().and_then(|key| bindings.get_key_value(key)) {
+        return Some((key, call));
+    }
+    let alias = continuation_alias(event);
+    let mut matches = bindings.iter().filter(|(_, call)| {
+        call.get("aliases")
+            .and_then(Value::as_array)
+            .is_some_and(|aliases| {
+                aliases.iter().filter_map(Value::as_str).any(|candidate| {
+                    Some(candidate) == key.as_deref() || Some(candidate) == alias.as_deref()
+                })
+            })
+    });
+    if let Some((key, call)) = matches.next() {
+        return matches.next().is_none().then_some((key, call));
+    }
+    if key.is_some() {
+        return None;
+    }
+    let selection_count = variables
+        .get(SELECTIONS)
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let tool_name = event
+        .data
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut matches = bindings.iter().filter(|(_, call)| {
+        is_true(call, "anonymous")
+            && call.get("source").and_then(Value::as_str) == Some(event.source.as_str())
+            && call.get("tool_name").and_then(Value::as_str) == Some(tool_name)
+            && is_true(call, "pending")
+            && call.get("selection_count").and_then(Value::as_u64) == Some(selection_count as u64)
+    });
+    let (key, call) = matches.next()?;
+    matches.next().is_none().then_some((key, call))
+}
+
 fn is_native_tool_hook(event: &HookEvent) -> bool {
     event.source == SessionSource::Codex
         && matches!(
@@ -86,18 +201,14 @@ fn eligible_native_bindings<'a>(
     variables: &'a Map<String, Value>,
     event: &'a HookEvent,
 ) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> {
-    let current_id = event
-        .data
-        .get("verification_execution_id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .or(event.lifecycle.request_id.as_deref());
     let current_outer = event
         .metadata
         .get("_native_shell_outer_call_id")
         .and_then(Value::as_str);
     let mut unique = HashMap::new();
+    let mut current_key = None;
     if let Some(Value::Object(bindings)) = variables.get(BINDINGS) {
+        current_key = matching_binding(variables, bindings, event).map(|(key, _)| key);
         for (key, call) in bindings {
             if let Some(outer) = call
                 .get("native_outer_call_id")
@@ -116,7 +227,7 @@ fn eligible_native_bindings<'a>(
         let (key, call) = binding?;
         let id = key.strip_prefix("codex:").filter(|id| !id.is_empty())?;
         (Some(outer) != current_outer
-            && Some(id) != current_id
+            && Some(key) != current_key
             && is_true(call, "pending")
             && !call.get("background").is_some_and(truthy)
             && !call.get("aliases").is_some_and(truthy))

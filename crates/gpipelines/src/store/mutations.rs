@@ -25,10 +25,11 @@ pub struct DefinitionPatch {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum UpdateOrigin {
+pub(super) enum UpdateOrigin {
     Store,
     Sync,
     Http,
+    Mcp,
 }
 
 impl PipelineStore {
@@ -58,65 +59,91 @@ impl PipelineStore {
         self.write_update(id, patch, UpdateOrigin::Http).await
     }
 
+    pub(crate) async fn update_from_mcp(
+        &self,
+        id: Uuid,
+        patch: DefinitionPatch,
+    ) -> Result<PipelineDefinitionRow, DomainError> {
+        self.write_update(id, patch, UpdateOrigin::Mcp).await
+    }
+
     async fn write_update(
         &self,
         id: Uuid,
-        mut patch: DefinitionPatch,
+        patch: DefinitionPatch,
         origin: UpdateOrigin,
     ) -> Result<PipelineDefinitionRow, DomainError> {
         self.pool
             .transaction(None, async |txn| {
-                let mut current = lock_definition(txn, id, false).await?;
-                if origin == UpdateOrigin::Sync && current.enabled_pinned {
-                    patch.enabled = None;
-                }
-                if origin == UpdateOrigin::Http
-                    && let Some(tags) = &mut patch.tags
-                {
-                    if let Some(tags) = tags {
-                        tags.retain(|tag| tag != Self::OWNERSHIP_TAG);
-                    }
-                    if current
-                        .tags
-                        .as_ref()
-                        .is_some_and(|tags| tags.iter().any(|tag| tag == Self::OWNERSHIP_TAG))
-                    {
-                        tags.get_or_insert_with(Vec::new)
-                            .insert(0, Self::OWNERSHIP_TAG.into());
-                    }
-                }
-                let name = patch.name.as_deref().unwrap_or(&current.name);
-                let mut definition = patch
-                    .definition_json
-                    .map(parse_definition)
-                    .transpose()
-                    .map_err(WriteError)?;
-                if let Some(value) = &definition {
-                    validate_definition_regex(txn, name, value).await?;
-                } else if patch.name.is_some() {
-                    definition = Some(std::mem::take(&mut current.definition_json));
-                }
-                if let Some(value) = &mut definition {
-                    value["name"] = Value::String(name.to_owned());
-                }
-                if definition.is_none()
-                    && patch.description.is_none()
-                    && patch.enabled.is_none()
-                    && patch.version.is_none()
-                    && patch.canvas_json.is_none()
-                    && patch.tags.is_none()
-                {
-                    return Ok(current);
-                }
+                let current = lock_definition(txn, id, false).await?;
+                Self::update_locked(txn, current, patch, origin).await
+            })
+            .await
+            .map_err(|error: WriteError| error.0)
+    }
 
-                let set_canvas = patch.canvas_json.is_some();
-                let canvas = parse_canvas(patch.canvas_json.flatten()).map_err(WriteError)?;
-                let set_tags = patch.tags.is_some();
-                let tags = patch.tags.flatten().map(Value::from);
-                let pin_enabled = origin != UpdateOrigin::Sync && patch.enabled.is_some();
-                let row = txn
-                    .query_one(
-                        "UPDATE pipeline_definitions SET
+    pub(super) async fn update_locked(
+        txn: &Transaction<'_>,
+        mut current: PipelineDefinitionRow,
+        mut patch: DefinitionPatch,
+        origin: UpdateOrigin,
+    ) -> Result<PipelineDefinitionRow, WriteError> {
+        let id = current.id;
+        if origin == UpdateOrigin::Sync && current.enabled_pinned {
+            patch.enabled = None;
+        }
+        if origin == UpdateOrigin::Http
+            && let Some(tags) = &mut patch.tags
+        {
+            if let Some(tags) = tags {
+                tags.retain(|tag| tag != Self::OWNERSHIP_TAG);
+            }
+            if is_bundled(&current) {
+                tags.get_or_insert_with(Vec::new)
+                    .insert(0, Self::OWNERSHIP_TAG.into());
+            }
+        }
+        if origin == UpdateOrigin::Mcp
+            && let Some(tags) = &mut patch.tags
+            && is_bundled(&current)
+        {
+            let tags = tags.get_or_insert_with(Vec::new);
+            if !tags.iter().any(|tag| tag == Self::OWNERSHIP_TAG) {
+                tags.push(Self::OWNERSHIP_TAG.into());
+            }
+        }
+        let name = patch.name.as_deref().unwrap_or(&current.name);
+        let mut definition = patch
+            .definition_json
+            .map(parse_definition)
+            .transpose()
+            .map_err(WriteError)?;
+        if let Some(value) = &definition {
+            validate_definition_regex(txn, name, value).await?;
+        } else if patch.name.is_some() {
+            definition = Some(std::mem::take(&mut current.definition_json));
+        }
+        if let Some(value) = &mut definition {
+            value["name"] = Value::String(name.to_owned());
+        }
+        if definition.is_none()
+            && patch.description.is_none()
+            && patch.enabled.is_none()
+            && patch.version.is_none()
+            && patch.canvas_json.is_none()
+            && patch.tags.is_none()
+        {
+            return Ok(current);
+        }
+
+        let set_canvas = patch.canvas_json.is_some();
+        let canvas = parse_canvas(patch.canvas_json.flatten()).map_err(WriteError)?;
+        let set_tags = patch.tags.is_some();
+        let tags = patch.tags.flatten().map(Value::from);
+        let pin_enabled = origin != UpdateOrigin::Sync && patch.enabled.is_some();
+        let row = txn
+            .query_one(
+                "UPDATE pipeline_definitions SET
                             name = COALESCE($2, name),
                             description = CASE WHEN $3 THEN $4 ELSE description END,
                             enabled = COALESCE($5, enabled),
@@ -127,27 +154,24 @@ impl PipelineStore {
                             enabled_pinned = enabled_pinned OR $12,
                             updated_at = statement_timestamp()
                          WHERE id = $1 RETURNING *",
-                        &[
-                            &id,
-                            &patch.name,
-                            &patch.description.is_some(),
-                            &patch.description.flatten(),
-                            &patch.enabled,
-                            &patch.version,
-                            &definition,
-                            &set_canvas,
-                            &canvas,
-                            &set_tags,
-                            &tags,
-                            &pin_enabled,
-                        ],
-                    )
-                    .await
-                    .map_err(|error| map_name_conflict(error, name, current.project_id))?;
-                finish_update(txn, &row).await
-            })
+                &[
+                    &id,
+                    &patch.name,
+                    &patch.description.is_some(),
+                    &patch.description.flatten(),
+                    &patch.enabled,
+                    &patch.version,
+                    &definition,
+                    &set_canvas,
+                    &canvas,
+                    &set_tags,
+                    &tags,
+                    &pin_enabled,
+                ],
+            )
             .await
-            .map_err(|error: WriteError| error.0)
+            .map_err(|error| map_name_conflict(error, name, current.project_id))?;
+        finish_update(txn, &row).await
     }
 
     pub async fn toggle_enabled(&self, id: Uuid) -> Result<PipelineDefinitionRow, DomainError> {
@@ -170,8 +194,32 @@ impl PipelineStore {
     }
 
     pub async fn delete(&self, id: Uuid) -> Result<bool, DomainError> {
+        self.write_delete(id, false).await
+    }
+
+    pub(crate) async fn delete_from_mcp(&self, id: Uuid, force: bool) -> Result<bool, DomainError> {
+        self.write_delete(id, !force).await
+    }
+
+    async fn write_delete(&self, id: Uuid, protect_bundled: bool) -> Result<bool, DomainError> {
         self.pool
             .transaction(None, async |txn| {
+                if protect_bundled {
+                    let current = match lock_definition(txn, id, false).await {
+                        Ok(row) => row,
+                        Err(error) if error.0.class() == DomainErrorClass::Missing => return Ok(false),
+                        Err(error) => return Err(error),
+                    };
+                    if is_bundled(&current) {
+                        return Err(WriteError(DomainError::new(
+                            DomainErrorClass::Forbidden,
+                            format!(
+                                "Definition '{}' is bundled and will be re-created on restart. Use force=True to delete anyway.",
+                                current.name
+                            ),
+                        )));
+                    }
+                }
                 let count = txn
                     .execute(
                         "UPDATE pipeline_definitions
@@ -265,6 +313,12 @@ impl PipelineStore {
         })
         .await
     }
+}
+
+pub(super) fn is_bundled(row: &PipelineDefinitionRow) -> bool {
+    row.tags
+        .as_ref()
+        .is_some_and(|tags| tags.iter().any(|tag| tag == PipelineStore::OWNERSHIP_TAG))
 }
 
 async fn lock_definition(

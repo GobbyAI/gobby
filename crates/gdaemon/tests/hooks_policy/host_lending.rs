@@ -1,0 +1,474 @@
+//! Host reads made by the composed dormant rule pass.
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, anyhow, ensure};
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::hook_runtime::path_host::HubPathFacts;
+use gobby_daemon::front_door::hook_runtime::policy::{PolicySeams, adapter_execution, rule_pass};
+use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome};
+use gobby_workflows::condition::helpers::read_path_patterns::HostEnvironment;
+use gobby_workflows::engine::driver::DriverError;
+use gobby_workflows::engine::lifecycle::{ProxyContext, ProxyHooks, ProxyResult};
+use gobby_workflows::engine::pass::DeferredProxyHook;
+use serde_json::{Map, Value, json};
+
+use super::{
+    Frames, GATEWAY_TOOL, MCP_SERVER, context, run, seams, seed_rule, session_variables, tool,
+};
+use crate::hook_execution::{Delivery, EXTERNAL, HUB, Hub, PROJECT, SESSION, uuid};
+
+fn seed_empty_session_variables(hub: &Hub) -> Result<()> {
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, '{}'::jsonb)",
+        &[&SESSION],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn rule_pass_lends_stop_analysis_to_the_stop_rule() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    seed_empty_session_variables(&hub)?;
+    seed_rule(
+        &hub,
+        "fixture-policy-stop-control",
+        10,
+        json!({"event": "stop",
+            "effects": [{"type": "set_variable", "variable": "fixture_stop_ran", "value": true}],
+        }),
+    )?;
+    seed_rule(
+        &hub,
+        "fixture-policy-stop-analysis",
+        20,
+        json!({"event": "stop", "when": "found_work_shirk == False",
+            "effects": [{"type": "set_variable", "variable": "fixture_clean_stop", "value": true}],
+        }),
+    )?;
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::new()));
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "last_assistant_message": "The requested update is complete.",
+    });
+    let delivery = Delivery::claude("stop", EpochScope::Local, input).header(SESSION);
+    run(&port, &delivery)?
+        .map_err(|error| anyhow!("the Stop policy was unavailable: {error:?}"))?;
+    let variables = session_variables(&hub)?;
+    assert_eq!(
+        variables.get("fixture_stop_ran"),
+        Some(&json!(true)),
+        "the Stop pass ran an unconditional rule",
+    );
+    assert_eq!(
+        variables.get("fixture_clean_stop"),
+        Some(&json!(true)),
+        "the Stop rule observes the analyzer's clean fact",
+    );
+    Ok(())
+}
+
+#[test]
+fn rule_pass_lends_the_hub_scratch_root_to_a_path_condition() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let base = tempfile::tempdir()?;
+    let base_dir = base.path().canonicalize()?;
+    let temp_dir = base_dir.join("scratch");
+    std::fs::create_dir(&temp_dir)?;
+    seed_rule(
+        &hub,
+        "fixture-policy-scratch-root",
+        10,
+        json!({"event": "before_tool", "mandatory": true,
+            "when": "not temp_scratchpad_write(event.data, tool_input)",
+            "effects": [{"type": "block", "reason": "outside the fixture scratch root"}]}),
+    )?;
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::new()));
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        PolicySeams {
+            hub_paths: Some(HubPathFacts {
+                home: base_dir.join("home"),
+                gobby_home: base_dir.join("gobby"),
+                claude_config_home: base_dir.join("claude"),
+                temp_dir: temp_dir.clone(),
+                cwd: base_dir,
+                environment: HostEnvironment::new([]),
+            }),
+            ..seams(&hub)
+        },
+    );
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    let outside = "/fixture-outside-scratch/note.md".into();
+    for (path, denied) in [(outside, true), (temp_dir.join("note.md"), false)] {
+        let mut payload = tool("Write", &hub);
+        payload["tool_input"] = json!({"file_path": path, "content": "fixture"});
+        let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, payload).header(SESSION);
+        let outcome = run(&port, &delivery)?
+            .map_err(|error| anyhow!("the scratch policy was unavailable: {error:?}"))?;
+        assert!(outcome.evaluated, "the scratch rule evaluated");
+        assert_permission(
+            &outcome.response,
+            denied,
+            format_args!("scratch path {}", path.display()),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rule_pass_reads_the_selected_tasks_commit_presence() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let linked = "6235b4a6-fceb-4d53-8a4e-78de9e7d87de";
+    let unlinked = "1d2cab5b-fb8a-4204-9809-4f78ca72a9c3";
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO tasks (id, project_id, title, commits) VALUES
+         ($1::text::uuid, $3::text::uuid, 'linked fixture', $4::text::jsonb),
+         ($2::text::uuid, $3::text::uuid, 'unlinked fixture', '[]'::jsonb)",
+        &[
+            &linked,
+            &unlinked,
+            &PROJECT,
+            &json!(["0123456789abcdef0123456789abcdef01234567"]).to_string(),
+        ],
+    )?;
+    let variables = json!({
+        "claimed_tasks": {(linked): "#73", (unlinked): "#74"},
+        "task_edited_files": {(linked): ["first.txt"], (unlinked): ["second.txt"]},
+    });
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::text::jsonb)",
+        &[&SESSION, &variables.to_string()],
+    )?;
+    drop(admin);
+    seed_rule(
+        &hub,
+        "fixture-policy-linked-commit",
+        10,
+        json!({"event": "before_tool", "when": "target_task_has_edits and not target_task_has_commits",
+            "effects": [{"type": "block", "reason": "edited task has no linked commit"}]}),
+    )?;
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::new()));
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+
+    for (task, denied) in [(unlinked, true), (linked, false)] {
+        let mut payload = tool("mcp__gobby-tasks__close_task", &hub);
+        payload["tool_input"] = json!({"task_id": task});
+        let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, payload).header(SESSION);
+        let outcome = run(&port, &delivery)?
+            .map_err(|error| anyhow!("the task policy was unavailable: {error:?}"))?;
+        assert!(outcome.evaluated, "the task policy evaluated {task}");
+        assert_permission(
+            &outcome.response,
+            denied,
+            format_args!("commit presence for task {task}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rule_pass_reads_dirty_ownership_in_the_admitted_checkout() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let owner = "2ef96b1d-b810-48ca-88ab-a1db929e26d4";
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(owner, "fixture-edit-owner", HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+         VALUES ($1::text::uuid, $2::text::uuid, $3)",
+        &[&HUB, &PROJECT, &hub.project_dir],
+    )?;
+    admin.execute(
+        "UPDATE sessions SET status = 'active', seq_num = 721 WHERE id = $1::text::uuid",
+        &[&owner],
+    )?;
+    let variables = json!({"session_dirty_files": ["fixture-dirty.txt"]});
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::text::jsonb)",
+        &[&owner, &variables.to_string()],
+    )?;
+    drop(admin);
+    ensure!(
+        Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&hub.project_dir)
+            .status()?
+            .success(),
+        "initialize the fixture checkout",
+    );
+    let dirty = Path::new(&hub.project_dir).join("fixture-dirty.txt");
+    std::fs::write(&dirty, "staged")?;
+    ensure!(
+        Command::new("git")
+            .args(["add", "--", "fixture-dirty.txt"])
+            .current_dir(&hub.project_dir)
+            .status()?
+            .success(),
+        "stage the fixture file",
+    );
+    std::fs::write(&dirty, "dirty")?;
+    seed_rule(
+        &hub,
+        "fixture-policy-dirty-ownership",
+        10,
+        json!({"event": "before_tool", "when": "foreign_dirty_edit_conflict",
+            "effects": [{"type": "block", "reason": "{{ foreign_dirty_edit_conflict }}"}]}),
+    )?;
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::new()));
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    for (file, denied) in [("fixture-dirty.txt", true), ("fixture-clean.txt", false)] {
+        let mut payload = tool("Write", &hub);
+        payload["tool_input"] = json!({"file_path": file, "content": "replacement"});
+        let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, payload).header(SESSION);
+        let outcome = run(&port, &delivery)?
+            .map_err(|error| anyhow!("the ownership policy was unavailable: {error:?}"))?;
+        assert!(outcome.evaluated);
+        assert_permission(
+            &outcome.response,
+            denied,
+            format_args!("ownership of {file}"),
+        );
+        if denied {
+            let reason = outcome
+                .response
+                .get("hookSpecificOutput")
+                .and_then(|output| output.get("permissionDecisionReason"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            assert!(
+                reason.contains(file) && reason.contains("hook-execution-hub#721"),
+                "deny iteration for ownership of {file}: {reason}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn assert_permission(
+    response: &Map<String, Value>,
+    denied: bool,
+    iteration: std::fmt::Arguments<'_>,
+) {
+    let decision = response
+        .get("hookSpecificOutput")
+        .and_then(|output| output.get("permissionDecision"))
+        .and_then(Value::as_str);
+    if denied {
+        assert_eq!(
+            decision,
+            Some("deny"),
+            "deny iteration for {iteration}: {response:?}"
+        );
+    } else {
+        assert_eq!(
+            response.get("continue"),
+            Some(&Value::Bool(true)),
+            "allow iteration for {iteration}: {response:?}",
+        );
+        assert_ne!(
+            decision,
+            Some("deny"),
+            "allow iteration for {iteration}: {response:?}"
+        );
+    }
+}
+
+#[test]
+fn gateway_observes_a_pending_provider_context_until_completion() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    seed_empty_session_variables(&hub)?;
+    seed_rule(
+        &hub,
+        "fixture-policy-pending-context",
+        10,
+        json!({"event": "before_tool",
+            "when": "event.metadata.get('_mcp_proxy_duplicate_before_tool') == True",
+            "effects": [{"type": "set_variable", "variable": "fixture_pending_seen", "value": true}],
+        }),
+    )?;
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::new()));
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let caller = CallContext::new(SESSION, Some(PROJECT.to_owned()));
+    let call = CanonicalCall {
+        server: MCP_SERVER.into(),
+        tool: GATEWAY_TOOL.into(),
+        arguments: Map::from_iter([("fixture".into(), json!("matched"))]),
+    };
+    let mut payload = tool("mcp__gobby__call_tool", &hub);
+    payload["tool_use_id"] = json!("fixture-tool-use");
+    payload["tool_input"] = json!({
+        "server_name": MCP_SERVER, "tool_name": GATEWAY_TOOL, "arguments": call.arguments,
+    });
+    let before = Delivery::claude("pre-tool-use", EpochScope::Local, payload.clone());
+    let outcome = run(&port, &before.header(SESSION))?
+        .map_err(|error| anyhow!("the provider pass was unavailable: {error:?}"))?;
+    assert!(outcome.evaluated);
+    assert_eq!(session_variables(&hub)?.get("fixture_pending_seen"), None);
+    let unrelated = CanonicalCall {
+        server: call.server.clone(),
+        tool: call.tool.clone(),
+        arguments: Map::from_iter([("fixture".into(), json!("unrelated"))]),
+    };
+    assert_eq!(
+        runtime.block_on(passes.gateway.before(&caller, &unrelated)),
+        Ok(PolicyOutcome::Allow),
+    );
+    assert_eq!(session_variables(&hub)?.get("fixture_pending_seen"), None);
+    assert_eq!(
+        runtime.block_on(passes.gateway.before(&caller, &call)),
+        Ok(PolicyOutcome::Allow),
+    );
+    assert_eq!(
+        session_variables(&hub)?.get("fixture_pending_seen"),
+        Some(&json!(true)),
+        "the gateway identifies the matching pending provider context",
+    );
+
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "UPDATE session_variables SET variables = variables - 'fixture_pending_seen'
+         WHERE session_id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    drop(admin);
+    payload["hook_event_name"] = json!("PostToolUse");
+    payload["tool_response"] = json!({"fixture": "completed"});
+    let after = Delivery::claude("post-tool-use", EpochScope::Local, payload);
+    run(&port, &after.header(SESSION))?
+        .map_err(|error| anyhow!("the provider completion was unavailable: {error:?}"))?;
+    assert_eq!(
+        runtime.block_on(passes.gateway.before(&caller, &call)),
+        Ok(PolicyOutcome::Allow),
+    );
+    assert_eq!(
+        session_variables(&hub)?.get("fixture_pending_seen"),
+        None,
+        "a completed provider context no longer marks a duplicate",
+    );
+    Ok(())
+}
+
+#[derive(Default)]
+struct ProxyDirectories(Mutex<Vec<Option<String>>>);
+
+impl ProxyHooks for ProxyDirectories {
+    fn run<'a>(
+        &'a self,
+        _: &'a [DeferredProxyHook],
+        _: &'a Map<String, Value>,
+        context: ProxyContext<'a>,
+    ) -> BoxFut<'a, Result<ProxyResult, DriverError>> {
+        self.0
+            .lock()
+            .expect("record the proxy working directory")
+            .push(context.cwd.map(str::to_owned));
+        Box::pin(async { Ok(ProxyResult::Unchanged) })
+    }
+}
+
+#[test]
+fn gateway_lends_the_registered_checkout_cwd() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let overlay_dir = tempfile::tempdir()?;
+    let init = Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(overlay_dir.path())
+        .status()?;
+    ensure!(init.success(), "git init of fixture overlay failed: {init}");
+    let overlay = overlay_dir
+        .path()
+        .canonicalize()?
+        .to_string_lossy()
+        .into_owned();
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+         VALUES ($1::text::uuid, $2::text::uuid, $3)",
+        &[&HUB, &PROJECT, &hub.project_dir],
+    )?;
+    admin.execute(
+        "INSERT INTO worktrees (id, machine_id, project_id, worktree_path)
+         VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4)",
+        &[
+            &"078178a2-5232-4e23-9b03-787aa3e9d0f1",
+            &HUB,
+            &PROJECT,
+            &overlay,
+        ],
+    )?;
+    seed_rule(
+        &hub,
+        "fixture-policy-proxy-cwd",
+        10,
+        json!({"event": "before_tool", "effects": [
+            {"type": "proxy_hook", "handler": "fixture-proxy-cwd"},
+        ]}),
+    )?;
+    let directories = Arc::new(ProxyDirectories::default());
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        PolicySeams {
+            proxies: directories.clone(),
+            ..seams(&hub)
+        },
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let caller = CallContext::new(SESSION, Some(PROJECT.to_owned()));
+    let call = CanonicalCall {
+        server: MCP_SERVER.into(),
+        tool: GATEWAY_TOOL.into(),
+        arguments: Map::new(),
+    };
+    for workspace in [&hub.project_dir, &overlay] {
+        admin.execute(
+            "UPDATE sessions SET workspace_path = $2 WHERE id = $1::text::uuid",
+            &[&SESSION, workspace],
+        )?;
+        assert_eq!(
+            runtime.block_on(passes.gateway.before(&caller, &call)),
+            Ok(PolicyOutcome::Allow),
+        );
+    }
+    assert_eq!(
+        *directories
+            .0
+            .lock()
+            .expect("read the proxy working directories"),
+        [Some(hub.project_dir.clone()), Some(overlay)],
+    );
+    Ok(())
+}

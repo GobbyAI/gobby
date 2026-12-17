@@ -13,10 +13,14 @@
 
 #[path = "mcp/closure.rs"]
 mod closure;
+#[path = "mcp/delegate.rs"]
+mod delegate;
 #[path = "mcp/delete_claims.rs"]
 mod delete_claims;
 #[path = "mcp/foreign_uuids.rs"]
 mod foreign_uuids;
+#[path = "mcp/labels.rs"]
+mod labels;
 #[path = "mcp/update.rs"]
 mod update;
 #[path = "mcp/update_targets.rs"]

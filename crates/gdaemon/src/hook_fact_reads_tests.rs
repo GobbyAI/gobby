@@ -1339,35 +1339,31 @@ mod ownership {
         let remote = remote.operation_identity(REMOTE_CHECKOUT).await;
         let merge = git.join("MERGE_HEAD");
         std::fs::write(git.join("REVERT_HEAD"), "lower priority\n")?;
-        std::fs::write(&merge, "merge marker\n")?;
-        let expected_identity = |path: &Path| -> Result<serde_json::Value> {
+        std::fs::write(&merge, "merge marker é\n")?;
+        let expected_identity = |path: &Path| -> Result<String> {
             let metadata = std::fs::metadata(path)?;
-            Ok(serde_json::json!([
-                path,
+            let path = path.to_str().expect("UTF-8 checkout fixture");
+            Ok(format!(
+                "[{}, {}, {}, {}, \"merge marker \\u00e9\\n\"]",
+                gobby_core::json::quote(path, true),
                 metadata.dev(),
                 metadata.ino(),
                 metadata.ctime() * 1_000_000_000 + metadata.ctime_nsec(),
-                "merge marker\n",
-            ]))
+            ))
         };
         let first_expected = expected_identity(&merge)?;
         let first = local.operation_identity(&root).await;
         let replacement = git.join("replacement");
-        std::fs::write(&replacement, "merge marker\n")?;
+        std::fs::write(&replacement, "merge marker é\n")?;
         std::fs::rename(&replacement, &merge)?;
         let second_expected = expected_identity(&merge)?;
         let second = local.operation_identity(&root).await;
-        let decode = |read: Result<Option<String>, OwnershipReadError>| {
-            read.ok()
-                .flatten()
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        };
         assert_eq!(
             (
                 matches!(none, Ok(None)),
                 matches!(remote, Err(OwnershipReadError::Unavailable(_))),
-                decode(first),
-                decode(second),
+                first?,
+                second?,
                 first_expected == second_expected,
             ),
             (

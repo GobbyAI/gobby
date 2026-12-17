@@ -148,7 +148,8 @@ async fn proven_native_failure_retires_only_eligible_calls_in_one_locked_mutatio
     );
     assert!(
         matches!(reads.calls().as_slice(), [ReadCall::Mutate { keys }] if keys == &[
-            "task_tool_bindings", "claimed_shell_snapshots", "worktree_shell_calls", "git_operation_ownership"
+            "task_tool_bindings", "claimed_shell_snapshots", "worktree_shell_calls",
+            "git_operation_ownership", "task_selection_history"
         ])
     );
     assert_eq!(reads.asked_ids(), [FIXTURE_SESSION]);

@@ -13,10 +13,11 @@ use std::time::SystemTime;
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_sessions::mutate::{RunSessionOutcome, StatusSink, transition_run_sessions_in};
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
-use gobby_terminals::repository::{exit_run_terminal_in, get_for_update};
+use gobby_terminals::repository::{State, exit_run_terminal_in, get_for_update};
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::capture::TerminalIncarnation;
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff, ComposedResult};
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 
@@ -619,4 +620,86 @@ pub(crate) fn status_from_stored(text: &str) -> Result<RunStatus, RunReadError> 
     .into_iter()
     .find(|status| stored_text(*status) == text)
     .ok_or(RunReadError::Decode { column: "status" })
+}
+
+/// A prompt failure reported by the run's authenticated node.
+pub struct RemotePromptFailure<'a> {
+    pub machine_id: Uuid,
+    pub run_id: Uuid,
+    /// The caller redacts the node's diagnostics before constructing the reason.
+    pub reason: &'a str,
+    pub held_terminals: &'a [Uuid],
+}
+
+pub enum RemotePromptFailureOutcome {
+    NotFound,
+    Ineligible,
+    /// The caller may stop this exact incarnation after the transaction commits.
+    Settled {
+        terminal: Option<TerminalIncarnation>,
+    },
+}
+
+/// Fail a run only while its child still carries the provisional provider identity.
+pub async fn settle_remote_prompt_delivery_failure(
+    pool: &Pool,
+    sessions: StatusSink,
+    failure: &RemotePromptFailure<'_>,
+) -> Result<RemotePromptFailureOutcome, RunReadError> {
+    pool.fenced_transaction(None, async |tx| {
+        let Some(row) = tx
+            .query_opt(
+                "SELECT status, terminal_id, child_session_id FROM agent_runs
+                 WHERE id = $1 AND machine_id = $2 FOR UPDATE",
+                &[&failure.run_id, &failure.machine_id],
+            )
+            .await?
+        else {
+            return Ok(RemotePromptFailureOutcome::NotFound);
+        };
+        let status = status_from_stored(row.get(0))?;
+        let Some(child_id) = row.get::<_, Option<Uuid>>(2) else {
+            return Ok(RemotePromptFailureOutcome::Ineligible);
+        };
+        if !matches!(status, RunStatus::Pending | RunStatus::Running) {
+            return Ok(RemotePromptFailureOutcome::Ineligible);
+        }
+
+        // Keep the termination owner's run, terminal, session lock order. Hold the
+        // child row so a concurrent provider bind cannot overtake the failure.
+        let terminal_id: Option<Uuid> = row.get(1);
+        let terminal = match terminal_id {
+            Some(id) => get_for_update(tx, id).await?,
+            None => None,
+        };
+        if tx
+            .query_opt(
+                "SELECT id FROM sessions WHERE id = $1 AND external_id = id::text FOR UPDATE",
+                &[&child_id],
+            )
+            .await?
+            .is_none()
+        {
+            return Ok(RemotePromptFailureOutcome::Ineligible);
+        }
+        let ending = RunEnding {
+            run_id: failure.run_id,
+            terminal_id,
+            status: RunStatus::Error,
+            error: Some(failure.reason),
+            result: None,
+            terminal_reason: None,
+            counters: None,
+            sandbox_violations: None,
+            held_terminals: failure.held_terminals,
+            composed: None,
+        };
+        store_ending(tx, sessions, &ending).await?;
+        let terminal = terminal
+            .as_ref()
+            .filter(|terminal| matches!(terminal.state, State::Pending | State::Live))
+            .map(TerminalIncarnation::from);
+        Ok(RemotePromptFailureOutcome::Settled { terminal })
+    })
+    .await
 }
