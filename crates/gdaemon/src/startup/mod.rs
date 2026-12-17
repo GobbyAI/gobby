@@ -68,6 +68,11 @@ pub mod hub;
 pub mod progress;
 pub mod readiness;
 pub mod sequence;
+#[cfg_attr(
+    not(all(test, unix)),
+    expect(dead_code, reason = "dormant until joint workspace activation")
+)]
+pub(crate) mod workspace_occupancy;
 
 pub use gobby_core::family::StartForm;
 
