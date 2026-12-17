@@ -2,7 +2,10 @@
 
 use super::{PROJECT, context, database, execute, pool};
 use gobby_core::{bootstrap::RouteBackend, route_family::RouteFamily};
-use gobby_memory::{MEMORY, MemoryFamily, mcp::review_tools::list_check_keys_descriptor};
+use gobby_memory::{
+    MEMORY, MemoryFamily,
+    mcp::review_tools::{list_check_keys_descriptor, recall_by_class_descriptor},
+};
 use serde_json::{Value, json};
 
 const SUCCESS: &str =
@@ -13,6 +16,9 @@ const DESCRIPTOR: &str =
     include_str!("../../../tests/contracts/v3/memory_mcp_schema_list_check_keys.json");
 const FAULT_SEED: &str =
     include_str!("../../../tests/contracts/v3/seeds/memory_mcp_list_check_keys_internal_error.sql");
+const RECALL_DESCRIPTOR: &str = include_str!(
+    "../../../tests/contracts/v3/memory_mcp_schema_recall_review_lessons_by_class.json"
+);
 const RECALL_SUCCESS: &str =
     include_str!("../../../tests/contracts/v3/memory_mcp_recall_review_lessons_by_class_ok.json");
 const RECALL_NO_TYPES: &str = include_str!(
@@ -167,6 +173,16 @@ async fn list_check_keys_matches_python() {
     );
 }
 
+#[test]
+fn recall_by_class_descriptor_matches_python() {
+    let recording: Value = serde_json::from_str(RECALL_DESCRIPTOR).expect("recorded schema");
+    let expected = &recording["response"]["result"]["structuredContent"]["tool"];
+    let descriptor = recall_by_class_descriptor();
+    assert_eq!(descriptor.name, expected["name"]);
+    assert_eq!(descriptor.description, expected["description"]);
+    assert_eq!(descriptor.input_schema, expected["inputSchema"]);
+}
+
 #[tokio::test]
 async fn recall_review_lessons_by_class_matches_python() {
     const TOOL: &str = "recall_review_lessons_by_class";
@@ -252,6 +268,21 @@ async fn recall_review_lessons_by_class_matches_python() {
                 "avoid": ""
             }],
             "message": "<review-guidance>\n- matched lesson class [paged]\n  Do: Paged\n</review-guidance>"
+        }),
+    ));
+
+    // Python's `repr` prints marks and variation selectors and escapes format characters.
+    let quoted = json!({
+        "lesson_domain": "code",
+        "lesson_types": ["synthetic"],
+        "source_kinds": ["e\u{301}\u{2764}\u{fe0f}\u{1f600}\u{a0}\u{e0001}"]
+    });
+    observations.push((
+        json!("quoted source kind"),
+        family.read_tool_fixture(TOOL, Some(PROJECT), quoted).await,
+        json!({
+            "success": false,
+            "error": "unknown source kind: 'e\u{301}\u{2764}\u{fe0f}\u{1f600}\\xa0\\U000e0001'"
         }),
     ));
 
