@@ -42,6 +42,22 @@ const FILES_FAULT_SEED: &str = include_str!(
 );
 /// Synthetic rows and file layout with the answers Python's tool gave over them.
 const FILES_ORACLE: &str = include_str!("fixtures/mem4/recall_for_files.json");
+const CONTEXT_SUCCESS: &str =
+    include_str!("../../../tests/contracts/v3/memory_mcp_recall_review_context_ok.json");
+const CONTEXT_NOT_OBJECT: &str = include_str!(
+    "../../../tests/contracts/v3/memory_mcp_recall_review_context_finding_not_an_object.json"
+);
+const CONTEXT_FAULT: &str = include_str!(
+    "../../../tests/contracts/v3/memory_mcp_recall_review_context_internal_error.json"
+);
+const CONTEXT_FAULT_SEED: &str = include_str!(
+    "../../../tests/contracts/v3/seeds/memory_mcp_recall_review_context_internal_error.sql"
+);
+/// Synthetic rows with the answers Python's tool gave over them, recorded through a
+/// stub search that answers only where pg_search's answer cannot depend on scores,
+/// plus every search the stub answered.
+const CONTEXT_ORACLE: &str = include_str!("fixtures/mem4/recall_review_context.json");
+const CONTEXT_FOREIGN: &str = "00000000-0000-0000-0000-000000000b03";
 
 #[test]
 fn list_check_keys_descriptor_matches_python() {
@@ -461,6 +477,178 @@ async fn recall_review_lessons_for_files_matches_python() {
     assert!(
         differences.is_empty(),
         "{} file recall oracle mismatches: {differences:?}",
+        differences.len()
+    );
+}
+
+/// Seeds the recorded rows; the records corpus row they include is already present.
+async fn seed_context_rows(db: &super::RunDatabase, oracle: &Value) {
+    execute(
+        db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES ('{CONTEXT_FOREIGN}', 'foreign context fixture');
+             INSERT INTO memories (id, project_id, memory_type, content, tags, is_global,
+                    deleted_at, created_at, updated_at)
+                SELECT id, CASE project WHEN 'PROJECT' THEN '{PROJECT}'::uuid
+                        ELSE '{CONTEXT_FOREIGN}' END,
+                    memory_type, content, tags, is_global, CASE WHEN hidden THEN now() END,
+                    created_at, updated_at
+                FROM jsonb_to_recordset($rows${}$rows$::jsonb) AS seeded(
+                    id uuid, project text, memory_type text, content text, tags jsonb,
+                    is_global boolean, hidden boolean, created_at timestamptz,
+                    updated_at timestamptz)
+                WHERE NOT EXISTS (SELECT 1 FROM memories AS m WHERE m.id = seeded.id);",
+            oracle["rows"]
+        ),
+    )
+    .await;
+}
+
+/// The recording's stub must answer as pg_search does over the same rows: the same
+/// candidates in the same order, before tag filters, for every search it answered.
+#[tokio::test]
+async fn recall_review_context_stub_matches_pg_search() {
+    let db = database(true).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .expect("bind isolated review-learning fixture");
+    let oracle: Value = serde_json::from_str(CONTEXT_ORACLE).expect("recorded context oracle");
+    seed_context_rows(&db, &oracle).await;
+    let global: std::collections::HashSet<&str> = oracle["rows"]
+        .as_array()
+        .expect("recorded rows")
+        .iter()
+        .filter(|row| row["is_global"] == true)
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+
+    let mut differences = Vec::new();
+    let searches = oracle["searches"].as_array().expect("recorded searches");
+    for search in searches {
+        // Every recorded group holds at most 14 rows, so 20 returns all of them in order.
+        let reply = family
+            .read_tool_fixture(
+                "search_memories",
+                Some(PROJECT),
+                json!({"query": search["query"], "limit": 20}),
+            )
+            .await
+            .expect("search tool answers");
+        let found: Vec<&str> = reply["memories"]
+            .as_array()
+            .expect("search memories")
+            .iter()
+            .filter_map(|memory| memory["id"].as_str())
+            .filter(|id| search["include_global"] == true || !global.contains(id))
+            .take(10)
+            .collect();
+        let expected: Vec<&str> = search["ids"]
+            .as_array()
+            .expect("recorded ids")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        if found != expected {
+            differences.push((search["query"].clone(), found.join(","), expected.join(",")));
+        }
+    }
+    assert!(!searches.is_empty());
+    assert!(
+        differences.is_empty(),
+        "{} stub searches differ from pg_search: {differences:?}",
+        differences.len()
+    );
+}
+
+#[tokio::test]
+async fn recall_review_context_matches_python() {
+    const TOOL: &str = "recall_review_context";
+    const CLEAN_PROJECT: &str = "00000000-0000-0000-0000-000000000c03";
+    const FAULT_PROJECT: &str = "8d4e7d6f-e0b5-571e-a465-0c59c4cc1d4c";
+    let db = database(true).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .expect("bind isolated review-learning fixture");
+    let mut observations = Vec::new();
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES
+                ('{CLEAN_PROJECT}', 'empty context fixture'),
+                ('{FAULT_PROJECT}', 'Recorded fault fixture');
+             {CONTEXT_FAULT_SEED}"
+        ),
+    )
+    .await;
+
+    // The recorded cases ran in an empty project.
+    for recorded in [CONTEXT_SUCCESS, CONTEXT_NOT_OBJECT] {
+        let recording: Value = serde_json::from_str(recorded).expect("recorded Python case");
+        let mut expected = recording["response"].clone();
+        let fields = expected.as_object_mut().expect("recorded response object");
+        if let Some(result) = fields.remove("result") {
+            fields.extend(result.as_object().expect("recorded result object").clone());
+        }
+        observations.push((
+            recording["name"].clone(),
+            family
+                .read_tool_fixture(
+                    TOOL,
+                    Some(CLEAN_PROJECT),
+                    recording["invocation"]["arguments"].clone(),
+                )
+                .await,
+            expected,
+        ));
+    }
+    let redacted = json!({"success": false, "error": "Internal server error"});
+    let fault: Value = serde_json::from_str(CONTEXT_FAULT).expect("recorded fault case");
+    observations.push((
+        fault["name"].clone(),
+        family
+            .read_tool_fixture(
+                TOOL,
+                Some(FAULT_PROJECT),
+                fault["invocation"]["arguments"].clone(),
+            )
+            .await,
+        redacted.clone(),
+    ));
+
+    let oracle: Value = serde_json::from_str(CONTEXT_ORACLE).expect("recorded context oracle");
+    seed_context_rows(&db, &oracle).await;
+    for case in oracle["cases"].as_array().expect("recorded context cases") {
+        observations.push((
+            case["name"].clone(),
+            family
+                .read_tool_fixture(TOOL, Some(PROJECT), case["arguments"].clone())
+                .await,
+            case["expected"].clone(),
+        ));
+    }
+
+    execute(
+        &db,
+        "ALTER TABLE memories RENAME TO review_context_fault_sentinel".to_owned(),
+    )
+    .await;
+    observations.push((
+        json!("missing table"),
+        family
+            .read_tool_fixture(TOOL, Some(PROJECT), json!({"findings": ["mkstr"]}))
+            .await,
+        redacted,
+    ));
+
+    let differences: Vec<_> = observations
+        .into_iter()
+        .filter(|(_, actual, expected)| actual.as_ref() != Some(expected))
+        .collect();
+    assert!(
+        differences.is_empty(),
+        "{} context recall oracle mismatches: {differences:?}",
         differences.len()
     );
 }
