@@ -54,7 +54,7 @@ fn panes_do_not_inherit_supervisor_fd_from_host() {
 fn test_host(
     token: &str,
 ) -> (
-    tempfile::TempDir,
+    gobby_test_support::signed_bash::LaunchDir,
     host_support::HostProc,
     std::os::unix::net::UnixStream,
 ) {
@@ -194,7 +194,7 @@ fn host_exits_when_socket_dir_vanishes() {
     let mut host = spawn_host(dir.path());
     wait_socket(&dir.path().join(CONTROL_SOCKET));
 
-    let socket_dir = dir.keep();
+    let socket_dir = dir.path().to_owned();
     let removed_dir = socket_dir.with_extension("removed");
     std::fs::rename(&socket_dir, &removed_dir).expect("remove live socket dir");
     assert!(
@@ -203,7 +203,7 @@ fn host_exits_when_socket_dir_vanishes() {
     );
     let log = std::fs::read_to_string(removed_dir.join("gterm.log")).expect("host log");
     assert!(log.contains("socket_dir_removed"), "{log}");
-    let _ = std::fs::remove_dir_all(&removed_dir);
+    restore_socket_dir(&removed_dir, &socket_dir);
 }
 
 #[test]
@@ -224,7 +224,7 @@ fn host_exits_when_socket_dir_is_renamed_during_startup() {
             );
             std::hint::spin_loop();
         }
-        let socket_dir = dir.keep();
+        let socket_dir = dir.path().to_owned();
         let removed_dir = socket_dir.with_extension(format!("removed-{round}"));
         std::fs::rename(&socket_dir, &removed_dir).expect("remove socket dir during startup");
         if wait_exit(&mut host, Duration::from_secs(10)).is_none() {
@@ -233,8 +233,16 @@ fn host_exits_when_socket_dir_is_renamed_during_startup() {
                 "round {round}: host kept running after its socket dir was removed during startup"
             );
         }
-        let _ = std::fs::remove_dir_all(&removed_dir);
+        restore_socket_dir(&removed_dir, &socket_dir);
     }
+}
+
+/// Moves a renamed socket directory back once its host has exited, so a late Gatekeeper
+/// scan of the pin the host ran from finds it, and the launch directory owns it again.
+fn restore_socket_dir(removed_dir: &std::path::Path, socket_dir: &std::path::Path) {
+    // A startup that recreated the directory left only its own files there.
+    let _ = std::fs::remove_dir_all(socket_dir);
+    std::fs::rename(removed_dir, socket_dir).expect("restore socket dir");
 }
 
 #[test]
