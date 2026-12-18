@@ -201,7 +201,10 @@ fn stages_a_fresh_executable_in_a_private_sibling_directory() {
     .expect("stage a fresh copy");
     let path = staged.path();
     let directory = path.parent().unwrap().to_path_buf();
-    assert_eq!(directory.parent(), Some(fixture.bin_dir.as_path()));
+    assert_eq!(
+        directory.parent(),
+        Some(fixture.bin_dir.canonicalize().unwrap().as_path())
+    );
     assert_eq!(path.file_name().unwrap(), native_bin_name("gcode").as_str());
     assert_eq!(fs::read(path).unwrap(), b"candidate");
     assert_eq!(fs::read(&installed).unwrap(), b"installed");
@@ -353,6 +356,50 @@ fn rejects_unknown_workspace_members_before_touching_the_destination() {
         "unknown workspace binary set member: ../foreign"
     );
     assert_eq!(fs::read_dir(&fixture.bin_dir).unwrap().count(), 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn workspace_stage_refuses_missing_bin_dir_without_creating_it() {
+    let fixture = Fixture::new();
+    let missing = fixture.bin_dir.with_file_name("absent");
+
+    let error = refused_workspace_stage(&fixture, &missing);
+
+    assert!(error.contains("bin directory does not exist"), "{error}");
+    assert!(!missing.exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn workspace_stage_refuses_untrusted_ancestor_before_writing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let root = fixture.bin_dir.parent().unwrap();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o777)).unwrap();
+
+    let error = refused_workspace_stage(&fixture, &fixture.bin_dir);
+
+    assert!(error.contains("writable only by its owner"), "{error}");
+    assert_eq!(fs::read_dir(&fixture.bin_dir).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+fn refused_workspace_stage(fixture: &Fixture, bin_dir: &Path) -> String {
+    stage_with(
+        StageRequest {
+            member: "gcode",
+            source: &fixture.source,
+            bin_dir,
+            version: "9.8.7",
+            allow_unstamped_ghook: false,
+        },
+        |_| Ok(()),
+        must_not_probe,
+        |_| Ok(()),
+    )
+    .expect_err("an untrusted bin dir must refuse workspace staging")
 }
 
 #[test]

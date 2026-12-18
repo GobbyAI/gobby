@@ -209,7 +209,8 @@ pub(super) fn stage_with(
         .into_iter()
         .find(|member| *member == request.member)
         .ok_or_else(|| format!("unknown workspace binary set member: {}", request.member))?;
-    let mut staged = copy_candidate(member, request.source, request.bin_dir, request.version)?;
+    let bin_dir = trusted_bin_dir(request.bin_dir).map_err(|error| format!("{member}: {error}"))?;
+    let mut staged = copy_candidate(member, request.source, &bin_dir, request.version)?;
     sign(staged.path())?;
     if member == "ghook" {
         let (code, payload) = probe_stamp(staged.path())?;
@@ -231,11 +232,9 @@ fn copy_candidate(
     version: &str,
 ) -> Result<StagedCandidate, String> {
     let staged_io = |error| format!("{member} binary staging failed: {error}");
-    let bin_dir = std::path::absolute(bin_dir).map_err(staged_io)?;
-    fs::create_dir_all(&bin_dir).map_err(staged_io)?;
     let name = native_bin_name(member);
     let directory =
-        StagingDirectory::create(&bin_dir, &format!("{name}-staging")).map_err(staged_io)?;
+        StagingDirectory::create(bin_dir, &format!("{name}-staging")).map_err(staged_io)?;
     let path = directory.path().join(name);
     copy_executable(source, &path).map_err(staged_io)?;
     let artifact_sha256 = file_digest(&path).map_err(staged_io)?;
