@@ -1394,3 +1394,70 @@ fn isolated_bounded_merge_writes_nothing_once_its_write_waits_past_the_cutoff() 
         )
     );
 }
+
+// The tasks table is locked until a second after the cutoff, and the merge runs on a new
+// connection, so its first statement is parsed cold and the parse itself waits on the table.
+// The server must end that wait by the cutoff: from 250 ms after it, nothing may still wait on
+// the table's holder.
+#[test]
+fn isolated_bounded_merge_bounds_a_cold_prepare_by_its_cutoff() {
+    let Some(seen) = with_fixture(stored_claims(), async |fixture| {
+        let (subject, kept) = one_lendable(&fixture.url, "gobby-gdaemon-claim-parse").await;
+        let holder = fixture.holders.get().await.expect("fixture table holder");
+        holder
+            .batch_execute("BEGIN; LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("hold the tasks table");
+        let holder_pid = holder
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .expect("read the backend pid")
+            .get::<_, i32>(0);
+        let cutoff = Instant::now() + Duration::from_secs(2);
+        let until = tokio::time::Instant::from_std(cutoff);
+        let store = HubDriverStore::new(&subject);
+        let changes = note_change();
+        let claims = bounded(cutoff);
+        let mut merge = pin!(tokio::time::timeout_at(
+            until + Duration::from_millis(250),
+            store.merge(SESSION, &changes, &claims),
+        ));
+        let mut finished = None;
+        let parse_waited = alongside(&mut merge, &mut finished, async {
+            becomes_true(fixture, &blocked_by(holder_pid), WAIT).await
+        })
+        .await;
+        let merged = match finished {
+            Some(merged) => merged,
+            None => merge.as_mut().await,
+        };
+        tokio::time::sleep_until(until + Duration::from_millis(250)).await;
+        let release = until + Duration::from_secs(1);
+        let still_blocked = becomes_true(
+            fixture,
+            &blocked_by(holder_pid),
+            release.saturating_duration_since(tokio::time::Instant::now()),
+        )
+        .await;
+        tokio::time::sleep_until(release).await;
+        holder.batch_execute("ROLLBACK").await.expect("roll back");
+        drop(kept);
+        (
+            merged.ok(),
+            parse_waited,
+            still_blocked,
+            claim_view(&variables(&fixture.reads).await),
+        )
+    }) else {
+        return;
+    };
+    assert_eq!(
+        seen,
+        (
+            Some(Err(DriverError::DeadlineExceeded)),
+            true,
+            false,
+            claim_view(&stored_claims())
+        )
+    );
+}

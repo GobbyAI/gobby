@@ -65,12 +65,12 @@ impl<'p> HubDriverStore<'p> {
     ///
     /// With `claims.deadline` the merge is bounded by that cutoff. There is no load before the
     /// first attempt; a stored claim it misses is locked by the next attempt. No attempt starts
-    /// after the cutoff, and each runs in [`Pool::transaction_until`], so its checkout and the
-    /// fence's wait end by the cutoff too. After the checkout the attempt measures the time
-    /// left, refuses if none is left, and sets its lock and statement timeouts to it. Those
-    /// apply to each statement, so a run of waits can pass the cutoff; the cutoff is checked
-    /// again before the write, and nothing is written after it. A timeout is never retried. A
-    /// caller that drops the merge leaves no connection in the pool that has not settled.
+    /// after the cutoff, and each runs in [`Pool::transaction_until`]: its checkout, BEGIN and
+    /// the fence's wait end by the cutoff, each statement and lock refuses once the cutoff has
+    /// passed and otherwise waits on the server only for the time left, and COMMIT is sent only
+    /// before the cutoff. A COMMIT sent before the cutoff may complete after it. A timeout is
+    /// never retried. A caller that drops the merge leaves no connection in the pool that has
+    /// not settled.
     async fn merge_claims(
         &self,
         session_id: Uuid,
@@ -99,16 +99,12 @@ impl<'p> HubDriverStore<'p> {
         loop {
             if claims
                 .deadline
-                .is_some_and(|cutoff| time_left(cutoff).is_none())
+                .is_some_and(|cutoff| Instant::now() >= cutoff)
             {
                 return Err(DriverError::DeadlineExceeded);
             }
             let locked: Vec<&String> = task_ids.iter().collect();
             let body = async |txn: &Transaction<'_>| -> Result<_, MergeFailure> {
-                if let Some(cutoff) = claims.deadline {
-                    let bound = time_left(cutoff).ok_or(MergeFailure::Spent)?;
-                    txn.execute(SET_RELEASE_BOUNDS, &[&bound, &bound]).await?;
-                }
                 let rows = txn
                     .query(LOCK_CLAIMS, &[&locked, &session, &project])
                     .await?;
@@ -165,13 +161,6 @@ impl<'p> HubDriverStore<'p> {
                     {
                         return (Ok(None), false);
                     }
-                    // Every lock is held now; after the cutoff nothing is written.
-                    if claims
-                        .deadline
-                        .is_some_and(|cutoff| Instant::now() >= cutoff)
-                    {
-                        return (Err(MergeFailure::Spent), false);
-                    }
                     // :77-83: with no claim state, a predecessor's selection that is still
                     // owned replaces the stored one.
                     let inherited = claims.inherited_active_task_id.as_deref().filter(|id| {
@@ -212,7 +201,6 @@ impl<'p> HubDriverStore<'p> {
                 Ok(Some(current)) => task_ids.extend(current),
                 Ok(None) => return Ok(()),
                 Err(MergeFailure::Refused) => return Err(DriverError::SessionBindingRefused),
-                Err(MergeFailure::Spent) => return Err(DriverError::DeadlineExceeded),
                 Err(MergeFailure::Store(error)) if !deadlocked && lost_deadlock(&error) => {
                     deadlocked = true;
                 }
@@ -330,16 +318,7 @@ pub(super) fn statement_error(sqlstate: Option<&str>) -> DriverError {
 enum MergeFailure {
     /// The stored session row is not the admitted binding's.
     Refused,
-    /// The merge's cutoff passed before the write.
-    Spent,
     Store(SessionVariableError),
-}
-
-/// The time left until `cutoff` as a server timeout: at least 1 ms, since 0 turns the timeout
-/// off. None when the cutoff has passed.
-fn time_left(cutoff: Instant) -> Option<String> {
-    let left = cutoff.saturating_duration_since(Instant::now());
-    (!left.is_zero()).then(|| format!("{}ms", left.as_millis().max(1)))
 }
 
 impl From<SessionVariableError> for MergeFailure {
@@ -378,7 +357,7 @@ fn cache_matches(variables: &Map<String, Value>, owned: &Map<String, Value>) -> 
 }
 
 /// Only a bounded merge sets a lock timeout or a deadline, so a lock timeout (55P03) or a
-/// deadline spent before the body is that merge's cutoff.
+/// spent deadline, at any wait, statement or the COMMIT, is that merge's cutoff.
 fn merge_error(error: SessionVariableError) -> DriverError {
     match error {
         SessionVariableError::Transaction(TransactionError::Server(error)) => {
