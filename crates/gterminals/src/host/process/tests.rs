@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use gobby_test_support::signed_bash::{launch_dir, link_signed_bash};
 use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -23,38 +24,84 @@ fn process_region_path_info_matches_the_darwin_sdk_layout() {
     assert_eq!(offset_of!(ProcessRegionWithPath, vnode), 96);
 }
 
-/// Copies the shell to `<dir>/gterm`, signed like the host_lifecycle fixture.
-async fn named_gterm(dir: &Path) -> PathBuf {
+#[cfg(target_os = "macos")]
+#[test]
+fn executable_regions_name_the_text_vnode_only_when_unambiguous() {
+    use super::sole_named_identity;
+
+    let text = b"/images/gterm-pin".to_vec();
+    let one_vnode = vec![
+        (b"/usr/lib/dyld".to_vec(), (1, 7)),
+        (text.clone(), (1, 42)),
+        (text.clone(), (1, 42)),
+    ];
+    assert_eq!(sole_named_identity(&one_vnode, &text), Some((1, 42)));
+    let two_vnodes = vec![(text.clone(), (1, 42)), (text.clone(), (1, 43))];
+    assert_eq!(
+        sole_named_identity(&two_vnodes, &text),
+        None,
+        "two vnodes under the text name are ambiguous"
+    );
+    assert_eq!(sole_named_identity(&one_vnode, b"/images/other"), None);
+}
+
+/// Replays scripted kernel answers through `agreed_text_identity`, counting text-path reads.
+#[cfg(target_os = "macos")]
+fn agree_on(
+    reported: &[&[u8]],
+    regions: &[Option<(u32, u64)>],
+) -> (std::io::Result<Option<(u32, u64)>>, usize) {
+    use super::agreed_text_identity;
+
+    let mut reported = reported.iter();
+    let mut regions = regions.iter();
+    let mut reads = 0;
+    let identity = agreed_text_identity(
+        || {
+            reads += 1;
+            Ok(Some(reported.next().expect("scripted text path").to_vec()))
+        },
+        |_| Ok(*regions.next().expect("scripted region scan")),
+    );
+    (identity, reads)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn text_identity_rereads_until_the_queries_agree() {
+    let (alias, pin): (&[u8], &[u8]) = (b"/dir/gterm", b"/images/gterm-pin");
+    // Round 1: the region carries the other alias; round 2 agrees.
+    let (identity, reads) = agree_on(&[alias, alias, pin, pin], &[None, Some((1, 42))]);
+    assert_eq!(identity.unwrap(), Some((1, 42)));
+    assert_eq!(reads, 4);
+    // A name that changes across the scan is not adopted, even with a region match.
+    let (identity, _) = agree_on(&[alias, pin, pin, pin], &[Some((1, 9)), Some((1, 42))]);
+    assert_eq!(identity.unwrap(), Some((1, 42)));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn text_identity_adopts_nothing_after_three_disagreeing_rounds() {
+    let alias: &[u8] = b"/dir/gterm";
+    let (identity, reads) = agree_on(&[alias; 6], &[None, None, None]);
+    assert_eq!(identity.unwrap(), None);
+    assert_eq!(reads, 6, "three rounds of two reads, then refusal");
+}
+
+/// Places a launchable shell with its own inode at `<dir>/gterm`.
+fn named_gterm(dir: &Path) -> PathBuf {
     let binary = dir.join("gterm");
     // macOS /bin/sh launches another executable, changing the process name.
-    std::fs::copy("/bin/bash", &binary).unwrap();
-    #[cfg(target_os = "macos")]
-    {
-        let mut child = Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&binary)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn gterm fixture signing");
-        let status = wait_for_fixture_exit(&mut child, FIXTURE_EXIT_TIMEOUT)
-            .await
-            .expect("wait for gterm fixture signing");
-        assert!(
-            status.success(),
-            "gterm fixture executable must be signed before launch"
-        );
-    }
+    link_signed_bash(&binary).expect("place gterm fixture");
     binary
 }
 
 #[tokio::test]
 async fn live_gterm_is_the_host() {
-    let dir = TempDir::new().unwrap();
+    let dir = launch_dir().unwrap();
     // A copied multicall coreutils binary can dispatch by its new name.
     // A shell builtin blocks without spawning another process.
-    let mut child = Command::new(named_gterm(dir.path()).await)
+    let mut child = Command::new(named_gterm(dir.path()))
         .args(["-c", "read -r line"])
         .stdin(Stdio::piped())
         .kill_on_drop(true)
@@ -69,12 +116,12 @@ async fn live_gterm_is_the_host() {
 
 #[tokio::test]
 async fn live_pinned_gterm_requires_matching_directory_name_and_digest() {
-    let socket_dir = TempDir::new().unwrap();
+    let socket_dir = launch_dir().unwrap();
     let images = socket_dir.path().join("gterm-images");
     std::fs::create_dir(&images).unwrap();
-    let source = named_gterm(socket_dir.path()).await;
+    let source = named_gterm(socket_dir.path());
     let digest = digest_hex(&Sha256::digest(std::fs::read(&source).unwrap()));
-    let foreign_dir = TempDir::new().unwrap();
+    let foreign_dir = launch_dir().unwrap();
     let foreign_images = foreign_dir.path().join("gterm-images");
     std::fs::create_dir(&foreign_images).unwrap();
 
@@ -87,8 +134,8 @@ async fn live_pinned_gterm_requires_matching_directory_name_and_digest() {
         (images.join(format!("gterm-{}", "0".repeat(64))), false),
         (foreign_images.join(format!("gterm-{digest}")), false),
     ] {
-        // Give each exact launch path its own executable inode.
-        std::fs::copy(&source, &binary).unwrap();
+        // Give each exact launch path its own executable inode, with the source's bytes.
+        link_signed_bash(&binary).expect("place pinned gterm fixture");
         let mut child = Command::new(&binary)
             .args(["-c", "read -r line"])
             .stdin(Stdio::piped())
@@ -161,10 +208,10 @@ async fn live_pinned_gterm_accepts_installed_hard_link_alias() {
 async fn procfs_pin_refuses_replacement_after_executable_path_lookup() {
     use super::{digest_matches, verify_procfs_pin};
 
-    let socket_dir = TempDir::new().unwrap();
+    let socket_dir = launch_dir().unwrap();
     let images = socket_dir.path().join("gterm-images");
     std::fs::create_dir(&images).unwrap();
-    let source = named_gterm(socket_dir.path()).await;
+    let source = named_gterm(socket_dir.path());
     let digest = digest_hex(&Sha256::digest(std::fs::read(&source).unwrap()));
     let pin = images.join(format!("gterm-{digest}"));
     std::fs::hard_link(&source, &pin).unwrap();
@@ -199,16 +246,17 @@ async fn procfs_pin_refuses_replacement_after_executable_path_lookup() {
 }
 
 async fn observe_changed_pin(change: impl FnOnce(&Path, &Path)) -> Result<bool, HostFailure> {
-    let socket_dir = TempDir::new().unwrap();
+    let socket_dir = launch_dir().unwrap();
     let images = socket_dir.path().join("gterm-images");
     std::fs::create_dir(&images).unwrap();
-    let source = named_gterm(socket_dir.path()).await;
+    let source = named_gterm(socket_dir.path());
     let digest = digest_hex(&Sha256::digest(std::fs::read(&source).unwrap()));
     let pin = images.join(format!("gterm-{digest}"));
     std::fs::hard_link(&source, &pin).unwrap();
     let mut child = Command::new(&pin)
         .args(["-c", "read -r line"])
         .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -216,19 +264,63 @@ async fn observe_changed_pin(change: impl FnOnce(&Path, &Path)) -> Result<bool, 
     let before = process_is_host(pid, socket_dir.path()).await;
     change(&pin, &source);
     let after = process_is_host(pid, socket_dir.path()).await;
-    let still_running = child.try_wait().unwrap().is_none();
-    kill_and_reap_fixture(&mut child)
-        .await
-        .expect("reap changed-pin fixture");
-    assert!(before.unwrap(), "the original executable pin is valid");
-    assert!(still_running, "the pin change keeps the fixture alive");
+    let exited = child.try_wait().unwrap();
+    if exited.is_none() {
+        kill_and_reap_fixture(&mut child)
+            .await
+            .expect("reap changed-pin fixture");
+    }
+    // A late Gatekeeper scan of the launched path must find a file there.
+    if !pin.exists() {
+        link_signed_bash(&pin).expect("restore launched pin path");
+    }
+    let report = format!(
+        "exit={exited:?} signal={:?} before={before:?} after={after:?} stderr={:?}",
+        exited.and_then(|status| std::os::unix::process::ExitStatusExt::signal(&status)),
+        fixture_stderr(&mut child).await,
+    );
+    assert!(
+        before.as_ref().is_ok_and(|verified| *verified),
+        "the original executable pin is valid: {report}"
+    );
+    assert!(
+        exited.is_none(),
+        "the pin change keeps the fixture alive: {report}"
+    );
     after
 }
 
 #[tokio::test]
+async fn live_pinned_gterm_survives_promotion_of_its_installed_alias() {
+    let observed = observe_changed_pin(|_pin, source| {
+        // Promotion renames a new inode over the installed name; then the name goes away.
+        let staged = source.with_file_name(".gterm.new");
+        std::fs::copy("/bin/bash", &staged).unwrap();
+        std::fs::rename(&staged, source).unwrap();
+        std::fs::remove_file(source).unwrap();
+    })
+    .await;
+    assert!(
+        observed.as_ref().is_ok_and(|verified| *verified),
+        "the live pin inode stays the host after its installed alias is replaced: {observed:?}"
+    );
+}
+
+/// Reads whatever the fixture wrote to its piped stderr before it exited or was reaped.
+async fn fixture_stderr(child: &mut tokio::process::Child) -> String {
+    use tokio::io::AsyncReadExt;
+
+    let mut text = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = timeout(FIXTURE_EXIT_TIMEOUT, stderr.read_to_string(&mut text)).await;
+    }
+    text
+}
+
+#[tokio::test]
 async fn gterm_stays_the_host_after_its_binary_is_replaced_and_unlinked() {
-    let dir = TempDir::new().unwrap();
-    let binary = named_gterm(dir.path()).await;
+    let dir = launch_dir().unwrap();
+    let binary = named_gterm(dir.path());
     let mut child = Command::new(&binary)
         .args(["-c", "read -r line"])
         .stdin(Stdio::piped())
@@ -244,6 +336,8 @@ async fn gterm_stays_the_host_after_its_binary_is_replaced_and_unlinked() {
     kill_and_reap_fixture(&mut child)
         .await
         .expect("reap unlinked gterm fixture");
+    // A late Gatekeeper scan of the launched path must find a file there.
+    link_signed_bash(&binary).expect("restore launched gterm path");
     assert!(
         observed.unwrap(),
         "a live gterm whose executable was replaced is still the host"
@@ -252,8 +346,8 @@ async fn gterm_stays_the_host_after_its_binary_is_replaced_and_unlinked() {
 
 #[tokio::test]
 async fn reaped_gterm_is_not_the_host() {
-    let dir = TempDir::new().unwrap();
-    let mut child = Command::new(named_gterm(dir.path()).await)
+    let dir = launch_dir().unwrap();
+    let mut child = Command::new(named_gterm(dir.path()))
         .args(["-c", "exit 0"])
         .kill_on_drop(true)
         .spawn()
@@ -270,8 +364,8 @@ async fn reaped_gterm_is_not_the_host() {
 
 #[tokio::test]
 async fn zombie_gterm_is_not_the_host() {
-    let dir = TempDir::new().unwrap();
-    let mut child = Command::new(named_gterm(dir.path()).await)
+    let dir = launch_dir().unwrap();
+    let mut child = Command::new(named_gterm(dir.path()))
         .args(["-c", "exit 0"])
         .kill_on_drop(true)
         .spawn()

@@ -1,4 +1,5 @@
-//! Dry condition checks for the HTTP rule registry. Runtime data and effects are never read.
+//! Dry checks for the HTTP rule registry, over the shared rule validator. Runtime data and
+//! effects are never read.
 
 use std::cell::RefCell;
 
@@ -10,72 +11,18 @@ use gobby_templates::sync::rules::{
 use serde_json::{Value, json};
 
 use super::views;
-use crate::condition::helpers::is_helper;
 use crate::condition::regex_specs::string_regex_specs;
-use crate::condition::{
-    Args, Cause, Condition, ConditionError, HelperError, HelperFuture, Scope, Vocabulary,
-};
+use crate::condition::{Condition, ConditionError, Vocabulary};
 use crate::definitions::{RuleDefinitionBody, variable_write_targets};
 use crate::normalize::python_source::parse_expression;
+use crate::rule_validation::{IssueLevel, Templating, ValidationContext, validate};
 
+/// The validator's report in the registry's shapes: errors as `field: message`, warnings as
+/// `{field, code, message}`, as Python's routes give them.
 #[derive(Default)]
 pub(super) struct DryRun {
     pub warnings: Vec<Value>,
     pub errors: Vec<String>,
-}
-
-#[derive(Default)]
-struct DryScope {
-    missing: RefCell<Option<String>>,
-}
-
-impl Scope for DryScope {
-    fn variable(&self, name: &str) -> Option<crate::condition::value::Value> {
-        if !is_helper(name) {
-            *self.missing.borrow_mut() = Some(format!("Runtime variable '{name}' is unavailable"));
-        }
-        None
-    }
-
-    fn has_function(&self, name: &str) -> bool {
-        is_helper(name)
-    }
-
-    fn call<'a>(&'a mut self, name: &'a str, _args: Args) -> HelperFuture<'a> {
-        *self.missing.get_mut() = Some(format!("Helper '{name}' requires runtime context"));
-        Box::pin(async { Err(HelperError::UnavailableReader) })
-    }
-}
-
-impl DryRun {
-    async fn condition(&mut self, field: &str, expression: Option<&str>) {
-        let Some(expression) = expression else { return };
-        let prepared =
-            match Condition::prepare_with_parser(expression, &is_helper, &parse_expression) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    self.errors
-                        .push(format!("{field}: Invalid expression: {}", reason(error)));
-                    return;
-                }
-            };
-        let mut scope = DryScope::default();
-        match prepared.evaluate(&mut scope).await {
-            Ok(_) => {}
-            Err(ConditionError::Deterministic(error))
-                if matches!(error.cause, Cause::Binding | Cause::UnavailableReader) =>
-            {
-                self.warnings.push(json!({
-                    "field": field,
-                    "code": "unresolved",
-                    "message": format!("Invalid expression: {}", scope.missing.into_inner().unwrap_or_else(|| error.reason.to_string())),
-                }));
-            }
-            Err(error) => self
-                .errors
-                .push(format!("{field}: Invalid expression: {}", reason(error))),
-        }
-    }
 }
 
 fn reason(error: ConditionError) -> &'static str {
@@ -125,38 +72,42 @@ pub(super) fn check_attestation_applicability(
         })
 }
 
-pub(super) async fn dry_run(name: &str, definition: &RuleDefinitionBody) -> DryRun {
+pub(super) async fn dry_run(name: &str, definition: &Value) -> DryRun {
+    dry_run_in(name, definition, Templating::Render).await
+}
+
+async fn dry_run_in(name: &str, definition: &Value, templating: Templating) -> DryRun {
     let mut report = DryRun::default();
-    let label_length = name.chars().count() + "rule:".len();
-    if label_length > 200 {
-        report.errors.push(format!(
-            "name: rule '{name}' makes a {label_length}-character context label; the limit is 200"
-        ));
-        return report;
-    }
-    report.condition("when", definition.when.as_deref()).await;
-    for (index, effect) in definition.effects.iter().enumerate() {
-        report
-            .condition(&format!("effects.{index}.when"), effect.when.as_deref())
-            .await;
-        report
-            .condition(
-                &format!("effects.{index}.recovery_when"),
-                effect.recovery_when.as_deref(),
-            )
-            .await;
+    let context = ValidationContext::default();
+    for issue in validate(definition, name, &context, templating)
+        .await
+        .issues
+    {
+        match issue.level {
+            IssueLevel::Error => report
+                .errors
+                .push(format!("{}: {}", issue.field, issue.message)),
+            IssueLevel::Warning => report.warnings.push(json!({
+                "field": issue.field,
+                "code": issue.code.as_str(),
+                "message": issue.message,
+            })),
+        }
     }
     report
 }
 
+/// Warnings for a stored definition: a read or a disable-only edit, which renders no template.
 pub(super) async fn stored_warnings(
     name: &str,
     body: &serde_json::Map<String, Value>,
 ) -> Vec<Value> {
-    match RuleDefinitionBody::parse(&Value::Object(body.clone())) {
-        Ok(definition) => dry_run(name, &definition).await.warnings,
-        Err(_) => Vec::new(),
-    }
+    cheap_warnings(name, &Value::Object(body.clone())).await
+}
+
+/// Warnings without template rendering (see [`Templating::Skip`]).
+pub(super) async fn cheap_warnings(name: &str, body: &Value) -> Vec<Value> {
+    dry_run_in(name, body, Templating::Skip).await.warnings
 }
 
 pub(super) fn reserved_writer(body: &serde_json::Map<String, Value>) -> Option<String> {

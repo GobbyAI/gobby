@@ -21,7 +21,60 @@ use serde_json::{Map, Value};
 
 use crate::matching::patterns;
 
+use ast::Evaluate;
 pub use filters::{InvisibleCounts, UntrustedKeyError, clean_untrusted_value};
+
+/// The most bytes a definition request body may carry. A bounded validation render may not
+/// write more than this either: a template that expands past what any definition could send
+/// is refused deterministically. Python has no such bound (named difference).
+pub const DEFINITION_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// The work budget of one bounded validation render, in minijinja fuel (about one unit per
+/// instruction or per 64 bytes of data). Python's dry run renders without a bound; a stored
+/// or authored template must not be able to tie up the daemon, so the native dry run refuses
+/// a template that runs out (named difference).
+///
+/// The budget covers one whole validation: its renders split it evenly
+/// ([`Templates::share_validation_budget`]), and they share one [`DEFINITION_BODY_LIMIT`] of
+/// output. Fuel charges every instruction, the data templates create (literals, operators,
+/// built-in filters and the output, about one unit per 64 bytes, paid before a sized value such
+/// as `"x" * n` is built), and the items built-in filters iterate or sort, so it bounds both time
+/// and intermediate allocation: about 100,000 instructions or 6 MB in all. Gobby's native
+/// filters pay the same fuel before they allocate or iterate (`tojson`'s conversion, text and
+/// escaping; the regex filters' subject, matcher calls, capture slots and output), the regex
+/// filters match through the shared bounded matcher, and the dry run's helpers return without
+/// running. A failed render's undefined message evaluates only name-and-lookup bases, so no
+/// evaluation runs outside this budget.
+///
+/// Measured 2026-12-17 over the 312 bundled rules with an empty context: every dry render fits
+/// in 30 fuel (one needs more than 10), and no rule carries more than two templated fields, so
+/// each field's share is at least 1,600 times what it uses.
+pub const VALIDATION_RENDER_FUEL: u64 = 100_000;
+
+const WORK_LIMIT_MESSAGE: &str = "template work limit exceeded";
+const OUTPUT_LIMIT_MESSAGE: &str = "template output limit exceeded";
+
+/// Render output that refuses a write past `limit` bytes.
+struct CappedOutput {
+    bytes: Vec<u8>,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl std::io::Write for CappedOutput {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len().saturating_add(chunk.len()) > self.limit {
+            self.overflowed = true;
+            return Err(std::io::Error::other(OUTPUT_LIMIT_MESSAGE));
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Which of Python's three environments a template renders in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,16 +212,29 @@ pub enum HelperError {
     ToolInputUnavailable(String),
     /// Any other failure; rule mode falls back to the template text.
     Failed(String),
+    /// A dry run cannot call this helper; a strict render reports it as undefined, as Python's
+    /// validator treats a helper that needs runtime context.
+    Unavailable(String),
 }
 
 /// An allowlisted callable exposed to a rule-mode render.
 pub type TemplateHelper = Arc<dyn Fn(&[Value]) -> Result<Value, HelperError> + Send + Sync>;
+
+/// A helper a bounded render answers without running: it sees only the call's shape (how many
+/// positional arguments, and the keyword names in order), never an argument value, and always
+/// fails. Jinja passes an undefined argument through to the call, so the shape is judged first.
+pub type DryHelper = Arc<dyn Fn(usize, &[&str]) -> HelperError + Send + Sync>;
 
 /// The three immutable template environments.
 pub struct Templates {
     rule: Environment<'static>,
     prompt: Environment<'static>,
     strict_workflow: Environment<'static>,
+    /// The strict workflow environment with a share of [`VALIDATION_RENDER_FUEL`], for bounded
+    /// renders.
+    bounded: Environment<'static>,
+    /// Output bytes the bounded renders of this validation may still write.
+    output_left: usize,
 }
 
 impl Default for Templates {
@@ -179,10 +245,73 @@ impl Default for Templates {
 
 impl Templates {
     pub fn new() -> Self {
+        let mut bounded = sandbox::environment(TemplateMode::StrictWorkflow);
+        bounded.set_fuel(Some(VALIDATION_RENDER_FUEL));
         Self {
             rule: sandbox::environment(TemplateMode::Rule),
             prompt: sandbox::environment(TemplateMode::Prompt),
             strict_workflow: sandbox::environment(TemplateMode::StrictWorkflow),
+            bounded,
+            output_left: DEFINITION_BODY_LIMIT,
+        }
+    }
+
+    /// Share [`VALIDATION_RENDER_FUEL`] across the `renders` bounded renders of one validation,
+    /// so their total work stays within it however many fields a definition carries.
+    pub fn share_validation_budget(&mut self, renders: usize) {
+        let renders = u64::try_from(renders.max(1)).unwrap_or(u64::MAX);
+        self.bounded
+            .set_fuel(Some(VALIDATION_RENDER_FUEL / renders));
+        self.output_left = DEFINITION_BODY_LIMIT;
+    }
+
+    /// Render in strict workflow mode within this render's share of the fuel and the output
+    /// bytes every bounded render shares ([`DEFINITION_BODY_LIMIT`] in all); running out of
+    /// either is a template refusal.
+    pub fn render_bounded(
+        &mut self,
+        source: &str,
+        context: &Map<String, Value>,
+        helpers: &[(&str, DryHelper)],
+    ) -> Result<String, RenderError> {
+        let mut output = CappedOutput {
+            bytes: Vec::new(),
+            limit: self.output_left,
+            overflowed: false,
+        };
+        let result = self.render_bounded_into(source, context, helpers, &mut output);
+        self.output_left = self.output_left.saturating_sub(output.bytes.len());
+        result.map(|()| output.bytes).and_then(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|_| RenderError::Template("template output is not UTF-8".to_owned()))
+        })
+    }
+
+    fn render_bounded_into(
+        &self,
+        source: &str,
+        context: &Map<String, Value>,
+        helpers: &[(&str, DryHelper)],
+        output: &mut CappedOutput,
+    ) -> Result<(), RenderError> {
+        let env = &self.bounded;
+        let rendered = env.template_from_str(source).and_then(|template| {
+            ast::check_source_literals(source).map_err(|error| {
+                minijinja::Error::new(ErrorKind::SyntaxError, error.to_string())
+            })?;
+            template
+                .render_captured_to(sandbox::dry_context(context, helpers), &mut *output)
+                .map(drop)
+        });
+        match rendered {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::OutOfFuel => {
+                Err(RenderError::Template(WORK_LIMIT_MESSAGE.to_owned()))
+            }
+            Err(_) if output.overflowed => {
+                Err(RenderError::Template(OUTPUT_LIMIT_MESSAGE.to_owned()))
+            }
+            Err(error) => Err(self.classify(env, source, context, error, Evaluate::PathsOnly)),
         }
     }
 
@@ -212,7 +341,13 @@ impl Templates {
                     }
                     cause = current.source();
                 }
-                ValidationRenderError::Render(self.classify(&self.rule, source, context, error))
+                ValidationRenderError::Render(self.classify(
+                    &self.rule,
+                    source,
+                    context,
+                    error,
+                    Evaluate::Any,
+                ))
             })
     }
 
@@ -230,7 +365,7 @@ impl Templates {
             TemplateMode::Prompt | TemplateMode::StrictWorkflow => {
                 let env = self.environment(mode);
                 self.render_raw(env, source, || sandbox::context(context, helpers))
-                    .map_err(|error| self.classify(env, source, context, error))
+                    .map_err(|error| self.classify(env, source, context, error, Evaluate::Any))
             }
         }
     }
@@ -263,7 +398,7 @@ impl Templates {
             Some(sandbox::Marker::ToolInputUnavailable(detail)) => Ok(format!(
                 "{detail}: resend the call with its complete arguments as a JSON object."
             )),
-            None => {
+            Some(sandbox::Marker::HelperUnavailable(_)) | None => {
                 tracing::warn!(
                     target: "gobby.workflows.templates",
                     kind = ?error.kind(),
@@ -294,12 +429,16 @@ impl Templates {
         source: &str,
         context: &Map<String, Value>,
         error: minijinja::Error,
+        evaluate_bases: Evaluate,
     ) -> RenderError {
         match sandbox::marker(&error) {
             Some(sandbox::Marker::Security(detail)) => return RenderError::Security(detail),
             Some(sandbox::Marker::Deadline) => return RenderError::DeadlineExceeded,
             Some(sandbox::Marker::ToolInputUnavailable(detail)) => {
                 return RenderError::Template(detail);
+            }
+            Some(sandbox::Marker::HelperUnavailable(detail)) => {
+                return RenderError::Undefined(detail);
             }
             None => {}
         }
@@ -311,7 +450,7 @@ impl Templates {
             };
             if let Some(detail) = error
                 .range()
-                .and_then(|range| ast::undefined_message(source, range, evaluate))
+                .and_then(|range| ast::undefined_message(source, range, evaluate_bases, evaluate))
             {
                 return RenderError::Undefined(detail);
             }
@@ -347,6 +486,25 @@ impl Templates {
     /// Literal patterns of `regex_search` and `regex_replace`, in source order.
     pub fn literal_patterns(source: &str) -> Result<Vec<LiteralPattern>, CompileError> {
         ast::literal_patterns(source)
+    }
+
+    /// The bare names `source` calls that `mode` neither defines as a global nor `source`
+    /// defines as a macro, in source order: the calls Python's validator checks against the
+    /// rule's helper vocabulary.
+    pub fn free_calls(
+        &self,
+        mode: TemplateMode,
+        source: &str,
+    ) -> Result<Vec<String>, CompileError> {
+        let env = self.environment(mode);
+        let calls = ast::call_names(source)?;
+        Ok(calls
+            .calls
+            .into_iter()
+            .filter(|name| {
+                !calls.macros.contains(name) && !env.globals().any(|(global, _)| global == name)
+            })
+            .collect())
     }
 }
 

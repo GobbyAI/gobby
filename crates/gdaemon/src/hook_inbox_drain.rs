@@ -515,71 +515,91 @@ impl Core {
         hub: &Hub,
         envelope: &Map<String, Value>,
     ) -> Option<ReplayBinding> {
-        let unbound = ReplayBinding {
-            hub_machine: hub.id,
-            session: None,
-        };
-        let checked = async {
-            if let Some(session) =
-                named_session(envelope).and_then(|named| Uuid::try_parse(named).ok())
-            {
-                return Ok::<_, anyhow::Error>(match self.owner_of(session).await? {
-                    Some(owner) => Self::bind(hub, session, owner),
-                    None => Some(unbound),
-                });
+        match replay_target(&self.pool, hub.id, envelope).await {
+            Ok(Some(target)) => Self::bind(hub, target),
+            Ok(None) => Some(ReplayBinding {
+                hub_machine: hub.id,
+                session: None,
+            }),
+            Err(error) => {
+                tracing::warn!(target: "gobby.hooks", "cannot recheck hook session: {error:#}");
+                None
             }
-            let (Some(external_id), Some(source)) = (
-                provider_session_id(envelope.get("input_data")),
-                text(envelope.get("source")),
-            ) else {
-                return Ok(Some(unbound));
-            };
-            let status: StatusSink = Arc::new(|_| {});
-            let rows = HookRows::new(&self.pool, &status, None, hub.id);
-            let Some(session) = rows
-                .find_by_external_id_any_project(external_id, source, Some(TERMINAL_SESSION_TYPE))
-                .await?
-            else {
-                return Ok(Some(unbound));
-            };
-            Ok(match self.owner_of(session.id).await? {
-                Some(owner) => Self::bind(hub, session.id, owner),
-                None => Some(unbound),
-            })
-        };
-        checked.await.unwrap_or_else(|error| {
-            tracing::warn!(target: "gobby.hooks", "cannot recheck hook session: {error:#}");
-            None
-        })
+        }
     }
 
     /// A binding for a session row on the hub; another machine's row has none.
-    fn bind(hub: &Hub, id: Uuid, (machine, project_id): (Uuid, Uuid)) -> Option<ReplayBinding> {
-        (machine == hub.id).then_some(ReplayBinding {
+    fn bind(hub: &Hub, target: ReplayTarget) -> Option<ReplayBinding> {
+        (target.machine_id == hub.id).then_some(ReplayBinding {
             hub_machine: hub.id,
-            session: Some(CheckedSession { id, project_id }),
+            session: Some(CheckedSession {
+                id: target.id,
+                project_id: target.project_id,
+            }),
         })
     }
+}
 
-    /// The session row's machine and project, read under a row lock.
-    async fn owner_of(&self, session: Uuid) -> Result<Option<(Uuid, Uuid)>> {
-        Ok(self
-            .pool
-            .transaction::<_, TransactionError, _>(None, async |tx| {
-                match tx
-                    .query_opt(
-                        "SELECT machine_id, project_id FROM sessions WHERE id = $1 FOR SHARE",
-                        &[&session],
-                    )
-                    .await?
-                {
-                    Some(row) => Ok(Some((row.try_get(0)?, row.try_get(1)?))),
-                    None => Ok(None),
-                }
-            })
-            .await?)
+/// The session row an envelope's replay targets, as its row stood at the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReplayTarget {
+    pub(crate) id: Uuid,
+    pub(crate) machine_id: Uuid,
+    pub(crate) project_id: Uuid,
+}
+
+/// The replay fence's session for `envelope` and its row's machine and project, read by id
+/// under a row lock: the named session, else the provider id's terminal session. `None` when
+/// no row answers; a named session with no row never falls back to its provider id, which
+/// could find a different row.
+pub(crate) async fn replay_target(
+    pool: &Arc<Pool>,
+    hub: Uuid,
+    envelope: &Map<String, Value>,
+) -> Result<Option<ReplayTarget>> {
+    if let Some(session) = named_session(envelope).and_then(|named| Uuid::try_parse(named).ok()) {
+        return owner_of(pool, session).await;
     }
+    let (Some(external_id), Some(source)) = (
+        provider_session_id(envelope.get("input_data")),
+        text(envelope.get("source")),
+    ) else {
+        return Ok(None);
+    };
+    let status: StatusSink = Arc::new(|_| {});
+    let rows = HookRows::new(pool, &status, None, hub);
+    let Some(session) = rows
+        .find_by_external_id_any_project(external_id, source, Some(TERMINAL_SESSION_TYPE))
+        .await?
+    else {
+        return Ok(None);
+    };
+    owner_of(pool, session.id).await
+}
 
+/// The session row's machine and project, read under a row lock.
+async fn owner_of(pool: &Pool, session: Uuid) -> Result<Option<ReplayTarget>> {
+    Ok(pool
+        .transaction::<_, TransactionError, _>(None, async |tx| {
+            match tx
+                .query_opt(
+                    "SELECT machine_id, project_id FROM sessions WHERE id = $1 FOR SHARE",
+                    &[&session],
+                )
+                .await?
+            {
+                Some(row) => Ok(Some(ReplayTarget {
+                    id: session,
+                    machine_id: row.try_get(0)?,
+                    project_id: row.try_get(1)?,
+                })),
+                None => Ok(None),
+            }
+        })
+        .await?)
+}
+
+impl Core {
     /// Ruling 682211bb. A receipt id that is not a UUID, or a generation past `i32`, is
     /// not definitively settled: the file stays, with no acknowledgment.
     async fn settle_receipt(
