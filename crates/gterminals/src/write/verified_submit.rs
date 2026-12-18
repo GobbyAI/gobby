@@ -126,18 +126,26 @@ impl VerifiedSubmitLease<'_> {
         terminal: &Terminal,
         step: Step,
         write: VerifiedWrite,
-        guard: Option<&dyn VerifiedWriteGuard>,
+        guard: Option<(&dyn VerifiedWriteGuard, &Terminal)>,
     ) -> Option<Result<Delivery, WriteFailure>> {
+        if let Some(hold) = self.action_hold {
+            hold.validate_write(terminal).await.ok()?;
+        }
+        if let Some((guard, observed_terminal)) = guard
+            && !guard.allows(observed_terminal, write).await
+        {
+            return None;
+        }
         let Some(hold) = self.action_hold else {
-            if let Some(guard) = guard
+            if let Some((guard, _)) = guard
                 && !matches!(write, VerifiedWrite::Paste)
             {
                 guard.before_dispatch(write);
             }
             return Some(runtime.write(terminal, &step).await);
         };
-        let admitted = hold.begin_verified(terminal).await.ok()?;
-        if let Some(guard) = guard {
+        let admitted = hold.begin_verified().ok()?;
+        if let Some((guard, _)) = guard {
             guard.before_dispatch(write);
         }
         let runtime = Arc::clone(runtime);
@@ -220,14 +228,14 @@ impl VerifiedSubmitLease<'_> {
             coordinator
                 .persist(id, key, Origin::Daemon, Some(&digest))
                 .await?;
-            if let Some(guard) = guard
-                && !guard.allows(&terminal, VerifiedWrite::Paste).await
-            {
-                coordinator.clear(id, key).await?;
-                return Ok(VerifiedSubmitOutcome::ComposerUnknown);
-            }
             match self
-                .dispatch(runtime, &terminal, text, VerifiedWrite::Paste, guard)
+                .dispatch(
+                    runtime,
+                    &terminal,
+                    text,
+                    VerifiedWrite::Paste,
+                    guard.map(|guard| (guard, &terminal)),
+                )
                 .await
             {
                 None => {
@@ -261,19 +269,20 @@ impl VerifiedSubmitLease<'_> {
         {
             return Ok(VerifiedSubmitOutcome::Unverified);
         }
-        if let Some(guard) = guard
-            && !guard.allows(&current, VerifiedWrite::Enter).await
-        {
-            return Ok(VerifiedSubmitOutcome::Unverified);
-        }
         let enter = Step {
             kind: Kind::Key,
             payload: "enter".into(),
             submit: false,
         };
         if !matches!(
-            self.dispatch(runtime, &terminal, enter, VerifiedWrite::Enter, guard)
-                .await,
+            self.dispatch(
+                runtime,
+                &terminal,
+                enter,
+                VerifiedWrite::Enter,
+                guard.map(|guard| (guard, &current)),
+            )
+            .await,
             Some(Ok(Delivery::Delivered))
         ) {
             return Ok(VerifiedSubmitOutcome::Unverified);
@@ -412,18 +421,15 @@ impl VerifiedSubmitLease<'_> {
                 .persist(id, &action, Origin::Daemon, Some(&key_digest))
                 .await?;
         }
-        let delivery = if guard.allows(&terminal, write).await {
-            let step = Step {
-                kind,
-                payload,
-                submit: false,
-            };
-            self.dispatch(runtime, &terminal, step, write, Some(guard))
-                .await
-        } else {
-            None
+        let step = Step {
+            kind,
+            payload,
+            submit: false,
         };
-        match delivery {
+        match self
+            .dispatch(runtime, &terminal, step, write, Some((guard, &terminal)))
+            .await
+        {
             None => {
                 if !resuming {
                     coordinator.clear(id, &action).await?;

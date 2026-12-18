@@ -50,10 +50,7 @@ impl ActionHold {
         self.route.with_bound_gate(held, ActionGate::validate)
     }
 
-    pub(crate) async fn begin_verified(
-        &self,
-        terminal: &Terminal,
-    ) -> Result<Admitted, ActionHoldError> {
+    pub(crate) async fn validate_write(&self, terminal: &Terminal) -> Result<(), ActionHoldError> {
         let held = self.held.as_ref().ok_or(HoldError::SupersededToken)?;
         if terminal.id != held.terminal_id
             || terminal.attempt_generation != held.attempt_generation
@@ -61,7 +58,14 @@ impl ActionHold {
         {
             return Err(Refusal::StaleLease.into());
         }
-        self.route.validate_bound(held).await?;
+        self.route.validate_bound(held).await
+    }
+
+    // Call after validate_write and the final composer guard, without yielding.
+    // Control and lease need no recheck here: the verified submit lease holds the
+    // registry's per-terminal lock, which every control transition takes first.
+    pub(crate) fn begin_verified(&self) -> Result<Admitted, ActionHoldError> {
+        let held = self.held.as_ref().ok_or(HoldError::SupersededToken)?;
         let effect = self.route.with_bound_gate(held, ActionGate::begin)?;
         let shared = Arc::clone(&self.route.shared);
         shared.active.fetch_add(1, Ordering::SeqCst);

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::poll;
 use gobby_core::postgres_pool::Pool;
-use gobby_terminals::leases::Registry;
+use gobby_terminals::leases::{Backend, LifecycleEvent, Registry, Requester, Viewer};
 use gobby_terminals::repository::{State, Terminal};
 use gobby_terminals::write::verified_submit::{
     ComposerKey, ComposerProbe, ComposerState, VerifiedSubmitLease, VerifiedSubmitOutcome,
@@ -99,6 +99,25 @@ async fn fixture_with_pool(
     final_frame: ComposerState,
     text_delivery: Delivery,
 ) -> anyhow::Result<(Hub, Coordinator, Arc<Script>, Arc<Pool>)> {
+    let (hub, coordinator, script, pool, _registry, _events) =
+        fixture_with_registry(initial_frame, final_frame, text_delivery).await?;
+    Ok((hub, coordinator, script, pool))
+}
+
+type RegistryFixture = (
+    Hub,
+    Coordinator,
+    Arc<Script>,
+    Arc<Pool>,
+    Arc<Registry>,
+    tokio::sync::mpsc::Receiver<LifecycleEvent>,
+);
+
+async fn fixture_with_registry(
+    initial_frame: ComposerState,
+    final_frame: ComposerState,
+    text_delivery: Delivery,
+) -> anyhow::Result<RegistryFixture> {
     let hub = Hub::new().await?;
     let mut row = terminal();
     row.state = State::Live;
@@ -110,7 +129,8 @@ async fn fixture_with_pool(
     row.automatic_write_quarantined_at = None;
     row.automatic_write_quarantine_action_key = None;
     hub.insert(&row).await?;
-    let (leases, _events) = Registry::new(16);
+    let (leases, events) = Registry::new(16);
+    let leases = Arc::new(leases);
     let script = Arc::new(Script {
         terminal_id: row.id,
         initial_frame,
@@ -121,12 +141,12 @@ async fn fixture_with_pool(
     let pool = hub.coordinator_pool()?;
     let coordinator = Coordinator::new(
         Arc::clone(&pool),
-        Arc::new(leases),
+        Arc::clone(&leases),
         Runtimes {
             native: Some(script.clone()),
         },
     );
-    Ok((hub, coordinator, script, pool))
+    Ok((hub, coordinator, script, pool, leases, events))
 }
 
 const ACTION: &str = "workspace-pane-send:test:attempt";
@@ -756,6 +776,139 @@ async fn held_enter_rechecks_composer_authority_after_waiting_for_hold_binding()
         (VerifiedSubmitOutcome::Unverified, false, false)
     );
     assert!(hub.get(id).await?.unresolved_writes.get(ACTION).is_some());
+    Ok(())
+}
+
+/// Parks the Enter check on a real gate so a control transition can be queued
+/// while the held submit sits between its hold binding and its admission.
+struct ParkedEnterAuthority {
+    entered: Notify,
+    release: Notify,
+}
+
+impl VerifiedWriteGuard for ParkedEnterAuthority {
+    fn allows<'a>(&'a self, _: &'a Terminal, write: VerifiedWrite) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            if matches!(write, VerifiedWrite::Enter) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            true
+        })
+    }
+}
+
+#[tokio::test]
+async fn takeover_waits_for_held_enter_parked_in_composer_check() -> anyhow::Result<()> {
+    let (_hub, coordinator, script, _pool, registry, _events) = fixture_with_registry(
+        ComposerState::Empty,
+        ComposerState::Empty,
+        Delivery::Delivered,
+    )
+    .await?;
+    let id = script.terminal_id;
+    // Seed a delivered paste without Enter, so the held submit will resume it.
+    let seed = EnterAuthority::default();
+    let initial = coordinator.lock_verified_submit(id).await;
+    assert_eq!(
+        initial
+            .submit(request(id, TEXT), &*script, Some(&seed))
+            .await?,
+        VerifiedSubmitOutcome::Unverified
+    );
+    drop(initial);
+
+    let requester = || Requester {
+        connection: Uuid::new_v4(),
+        caller: Uuid::new_v4(),
+    };
+    let holder_req = requester();
+    let holder = registry
+        .attach(id, holder_req, Viewer::Web, Backend::Native)
+        .await?;
+    assert!(
+        registry
+            .take_control(holder, holder_req, false)
+            .await?
+            .granted
+    );
+    let challenger_req = requester();
+    let challenger = registry
+        .attach(id, challenger_req, Viewer::Web, Backend::Native)
+        .await?;
+    let generation = registry.snapshot(id).await.generation;
+
+    let coordinator = Arc::new(coordinator);
+    let token = TokenSlot::default();
+    let _installed = token.install("verified-hold-control-fence".into());
+    let authority = token.current().expect("fixture installs a route token");
+    let route = Route::new(Arc::clone(&coordinator), token);
+    let hold = route.acquire_action_hold(id, None, &authority).await?;
+    let lease = coordinator
+        .lock_verified_submit_under_hold(id, &hold)
+        .await?;
+    let guard = ParkedEnterAuthority {
+        entered: Notify::new(),
+        release: Notify::new(),
+    };
+    let start = script.events.lock().unwrap().len();
+    let retry = RetryProbe {
+        script: &script,
+        start,
+        before: ComposerState::Draft(TEXT.into()),
+        pause: None,
+    };
+    let (pending, mut takeover) = {
+        let resume = lease.submit(request(id, TEXT), &retry, Some(&guard));
+        tokio::pin!(resume);
+        timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                () = guard.entered.notified() => (),
+                _ = &mut resume => panic!("held retry completed before its Enter check"),
+            }
+        })
+        .await?;
+        let mut takeover = tokio::spawn({
+            let registry = Arc::clone(&registry);
+            async move {
+                let control = registry
+                    .take_control(challenger, challenger_req, true)
+                    .await;
+                (control, Instant::now())
+            }
+        });
+        let pending = timeout(Duration::from_millis(200), &mut takeover)
+            .await
+            .is_err();
+        guard.release.notify_one();
+        timeout(Duration::from_secs(10), &mut resume).await??;
+        (pending, takeover)
+    };
+    drop(lease);
+    let (control, granted_at) = timeout(Duration::from_secs(3), &mut takeover).await??;
+    let control = control?;
+
+    let writes: Vec<Instant> = script.events.lock().unwrap()[start..]
+        .iter()
+        .filter_map(|event| match event {
+            Event::Write(step, at) if step.kind == Kind::Key && step.payload == "enter" => {
+                Some(*at)
+            }
+            Event::Write(..) => panic!("only the held Enter may be written: {event:?}"),
+            Event::Probe => None,
+        })
+        .collect();
+    assert_eq!(
+        (
+            pending,
+            writes.len(),
+            control.granted,
+            control.generation,
+            writes.iter().all(|at| *at < granted_at),
+        ),
+        (true, 1, true, generation + 1, true)
+    );
+    assert_eq!(registry.snapshot(id).await.holder, Some(challenger.id));
     Ok(())
 }
 
