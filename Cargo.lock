@@ -3446,6 +3446,7 @@ dependencies = [
  "base64 0.22.1",
  "bincode",
  "chrono",
+ "fancy-regex",
  "futures-util",
  "gobby-core",
  "gobby-test-support",
