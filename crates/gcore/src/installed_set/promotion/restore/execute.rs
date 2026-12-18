@@ -69,13 +69,14 @@ pub fn execute_restore(
 }
 
 /// The steps that sign or execute a binary, injected so tests run no real binary.
-struct Seams<'s> {
-    stage_set: &'s dyn Fn(StageRequest<'_>) -> Result<StagedCandidate, String>,
-    stage_companion: &'s dyn Fn(ComponentStageRequest<'_>) -> Result<StagedCandidate, String>,
-    probe_version: &'s dyn Fn(&Path) -> Option<String>,
+pub(super) struct Seams<'s> {
+    pub(super) stage_set: &'s dyn Fn(StageRequest<'_>) -> Result<StagedCandidate, String>,
+    pub(super) stage_companion:
+        &'s dyn Fn(ComponentStageRequest<'_>) -> Result<StagedCandidate, String>,
+    pub(super) probe_version: &'s dyn Fn(&Path) -> Option<String>,
 }
 
-fn execute_with(
+pub(super) fn execute_with(
     request: RestoreExecution<'_>,
     seams: &Seams<'_>,
     verify_restart_target: impl FnOnce(&Path) -> io::Result<()>,
