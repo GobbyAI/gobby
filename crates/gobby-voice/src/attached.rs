@@ -59,6 +59,9 @@ struct SessionSpeech {
 pub struct AttachedSpeech {
     speech: Option<Box<SpeechFactory>>,
     sessions: Mutex<HashMap<String, Arc<SessionSpeech>>>,
+    /// Serializes awaited cancellations. Each caller announces idle when it
+    /// returns, so none may return while another is still retiring speech.
+    cancelling: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AttachedSpeech {
@@ -87,6 +90,7 @@ impl AttachedSpeech {
 
     /// Cancel speech while preserving its offsets for the resolved session.
     pub async fn stop(&self, session_id: &str) {
+        let cancelling = Arc::clone(&self.cancelling).lock_owned().await;
         let old = self
             .sessions
             .lock()
@@ -101,11 +105,12 @@ impl AttachedSpeech {
                 std::mem::replace(session, replacement)
             });
         if let Some(old) = old {
-            old.replies.lock().await.retire_cancelled_speech();
+            retire(cancelling, old).await;
         }
     }
 
-    /// Release the resolved session and its speech state.
+    /// Release the resolved session and its speech state without waiting for
+    /// retirement. Callers that announce idle afterwards use [`Self::disable`].
     pub fn release(&self, session_id: &str) {
         let old = self
             .sessions
@@ -114,6 +119,21 @@ impl AttachedSpeech {
             .remove(session_id);
         if let Some(old) = old {
             old.released.cancel();
+        }
+    }
+
+    /// Turn the resolved session's mode off and return once its speech is
+    /// retired, so no audio follows.
+    pub async fn disable(&self, session_id: &str) {
+        let cancelling = Arc::clone(&self.cancelling).lock_owned().await;
+        let old = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session_id);
+        if let Some(old) = old {
+            old.released.cancel();
+            retire(cancelling, old).await;
         }
     }
 
@@ -166,7 +186,7 @@ impl AttachedVoice for AttachedSpeech {
                 .speech_lifetime
                 .get_or_insert_with(|| session.released.clone());
             let mut reply = replies.active.remove(id).unwrap_or_default();
-            let fed = feed_delta(&mut reply, content, || factory(session_id, ""));
+            let fed = feed_delta(&mut reply, content, || factory(session_id, id));
             if !complete {
                 replies.active.insert(id.to_owned(), reply);
                 return fed;
@@ -189,6 +209,17 @@ impl AttachedVoice for AttachedSpeech {
             result
         })
     }
+}
+
+/// Retire a cancelled session's speech in its own task, which keeps the
+/// cancellation lock until done. Dropping the caller can neither skip the
+/// retirement nor let another cancellation return before it.
+async fn retire(cancelling: tokio::sync::OwnedMutexGuard<()>, old: Arc<SessionSpeech>) {
+    let retirement = tokio::spawn(async move {
+        let _cancelling = cancelling;
+        old.replies.lock().await.retire_cancelled_speech();
+    });
+    let _ = retirement.await;
 }
 
 fn assistant_reply(message: &Map<String, Value>) -> Option<(&str, &str)> {

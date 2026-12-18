@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -82,6 +83,10 @@ impl FakeEngine {
     }
 
     async fn start(&self) -> Arc<Mutex<LocalEngine>> {
+        self.start_with(NonZeroUsize::MIN).await
+    }
+
+    async fn start_with(&self, queue_capacity: NonZeroUsize) -> Arc<Mutex<LocalEngine>> {
         let spec = ChildSpec::new("/bin/sh", self.dir.path()).args(["-c", self.script.as_str()]);
         let engine = timeout(
             TEST_BOUND,
@@ -93,7 +98,7 @@ impl FakeEngine {
                     reply: TEST_BOUND,
                     shutdown: Duration::from_millis(500),
                     reap: STARTUP,
-                    queue_capacity: NonZeroUsize::MIN,
+                    queue_capacity,
                 },
             ),
         )
@@ -349,4 +354,128 @@ async fn queued_sentences_are_never_refused() {
     }
     drop(speech);
     assert!(sink.heard().is_empty());
+}
+
+#[tokio::test]
+async fn request_ids_stay_fresh_across_replies_on_one_engine() {
+    // LocalEngine::speak takes a fresh ID for each request to its child.
+    let script = ready().await
+        + &spoken(1, "First sentence.", "one.frame", FIRST_PCM).await
+        + &spoken(2, "Second sentence.", "two.frame", SECOND_PCM).await
+        + &shutdown().await;
+    let fake = FakeEngine::new(&script);
+    let engine = fake.start().await;
+    for (text, pcm) in [
+        ("First sentence. ", FIRST_PCM),
+        ("Second sentence. ", SECOND_PCM),
+    ] {
+        let sink = Sink::default();
+        let mut reply = speech(&engine, &sink);
+        reply.feed(text).unwrap();
+        assert_eq!(flush(&mut reply).await, Ok(()));
+        assert_eq!(
+            sink.heard(),
+            [
+                Heard::Audio(RATE, pcm.to_vec()),
+                Heard::Finish(SpeechOutcome::Finished),
+            ]
+        );
+    }
+    assert_eq!(
+        fake.command("two.frame").await,
+        Some(speak(2, "Second sentence."))
+    );
+    fake.join(engine).await;
+}
+
+/// How long the held callback waits for the drop to report back. A fenced
+/// drop cannot report while the callback runs, so it waits this out.
+const HOLD: Duration = Duration::from_secs(1);
+
+/// Holds its first audio callback until the drop reports back or `HOLD`
+/// passes, and records every callback that began after the drop returned.
+struct HeldSink {
+    entered: std::sync::mpsc::Sender<()>,
+    release: Option<std::sync::mpsc::Receiver<()>>,
+    dropped: Arc<AtomicBool>,
+    late: Arc<StdMutex<Vec<Heard>>>,
+}
+
+impl HeldSink {
+    fn note(&self, heard: Heard) {
+        if self.dropped.load(Ordering::SeqCst) {
+            self.late.lock().unwrap().push(heard);
+        }
+    }
+}
+
+impl ReplyAudio for HeldSink {
+    fn audio(&mut self, sample_rate: u32, pcm: &[u8]) {
+        self.note(Heard::Audio(sample_rate, pcm.to_vec()));
+        if let Some(release) = self.release.take() {
+            self.entered.send(()).unwrap();
+            let _ = release.recv_timeout(HOLD);
+        }
+    }
+
+    fn finish(&mut self, outcome: SpeechOutcome) {
+        self.note(Heard::Finish(outcome));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_fences_an_audio_callback_already_running() {
+    // The second chunk is buffered while the sink holds the first, so an
+    // unfenced worker would deliver it after the drop returned.
+    let script = ready().await
+        + &read_frame(&speak(1, "First sentence."), "one.frame").await
+        + &send_frame(Event::Pcm {
+            id: 1,
+            samples: FIRST_PCM.to_vec(),
+        })
+        .await
+        + &send_frame(Event::Pcm {
+            id: 1,
+            samples: SECOND_PCM.to_vec(),
+        })
+        .await
+        + HANG;
+    let fake = FakeEngine::new(&script);
+    // Room for both chunks, so the second is buffered while the first is held.
+    let engine = fake.start_with(NonZeroUsize::new(2).unwrap()).await;
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let late = Arc::new(StdMutex::new(Vec::new()));
+    let sink = HeldSink {
+        entered: entered_tx,
+        release: Some(release_rx),
+        dropped: Arc::clone(&dropped),
+        late: Arc::clone(&late),
+    };
+    let mut speech = EngineSpeech::new(engine.clone(), voice(), Box::new(sink));
+    speech.feed("First sentence. ").unwrap();
+
+    let dropper = {
+        let dropped = Arc::clone(&dropped);
+        std::thread::spawn(move || {
+            entered.recv_timeout(TEST_BOUND).unwrap();
+            drop(speech);
+            dropped.store(true, Ordering::SeqCst);
+            // Unfenced, this frees the held callback while the worker still runs.
+            let _ = release.send(());
+        })
+    };
+    timeout(
+        TEST_BOUND,
+        tokio::task::spawn_blocking(move || dropper.join()),
+    )
+    .await
+    .expect("drop must settle")
+    .unwrap()
+    .unwrap();
+    // The aborted worker releases its engine reply, which stops the child;
+    // any late callback has run by then.
+    fake.wait_reaped().await;
+    assert_eq!(*late.lock().unwrap(), []);
 }

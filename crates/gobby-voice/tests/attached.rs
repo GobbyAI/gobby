@@ -1,9 +1,12 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gobby_core::route_family::BoxFut;
 use gobby_core::voice::{AttachedVoice, VoiceError};
 use gobby_voice::attached::{AttachedSpeech, ReplySpeech};
 use serde_json::{Map, Value, json};
+use tokio::time::timeout;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Effect {
@@ -40,6 +43,9 @@ impl ReplySpeech for Speech {
                 .push(Effect::Flush(self.session.clone()));
             if self.session == "flush fault" {
                 return Err(VoiceError::Failed("flush".into()));
+            }
+            if self.session == "flush hold" {
+                std::future::pending::<()>().await;
             }
             Ok(())
         })
@@ -293,4 +299,140 @@ async fn speech_factory_receives_session_and_reply_ids() {
         *started.lock().unwrap(),
         [("session".to_owned(), "reply-1".to_owned())]
     );
+}
+
+#[tokio::test]
+async fn disable_returns_after_a_flushing_reply_is_retired() {
+    // Voice mode off broadcasts idle next, so no speech may outlive it.
+    let (voice, effects) = observer();
+    let voice = Arc::new(voice);
+    voice.set_mode("flush hold", true);
+    let flushing = tokio::spawn({
+        let voice = Arc::clone(&voice);
+        async move { observe(&voice, "flush hold", "reply", "spoken", true).await }
+    });
+    while !effects
+        .lock()
+        .unwrap()
+        .contains(&Effect::Flush("flush hold".into()))
+    {
+        tokio::task::yield_now().await;
+    }
+    voice.disable("flush hold").await;
+    assert!(!voice.is_voice_mode("flush hold"));
+    assert_eq!(
+        effects.lock().unwrap().last(),
+        Some(&Effect::Retire("flush hold".into()))
+    );
+    assert!(flushing.await.unwrap().is_ok());
+}
+
+/// How long a held retirement waits before finishing on its own.
+const HOLD: Duration = Duration::from_secs(1);
+const TEST_BOUND: Duration = Duration::from_secs(8);
+
+/// Speech whose retirement stalls, as a reply speech does while its sink
+/// callback runs.
+struct HeldRetirement {
+    entered: std::sync::mpsc::Sender<()>,
+    hold: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+    retired: Arc<AtomicBool>,
+}
+
+impl ReplySpeech for HeldRetirement {
+    fn feed(&mut self, _text: &str) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    fn flush(&mut self) -> BoxFut<'_, Result<(), VoiceError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl Drop for HeldRetirement {
+    fn drop(&mut self) {
+        let _ = self.entered.send(());
+        let _ = self.hold.lock().unwrap().recv_timeout(HOLD);
+        self.retired.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_cancellations_wait_for_a_retirement_in_progress() {
+    // Each cancellation broadcasts idle on return, so a second one must not
+    // return while the first is still retiring that session's speech.
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    let hold = Arc::new(Mutex::new(hold));
+    let retired = Arc::new(AtomicBool::new(false));
+    let voice = Arc::new(AttachedSpeech::new({
+        let retired = Arc::clone(&retired);
+        let entered = Mutex::new(entered_tx);
+        move |_session, _reply| {
+            Some(Box::new(HeldRetirement {
+                entered: entered.lock().unwrap().clone(),
+                hold: Arc::clone(&hold),
+                retired: Arc::clone(&retired),
+            }))
+        }
+    }));
+    voice.set_mode("session", true);
+    observe(&voice, "session", "reply", "partial", false)
+        .await
+        .unwrap();
+
+    let first = tokio::spawn({
+        let voice = Arc::clone(&voice);
+        async move { voice.disable("session").await }
+    });
+    timeout(
+        TEST_BOUND,
+        tokio::task::spawn_blocking(move || entered.recv_timeout(TEST_BOUND)),
+    )
+    .await
+    .expect("retirement must start")
+    .unwrap()
+    .unwrap();
+    timeout(TEST_BOUND, voice.stop("session"))
+        .await
+        .expect("stop must settle");
+    let settled_after_retirement = retired.load(Ordering::SeqCst);
+    let _ = release.send(());
+    first.await.unwrap();
+    assert!(
+        settled_after_retirement,
+        "stop returned while the speech was still retiring"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_disable_still_retires_before_another_cancellation_returns() {
+    // A handler future can be dropped mid-disable; its retirement must still
+    // finish before any other cancellation announces idle.
+    let (voice, effects) = observer();
+    let voice = Arc::new(voice);
+    voice.set_mode("flush hold", true);
+    let flushing = tokio::spawn({
+        let voice = Arc::clone(&voice);
+        async move { observe(&voice, "flush hold", "reply", "spoken", true).await }
+    });
+    while !effects
+        .lock()
+        .unwrap()
+        .contains(&Effect::Flush("flush hold".into()))
+    {
+        tokio::task::yield_now().await;
+    }
+    // Poll disable once: it cancels, then waits on the flushing reply. Drop it there.
+    tokio::select! {
+        biased;
+        () = voice.disable("flush hold") => panic!("the flushing reply holds its lock"),
+        () = std::future::ready(()) => {}
+    }
+    voice.stop("flush hold").await;
+    assert_eq!(
+        effects.lock().unwrap().last(),
+        Some(&Effect::Retire("flush hold".into()))
+    );
+    assert!(flushing.await.unwrap().is_ok());
 }
