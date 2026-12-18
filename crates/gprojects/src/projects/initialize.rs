@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::services::ProjectServices;
-use crate::verification::{RefreshError, Synthesis, VerificationRefresh};
+use crate::verification::{RefreshError, merge_held};
 
 use super::checkouts::{CheckoutMutationError, context, local_machine, sentinel, write};
 use super::cwd_marker_checkout::{
@@ -107,21 +107,14 @@ pub(super) async fn initialize(
     .await?
     .pop()
     .ok_or_else(|| CheckoutMutationError::Internal(format!("Project {id} not found after init")))?;
-    if marker_name != Some(row.name.as_str()) {
-        let name = row.name.clone();
-        let marker_id = marker_id.to_owned();
-        filesystem(move || binding.refresh_marker(&marker_id, &name)).await?;
-    }
-    filesystem(move || {
-        VerificationRefresh::prepare(&root, Synthesis::Off)
-            .and_then(|refresh| refresh.publish())
-            .map_err(|error| refresh_error(&root, error))
-    })
-    .await?;
+    let rename = (marker_name != Some(row.name.as_str())).then(|| row.name.clone());
+    let marker_id = marker_id.to_owned();
+    let refreshed = filesystem(move || binding.refresh_marker(&marker_id, rename.as_deref())).await;
     let response = filesystem(move || Ok(payload(&row, Times::Z, true))).await?;
     if created {
         services.checkout_event("checkout_registered", id, &response["checkout"]);
     }
+    refreshed?;
     Ok(response)
 }
 
@@ -421,9 +414,20 @@ impl MarkerBinding {
         Ok(())
     }
 
-    fn refresh_marker(&self, id: &str, name: &str) -> Result<(), CheckoutMutationError> {
+    /// Applies the registered name, when it differs, and the verification commands
+    /// under the guard and checkout descriptor held since the marker was bound.
+    fn refresh_marker(&self, id: &str, name: Option<&str>) -> Result<(), CheckoutMutationError> {
         let mut marker = self.validate_marker(id)?;
-        marker.insert("name".into(), json!(name));
+        let renamed = name.is_some();
+        if let Some(name) = name {
+            marker.insert("name".into(), json!(name));
+        }
+        let verified = merge_held(&self.directory, &mut marker)
+            .map_err(|error| refresh_error(&self.root, error))?;
+        if !(renamed || verified) {
+            return Ok(());
+        }
+        self.require_current()?;
         self.guard.replace(&marker).map_err(io_error)
     }
 }
@@ -536,7 +540,8 @@ mod tests {
         for result in [
             binding.validate_marker(id).map(|_| ()),
             binding.remove_owned_marker(&marker),
-            binding.refresh_marker(id, "new-name"),
+            binding.refresh_marker(id, Some("new-name")),
+            binding.refresh_marker(id, None),
         ] {
             assert!(matches!(
                 result,

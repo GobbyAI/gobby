@@ -11,6 +11,7 @@ use serde_json::Value;
 
 pub use candidates::VerificationCandidate;
 pub use refresh::VerificationRefresh;
+pub(crate) use refresh::merge_held;
 
 /// Optional synthesis response and the policy for accepting it.
 pub enum Synthesis<'a> {
