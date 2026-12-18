@@ -20,6 +20,7 @@ use super::release::file_digest as signed_stage_digest;
 #[cfg(unix)]
 use super::release::staged_file_digest as signed_stage_digest;
 use super::release::{ReleaseIdentity, file_digest, native::probe_native_version};
+use super::trust::trusted_bin_dir;
 
 #[cfg(test)]
 mod tests;
@@ -167,7 +168,8 @@ pub(super) fn stage_component_with(
         .find(|member| *member == request.member)
         .ok_or_else(|| format!("unknown companion component: {}", request.member))?;
     let identity = request.identity;
-    let mut staged = copy_candidate(member, request.source, request.bin_dir, &identity.version)?;
+    let bin_dir = trusted_bin_dir(request.bin_dir).map_err(|error| format!("{member}: {error}"))?;
+    let mut staged = copy_candidate(member, request.source, &bin_dir, &identity.version)?;
     if staged.artifact_sha256 != identity.artifact_sha256 {
         return Err(format!(
             "{member}: staged executable differs from its admitted sha256"

@@ -14,12 +14,13 @@ use gobby_comms::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, InboundAttachment, InboundDelivery, InboundMessage,
     OutboundMessage, SecretLookup,
 };
+use gobby_comms::model::ChannelConfig;
 use gobby_comms::polling::{
     DEFAULT_POLL_INTERVAL, InboundSink, MIN_POLL_INTERVAL, PollingManager, SinkError,
 };
 use gobby_comms::runtime::RetryPolicy;
 use gobby_core::route_family::BoxFut;
-use serde_json::{Map, Value};
+use serde_json::Map;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, timeout};
 
@@ -101,7 +102,7 @@ impl ChannelAdapter for FakeAdapter {
 
     fn connect<'a>(
         &'a self,
-        _config: &'a Map<String, Value>,
+        _channel: &'a ChannelConfig,
         _secrets: &'a dyn SecretLookup,
     ) -> AdapterCall<'a, ()> {
         Box::pin(async { Ok(()) })

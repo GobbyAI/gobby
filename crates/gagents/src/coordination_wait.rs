@@ -1,5 +1,6 @@
 //! Dormant storage and delivery for cross-session coordination waits.
 
+pub mod tools;
 pub mod worker;
 
 use std::fmt;
@@ -266,6 +267,17 @@ impl CoordinationWaits<'_> {
     }
 
     pub async fn cancel(&self, id: &str, waiter: Uuid) -> Result<CoordinationWait, WaitError> {
+        self.cancel_delivery(id, waiter)
+            .await
+            .map(|delivery| delivery.wait)
+    }
+
+    /// Cancel the caller's own wait, keeping the owner its tool answer reports.
+    async fn cancel_delivery(
+        &self,
+        id: &str,
+        waiter: Uuid,
+    ) -> Result<worker::CoordinationDelivery, WaitError> {
         self.0.transaction_with_local(Some(READ_COMMITTED), None, async |tx| {
             if tx.query_opt(
                 "SELECT id FROM coordination_waits WHERE id = $1 AND waiter_session_id = $2 FOR UPDATE",
@@ -279,7 +291,7 @@ impl CoordinationWaits<'_> {
                  WHERE id = $1 AND outcome = 'waiting'",
                 &[&id],
             ).await?;
-            read_wait(tx, id).await?.map(|state| state.delivery.wait).ok_or(WaitError::Unavailable)
+            read_wait(tx, id).await?.map(|state| state.delivery).ok_or(WaitError::Unavailable)
         }).await
     }
 }

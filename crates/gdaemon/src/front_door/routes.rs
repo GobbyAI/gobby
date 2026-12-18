@@ -13,16 +13,18 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::request::Parts;
-use axum::http::{Method, Response};
+use axum::http::{Method, Response, StatusCode};
+use axum::response::IntoResponse;
+use axum::{Json, Router};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::websocket::WsFamilyPorts;
-use gobby_core::route_family::{Credential, Gate, PathMatch, RouteClaim};
+use gobby_core::route_family::{Credential, ForwardScreen, Gate, PathMatch, RouteClaim};
 use gobby_terminals::family::{RouteLatch, RouteModeError, WsRoutes};
 use gobby_terminals::ws::TerminalWs;
+use serde_json::json;
 use tower_service::Service;
 
 use crate::websocket::registry::WsRegistry;
@@ -180,7 +182,8 @@ impl RouteTable {
     }
 
     /// Serve one non-upgrade request.
-    pub async fn dispatch(&self, state: &FrontDoorState, request: Request) -> Response<Body> {
+    pub async fn dispatch(&self, state: &FrontDoorState, mut request: Request) -> Response<Body> {
+        self.mark_screen(&mut request);
         let entry = self.lookup(&request_path::of(&request));
         // A preflight the front door did not answer itself is Python's to answer, never
         // the native router's or the class B decision's. The door forwards those before
@@ -240,7 +243,13 @@ impl RouteTable {
             (RouteBackend::Native, true, Some(refusal)) => refusal.into_response(),
             (RouteBackend::Native, true, None) => call(&entry.router, request).await,
             (RouteBackend::Native, false, Some(refusal)) if config_patch => refusal.into_response(),
-            (RouteBackend::Compare, true, refusal) => compare(entry, state, request, refusal).await,
+            (RouteBackend::Compare, true, refusal) => {
+                let mut request = request;
+                match screen_refusal(&mut request).await {
+                    Some(answer) => answer,
+                    None => compare(entry, state, request, refusal).await,
+                }
+            }
             _ => unclaimed(state, request, false).await,
         }
     }
@@ -399,6 +408,45 @@ impl RouteTable {
             .max_by_key(|(len, _)| *len)
             .map(|(_, entry)| entry)
     }
+
+    /// Marks `request` with the forward screen of the family that owns its decoded path,
+    /// whatever that family's backend, so every later forward checks it.
+    pub fn mark_screen(&self, request: &mut Request) {
+        let screen = {
+            let path = request_path::of(request);
+            self.lookup(&path)
+                .and_then(|entry| entry.family.forward_screen(request.method(), &path))
+        };
+        if let Some(screen) = screen {
+            request.extensions_mut().insert(Screen(screen));
+        }
+    }
+}
+
+/// The bound on a body read to screen it: axum's default extractor limit, which the native
+/// handlers apply.
+const SCREEN_LIMIT: usize = 2 * 1024 * 1024;
+
+/// The family's check a marked request passes before any forward.
+#[derive(Clone, Copy)]
+struct Screen(ForwardScreen);
+
+/// The answer to a marked request that must not be forwarded: the screen's refusal, or a
+/// fixed 413 for a body over [`SCREEN_LIMIT`] or one whose read fails or runs out of time,
+/// since it cannot be inspected. The body read is restored in place, so a request that passes
+/// is forwarded with every byte.
+pub async fn screen_refusal(request: &mut Request) -> Option<Response<Body>> {
+    let Screen(screen) = *request.extensions().get::<Screen>()?;
+    match admission::signed_body::read_bounded(request.body_mut(), SCREEN_LIMIT).await {
+        Some(bytes) => screen(&bytes),
+        None => Some(
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({"detail": "Request body too large"})),
+            )
+                .into_response(),
+        ),
+    }
 }
 
 /// Names in `routes` that ask for a native or compare backend gdaemon does not
@@ -440,6 +488,9 @@ async fn unclaimed(state: &FrontDoorState, mut request: Request, matched: bool) 
             Some("route_not_permitted"),
         )
         .into_response();
+    }
+    if let Some(refusal) = screen_refusal(&mut request).await {
+        return refusal;
     }
     if state.client.forwards() {
         proxy::forward(state, request).await

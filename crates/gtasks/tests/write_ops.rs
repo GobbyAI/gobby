@@ -34,7 +34,8 @@ use support::{
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Result<Self> {
-        let path = std::env::temp_dir().join(format!("gobby-write-ops-{}", std::process::id()));
+        // One directory per test: tests in this binary run in parallel in one process.
+        let path = std::env::temp_dir().join(format!("gobby-write-ops-{}", Uuid::new_v4()));
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -550,6 +551,68 @@ fn session_bearing_operator_callers_are_refused() -> Result<()> {
                 );
             }
         }
+        Ok(())
+    })
+}
+
+/// `by_type` meets each type in `list_tasks`' hierarchy order, as Python's
+/// `task_stats_impl` does, whatever order the rows are stored in.
+#[test]
+fn task_stats_counts_types_in_hierarchy_order() -> Result<()> {
+    with_database_url(async |client, url| {
+        let seeded: Vec<String> = client
+            .query(
+                "SELECT DISTINCT task_type FROM tasks WHERE project_id = $1::text::uuid",
+                &[&PROJECT],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let [seeded] = seeded.as_slice() else {
+            panic!("the seed project has one task type: {seeded:?}");
+        };
+        // Stored after the seed, backlog first and critical last; hierarchy order puts the
+        // critical root first and the backlog root last.
+        for (id, title, task_type, priority, seq) in [
+            (
+                "20000000-0000-0000-0000-000000000007",
+                "backlog root",
+                "alpha",
+                4,
+                7,
+            ),
+            (
+                "20000000-0000-0000-0000-000000000008",
+                "critical root",
+                "zeta",
+                0,
+                8,
+            ),
+        ] {
+            client
+                .execute(
+                    "INSERT INTO tasks
+                        (id, project_id, title, task_type, priority, seq_num, path_cache,
+                         created_at, updated_at)
+                     VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6::integer,
+                        $6::integer::text,
+                        TIMESTAMPTZ '2026-01-01 00:00:00+00' + $6::integer * INTERVAL '1 second',
+                        TIMESTAMPTZ '2026-01-01 00:00:00+00' + $6::integer * INTERVAL '1 second')",
+                    &[&id, &PROJECT, &title, &task_type, &priority, &seq],
+                )
+                .await?;
+        }
+        let stats = task_stats(&pool(&url)?, PROJECT.parse()?).await?;
+        let by_type = stats["by_type"].as_object().expect("by_type object");
+        assert_eq!(
+            by_type.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["zeta", seeded.as_str(), "alpha"],
+            "{by_type:?}"
+        );
+        assert_eq!(by_type["zeta"], 1);
+        assert_eq!(by_type[seeded.as_str()], 5);
+        assert_eq!(by_type["alpha"], 1);
         Ok(())
     })
 }

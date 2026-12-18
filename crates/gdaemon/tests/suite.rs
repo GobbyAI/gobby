@@ -212,6 +212,9 @@ mod http_contracts;
 mod sandbox_reaper;
 
 #[cfg(unix)]
+mod secret_forward;
+
+#[cfg(unix)]
 mod session_terminal_expiry;
 
 #[cfg(unix)]

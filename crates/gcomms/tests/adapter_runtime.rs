@@ -70,7 +70,7 @@ impl ChannelAdapter for FakeAdapter {
 
     fn connect<'a>(
         &'a self,
-        _config: &'a Map<String, Value>,
+        _channel: &'a ChannelConfig,
         _secrets: &'a dyn SecretLookup,
     ) -> AdapterCall<'a, ()> {
         Box::pin(async move {
