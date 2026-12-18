@@ -2565,6 +2565,7 @@ async fn restricted_create_beside_a_global_duplicate(run: &StepRun, owner: Uuid)
     let (session, project) = (run.session.to_string(), run.project());
     let content = "Content a global memory already holds.";
     let global = run.seed(owner, true, content).await;
+    let stored = run.rows(content).await;
     // A merge would add the step's tag to the global row.
     let reply = run
         .create(
@@ -2587,6 +2588,11 @@ async fn restricted_create_beside_a_global_duplicate(run: &StepRun, owner: Uuid)
         "its tags are unchanged; reply {reply}"
     );
     assert_eq!(held["project_id"], json!(owner.to_string()));
+    assert_eq!(
+        std::slice::from_ref(held),
+        stored.as_slice(),
+        "the global row is stored exactly as before; reply {reply}"
+    );
     assert_ne!(
         reply["memory"]["id"],
         json!(global.to_string()),

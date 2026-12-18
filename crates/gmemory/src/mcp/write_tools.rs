@@ -25,12 +25,14 @@ use crate::{
     write::{
         policy::{MAX_SUPERSEDES, embedding_text},
         projection,
-        store::{Change, NewMemory, Reach, Stale},
+        store::{Change, MergeReach, NewMemory, Reach, Stale},
     },
 };
 
 pub(super) const FOREIGN_SESSION: &str = "session_id does not name the calling session";
 const FOREIGN_AGENT: &str = "created_by_agent does not name the calling agent";
+/// A fixed refusal; it carries nothing from the request.
+const RESTRICTED_GLOBAL: &str = "Memory write policy does not permit a global memory";
 
 #[derive(Clone, Copy)]
 pub(crate) enum WriteTool {
@@ -98,7 +100,7 @@ pub(crate) async fn invoke(
         return json!({"success":false,"error":"Memory write policy does not apply to this operation"});
     }
     let result = match tool {
-        WriteTool::Create => create(store, &scope, arguments).await,
+        WriteTool::Create => create(store, &scope, arguments, policy).await,
         WriteTool::Update => update(store, &scope, arguments, policy).await,
         WriteTool::Delete => delete(store, &scope, arguments, policy).await,
         WriteTool::Restore => restore(store, &scope, arguments).await,
@@ -117,9 +119,19 @@ pub(crate) async fn invoke(
 }
 
 /// Port of `create_memory` (memory_write.py:173-336). The refusals and provenance lookups run
-/// before the similarity probe, so a refused call reads no memory.
-async fn create(store: &MemoryStore, scope: &ToolScope, arguments: Value) -> Reply {
+/// before the similarity probe, so a refused call reads no memory. Under Restrict a create
+/// is local to the caller's project and merges only into a row of that scope.
+async fn create(
+    store: &MemoryStore,
+    scope: &ToolScope,
+    arguments: Value,
+    policy: MemoryWritePolicy,
+) -> Reply {
     let request: CreateRequest = parse(arguments).map_err(Failure::Message)?;
+    let restricted = matches!(policy, MemoryWritePolicy::Restrict);
+    if restricted && request.is_global {
+        return Err(Failure::Message(RESTRICTED_GLOBAL.to_owned()));
+    }
     let rationale = request.rationale.as_deref();
     if let Some(error) =
         rationale_error(rationale, true).or_else(|| content_cap_error(&request.content))
@@ -176,7 +188,15 @@ async fn create(store: &MemoryStore, scope: &ToolScope, arguments: Value) -> Rep
         tags,
         supersedes,
     };
-    let created = store.create(&new).await.map_err(refused_or_fault)?;
+    let reach = if restricted {
+        MergeReach::OwnScope
+    } else {
+        MergeReach::Visible
+    };
+    let created = store
+        .create_reaching(&new, reach)
+        .await
+        .map_err(refused_or_fault)?;
     for id in &new.supersedes {
         projection::purge_hidden(store, *id).await;
     }
