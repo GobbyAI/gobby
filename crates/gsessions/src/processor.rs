@@ -565,14 +565,21 @@ impl Inner {
             }
             state.registrations.insert(session_id, registration.clone());
         }
-        if let (Some(ledger), Some(stats)) = (ledger, resumed)
-            && let Err(error) = store_counts(ledger.pool, session_id, &stats).await
-        {
-            let mut state = self.state();
-            if state.is_current(&registration) {
-                state.registrations.remove(&session_id);
+        if let (Some(ledger), Some(stats)) = (ledger, resumed) {
+            match store_counts(ledger.pool, session_id, &stats).await {
+                Ok(true) => {
+                    let event = ProcessorEvent::ActivityLineChanged(session_id);
+                    let _ = self.host.observe(event).await;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    let mut state = self.state();
+                    if state.is_current(&registration) {
+                        state.registrations.remove(&session_id);
+                    }
+                    return Err(error);
+                }
             }
-            return Err(error);
         }
         Ok(Some(registration.clone()))
     }
