@@ -396,6 +396,7 @@ def test_op_table_at_this_head() -> None:
         "communications.transcript_mirror_start_offset",
         "communications.hold_transcript_message",
         "communications.get_transcript_delivery",
+        "communications.send",
         # The lifecycle ops: DAEMON BACK, the restart start proof and managed activation.
         "restart_notice",
         "restart_start_proof",

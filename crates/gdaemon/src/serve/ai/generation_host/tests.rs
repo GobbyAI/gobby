@@ -330,3 +330,75 @@ async fn assert_no_connection(listener: &TcpListener) {
         "the refused request received no connection"
     );
 }
+
+/// A serving source the guard never drives: no driver runs, so neither method is called.
+#[cfg(unix)]
+struct UndrivenSource;
+
+#[cfg(unix)]
+impl crate::serve::embedding_generation::ServingSource for UndrivenSource {
+    fn capture(
+        &self,
+    ) -> gobby_core::route_family::BoxFut<
+        '_,
+        Result<
+            gobby_core::embedding_generation::EmbeddingServingBinding,
+            gobby_core::embedding_generation::EmbeddingGenerationError,
+        >,
+    > {
+        unreachable!("the guard starts no serving driver")
+    }
+
+    fn rebuild<'a>(
+        &'a self,
+        _: &'a gobby_core::embedding_generation::EmbeddingServingBinding,
+    ) -> gobby_core::route_family::BoxFut<
+        'a,
+        Result<(), gobby_core::embedding_generation::EmbeddingGenerationError>,
+    > {
+        unreachable!("the guard starts no serving driver")
+    }
+}
+
+/// Memory must find each handle under the key serve's own registration uses.
+#[cfg(unix)]
+#[tokio::test]
+async fn memory_finds_the_handles_serve_registers() {
+    use crate::serve::embedding_generation::ServingConsumer;
+
+    let home = tempfile::tempdir().expect("isolated daemon home");
+    let pool = Arc::new(
+        crate::native_pools::build_serve("postgresql://test@127.0.0.1:9/gobby")
+            .expect("unopened serve pool"),
+    );
+    let consumer = Arc::new(ServingConsumer::new(Arc::new(UndrivenSource)));
+    let mut extensions = Extensions::new();
+    let _source = install_generation(&mut extensions, &pool, home.path());
+    extensions.insert_shared(Arc::clone(&consumer));
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let parts = crate::serve::install_mcp_runtime(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(pool),
+        config,
+        home: home.path().to_owned(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    })
+    .await;
+    let context = FamilyContext::new(parts);
+
+    let service = context
+        .extension::<TextGenerationService>()
+        .expect("serve's shared generation service");
+    let found = gobby_memory::serve_handles::text_generation(&context)
+        .expect("memory finds serve's generation service");
+    assert!(Arc::ptr_eq(&service, &found));
+    let slot = gobby_memory::serve_handles::serving_slot(&context)
+        .expect("memory finds serve's serving slot");
+    assert!(Arc::ptr_eq(&consumer.slot(), &slot));
+}

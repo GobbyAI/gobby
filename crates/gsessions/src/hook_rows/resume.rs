@@ -7,6 +7,7 @@ use super::{
     DomainError, HookMutationScope, HookRows, Row, SessionRow, TransactionError, Uuid, cacheable,
     locked_row,
 };
+use crate::mutate::SessionLock;
 
 /// Python's `rebind_resumed_terminal_session` write: the external ID and source stay as
 /// the lock confirmed them, and an explicit resume revives any non-deleted row.
@@ -23,12 +24,56 @@ const RESUME_TERMINAL: &str = "UPDATE sessions
         last_activity = $8
     WHERE id = $1";
 
+/// The thread's newest non-deleted terminal row on a machine (`$1` machine, `$2` source,
+/// `$3` external ID), whatever its project or status: the only row a resume proof may
+/// verify, and the rebind requires it to still be the newest. The context is read as text.
+pub const NEWEST_RESUMABLE: &str =
+    "SELECT id, project_id, terminal_context::text AS terminal_context
+    FROM sessions
+    WHERE machine_id = $1 AND source = $2 AND external_id = $3
+      AND session_type = 'terminal' AND status IS DISTINCT FROM 'deleted'
+    ORDER BY created_at DESC, id
+    LIMIT 1";
+
+/// The terminal owner a resume proof saw on the row: the CLI pid and start time stored in
+/// its terminal context.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResumeOwner {
+    pub parent_pid: u32,
+    pub parent_create_time: Option<f64>,
+}
+
+impl ResumeOwner {
+    /// The owner a stored terminal context names. A context stored as JSON text reads as
+    /// the object it encodes. A context without an integer pid names no owner.
+    pub fn stored_in(terminal_context: Option<&Value>) -> Option<Self> {
+        let decoded;
+        let context = match terminal_context? {
+            Value::String(text) => {
+                decoded = serde_json::from_str::<Value>(text).ok()?;
+                &decoded
+            }
+            other => other,
+        };
+        let parent_pid = context
+            .get("parent_pid")?
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())?;
+        Some(Self {
+            parent_pid,
+            parent_create_time: context.get("parent_create_time").and_then(Value::as_f64),
+        })
+    }
+}
+
 /// One explicit resume of a persisted terminal session.
 #[derive(Clone, Copy)]
 pub struct HookResumeRebind<'a> {
     /// The resumed row. The caller has already verified it: a reported external ID is
     /// only a candidate, and a verified caller or launch witness decides before this call.
     pub session_id: Uuid,
+    /// The owner the caller's proof saw on the row; the row must still store it.
+    pub observed_owner: ResumeOwner,
     /// The admitted machine and the row's current project.
     pub scope: HookMutationScope,
     /// The project the resumed session runs in from now on.
@@ -49,9 +94,11 @@ impl HookRows<'_> {
     /// the row lock.
     ///
     /// Precondition: `session_id` is caller-verified. This owner enforces only the scope
-    /// (machine, current project, source, terminal kind, not deleted) and that the stored
-    /// external ID equals the observed one; it never writes the external ID. Any miss is
-    /// `Ok(None)` with the row and the mapping cache untouched.
+    /// (machine, current project, source, terminal kind, not deleted), that the stored
+    /// external ID equals the observed one, that the row is still the thread's newest
+    /// non-deleted terminal row and that it still stores the owner the proof saw; it never
+    /// writes the external ID. Any miss is `Ok(None)` with the row
+    /// and the mapping cache untouched.
     pub async fn rebind_resumed_terminal(&self, resume: HookResumeRebind<'_>) -> Row {
         let context = Value::Object(
             resume
@@ -65,15 +112,37 @@ impl HookRows<'_> {
         let row = self
             .pool
             .transaction(None, async |tx| -> Result<_, TransactionError> {
+                // Every creation of a terminal row for this thread (Rust registration and
+                // fresh child, and Python's registration) holds this lock, so no newer row
+                // can appear between the newest-row check below and the commit.
+                tx.acquire_lock(&SessionLock::Registration {
+                    external_id: resume.observed_external_id,
+                    source: resume.source,
+                    session_type: "terminal",
+                })
+                .await?;
                 let Some(current) = locked_row(tx, resume.session_id).await?.filter(|row| {
                     resume.scope.matches(row)
                         && row.source == resume.source
                         && row.session_type == "terminal"
                         && row.status.as_deref() != Some("deleted")
                         && row.external_id == resume.observed_external_id
+                        && ResumeOwner::stored_in(row.terminal_context.as_ref())
+                            == Some(resume.observed_owner)
                 }) else {
                     return Ok(None);
                 };
+                let newest: Option<Uuid> = tx
+                    .query_opt(
+                        NEWEST_RESUMABLE,
+                        &[&current.machine_id, &current.source, &current.external_id],
+                    )
+                    .await?
+                    .map(|row| row.try_get("id"))
+                    .transpose()?;
+                if newest != Some(resume.session_id) {
+                    return Ok(None);
+                }
                 let now = Utc::now();
                 tx.execute(
                     RESUME_TERMINAL,

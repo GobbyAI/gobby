@@ -48,7 +48,7 @@ use super::preflight::{self, Served};
 use super::proxy_backend::{RestForm, error_answer};
 use super::py_text::writes_an_integer_held_as_float;
 use super::rest_shapes::{self, Counter};
-use super::routing::Backend;
+use super::routing::{Backend, BackendTable};
 use super::runtime::NativeRuntime;
 use super::surface::{Read, read_capped_to, resend};
 use crate::front_door::request_path::{self, DecodedPath};
@@ -480,10 +480,24 @@ fn query_param(parts: &Parts, name: &str) -> Option<String> {
 /// One call a REST route serves.
 struct RestCall {
     server: String,
+    /// The server name the caller gave, before the route resolved it.
+    caller_server: String,
     tool: String,
     arguments: Map<String, Value>,
     offload: bool,
     intent: Option<String>,
+}
+
+impl RestCall {
+    /// The backend the call selects: its alias target's on the per-tool route, which
+    /// resolves aliases, and exactly as named on the call route, which takes none.
+    fn backend(&self, table: &BackendTable, per_tool: bool) -> Backend {
+        if per_tool {
+            table.resolved_backend(&self.server, &self.tool)
+        } else {
+            table.backend(&self.server, &self.tool)
+        }
+    }
 }
 
 /// The call `POST /api/mcp/tools/call` names, the error of Python's 400 for one it refuses,
@@ -515,6 +529,7 @@ fn read_call(body: &Map<String, Value>) -> Result<Option<RestCall>, &'static str
     };
     Ok(Some(RestCall {
         server: server.clone(),
+        caller_server: server.clone(),
         tool: tool.clone(),
         arguments,
         offload,
@@ -621,7 +636,8 @@ async fn call(
             return Outcome::Relay;
         };
         Some(RestCall {
-            server: server.to_owned(),
+            server: super::resolve::routed(ready.tools.table(), server, tool),
+            caller_server: server.to_owned(),
             tool: tool.to_owned(),
             arguments: body.clone(),
             offload: !cli_internal,
@@ -753,7 +769,7 @@ async fn dispatch_call(
         return Outcome::Relay;
     };
     let per_tool = matches!(served, Served::RestPerTool);
-    let backend = ready.tools.table().backend(&rest.server, &rest.tool);
+    let backend = rest.backend(ready.tools.table(), per_tool);
     let native = backend == Backend::Native;
     // A Native call is bounded by its own handler; a Proxy call by Python's tool timeout,
     // which a Native call the policy may rewrite to a Proxy target carries as well.
@@ -806,7 +822,7 @@ async fn dispatch_call(
     {
         return Outcome::Answer(answer);
     }
-    let backend = ready.tools.table().backend(&rest.server, &rest.tool);
+    let backend = rest.backend(ready.tools.table(), per_tool);
     let mut context = if let Some(reply) = reply.filter(|_| backend != Backend::Proxy || pass_runs)
     {
         // An unbound pass-running call is never dispatched natively: Python answers it. A
@@ -868,6 +884,7 @@ async fn dispatch_call(
                 tool: rest.tool,
                 arguments: rest.arguments,
             },
+            caller_server: rest.caller_server,
         })
         .await;
     let shaped = match answer.form {

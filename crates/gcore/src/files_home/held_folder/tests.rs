@@ -261,6 +261,10 @@ fn only_a_single_component_is_written() {
             folder.rename_new(one, bad),
             folder.rename_new(bad, one),
             folder.remove(bad),
+            folder.create_private_folder(bad).map(drop),
+            folder.rename_new_into(one, &folder, bad),
+            folder.rename_new_into(bad, &folder, one),
+            folder.remove_private_folder(bad, &folder).map(drop),
         ];
         for (index, result) in refused.into_iter().enumerate() {
             assert!(
@@ -320,4 +324,160 @@ fn a_linked_name_is_not_written_through() {
         Ok(ErrorKind::AlreadyExists)
     );
     assert!(!base.join("other/absent").exists());
+}
+
+#[test]
+fn a_private_folder_is_always_new() {
+    let (_temp, base) = scratch();
+    let folder = hold(&base);
+    let stage = folder
+        .create_private_folder(OsStr::new("stage"))
+        .expect("create the private folder");
+    create(&stage, "inside.txt", "inside");
+    assert_eq!(
+        io_kind(folder.create_private_folder(OsStr::new("stage"))),
+        Ok(ErrorKind::AlreadyExists)
+    );
+    assert_eq!(text(&stage, "inside.txt"), Ok("inside".to_owned()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_folder_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (_temp, base) = scratch();
+    hold(&base)
+        .create_private_folder(OsStr::new("stage"))
+        .expect("create the private folder");
+    let mode = fs::metadata(base.join("stage"))
+        .expect("stat the folder")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_folder_never_takes_a_linked_name() {
+    use std::os::unix::fs::symlink;
+
+    let (_temp, base) = scratch();
+    fs::create_dir(base.join("other")).expect("create another folder");
+    symlink("other", base.join("linked")).expect("link to the other folder");
+    assert_eq!(
+        io_kind(hold(&base).create_private_folder(OsStr::new("linked"))),
+        Ok(ErrorKind::AlreadyExists)
+    );
+    assert_eq!(
+        hold(&base.join("other")).names().expect("list"),
+        Vec::<OsString>::new()
+    );
+}
+
+#[test]
+fn a_rename_into_another_folder_never_replaces_an_entry() {
+    let (_temp, base) = scratch();
+    let folder = hold(&base);
+    let stage = folder
+        .create_private_folder(OsStr::new("stage"))
+        .expect("create the stage");
+    create(&stage, "staged", "staged");
+    create(&folder, "taken", "taken");
+    let rename = |to: &str| stage.rename_new_into(OsStr::new("staged"), &folder, OsStr::new(to));
+    assert_eq!(io_kind(rename("taken")), Ok(ErrorKind::AlreadyExists));
+    rename("free").expect("move to a free name");
+    assert_eq!(text(&folder, "taken"), Ok("taken".to_owned()));
+    assert_eq!(text(&folder, "free"), Ok("staged".to_owned()));
+    assert_eq!(
+        stage.names().expect("list the stage"),
+        Vec::<OsString>::new()
+    );
+}
+
+#[test]
+fn only_an_empty_private_folder_is_removed() {
+    let (_temp, base) = scratch();
+    let folder = hold(&base);
+    let stage = folder
+        .create_private_folder(OsStr::new("stage"))
+        .expect("create the stage");
+    create(&stage, "staged", "staged");
+    let kept = folder.remove_private_folder(OsStr::new("stage"), &stage);
+    assert!(matches!(kept, Err(FilesHomeError::Io(_))), "{kept:?}");
+    assert_eq!(text(&stage, "staged"), Ok("staged".to_owned()));
+    stage.remove(OsStr::new("staged")).expect("empty the stage");
+    let removed = folder
+        .remove_private_folder(OsStr::new("stage"), &stage)
+        .expect("remove the empty stage");
+    drop(stage);
+    assert!(removed);
+    assert!(!base.join("stage").exists());
+}
+
+/// In a folder others may write, they could rename the stage away and put another folder under
+/// its name, so the stage is kept. A sticky folder of ours lets nobody else rename it.
+#[cfg(unix)]
+#[test]
+fn a_private_folder_is_removed_only_where_its_name_cannot_be_swapped() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (_temp, base) = scratch();
+    for (mode, removed) in [(0o777, false), (0o1777, true), (0o755, true)] {
+        let parent = base.join(format!("{mode:o}"));
+        fs::create_dir(&parent).expect("create the parent");
+        fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).expect("set its mode");
+        let folder = hold(&parent);
+        let stage = folder
+            .create_private_folder(OsStr::new("stage"))
+            .expect("create the stage");
+        let outcome = folder
+            .remove_private_folder(OsStr::new("stage"), &stage)
+            .expect("remove or keep the stage");
+        assert_eq!(outcome, removed, "{mode:o}");
+        assert_eq!(parent.join("stage").exists(), !removed, "{mode:o}");
+    }
+}
+
+/// Only the held folder itself is removed: a folder swapped in under its name, or any other
+/// name, is left alone.
+#[cfg(unix)]
+#[test]
+fn a_private_folder_removal_never_reaches_another_folder() {
+    let (_temp, base) = scratch();
+    let folder = hold(&base);
+    let stage = folder
+        .create_private_folder(OsStr::new("stage"))
+        .expect("create the stage");
+    fs::create_dir(base.join("sibling")).expect("create a sibling");
+    let sibling = folder.remove_private_folder(OsStr::new("sibling"), &stage);
+    assert!(matches!(sibling, Ok(false)), "{sibling:?}");
+    fs::rename(base.join("stage"), base.join("moved")).expect("move the stage away");
+    fs::create_dir(base.join("stage")).expect("put another folder at its name");
+    let swapped = folder.remove_private_folder(OsStr::new("stage"), &stage);
+    assert!(matches!(swapped, Ok(false)), "{swapped:?}");
+    for name in ["sibling", "moved", "stage"] {
+        assert!(base.join(name).is_dir(), "{name} kept");
+    }
+}
+
+/// An inherited extended ACL could grant others what mode 0700 denies.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_private_folder_refuses_an_inherited_acl() {
+    let (_temp, base) = scratch();
+    let parent = base.join("shared");
+    fs::create_dir(&parent).expect("create the parent");
+    let status = std::process::Command::new("/bin/chmod")
+        .arg("+a")
+        .arg("everyone allow list,search,add_file,add_subdirectory,delete_child,file_inherit,directory_inherit")
+        .arg(&parent)
+        .status()
+        .expect("run chmod");
+    assert!(status.success(), "add an inheritable ACL");
+    let created = hold(&parent).create_private_folder(OsStr::new("stage"));
+    assert!(
+        matches!(created, Err(FilesHomeError::Untrusted(_))),
+        "{created:?}"
+    );
 }

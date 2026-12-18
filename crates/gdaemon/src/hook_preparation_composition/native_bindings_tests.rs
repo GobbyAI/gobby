@@ -131,11 +131,11 @@ fn native_bindings_retire_only_transcript_proven_local_failures() -> anyhow::Res
             local.data.insert("transcript_path".into(), json!(path));
 
             let mut remote = local.clone();
-            assert!(preparation.post_activation(&mut remote, EpochScope::Remote(MACHINE)).await?.is_none());
+            assert!(preparation.post_activation(&mut remote, EpochScope::Remote(MACHINE), &mut None).await?.is_none());
             assert_eq!(remote.metadata.get("_platform_session_id"), Some(&json!(LIVE)));
             assert_eq!(variables(&pool).await?, original, "a bound remote delivery cannot retire local state");
 
-            assert!(preparation.post_activation(&mut local, EpochScope::Local).await?.is_none());
+            assert!(preparation.post_activation(&mut local, EpochScope::Local, &mut None).await?.is_none());
             assert_eq!(local.metadata.get("_platform_session_id"), Some(&json!(LIVE)));
             let current = variables(&pool).await?;
             assert_eq!(current["task_tool_bindings"]["codex:failed"]["pending"], false,

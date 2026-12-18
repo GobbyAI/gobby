@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from collections.abc import Iterator
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -14,9 +16,10 @@ from gobby.sessions.compact_identity import (
     resolve_compact_continuation,
 )
 from gobby.storage import session_activity
-from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.hub.protocol import HubDatabase, SessionRegistration
 from gobby.storage.session_activity import (
     ProviderIdentityRebind,
+    SessionActivityResolution,
     reconcile_compact_session_activity,
 )
 from gobby.storage.sessions import SessionManager
@@ -178,6 +181,65 @@ def test_compact_reconciliation_ignores_post_commit_notification_failure(
     assert resolution.deleted_ghost_ids == (ghost_id,)
     assert manager.get(ghost_id) is None
     assert "Session change notification failed" in caplog.text
+
+
+@pytest.mark.parametrize("terminal_process", [True, False], ids=["terminal-process", "no-terminal"])
+def test_compact_rebind_waits_for_the_target_threads_registration_lock(
+    temp_db: HubDatabase,
+    sample_project: dict[str, Any],
+    terminal_process: bool,
+) -> None:
+    manager = SessionManager(temp_db)
+    canonical_id = manager.register_session(
+        external_id="locked-parent-id",
+        machine_id=LOCAL_MACHINE_ID,
+        source="claude",
+        project_id=sample_project["id"],
+        terminal_context=dict(TERMINAL_CONTEXT) if terminal_process else None,
+    )
+    _mark_compact(temp_db, canonical_id, message_count=12)
+    outcome: list[SessionActivityResolution] = []
+    errors: list[BaseException] = []
+
+    def reconcile() -> None:
+        try:
+            outcome.append(
+                reconcile_compact_session_activity(
+                    manager,
+                    canonical_id,
+                    rebind=ProviderIdentityRebind("locked-successor-id", None),
+                )
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=reconcile)
+    with temp_db.transaction_immediate(
+        SessionRegistration(
+            external_id="locked-successor-id", source="claude", session_type="terminal"
+        )
+    ) as holder:
+        worker.start()
+        # pg_locks is read live on every statement, so each poll's round trip paces the
+        # loop. The deadline is a failsafe only: a rebind that waits is seen quickly.
+        deadline = time.monotonic() + 30
+        waited = False
+        while not waited and time.monotonic() < deadline:
+            row = holder.execute(
+                "SELECT count(*) AS waiting FROM pg_locks "
+                "WHERE locktype = 'advisory' AND NOT granted AND pid <> pg_backend_pid() "
+                "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+            ).fetchone()
+            waited = row is not None and row["waiting"] > 0
+    worker.join(timeout=30)
+
+    assert waited, "the compact rebind did not wait on the thread's registration lock"
+    assert not worker.is_alive()
+    assert errors == []
+    assert [resolution.success for resolution in outcome] == [True]
+    rebound = SessionManager(temp_db).get(canonical_id)
+    assert rebound is not None
+    assert rebound.external_id == "locked-successor-id"
 
 
 @pytest.mark.parametrize("terminal_process", [True, False], ids=["terminal-process", "no-terminal"])

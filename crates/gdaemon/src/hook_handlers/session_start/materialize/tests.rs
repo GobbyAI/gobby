@@ -210,6 +210,16 @@ fn materialized(external: &str, source: SessionSource) -> LifecycleRow {
     }
 }
 
+fn verified_resume() -> VerifiedResume {
+    VerifiedResume {
+        session_id: SESSION,
+        owner: ResumeOwner {
+            parent_pid: 4300,
+            parent_create_time: Some(1_700_000_000.5),
+        },
+    }
+}
+
 fn scope() -> LifecycleScope {
     LifecycleScope {
         machine: MACHINE,
@@ -359,7 +369,7 @@ async fn recorded_resume_refreshes_verified_row_before_activation() {
     let (mut event, recorded) = recorded("claude-session-start-resumed", source);
     let external = event.session_id.clone();
     let mut scope = scope();
-    scope.verified_resume = Some(SESSION);
+    scope.verified_resume = Some(verified_resume());
     let row = identity(SESSION, &external, source, "expired");
     let mut calls = vec![
         derive(&external, Some(SESSION)),
@@ -803,7 +813,7 @@ async fn ineligible_resume_refuses_before_read_or_activation() {
     let source = SessionSource::Claude;
     let row = identity(SESSION, EXTERNAL, source, "expired");
     let mut scope = scope();
-    scope.verified_resume = Some(SESSION);
+    scope.verified_resume = Some(verified_resume());
     let mut event = start(source, EXTERNAL, "resume");
     let mut script = Script::new(
         vec![derive(EXTERNAL, Some(SESSION)), Call::Resume(SESSION)],

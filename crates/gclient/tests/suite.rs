@@ -35,6 +35,9 @@ mod sessions_dirty_paths;
 #[path = "sessions_restore.rs"]
 mod sessions_restore;
 
+#[path = "sessions_restore_path.rs"]
+mod sessions_restore_path;
+
 #[path = "sessions_summarize.rs"]
 mod sessions_summarize;
 

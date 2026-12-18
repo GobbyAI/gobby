@@ -11,6 +11,9 @@ only where Python mode degrades it: the tracked starts (``_run_tracked_start``,
 start, which logs, clears the processor and returns ``ran`` false. Any other raise reaches
 the facade as ``op_failed``. A node runner skips the hub-only phases
 (``HUB_ONLY_STARTUP_PHASES``) as Python mode's ``hub_only_phase`` does.
+
+``communications_send`` is no start op: it carries the native communications family's
+adapter sends and answers with its own tagged outcome.
 """
 
 from __future__ import annotations
@@ -413,6 +416,66 @@ def communications_inbound_open() -> None:
         tracker = _tracker()
         if tracker is not None:
             tracker.error("Communications inbound", str(exc))
+
+
+async def communications_send(
+    mode: str,
+    channel_name: str,
+    content: str,
+    session_id: str | None,
+    metadata: dict[str, Any] | None,
+    conversation_id: str | None,
+    content_type: str | None,
+) -> dict[str, Any]:
+    """Carry one native adapter send to the communications manager until COMMS-2 activates.
+
+    ``mode`` message calls ``send_message`` and proactive calls ``send_proactive``; the op's
+    decoder refuses any other mode. The reply is a tagged outcome, because a raise reaches
+    the caller only as ``op_failed`` text: ``sent`` or ``failed`` with the stored message,
+    ``not_found`` for ``ChannelNotFoundError``, ``invalid`` for any other ``ValueError``
+    (both with the exception's text and class name), and ``unavailable`` without a manager.
+    Any other exception raises.
+    """
+    from dataclasses import asdict
+
+    manager = getattr(_runner(), "communications_manager", None)
+    if manager is None:
+        return {"outcome": "unavailable", "message": None, "error": None, "error_type": None}
+    from gobby.communications.models import ChannelNotFoundError
+
+    try:
+        if mode == "message":
+            message = await manager.send_message(
+                channel_name, content, session_id=session_id, metadata=metadata
+            )
+        else:
+            if conversation_id is None:
+                raise ValueError("A proactive send requires a conversation_id")
+            message = await manager.send_proactive(
+                channel_name=channel_name,
+                conversation_id=conversation_id,
+                content=content,
+                content_type=content_type if content_type is not None else "text",
+            )
+    except ChannelNotFoundError as exc:
+        return _send_refusal("not_found", exc)
+    except ValueError as exc:
+        return _send_refusal("invalid", exc)
+    return {
+        "outcome": "sent" if message.status == "sent" else "failed",
+        "message": asdict(message),
+        "error": message.error,
+        "error_type": None,
+    }
+
+
+def _send_refusal(outcome: str, exc: ValueError) -> dict[str, Any]:
+    return {
+        "outcome": outcome,
+        "message": None,
+        "error": str(exc),
+        "error_type": type(exc).__name__,
+    }
 
 
 def build_worker_server(runner: Any) -> uvicorn.Server:

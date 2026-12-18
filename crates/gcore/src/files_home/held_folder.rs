@@ -60,6 +60,12 @@ impl HeldFolder {
         self.0.create_folder(name).map(Self)
     }
 
+    /// Creates and holds the new folder `name` in this folder, private to its owner from its
+    /// creation. A taken name is refused, and so is a folder that proves not to be private.
+    pub fn create_private_folder(&self, name: &OsStr) -> Result<Self, FilesHomeError> {
+        self.0.create_private_folder(name).map(Self)
+    }
+
     /// Creates the private file `name` in this folder. A taken name is refused.
     pub fn create(&self, name: &OsStr) -> Result<File, FilesHomeError> {
         self.0.create(name)
@@ -70,9 +76,32 @@ impl HeldFolder {
         self.0.rename_new(from, to)
     }
 
+    /// Moves the file `from` in this folder to `to` in `folder`, which must be on the same
+    /// file system. A taken name is refused.
+    pub fn rename_new_into(
+        &self,
+        from: &OsStr,
+        folder: &Self,
+        to: &OsStr,
+    ) -> Result<(), FilesHomeError> {
+        self.0.rename_new_into(from, &folder.0, to)
+    }
+
     /// Removes the file `name` from this folder.
     pub fn remove(&self, name: &OsStr) -> Result<(), FilesHomeError> {
         self.0.remove(name)
+    }
+
+    /// Removes the empty private folder `name` in this folder, held as `folder`, without ever
+    /// reaching another folder swapped in under that name. A folder with entries is refused.
+    /// Windows deletes through `folder`'s own handle. Unix removes by name only when this folder
+    /// lets no other principal rename its entries, and otherwise leaves it: `Ok(false)`.
+    pub fn remove_private_folder(
+        &self,
+        name: &OsStr,
+        folder: &Self,
+    ) -> Result<bool, FilesHomeError> {
+        self.0.remove_private_folder(name, &folder.0)
     }
 }
 
@@ -111,6 +140,23 @@ impl Folder {
     }
 
     fn remove(&self, _name: &OsStr) -> Result<(), FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn create_private_folder(&self, _name: &OsStr) -> Result<Self, FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn rename_new_into(
+        &self,
+        _from: &OsStr,
+        _folder: &Self,
+        _to: &OsStr,
+    ) -> Result<(), FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn remove_private_folder(&self, _name: &OsStr, _folder: &Self) -> Result<bool, FilesHomeError> {
         Err(FilesHomeError::Unsupported)
     }
 }

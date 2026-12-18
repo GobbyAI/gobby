@@ -10,9 +10,7 @@ use std::{
 
 use gobby_core::{
     config::QdrantConfig,
-    embedding_generation::{
-        EmbeddingGenerationState, EmbeddingServingSlot, ProjectionSourceKind, ServingGeneration,
-    },
+    embedding_generation::{EmbeddingGenerationState, ProjectionSourceKind, ServingGeneration},
     postgres_pool::{DedicatedSession, Pool},
     project_fence::ProjectWriteFence,
     qdrant::{self, UpsertRequest},
@@ -315,7 +313,7 @@ struct Projector {
 impl Projector {
     fn new(store: &MemoryStore) -> Self {
         let mut settings = store.settings();
-        let serving = match store.extension::<Arc<EmbeddingServingSlot>>() {
+        let serving = match store.serving_slot() {
             None => Serving::Absent,
             Some(slot) => slot.current().map_or(Serving::Lost, Serving::Current),
         };

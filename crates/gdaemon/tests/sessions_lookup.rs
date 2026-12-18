@@ -1368,6 +1368,9 @@ fn hook_preparation_existing_platform_id_reads_only_an_admitted_row() {
                 row: BindingRow {
                     id: SESSION.into(),
                     machine_id: Some(MACHINE.into()),
+                    project_id: PROJECT.into(),
+                    source: "claude".into(),
+                    external_id: "lookup-twin".into(),
                     session_type: "terminal".into(),
                     terminal_context: Some(json!({"parent_pid":424242,"tmux_pane":"%synthetic"})),
                 },

@@ -92,11 +92,11 @@ def extract_functions_exec_command(arguments: Any) -> str | None:
 def _exec_call_may_repeat(arguments: str) -> bool:
     """Return whether the one exec_command call may run zero or many times, or is unbounded.
 
-    A template substitution hides code from the blanked view, and a concurrent Promise
-    wrapper is refused whole, so both fail closed as in cell_shell_reach.
+    A template substitution hides code from the blanked view, so static_code refuses it, and
+    a concurrent Promise wrapper is refused whole; both fail closed as in cell_shell_reach.
     """
     code = static_code(arguments)
-    if code is None or "${" in arguments or _CONCURRENT_EXEC_RE.search(code):
+    if code is None or _CONCURRENT_EXEC_RE.search(code):
         return True
     spans = repeated_spans(code)
     call = _EXEC_COMMAND_CALL_RE.search(code)

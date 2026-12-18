@@ -1,6 +1,7 @@
-//! Dormant guarded effects for a node's spawn identity, an unlaunched node exit and the
-//! settled-terminal sweep, as `_record_spawn_identity`, `_settle_exit` and `_sweep_runs`
-//! apply them in `src/gobby/hub/remote_reconcile.py`.
+//! Dormant guarded effects for a node's spawn identity, an unlaunched node exit, a terminal
+//! absent from the node's report and the settled-terminal sweep, as `_record_spawn_identity`,
+//! `_settle_exit`, `_settle_absent` and `_sweep_runs` apply them in
+//! `src/gobby/hub/remote_reconcile.py`.
 //!
 //! Each effect rechecks its rows under lock in one fenced transaction, run before terminal,
 //! then applies the decision `remote_reconcile` selects. A failed run ends with the given
@@ -8,6 +9,7 @@
 
 use std::fmt;
 
+use gobby_agents::effects::EffectFailure;
 use gobby_agents::runs::RunReadError;
 use gobby_agents::runs::store::record_runtime_in;
 use gobby_agents::termination::fail_run_in;
@@ -16,13 +18,16 @@ use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::repository::{
     RepositoryError, State, fail_pending_in, get_for_update, mark_exited_in, promote_live_in,
 };
+use gobby_workflows::event::TurnDisposition;
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::remote_reconcile::{
-    DeadRunState, ExitRunState, ExitSettlement, ExitTerminal, ExitTerminalState, ExitTransition,
-    SWEEP_CLEANUP_REASON, select_dead_cleanup, select_unlaunched_exit,
+    ChildLifecycle, DeadRunState, DeadTerminalReason, DeadTerminalRun, ExitRunState,
+    ExitSettlement, ExitTerminal, ExitTerminalState, ExitTransition, SWEEP_CLEANUP_REASON,
+    fence_proves_stop, select_dead_cleanup, select_dead_terminal_reason, select_unlaunched_exit,
 };
-use crate::node_commands::{ExitReason, ReportAgent, ReportExit};
+use crate::node_commands::{ExitReason, ReplyResult, ReportAgent, ReportExit};
 
 /// What a spawn identity changed on the reported run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +222,219 @@ pub async fn apply_sweep_cleanup(
         fail_run_in(tx, sessions, run_id, reason).await
     })
     .await
+}
+
+/// A terminal row the node's report left out, as the caller's snapshot saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbsentTerminal {
+    pub machine_id: Uuid,
+    pub run_id: Uuid,
+    pub terminal_id: Uuid,
+}
+
+/// What the dead-reason decision needs beyond the locked rows.
+#[derive(Debug, Clone, Copy)]
+pub struct DeadReasonInputs {
+    /// The hub's own machine; a run of any other machine attests the turns it began.
+    pub hub_machine_id: Uuid,
+    /// The caller's per-machine mark: an earlier pass completed this run and its
+    /// completion had not settled.
+    pub completion_unsettled: bool,
+    /// Whether a stored provider source ends turns through Stop and has no SessionEnd
+    /// hook; `provider_exits_without_session_end` once wired.
+    pub exits_without_session_end: fn(&str) -> bool,
+}
+
+/// What settling an absent terminal changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbsentSettled {
+    /// The terminal row moved to exited here.
+    pub terminal_changed: bool,
+    /// Why a still pending or running run's terminal died; `None` for any other run.
+    /// The caller keeps its unsettled-completion mark from this.
+    pub dead: Option<DeadTerminalReason>,
+    /// The run ended here with the dead reason.
+    pub run_failed: bool,
+}
+
+/// Settle a started terminal the node no longer reports, as `_settle_absent` does: mark it
+/// exited, then fail its still pending or running run with the dead reason. Returns `None`
+/// when the rows are refused or nothing changed.
+/// The absence holds only for the attempt the snapshot saw (ruling 01cdae0d).
+pub async fn apply_absent_started(
+    pool: &Pool,
+    sessions: StatusSink,
+    row: AbsentTerminal,
+    attempt_generation: i32,
+    inputs: DeadReasonInputs,
+) -> Result<Option<AbsentSettled>, RunReadError> {
+    settle_absent(
+        pool,
+        sessions,
+        row,
+        attempt_generation,
+        inputs,
+        ExitTransition::MarkExited,
+    )
+    .await
+}
+
+/// Settle a pending terminal whose fence reply proves its spawn stopped, as `_fence_spawn`
+/// does: fail the pending row, then clean up its run as `apply_absent_started` does. The
+/// proof holds only for the attempt the snapshot saw. Returns `None` when the reply proves
+/// nothing, the rows are refused or nothing changed.
+pub async fn apply_fence_stopped(
+    pool: &Pool,
+    sessions: StatusSink,
+    row: AbsentTerminal,
+    attempt_generation: i32,
+    reply: Result<&ReplyResult, &EffectFailure>,
+    inputs: DeadReasonInputs,
+) -> Result<Option<AbsentSettled>, RunReadError> {
+    if !fence_proves_stop(reply) {
+        return Ok(None);
+    }
+    settle_absent(
+        pool,
+        sessions,
+        row,
+        attempt_generation,
+        inputs,
+        ExitTransition::FailPending,
+    )
+    .await
+}
+
+/// Lock the run, then the terminal; refuse rows the snapshot does not name; apply
+/// `transition` to the terminal; then, as `_settle_dead` does, fail a still pending or
+/// running run with its dead reason. Ruling 6032d3d7 (A): the run is settled whatever the
+/// terminal transition returned.
+async fn settle_absent(
+    pool: &Pool,
+    sessions: StatusSink,
+    row: AbsentTerminal,
+    attempt_generation: i32,
+    inputs: DeadReasonInputs,
+    transition: ExitTransition,
+) -> Result<Option<AbsentSettled>, RunReadError> {
+    pool.fenced_transaction(None, async |tx| {
+        let Some(run) = lock_run(tx, row.run_id).await? else {
+            return Ok(None);
+        };
+        if run.recovery_protected {
+            return Ok(None);
+        }
+        let Some(terminal) = get_for_update(tx, row.terminal_id).await? else {
+            return Ok(None);
+        };
+        if terminal.machine_id != row.machine_id
+            || terminal.agent_run_id != Some(row.run_id)
+            || terminal.attempt_generation != attempt_generation
+        {
+            return Ok(None);
+        }
+        let terminal_changed = match transition {
+            ExitTransition::FailPending => fail_pending_in(tx, row.terminal_id).await?,
+            ExitTransition::MarkExited => mark_exited_in(tx, row.terminal_id).await?,
+        };
+        let (dead, run_state) = if run.active {
+            let dead_run = dead_terminal_run(tx, row.run_id, &inputs).await?;
+            (
+                Some(select_dead_terminal_reason(&dead_run)),
+                DeadRunState::Active,
+            )
+        } else {
+            (None, DeadRunState::Terminal)
+        };
+        let reason = dead.and_then(|dead| dead.dead_reason());
+        let run_failed = match select_dead_cleanup(run_state, reason.as_deref()) {
+            Some(reason) => fail_run_in(tx, sessions, row.run_id, reason).await?,
+            None => false,
+        };
+        if !terminal_changed && dead.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(AbsentSettled {
+            terminal_changed,
+            dead,
+            run_failed,
+        }))
+    })
+    .await
+}
+
+/// Read what `select_dead_terminal_reason` decides on for the locked run `run_id`, as
+/// `_dead_terminal_reason` reads it. Every input that cannot be read reads as a death.
+async fn dead_terminal_run(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+    inputs: &DeadReasonInputs,
+) -> Result<DeadTerminalRun, RunReadError> {
+    let row = tx
+        .query_one(
+            // Metadata stored as a string holding an encoded object reads as that object, as
+            // `lock_run` reads it. The child counts only while its session row is bound to
+            // this run; its lifecycle is the attention row's `turn_lifecycle`.
+            "SELECT COALESCE(metadata -> 'execution_mode' = '\"interactive\"'::jsonb, false),
+                    ar.provider,
+                    ar.machine_id,
+                    ar.pending_terminal_action IS NOT NULL,
+                    child.id IS NOT NULL,
+                    attention.payload -> 'turn_lifecycle'
+             FROM agent_runs ar
+             CROSS JOIN LATERAL (SELECT CASE
+                 WHEN jsonb_typeof(ar.resume_metadata_json) = 'string'
+                     AND pg_input_is_valid(ar.resume_metadata_json #>> '{}', 'jsonb')
+                 THEN (ar.resume_metadata_json #>> '{}')::jsonb
+                 ELSE ar.resume_metadata_json
+             END AS metadata) normalized
+             LEFT JOIN sessions child
+                 ON child.id = ar.child_session_id AND child.agent_run_id = ar.id
+             LEFT JOIN attention_states attention
+                 ON attention.entry_id = 'session:' || child.id::text
+             WHERE ar.id = $1",
+            &[&run_id],
+        )
+        .await?;
+    let provider: Option<String> = row.get(1);
+    let machine_id: Option<Uuid> = row.get(2);
+    let lifecycle: Option<Value> = row.get(5);
+    Ok(DeadTerminalRun {
+        interactive: row.get(0),
+        exits_without_session_end: provider
+            .as_deref()
+            .is_some_and(inputs.exits_without_session_end),
+        bound_child: row
+            .get::<_, bool>(4)
+            .then(|| child_lifecycle(lifecycle.as_ref())),
+        completion_unsettled: inputs.completion_unsettled,
+        pending_terminal_action: row.get(3),
+        on_this_machine: machine_id == Some(inputs.hub_machine_id),
+    })
+}
+
+/// `TurnLifecycleState.from_payload` over a stored `turn_lifecycle`: a generation that is
+/// not a whole number from 0 to `u32::MAX` is 0, a `turn_state` other than `open` is
+/// terminal, and a disposition other than the four tokens is `None`.
+fn child_lifecycle(raw: Option<&Value>) -> ChildLifecycle {
+    let raw = raw.and_then(Value::as_object);
+    let field = |key: &str| raw.and_then(|raw| raw.get(key));
+    ChildLifecycle {
+        generation: field("generation")
+            .and_then(Value::as_u64)
+            .and_then(|generation| u32::try_from(generation).ok())
+            .unwrap_or(0),
+        turn_terminal: field("turn_state").and_then(Value::as_str) != Some("open"),
+        disposition: field("disposition")
+            .and_then(Value::as_str)
+            .and_then(|token| match token {
+                "completed" => Some(TurnDisposition::Completed),
+                "ended_non_user" => Some(TurnDisposition::EndedNonUser),
+                "user_interrupted" => Some(TurnDisposition::UserInterrupted),
+                "unknown" => Some(TurnDisposition::Unknown),
+                _ => None,
+            }),
+    }
 }
 
 /// Lock the reported run and classify it as `_settle_exit` does: recovery protection first,

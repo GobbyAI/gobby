@@ -53,7 +53,23 @@
       "key": [
         "id"
       ],
-      "columns": "all",
+      "columns": [
+        "id",
+        "project_id",
+        "pipeline_name",
+        "status",
+        "inputs_json",
+        "outputs_json",
+        "definition_json",
+        "review_json",
+        "resume_token",
+        "continuation_prompt",
+        "session_id",
+        "parent_execution_id",
+        "created_at",
+        "updated_at",
+        "completed_at"
+      ],
       "normalizers": {
         "id": "uuid_ordinal",
         "session_id": "uuid_ordinal",

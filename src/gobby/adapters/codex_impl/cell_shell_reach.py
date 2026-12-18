@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Any
 
 # Strings, template literals, comments and regex literals are inert text. Blanking them
@@ -15,6 +16,7 @@ _PRIMITIVE_RE = re.compile(
     r"globalThis|Reflect|setTimeout|setInterval|setImmediate)\b"
 )
 _TOOLS_RE = re.compile(r"\btools\b")
+_LINE_TERMINATOR_RE = re.compile("[\n\r\u2028\u2029]")
 _STATIC_TOOL_CALL_RE = re.compile(r"\btools(?:\.[$A-Za-z_][$\w]*)+\s*\(")
 # Left in code after blanking, a slash, quote or backslash is lexical syntax this module
 # does not read: a regex literal, division, an unmatched quote, or an escape.
@@ -97,8 +99,9 @@ def _mask_inert(source: str) -> str | None:
         char = source[index]
         pair = source[index : index + 2]
         if pair == "//":
-            stop = source.find("\n", index)
-            stop = len(source) if stop == -1 else stop
+            # JavaScript ends a line comment at any line terminator, not only LF.
+            terminator = _LINE_TERMINATOR_RE.search(source, index)
+            stop = len(source) if terminator is None else terminator.start()
             _blank(chars, index, stop)
             index = stop
             continue
@@ -163,11 +166,28 @@ def _blank_inert_poll(match: re.Match[str], owned_session: str | None) -> str:
     return match.group(0)
 
 
+def _rewrite_code_writes(source: str, code: str, rewrite: Callable[[re.Match[str]], str]) -> str:
+    """Rewrite only write_stdin calls that are code in ``source``, never string or comment text.
+
+    ``code`` is ``source`` with inert text blanked. Text that only looks like a call can wrap a
+    live one, so a match that starts in blanked text is kept whole.
+    """
+    return _INERT_POLL_RE.sub(
+        lambda call: rewrite(call) if code.startswith("tools", call.start()) else call.group(0),
+        source,
+    )
+
+
 def _may_run(arguments: Any, harmless: frozenset[str], owned_session: str | None) -> bool:
     """Read cell code statically; any primitive outside ``harmless`` fails closed."""
-    if not isinstance(arguments, str) or "${" in arguments:
+    if not isinstance(arguments, str):
         return True
-    arguments = _INERT_POLL_RE.sub(lambda call: _blank_inert_poll(call, owned_session), arguments)
+    original = static_code(arguments)
+    if original is None:
+        return True
+    arguments = _rewrite_code_writes(
+        arguments, original, lambda call: _blank_inert_poll(call, owned_session)
+    )
     code = static_code(arguments)
     if code is None or any(word not in harmless for word in _PRIMITIVE_RE.findall(code)):
         return True
@@ -215,5 +235,10 @@ def sole_typed_session(
     """
     if session_id is None or not isinstance(arguments, str):
         return session_id
-    blanked = _INERT_POLL_RE.sub(lambda call: _blank_session_write(call, session_id), arguments)
+    code = static_code(arguments)
+    if code is None:
+        return None
+    blanked = _rewrite_code_writes(
+        arguments, code, lambda call: _blank_session_write(call, session_id)
+    )
     return None if may_type_input(blanked, owned_session) else session_id
