@@ -223,12 +223,13 @@ impl AgentTurns for NativeAgent<'_> {
         evidence: TurnEvidence,
     ) -> BoxFut<'_, Result<Option<TurnTransition>, HandlerError>> {
         Box::pin(async move {
-            if self.checked_binding(session).await?.is_some() {
-                begin_turn(self.pool, session, evidence, self.status.clone())
-                    .await
-                    .map_err(|_| unavailable())?;
+            if self.checked_binding(session).await?.is_none() {
+                return Ok(None);
             }
-            Ok(None)
+            begin_turn(self.pool, session, evidence, self.status.clone())
+                .await
+                .map(Some)
+                .map_err(|_| unavailable())
         })
     }
 

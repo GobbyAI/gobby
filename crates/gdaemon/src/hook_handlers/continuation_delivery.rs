@@ -1,13 +1,15 @@
 //! Dormant typed delivery for a settled SessionStart continuation.
 
-use std::time::Duration;
+use std::{collections::HashMap, sync::Mutex as SyncMutex, time::Duration};
 
 use chrono::{DateTime, Utc};
 use gobby_agents::turn::DatabaseTurnReducer;
+use gobby_core::admission::VerifiedSocketPeer;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::{hook_rows::HookMutationScope, model::SessionRow};
 use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead};
-use gobby_terminals::repository::{self, RepositoryError, State, Terminal};
+use gobby_terminals::repository::{self, Backend, Ownership, RepositoryError, State, Terminal};
 use gobby_terminals::write::verified_submit::{
     ComposerKey, ComposerProbe, ComposerState, VerifiedSubmitLease, VerifiedSubmitOutcome,
     VerifiedSubmitRequest, VerifiedWrite, VerifiedWriteGuard,
@@ -17,8 +19,12 @@ use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
 
+use super::agent::PromptReceiptPublisher;
 use super::compact_continuation::{ContinuationError, Delivery, Effect, Target, TypedDelivery};
-use super::session_start::terminal_owner::LocalCliProof;
+use super::session_start::terminal_owner::{
+    LocalCliProof,
+    native::{Verification, verify_terminal},
+};
 
 const PROOF_WINDOW: Duration = Duration::from_secs(5);
 const PROOF_POLL: Duration = Duration::from_millis(200);
@@ -106,7 +112,15 @@ pub trait VerifiedLocalPane: Send + Sync {
 /// A terminal and its admitted local CLI identity.
 pub struct NativeLocalPane {
     terminal_id: Uuid,
-    _proof: LocalCliProof,
+    proof: LocalCliProof,
+}
+
+impl NativeLocalPane {
+    /// Bind a local terminal to the process identity from the admitted socket peer.
+    pub async fn from_admitted_peer(terminal_id: Uuid, peer: &VerifiedSocketPeer) -> Option<Self> {
+        let proof = LocalCliProof::from_verified_peer(peer).await?;
+        Some(Self { terminal_id, proof })
+    }
 }
 
 impl VerifiedLocalPane for NativeLocalPane {
@@ -114,8 +128,17 @@ impl VerifiedLocalPane for NativeLocalPane {
         self.terminal_id
     }
 
-    fn still_current<'a>(&'a self, _terminal: &'a Terminal) -> BoxFut<'a, bool> {
-        Box::pin(async { false })
+    fn still_current<'a>(&'a self, terminal: &'a Terminal) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            terminal.id == self.terminal_id
+                && terminal.state == State::Live
+                && terminal.backend == Backend::Native
+                && terminal.ownership == Ownership::Gobby
+                && matches!(
+                    verify_terminal(&self.proof, terminal).await,
+                    Verification::Verified
+                )
+        })
     }
 }
 
@@ -129,40 +152,239 @@ pub trait PromptReceipts: Send + Sync {
     ) -> BoxFut<'a, Effect<Box<dyn PromptReceipt + 'a>>>;
 }
 
+/// Temporary watches, scoped to the session and to the exact terminal binding.
 #[derive(Default)]
-pub struct PromptReceiptBook {}
+pub struct PromptReceiptBook {
+    watches: SyncMutex<HashMap<Uuid, WatchedPrompt>>,
+}
 
-impl PromptReceiptBook {
-    pub fn publish(
-        &self,
-        _session: Uuid,
-        _terminal: &Terminal,
-        _prompt: &str,
-        _occurred_at: DateTime<Utc>,
-        _generation: i64,
-    ) -> bool {
-        false
+struct WatchedPrompt {
+    token: Uuid,
+    pane: PaneBinding,
+    state: ReceiptState,
+}
+
+struct PaneBinding {
+    id: Uuid,
+    host_epoch: String,
+    locator_key: String,
+    attempt_generation: i32,
+}
+
+impl PaneBinding {
+    fn capture(terminal: &Terminal) -> Option<Self> {
+        Some(Self {
+            id: terminal.id,
+            host_epoch: terminal.host_epoch.clone()?,
+            locator_key: terminal.locator_key.clone()?,
+            attempt_generation: terminal.attempt_generation,
+        })
+    }
+
+    fn matches(&self, terminal: &Terminal) -> bool {
+        self.id == terminal.id
+            && terminal.host_epoch.as_deref() == Some(&self.host_epoch)
+            && terminal.locator_key.as_deref() == Some(&self.locator_key)
+            && self.attempt_generation == terminal.attempt_generation
     }
 }
 
-struct UnconfirmedReceipt;
+enum ReceiptState {
+    Waiting {
+        prompt: String,
+        armed_at: Option<DateTime<Utc>>,
+    },
+    Confirmed(i64),
+}
 
-impl PromptReceipt for UnconfirmedReceipt {
-    fn arm(&self) {}
+impl PromptReceiptBook {
+    fn watching(&self, session: Uuid) -> bool {
+        self.watches
+            .lock()
+            .is_ok_and(|watches| watches.contains_key(&session))
+    }
+
+    fn publish(
+        &self,
+        session: Uuid,
+        terminal: &Terminal,
+        prompt: &str,
+        occurred_at: DateTime<Utc>,
+        generation: i64,
+    ) -> bool {
+        let Ok(mut watches) = self.watches.lock() else {
+            return false;
+        };
+        let Some(watch) = watches.get_mut(&session) else {
+            return false;
+        };
+        let ReceiptState::Waiting {
+            prompt: expected,
+            armed_at: Some(armed_at),
+        } = &watch.state
+        else {
+            return false;
+        };
+        if terminal.session_id != Some(session)
+            || !watch.pane.matches(terminal)
+            || expected != prompt
+            || occurred_at <= *armed_at
+            || generation <= 0
+        {
+            return false;
+        }
+        watch.state = ReceiptState::Confirmed(generation);
+        true
+    }
+}
+
+struct ReceiptWatch<'a> {
+    book: &'a PromptReceiptBook,
+    session: Uuid,
+    token: Uuid,
+}
+
+impl ReceiptWatch<'_> {
+    fn with_state<T>(&self, visit: impl FnOnce(&mut ReceiptState) -> T) -> Option<T> {
+        let mut watches = self.book.watches.lock().ok()?;
+        let watch = watches
+            .get_mut(&self.session)
+            .filter(|watch| watch.token == self.token)?;
+        Some(visit(&mut watch.state))
+    }
+}
+
+impl PromptReceipt for ReceiptWatch<'_> {
+    fn arm(&self) {
+        self.with_state(|state| {
+            if let ReceiptState::Waiting { armed_at, .. } = state {
+                armed_at.get_or_insert_with(Utc::now);
+            }
+        });
+    }
 
     fn confirmed_generation(&self) -> Option<i64> {
-        None
+        self.with_state(|state| match state {
+            ReceiptState::Waiting { .. } => None,
+            ReceiptState::Confirmed(generation) => Some(*generation),
+        })
+        .flatten()
+    }
+}
+
+impl Drop for ReceiptWatch<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut watches) = self.book.watches.lock()
+            && watches
+                .get(&self.session)
+                .is_some_and(|watch| watch.token == self.token)
+        {
+            watches.remove(&self.session);
+        }
     }
 }
 
 impl PromptReceipts for PromptReceiptBook {
     fn watch<'a>(
         &'a self,
-        _target: &'a Target,
-        _terminal: &'a Terminal,
-        _prompt: &'a str,
+        target: &'a Target,
+        terminal: &'a Terminal,
+        prompt: &'a str,
     ) -> BoxFut<'a, Effect<Box<dyn PromptReceipt + 'a>>> {
-        Box::pin(async { Ok(Box::new(UnconfirmedReceipt) as Box<dyn PromptReceipt>) })
+        Box::pin(async move {
+            let pane = PaneBinding::capture(terminal)
+                .ok_or(ContinuationError::Unavailable("continuation receipt pane"))?;
+            let token = Uuid::new_v4();
+            let session = target.session_id;
+            self.watches
+                .lock()
+                .map_err(|_| ContinuationError::Unavailable("continuation receipt watches"))?
+                .insert(
+                    session,
+                    WatchedPrompt {
+                        token,
+                        pane,
+                        state: ReceiptState::Waiting {
+                            prompt: prompt.to_owned(),
+                            armed_at: None,
+                        },
+                    },
+                );
+            let receipt: Box<dyn PromptReceipt> = Box::new(ReceiptWatch {
+                book: self,
+                session,
+                token,
+            });
+            Ok(receipt)
+        })
+    }
+}
+
+/// Receipt publisher for one BEFORE_AGENT caller, derived from its admitted peer.
+pub struct NativePromptPublisher<'a> {
+    pool: &'a Pool,
+    book: &'a PromptReceiptBook,
+    pane: NativeLocalPane,
+}
+
+impl<'a> NativePromptPublisher<'a> {
+    pub async fn from_admitted_peer(
+        pool: &'a Pool,
+        book: &'a PromptReceiptBook,
+        terminal_id: Uuid,
+        peer: &VerifiedSocketPeer,
+    ) -> Option<Self> {
+        let pane = NativeLocalPane::from_admitted_peer(terminal_id, peer).await?;
+        Some(Self { pool, book, pane })
+    }
+}
+
+impl PromptReceiptPublisher for NativePromptPublisher<'_> {
+    fn publish<'a>(
+        &'a self,
+        session: &'a SessionRow,
+        prompt: &'a str,
+        occurred_at: DateTime<Utc>,
+        generation: i64,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            if !self.book.watching(session.id) {
+                return;
+            }
+            let id = self.pane.terminal_id();
+            let scope = HookMutationScope {
+                machine_id: session.machine_id,
+                project_id: session.project_id,
+            };
+            let state = DatabaseTurnReducer::continuation_state(
+                self.pool,
+                session.id,
+                scope,
+                &session.source,
+                &session.external_id,
+                id,
+            )
+            .await;
+            if !matches!(state, Ok(Some((status, current, false))) if status == "active" && current == generation)
+            {
+                return;
+            }
+            let Ok(Some(terminal)) = self
+                .pool
+                .read_snapshot(async |tx| repository::get(tx, id).await)
+                .await
+            else {
+                return;
+            };
+            if terminal.session_id == Some(session.id)
+                && terminal.machine_id == session.machine_id
+                && terminal.project_id == session.project_id
+                && self.pane.still_current(&terminal).await
+            {
+                self.book
+                    .publish(session.id, &terminal, prompt, occurred_at, generation);
+            }
+        })
     }
 }
 

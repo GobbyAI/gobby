@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use gobby_agents::turn::{TurnEvidence, TurnTransition};
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::envelope::Envelope;
 use gobby_ingress::handlers::agent::skill_hint::{
     InstalledSkillTriggers, SkillHintSource, add_skill_prompt_hint,
 };
@@ -16,6 +17,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::hook_deferred_activation::AgentInstructions;
+
+use super::continuation_delivery::NativePromptPublisher;
 
 /// Capabilities supplied after ingress verifies the event's session and project.
 pub struct AgentPorts<'a> {
@@ -140,9 +143,28 @@ pub(crate) trait PromptReceiptPublisher: Send + Sync {
 
 /// The hook caller supplies occurrence evidence from the admitted envelope.
 /// A normalized event timestamp can fall back to receipt time and is insufficient.
-pub(crate) struct AdmittedPromptReceipt<'a> {
-    pub publisher: &'a dyn PromptReceiptPublisher,
-    pub occurred_at: DateTime<Utc>,
+pub struct AdmittedPromptReceipt<'a> {
+    publisher: &'a dyn PromptReceiptPublisher,
+    occurred_at: DateTime<Utc>,
+}
+
+impl<'a> AdmittedPromptReceipt<'a> {
+    /// Use the original socket-admitted envelope for this publisher's CLI caller.
+    pub fn from_envelope(
+        publisher: &'a NativePromptPublisher<'_>,
+        envelope: &Envelope,
+    ) -> Option<Self> {
+        let occurred_at = admitted_occurrence(envelope.enqueued_at.as_deref())?;
+        Some(Self {
+            publisher,
+            occurred_at,
+        })
+    }
+}
+
+fn admitted_occurrence(enqueued_at: Option<&str>) -> Option<DateTime<Utc>> {
+    let occurred_at = DateTime::parse_from_rfc3339(enqueued_at?).ok()?.to_utc();
+    (occurred_at <= Utc::now()).then_some(occurred_at)
 }
 
 pub async fn before_agent(
@@ -152,7 +174,7 @@ pub async fn before_agent(
     before_agent_with_receipts(event, ports, None).await
 }
 
-pub(crate) async fn before_agent_with_receipts(
+pub async fn before_agent_with_receipts(
     event: &mut HookEvent,
     ports: &AgentPorts<'_>,
     receipt: Option<AdmittedPromptReceipt<'_>>,
@@ -363,8 +385,8 @@ async fn prepare_admitted_prompt(
     }
 }
 
-fn receipt_generation(_turn: TurnTransition, _session: Uuid) -> Option<i64> {
-    None
+fn receipt_generation(turn: TurnTransition, session: Uuid) -> Option<i64> {
+    (turn.applied && turn.session_id == session).then_some(turn.generation)
 }
 
 async fn finish_turn(

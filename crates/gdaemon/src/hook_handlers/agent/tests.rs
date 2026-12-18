@@ -379,6 +379,17 @@ fn receipt_transition(reason: Option<gobby_agents::turn::TransitionReason>) -> T
     }
 }
 
+#[test]
+fn continuation_receipt_requires_valid_occurrence_from_the_admitted_envelope() {
+    assert_eq!(admitted_occurrence(None), None);
+    assert_eq!(admitted_occurrence(Some("malformed timestamp")), None);
+    assert_eq!(admitted_occurrence(Some("9999-12-31T00:00:00Z")), None);
+    assert_eq!(
+        admitted_occurrence(Some("2026-01-01T01:00:00+01:00")),
+        DateTime::from_timestamp(1_767_225_600, 0)
+    );
+}
+
 #[tokio::test]
 async fn continuation_receipt_publishes_only_the_admitted_prompt_and_generation() {
     let recorder = Recorder {

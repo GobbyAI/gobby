@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -571,6 +571,7 @@ enum NativeMode {
     Confirm,
     SwallowFirstEnter,
     MatchingHookDuringPaste,
+    ReplacePaneAfterReceipt,
 }
 
 struct NativeScript {
@@ -580,11 +581,11 @@ struct NativeScript {
     writes: Mutex<Vec<Kind>>,
     frame: Mutex<Option<String>>,
     armed: AtomicBool,
-    confirmed: AtomicI64,
+    receipts: PromptReceiptBook,
 }
 
 impl NativeScript {
-    async fn publish_matching_turn(&self) {
+    async fn publish_matching_turn(&self, terminal: &Terminal) {
         write_attention(
             &self.pool,
             json!({
@@ -593,9 +594,23 @@ impl NativeScript {
         )
         .await
         .expect("fixture admitted turn committed");
-        if self.armed.load(Ordering::SeqCst) {
-            self.confirmed.store(1, Ordering::SeqCst);
-        }
+        assert_eq!(
+            self.receipts
+                .publish(SESSION, terminal, PROMPT, Utc::now(), 1),
+            self.armed.load(Ordering::SeqCst)
+        );
+    }
+
+    async fn replace_pane(&self) -> Result<u64, TransactionError> {
+        self.pool
+            .transaction(None, async |tx| {
+                tx.execute(
+                    "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = $1",
+                    &[&NATIVE_ID],
+                )
+                .await
+            })
+            .await
     }
 }
 
@@ -625,7 +640,7 @@ impl Runtime for NativeScript {
                     assert_eq!(step.payload, PROMPT);
                     *self.frame.lock().unwrap() = Some(step.payload.clone());
                     if self.mode == NativeMode::MatchingHookDuringPaste {
-                        self.publish_matching_turn().await;
+                        self.publish_matching_turn(terminal).await;
                     }
                 }
                 Kind::Key => {
@@ -637,7 +652,12 @@ impl Runtime for NativeScript {
                             .lock()
                             .await
                             .record_submit(&NATIVE_ID.to_string(), true);
-                        self.publish_matching_turn().await;
+                        self.publish_matching_turn(terminal).await;
+                        if self.mode == NativeMode::ReplacePaneAfterReceipt {
+                            let updated =
+                                self.replace_pane().await.expect("replace published pane");
+                            assert_eq!(updated, 1);
+                        }
                     }
                 }
                 other => panic!("unexpected continuation write {other:?}"),
@@ -669,22 +689,25 @@ impl VerifiedLocalPane for NativeScript {
     }
 }
 
-struct NativeReceipt<'a>(&'a NativeScript);
+struct NativeReceipt<'a> {
+    script: &'a NativeScript,
+    receipt: Box<dyn PromptReceipt + 'a>,
+}
 
 impl PromptReceipt for NativeReceipt<'_> {
     fn arm(&self) {
-        self.0.armed.store(true, Ordering::SeqCst);
+        self.receipt.arm();
+        self.script.armed.store(true, Ordering::SeqCst);
     }
 
     fn confirmed_generation(&self) -> Option<i64> {
-        let generation = self.0.confirmed.load(Ordering::SeqCst);
-        (generation > 0).then_some(generation)
+        self.receipt.confirmed_generation()
     }
 }
 
 impl Drop for NativeReceipt<'_> {
     fn drop(&mut self) {
-        self.0.armed.store(false, Ordering::SeqCst);
+        self.script.armed.store(false, Ordering::SeqCst);
     }
 }
 
@@ -699,7 +722,10 @@ impl PromptReceipts for NativeScript {
             assert_eq!(target.session_id, SESSION);
             assert_eq!(terminal.id, NATIVE_ID);
             assert_eq!(prompt, PROMPT);
-            let receipt: Box<dyn PromptReceipt + 'a> = Box::new(NativeReceipt(self));
+            let receipt: Box<dyn PromptReceipt + 'a> = Box::new(NativeReceipt {
+                script: self,
+                receipt: self.receipts.watch(target, terminal, prompt).await?,
+            });
             Ok(receipt)
         })
     }
@@ -843,7 +869,7 @@ mod native_pane {
     fn pane(proof: LocalCliProof) -> NativeLocalPane {
         NativeLocalPane {
             terminal_id: NATIVE_ID,
-            _proof: proof,
+            proof,
         }
     }
 
@@ -1033,7 +1059,7 @@ fn run_native(mode: NativeMode) -> anyhow::Result<(TypedDelivery, Vec<Kind>)> {
             writes: Mutex::new(Vec::new()),
             frame: Mutex::new(None),
             armed: AtomicBool::new(false),
-            confirmed: AtomicI64::new(0),
+            receipts: PromptReceiptBook::default(),
         });
         let (registry, _events) = Registry::new(16);
         let writer = Coordinator::new(
@@ -1078,6 +1104,14 @@ fn native_matching_hook_before_refused_enter_is_unconfirmed() -> anyhow::Result<
     let (outcome, writes) = run_native(NativeMode::MatchingHookDuringPaste)?;
     assert_eq!(outcome, TypedDelivery::SubmittedUnconfirmed);
     assert_eq!(writes, [Kind::Text]);
+    Ok(())
+}
+
+#[test]
+fn native_receipt_is_unconfirmed_when_pane_changes_after_publication() -> anyhow::Result<()> {
+    let (outcome, writes) = run_native(NativeMode::ReplacePaneAfterReceipt)?;
+    assert_eq!(writes, [Kind::Text, Kind::Key]);
+    assert_eq!(outcome, TypedDelivery::SubmittedUnconfirmed);
     Ok(())
 }
 
