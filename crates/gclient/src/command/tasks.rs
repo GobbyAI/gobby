@@ -33,6 +33,9 @@ mod suggest;
 #[path = "tasks_validation_history.rs"]
 mod validation_history;
 
+#[path = "tasks_diff.rs"]
+mod diff;
+
 #[cfg(test)]
 #[path = "../../tests/tasks_ready_verb.rs"]
 mod ready_tests;
@@ -56,6 +59,10 @@ mod suggest_tests;
 #[cfg(test)]
 #[path = "../../tests/tasks_validation_history_verb.rs"]
 mod validation_history_tests;
+
+#[cfg(test)]
+#[path = "../../tests/tasks_diff_verb.rs"]
+mod diff_tests;
 
 /// Run the dormant tasks group using arguments after `tasks`.
 pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
@@ -109,6 +116,9 @@ async fn run_in_terminal(
         }
         if verb == "suggest" {
             return suggest::run(rest, cwd, client).await;
+        }
+        if verb == "diff" {
+            return diff::run(rest, cwd, client).await;
         }
     }
     let reference = match arguments {
