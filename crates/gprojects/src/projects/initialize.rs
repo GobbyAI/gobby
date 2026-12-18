@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::services::ProjectServices;
-use crate::verification::{RefreshError, merge_held};
+use crate::verification::{MAX_MARKER_BYTES, RefreshError, merge_held};
 
 use super::checkouts::{CheckoutMutationError, context, local_machine, sentinel, write};
 use super::cwd_marker_checkout::{
@@ -428,7 +428,9 @@ impl MarkerBinding {
             return Ok(());
         }
         self.require_current()?;
-        self.guard.replace(&marker).map_err(io_error)
+        self.guard
+            .replace_preserving_mode(&marker, MAX_MARKER_BYTES)
+            .map_err(io_error)
     }
 }
 
