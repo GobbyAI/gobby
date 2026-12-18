@@ -1,6 +1,8 @@
 //! The daemon's plan registry and plan file behavior.
 
 pub mod checkout;
+#[cfg(unix)]
+pub mod completed_sections;
 pub mod completion;
 pub mod coverage_owners;
 pub mod document;
