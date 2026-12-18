@@ -32,6 +32,7 @@ pub struct DeliveryFamily {
     hubs: Option<Arc<HubReads>>,
     install: Option<Arc<InstallFixture>>,
     refresh: Option<Arc<dyn RefreshAcquisition>>,
+    materializer: Option<Arc<dyn ScriptMaterialization>>,
 }
 
 impl DeliveryFamily {
@@ -48,6 +49,7 @@ impl DeliveryFamily {
             hubs: None,
             install: None,
             refresh: None,
+            materializer: None,
         }
     }
 
@@ -64,7 +66,11 @@ impl DeliveryFamily {
     }
 
     /// Bind script materialization from a trusted composition. Dormant until bound.
-    pub fn with_script_materializer(self, _materializer: Arc<dyn ScriptMaterialization>) -> Self {
+    pub fn with_script_materializer(
+        mut self,
+        materializer: Arc<dyn ScriptMaterialization>,
+    ) -> Self {
+        self.materializer = Some(materializer);
         self
     }
 
@@ -114,6 +120,9 @@ impl ToolFamily for DeliveryFamily {
         }
         if let Some(install) = &self.install {
             tools.push(install::tool(install));
+        }
+        if let Some(materializer) = &self.materializer {
+            tools.push(materialize::tool(materializer));
         }
         tools.extend(registry_mutations::tools(
             &self.registry,

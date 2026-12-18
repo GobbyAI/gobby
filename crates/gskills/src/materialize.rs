@@ -110,6 +110,10 @@ pub struct PublishedScripts {
     pub(crate) scripts_dir: PathBuf,
     pub files_written: usize,
     pub node_floor: Option<String>,
+    /// Why the skill's runtime metadata was ignored, reported ahead of the Node and
+    /// dependency warnings as Python orders them.
+    pub runtime_warning: Option<String>,
+    /// Preserved cache stages, reported last.
     pub warnings: Vec<String>,
 }
 
@@ -230,18 +234,17 @@ pub fn publish_scripts(
         )?;
         break preserved;
     };
-    let mut warnings: Vec<String> = runtime.warning.into_iter().collect();
-    warnings.extend(
-        preserved
-            .iter()
-            .map(|path| cache::preserved_stage_warning(path)),
-    );
+    let warnings = preserved
+        .iter()
+        .map(|path| cache::preserved_stage_warning(path))
+        .collect();
     Ok(PublishedScripts {
         scripts_dir: generation.join(SCRIPTS_DIR),
         root,
         generation,
         files_written: payloads.len(),
         node_floor: runtime.node_floor,
+        runtime_warning: runtime.warning,
         warnings,
     })
 }

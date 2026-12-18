@@ -376,6 +376,42 @@ fn materialize_refuses_an_escaping_script_path_without_effects() {
     assert_eq!(runner.probes(), 0);
 }
 
+/// Python `_parse_payloads` refuses a script whose stored hash disagrees with its content.
+#[test]
+fn materialize_refuses_a_stored_hash_mismatch_without_effects() {
+    let skill = "7a000000-0000-4000-8000-000000000031";
+    let sql = [
+        skill_row(skill, "fixture-hash-mismatch", None),
+        script_row(
+            "7a000000-0000-4000-8000-000000000032",
+            skill,
+            "scripts/run.js",
+            "run",
+        )
+        .replace(&sha256("run"), &sha256("other")),
+    ]
+    .concat();
+    let seeded = seeded(&sql);
+    let runner = FakeRunner::new(0, Duration::ZERO);
+    let tools = bound(seeded.hub.run.url(), seeded.home.path(), &runner);
+    let reply = seeded
+        .hub
+        .runtime
+        .block_on(tools.call(
+            SERVER,
+            TOOL,
+            session_context(),
+            json!({"name": "fixture-hash-mismatch"}),
+        ))
+        .expect("the refusal answers");
+    assert_eq!(
+        reply,
+        json!({"success": false, "error": "Stored content hash mismatch for scripts/run.js"})
+    );
+    assert!(!seeded.home.path().join("cache").exists());
+    assert_eq!(runner.probes(), 0);
+}
+
 #[test]
 fn materialize_prefers_the_caller_project_skill() {
     let global = "7a000000-0000-4000-8000-000000000011";
