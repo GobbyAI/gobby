@@ -672,6 +672,35 @@ fn a_companion_settle_failure_names_the_member_as_replaced_and_burns_it() {
 }
 
 #[test]
+fn a_failure_under_a_hold_never_shows_the_hold_token() {
+    let fixture = Fixture::new(&["gmcp"]);
+    let now = SystemTime::now();
+    let token = set_hold(
+        &fixture.bin,
+        "#1",
+        "session",
+        now + Duration::from_secs(3600),
+        now,
+    )
+    .unwrap();
+    let message = fixture
+        .restore_hooked(
+            &["gmcp"],
+            Some(&token),
+            &|stage_dir, _| drop_staged(stage_dir, ".gmcp-version"),
+            |_| Ok(()),
+            || Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.starts_with(&failure_frame("gmcp", "none")),
+        "{message}"
+    );
+    assert!(!message.contains(&token));
+}
+
+#[test]
 fn an_identity_stamp_settle_failure_reports_and_burns_every_member_swapped() {
     let mut fixture = Fixture::new(&["gcode", "gdaemon", "ghook"]);
     fixture.record("gdaemon", IDENTITY_STAMP_NAME, b"{}");
@@ -721,6 +750,40 @@ fn a_burn_that_cannot_be_written_after_a_failure_is_noted_before_the_stopped_dae
     );
     assert!(events.borrow().is_empty());
     assert_eq!(burned_versions(&fixture)["gcode"], [OUTGOING]);
+}
+
+#[test]
+fn failure_burns_run_in_replacement_order_and_stop_at_the_first_unwritable_burn() {
+    let fixture = Fixture::new(&["gcode", "gdaemon", "gclient"]);
+    // gdaemon reports an empty version, which burn_version refuses.
+    fixture.install(&native_bin_name("gdaemon"), b"gdaemon ");
+    let message = fixture
+        .restore_hooked(
+            &["gcode", "gdaemon", "gclient"],
+            None,
+            &|stage_dir, candidate| {
+                if candidate.member == "gclient" {
+                    drop_staged(stage_dir, ".gclient-version");
+                }
+            },
+            |_| Ok(()),
+            || Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.starts_with(&failure_frame("gcode, gdaemon, gclient", "none")),
+        "{message}"
+    );
+    assert!(
+        message.contains("outgoing versions were not all burned: cannot burn 'gdaemon'"),
+        "{message}"
+    );
+    // gcode was replaced before gdaemon and is burned; gclient after it and is not.
+    assert_eq!(
+        burned_versions(&fixture),
+        BTreeMap::from([("gcode".to_owned(), vec![OUTGOING.to_owned()])])
+    );
 }
 
 #[test]
