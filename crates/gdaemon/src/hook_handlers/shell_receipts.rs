@@ -27,6 +27,8 @@ mod tests;
 
 pub use job_tree::JobTree;
 pub use store::OwnedPath;
+#[cfg(unix)]
+pub(crate) use store::held_fingerprint;
 
 #[derive(Clone, Copy)]
 pub struct ShellCheckout<'a> {

@@ -9,13 +9,18 @@
 //! comes from an injected [`CheckoutProbe`]; with none bound, every transfer refuses.
 //!
 //! The probe runs after the authority checks and before the task row lock, so the move
-//! rechecks the named holder under the lock. A hand-off writes the recipient's claim
-//! through the shared locked claim body. Before that body, the recipient adopts its pre-claim
-//! edits ([`edit_adoption`]): the probe's [`CheckoutProbe::recipient_fingerprints`] runs before
-//! any lock, and the ledger it read and the rows binding the recipient to that checkout
-//! ([`checkout_binding`]) are rechecked under the transfer lock. A recipient whose pending
-//! edits could not be observed keeps them, and the shared body refuses it as an ordinary claim
-//! would.
+//! rechecks the named holder under the lock. It judges the holder's stored evidence
+//! ([`HolderEvidence`]), which the move reads again under its lock after the authority checks;
+//! evidence that changed, or a row of it another writer holds, refuses
+//! [`TransferRefusal::HolderCheckoutChanged`] and writes nothing. A hand-off writes the
+//! recipient's claim through the shared locked claim body. Before that body, the recipient
+//! adopts its pre-claim edits ([`edit_adoption`]): the probe's
+//! [`CheckoutProbe::recipient_fingerprints`] runs before any lock, and the ledger it read and
+//! the rows binding the recipient to that checkout ([`checkout_binding`]) are rechecked under
+//! the transfer lock. The binding is rechecked before the holder's evidence, so a row both read
+//! refuses [`TransferRefusal::RecipientEditsChanged`]; neither recheck writes. A recipient
+//! whose pending edits could not be observed keeps them, and the shared body refuses it as an
+//! ordinary claim would.
 //!
 //! The final authorization is one point in time inside the write transaction. Its locks
 //! come in this order: the claim-authority transition lock (`ClaimedTransition`), the
@@ -384,7 +389,7 @@ pub(crate) async fn release_claim_as(
         Ok(())
     })
     .await?;
-    inspect(
+    let evidence = inspect(
         pool,
         probe,
         authority.local_machine_id(),
@@ -401,6 +406,9 @@ pub(crate) async fn release_claim_as(
             Some(holder) if may_release(&acting, &parties, holder) => holder,
             _ => return Err(TransferRefusal::ClaimAuthorityRequired.into()),
         };
+        if !evidence.holds(tx).await? {
+            return Err(TransferRefusal::HolderCheckoutChanged.into());
+        }
         release_locked(tx, release.task_id, Some(holder.id)).await?;
         let event_id = record_transfer(
             tx,
@@ -463,7 +471,7 @@ pub(crate) async fn hand_off_claim_as(
         }
     })
     .await?;
-    inspect(
+    let evidence = inspect(
         pool,
         probe,
         authority.local_machine_id(),
@@ -490,6 +498,14 @@ pub(crate) async fn hand_off_claim_as(
         };
         if holder.id == recipient.id {
             return Err(TransferRefusal::SameSeat.into());
+        }
+        // The recipient's binding first: a moved or held row that both rechecks read is the
+        // recipient's conflict. Neither recheck writes.
+        if !edit_adoption::bound(tx, &observed).await? {
+            return Err(TransferRefusal::RecipientEditsChanged.into());
+        }
+        if !evidence.holds(tx).await? {
+            return Err(TransferRefusal::HolderCheckoutChanged.into());
         }
         if !edit_adoption::adopt(tx, recipient.id, hand_off.task_id, &observed).await? {
             return Err(TransferRefusal::RecipientEditsChanged.into());
@@ -553,14 +569,14 @@ async fn inspect(
     machine: &str,
     holder: &str,
     task_id: &str,
-) -> Result<(), TransferError> {
+) -> Result<HolderEvidence, TransferError> {
     let Some(probe) = probe else {
         return Err(TransferRefusal::CheckoutUnresolved.into());
     };
     let evidence = HolderEvidence::read(pool, machine, holder, task_id).await?;
     match probe.holder_checkout(&evidence).await {
-        CheckoutState::Clean => Ok(()),
-        CheckoutState::Dirty(paths) if paths.is_empty() => Ok(()),
+        CheckoutState::Clean => Ok(evidence),
+        CheckoutState::Dirty(paths) if paths.is_empty() => Ok(evidence),
         CheckoutState::Dirty(paths) => Err(TransferRefusal::Uncommitted(paths).into()),
         CheckoutState::Unresolved => Err(TransferRefusal::CheckoutUnresolved.into()),
     }

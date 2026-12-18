@@ -596,7 +596,7 @@ pub(crate) async fn require_claim_authority(
 
 /// `normalize_task_checkout_root`: absolute, `~` expanded, resolved without requiring the
 /// path to exist (`Path.resolve(strict=False)`).
-fn normalize_checkout_root(value: &str) -> Option<String> {
+pub(crate) fn normalize_checkout_root(value: &str) -> Option<String> {
     if value.trim().is_empty() {
         return None;
     }

@@ -255,11 +255,15 @@ fn a_registration_whose_status_changes_refuses() -> Result<()> {
     ))
 }
 
+/// A clone registered at the worktree's path gives that path a second owner. A machine
+/// registers one clone per path, so each run toggles it.
 #[test]
 fn a_new_clone_of_the_same_checkout_refuses() -> Result<()> {
     refuses_on(&format!(
-        "INSERT INTO clones (id, project_id, machine_id, clone_path, task_id, status)
-         VALUES (gen_random_uuid(), '{PROJECT}', '{MACHINE}', '{WORKTREE}', '{CHILD}', 'active')"
+        "WITH gone AS (DELETE FROM clones WHERE clone_path = '{WORKTREE}' RETURNING id)
+         INSERT INTO clones (id, project_id, machine_id, clone_path, task_id, status)
+         SELECT gen_random_uuid(), '{PROJECT}', '{MACHINE}', '{WORKTREE}', '{CHILD}', 'active'
+         WHERE NOT EXISTS (SELECT 1 FROM gone)"
     ))
 }
 
