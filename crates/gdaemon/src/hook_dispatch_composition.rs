@@ -21,6 +21,7 @@ use gobby_ingress::{
         project::ProjectReads,
         rules::HookDiscovery,
     },
+    receipt_store::HubReceiptPreparation,
     seams::HookHandlers,
     sessions::{
         activation::DeferredMaterialization,
@@ -32,7 +33,6 @@ use gobby_ingress::{
 };
 use gobby_sessions::{
     hook_rows::{HookList, HookRows},
-    mutate::StatusSink,
     processor::Processor,
     refs::{SessionReference, resolve_session_ref, resolve_session_ref_in_project},
 };
@@ -45,11 +45,11 @@ use gobby_workflows::{
 use uuid::Uuid;
 
 use crate::{
-    front_door::hook_runtime::policy::{SessionActivation, UnboundActivation, reconcile_ahead},
+    front_door::hook_runtime::policy::{SessionActivation, reconcile_ahead},
     hook_activation_reconcile::{
         ActivationReconcile, AgentRunRecovery, DefaultAgentActivation, TerminalPickupBackfill,
     },
-    hook_preparation::HookPreparationOwner,
+    hook_preparation::{HookPreparationOwner, SessionStartTranscriptActivation},
     hook_preparation_composition::ComposedPreparationOwner,
     hook_resume_finalize::ManagedResumeOwner,
     lifecycle::worker_ops::WorkerOps,
@@ -454,16 +454,19 @@ impl TranscriptRegistration for HubTranscriptRegistration<'_> {
 /// Dormant owners the flip composes; nothing calls them outside tests until activation.
 impl HookDispatchComposition<'_> {
     /// The hook manager with the hub's single receipt preparation.
-    pub fn receipt_manager(_pool: Arc<Pool>) -> HookManager {
-        HookManager::default()
+    pub fn receipt_manager(pool: Arc<Pool>) -> HookManager {
+        HookManager::default().with_receipt_preparation(Arc::new(HubReceiptPreparation::new(
+            pool,
+            Arc::new(chrono::Utc::now),
+        )))
     }
 
     /// The SessionStart transcript recheck, then the reconcile body, as one activation.
+    /// `transcript` must be built for the same pool and hub machine.
     pub fn session_activation(
         pool: Arc<Pool>,
-        _status: StatusSink,
-        _coordinator: Arc<SessionCoordinator>,
         hub_machine: Uuid,
+        transcript: SessionStartTranscriptActivation,
         runs: Arc<dyn AgentRunRecovery>,
         pickup: Arc<dyn TerminalPickupBackfill>,
         agents: Arc<dyn DefaultAgentActivation>,
@@ -471,7 +474,7 @@ impl HookDispatchComposition<'_> {
         ActivationReconcile::new(
             pool,
             hub_machine,
-            Arc::new(UnboundActivation),
+            Arc::new(transcript),
             runs,
             pickup,
             agents,

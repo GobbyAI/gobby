@@ -19,6 +19,7 @@ use crate::{
         AgentRunLookup, AgentRunRecovery, DefaultAgentActivation, SessionStartActivation,
         TerminalPickup, TerminalPickupBackfill, VerifiedSessionStart,
     },
+    hook_preparation::SessionStartTranscriptActivation,
     hook_startup_registration::HookStartupRegistration,
 };
 
@@ -261,10 +262,11 @@ fn startup_mark_writes_refuse_an_unarmed_pool() -> Result<()> {
     })
 }
 
-/// Reconcile-body seams that confirm no run, change no column and record each activation.
-#[derive(Default)]
+/// Reconcile-body seams that confirm no run and change no column. Each activation records the
+/// session and the transcript path stored when the body reached it.
 struct BodySeams {
-    activated: Mutex<Vec<Uuid>>,
+    pool: Arc<Pool>,
+    activated: Mutex<Vec<(Uuid, Option<String>)>>,
 }
 
 impl AgentRunRecovery for BodySeams {
@@ -290,8 +292,16 @@ impl DefaultAgentActivation for BodySeams {
         &self,
         start: VerifiedSessionStart,
     ) -> BoxFut<'_, Result<SessionStartActivation, ActivationError>> {
-        self.activated.lock().unwrap().push(start.session_id);
-        Box::pin(async { Ok(SessionStartActivation::Unbound) })
+        Box::pin(async move {
+            let stored = stored_transcript(&self.pool, start.session_id)
+                .await
+                .expect("the transcript path at activation");
+            self.activated
+                .lock()
+                .unwrap()
+                .push((start.session_id, stored));
+            Ok(SessionStartActivation::Unbound)
+        })
     }
 }
 
@@ -345,8 +355,12 @@ fn session_start(session: Uuid, transcript: &Path) -> HookEvent {
 fn session_activation_rechecks_the_matched_transcript_once() -> Result<()> {
     let database = database()?;
     let home = tempfile::tempdir()?;
+    // A Codex reported transcript is accepted only under the configured Codex root.
+    let folders = gobby_sessions::transcripts::paths::TranscriptFolders::new(home.path(), None);
+    let codex_root = home.path().join(".codex/sessions");
+    std::fs::create_dir_all(&codex_root)?;
     let transcript = |session: Uuid| -> Result<std::path::PathBuf> {
-        let path = home.path().join(format!("rollout-{session}.jsonl"));
+        let path = codex_root.join(format!("rollout-{session}.jsonl"));
         std::fs::write(
             &path,
             json!({"type": "session_meta", "payload": {"id": session, "originator": "codex-tui"}})
@@ -361,12 +375,21 @@ fn session_activation_rechecks_the_matched_transcript_once() -> Result<()> {
         )?);
         seed(&pool).await?;
         seed_codex_rows(&pool).await?;
-        let seams = Arc::new(BodySeams::default());
-        let activation = HookDispatchComposition::session_activation(
+        let seams = Arc::new(BodySeams {
+            pool: Arc::clone(&pool),
+            activated: Mutex::default(),
+        });
+        let transcript_activation = SessionStartTranscriptActivation::new(
             Arc::clone(&pool),
             Arc::new(|_| {}),
             Arc::new(SessionCoordinator::default()),
             HUB,
+            Some(folders),
+        );
+        let activation = HookDispatchComposition::session_activation(
+            Arc::clone(&pool),
+            HUB,
+            transcript_activation,
             seams.clone(),
             seams.clone(),
             seams.clone(),
@@ -406,8 +429,8 @@ fn session_activation_rechecks_the_matched_transcript_once() -> Result<()> {
         );
         assert_eq!(
             *seams.activated.lock().unwrap(),
-            vec![MATCHED],
-            "the reconcile body runs once, for the matched row only"
+            vec![(MATCHED, Some(path.to_string_lossy().into_owned()))],
+            "the reconcile body runs once, for the matched row only, after the recheck recorded it"
         );
         Ok(())
     })
