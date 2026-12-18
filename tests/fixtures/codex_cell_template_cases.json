@@ -34,6 +34,40 @@
       "typed": {"session": "5", "sole": "5"}
     },
     {
+      "id": "line_comment_ends_at_carriage_return",
+      "source": "// x\rtools.exec_command({cmd:y});",
+      "calls": null,
+      "command": null,
+      "reach": true
+    },
+    {
+      "id": "line_comment_ends_at_line_separator",
+      "source": "// x tools.exec_command({cmd:y});",
+      "calls": null,
+      "command": null,
+      "reach": true
+    },
+    {
+      "id": "line_comment_ends_at_paragraph_separator",
+      "source": "// x tools.exec_command({cmd:y});",
+      "calls": null,
+      "command": null,
+      "reach": true
+    },
+    {
+      "id": "line_comment_ends_at_carriage_return_before_template",
+      "source": "// x\rconst t = `${tools.exec_command({cmd:y})}`;",
+      "calls": null,
+      "command": null,
+      "reach": true
+    },
+    {
+      "id": "literal_exec_after_carriage_return_comment",
+      "source": "// note\rtext(await tools.exec_command({cmd:\"pwd\",workdir:\"/repo\"}));",
+      "calls": ["pwd"],
+      "command": "pwd"
+    },
+    {
       "id": "template_substitution_in_cmd",
       "source": "text(await tools.exec_command({cmd:`echo ${x}`,workdir:\"/repo\"}));",
       "calls": null,

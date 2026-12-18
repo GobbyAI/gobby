@@ -692,6 +692,46 @@ mod tests {
     }
 
     #[test]
+    fn running_session_from_unreadable_cell_names_why_it_blocks_the_proof() -> std::io::Result<()> {
+        let directory = private_directory()?;
+        let path = directory.path().join("session.jsonl");
+        let records = [
+            serde_json::json!({"type": "response_item", "payload": {
+                "type": "custom_tool_call", "name": "exec", "call_id": "launch",
+                "input": "const run = tools[\"exec_\" + \"command\"]; const r = await run({cmd:\"pytest\",workdir:\"/repo\",tty:true,yield_time_ms:1000}); text(r);"
+            }}),
+            serde_json::json!({"type": "response_item", "payload": {
+                "type": "custom_tool_call_output", "call_id": "launch",
+                "output": "Script running with cell ID cell-0\nWall time 31.2 seconds\nOutput:\n"
+            }}),
+            serde_json::json!({"type": "response_item", "payload": {
+                "type": "function_call", "name": "wait", "call_id": "wait-0",
+                "arguments": "{\"cell_id\": \"cell-0\", \"yield_time_ms\": 30000}"
+            }}),
+            serde_json::json!({"type": "response_item", "payload": {
+                "type": "function_call_output", "call_id": "wait-0",
+                "output": [{"type": "input_text", "text": "{\"session_id\": 801, \"output\": \"still running\"}"}]
+            }}),
+        ];
+        let text: String = records.iter().map(|record| format!("{record}\n")).collect();
+        std::fs::write(&path, text)?;
+        let roots = TranscriptRoots {
+            transcript_roots: &[directory.path().to_path_buf()],
+            archive_dir: directory.path(),
+        };
+        let row = session(&path);
+        let observations =
+            SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(&row), &roots);
+        assert_eq!(
+            observations.pending_shell_call(&Map::new(), "printf hello"),
+            Some(PendingShell::Refused {
+                reason: UNREADABLE_CELL.into(),
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
     fn missing_session_or_rollout_declines_observations() -> std::io::Result<()> {
         let directory = private_directory()?;
         let row = session(&directory.path().join("unavailable.jsonl"));
