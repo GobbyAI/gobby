@@ -12,6 +12,8 @@ use gobby_projects::projects::cwd_marker_checkout::RegistrationEffects;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+use crate::hook_execution::Logs;
+
 const PROJECT: &str = "3f0c6b1e-5d2a-4c8e-9a71-0b6d2e4f8c19";
 
 struct Layout {
@@ -427,6 +429,111 @@ fn the_registration_effect_links_with_its_bound_build_root() -> Result<()> {
     assert_eq!(
         fs::read_link(layout.target()).ok(),
         Some(layout.desired(PROJECT))
+    );
+    Ok(())
+}
+
+/// The warn-level lines `run` logs, as Python's `logger.warning` calls in
+/// `link_checkout_cargo_target` and `exclude_checkout_target` would.
+fn warnings<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let value = tracing::subscriber::with_default(subscriber, run);
+    let lines = logs
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("WARN"))
+        .collect();
+    (value, lines)
+}
+
+#[test]
+fn a_clean_link_logs_no_warning() -> Result<()> {
+    let layout = Layout::cargo()?;
+
+    let (linked, warned) = warnings(|| layout.link());
+
+    assert!(linked);
+    assert_eq!(warned, Vec::<String>::new());
+    Ok(())
+}
+
+/// Python debug-logs a foreign link and warns about nothing.
+#[test]
+fn a_foreign_link_logs_no_warning() -> Result<()> {
+    let layout = Layout::cargo()?;
+    let foreign = layout.root.join("hand-made");
+    fs::create_dir(&foreign)?;
+    symlink(&foreign, layout.target())?;
+
+    let (linked, warned) = warnings(|| layout.link());
+
+    assert!(!linked);
+    assert_eq!(warned, Vec::<String>::new());
+    Ok(())
+}
+
+/// cargo_target.py:283 "Failed to link Cargo target"; the event names the step and
+/// the error kind, never the checkout path.
+#[test]
+fn a_failed_link_logs_one_warning() -> Result<()> {
+    let layout = Layout::cargo()?;
+    fs::write(&layout.build, "a file where the build root belongs")?;
+
+    let (linked, warned) = warnings(|| layout.link());
+
+    assert!(!linked);
+    let [line] = warned.as_slice() else {
+        panic!("expected one warning, got {warned:?}");
+    };
+    assert!(line.contains("checkout Cargo target link failed"), "{line}");
+    assert!(
+        !line.contains(&*layout.checkout.to_string_lossy()),
+        "{line}"
+    );
+    Ok(())
+}
+
+/// cargo_target.py:309 "Failed to exclude the checkout target link"; the link
+/// still counts.
+#[test]
+fn a_failed_exclude_logs_one_warning() -> Result<()> {
+    let layout = Layout::cargo()?;
+    fs::create_dir_all(layout.checkout.join(".git/info/exclude"))?;
+
+    let (linked, warned) = warnings(|| layout.link());
+
+    assert!(linked);
+    let [line] = warned.as_slice() else {
+        panic!("expected one warning, got {warned:?}");
+    };
+    assert!(line.contains("checkout target exclude failed"), "{line}");
+    assert!(
+        !line.contains(&*layout.checkout.to_string_lossy()),
+        "{line}"
+    );
+    Ok(())
+}
+
+/// The registration writer's warnings are operator text, logged as Python logs them.
+#[test]
+fn the_registration_effect_logs_its_warning() -> Result<()> {
+    let layout = Layout::cargo()?;
+    let effects = CheckoutRegistrationEffects::new(layout.build.clone());
+
+    let ((), warned) = warnings(|| effects.warn("Refused stale marker refresh at /x"));
+
+    let [line] = warned.as_slice() else {
+        panic!("expected one warning, got {warned:?}");
+    };
+    assert!(
+        line.contains("Refused stale marker refresh at /x"),
+        "{line}"
     );
     Ok(())
 }
