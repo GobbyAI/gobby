@@ -201,6 +201,11 @@ fn deliver_snapshot(
     }
 }
 
+/// Python `is_external_source`: the untrusted source tier.
+pub(crate) fn is_external_source(source_type: Option<&str>) -> bool {
+    matches!(source_type, Some("hub" | "github" | "zip" | "url"))
+}
+
 fn serve_scan_error(
     scanner: &mut Scanner,
     skill: &DeliveryDocument,
@@ -208,7 +213,7 @@ fn serve_scan_error(
     content: &str,
 ) -> Option<String> {
     let source = skill.source_type.as_deref()?;
-    if !matches!(source, "hub" | "github" | "zip" | "url") {
+    if !is_external_source(Some(source)) {
         return None;
     }
     let (mode, path) = match path {
