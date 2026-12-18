@@ -1,12 +1,18 @@
 //! One job run: a single-instance slot, a cooperative deadline under the job's Python
 //! timeout name, the driver's stop, and a join that turns a panic into that job's failure.
+//! Replaces the timeouts Python passed to each `gcode` subprocess (for example
+//! src/gobby/code_index/maintenance.py:121-184 and nightly_repair.py:137-150) and its
+//! `_running` guard (nightly_repair.py:94-101), under coordinator ruling 06425582: the work
+//! runs in process, so the timeout is a cooperative deadline under the same setting name.
 
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gobby_core::periodic::{NativeOutcome, NativeStop};
+use tokio::sync::oneshot;
 
 /// A job's name and the Python setting its timeout comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,12 +32,21 @@ pub struct JobGuard(Arc<AtomicBool>);
 impl JobSlot {
     /// Take the slot, or `None` while another run holds it.
     pub fn try_begin(&self) -> Option<JobGuard> {
-        None
+        self.0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| JobGuard(Arc::clone(&self.0)))
     }
 
     /// Whether a run holds the slot.
     pub fn is_busy(&self) -> bool {
-        false
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -68,29 +83,48 @@ impl JobCtx {
     /// A context whose deadline is `timeout` from now.
     pub fn new(timeout: Duration) -> Self {
         Self {
-            deadline: Instant::now() + timeout,
+            deadline: deadline_after(timeout),
             cancel: Arc::default(),
         }
     }
 
     /// `Err` once the run is stopped or its deadline has passed; a stop wins.
     pub fn checkpoint(&self) -> Result<(), Interrupted> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(Interrupted::Stopped);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(Interrupted::Deadline);
+        }
         Ok(())
     }
 
     /// A child for one step: its deadline is the sooner of `timeout` from now and this
     /// context's, and it shares this context's stop.
-    pub fn step(&self, _timeout: Duration) -> JobCtx {
-        self.clone()
+    pub fn step(&self, timeout: Duration) -> JobCtx {
+        JobCtx {
+            deadline: deadline_after(timeout).min(self.deadline),
+            cancel: Arc::clone(&self.cancel),
+        }
     }
 
     /// The time left before the deadline, zero once it has passed.
     pub fn remaining(&self) -> Duration {
-        Duration::ZERO
+        self.deadline.saturating_duration_since(Instant::now())
     }
 
     /// Ask the run to stop at its next checkpoint.
-    pub fn cancel(&self) {}
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+/// `timeout` from now; a timeout past what `Instant` can hold waits about a century.
+fn deadline_after(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout)
+        .or_else(|| now.checked_add(Duration::from_secs(100 * 365 * 24 * 3600)))
+        .unwrap_or(now)
 }
 
 /// How one run ended.
@@ -109,12 +143,44 @@ pub enum JobOutcome<T> {
 impl<T> JobOutcome<T> {
     /// The periodic driver's view of this run of `spec`; `count` is reported for a
     /// completed run. A slot held by another run is a skip, not a failure.
-    pub fn native(&self, _spec: &JobSpec, _count: Option<u64>) -> NativeOutcome {
-        NativeOutcome {
+    pub fn native(&self, spec: &JobSpec, count: Option<u64>) -> NativeOutcome {
+        let failed = |error: String| NativeOutcome {
             ok: false,
-            error: None,
+            error: Some(error),
             next_delay: None,
             count: None,
+        };
+        match self {
+            Self::Completed(_) => NativeOutcome {
+                ok: true,
+                error: None,
+                next_delay: None,
+                count,
+            },
+            Self::AlreadyRunning => NativeOutcome {
+                ok: true,
+                error: None,
+                next_delay: None,
+                count: None,
+            },
+            Self::DeadlineExceeded(timeout) => failed(format!(
+                "{} exceeded its {} deadline of {}s",
+                spec.name,
+                spec.timeout_key,
+                timeout.as_secs_f64()
+            )),
+            Self::Stopped => failed(format!("{} stopped", spec.name)),
+            Self::Panicked => failed(format!("{} panicked", spec.name)),
+            Self::Failed(error) => failed(error.clone()),
+        }
+    }
+
+    fn from_result(result: Result<T, JobError>, timeout: Duration) -> Self {
+        match result {
+            Ok(value) => Self::Completed(value),
+            Err(JobError::Interrupted(Interrupted::Deadline)) => Self::DeadlineExceeded(timeout),
+            Err(JobError::Interrupted(Interrupted::Stopped)) => Self::Stopped,
+            Err(JobError::Failed(error)) => Self::Failed(error),
         }
     }
 }
@@ -123,32 +189,88 @@ impl<T> JobOutcome<T> {
 /// deadline and the driver's stop. Returns at the deadline or the stop without waiting
 /// for work that ignores them; the slot stays held until that work ends.
 pub async fn run_blocking<T, F>(
-    _spec: &JobSpec,
-    _slot: &JobSlot,
-    _timeout: Duration,
-    _stop: NativeStop,
-    _work: F,
+    spec: &JobSpec,
+    slot: &JobSlot,
+    timeout: Duration,
+    mut stop: NativeStop,
+    work: F,
 ) -> JobOutcome<T>
 where
     T: Send + 'static,
     F: FnOnce(&JobCtx) -> Result<T, JobError> + Send + 'static,
 {
-    JobOutcome::Failed("job runner is not built".to_string())
+    let Some(guard) = slot.try_begin() else {
+        return JobOutcome::AlreadyRunning;
+    };
+    let ctx = JobCtx::new(timeout);
+    let work_ctx = ctx.clone();
+    let (sender, mut receiver) = oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name(spec.name.to_string())
+        .spawn(move || {
+            let _guard = guard;
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| work(&work_ctx)));
+            let _ = sender.send(result);
+        });
+    if let Err(error) = spawned {
+        return JobOutcome::Failed(format!("{} could not start its thread: {error}", spec.name));
+    }
+    tokio::select! {
+        biased;
+        joined = &mut receiver => match joined {
+            Ok(Ok(result)) => JobOutcome::from_result(result, timeout),
+            Ok(Err(_)) | Err(_) => JobOutcome::Panicked,
+        },
+        () = stop.stopped() => {
+            ctx.cancel();
+            JobOutcome::Stopped
+        }
+        () = tokio::time::sleep_until(ctx.deadline.into()) => {
+            ctx.cancel();
+            JobOutcome::DeadlineExceeded(timeout)
+        }
+    }
 }
 
 /// Run async work as its own task under the job's slot, its deadline and the driver's
 /// stop. The work is dropped at the deadline or the stop, as Python's `wait_for` cancels.
 pub async fn run_async<T, F, Fut>(
     _spec: &JobSpec,
-    _slot: &JobSlot,
-    _timeout: Duration,
-    _stop: NativeStop,
-    _work: F,
+    slot: &JobSlot,
+    timeout: Duration,
+    mut stop: NativeStop,
+    work: F,
 ) -> JobOutcome<T>
 where
     T: Send + 'static,
     F: FnOnce(JobCtx) -> Fut,
     Fut: Future<Output = Result<T, JobError>> + Send + 'static,
 {
-    JobOutcome::Failed("job runner is not built".to_string())
+    let Some(guard) = slot.try_begin() else {
+        return JobOutcome::AlreadyRunning;
+    };
+    let ctx = JobCtx::new(timeout);
+    let future = work(ctx.clone());
+    let mut handle = tokio::spawn(async move {
+        let _guard = guard;
+        future.await
+    });
+    tokio::select! {
+        biased;
+        joined = &mut handle => match joined {
+            Ok(result) => JobOutcome::from_result(result, timeout),
+            Err(error) if error.is_panic() => JobOutcome::Panicked,
+            Err(_) => JobOutcome::Stopped,
+        },
+        () = stop.stopped() => {
+            ctx.cancel();
+            handle.abort();
+            JobOutcome::Stopped
+        }
+        () = tokio::time::sleep_until(ctx.deadline.into()) => {
+            ctx.cancel();
+            handle.abort();
+            JobOutcome::DeadlineExceeded(timeout)
+        }
+    }
 }

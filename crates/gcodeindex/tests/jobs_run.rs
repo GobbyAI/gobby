@@ -82,7 +82,8 @@ fn step_takes_the_sooner_deadline_and_shares_the_stop() {
 
     assert_eq!(expired_step.checkpoint(), Err(Interrupted::Deadline));
     assert_eq!(parent.checkpoint(), Ok(()));
-    assert!(long_step.remaining() <= parent.remaining());
+    let parent_left = parent.remaining();
+    assert!(long_step.remaining() <= parent_left, "capped by the parent");
     assert!(long_step.remaining() > LONG - Duration::from_secs(5));
     parent.cancel();
     assert_eq!(long_step.checkpoint(), Err(Interrupted::Stopped));
