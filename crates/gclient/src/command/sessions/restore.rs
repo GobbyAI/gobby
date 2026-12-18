@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::dirty_paths::{failure, refusal_detail, LOGIN_HINT};
-use super::{missing_value, nonempty, option_parts, stdout, usage, SHOW_PATH};
+use super::{missing_value, no_value, nonempty, option_parts, stdout, usage, SHOW_PATH};
 use crate::command::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
 
 const SYNTAX: &str = "Usage: gobby sessions restore [OPTIONS] [SESSION_REF]";
@@ -78,7 +78,7 @@ pub(super) async fn run(
 /// Click's order: parse every argument, then the command body's own checks.
 fn parse(arguments: &[String]) -> Result<(&str, bool), OperatorOutput> {
     let invalid = |problem: &str| usage(SYNTAX, COMMAND, problem);
-    let (mut all, mut path, mut json_format) = (false, false, false);
+    let (mut all, mut path, mut json_format, mut help) = (false, false, false, false);
     let mut positionals = Vec::new();
     let mut scanning_options = true;
     let mut remaining = arguments.iter().map(String::as_str);
@@ -92,12 +92,11 @@ fn parse(arguments: &[String]) -> Result<(&str, bool), OperatorOutput> {
             continue;
         }
         match option_parts(raw) {
-            ("--help", None) => return Err(stdout(format!("{SYNTAX}{HELP}"))),
+            // Click answers --help only after every argument parses.
+            ("--help", None) => help = true,
             ("--all", None) => all = true,
             ("--json", None) => json_format = true,
-            (flag @ ("--help" | "--all" | "--json"), Some(_)) => {
-                return Err(invalid(&format!("Option '{flag}' does not take a value.")));
-            }
+            (flag @ ("--help" | "--all" | "--json"), Some(_)) => return Err(no_value(flag)),
             (flag @ ("-p" | "--path"), attached) => {
                 attached
                     .or_else(|| remaining.next())
@@ -106,6 +105,9 @@ fn parse(arguments: &[String]) -> Result<(&str, bool), OperatorOutput> {
             }
             (flag, _) => return Err(invalid(&format!("No such option '{flag}'."))),
         }
+    }
+    if help {
+        return Err(stdout(format!("{SYNTAX}{HELP}")));
     }
     let reference = match positionals.as_slice() {
         [] => None,

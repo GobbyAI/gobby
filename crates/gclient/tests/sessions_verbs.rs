@@ -156,6 +156,26 @@ async fn list_rejects_unresolved_project_before_listing() {
     }
 }
 
+#[tokio::test]
+async fn list_and_stats_print_only_the_status_of_a_list_server_error() {
+    for verb in ["list", "stats"] {
+        for status in [500, 504] {
+            let daemon = MockDaemon::start("operator").await;
+            daemon.enqueue("GET", LIST_PATH, status, json!({"detail": "server detail"}));
+            let client =
+                OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+            let cwd = project_dir();
+            let output = sessions::run(&[verb.to_owned()], cwd.path(), &client).await;
+            assert_eq!(
+                (output.exit, output.stdout.as_str(), output.stderr),
+                (1, "", format!("daemon returned HTTP {status}\n")),
+                "{verb} {status}"
+            );
+            assert_eq!(daemon.requests().len(), 1, "{verb} {status}");
+        }
+    }
+}
+
 async fn show_replay(name: &str, result: Value) -> usize {
     let case = golden(name);
     let daemon = MockDaemon::start("operator").await;

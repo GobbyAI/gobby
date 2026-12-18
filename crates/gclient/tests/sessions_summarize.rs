@@ -454,6 +454,76 @@ async fn summarize_all_saves_to_database_and_the_default_directory() {
     );
 }
 
+const TILDE_TEST: &str =
+    "sessions_summarize::summarize_tilde_path_with_repeated_separators_stays_under_home";
+const TILDE_CHILD: &str = "GCLIENT_TEST_TILDE_OUTSIDE";
+
+/// `Path.expanduser`: separators repeated after the tilde stay under `HOME`.
+///
+/// The parent reruns this test in a child process whose `HOME` is a temp dir. The
+/// suffix names a second temp dir, so a rooted join and the correct home-relative
+/// join both land in disposable storage.
+#[test]
+fn summarize_tilde_path_with_repeated_separators_stays_under_home() {
+    if let Some(outside) = std::env::var_os(TILDE_CHILD) {
+        let home = std::env::var_os("HOME").expect("child HOME");
+        return tilde_child(Path::new(&home), Path::new(&outside));
+    }
+    let home = tempfile::tempdir().expect("temp home");
+    let outside = tempfile::tempdir().expect("temp outside");
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([TILDE_TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .env("HOME", home.path())
+        .env(TILDE_CHILD, outside.path())
+        .output()
+        .expect("child test");
+    assert!(
+        child.status.success(),
+        "child failed:\n{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(
+        std::fs::read_dir(outside.path()).expect("outside").count(),
+        0,
+        "nothing written outside HOME"
+    );
+}
+
+fn tilde_child(home: &Path, outside: &Path) {
+    let suffix = outside
+        .to_str()
+        .expect("utf-8 temp path")
+        .trim_start_matches('/');
+    let raw = format!("~//{suffix}//notes//");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let daemon = MockDaemon::start("operator").await;
+        lookup(&daemon, row(json!(TRANSCRIPT)));
+        generated(&daemon, reply("# Summary\n", false, facts(), Value::Null));
+        let cwd = project_dir();
+        let before = now();
+        let args = ["-s", SESSION, "--output", "file", "--path", &raw];
+        let output = run_in(&cwd, &args, &daemon).await;
+        let after = now();
+        assert_eq!((output.exit, output.stderr.as_str()), (0, ""));
+        let dir = home.join(suffix).join("notes");
+        let (name, text) = summary_file(&dir, (before, after));
+        assert_eq!(text, "# Summary\n");
+        let shown = dir.join(&name).display().to_string();
+        assert_eq!(
+            output.stdout,
+            format!(
+                "Saved summary to file: {shown}\n{}  File: {shown}\n",
+                created("file", Some(10))
+            )
+        );
+    });
+}
+
 #[tokio::test]
 async fn summarize_file_write_failure_is_reported_and_exits_zero() {
     let daemon = MockDaemon::start("operator").await;
@@ -702,6 +772,21 @@ async fn summarize_lookup_and_list_failures_stop_before_the_generate_route() {
         (1, "", "Error: invalid session list response\n")
     );
     assert_eq!(daemon.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn summarize_prints_only_the_status_of_a_list_server_error() {
+    for status in [500, 504] {
+        let daemon = MockDaemon::start("operator").await;
+        daemon.enqueue("GET", LIST_PATH, status, json!({"detail": "server detail"}));
+        let output = summarize(&[], &daemon).await;
+        assert_eq!(
+            (output.exit, output.stdout.as_str(), output.stderr),
+            (1, "", format!("Error: daemon returned HTTP {status}\n")),
+            "{status}"
+        );
+        assert_eq!(daemon.requests().len(), 1, "{status}");
+    }
 }
 
 /// Click parses every argument first: a parse error after `--help` wins, while `--help`
