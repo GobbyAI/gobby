@@ -294,6 +294,20 @@ async fn refused_unlaunched_exits_change_nothing() -> Result<()> {
             NODE,
             exit(RUN, TERM, false),
         ),
+        (
+            "encoded reconciliation pending",
+            r#""{\"reconciliation_pending\": true}""#,
+            "live",
+            NODE,
+            exit(RUN, TERM, false),
+        ),
+        (
+            "encoded provisional resume",
+            r#""{\"daemon_stop_resume_phase\": \"prepared\"}""#,
+            "pending",
+            NODE,
+            exit(RUN, TERM, false),
+        ),
     ];
     for (case, metadata, terminal_state, machine, report) in cases {
         let Some(fixture) = Fixture::new("running", metadata, terminal_state).await? else {

@@ -121,8 +121,14 @@ pub async fn fail_pending_in(
     tx: &Transaction<'_>,
     terminal_id: Uuid,
 ) -> Result<bool, RepositoryError> {
-    let _ = (tx, terminal_id);
-    Ok(false)
+    Ok(tx
+        .execute(
+            "UPDATE terminals SET state='exited', updated_at=now()
+             WHERE id=$1::text::uuid AND state='pending'",
+            &[&terminal_id.to_string()],
+        )
+        .await?
+        == 1)
 }
 
 /// Mark a live or orphaned terminal exited in the caller's transaction, keeping its
@@ -132,8 +138,14 @@ pub async fn mark_exited_in(
     tx: &Transaction<'_>,
     terminal_id: Uuid,
 ) -> Result<bool, RepositoryError> {
-    let _ = (tx, terminal_id);
-    Ok(false)
+    Ok(tx
+        .execute(
+            "UPDATE terminals SET state='exited', updated_at=now()
+             WHERE id=$1::text::uuid AND state IN ('live', 'orphaned')",
+            &[&terminal_id.to_string()],
+        )
+        .await?
+        == 1)
 }
 
 pub async fn get_for_update(

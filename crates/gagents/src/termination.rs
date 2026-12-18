@@ -313,18 +313,41 @@ pub(crate) async fn store_ending(
     Ok(())
 }
 
-/// End a run as failed with `error` in the caller's transaction, stopping nothing and
-/// changing no terminal; its sessions expire. Its stored result and counts are kept.
-/// The caller holds the run's row lock and has checked that the run is still pending or
-/// running.
+/// End a pending or running run as failed with `error` in the caller's transaction,
+/// stopping nothing and changing no terminal; its sessions expire. Its stored result and
+/// counts are kept. Returns `false`, changing nothing, when the run is missing or no longer
+/// pending or running.
 pub async fn fail_run_in(
     tx: &Transaction<'_>,
     sessions: StatusSink,
     run_id: Uuid,
     error: &str,
-) -> Result<(), RunReadError> {
-    let _ = (tx, sessions, run_id, error);
-    Ok(())
+) -> Result<bool, RunReadError> {
+    if tx
+        .query_opt(
+            "SELECT 1 FROM agent_runs
+             WHERE id = $1 AND status IN ('pending', 'running') FOR UPDATE",
+            &[&run_id],
+        )
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    let ending = RunEnding {
+        run_id,
+        terminal_id: None,
+        status: RunStatus::Error,
+        error: Some(error),
+        result: None,
+        terminal_reason: None,
+        counters: None,
+        sandbox_violations: None,
+        held_terminals: &[],
+        composed: None,
+    };
+    store_ending(tx, sessions, &ending).await?;
+    Ok(true)
 }
 
 /// What a terminator records before it captures or stops anything.
