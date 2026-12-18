@@ -15,6 +15,7 @@ pub mod polling;
 mod query;
 pub mod rate_limiter;
 pub mod runtime;
+pub mod send;
 pub mod store;
 pub mod teams_webhook;
 pub mod telegram_adapter;

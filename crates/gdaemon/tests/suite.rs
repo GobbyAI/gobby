@@ -113,6 +113,9 @@ mod child_watchdog;
 #[path = "cli_contract.rs"]
 mod cli_contract;
 
+#[cfg(unix)]
+mod comms_send_ops;
+
 #[path = "compare.rs"]
 mod compare;
 
