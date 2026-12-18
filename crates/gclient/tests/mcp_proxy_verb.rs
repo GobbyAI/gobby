@@ -465,6 +465,41 @@ async fn an_unregistered_or_invalid_marker_is_no_project() {
 }
 
 #[tokio::test]
+async fn a_code_index_root_does_not_hide_the_project_marker() {
+    // Python walks up to the nearest `.gobby/project.json` and ignores `gcode.json`.
+    let checkout = marked(PROJECT);
+    let nested = checkout.path().join("nested");
+    std::fs::create_dir_all(nested.join(".gobby")).expect("nested marker dir");
+    std::fs::write(
+        nested.join(".gobby").join("gcode.json"),
+        json!({"project_id": "c5b00000-0000-4000-8000-000000000009"}).to_string(),
+    )
+    .expect("code index marker");
+    let (output, requests) = run_words(
+        &["list-servers"],
+        &nested,
+        vec![
+            registered(),
+            (
+                "GET",
+                "/api/mcp/servers".to_owned(),
+                200,
+                json!({"servers": []}),
+            ),
+        ],
+    )
+    .await;
+    printed(&output, "No MCP servers configured.\n");
+    assert_eq!(
+        targets(&requests),
+        [
+            format!("GET /api/projects/{PROJECT}"),
+            format!("GET /api/mcp/servers?project_id={PROJECT}"),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_marker_id_is_sent_in_canonical_form() {
     let checkout = marked(&PROJECT.to_uppercase());
     let (output, requests) = run_words(
