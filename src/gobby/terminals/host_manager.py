@@ -32,7 +32,12 @@ from gobby.terminals.host_event_reader import InputActivitySink, arm_events
 from gobby.terminals.host_events import HostEventStream
 from gobby.terminals.host_identity import PidIdentity, is_live_gterm, pid_matches_ping
 from gobby.terminals.host_launchd import Runner as LaunchctlRunner
-from gobby.terminals.host_launchd import bootout_exited_job, job_label, launch_or_none
+from gobby.terminals.host_launchd import (
+    bootout_exited_job,
+    host_job_running,
+    job_label,
+    launch_or_none,
+)
 from gobby.terminals.host_protocol import (
     CONTROL_PROTOCOL_VERSION,
     CONTROL_TOKEN_FILE_NAME,
@@ -722,7 +727,8 @@ class TerminalHostManager(HostShutdown):
         # A host spawned earlier that is still running may be starting. It reads
         # the token file once at startup and binds with that token, so rotating
         # now would lock the daemon out of it: wait on its socket instead.
-        if not (self._process is not None and self._process.poll() is None):
+        spawned_running = self._process is not None and self._process.poll() is None
+        if not spawned_running and not host_job_running(self.socket_dir, self._launchctl_runner):
             # Nothing spawned earlier is running, so a fresh token cannot lock
             # out a live host.
             if control_token_path(self.socket_dir).exists():

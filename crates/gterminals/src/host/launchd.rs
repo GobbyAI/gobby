@@ -241,13 +241,14 @@ pub fn host_environment(
 }
 
 /// XML 1.0 text: valid UTF-8 and only characters the spec allows. Rust `char`
-/// excludes surrogates, so only the C0 controls and U+FFFE/U+FFFF remain.
+/// excludes surrogates, so only the C0 controls and U+FFFE/U+FFFF remain. CR
+/// is refused too: a parser normalizes it to LF, which would alter the value.
 fn xml_text(value: &OsStr) -> Result<&str, LaunchdError> {
     let text = value
         .to_str()
         .ok_or(LaunchdError::Refused(Refusal::ForbiddenCharacter))?;
     let allowed = |ch: char| {
-        matches!(ch, '\t' | '\n' | '\r') || (ch >= ' ' && !matches!(ch, '\u{FFFE}' | '\u{FFFF}'))
+        matches!(ch, '\t' | '\n') || (ch >= ' ' && !matches!(ch, '\u{FFFE}' | '\u{FFFF}'))
     };
     if text.chars().all(allowed) {
         Ok(text)

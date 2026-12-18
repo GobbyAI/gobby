@@ -39,8 +39,10 @@ LAUNCHCTL_NOT_FOUND_EXIT = 113
 _NOT_LOADED_STATUS = -1
 _LABEL_PATTERN = re.compile(re.escape(LABEL_PREFIX) + rf"\.[0-9a-f]{{{LABEL_DIGEST_CHARS}}}")
 _LISTING_LABEL = re.compile(r'^\s*"Label" = "([^"]*)";$', re.MULTILINE)
-_LISTING_PID = re.compile(r'^\s*"PID" = (\d+);$', re.MULTILINE)
-_LISTING_STATUS = re.compile(r'^\s*"LastExitStatus" = (-?\d+);$', re.MULTILINE)
+_LISTING_PID = re.compile(r'^\s*"PID" = (.*)$', re.MULTILINE)
+_LISTING_STATUS = re.compile(r'^\s*"LastExitStatus" = (.*)$', re.MULTILINE)
+_PID_VALUE = re.compile(r"(\d+);")
+_STATUS_VALUE = re.compile(r"(-?\d+);")
 
 logger = logging.getLogger(__name__)
 
@@ -84,9 +86,11 @@ def job_label(socket_dir: Path) -> str:
 
 
 def _is_xml_char(ch: str) -> bool:
+    # XML 1.0 characters, minus CR: a parser normalizes it to LF, which would
+    # alter the value, so it is refused like the forbidden ones.
     code = ord(ch)
     return (
-        code in (0x9, 0xA, 0xD)
+        code in (0x9, 0xA)
         or 0x20 <= code <= 0xD7FF
         or 0xE000 <= code <= 0xFFFD
         or 0x10000 <= code <= 0x10FFFF
@@ -216,13 +220,23 @@ def job_state(label: str, *, runner: Runner) -> JobState:
     label_match = _LISTING_LABEL.search(out)
     if label_match is None or label_match.group(1) != label:
         raise LaunchdBootstrapError("unreadable_listing")
-    pid_match = _LISTING_PID.search(out)
-    status_match = _LISTING_STATUS.search(out)
     return JobState(
         loaded=True,
-        pid=int(pid_match.group(1)) if pid_match else None,
-        last_exit_status=int(status_match.group(1)) if status_match else None,
+        pid=_listing_int(out, _LISTING_PID, _PID_VALUE),
+        last_exit_status=_listing_int(out, _LISTING_STATUS, _STATUS_VALUE),
     )
+
+
+def _listing_int(listing: str, line: re.Pattern[str], value: re.Pattern[str]) -> int | None:
+    # An absent key is None. A present key whose value is unreadable is an
+    # error, never read as "no PID" (fail closed).
+    found = line.search(listing)
+    if found is None:
+        return None
+    parsed = value.fullmatch(found.group(1).strip())
+    if parsed is None:
+        raise LaunchdBootstrapError("unreadable_listing")
+    return int(parsed.group(1))
 
 
 class LaunchdHostJob:
@@ -326,6 +340,22 @@ def launch_or_none(
         return None
 
 
+def host_job_running(socket_dir: Path, runner: Runner | None) -> bool:
+    """Whether launchd reports a host running under this socket dir's label.
+
+    The spawn path asks before rotating the control token, so a live job's
+    host keeps the token it read. An unreadable record answers False: the
+    launch that follows reads it again and takes the plain spawn, whose
+    single-owner guard (pidfile, socket and ping) still applies.
+    """
+    if runner is None:
+        return False
+    try:
+        return job_state(job_label(socket_dir), runner=runner).pid is not None
+    except LaunchdError:
+        return False
+
+
 def bootout_exited_job(label: str, *, runner: Runner, uid: int) -> bool:
     """Remove launchd's record of a finished host; never touch a running one."""
     try:
@@ -363,6 +393,7 @@ __all__ = [
     "LaunchdHostLiveError",
     "LaunchdRefusedError",
     "bootout_exited_job",
+    "host_job_running",
     "job_label",
     "job_state",
     "launch_host_job",
