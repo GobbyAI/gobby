@@ -118,13 +118,19 @@ impl TelegramHttp {
         })
     }
 
-    /// Calls `method` once.
-    pub async fn call_once(
+    /// Calls `method` once, allowing it `timeout` in place of [`REQUEST_TIMEOUT`]: a long
+    /// poll holds the request open for longer than an ordinary call may take.
+    pub async fn call_within(
         &self,
         method: &str,
         payload: Option<&Value>,
+        timeout: Duration,
     ) -> Result<Map<String, Value>, TelegramHttpError> {
-        let mut request = self.client.post(format!("{}/{method}", self.base));
+        // A request's own timeout replaces the client's for that request.
+        let mut request = self
+            .client
+            .post(format!("{}/{method}", self.base))
+            .timeout(timeout);
         if let Some(payload) = payload {
             request = request.json(payload);
         }
@@ -143,6 +149,20 @@ impl TelegramHttp {
             body.extend_from_slice(&part);
         }
         read_reply(method, &self.token, status, retry_after.as_deref(), &body)
+    }
+
+    /// Calls `method` once, within [`REQUEST_TIMEOUT`].
+    pub async fn call_once(
+        &self,
+        method: &str,
+        payload: Option<&Value>,
+    ) -> Result<Map<String, Value>, TelegramHttpError> {
+        self.call_within(method, payload, REQUEST_TIMEOUT).await
+    }
+
+    /// Telegram's reason from an answer, cleaned as every error's description is.
+    pub(crate) fn clean_description(&self, text: &str) -> String {
+        safe_description(text, &self.token)
     }
 
     /// Calls `method` with [`with_retries`].
@@ -257,7 +277,7 @@ pub fn read_reply(
 /// Telegram's reason without control or format characters (bidi overrides and zero-width
 /// characters among them), line or paragraph separators, or the token. The cut comes last, so it never
 /// leaves part of a token behind.
-fn safe_description(text: &str, token: &str) -> String {
+pub(crate) fn safe_description(text: &str, token: &str) -> String {
     let mut text = text.replace(
         |ch: char| {
             matches!(
