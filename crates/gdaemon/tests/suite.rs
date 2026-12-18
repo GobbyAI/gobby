@@ -436,6 +436,9 @@ mod obs_observations;
 #[path = "obs_periodic.rs"]
 mod obs_periodic;
 
+#[path = "obs_status.rs"]
+mod obs_status;
+
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;
 
