@@ -5,6 +5,7 @@ use gobby_core::{bootstrap::RouteBackend, route_family::RouteFamily};
 use gobby_memory::{
     MEMORY, MemoryFamily,
     mcp::{
+        review_context::recall_context_descriptor,
         review_files::recall_for_files_descriptor,
         review_tools::{list_check_keys_descriptor, recall_by_class_descriptor},
     },
@@ -58,6 +59,18 @@ const CONTEXT_FAULT_SEED: &str = include_str!(
 /// plus every search the stub answered.
 const CONTEXT_ORACLE: &str = include_str!("fixtures/mem4/recall_review_context.json");
 const CONTEXT_FOREIGN: &str = "00000000-0000-0000-0000-000000000b03";
+const CONTEXT_DESCRIPTOR: &str =
+    include_str!("../../../tests/contracts/v3/memory_mcp_schema_recall_review_context.json");
+
+#[test]
+fn recall_context_descriptor_matches_python() {
+    let recording: Value = serde_json::from_str(CONTEXT_DESCRIPTOR).expect("recorded schema");
+    let expected = &recording["response"]["result"]["structuredContent"]["tool"];
+    let descriptor = recall_context_descriptor();
+    assert_eq!(descriptor.name, expected["name"]);
+    assert_eq!(descriptor.description, expected["description"]);
+    assert_eq!(descriptor.input_schema, expected["inputSchema"]);
+}
 
 #[test]
 fn list_check_keys_descriptor_matches_python() {
