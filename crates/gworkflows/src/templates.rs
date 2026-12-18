@@ -8,6 +8,7 @@
 //! filter). [`Templates`] builds all three once and never mutates them afterwards.
 
 mod ast;
+mod bounded;
 mod filters;
 mod sandbox;
 mod scoped;
