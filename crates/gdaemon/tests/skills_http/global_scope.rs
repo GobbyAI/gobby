@@ -1,5 +1,5 @@
-//! Native list, stats and create without a project id stay global, as Python's routes do,
-//! even when the host binds a default project.
+//! Native list, stats and create without a project id stay global, as Python's routes do.
+//! The family takes no default project, so a project's rows never stand in for the globals.
 
 use std::sync::Arc;
 
@@ -56,11 +56,8 @@ fn skills_http_without_project_id_stays_global_with_a_bound_default_project() ->
         .enable_all()
         .build()?;
     let (registry, _events) = runtime.block_on(async { registry(run.url()) })?;
-    let family = SkillsFamily::with_http_services(
-        Arc::clone(&registry),
-        Arc::new(Scanner::embedded()),
-        Some(project),
-    );
+    let family =
+        SkillsFamily::with_http_services(Arc::clone(&registry), Arc::new(Scanner::embedded()));
     let call = |method: Method, uri: &str, payload: Option<Value>| {
         runtime.block_on(send(&family, method, uri, operator(), payload))
     };

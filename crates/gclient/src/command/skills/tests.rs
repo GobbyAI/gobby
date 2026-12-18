@@ -456,3 +456,33 @@ async fn skills_doc_output_failure_reports_python_os_error() {
         },
     );
 }
+
+#[tokio::test]
+async fn skills_doc_output_uses_python_normalized_path_and_repr() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let base = directory.path().to_str().expect("utf-8 path");
+
+    // Python writes through `Path(output)`: empty and `.` parts and a trailing slash drop.
+    let raw = format!("{base}//./skills.md/");
+    let (output, _daemon) = run_with(&["doc", "-o", &raw], Some(doc_rows())).await;
+    assert_eq!(output, printed(&format!("Written to {raw}\n")));
+    let written = std::fs::read_to_string(directory.path().join("skills.md"))
+        .expect("documentation at the normalized path");
+    assert!(written.starts_with("# Installed Skills\n"));
+
+    // The OSError names the normalized path in full `repr` escaping, printable text kept.
+    let raw =
+        format!("{base}//missing/./it's é\t\u{1}\u{7f}\u{85}\u{a0}\u{200b}\u{e000}\u{f0000}.md");
+    let (output, _daemon) = run_with(&["doc", "-o", &raw], Some(doc_rows())).await;
+    assert_eq!(output.exit, 1);
+    assert!(output.stdout.is_empty());
+    let tail = format!(
+        ": [Errno 2] No such file or directory: \
+         \"{base}/missing/it's é\\t\\x01\\x7f\\x85\\xa0\\u200b\\ue000\\U000f0000.md\"\n"
+    );
+    assert!(
+        output.stderr.ends_with(&tail),
+        "stderr {:?} should end with {tail:?}",
+        output.stderr
+    );
+}
