@@ -775,3 +775,320 @@ async fn an_undefined_attribute_of_a_computed_value_keeps_a_generic_message() {
     );
     assert!(report.valid());
 }
+
+// Helper arity (RULE-1C). Python's dry run wraps each helper that needs runtime context in
+// `inspect.Signature.bind`, so a reached call that cannot bind is an error: `evaluation` in a
+// condition, `template` in a template. A call that binds stays an `unresolved` warning, and a
+// call the run never reaches is not checked. Arity messages are CPython's text, so they stay
+// uncompared.
+
+/// A rule whose top-level `when` is `when`, with a plain effect.
+async fn arity_when(when: &str) -> RuleValidationReport {
+    run("fixture-arity", rule(Some(when), block("fixture"))).await
+}
+
+/// A rule whose effect reason is the template `reason`.
+async fn arity_template(reason: &str) -> RuleValidationReport {
+    run("fixture-arity", rule(None, block(reason))).await
+}
+
+/// A closure-event rule whose `when` is `when`.
+async fn arity_closure(when: &str) -> RuleValidationReport {
+    let definition = json!({"event": "task_close", "when": when, "effects": [block("fixture")]});
+    run("fixture-arity", definition).await
+}
+
+fn reason_trace(reason: &str) -> Value {
+    json!([["block", {"type": "block", "reason": reason}]])
+}
+
+#[tokio::test]
+async fn a_zero_argument_helper_called_with_an_argument_is_an_evaluation_error() {
+    let report = arity_when("has_active_agent_wait(1)").await;
+    assert_report!(
+        &report,
+        &[("when", Evaluation, Error, None)],
+        fixture_block(),
+        false
+    );
+}
+
+#[tokio::test]
+async fn a_zero_argument_helper_called_with_a_keyword_is_an_evaluation_error() {
+    let report = arity_when("has_active_agent_wait(x=1)").await;
+    assert_report!(
+        &report,
+        &[("when", Evaluation, Error, None)],
+        fixture_block(),
+        false
+    );
+}
+
+#[tokio::test]
+async fn a_zero_argument_helper_called_bare_stays_unresolved() {
+    let report = arity_when("has_active_agent_wait()").await;
+    assert_report!(
+        &report,
+        &[("when", Unresolved, Warning, None)],
+        fixture_block(),
+        true
+    );
+}
+
+#[tokio::test]
+async fn a_one_argument_helper_called_without_it_is_an_evaluation_error() {
+    let report = arity_when("skill_loaded()").await;
+    assert_report!(
+        &report,
+        &[("when", Evaluation, Error, None)],
+        fixture_block(),
+        false
+    );
+}
+
+#[tokio::test]
+async fn a_one_argument_helper_called_with_two_is_an_evaluation_error() {
+    let report = arity_when("skill_loaded('a', 'b')").await;
+    assert_report!(
+        &report,
+        &[("when", Evaluation, Error, None)],
+        fixture_block(),
+        false
+    );
+}
+
+#[tokio::test]
+async fn a_one_argument_helper_given_only_an_unknown_keyword_is_an_evaluation_error() {
+    let report = arity_when("skill_loaded(other='a')").await;
+    assert_report!(
+        &report,
+        &[("when", Evaluation, Error, None)],
+        fixture_block(),
+        false
+    );
+}
+
+#[tokio::test]
+async fn a_one_argument_helper_given_its_argument_twice_is_an_evaluation_error() {
+    let report = arity_when("skill_loaded('a', name='a')").await;
+    assert_report!(
+        &report,
+        &[("when", Evaluation, Error, None)],
+        fixture_block(),
+        false
+    );
+}
+
+#[tokio::test]
+async fn a_one_argument_helper_called_once_positionally_or_by_name_stays_unresolved() {
+    for when in ["skill_loaded('a')", "skill_loaded(name='a')"] {
+        let report = arity_when(when).await;
+        assert_report!(
+            &report,
+            &[("when", Unresolved, Warning, None)],
+            fixture_block(),
+            true
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_helper_with_a_default_takes_one_or_two_but_not_three() {
+    for when in ["mcp_called('s')", "mcp_called('s', 't')"] {
+        let report = arity_when(when).await;
+        assert_report!(
+            &report,
+            &[("when", Unresolved, Warning, None)],
+            fixture_block(),
+            true
+        );
+    }
+    let report = arity_when("mcp_called('s', 't', 'u')").await;
+    assert_report!(
+        &report,
+        &[("when", Evaluation, Error, None)],
+        fixture_block(),
+        false
+    );
+}
+
+#[tokio::test]
+async fn a_varargs_helper_takes_any_extra_but_still_needs_its_first() {
+    let report = arity_when("task_state_in('t', 'a', 'b', 'c')").await;
+    assert_report!(
+        &report,
+        &[("when", Unresolved, Warning, None)],
+        fixture_block(),
+        true
+    );
+    let report = arity_when("task_state_in()").await;
+    assert_report!(
+        &report,
+        &[("when", Evaluation, Error, None)],
+        fixture_block(),
+        false
+    );
+}
+
+#[tokio::test]
+async fn a_keyword_only_parameter_refuses_a_positional_argument() {
+    let report = arity_when("time_in_windows([], now=None)").await;
+    assert_report!(
+        &report,
+        &[("when", Unresolved, Warning, None)],
+        fixture_block(),
+        true
+    );
+    let report = arity_when("time_in_windows([], None)").await;
+    assert_report!(
+        &report,
+        &[("when", Evaluation, Error, None)],
+        fixture_block(),
+        false
+    );
+}
+
+#[tokio::test]
+async fn a_wrong_arity_call_in_an_effect_condition_is_reported_there() {
+    let effect = json!({"type": "block", "reason": "fixture", "when": "has_active_agent_wait(1)"});
+    let report = run("fixture-arity", rule(None, effect)).await;
+    assert_report!(
+        &report,
+        &[("effects.0.when", Evaluation, Error, None)],
+        fixture_block(),
+        false,
+    );
+}
+
+#[tokio::test]
+async fn a_wrong_arity_call_that_is_never_reached_is_not_checked() {
+    let report = arity_when("False and skill_loaded()").await;
+    assert_report!(&report, &[], fixture_block(), true);
+    let report = arity_template("{% if false %}{{ skill_loaded() }}{% endif %}").await;
+    assert_report!(&report, &[], reason_trace(""), true);
+}
+
+#[tokio::test]
+async fn an_unavailable_argument_is_unresolved_before_the_call_binds() {
+    for when in ["skill_loaded(nope, 'b')", "skill_loaded(other=nope)"] {
+        let report = arity_when(when).await;
+        assert_report!(
+            &report,
+            &[("when", Unresolved, Warning, None)],
+            fixture_block(),
+            true
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_builtin_called_with_the_wrong_count_is_an_evaluation_error() {
+    for when in ["len('a', 'b') == 1", "len() == 1"] {
+        let report = arity_when(when).await;
+        assert_report!(
+            &report,
+            &[("when", Evaluation, Error, None)],
+            fixture_block(),
+            false
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_zero_argument_helper_in_a_template_refuses_an_argument() {
+    for reason in [
+        "{{ has_active_agent_wait(1) }}",
+        "{{ has_active_agent_wait(x=1) }}",
+    ] {
+        let report = arity_template(reason).await;
+        assert_report!(
+            &report,
+            &[("effects.0.reason", Template, Error, None)],
+            reason_trace(reason),
+            false,
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_zero_argument_helper_in_a_template_called_bare_stays_unresolved() {
+    let reason = "{{ has_active_agent_wait() }}";
+    let report = arity_template(reason).await;
+    assert_report!(
+        &report,
+        &[("effects.0.reason", Unresolved, Warning, None)],
+        reason_trace(reason),
+        true,
+    );
+}
+
+#[tokio::test]
+async fn a_one_argument_helper_in_a_template_refuses_none_or_two() {
+    for reason in [
+        "{{ skill_loaded() }}",
+        "{{ skill_loaded('a', 'b') }}",
+        "{{ skill_loaded(other='a') }}",
+    ] {
+        let report = arity_template(reason).await;
+        assert_report!(
+            &report,
+            &[("effects.0.reason", Template, Error, None)],
+            reason_trace(reason),
+            false,
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_one_argument_helper_in_a_template_called_once_stays_unresolved() {
+    for reason in ["{{ skill_loaded('a') }}", "{{ skill_loaded(name='a') }}"] {
+        let report = arity_template(reason).await;
+        assert_report!(
+            &report,
+            &[("effects.0.reason", Unresolved, Warning, None)],
+            reason_trace(reason),
+            true,
+        );
+    }
+}
+
+/// Jinja passes an undefined argument through to the call, so the binding fails first.
+#[tokio::test]
+async fn a_template_call_that_cannot_bind_is_refused_even_with_an_undefined_argument() {
+    let reason = "{{ skill_loaded(nope, 'b') }}";
+    let report = arity_template(reason).await;
+    assert_report!(
+        &report,
+        &[("effects.0.reason", Template, Error, None)],
+        reason_trace(reason),
+        false,
+    );
+}
+
+#[tokio::test]
+async fn a_closure_helper_called_with_the_wrong_count_is_an_evaluation_error() {
+    for when in [
+        "latest_attestation()",
+        "latest_attestation('a', 'b')",
+        "holds_capability('a')",
+    ] {
+        let report = arity_closure(when).await;
+        assert_report!(
+            &report,
+            &[("when", Evaluation, Error, None)],
+            fixture_block(),
+            false
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_closure_helper_called_with_its_arguments_stays_unresolved() {
+    let report = arity_closure("holds_capability('a', 'b')").await;
+    assert_report!(
+        &report,
+        &[("when", Unresolved, Warning, None)],
+        fixture_block(),
+        true
+    );
+}
