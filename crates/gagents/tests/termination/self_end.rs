@@ -381,7 +381,7 @@ fn a_retry_reuses_the_handoff_and_answers_the_ended_run() {
 #[test]
 fn an_ended_run_keeps_its_staged_handoff_and_its_ending() {
     let fixture = Fixture::new();
-    fixture.seed_run(RUN, "failed", None);
+    fixture.seed_run(RUN, "error", None);
     fixture.seed_terminal(RUN, "exited");
     let before = stored_run(&fixture, RUN);
     let terminal = FakeTerminal::live();
@@ -389,7 +389,7 @@ fn an_ended_run_keeps_its_staged_handoff_and_its_ending() {
     assert_eq!(
         answer,
         failure(
-            "agent run already terminal (status=failed)",
+            "agent run already terminal (status=error)",
             "already_terminal"
         )
     );
@@ -655,19 +655,19 @@ fn a_run_another_writer_ends_first_is_not_handed_off() {
     let terminal = FakeTerminal::live().meanwhile(
         &fixture,
         "present",
-        format!("UPDATE agent_runs SET status = 'failed' WHERE id = '{RUN}'"),
+        format!("UPDATE agent_runs SET status = 'error' WHERE id = '{RUN}'"),
     );
     terminal.leave();
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(
         answer,
         failure(
-            "agent run already terminal (status=failed)",
+            "agent run already terminal (status=error)",
             "already_terminal"
         )
     );
     assert_eq!(steps, []);
-    assert_eq!(stored_run(&fixture, RUN)["status"], json!("failed"));
+    assert_eq!(stored_run(&fixture, RUN)["status"], json!("error"));
     assert_eq!(
         fixture.stored(TERMINAL_ROW, terminal_for(RUN))["state"],
         json!("live")
