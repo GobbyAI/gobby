@@ -51,20 +51,20 @@ fn local_cases() -> Vec<Value> {
 
 /// What the one-shot responder saw.
 #[derive(Debug, Default)]
-struct Seen {
-    request_line: String,
+pub(super) struct Seen {
+    pub(super) request_line: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
 /// A daemon that answers one request with `status` and the raw `body`, recording the request.
-struct OneShot {
-    url: String,
+pub(super) struct OneShot {
+    pub(super) url: String,
     seen: Arc<Mutex<Option<Seen>>>,
 }
 
 impl OneShot {
-    async fn start(status: u16, body: String) -> Self {
+    pub(super) async fn start(status: u16, body: String) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         let seen = Arc::new(Mutex::new(None));
@@ -121,7 +121,7 @@ impl OneShot {
         Self { url, seen }
     }
 
-    fn take(&self) -> Option<Seen> {
+    pub(super) fn take(&self) -> Option<Seen> {
         self.seen.lock().expect("seen").take()
     }
 }
@@ -133,7 +133,7 @@ async fn run_against(url: &str, arguments: &[String]) -> OperatorOutput {
 }
 
 /// A loopback address with nothing listening.
-async fn closed_url() -> String {
+pub(super) async fn closed_url() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("address"));
     drop(listener);
@@ -313,4 +313,35 @@ async fn daemon_down_prints_pythons_not_running_text() {
         .expect("daemon-down vector");
     let output = run_against(&closed_url().await, &argv(&case)).await;
     assert_matches(&case, &output);
+}
+
+/// Every 5xx shows its status alone, even with a body. Python prints the body; this is a
+/// deliberate difference. A 4xx body still prints as Python prints it.
+#[tokio::test]
+async fn test_5xx_with_body_shows_status_only() {
+    const DETAIL: &str = "synthetic-5xx-detail-must-not-appear";
+    let arguments: Vec<String> = vec!["test".into(), "notification".into()];
+    for status in [500_u16, 503] {
+        let daemon = OneShot::start(status, DETAIL.into()).await;
+        let output = run_against(&daemon.url, &arguments).await;
+        assert_eq!(
+            output,
+            OperatorOutput {
+                exit: 1,
+                stdout: String::new(),
+                stderr: format!("Error: HTTP {status}\nFailed to execute test hook\n"),
+            },
+            "status {status}"
+        );
+        assert!(
+            !output.stderr.contains(DETAIL),
+            "status {status} leaks its body"
+        );
+    }
+    let daemon = OneShot::start(404, "synthetic-4xx-detail".into()).await;
+    let output = run_against(&daemon.url, &arguments).await;
+    assert_eq!(
+        output.stderr,
+        "Error: synthetic-4xx-detail\nFailed to execute test hook\n"
+    );
 }

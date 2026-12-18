@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 
 use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
 
+mod project;
+
 #[cfg(test)]
 #[path = "../../tests/hooks_verb.rs"]
 mod tests;
@@ -98,7 +100,7 @@ const NOT_RUNNING: &str = "Error: Gobby daemon is not running. Start it with: go
 const TEST_FAILED: &str = "Failed to execute test hook\n";
 
 /// Runs `gobby hooks <arguments>`.
-pub async fn run(arguments: &[String], _cwd: &Path, client: &OperatorClient) -> OperatorOutput {
+pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
     let mut words = arguments.iter().map(String::as_str);
     let command = match words.next() {
         None => {
@@ -120,6 +122,12 @@ pub async fn run(arguments: &[String], _cwd: &Path, client: &OperatorClient) -> 
     match command {
         "list" => list(&rest),
         "test" => test(&rest, client).await,
+        "status" => {
+            let env = |name: &str| std::env::var(name).ok();
+            project::status(&rest, cwd, client, &env).await
+        }
+        "enable" => project::enable(&rest, cwd),
+        "disable" => project::disable(&rest, cwd),
         other => misused(HELP, &format!("No such command '{other}'.")),
     }
 }

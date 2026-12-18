@@ -1,0 +1,974 @@
+{
+ "generator": "gen_status_vectors.py",
+ "cases": [
+  {
+   "name": "status_no_project",
+   "argv": [
+    "status"
+   ],
+   "project": null,
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Global Hooks:\n  Not installed (run 'gobby install')\n\nPer-Project Status:\n  Hooks: enabled\n\nRTK Command Rewrite:\n  Health: unknown\n  Error: HTTP 404\n\nVerification Commands:\n  (none configured)\n\nHook Stages:\n  (none configured)\n",
+   "stderr": "",
+   "after": null,
+   "mode": null
+  },
+  {
+   "name": "status_rtk_500",
+   "argv": [
+    "status"
+   ],
+   "project": null,
+   "rtk": null,
+   "rtk_error_status": 500,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Global Hooks:\n  Not installed (run 'gobby install')\n\nPer-Project Status:\n  Hooks: enabled\n\nRTK Command Rewrite:\n  Health: unknown\n  Error: HTTP 500\n\nVerification Commands:\n  (none configured)\n\nHook Stages:\n  (none configured)\n",
+   "stderr": "",
+   "after": null,
+   "mode": null
+  },
+  {
+   "name": "status_rtk_full",
+   "argv": [
+    "status"
+   ],
+   "project": "{}",
+   "rtk": {
+    "binary_path": "/synthetic/bin/rtk",
+    "version": null,
+    "rule_enabled": false,
+    "direct_artifact_conflicts": [
+     "/synthetic/a",
+     "/synthetic/b"
+    ],
+    "health": "degraded",
+    "managed_binary": true
+   },
+   "rtk_error_status": null,
+   "installed": true,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Global Hooks:\n  Installed: <ROOT>/hookshome\n\nPer-Project Status:\n  Hooks: enabled\n\nRTK Command Rewrite:\n  Health: degraded\n  Binary: /synthetic/bin/rtk\n  Version: unknown\n  Rule: disabled\n  Conflict: /synthetic/a\n  Conflict: /synthetic/b\n\nVerification Commands:\n  (none configured)\n\nHook Stages:\n  (none configured)\n",
+   "stderr": "",
+   "after": {},
+   "mode": "0o644"
+  },
+  {
+   "name": "status_rtk_bare",
+   "argv": [
+    "status"
+   ],
+   "project": "{}",
+   "rtk": {
+    "binary_path": null,
+    "version": "0.1.0",
+    "rule_enabled": true,
+    "direct_artifact_conflicts": [],
+    "health": "healthy",
+    "managed_binary": false
+   },
+   "rtk_error_status": null,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Global Hooks:\n  Not installed (run 'gobby install')\n\nPer-Project Status:\n  Hooks: enabled\n\nRTK Command Rewrite:\n  Health: healthy\n  Rule: enabled\n\nVerification Commands:\n  (none configured)\n\nHook Stages:\n  (none configured)\n",
+   "stderr": "",
+   "after": {},
+   "mode": "0o644"
+  },
+  {
+   "name": "status_disabled_true",
+   "argv": [
+    "status"
+   ],
+   "project": "{\"hooks_disabled\": true}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Global Hooks:\n  Not installed (run 'gobby install')\n\nPer-Project Status:\n  Hooks: DISABLED (hooks_disabled in .gobby/project.json)\n\nRTK Command Rewrite:\n  Health: unknown\n  Error: HTTP 404\n\nVerification Commands:\n  (none configured)\n\nHook Stages:\n  (none configured)\n",
+   "stderr": "",
+   "after": {
+    "hooks_disabled": true
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_disabled_yes",
+   "argv": [
+    "status"
+   ],
+   "project": "{\"hooks_disabled\": \"yes\"}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Global Hooks:\n  Not installed (run 'gobby install')\n\nPer-Project Status:\n  Hooks: DISABLED (hooks_disabled in .gobby/project.json)\n\nRTK Command Rewrite:\n  Health: unknown\n  Error: HTTP 404\n\nVerification Commands:\n  (none configured)\n\nHook Stages:\n  (none configured)\n",
+   "stderr": "",
+   "after": {
+    "hooks_disabled": "yes"
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_disabled_zero",
+   "argv": [
+    "status"
+   ],
+   "project": "{\"hooks_disabled\": 0}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": "1",
+   "exit": 0,
+   "stdout": "Global Hooks:\n  Not installed (run 'gobby install')\n\nPer-Project Status:\n  Hooks: DISABLED (GOBBY_HOOKS_DISABLED env var set)\n\nRTK Command Rewrite:\n  Health: unknown\n  Error: HTTP 404\n\nVerification Commands:\n  (none configured)\n\nHook Stages:\n  (none configured)\n",
+   "stderr": "",
+   "after": {
+    "hooks_disabled": 0
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_disabled_null",
+   "argv": [
+    "status"
+   ],
+   "project": "{\"hooks_disabled\": null}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": "true",
+   "exit": 0,
+   "stdout": "Global Hooks:\n  Not installed (run 'gobby install')\n\nPer-Project Status:\n  Hooks: enabled\n\nRTK Command Rewrite:\n  Health: unknown\n  Error: HTTP 404\n\nVerification Commands:\n  (none configured)\n\nHook Stages:\n  (none configured)\n",
+   "stderr": "",
+   "after": {
+    "hooks_disabled": null
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_malformed",
+   "argv": [
+    "status"
+   ],
+   "project": "{",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Global Hooks:\n  Not installed (run 'gobby install')\n\nPer-Project Status:\n  Hooks: enabled\n\nRTK Command Rewrite:\n  Health: unknown\n  Error: HTTP 404\n\nVerification Commands:\n  (none configured)\n\nHook Stages:\n  (none configured)\n",
+   "stderr": "Failed to read project context: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)\nFailed to read project context: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)\n",
+   "after": {
+    "unparsed": "{"
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_list",
+   "argv": [
+    "status"
+   ],
+   "project": "[]",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Global Hooks:\n  Not installed (run 'gobby install')\n\nPer-Project Status:\n  Hooks: enabled\n\nRTK Command Rewrite:\n  Health: unknown\n  Error: HTTP 404\n\nVerification Commands:\n  (none configured)\n\nHook Stages:\n  (none configured)\n",
+   "stderr": "Failed to read project context: project.json is not an object: line 1 column 1 (char 0)\nFailed to read project context: project.json is not an object: line 1 column 1 (char 0)\n",
+   "after": [],
+   "mode": "0o644"
+  },
+  {
+   "name": "status_configured",
+   "argv": [
+    "status"
+   ],
+   "project": "{\"id\": \"p1\", \"verification\": {\"lint\": \"ruff check\", \"unit_tests\": \"pytest -q\", \"format\": null, \"custom\": {\"lint\": \"ruff check --fix\", \"smoke\": \"make smoke\"}, \"unknown_key\": 1}, \"hooks\": {\"pre_commit\": {\"run\": [\"lint\", \"format\"], \"timeout\": 60}, \"pre-commit\": {\"run\": [\"lint\"], \"fail_fast\": false}, \"pre-push\": {\"run\": [\"unit_tests\"], \"enabled\": false}}}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Global Hooks:\n  Not installed (run 'gobby install')\n\nPer-Project Status:\n  Hooks: enabled\n\nRTK Command Rewrite:\n  Health: unknown\n  Error: HTTP 404\n\nVerification Commands:\n  unit_tests: pytest -q\n  lint: ruff check --fix\n  smoke: make smoke\n\nHook Stages:\n  pre-commit (enabled):\n    run: lint\n    fail_fast: False\n    timeout: 300s\n  pre-push (disabled):\n    run: unit_tests\n    fail_fast: True\n    timeout: 300s\n  pre-merge: (no commands)\n",
+   "stderr": "",
+   "after": {
+    "id": "p1",
+    "verification": {
+     "lint": "ruff check",
+     "unit_tests": "pytest -q",
+     "format": null,
+     "custom": {
+      "lint": "ruff check --fix",
+      "smoke": "make smoke"
+     },
+     "unknown_key": 1
+    },
+    "hooks": {
+     "pre_commit": {
+      "run": [
+       "lint",
+       "format"
+      ],
+      "timeout": 60
+     },
+     "pre-commit": {
+      "run": [
+       "lint"
+      ],
+      "fail_fast": false
+     },
+     "pre-push": {
+      "run": [
+       "unit_tests"
+      ],
+      "enabled": false
+     }
+    }
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_empty_sections",
+   "argv": [
+    "status"
+   ],
+   "project": "{\"verification\": {}, \"hooks\": {}}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Global Hooks:\n  Not installed (run 'gobby install')\n\nPer-Project Status:\n  Hooks: enabled\n\nRTK Command Rewrite:\n  Health: unknown\n  Error: HTTP 404\n\nVerification Commands:\n  (none configured)\n\nHook Stages:\n  (none configured)\n",
+   "stderr": "",
+   "after": {
+    "verification": {},
+    "hooks": {}
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_null_commands",
+   "argv": [
+    "status"
+   ],
+   "project": "{\"verification\": {\"lint\": null}, \"hooks\": {\"pre-push\": {}}}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Global Hooks:\n  Not installed (run 'gobby install')\n\nPer-Project Status:\n  Hooks: enabled\n\nRTK Command Rewrite:\n  Health: unknown\n  Error: HTTP 404\n\nVerification Commands:\n  (none configured)\n\nHook Stages:\n  pre-commit: (no commands)\n  pre-push: (no commands)\n  pre-merge: (no commands)\n",
+   "stderr": "",
+   "after": {
+    "verification": {
+     "lint": null
+    },
+    "hooks": {
+     "pre-push": {}
+    }
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_bad_lint",
+   "argv": [
+    "status"
+   ],
+   "project": "{\"verification\": {\"lint\": 5}, \"hooks\": {\"pre-push\": {\"timeout\": \"abc\"}}}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Global Hooks:\n  Not installed (run 'gobby install')\n\nPer-Project Status:\n  Hooks: enabled\n\nRTK Command Rewrite:\n  Health: unknown\n  Error: HTTP 404\n\nVerification Commands:\n  (none configured)\n\nHook Stages:\n  (none configured)\n",
+   "stderr": "Failed to parse verification config: 1 validation error for ProjectVerificationConfig\nlint\n  Input should be a valid string [type=string_type, input_value=5, input_type=int]\n    For further information visit https://errors.pydantic.dev/2.12/v/string_type\nFailed to parse hooks config: 1 validation error for HooksConfig\npre-push.timeout\n  Input should be a valid integer, unable to parse string as an integer [type=int_parsing, input_value='abc', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.12/v/int_parsing\n",
+   "after": {
+    "verification": {
+     "lint": 5
+    },
+    "hooks": {
+     "pre-push": {
+      "timeout": "abc"
+     }
+    }
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_bad_run",
+   "argv": [
+    "status"
+   ],
+   "project": "{\"verification\": {\"custom\": {\"x\": 1}}, \"hooks\": {\"pre-push\": {\"run\": \"lint\"}}}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Global Hooks:\n  Not installed (run 'gobby install')\n\nPer-Project Status:\n  Hooks: enabled\n\nRTK Command Rewrite:\n  Health: unknown\n  Error: HTTP 404\n\nVerification Commands:\n  (none configured)\n\nHook Stages:\n  (none configured)\n",
+   "stderr": "Failed to parse verification config: 1 validation error for ProjectVerificationConfig\ncustom.x\n  Input should be a valid string [type=string_type, input_value=1, input_type=int]\n    For further information visit https://errors.pydantic.dev/2.12/v/string_type\nFailed to parse hooks config: 1 validation error for HooksConfig\npre-push.run\n  Input should be a valid list [type=list_type, input_value='lint', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.12/v/list_type\n",
+   "after": {
+    "verification": {
+     "custom": {
+      "x": 1
+     }
+    },
+    "hooks": {
+     "pre-push": {
+      "run": "lint"
+     }
+    }
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_no_project_json",
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "project": null,
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "{\n  \"global_installed\": false,\n  \"hooks_disabled\": false,\n  \"env_disabled\": false,\n  \"verification\": {},\n  \"rtk\": {\n    \"health\": \"unknown\",\n    \"error\": \"HTTP 404\"\n  },\n  \"hooks\": {\n    \"pre-commit\": null,\n    \"pre-push\": null,\n    \"pre-merge\": null\n  }\n}\n",
+   "stderr": "",
+   "after": null,
+   "mode": null
+  },
+  {
+   "name": "status_rtk_500_json",
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "project": null,
+   "rtk": null,
+   "rtk_error_status": 500,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "{\n  \"global_installed\": false,\n  \"hooks_disabled\": false,\n  \"env_disabled\": false,\n  \"verification\": {},\n  \"rtk\": {\n    \"health\": \"unknown\",\n    \"error\": \"HTTP 500\"\n  },\n  \"hooks\": {\n    \"pre-commit\": null,\n    \"pre-push\": null,\n    \"pre-merge\": null\n  }\n}\n",
+   "stderr": "",
+   "after": null,
+   "mode": null
+  },
+  {
+   "name": "status_rtk_full_json",
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "project": "{}",
+   "rtk": {
+    "binary_path": "/synthetic/bin/rtk",
+    "version": null,
+    "rule_enabled": false,
+    "direct_artifact_conflicts": [
+     "/synthetic/a",
+     "/synthetic/b"
+    ],
+    "health": "degraded",
+    "managed_binary": true
+   },
+   "rtk_error_status": null,
+   "installed": true,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "{\n  \"global_installed\": true,\n  \"hooks_disabled\": false,\n  \"env_disabled\": false,\n  \"verification\": {},\n  \"rtk\": {\n    \"binary_path\": \"/synthetic/bin/rtk\",\n    \"version\": null,\n    \"rule_enabled\": false,\n    \"direct_artifact_conflicts\": [\n      \"/synthetic/a\",\n      \"/synthetic/b\"\n    ],\n    \"health\": \"degraded\",\n    \"managed_binary\": true\n  },\n  \"hooks\": {\n    \"pre-commit\": null,\n    \"pre-push\": null,\n    \"pre-merge\": null\n  }\n}\n",
+   "stderr": "",
+   "after": {},
+   "mode": "0o644"
+  },
+  {
+   "name": "status_rtk_bare_json",
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "project": "{}",
+   "rtk": {
+    "binary_path": null,
+    "version": "0.1.0",
+    "rule_enabled": true,
+    "direct_artifact_conflicts": [],
+    "health": "healthy",
+    "managed_binary": false
+   },
+   "rtk_error_status": null,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "{\n  \"global_installed\": false,\n  \"hooks_disabled\": false,\n  \"env_disabled\": false,\n  \"verification\": {},\n  \"rtk\": {\n    \"binary_path\": null,\n    \"version\": \"0.1.0\",\n    \"rule_enabled\": true,\n    \"direct_artifact_conflicts\": [],\n    \"health\": \"healthy\",\n    \"managed_binary\": false\n  },\n  \"hooks\": {\n    \"pre-commit\": null,\n    \"pre-push\": null,\n    \"pre-merge\": null\n  }\n}\n",
+   "stderr": "",
+   "after": {},
+   "mode": "0o644"
+  },
+  {
+   "name": "status_disabled_true_json",
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "project": "{\"hooks_disabled\": true}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "{\n  \"global_installed\": false,\n  \"hooks_disabled\": true,\n  \"env_disabled\": false,\n  \"verification\": {},\n  \"rtk\": {\n    \"health\": \"unknown\",\n    \"error\": \"HTTP 404\"\n  },\n  \"hooks\": {\n    \"pre-commit\": null,\n    \"pre-push\": null,\n    \"pre-merge\": null\n  }\n}\n",
+   "stderr": "",
+   "after": {
+    "hooks_disabled": true
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_disabled_yes_json",
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "project": "{\"hooks_disabled\": \"yes\"}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "{\n  \"global_installed\": false,\n  \"hooks_disabled\": \"yes\",\n  \"env_disabled\": false,\n  \"verification\": {},\n  \"rtk\": {\n    \"health\": \"unknown\",\n    \"error\": \"HTTP 404\"\n  },\n  \"hooks\": {\n    \"pre-commit\": null,\n    \"pre-push\": null,\n    \"pre-merge\": null\n  }\n}\n",
+   "stderr": "",
+   "after": {
+    "hooks_disabled": "yes"
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_disabled_zero_json",
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "project": "{\"hooks_disabled\": 0}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": "1",
+   "exit": 0,
+   "stdout": "{\n  \"global_installed\": false,\n  \"hooks_disabled\": 0,\n  \"env_disabled\": true,\n  \"verification\": {},\n  \"rtk\": {\n    \"health\": \"unknown\",\n    \"error\": \"HTTP 404\"\n  },\n  \"hooks\": {\n    \"pre-commit\": null,\n    \"pre-push\": null,\n    \"pre-merge\": null\n  }\n}\n",
+   "stderr": "",
+   "after": {
+    "hooks_disabled": 0
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_disabled_null_json",
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "project": "{\"hooks_disabled\": null}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": "true",
+   "exit": 0,
+   "stdout": "{\n  \"global_installed\": false,\n  \"hooks_disabled\": null,\n  \"env_disabled\": false,\n  \"verification\": {},\n  \"rtk\": {\n    \"health\": \"unknown\",\n    \"error\": \"HTTP 404\"\n  },\n  \"hooks\": {\n    \"pre-commit\": null,\n    \"pre-push\": null,\n    \"pre-merge\": null\n  }\n}\n",
+   "stderr": "",
+   "after": {
+    "hooks_disabled": null
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_malformed_json",
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "project": "{",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "{\n  \"global_installed\": false,\n  \"hooks_disabled\": false,\n  \"env_disabled\": false,\n  \"verification\": {},\n  \"rtk\": {\n    \"health\": \"unknown\",\n    \"error\": \"HTTP 404\"\n  },\n  \"hooks\": {\n    \"pre-commit\": null,\n    \"pre-push\": null,\n    \"pre-merge\": null\n  }\n}\n",
+   "stderr": "Failed to read project context: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)\nFailed to read project context: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)\n",
+   "after": {
+    "unparsed": "{"
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_list_json",
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "project": "[]",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "{\n  \"global_installed\": false,\n  \"hooks_disabled\": false,\n  \"env_disabled\": false,\n  \"verification\": {},\n  \"rtk\": {\n    \"health\": \"unknown\",\n    \"error\": \"HTTP 404\"\n  },\n  \"hooks\": {\n    \"pre-commit\": null,\n    \"pre-push\": null,\n    \"pre-merge\": null\n  }\n}\n",
+   "stderr": "Failed to read project context: project.json is not an object: line 1 column 1 (char 0)\nFailed to read project context: project.json is not an object: line 1 column 1 (char 0)\n",
+   "after": [],
+   "mode": "0o644"
+  },
+  {
+   "name": "status_configured_json",
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "project": "{\"id\": \"p1\", \"verification\": {\"lint\": \"ruff check\", \"unit_tests\": \"pytest -q\", \"format\": null, \"custom\": {\"lint\": \"ruff check --fix\", \"smoke\": \"make smoke\"}, \"unknown_key\": 1}, \"hooks\": {\"pre_commit\": {\"run\": [\"lint\", \"format\"], \"timeout\": 60}, \"pre-commit\": {\"run\": [\"lint\"], \"fail_fast\": false}, \"pre-push\": {\"run\": [\"unit_tests\"], \"enabled\": false}}}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "{\n  \"global_installed\": false,\n  \"hooks_disabled\": false,\n  \"env_disabled\": false,\n  \"verification\": {\n    \"unit_tests\": \"pytest -q\",\n    \"lint\": \"ruff check --fix\",\n    \"smoke\": \"make smoke\"\n  },\n  \"rtk\": {\n    \"health\": \"unknown\",\n    \"error\": \"HTTP 404\"\n  },\n  \"hooks\": {\n    \"pre-commit\": {\n      \"run\": [\n        \"lint\"\n      ],\n      \"fail_fast\": false,\n      \"timeout\": 300,\n      \"enabled\": true\n    },\n    \"pre-push\": {\n      \"run\": [\n        \"unit_tests\"\n      ],\n      \"fail_fast\": true,\n      \"timeout\": 300,\n      \"enabled\": false\n    },\n    \"pre-merge\": {\n      \"run\": [],\n      \"fail_fast\": true,\n      \"timeout\": 300,\n      \"enabled\": true\n    }\n  }\n}\n",
+   "stderr": "",
+   "after": {
+    "id": "p1",
+    "verification": {
+     "lint": "ruff check",
+     "unit_tests": "pytest -q",
+     "format": null,
+     "custom": {
+      "lint": "ruff check --fix",
+      "smoke": "make smoke"
+     },
+     "unknown_key": 1
+    },
+    "hooks": {
+     "pre_commit": {
+      "run": [
+       "lint",
+       "format"
+      ],
+      "timeout": 60
+     },
+     "pre-commit": {
+      "run": [
+       "lint"
+      ],
+      "fail_fast": false
+     },
+     "pre-push": {
+      "run": [
+       "unit_tests"
+      ],
+      "enabled": false
+     }
+    }
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_empty_sections_json",
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "project": "{\"verification\": {}, \"hooks\": {}}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "{\n  \"global_installed\": false,\n  \"hooks_disabled\": false,\n  \"env_disabled\": false,\n  \"verification\": {},\n  \"rtk\": {\n    \"health\": \"unknown\",\n    \"error\": \"HTTP 404\"\n  },\n  \"hooks\": {\n    \"pre-commit\": null,\n    \"pre-push\": null,\n    \"pre-merge\": null\n  }\n}\n",
+   "stderr": "",
+   "after": {
+    "verification": {},
+    "hooks": {}
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_null_commands_json",
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "project": "{\"verification\": {\"lint\": null}, \"hooks\": {\"pre-push\": {}}}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "{\n  \"global_installed\": false,\n  \"hooks_disabled\": false,\n  \"env_disabled\": false,\n  \"verification\": {},\n  \"rtk\": {\n    \"health\": \"unknown\",\n    \"error\": \"HTTP 404\"\n  },\n  \"hooks\": {\n    \"pre-commit\": {\n      \"run\": [],\n      \"fail_fast\": true,\n      \"timeout\": 300,\n      \"enabled\": true\n    },\n    \"pre-push\": {\n      \"run\": [],\n      \"fail_fast\": true,\n      \"timeout\": 300,\n      \"enabled\": true\n    },\n    \"pre-merge\": {\n      \"run\": [],\n      \"fail_fast\": true,\n      \"timeout\": 300,\n      \"enabled\": true\n    }\n  }\n}\n",
+   "stderr": "",
+   "after": {
+    "verification": {
+     "lint": null
+    },
+    "hooks": {
+     "pre-push": {}
+    }
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_bad_lint_json",
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "project": "{\"verification\": {\"lint\": 5}, \"hooks\": {\"pre-push\": {\"timeout\": \"abc\"}}}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "{\n  \"global_installed\": false,\n  \"hooks_disabled\": false,\n  \"env_disabled\": false,\n  \"verification\": {},\n  \"rtk\": {\n    \"health\": \"unknown\",\n    \"error\": \"HTTP 404\"\n  },\n  \"hooks\": {\n    \"pre-commit\": null,\n    \"pre-push\": null,\n    \"pre-merge\": null\n  }\n}\n",
+   "stderr": "Failed to parse verification config: 1 validation error for ProjectVerificationConfig\nlint\n  Input should be a valid string [type=string_type, input_value=5, input_type=int]\n    For further information visit https://errors.pydantic.dev/2.12/v/string_type\nFailed to parse hooks config: 1 validation error for HooksConfig\npre-push.timeout\n  Input should be a valid integer, unable to parse string as an integer [type=int_parsing, input_value='abc', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.12/v/int_parsing\n",
+   "after": {
+    "verification": {
+     "lint": 5
+    },
+    "hooks": {
+     "pre-push": {
+      "timeout": "abc"
+     }
+    }
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_bad_run_json",
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "project": "{\"verification\": {\"custom\": {\"x\": 1}}, \"hooks\": {\"pre-push\": {\"run\": \"lint\"}}}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "{\n  \"global_installed\": false,\n  \"hooks_disabled\": false,\n  \"env_disabled\": false,\n  \"verification\": {},\n  \"rtk\": {\n    \"health\": \"unknown\",\n    \"error\": \"HTTP 404\"\n  },\n  \"hooks\": {\n    \"pre-commit\": null,\n    \"pre-push\": null,\n    \"pre-merge\": null\n  }\n}\n",
+   "stderr": "Failed to parse verification config: 1 validation error for ProjectVerificationConfig\ncustom.x\n  Input should be a valid string [type=string_type, input_value=1, input_type=int]\n    For further information visit https://errors.pydantic.dev/2.12/v/string_type\nFailed to parse hooks config: 1 validation error for HooksConfig\npre-push.run\n  Input should be a valid list [type=list_type, input_value='lint', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.12/v/list_type\n",
+   "after": {
+    "verification": {
+     "custom": {
+      "x": 1
+     }
+    },
+    "hooks": {
+     "pre-push": {
+      "run": "lint"
+     }
+    }
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "disable_keeps_order",
+   "argv": [
+    "disable"
+   ],
+   "project": "{\"hooks_disabled\": false, \"id\": \"p1\", \"name\": \"caf\\u00e9\"}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Hooks disabled for this project.\nHooks will pass through silently until re-enabled.\n",
+   "stderr": "",
+   "after": {
+    "hooks_disabled": true,
+    "id": "p1",
+    "name": "café"
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "disable_appends",
+   "argv": [
+    "disable"
+   ],
+   "project": "{\"id\": \"p1\", \"name\": \"x\"}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Hooks disabled for this project.\nHooks will pass through silently until re-enabled.\n",
+   "stderr": "",
+   "after": {
+    "id": "p1",
+    "name": "x",
+    "hooks_disabled": true
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "enable_keeps_order",
+   "argv": [
+    "enable"
+   ],
+   "project": "{\"hooks_disabled\": true, \"a\": 1, \"b\": 2}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Hooks re-enabled for this project.\n",
+   "stderr": "",
+   "after": {
+    "a": 1,
+    "b": 2
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "enable_absent_key",
+   "argv": [
+    "enable"
+   ],
+   "project": "{\"a\": 1}",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Hooks re-enabled for this project.\n",
+   "stderr": "",
+   "after": {
+    "a": 1
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "enable_missing",
+   "argv": [
+    "enable"
+   ],
+   "project": null,
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 1,
+   "stdout": "Run 'gobby init' first to initialize this project.\n",
+   "stderr": "No .gobby/project.json found in current directory.\n",
+   "after": null,
+   "mode": null
+  },
+  {
+   "name": "disable_missing",
+   "argv": [
+    "disable"
+   ],
+   "project": null,
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 1,
+   "stdout": "Run 'gobby init' first to initialize this project.\n",
+   "stderr": "No .gobby/project.json found in current directory.\n",
+   "after": null,
+   "mode": null
+  },
+  {
+   "name": "enable_list",
+   "argv": [
+    "enable"
+   ],
+   "project": "[]",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 1,
+   "stdout": "",
+   "stderr": "Failed to read project.json: Project metadata at <ROOT>/proj/.gobby/project.json is not a JSON object (found list)\n",
+   "after": [],
+   "mode": "0o644"
+  },
+  {
+   "name": "disable_str",
+   "argv": [
+    "disable"
+   ],
+   "project": "\"text\"",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 1,
+   "stdout": "",
+   "stderr": "Failed to read project.json: Project metadata at <ROOT>/proj/.gobby/project.json is not a JSON object (found str)\n",
+   "after": "text",
+   "mode": "0o644"
+  },
+  {
+   "name": "enable_null",
+   "argv": [
+    "enable"
+   ],
+   "project": "null",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 1,
+   "stdout": "",
+   "stderr": "Failed to read project.json: Project metadata at <ROOT>/proj/.gobby/project.json is not a JSON object (found NoneType)\n",
+   "after": null,
+   "mode": "0o644"
+  },
+  {
+   "name": "enable_malformed",
+   "argv": [
+    "enable"
+   ],
+   "project": "{",
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 1,
+   "stdout": "",
+   "stderr": "Failed to read project.json: Project metadata at <ROOT>/proj/.gobby/project.json is not valid UTF-8 JSON: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)\n",
+   "after": {
+    "unparsed": "{"
+   },
+   "mode": "0o644"
+  },
+  {
+   "name": "status_help",
+   "argv": [
+    "status",
+    "--help"
+   ],
+   "project": null,
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Usage: gobby hooks status [OPTIONS]\n\n  Show current hooks configuration from project.json.\n\n  Displays global install status, per-project disable status, and which\n  verification commands are configured for git hook stages.\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n",
+   "stderr": "",
+   "after": null,
+   "mode": null
+  },
+  {
+   "name": "status_unknown_option",
+   "argv": [
+    "status",
+    "--no-such-option"
+   ],
+   "project": null,
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 2,
+   "stdout": "",
+   "stderr": "Usage: gobby hooks status [OPTIONS]\nTry 'gobby hooks status --help' for help.\n\nError: No such option '--no-such-option'.\n",
+   "after": null,
+   "mode": null
+  },
+  {
+   "name": "status_extra",
+   "argv": [
+    "status",
+    "extra"
+   ],
+   "project": null,
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 2,
+   "stdout": "",
+   "stderr": "Usage: gobby hooks status [OPTIONS]\nTry 'gobby hooks status --help' for help.\n\nError: Got unexpected extra argument (extra)\n",
+   "after": null,
+   "mode": null
+  },
+  {
+   "name": "enable_help",
+   "argv": [
+    "enable",
+    "--help"
+   ],
+   "project": null,
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Usage: gobby hooks enable [OPTIONS]\n\n  Re-enable hooks for the current project.\n\n  Removes hooks_disabled from .gobby/project.json.\n\nOptions:\n  --help  Show this message and exit.\n",
+   "stderr": "",
+   "after": null,
+   "mode": null
+  },
+  {
+   "name": "enable_unknown_option",
+   "argv": [
+    "enable",
+    "--json"
+   ],
+   "project": null,
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 2,
+   "stdout": "",
+   "stderr": "Usage: gobby hooks enable [OPTIONS]\nTry 'gobby hooks enable --help' for help.\n\nError: No such option '--json'.\n",
+   "after": null,
+   "mode": null
+  },
+  {
+   "name": "disable_help",
+   "argv": [
+    "disable",
+    "--help"
+   ],
+   "project": null,
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 0,
+   "stdout": "Usage: gobby hooks disable [OPTIONS]\n\n  Disable hooks for the current project.\n\n  Sets hooks_disabled: true in .gobby/project.json. Global hooks will pass\n  through silently for this project.\n\nOptions:\n  --help  Show this message and exit.\n",
+   "stderr": "",
+   "after": null,
+   "mode": null
+  },
+  {
+   "name": "disable_extra",
+   "argv": [
+    "disable",
+    "extra"
+   ],
+   "project": null,
+   "rtk": null,
+   "rtk_error_status": 404,
+   "installed": false,
+   "env_disabled": null,
+   "exit": 2,
+   "stdout": "",
+   "stderr": "Usage: gobby hooks disable [OPTIONS]\nTry 'gobby hooks disable --help' for help.\n\nError: Got unexpected extra argument (extra)\n",
+   "after": null,
+   "mode": null
+  }
+ ]
+}
