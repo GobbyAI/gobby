@@ -3,10 +3,12 @@
 mod companions;
 mod hubs;
 mod install;
+mod materialize;
 mod registry_mutations;
 mod registry_reads;
 
 pub use crate::refresh::RefreshOrigin;
+pub use materialize::{ScriptMaterialization, ScriptMaterializer};
 pub use registry_mutations::RefreshAcquisition;
 pub use registry_reads::DiscoveryExclusions;
 
@@ -30,6 +32,7 @@ pub struct DeliveryFamily {
     hubs: Option<Arc<HubReads>>,
     install: Option<Arc<InstallFixture>>,
     refresh: Option<Arc<dyn RefreshAcquisition>>,
+    materializer: Option<Arc<dyn ScriptMaterialization>>,
 }
 
 impl DeliveryFamily {
@@ -46,6 +49,7 @@ impl DeliveryFamily {
             hubs: None,
             install: None,
             refresh: None,
+            materializer: None,
         }
     }
 
@@ -58,6 +62,15 @@ impl DeliveryFamily {
     /// Bind hub reads supplied by a trusted MCP composition.
     pub fn with_hub_reads(mut self, hubs: Arc<HubReads>) -> Self {
         self.hubs = Some(hubs);
+        self
+    }
+
+    /// Bind script materialization from a trusted composition. Dormant until bound.
+    pub fn with_script_materializer(
+        mut self,
+        materializer: Arc<dyn ScriptMaterialization>,
+    ) -> Self {
+        self.materializer = Some(materializer);
         self
     }
 
@@ -107,6 +120,9 @@ impl ToolFamily for DeliveryFamily {
         }
         if let Some(install) = &self.install {
             tools.push(install::tool(install));
+        }
+        if let Some(materializer) = &self.materializer {
+            tools.push(materialize::tool(materializer));
         }
         tools.extend(registry_mutations::tools(
             &self.registry,

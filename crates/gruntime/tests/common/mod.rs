@@ -18,6 +18,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
 use gobby_core::schema::SchemaRunner;
 use gobby_runtime::RuntimeFamily;
+use gobby_test_support::hub_guard::{GuardMode, check_test_hub};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -43,14 +44,16 @@ pub async fn database_case(case: impl AsyncFnOnce(&TestDb) -> Result<()>) -> Res
         eprintln!("DATABASE_URL unset; skipping isolated PostgreSQL handshake test");
         return Ok(());
     };
-    let config: tokio_postgres::Config = url.parse()?;
     ensure!(
-        config.get_dbname() == Some("gobby_test")
-            && config.get_hosts() == [tokio_postgres::config::Host::Tcp("127.0.0.1".into())]
-            && config.get_ports() == [60892]
-            && std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
+        std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "handshake tests require the protected isolated test hub"
     );
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    ensure!(
+        guard.mode == GuardMode::TestHub,
+        "handshake tests require the isolated test hub database"
+    );
+    let config: tokio_postgres::Config = url.parse()?;
     let schema = format!("test_rust_handshake_{}", Uuid::new_v4().simple());
     let auth = format!("{schema}_agent_auth");
     let migrate_url = url.clone();

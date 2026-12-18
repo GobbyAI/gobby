@@ -12,7 +12,10 @@ use gobby_templates::landed_import::{
     retire_landed_agents, retire_landed_rules, retire_landed_variables, upsert_landed_agent,
     upsert_landed_rule_file, upsert_landed_variable,
 };
-use gobby_workflows::condition::regex_specs::cap_patterns;
+use gobby_workflows::condition::{self, regex_specs::cap_patterns};
+use gobby_workflows::definitions::RuleDefinitionBody;
+use gobby_workflows::engine::compiled::condition_functions;
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::import::{ImportKind, ImportPlan, ScanState, scan_landed};
@@ -169,8 +172,14 @@ async fn apply_scan(
                 upsert_landed_agent(pool, scope.as_deref(), file.body.clone(), cap_patterns).await
             }
             ImportKind::Rule => {
-                upsert_landed_rule_file(pool, scope.as_deref(), file.body.clone(), cap_patterns)
-                    .await
+                upsert_landed_rule_file(
+                    pool,
+                    scope.as_deref(),
+                    file.body.clone(),
+                    cap_patterns,
+                    admit_rule,
+                )
+                .await
             }
             ImportKind::Variable => {
                 upsert_landed_variable(pool, scope.as_deref(), file.body.clone(), cap_patterns)
@@ -214,4 +223,21 @@ async fn apply_scan(
         report.orphaned += landed_import::retire(store, project, &pipelines).await? as u64;
     }
     Ok(())
+}
+
+/// Python's `validate_rule` refuses a rule whose conditions call a function outside its event's
+/// vocabulary; the engine's admission check refuses the same rule here.
+fn admit_rule(body: &Value) -> bool {
+    let Ok(rule) = RuleDefinitionBody::parse(body) else {
+        return false;
+    };
+    let functions = condition_functions(rule.event);
+    std::iter::once(rule.when.as_deref())
+        .chain(
+            rule.effects
+                .iter()
+                .flat_map(|effect| [effect.when.as_deref(), effect.recovery_when.as_deref()]),
+        )
+        .flatten()
+        .all(|source| condition::validate(source, &functions).is_ok())
 }

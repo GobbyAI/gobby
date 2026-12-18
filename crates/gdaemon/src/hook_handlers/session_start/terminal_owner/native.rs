@@ -533,13 +533,13 @@ pub async fn verify_live_cli(proof: &LocalCliProof) -> Option<ProcessObservation
     (now.birth == proof.birth).then_some(now)
 }
 
-enum Verification {
+pub(crate) enum Verification {
     Verified,
     Refused,
     Unavailable,
 }
 
-async fn verify_terminal(proof: &LocalCliProof, terminal: &Terminal) -> Verification {
+pub(crate) async fn verify_terminal(proof: &LocalCliProof, terminal: &Terminal) -> Verification {
     let Some((shell, birth, stamp)) = observe_shell(terminal).await else {
         return Verification::Unavailable;
     };

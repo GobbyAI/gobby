@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -324,5 +325,137 @@ fn reloads_the_main_checkout_and_defers_retirement_until_every_kind_succeeds() {
                 ["overlay-pipeline", "retained-bundle", "retained-db-only"]
             );
         }
+    });
+}
+
+fn reload_project(home: &Path, pool: &Arc<Pool>, runtime: &Runtime) -> ReloadReport {
+    let checkouts = runtime
+        .block_on(registered_checkouts(pool, LOCAL, Some(PROJECT)))
+        .unwrap();
+    let store = PipelineStore::from_shared_pool(Arc::clone(pool));
+    runtime
+        .block_on(apply_reload(&store, &plan_reload(home, &checkouts)))
+        .unwrap()
+}
+
+/// Python's `_mark_project_import` tags every project-imported kind, pipelines included.
+#[test]
+fn a_project_pipeline_import_carries_the_project_import_tag() {
+    let main = Scratch::new();
+    let home = main.0.join("home");
+    fs::create_dir(&home).unwrap();
+    write(
+        &main.0.join(".gobby/workflows"),
+        "pipelines/p.yml",
+        &FILES[1]
+            .1
+            .replace("reload-pipeline", "tagged-pipeline")
+            .replace("type: pipeline\n", "type: pipeline\ntags: [fixture]\n"),
+    );
+
+    with_database(|db, pool, runtime| {
+        let pool = Arc::new(pool);
+        register(db, LOCAL, PROJECT, &main.0);
+        let tags = |db: &mut Client| -> Vec<String> {
+            db.query_one(
+                "SELECT ARRAY(SELECT jsonb_array_elements_text(tags)) FROM pipeline_definitions
+                 WHERE project_id = $1 AND name = 'tagged-pipeline' AND deleted_at IS NULL",
+                &[&PROJECT],
+            )
+            .unwrap()
+            .get(0)
+        };
+        for _ in 0..2 {
+            let report = reload_project(&home, &pool, runtime);
+            assert_eq!(report.synced, 1);
+            assert!(report.errors.is_empty());
+            assert_eq!(tags(db), ["fixture", "project-workflow-import"]);
+        }
+    });
+}
+
+/// Python skips a kind path that is not a directory, so the scan stays complete.
+#[test]
+fn a_kind_path_that_is_a_file_is_skipped_and_retirement_proceeds() {
+    let main = Scratch::new();
+    let home = main.0.join("home");
+    fs::create_dir(&home).unwrap();
+    let workflows = main.0.join(".gobby/workflows");
+    write(&workflows, "pipelines/p.yml", FILES[1].1);
+    write(
+        &workflows,
+        "pipelines/retired.yml",
+        &FILES[1].1.replace("reload-pipeline", "retired-pipeline"),
+    );
+
+    with_database(|db, pool, runtime| {
+        let pool = Arc::new(pool);
+        register(db, LOCAL, PROJECT, &main.0);
+        assert_eq!(reload_project(&home, &pool, runtime).synced, 2);
+        fs::remove_file(workflows.join("pipelines/retired.yml")).unwrap();
+        fs::write(workflows.join("rules"), "not a directory").unwrap();
+
+        let report = reload_project(&home, &pool, runtime);
+
+        assert!(report.errors.is_empty());
+        assert_eq!(report.synced, 1);
+        assert_eq!(report.orphaned, 1);
+        let live: Vec<String> = db
+            .query(
+                "SELECT name FROM pipeline_definitions
+                 WHERE project_id = $1 AND deleted_at IS NULL ORDER BY name",
+                &[&PROJECT],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(live, ["reload-pipeline"]);
+    });
+}
+
+/// Python skips a dangling YAML link. Native matches when the link's target lies lexically
+/// inside the checkout; a target outside it keeps the scan incomplete (ruling a0019f10).
+#[cfg(unix)]
+#[test]
+fn a_dangling_yaml_link_inside_the_checkout_is_skipped_and_retirement_proceeds() {
+    use std::os::unix::fs::symlink;
+
+    let main = Scratch::new();
+    let outside = Scratch::new();
+    let home = main.0.join("home");
+    fs::create_dir(&home).unwrap();
+    let workflows = main.0.join(".gobby/workflows");
+    let retired = || FILES[1].1.replace("reload-pipeline", "retired-pipeline");
+    write(&workflows, "pipelines/p.yml", FILES[1].1);
+    write(&workflows, "pipelines/retired.yml", &retired());
+
+    with_database(|db, pool, runtime| {
+        let pool = Arc::new(pool);
+        register(db, LOCAL, PROJECT, &main.0);
+        assert_eq!(reload_project(&home, &pool, runtime).synced, 2);
+        fs::remove_file(workflows.join("pipelines/retired.yml")).unwrap();
+        symlink("missing.yml", workflows.join("pipelines/inside.yml")).unwrap();
+
+        let inside = reload_project(&home, &pool, runtime);
+
+        assert!(inside.errors.is_empty());
+        assert_eq!(inside.synced, 1);
+        assert_eq!(inside.orphaned, 1);
+
+        write(&workflows, "pipelines/retired.yml", &retired());
+        assert_eq!(reload_project(&home, &pool, runtime).synced, 2);
+        fs::remove_file(workflows.join("pipelines/retired.yml")).unwrap();
+        fs::remove_file(workflows.join("pipelines/inside.yml")).unwrap();
+        symlink(
+            outside.0.join("missing.yml"),
+            workflows.join("pipelines/outside.yml"),
+        )
+        .unwrap();
+
+        let escaping = reload_project(&home, &pool, runtime);
+
+        assert_eq!(escaping.errors.len(), 1);
+        assert_eq!(escaping.orphaned, 0);
     });
 }

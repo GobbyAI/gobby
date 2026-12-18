@@ -73,6 +73,7 @@ pub mod spawn_resume_context;
 pub mod spawn_resume_facts;
 pub mod spawn_resume_metadata;
 pub mod spawn_resume_placement;
+pub mod spawn_resume_plan;
 pub mod spawn_write_grants;
 pub mod spawned_clear;
 pub mod stale;

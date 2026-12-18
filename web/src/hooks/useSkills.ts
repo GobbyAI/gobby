@@ -338,27 +338,6 @@ export function useSkills() {
     [],
   );
 
-  // Restore defaults
-  const restoreDefaults = useCallback(async (): Promise<Record<
-    string,
-    unknown
-  > | null> => {
-    try {
-      const response = await fetch(`${getBaseUrl()}/skills/restore-defaults`, {
-        method: "POST",
-      });
-      if (response.ok) {
-        const result = await response.json();
-        await fetchSkills();
-        await fetchStats();
-        return result;
-      }
-    } catch (e) {
-      console.error("Failed to restore defaults:", e);
-    }
-    return null;
-  }, [fetchSkills, fetchStats]);
-
   // Scan skill content
   const scanSkill = useCallback(
     async (content: string, name?: string): Promise<ScanResult | null> => {
@@ -571,7 +550,6 @@ export function useSkills() {
     searchSkills,
     importSkill,
     exportSkill,
-    restoreDefaults,
     scanSkill,
     refreshSkills,
     hubs,
