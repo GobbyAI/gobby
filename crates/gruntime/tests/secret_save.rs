@@ -47,7 +47,7 @@ async fn check_save(
 
 /// 5.10.4: a saved secret must be stored under the body's id with the request's value; a
 /// refused save must be refused natively with the same status and body, in a transaction
-/// that writes nothing; any other status is not checked.
+/// that writes nothing; any other status, and a save that names a project, is not checked.
 #[tokio::test]
 async fn proxied_saves_are_checked() -> Result<()> {
     database_case(async |db| {
@@ -69,8 +69,23 @@ async fn proxied_saves_are_checked() -> Result<()> {
         let (_, category) = bad_category("nope");
         let save = br#"{"name": "saved_key", "value": "kept"}"#.as_slice();
         let fresh = br#"{"name": "fresh_key", "value": "lost"}"#.as_slice();
-        let rows: [Case; 15] = [
+        let rows: [Case; 17] = [
+            // Native refuses this body, which Python saves.
+            (
+                "malformed project",
+                json_type,
+                br#"{"name": "saved_key", "value": "kept", "project_id": "mine"}"#,
+                StatusCode::OK,
+                &ok,
+            ),
             ("saved", json_type, save, StatusCode::OK, &ok),
+            (
+                "project named",
+                json_type,
+                br#"{"name": "saved_key", "value": "kept", "project_id": "00000000-0000-0000-0000-000000000009"}"#,
+                StatusCode::OK,
+                &ok,
+            ),
             (
                 "name normalized",
                 json_type,
@@ -168,7 +183,9 @@ async fn proxied_saves_are_checked() -> Result<()> {
         assert_eq!(
             actual,
             vec![
+                ("malformed project", mismatch("/secret")),
                 ("saved", ProxiedCheck::Verified),
+                ("project named", ProxiedCheck::Skipped),
                 ("name normalized", ProxiedCheck::Verified),
                 ("plaintext differs", mismatch("/secret")),
                 ("id differs", mismatch("/secret")),
