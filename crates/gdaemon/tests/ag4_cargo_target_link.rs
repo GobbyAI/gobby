@@ -492,10 +492,7 @@ fn a_failed_link_logs_one_warning() -> Result<()> {
         panic!("expected one warning, got {warned:?}");
     };
     assert!(line.contains("checkout Cargo target link failed"), "{line}");
-    assert!(
-        !line.contains(&*layout.checkout.to_string_lossy()),
-        "{line}"
-    );
+    assert!(!line.contains(&*layout.root.to_string_lossy()), "{line}");
     Ok(())
 }
 
@@ -513,10 +510,7 @@ fn a_failed_exclude_logs_one_warning() -> Result<()> {
         panic!("expected one warning, got {warned:?}");
     };
     assert!(line.contains("checkout target exclude failed"), "{line}");
-    assert!(
-        !line.contains(&*layout.checkout.to_string_lossy()),
-        "{line}"
-    );
+    assert!(!line.contains(&*layout.root.to_string_lossy()), "{line}");
     Ok(())
 }
 
