@@ -11,7 +11,7 @@ use serde_json::Value;
 ///
 /// When bound, its answer is `postgres.code_index.verification` as given: `None` is
 /// JSON `null`, with no fallback to Python's reply. A verification object whose
-/// `healthy` is not true marks `postgres.code_index.healthy` false, as Python does.
+/// `healthy` is falsy (Python truthiness) marks `postgres.code_index.healthy` false, as Python does.
 pub trait CodeIndexVerification: Send + Sync {
     /// The start verification record, or `None` when none was recorded.
     fn verification(&self) -> Option<Value>;
