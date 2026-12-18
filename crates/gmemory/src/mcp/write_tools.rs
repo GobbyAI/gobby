@@ -29,7 +29,7 @@ use crate::{
     },
 };
 
-const FOREIGN_SESSION: &str = "session_id does not name the calling session";
+pub(super) const FOREIGN_SESSION: &str = "session_id does not name the calling session";
 const FOREIGN_AGENT: &str = "created_by_agent does not name the calling agent";
 
 #[derive(Clone, Copy)]
@@ -465,7 +465,7 @@ async fn calling_session(
 /// `resolve_session_reference` for `<project>#N`, for `#N` or `N` in the project, and for a
 /// canonical UUID: the primary key wins, then an external ID unique in the project. Session id
 /// and external-id prefixes wait on the Sessions owner's resolver.
-async fn resolve_session(
+pub(super) async fn resolve_session(
     store: &MemoryStore,
     reference: &str,
     project: Uuid,
