@@ -21,6 +21,8 @@ use uuid::Uuid;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
+#[path = "skills_delivery/materialize.rs"]
+mod materialize;
 #[path = "skills_delivery/registry_mutations.rs"]
 mod registry_mutations;
 

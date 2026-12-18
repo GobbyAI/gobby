@@ -19,6 +19,7 @@ mod family;
 mod feedback;
 pub mod fresh_child;
 pub mod git_views;
+pub mod guarded_expiry;
 pub mod handoff_dispatch;
 pub mod handoff_read;
 mod handoff_reconcile;

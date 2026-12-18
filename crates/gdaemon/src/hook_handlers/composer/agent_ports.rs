@@ -1,4 +1,4 @@
-use gobby_agents::turn::{TurnEvidence, begin_turn, end_turn::end_turn};
+use gobby_agents::turn::{TurnEvidence, TurnTransition, begin_turn, end_turn::end_turn};
 use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::{
@@ -217,14 +217,19 @@ impl AgentSessionEffects for NativeAgent<'_> {
 }
 
 impl AgentTurns for NativeAgent<'_> {
-    fn begin(&self, session: Uuid, evidence: TurnEvidence) -> BoxFut<'_, Result<(), HandlerError>> {
+    fn begin(
+        &self,
+        session: Uuid,
+        evidence: TurnEvidence,
+    ) -> BoxFut<'_, Result<Option<TurnTransition>, HandlerError>> {
         Box::pin(async move {
-            if self.checked_binding(session).await?.is_some() {
-                begin_turn(self.pool, session, evidence, self.status.clone())
-                    .await
-                    .map_err(|_| unavailable())?;
+            if self.checked_binding(session).await?.is_none() {
+                return Ok(None);
             }
-            Ok(())
+            begin_turn(self.pool, session, evidence, self.status.clone())
+                .await
+                .map(Some)
+                .map_err(|_| unavailable())
         })
     }
 

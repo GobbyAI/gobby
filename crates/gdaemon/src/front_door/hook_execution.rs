@@ -69,6 +69,7 @@ use crate::nodes::hooks::codex_observations::{CodexObservationLimits, SessionCod
 
 mod steps;
 
+pub(super) use steps::row_binding;
 use steps::{CodexReads, GrokOverflow, TranscriptRead, Translator, forces_continue};
 
 /// The rule pass a delivery runs through. The driver owns audit records and session
@@ -474,7 +475,7 @@ impl HookExecution {
         };
         let adapter = binding.adapter;
         let bound = if adapter.codex.is_some() {
-            adapter.row.as_ref().map(|row| (row.id, row.project_id))
+            adapter.row.as_ref().map(row_binding)
         } else {
             bound_session(
                 binding.rows,
@@ -484,19 +485,19 @@ impl HookExecution {
                 event.source,
             )
             .await
-            .map(|row| (row.id, row.project_id))
+            .map(|row| row_binding(&row))
         };
-        let session_id = bound.map(|(id, _)| id);
+        let session_id = bound.as_ref().map(|bound| bound.session_id);
         if session_id.is_none() {
             refuse_missing_claude_node_session(binding, event, project).await?;
         }
         // Python reconciles only a session with a platform id (session_activation.py:136-142);
         // the repair writes, so it runs only for the bound row's own project.
-        if let Some((session_id, _)) = bound.filter(|&(_, stored)| stored == project) {
+        if let Some(own) = bound.as_ref().filter(|row| row.project_id == project) {
             reconcile_ahead(
                 binding.pass.activation.as_ref(),
                 event,
-                session_id,
+                own.session_id,
                 Some(project),
                 Some(binding.scope),
                 binding.deadline,
@@ -521,6 +522,7 @@ impl HookExecution {
                 event: &mut *event,
                 supports_model_context,
                 session_id,
+                session_binding: bound,
                 project: PassProject::Project(project),
                 checkout_origin: binding.scope,
                 tool_classes: &binding.pass.tool_classes,

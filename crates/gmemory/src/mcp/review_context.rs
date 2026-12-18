@@ -221,7 +221,7 @@ fn ranked(mut matches: Vec<Value>, wanted: &[String]) -> Vec<Value> {
 }
 
 /// Python's `str()` of a JSON value.
-fn python_str(value: &Value) -> String {
+pub(super) fn python_str(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         other => python_repr(other),

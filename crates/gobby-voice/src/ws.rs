@@ -107,6 +107,14 @@ pub trait VoiceWsHost: Send + Sync {
 
     /// Check for idle Voice resources after an owner event releases speech state.
     fn unload_if_idle(&self);
+
+    /// Send a frame to every connection on the conversation, as Python's
+    /// `_broadcast_tts_status` does. A connection that refuses the frame is skipped.
+    fn broadcast_to_conversation<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        frame: Value,
+    ) -> BoxFut<'a, ()>;
 }
 
 /// The dormant claim and lifecycle port. Construction never registers it with the front door.
@@ -131,8 +139,9 @@ impl VoiceWs {
     }
 
     /// Release a speech scope after its owner clears, deletes or detaches it.
-    pub fn release_session(&self, session_id: &str) {
-        self.attached.release(session_id);
+    /// Returns once that scope's speech is retired.
+    pub async fn release_session(&self, session_id: &str) {
+        self.attached.disable(session_id).await;
         self.host.unload_if_idle();
     }
 
@@ -140,6 +149,18 @@ impl VoiceWs {
     pub fn drain(&self) {
         self.attached.drain();
         self.host.unload_if_idle();
+    }
+
+    /// Tell the whole conversation that speech stopped, after cancelling it.
+    async fn speech_idle(&self, target: &VoiceTarget) {
+        let frame = json!({
+            "type": "tts_status",
+            "conversation_id": target.conversation_id,
+            "status": "idle",
+        });
+        self.host
+            .broadcast_to_conversation(&target.conversation_id, frame)
+            .await;
     }
 
     async fn handle_admitted(
@@ -160,6 +181,7 @@ impl VoiceWs {
             "voice_audio" => return self.audio(connection, &target, frame).await,
             "tts_stop" => {
                 self.attached.stop(&target.session_id).await;
+                self.speech_idle(&target).await;
                 return Ok(());
             }
             "voice_status_request" => (
@@ -181,9 +203,12 @@ impl VoiceWs {
                     .get("enabled")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                self.attached.set_mode(&target.session_id, enabled);
                 if enabled {
+                    self.attached.set_mode(&target.session_id, true);
                     self.host.prepare(Some(false), Some(true));
+                } else {
+                    self.attached.disable(&target.session_id).await;
+                    self.speech_idle(&target).await;
                 }
                 let status = if enabled {
                     "voice_mode_on"
@@ -211,6 +236,7 @@ impl VoiceWs {
         frame: &Value,
     ) -> Result<(), WsHandlerError> {
         self.attached.stop(&target.session_id).await;
+        self.speech_idle(target).await;
         let request_id = frame
             .get("request_id")
             .and_then(Value::as_str)
@@ -366,7 +392,7 @@ impl WsLifecyclePort for VoiceWs {
             if !matches!(connection.caller, Caller::BrowserConfined(_))
                 && let Some(session) = self.host.detaching_session(connection)
             {
-                self.release_session(&session);
+                self.release_session(&session).await;
             }
             Ok(())
         })

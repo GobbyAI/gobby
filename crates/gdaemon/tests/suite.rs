@@ -448,6 +448,9 @@ mod pid_file_golden;
 #[path = "pipeline_completions.rs"]
 mod pipeline_completions;
 
+#[path = "pipeline_tool_host.rs"]
+mod pipeline_tool_host;
+
 #[path = "pipeline_wait_host.rs"]
 mod pipeline_wait_host;
 
@@ -577,6 +580,9 @@ mod voice_registration;
 
 #[cfg(unix)]
 mod voice_vocab;
+
+#[path = "web_chat_health.rs"]
+mod web_chat_health;
 
 #[cfg(unix)]
 mod webui_replay;
