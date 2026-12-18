@@ -6,6 +6,7 @@ pub mod restore;
 pub mod stage;
 pub mod stamps;
 pub mod swap;
+mod trust;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

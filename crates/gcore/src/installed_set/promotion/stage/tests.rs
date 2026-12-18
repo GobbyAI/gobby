@@ -98,7 +98,11 @@ fn stages_only_a_private_signed_copy_of_each_companion() {
         .unwrap();
         let path = staged.path();
         let directory = path.parent().unwrap().to_path_buf();
-        assert_eq!(directory.parent(), Some(fixture.bin_dir.as_path()));
+        // Staging runs under the canonical bin dir that the trust check returned.
+        assert_eq!(
+            directory.parent(),
+            Some(fixture.bin_dir.canonicalize().unwrap().as_path())
+        );
         assert_eq!(path.file_name().unwrap(), filename.as_str());
         assert_eq!(staged.member, member);
         assert_eq!(staged.version, identity.version);
