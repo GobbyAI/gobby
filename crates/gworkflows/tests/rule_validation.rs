@@ -1092,3 +1092,75 @@ async fn a_closure_helper_called_with_its_arguments_stays_unresolved() {
         true
     );
 }
+
+/// A bounded render hands a dry helper the call's shape alone: the positional count and the
+/// keyword names. An undefined argument does not stop the call first, and no value reaches it.
+#[test]
+fn a_bounded_render_gives_a_dry_helper_only_the_call_shape() {
+    use std::sync::{Arc, Mutex};
+
+    use gobby_workflows::templates::{DryHelper, HelperError, RenderError, Templates};
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    let helper: DryHelper = Arc::new(move |positional, keywords: &[&str]| {
+        let names: Vec<String> = keywords.iter().map(|name| (*name).to_owned()).collect();
+        record
+            .lock()
+            .expect("record lock")
+            .push((positional, names));
+        HelperError::Unavailable("fixture unavailable".to_owned())
+    });
+    let mut templates = Templates::new();
+    let rendered = templates.render_bounded(
+        "{{ fixture_helper(nope, 'b', x=1) }}",
+        &serde_json::Map::new(),
+        &[("fixture_helper", helper)],
+    );
+    assert_eq!(
+        rendered,
+        Err(RenderError::Undefined("fixture unavailable".to_owned()))
+    );
+    assert_eq!(
+        *seen.lock().expect("seen lock"),
+        [(2, vec!["x".to_owned()])]
+    );
+}
+
+/// The live render path keeps its helper binding: an undefined argument is refused before the
+/// helper runs, a keyword it does not take is refused, and a plain call runs the helper.
+#[test]
+fn a_live_helper_keeps_its_strict_undefined_and_keyword_refusals() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gobby_workflows::templates::{RenderError, TemplateHelper, TemplateMode, Templates};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let helper: TemplateHelper = Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(json!("ran"))
+    });
+    let helpers = [("fixture_helper", helper)];
+    let templates = Templates::new();
+    let render = |source: &str| {
+        templates.render_with_helpers(
+            TemplateMode::StrictWorkflow,
+            source,
+            &serde_json::Map::new(),
+            &helpers,
+        )
+    };
+    assert!(matches!(
+        render("{{ fixture_helper(nope) }}"),
+        Err(RenderError::Undefined(_))
+    ));
+    assert!(matches!(
+        render("{{ fixture_helper(x=1) }}"),
+        Err(RenderError::Template(_))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(render("{{ fixture_helper(1) }}").as_deref(), Ok("ran"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
