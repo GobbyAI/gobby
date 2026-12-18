@@ -290,7 +290,7 @@ async fn resolve(
 }
 
 /// This machine's checkout of `project`.
-async fn checkout_root(
+pub(crate) async fn checkout_root(
     pool: &Pool,
     local: Uuid,
     project: Uuid,
