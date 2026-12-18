@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use gobby_core::route_family::BoxFut;
 use gobby_workflows::definitions::PermissionDecision;
+use gobby_workflows::engine::driver::SessionBinding;
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::Value;
 
@@ -52,6 +53,7 @@ pub trait DeferredMaterialization: Send + Sync {
     fn activate<'a>(
         &'a self,
         event: &'a mut HookEvent,
+        binding: Option<&'a SessionBinding>,
         deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>>;
 
@@ -71,6 +73,7 @@ impl DeferredMaterialization for UnboundDeferredMaterialization {
     fn activate<'a>(
         &'a self,
         _event: &'a mut HookEvent,
+        _binding: Option<&'a SessionBinding>,
         _deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
         Box::pin(async {
@@ -91,6 +94,7 @@ impl DeferredMaterialization for UnboundDeferredMaterialization {
 pub fn flush_deferred_session_materialization<'a>(
     cx: &'a dyn DeferredMaterialization,
     event: &'a mut HookEvent,
+    binding: Option<&'a SessionBinding>,
     deadline: Instant,
     grok: &'a dyn GrokPendingContext,
 ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
@@ -101,7 +105,7 @@ pub fn flush_deferred_session_materialization<'a>(
             return Ok(None);
         }
 
-        let response = match cx.activate(event, deadline).await {
+        let response = match cx.activate(event, binding, deadline).await {
             Ok(response) => response,
             Err(error) => {
                 cx.report_activation_error(&error);

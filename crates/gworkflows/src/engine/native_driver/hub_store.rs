@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::json::{CANONICAL, Json, dumps};
-use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
+use gobby_core::postgres_pool::{Pool, PoolError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
 use gobby_tasks::detail::{ReadError, read_rule_task};
@@ -54,92 +54,157 @@ impl<'p> HubDriverStore<'p> {
     }
 
     /// task_claim_projection.py:29-113: rewrite the claim keys from the task rows the session
-    /// owns. The rows are locked before `mutate_in` takes the variable lock and never while it
-    /// is held, so a claim stored in between ends the transaction and retries with its row.
+    /// owns in its own project. The locks go in one order: task rows, the session's variable
+    /// lock, then the session row, which must still be the admitted `binding`. Task rows are
+    /// never locked while the variable lock is held, so a claim stored in between ends the
+    /// transaction and retries with its row.
+    ///
+    /// Writers that lock the session row first can deadlock with this one. PostgreSQL has rolled
+    /// the loser back, so one lost deadlock per merge runs the whole transaction again, with the
+    /// same binding and inside the caller's deadline.
+    ///
+    /// With `claims.deadline` the merge is bounded by that cutoff. There is no load before the
+    /// first attempt; a stored claim it misses is locked by the next attempt. No attempt starts
+    /// after the cutoff, and each runs in [`Pool::transaction_until`]: its checkout, BEGIN and
+    /// the fence's wait end by the cutoff, each statement and lock refuses once the cutoff has
+    /// passed and otherwise waits on the server only for the time left, and COMMIT is sent only
+    /// before the cutoff. A COMMIT sent before the cutoff may complete after it. A timeout is
+    /// never retried. A caller that drops the merge leaves no connection in the pool that has
+    /// not settled.
     async fn merge_claims(
         &self,
         session_id: Uuid,
         changes: &Map<String, Value>,
         claims: &ClaimMerge,
     ) -> Result<(), DriverError> {
+        let Some(binding) = claims
+            .binding
+            .as_ref()
+            .filter(|binding| binding.session_id == session_id)
+        else {
+            return Err(DriverError::SessionBindingRefused);
+        };
+        let session = session_id.to_string();
+        let machine = binding.machine_id.to_string();
+        let project = binding.project_id.to_string();
+        let mut deadlocked = false;
         let mut keys: Vec<&str> = changes.keys().map(String::as_str).collect();
         keys.extend(["claimed_tasks", "task_claimed", "task_has_commits"]);
         keys.extend(SKILL_KEYS);
         let mut task_ids = claim_ids(changes);
-        task_ids.extend(claim_ids(&self.load(session_id).await?));
+        if claims.deadline.is_none() {
+            task_ids.extend(claim_ids(&self.load(session_id).await?));
+        }
         task_ids.extend(claims.observed_claim_task_id.clone());
         loop {
+            if claims
+                .deadline
+                .is_some_and(|cutoff| Instant::now() >= cutoff)
+            {
+                return Err(DriverError::DeadlineExceeded);
+            }
             let locked: Vec<&String> = task_ids.iter().collect();
-            let uncovered = self
-                .pool
-                .transaction(None, async |txn| -> Result<_, SessionVariableError> {
-                    let rows = txn
-                        .query(LOCK_CLAIMS, &[&locked, &session_id.to_string()])
-                        .await?;
-                    let mut covered = task_ids.clone();
-                    let mut owned = Map::new();
-                    // The owned rows, locked above, in `claimed_tasks` order for the skill
-                    // refresh (:96).
-                    let mut tasks = Vec::new();
-                    for row in rows {
-                        let id: String = row.get(0);
-                        covered.insert(id.clone());
-                        if row.get(2) {
-                            // :60: Python reads a zero seq_num as absent.
-                            let label = match row.get::<_, Option<i32>>(1) {
-                                Some(seq) if seq != 0 => format!("#{seq}"),
-                                _ => id[..8].to_owned(),
-                            };
-                            tasks.push(TaskRow {
-                                id: id.clone(),
-                                labels: row.get(3),
-                                additional_skills: row.get(4),
-                                validation_criteria: row.get(5),
-                                category: row.get(6),
-                                ..TaskRow::default()
-                            });
-                            owned.insert(id, Value::String(label));
-                        }
-                    }
-                    mutate_in(txn, session_id, &keys, false, |variables| {
-                        let current = claim_ids(variables);
-                        if !current.is_subset(&covered) {
-                            return (Some(current), false);
-                        }
-                        // :77-83: with no claim state, a predecessor's selection that is still
-                        // owned replaces the stored one.
-                        let inherited = claims.inherited_active_task_id.as_deref().filter(|id| {
-                            current.is_empty()
-                                && !variables.contains_key("task_selection_history")
-                                && owned.contains_key(*id)
+            let body = async |txn: &Transaction<'_>| -> Result<_, MergeFailure> {
+                let rows = txn
+                    .query(LOCK_CLAIMS, &[&locked, &session, &project])
+                    .await?;
+                let mut covered = task_ids.clone();
+                let mut owned = Map::new();
+                // The owned rows, locked above, in `claimed_tasks` order for the skill
+                // refresh (:96).
+                let mut tasks = Vec::new();
+                for row in rows {
+                    let id: String = row.get(0);
+                    covered.insert(id.clone());
+                    if row.get(2) {
+                        // :60: Python reads a zero seq_num as absent.
+                        let label = match row.get::<_, Option<i32>>(1) {
+                            Some(seq) if seq != 0 => format!("#{seq}"),
+                            _ => id[..8].to_owned(),
+                        };
+                        tasks.push(TaskRow {
+                            id: id.clone(),
+                            labels: row.get(3),
+                            additional_skills: row.get(4),
+                            validation_criteria: row.get(5),
+                            category: row.get(6),
+                            ..TaskRow::default()
                         });
-                        // :89-93: the selection survives the changes while it is still owned;
-                        // with no claim state, a sole claim is the active one.
-                        let mut active = inherited
-                            .or_else(|| variables.get("active_task_id").and_then(Value::as_str))
-                            .filter(|id| owned.contains_key(*id))
-                            .map(str::to_owned);
-                        if active.is_none() && owned.len() == 1 && current.is_empty() {
-                            active = owned.keys().next().cloned();
-                        }
-                        variables.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));
-                        variables.insert("active_task_id".to_owned(), active.into());
-                        variables.insert("task_claimed".to_owned(), (!owned.is_empty()).into());
-                        if owned.is_empty() {
-                            variables.insert("task_has_commits".to_owned(), false.into());
-                        }
-                        variables.insert("claimed_tasks".to_owned(), Value::Object(owned));
-                        let refreshed = skill_state(&tasks, claims.tdd_skill.as_deref(), variables);
-                        variables.extend(refreshed);
-                        (None, true)
-                    })
-                    .await
+                        owned.insert(id, Value::String(label));
+                    }
+                }
+                txn.acquire_lock(&SessionVariableMutation { session_id })
+                    .await?;
+                let admitted = txn
+                    .query_opt(
+                        LOCK_SESSION,
+                        &[
+                            &session,
+                            &machine,
+                            &project,
+                            &binding.source,
+                            &binding.external_id,
+                        ],
+                    )
+                    .await?;
+                if admitted.is_none() {
+                    return Err(MergeFailure::Refused);
+                }
+                mutate_in(txn, session_id, &keys, false, |variables| {
+                    let current = claim_ids(variables);
+                    if !current.is_subset(&covered) {
+                        return (Ok(Some(current)), false);
+                    }
+                    if claims.keep_matching
+                        && changes.is_empty()
+                        && cache_matches(variables, &owned)
+                    {
+                        return (Ok(None), false);
+                    }
+                    // :77-83: with no claim state, a predecessor's selection that is still
+                    // owned replaces the stored one.
+                    let inherited = claims.inherited_active_task_id.as_deref().filter(|id| {
+                        current.is_empty()
+                            && !variables.contains_key("task_selection_history")
+                            && owned.contains_key(*id)
+                    });
+                    // :89-93: the selection survives the changes while it is still owned;
+                    // with no claim state, a sole claim is the active one.
+                    let mut active = inherited
+                        .or_else(|| variables.get("active_task_id").and_then(Value::as_str))
+                        .filter(|id| owned.contains_key(*id))
+                        .map(str::to_owned);
+                    if active.is_none() && owned.len() == 1 && current.is_empty() {
+                        active = owned.keys().next().cloned();
+                    }
+                    variables.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    variables.insert("active_task_id".to_owned(), active.into());
+                    variables.insert("task_claimed".to_owned(), (!owned.is_empty()).into());
+                    if owned.is_empty() {
+                        variables.insert("task_has_commits".to_owned(), false.into());
+                    }
+                    variables.insert("claimed_tasks".to_owned(), Value::Object(owned));
+                    let refreshed = skill_state(&tasks, claims.tdd_skill.as_deref(), variables);
+                    variables.extend(refreshed);
+                    (Ok(None), true)
                 })
-                .await
-                .map_err(merge_error)?;
-            match uncovered {
-                Some(current) => task_ids.extend(current),
-                None => return Ok(()),
+                .await?
+            };
+            let attempt = match claims.deadline {
+                None => self.pool.transaction(None, body).await,
+                Some(cutoff) => {
+                    let cutoff = tokio::time::Instant::from_std(cutoff);
+                    self.pool.transaction_until(cutoff, None, body).await
+                }
+            };
+            match attempt {
+                Ok(Some(current)) => task_ids.extend(current),
+                Ok(None) => return Ok(()),
+                Err(MergeFailure::Refused) => return Err(DriverError::SessionBindingRefused),
+                Err(MergeFailure::Store(error)) if !deadlocked && lost_deadlock(&error) => {
+                    deadlocked = true;
+                }
+                Err(MergeFailure::Store(error)) => return Err(merge_error(error)),
             }
         }
     }
@@ -249,10 +314,60 @@ pub(super) fn statement_error(sqlstate: Option<&str>) -> DriverError {
     }
 }
 
+/// A claim merge that rolled back.
+enum MergeFailure {
+    /// The stored session row is not the admitted binding's.
+    Refused,
+    Store(SessionVariableError),
+}
+
+impl From<SessionVariableError> for MergeFailure {
+    fn from(error: SessionVariableError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<TransactionError> for MergeFailure {
+    fn from(error: TransactionError) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+/// SQLSTATE 40P01 from a statement or a refused COMMIT: PostgreSQL rolled the transaction back.
+/// An unobserved COMMIT is another variant, so it never counts.
+fn lost_deadlock(error: &SessionVariableError) -> bool {
+    matches!(
+        error,
+        SessionVariableError::Transaction(TransactionError::Server(error))
+            if error.code().is_some_and(|code| code.code() == "40P01")
+    )
+}
+
+/// Whether the stored claim cache already names exactly the `owned` claims, so a merge that
+/// sets `keep_matching` and has no changes of its own writes nothing. Other merges still
+/// rewrite the derived keys. An absent or null cache names none.
+fn cache_matches(variables: &Map<String, Value>, owned: &Map<String, Value>) -> bool {
+    let claimed = match variables.get("claimed_tasks") {
+        None | Some(Value::Null) => owned.is_empty(),
+        Some(Value::Object(claimed)) => claimed == owned,
+        Some(_) => false,
+    };
+    let flag = variables.get("task_claimed") == Some(&Value::Bool(true));
+    claimed && flag != owned.is_empty()
+}
+
+/// Only a bounded merge sets a lock timeout or a deadline, so a lock timeout (55P03) or a
+/// spent deadline, at any wait, statement or the COMMIT, is that merge's cutoff.
 fn merge_error(error: SessionVariableError) -> DriverError {
     match error {
         SessionVariableError::Transaction(TransactionError::Server(error)) => {
-            statement_error(error.code().map(|code| code.code()))
+            match error.code().map(|code| code.code()) {
+                Some("55P03") => DriverError::DeadlineExceeded,
+                code => statement_error(code),
+            }
+        }
+        SessionVariableError::Transaction(TransactionError::DeadlinePassed) => {
+            DriverError::DeadlineExceeded
         }
         _ => DriverError::SeamUnavailable,
     }
@@ -271,12 +386,18 @@ const SKILL_KEYS: [&str; 4] = [
     "claimed_task_is_source_work",
 ];
 /// task_claim_projection.py:53-55. `tasks.id` sorts by uuid; a bare `id` would name the text
-/// output column. The skill columns feed the refresh (:96) from the locked rows.
+/// output column. The skill columns feed the refresh (:96) from the locked rows. A task of a
+/// project other than the session's is locked but never owned (stricter than Python).
 const LOCK_CLAIMS: &str = "SELECT id::text, seq_num, \
-     claimed_by_session_id IS NOT DISTINCT FROM $2::text::uuid AND closed_at IS NULL, \
+     claimed_by_session_id IS NOT DISTINCT FROM $2::text::uuid AND closed_at IS NULL \
+     AND project_id = $3::text::uuid, \
      labels, additional_skills, validation_criteria, category \
      FROM tasks WHERE id = ANY($1::text[]::uuid[]) OR claimed_by_session_id = $2::text::uuid \
      ORDER BY tasks.id FOR UPDATE";
+/// The session row, only while it is still the one the delivery was admitted for.
+const LOCK_SESSION: &str = "SELECT 1 FROM sessions WHERE id = $1::text::uuid \
+     AND machine_id = $2::text::uuid AND project_id = $3::text::uuid AND source = $4 \
+     AND external_id = $5 FOR SHARE";
 const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, event_type, rule_id, \
      result, tool_name, condition, reason) \
      VALUES ($1::text::uuid, $2, 'rule_eval', $3, 'block', $4, $5, $6)";

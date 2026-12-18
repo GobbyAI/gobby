@@ -1,11 +1,8 @@
-use std::{collections::HashSet, fmt::Write};
+use std::{collections::HashSet, fmt::Write, sync::Arc};
 
-use gobby_ai::{
-    AiState,
-    llm::{
-        GenerationError, TextGenerationRequest, TextGenerationService,
-        generation::{JsonExhaustionKind, JsonGenerationOutcome, JsonReplyKind},
-    },
+use gobby_ai::llm::{
+    GenerationError, TextGenerationRequest, TextGenerationService,
+    generation::{JsonExhaustionKind, JsonGenerationOutcome, JsonReplyKind},
 };
 use serde_json::{Map, Value, json};
 
@@ -93,7 +90,7 @@ impl ExtractionError {
 }
 
 pub(super) struct Extractor {
-    service: Option<TextGenerationService>,
+    service: Option<Arc<TextGenerationService>>,
     request: TextGenerationRequest,
     prompts: GraphPrompts,
 }
@@ -114,7 +111,7 @@ impl Extractor {
             .cloned()
             .unwrap_or_default();
         Self {
-            service: store.extension::<AiState>().map(TextGenerationService::new),
+            service: store.text_generation(),
             request: TextGenerationRequest {
                 profile: Some(profile.to_owned()),
                 candidates,

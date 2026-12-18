@@ -38,6 +38,9 @@ fn row(machine: Option<&str>, session_type: &str) -> BindingRow {
     BindingRow {
         id: ID.into(),
         machine_id: machine.map(str::to_owned),
+        project_id: "21000000-0000-4000-8000-0000000000b1".into(),
+        source: "claude".into(),
+        external_id: "fixture".into(),
         session_type: session_type.into(),
         terminal_context: Some(json!({"parent_pid": 42})),
     }

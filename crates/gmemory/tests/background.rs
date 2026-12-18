@@ -170,7 +170,7 @@ async fn context(
         .expect("prepare isolated serving target");
     slot.publish_retarget(capture, binding, serving_lease)
         .expect("publish isolated serving target");
-    extensions.insert(slot);
+    extensions.insert_shared(slot);
     let (config_publisher, config) = config_channel(epoch);
     FamilyContext::new(ContextParts {
         publisher: Arc::new(NoPublisher),
@@ -754,9 +754,7 @@ async fn reconcile_job_matches_python() {
     assert_eq!(delay, Some(Duration::from_secs(24 * 60 * 60)));
     assert_eq!(graph.query(entity_dimension)[0]["dim"], json!(3));
 
-    let slot = context
-        .extension::<Arc<EmbeddingServingSlot>>()
-        .expect("isolated serving slot");
+    let slot = gobby_memory::serve_handles::serving_slot(&context).expect("isolated serving slot");
     let current = slot.current().expect("initial serving generation");
     let mut successor = current.binding.clone();
     successor.revision += 1;
@@ -958,7 +956,11 @@ fn queue_context(
     .expect("queue endpoint snapshot");
     let (_, ai_config) = watch::channel(Some(Arc::new(ai)));
     let mut extensions = Extensions::new();
-    extensions.insert_shared(AiState::new(ai_config, Arc::new(QueueSecrets), host));
+    let state = AiState::new(ai_config, Arc::new(QueueSecrets), host);
+    extensions.insert_shared(Arc::new(gobby_ai::llm::TextGenerationService::new(
+        Arc::clone(&state),
+    )));
+    extensions.insert(state);
     extensions.insert(progress);
     let (config_publisher, config) = config_channel(ConfigEpoch {
         revision: 0,

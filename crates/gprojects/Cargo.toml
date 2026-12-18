@@ -19,6 +19,8 @@ workspace = true
 [dependencies]
 axum = { version = "0.8", default-features = false }
 chrono = "0.4"
+# The shared text-generation service the verification refresh asks for synthesis.
+gobby-ai = { path = "../gai" }
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process", "postgres-pool", "route-family"] }
 gobby-workflows = { path = "../gworkflows" }
 futures-util = "0.3"
@@ -39,10 +41,11 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+gobby-runtime = { path = "../gruntime" }
 gobby-test-support = { path = "../gtest-support" }
 # The files owner fixture's client; already locked through gdaemon.
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
-tokio = { version = "1", features = ["macros", "net", "rt", "test-util", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "test-util", "time"] }
 
 [[test]]
 name = "suite"

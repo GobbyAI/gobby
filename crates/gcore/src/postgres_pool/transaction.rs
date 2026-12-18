@@ -2,7 +2,8 @@
 //! advisory locks and after-commit callbacks that belong to it.
 //!
 //! A checkout guard owns the pooled connection. It is armed before `COMMIT`
-//! or `ROLLBACK` is awaited and disarmed only when the rollback succeeds, the
+//! or `ROLLBACK` is awaited, or from the checkout when the transaction has a
+//! deadline, and disarmed only when the rollback succeeds, the
 //! commit succeeds, or `COMMIT` returns a definite server rejection; dropped
 //! armed, it detaches the connection from the pool and closes it. A failed
 //! `ROLLBACK` is therefore never logged or returned: its connection is
@@ -26,17 +27,26 @@ use crate::write_fence::{self, StaleAuthority, WriteFence};
 type Callback = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
 
 const SAVEPOINT_NAME: &str = "gobby_scoped_savepoint";
-const LOCK_TIMEOUT: &str = "SELECT set_config('lock_timeout', $1, true)";
+const LOCK_BOUND: &[&str] = &["lock_timeout"];
+const STATEMENT_BOUNDS: &[&str] = &["lock_timeout", "statement_timeout"];
 const ADVISORY_LOCK: &str = "SELECT pg_advisory_xact_lock(hashtext($1))";
 
-/// The `lock_timeout` that ends a wait starting now at `deadline`: at least 1ms, since 0
-/// turns the timeout off. A spent deadline refuses.
-fn lock_timeout_until(deadline: Instant) -> Result<String, TransactionError> {
+/// The simple query that sets each of `settings`, for the rest of the transaction, to the time
+/// left until `deadline`: at least 1ms, since 0 turns a timeout off. The value is a computed
+/// integer of milliseconds, never caller text. A simple-query `SET` needs no Parse and takes no
+/// relation lock, so pipelined ahead of a prepare it bounds that Parse's own lock wait. A spent
+/// deadline refuses.
+fn bounds_until(deadline: Instant, settings: &[&str]) -> Result<String, TransactionError> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
         return Err(TransactionError::DeadlinePassed);
     }
-    Ok(format!("{}ms", left.as_millis().max(1)))
+    let millis = left.as_millis().max(1);
+    let sets: Vec<String> = settings
+        .iter()
+        .map(|setting| format!("SET LOCAL {setting} = '{millis}ms'"))
+        .collect();
+    Ok(sets.join("; "))
 }
 
 tokio::task_local! {
@@ -86,9 +96,9 @@ pub enum TransactionError {
     /// The wiring is missing; no authority was revoked.
     #[error("the transaction requires the write fence, and its pool was never armed")]
     Unfenced,
-    /// A deadline-bound transaction found its deadline spent once it had begun, so it sent
-    /// nothing more and rolled back without waiting on the write fence.
-    #[error("the transaction's lock deadline passed before it took the write fence")]
+    /// A deadline-bound transaction found its deadline spent at a checkout, `BEGIN`, lock,
+    /// statement or `COMMIT`, so it sent nothing more there and rolled back.
+    #[error("the transaction's deadline passed")]
     DeadlinePassed,
 }
 
@@ -102,6 +112,10 @@ pub struct Transaction<'c> {
     /// `(priority, keys, covers_member_keys)` of each lock target held, outermost first.
     locks: Mutex<Vec<(i32, Vec<String>, bool)>>,
     callbacks: Mutex<Vec<Callback>>,
+    /// Set inside [`Pool::transaction_until`]'s closure: each statement, lock and the `COMMIT`
+    /// first refuse once it is spent, and each statement is sent with the time left as its
+    /// `lock_timeout` and `statement_timeout`.
+    statement_deadline: Option<Instant>,
 }
 
 /// A nested SQL scope inside a checked pool transaction.
@@ -207,7 +221,15 @@ impl Transaction<'_> {
         statement: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, TransactionError> {
-        self.record(self.inner.query(statement, params).await)
+        match self.statement_deadline {
+            None => self.record(self.inner.query(statement, params).await),
+            Some(deadline) => {
+                self.bounded(deadline, statement, async |prepared| {
+                    self.inner.query(prepared, params).await
+                })
+                .await
+            }
+        }
     }
 
     pub async fn query_opt(
@@ -215,7 +237,15 @@ impl Transaction<'_> {
         statement: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, TransactionError> {
-        self.record(self.inner.query_opt(statement, params).await)
+        match self.statement_deadline {
+            None => self.record(self.inner.query_opt(statement, params).await),
+            Some(deadline) => {
+                self.bounded(deadline, statement, async |prepared| {
+                    self.inner.query_opt(prepared, params).await
+                })
+                .await
+            }
+        }
     }
 
     pub async fn query_one(
@@ -223,7 +253,15 @@ impl Transaction<'_> {
         statement: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Row, TransactionError> {
-        self.record(self.inner.query_one(statement, params).await)
+        match self.statement_deadline {
+            None => self.record(self.inner.query_one(statement, params).await),
+            Some(deadline) => {
+                self.bounded(deadline, statement, async |prepared| {
+                    self.inner.query_one(prepared, params).await
+                })
+                .await
+            }
+        }
     }
 
     pub async fn execute(
@@ -231,7 +269,54 @@ impl Transaction<'_> {
         statement: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<u64, TransactionError> {
-        self.record(self.inner.execute(statement, params).await)
+        match self.statement_deadline {
+            None => self.record(self.inner.execute(statement, params).await),
+            Some(deadline) => {
+                self.bounded(deadline, statement, async |prepared| {
+                    self.inner.execute(prepared, params).await
+                })
+                .await
+            }
+        }
+    }
+
+    /// `statement` run by `run`, with the time left until `deadline` as its `lock_timeout` and
+    /// `statement_timeout` in both of its stages. The bounds are pipelined ahead of the prepare,
+    /// so a cache miss's Parse, which can wait on a relation lock, ends on the server by the
+    /// deadline. They are then measured again and pipelined right ahead of the statement, so
+    /// nothing awaited stands between them. A spent deadline refuses with
+    /// [`TransactionError::DeadlinePassed`] before either stage sends anything.
+    async fn bounded<T>(
+        &self,
+        deadline: Instant,
+        statement: &str,
+        run: impl AsyncFnOnce(&Statement) -> Result<T, tokio_postgres::Error>,
+    ) -> Result<T, TransactionError> {
+        let bounds = bounds_until(deadline, STATEMENT_BOUNDS)?;
+        let prepared = self.prepare_bounded(&bounds, statement).await?;
+        let bounds = bounds_until(deadline, STATEMENT_BOUNDS)?;
+        let (bounded, outcome) = tokio::join!(self.inner.batch_execute(&bounds), run(&prepared));
+        let bounded = self.record(bounded);
+        let outcome = self.record(outcome);
+        bounded?;
+        outcome
+    }
+
+    /// `statement` prepared with `bounds` pipelined ahead of it, so the server bounds the Parse
+    /// a cache miss sends. A cache hit sends the bounds alone.
+    async fn prepare_bounded(
+        &self,
+        bounds: &str,
+        statement: &str,
+    ) -> Result<Statement, TransactionError> {
+        let (bounded, prepared) = tokio::join!(
+            self.inner.batch_execute(bounds),
+            self.inner.prepare_cached(statement),
+        );
+        let bounded = self.record(bounded);
+        let prepared = self.record(prepared);
+        bounded?;
+        prepared
     }
 
     async fn batch(&self, statements: &str) -> Result<(), TransactionError> {
@@ -243,25 +328,41 @@ impl Transaction<'_> {
     /// results are drained and checked before the caller's SQL; a refusal leaves the
     /// transaction to roll back, which releases the lock.
     ///
-    /// Under a `deadline` the lock's `lock_timeout` leads the pipeline, measured only once
-    /// every statement is prepared, so nothing awaited stands between it and the lock.
+    /// Under a `deadline` a `lock_timeout` of the time left leads the prepares, so the epoch
+    /// read's Parse, which locks its table, ends on the server by the deadline. It is measured
+    /// again once both are prepared and leads the pipeline, so nothing awaited stands between it
+    /// and the lock.
     async fn run_prelude(
         &self,
         fence: &WriteFence,
         deadline: Option<Instant>,
     ) -> Result<(), TransactionError> {
         let prelude = write_fence::prelude();
-        let lock = self.record(self.inner.prepare_cached(&prelude.lock).await)?;
-        let epoch = self.record(self.inner.prepare_cached(&prelude.epoch).await)?;
-        let bound = match deadline {
-            Some(_) => Some(self.record(self.inner.prepare_cached(LOCK_TIMEOUT).await)?),
-            None => None,
+        let (lock, epoch) = match deadline {
+            None => (
+                self.record(self.inner.prepare_cached(&prelude.lock).await)?,
+                self.record(self.inner.prepare_cached(&prelude.epoch).await)?,
+            ),
+            Some(deadline) => {
+                let bound = bounds_until(deadline, LOCK_BOUND)?;
+                let (bounded, lock, epoch) = tokio::join!(
+                    self.inner.batch_execute(&bound),
+                    self.inner.prepare_cached(&prelude.lock),
+                    self.inner.prepare_cached(&prelude.epoch),
+                );
+                let bounded = self.record(bounded);
+                let lock = self.record(lock);
+                let epoch = self.record(epoch);
+                bounded?;
+                (lock?, epoch?)
+            }
         };
-        let timeout = deadline.map(lock_timeout_until).transpose()?;
+        let bound = deadline.map(|deadline| bounds_until(deadline, LOCK_BOUND));
+        let bound = bound.transpose()?;
         let key: [&(dyn ToSql + Sync); 1] = [&fence.key()];
         let token: [&(dyn ToSql + Sync); 1] = [&fence.token()];
         let (bounded, locked, read) = tokio::join!(
-            self.set_lock_timeout(bound.as_ref(), timeout.as_deref()),
+            self.set_bounds(bound.as_deref()),
             self.inner.query_one(&lock, &key),
             self.inner.query_opt(&epoch, &token),
         );
@@ -275,30 +376,25 @@ impl Transaction<'_> {
         Ok(())
     }
 
-    /// Sends `timeout` as this transaction's `lock_timeout` when there is one; prepared, so it
-    /// goes out on the first poll, ahead of whatever is joined after it.
-    async fn set_lock_timeout(
-        &self,
-        statement: Option<&Statement>,
-        timeout: Option<&str>,
-    ) -> Result<(), tokio_postgres::Error> {
-        match (statement, timeout) {
-            (Some(statement), Some(timeout)) => {
-                self.inner.execute(statement, &[&timeout]).await.map(drop)
-            }
-            _ => Ok(()),
+    /// Sends `bounds` when there are any; a simple query sent on the first poll, so it goes out
+    /// ahead of whatever is joined after it.
+    async fn set_bounds(&self, bounds: Option<&str>) -> Result<(), tokio_postgres::Error> {
+        match bounds {
+            Some(bounds) => self.inner.batch_execute(bounds).await,
+            None => Ok(()),
         }
     }
 
-    /// One lock target key whose wait ends at `deadline`: its `lock_timeout` is measured once
-    /// both statements are prepared and pipelined right ahead of the lock.
+    /// One lock target key whose wait ends at `deadline`, in [`Self::bounded`]'s two stages:
+    /// its `lock_timeout` leads the prepare, then is measured again and pipelined right ahead
+    /// of the lock.
     async fn lock_key_until(&self, key: &str, deadline: Instant) -> Result<(), TransactionError> {
-        let bound = self.record(self.inner.prepare_cached(LOCK_TIMEOUT).await)?;
-        let lock = self.record(self.inner.prepare_cached(ADVISORY_LOCK).await)?;
-        let timeout = lock_timeout_until(deadline)?;
+        let bound = bounds_until(deadline, LOCK_BOUND)?;
+        let lock = self.prepare_bounded(&bound, ADVISORY_LOCK).await?;
+        let bound = bounds_until(deadline, LOCK_BOUND)?;
         let params: [&(dyn ToSql + Sync); 1] = [&key];
         let (bounded, locked) = tokio::join!(
-            self.set_lock_timeout(Some(&bound), Some(&timeout)),
+            self.inner.batch_execute(&bound),
             self.inner.execute(&lock, &params),
         );
         let bounded = self.record(bounded);
@@ -320,7 +416,8 @@ impl Transaction<'_> {
     /// target of its priority holds; any other must outrank every target held,
     /// and both refusals are decided before any SQL is sent.
     pub async fn acquire_lock(&self, target: &dyn LockTarget) -> Result<(), TransactionError> {
-        self.acquire_lock_inner(target, None).await
+        self.acquire_lock_inner(target, self.statement_deadline)
+            .await
     }
 
     /// [`Self::acquire_lock`] whose key waits each end at `deadline`, when there is one.
@@ -383,7 +480,7 @@ impl Transaction<'_> {
 struct Checkout {
     object: Option<deadpool_postgres::Client>,
     /// Set while `COMMIT` or `ROLLBACK` is unresolved, when the session's
-    /// transaction state is unknown.
+    /// transaction state is unknown, and for the whole of a transaction with a deadline.
     armed: bool,
 }
 
@@ -438,8 +535,10 @@ impl Pool {
 
     /// [`Self::fenced_transaction`] whose lock waits before `f`, the write fence's and
     /// `lock`'s, end by `deadline` as measured here, plus the one-way trip of the pipeline
-    /// that carries each wait's bound to the server. The deadline is charged after the
-    /// checkout and BEGIN, at each wait; one found spent refuses with
+    /// that carries each wait's bound to the server. The checkout wait and `BEGIN` end at the
+    /// deadline on the client too, and the transaction is armed from its checkout, so one
+    /// dropped before it settles closes its connection. The deadline is charged at each lock
+    /// wait; one found spent refuses with
     /// [`TransactionError::DeadlinePassed`], sending nothing more, and the transaction rolls
     /// back. Inside `f` the last bound stays only as a per-wait limit; `f` sets its own
     /// `lock_timeout` to bound its waits by an absolute time.
@@ -455,6 +554,40 @@ impl Pool {
     {
         self.transaction_inner(None, Some(deadline), lock, true, async |txn| f(&*txn).await)
             .await
+    }
+
+    /// [`Self::transaction`] bounded by `deadline` at each await that can wait on another
+    /// session or on the server:
+    /// - the checkout and `BEGIN` end at `deadline` on the client;
+    /// - on an armed pool the write fence's and `lock`'s waits end by `deadline` on the server,
+    ///   as in [`Self::fenced_transaction_until`];
+    /// - inside `f`, each `query`, `query_opt`, `query_one`, `execute` and `acquire_lock` first
+    ///   refuses once `deadline` is spent, sending nothing, and otherwise runs with the time
+    ///   left as its `lock_timeout` (and, for a statement, its `statement_timeout`), so its wait
+    ///   ends on the server by `deadline` plus the one-way trip;
+    /// - `COMMIT` is sent only if `deadline` has not passed when it is decided; a spent one
+    ///   rolls back and returns [`TransactionError::DeadlinePassed`]. A `COMMIT` sent before
+    ///   `deadline` may complete after it. An unobserved outcome returns
+    ///   [`TransactionError::IndeterminateCommit`], closes the connection and is not retried.
+    ///
+    /// Each refusal is [`TransactionError::DeadlinePassed`]. A dormant pool sends nothing extra
+    /// before `f` and is not refused. Dropped before it settles, the transaction closes its
+    /// connection, so the pool never lends one that is still running a statement.
+    pub async fn transaction_until<T, E, F>(
+        &self,
+        deadline: Instant,
+        lock: Option<&dyn LockTarget>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        self.transaction_inner(None, Some(deadline), lock, false, async |txn| {
+            txn.statement_deadline = Some(deadline);
+            f(&*txn).await
+        })
+        .await
     }
 
     /// Run an observational snapshot against a consistent database view.
@@ -487,6 +620,7 @@ impl Pool {
             failed: AtomicBool::default(),
             locks: Mutex::default(),
             callbacks: Mutex::default(),
+            statement_deadline: None,
         };
         // Establish the database snapshot before lending it to the callback.
         let outcome = match transaction.query_one("SELECT 1", &[]).await {
@@ -586,24 +720,41 @@ impl Pool {
         // The checkout drops at the end of this block, after everything that
         // borrows it, so the callbacks run with the connection back in the pool.
         let (value, callbacks) = {
+            // A transaction with a deadline is armed from its checkout: its caller may drop it
+            // at that deadline, mid-statement, and such a connection must not go back.
             let mut checkout = Checkout {
                 object: None,
-                armed: false,
+                armed: deadline.is_some(),
+            };
+            let checked_out = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, self.get())
+                    .await
+                    .map_err(|_| TransactionError::DeadlinePassed)?,
+                None => self.get().await,
             };
             let object = checkout
                 .object
-                .insert(self.get().await.map_err(TransactionError::from)?);
+                .insert(checked_out.map_err(TransactionError::from)?);
             // The fence's epoch read is fresh only under READ COMMITTED, so a guarded
             // transaction opens in it whatever the connection defaults to.
             let mut opening = object.build_transaction();
             if fence.is_some() {
                 opening = opening.isolation_level(IsolationLevel::ReadCommitted);
             }
+            // BEGIN holds nothing, so ending it on the client at the deadline races no server
+            // bound; the armed checkout closes the connection.
+            let begun = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, opening.start())
+                    .await
+                    .map_err(|_| TransactionError::DeadlinePassed)?,
+                None => opening.start().await,
+            };
             let mut transaction = Transaction {
-                inner: opening.start().await.map_err(TransactionError::from)?,
+                inner: begun.map_err(TransactionError::from)?,
                 failed: AtomicBool::default(),
                 locks: Mutex::default(),
                 callbacks: Mutex::default(),
+                statement_deadline: None,
             };
             let lock_outcome = async {
                 if let Some(local) = local {
@@ -630,8 +781,18 @@ impl Pool {
                 Err(error) => Err(error.into()),
             };
             let Transaction {
-                inner, callbacks, ..
+                inner,
+                callbacks,
+                statement_deadline,
+                ..
             } = transaction;
+            // The last check before COMMIT: a spent statement deadline rolls back instead.
+            let outcome = match outcome {
+                Ok(_) if statement_deadline.is_some_and(|cutoff| Instant::now() >= cutoff) => {
+                    Err(TransactionError::DeadlinePassed.into())
+                }
+                outcome => outcome,
+            };
 
             checkout.armed = true;
             let value = match outcome {

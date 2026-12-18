@@ -96,8 +96,9 @@ pub(crate) fn memory_write_policy(
     context: &ToolContext,
     call: &CanonicalCall,
 ) -> Result<MemoryWritePolicy, PolicyError> {
-    let Some(
-        caller @ (ToolCaller::Session {
+    let caller = context.caller.as_ref().ok_or(PolicyError::Refused)?;
+    let (session_id, project_id) = match caller {
+        ToolCaller::Session {
             session_id,
             project_id,
             ..
@@ -106,13 +107,24 @@ pub(crate) fn memory_write_policy(
             session_id,
             project_id,
             ..
-        }),
-    ) = context.caller.as_ref()
-    else {
-        return Err(PolicyError::Refused);
+        } => (session_id.as_str(), project_id.as_str()),
+        // A pipeline step: the run session the gateway dispatched it for, in the project of
+        // the run fact its launcher carries.
+        ToolCaller::DaemonOwned { launcher } => {
+            let fact = launcher.run_fact().ok_or(PolicyError::Refused)?;
+            let session = context
+                .session_id
+                .as_deref()
+                .filter(|session| !session.is_empty())
+                .ok_or(PolicyError::Refused)?;
+            (session, fact.project_id())
+        }
+        ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. } => {
+            return Err(PolicyError::Refused);
+        }
     };
-    if context.session_id.as_ref() != Some(session_id)
-        || context.project_id.as_ref() != Some(project_id)
+    if context.session_id.as_deref() != Some(session_id)
+        || context.project_id.as_deref() != Some(project_id)
     {
         return Err(PolicyError::Refused);
     }
@@ -281,7 +293,7 @@ pub(super) async fn bind_native_dispatch(
     }
 }
 
-fn requires_memory_write_scope(server: &str, tool: &str) -> bool {
+pub(super) fn requires_memory_write_scope(server: &str, tool: &str) -> bool {
     server == "gobby-memory" && MemoryFamily::is_write_tool(tool)
 }
 
@@ -334,13 +346,6 @@ pub(crate) fn bind_verified_dispatch(
 }
 
 /// Mints the dispatch authority of daemon-owned execution authorized under `scope`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the daemon-owned producer binds it in a later chunk"
-    )
-)]
 pub(crate) fn bind_daemon_owned(
     scope: AuthorizedScope,
 ) -> Result<BoundDispatch, InProcessDispatchError> {
@@ -348,6 +353,69 @@ pub(crate) fn bind_daemon_owned(
         return Err(InProcessDispatchError::Unauthorized);
     };
     Ok(BoundDispatch::mint(&scope, Outbound::DaemonOwned(owned)))
+}
+
+/// Binds a pipeline step's memory write under its daemon-owned scope: the run fact its
+/// launcher carries, the step's session and project, and the policy pass's own deadline.
+///
+/// The scope is evaluated for the run session in the run's project, on this daemon's own
+/// machine, with no agent run, and admitted on the outcomes `bind_native_dispatch` admits.
+/// A scope without a run fact, a session or a deadline, or whose project is not the run's,
+/// is refused; an evaluation still unanswered at the deadline is unavailable. Generic
+/// nested dispatch never reaches this path.
+pub(crate) async fn bind_daemon_owned_step(
+    context: &CallContext,
+    call: &CanonicalCall,
+    policy: &dyn PreDispatch,
+) -> Result<BoundDispatch, PolicyError> {
+    let scope = context.authorized_scope.get().ok_or(PolicyError::Refused)?;
+    if context.effect_authority.as_ref() != Some(scope.authority()) {
+        return Err(PolicyError::Refused);
+    }
+    let ToolCaller::DaemonOwned { launcher } = scope.authority().tool_caller() else {
+        return Err(PolicyError::Refused);
+    };
+    let fact = launcher.run_fact().ok_or(PolicyError::Refused)?;
+    let session = scope
+        .session_id()
+        .filter(|session| !session.is_empty() && *session == context.session_id)
+        .ok_or(PolicyError::Refused)?;
+    let project = fact.project_id();
+    if context.project_id.as_deref() != Some(project)
+        || scope.project_id() != Some(project)
+        || scope.dispatch_project_id() != Some(project)
+    {
+        return Err(PolicyError::Refused);
+    }
+    let deadline = *context.policy_not_after.get().ok_or(PolicyError::Refused)?;
+    let machine = gobby_core::machine::read_local_machine_id().map_err(|_| PolicyError::Refused)?;
+    let mut bound = bind_daemon_owned(scope.clone()).map_err(|_| PolicyError::Refused)?;
+    let caller = VerifiedScopeCaller {
+        session_id: session,
+        project_id: project,
+        machine_id: &machine,
+        run_id: None,
+    };
+    let tool_scope =
+        tokio::time::timeout_at(deadline, policy.evaluate_tool_scope(context, &caller, call))
+            .await
+            .map_err(|_| PolicyError::Unavailable)??;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(PolicyError::Unavailable);
+    }
+    if matches!(
+        tool_scope,
+        ToolScopeEvaluation::NoMatch | ToolScopeEvaluation::Decision(ToolScope::Restrict)
+    ) || (tool_scope == ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal)
+        && visible_global_memory_policy(call).is_some())
+    {
+        bound.authority = DispatchAuthority::new(Lease(
+            Arc::downgrade(&bound.receipt),
+            Some((call.clone(), tool_scope)),
+        ));
+        return Ok(bound);
+    }
+    Err(PolicyError::Refused)
 }
 
 /// The dispatcher over the daemon's `NativeTools` table, recording native calls in its
