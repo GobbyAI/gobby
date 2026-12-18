@@ -36,6 +36,11 @@ const SHORT_SUBJECT: usize = 1024;
 /// would strain the host if a regression let it through.
 const LARGE_REQUEST: usize = 32 * 1024 * 1024;
 
+/// Items of the join witnesses: 80 strings of 100 KiB join to about 8 MB, above the validation
+/// budget (about 6 MB) with no amplification in the template.
+const JOINED_ITEMS: usize = 80;
+const JOINED_ITEM: usize = 100 * 1024;
+
 fn block(reason: &str) -> Value {
     json!({"event": "before_tool", "effects": [{"type": "block", "reason": reason}]})
 }
@@ -81,6 +86,26 @@ async fn assert_refused_rows(rows: &[(&str, &str)], context: &ValidationContext)
         let report = validate(reason, context).await;
         assert_template_error(reason, &report, Some(message));
     }
+}
+
+/// Validates every row and returns the rows the validator admitted, so a failure names each
+/// admitted row instead of stopping at the first. A refused row must be a single template
+/// error, with `message` when given.
+async fn admitted_of(
+    rows: &[&str],
+    context: &ValidationContext,
+    message: Option<&str>,
+) -> Vec<String> {
+    let mut admitted = Vec::new();
+    for reason in rows {
+        let report = validate(reason, context).await;
+        if report.valid() {
+            admitted.push((*reason).to_owned());
+        } else {
+            assert_template_error(reason, &report, message);
+        }
+    }
+    admitted
 }
 
 async fn assert_admitted_rows(rows: &[&str], context: &ValidationContext) {
@@ -270,6 +295,19 @@ async fn large_requests_end_in_the_work_limit() {
         let report = validate(reason, &context).await;
         assert_template_error(reason, &report, Some(WORK_LIMIT));
     }
+    // Data-only joins past the budget: each item is small, the joined text is about 8 MB.
+    let items = vec![json!("a".repeat(JOINED_ITEM)); JOINED_ITEMS];
+    let joined = variables(&[("xs", Value::Array(items))]);
+    let joins = [
+        "{{ xs | join('') | length }}",
+        "{{ xs | sum(start='') | length }}",
+        "{{ ''.join(xs) | length }}",
+    ];
+    let admitted = admitted_of(&joins, &joined, Some(WORK_LIMIT)).await;
+    assert!(
+        admitted.is_empty(),
+        "admitted past the budget: {admitted:?}"
+    );
 }
 
 /// Forms bounded by construction stay as before.
@@ -317,17 +355,22 @@ async fn ambient_reads_and_absent_forms_stay_refused() {
 // --- Regex filters compile and search within a bound ---------------------------------------
 
 /// A pattern whose program exceeds the bounded compile size is refused on the linear engine
-/// and on the fallback engine a lookaround selects.
+/// and on the fallback engine a lookaround selects. Every row sits between the bounded size
+/// and the regex crate's default limit (10 MiB), so only the new bound refuses it: before the
+/// bound the validator admits all three, and the failure lists each.
 #[tokio::test]
 async fn an_oversized_pattern_is_refused() {
     let none = ValidationContext::default();
-    for reason in [
+    let rows = [
         "{{ 'a' | regex_search('a{20000}') }}",
         "{{ 'a' | regex_search('(?=a)a{20000}') }}",
-        "{{ 'a' | regex_replace('\\\\w{4000}', '') }}",
-    ] {
-        assert_template_error(reason, &validate(reason, &none).await, None);
-    }
+        "{{ 'a' | regex_replace('\\\\w{50}', '') }}",
+    ];
+    let admitted = admitted_of(&rows, &none, None).await;
+    assert!(
+        admitted.is_empty(),
+        "admitted past the bounded size: {admitted:?}"
+    );
 }
 
 /// Each distinct pattern pays for its compile; repeating one pattern pays once.
