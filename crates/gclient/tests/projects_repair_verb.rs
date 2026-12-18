@@ -207,6 +207,28 @@ async fn a_refused_registration_reports_the_daemon_and_no_success() {
     );
 }
 
+#[tokio::test]
+async fn a_server_error_is_described_by_its_status_alone() {
+    let place = Place::new();
+    let root = canonical(&place);
+    let backend = json!({"detail": {"error": "synthetic", "message": "synthetic backend text"}});
+    for (status, stderr) in [
+        (500, "daemon returned HTTP 500\n"),
+        (503, "daemon backend unavailable (HTTP 503)\n"),
+    ] {
+        let output = repair_at(&place, &["--fix"], Some((status, backend.clone())), None).await;
+        assert_refused(&output, stderr);
+        let output = repair_at(
+            &place,
+            &["--fix"],
+            found(None),
+            Some((json!({"root_path": root}), status, backend.clone())),
+        )
+        .await;
+        assert_refused(&output, stderr);
+    }
+}
+
 /// A checkout whose project.json holds `marker`.
 fn marked(marker: &str) -> Place {
     let place = Place::new();
@@ -223,6 +245,15 @@ async fn marker_and_machine_problems_are_refused_without_a_request() {
         (json!({"id": ""}).to_string(), missing_id),
         (
             json!({"id": sentinel}).to_string(),
+            format!("checkout-free sentinel project {sentinel} cannot own a checkout\n"),
+        ),
+        // Other spellings of a sentinel are refused in its canonical form, before any request.
+        (
+            json!({"id": sentinel.replace('-', "")}).to_string(),
+            format!("checkout-free sentinel project {sentinel} cannot own a checkout\n"),
+        ),
+        (
+            json!({"id": format!("{{{sentinel}}}")}).to_string(),
             format!("checkout-free sentinel project {sentinel} cannot own a checkout\n"),
         ),
     ] {

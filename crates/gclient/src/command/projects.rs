@@ -11,7 +11,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{escape_terminal_text, OperatorClient, OperatorOutput};
+use super::{escape_terminal_text, status_error, OperatorClient, OperatorOutput, OperatorReply};
 use crate::command::CommandError;
 
 const GROUP_USAGE: &str = "Usage: gobby projects [OPTIONS] COMMAND [ARGS]...\n";
@@ -482,11 +482,6 @@ async fn repair(
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .ok_or_else(|| refusal("project.json missing 'id' field.".to_owned()))?;
-    if CHECKOUT_FREE.contains(&id) {
-        return Err(refusal(format!(
-            "checkout-free sentinel project {id} cannot own a checkout"
-        )));
-    }
     let unknown = || OperatorOutput {
         exit: 1,
         stdout: "The project may have been deleted. Run 'gobby init' to re-register.\n".to_owned(),
@@ -499,14 +494,20 @@ async fn repair(
     let Ok(uuid) = Uuid::parse_str(id) else {
         return Ok(unknown());
     };
+    // Compared in canonical form, so another spelling of a sentinel is refused too.
     let uuid = uuid.to_string();
+    if CHECKOUT_FREE.contains(&uuid.as_str()) {
+        return Err(refusal(format!(
+            "checkout-free sentinel project {uuid} cannot own a checkout"
+        )));
+    }
     let reply = client
         .request(Method::GET, &["api", "projects", &uuid], &[], None, None)
         .await?;
     if reply.status == StatusCode::NOT_FOUND {
         return Ok(unknown());
     }
-    let row = reply.into_json()?;
+    let row = reply_json(reply)?;
     let name = text(&row, "name")?;
     let canonical = std::fs::canonicalize(&root).map_err(|_| invalid_root())?;
     let canonical = canonical
@@ -540,8 +541,8 @@ async fn repair(
                     None,
                     Some(&json!({"root_path": canonical})),
                 )
-                .await?
-                .into_json()?;
+                .await?;
+            let reply = reply_json(reply)?;
             let created = checkout_root(&reply)?
                 .ok_or_else(|| CommandError::connection("daemon returned no checkout"))?;
             format!(
@@ -554,6 +555,18 @@ async fn repair(
         stdout,
         ..OperatorOutput::default()
     })
+}
+
+/// A reply's JSON. Any 5xx is described by its status alone, because its body can quote backend
+/// output.
+fn reply_json(reply: OperatorReply) -> Result<Value, CommandError> {
+    if reply.status.is_server_error() {
+        return Err(CommandError {
+            code: 1,
+            message: status_error(reply.status),
+        });
+    }
+    reply.into_json()
 }
 
 /// `word` as one shell word, quoted as Python's `shlex.quote` quotes it.
