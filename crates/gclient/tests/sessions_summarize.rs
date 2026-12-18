@@ -703,3 +703,69 @@ async fn summarize_lookup_and_list_failures_stop_before_the_generate_route() {
     );
     assert_eq!(daemon.requests().len(), 1);
 }
+
+/// Click parses every argument first: a parse error after `--help` wins, while `--help`
+/// wins over the later choice and extra-argument checks.
+#[tokio::test]
+async fn summarize_help_follows_click_parse_order() {
+    let daemon = MockDaemon::start("operator").await;
+    for (args, exit, stdout, stderr) in [
+        (
+            &["--help", "--bogus"][..],
+            2,
+            "",
+            usage_error("No such option '--bogus'."),
+        ),
+        (
+            &["--help", "--output"],
+            2,
+            "",
+            "Error: Option '--output' requires an argument.\n".to_owned(),
+        ),
+        (&["--output", "x", "--help"], 0, HELP, String::new()),
+        (&["--help", "a", "b"], 0, HELP, String::new()),
+    ] {
+        let output = summarize(args, &daemon).await;
+        assert_eq!(
+            (output.exit, output.stdout.as_str(), output.stderr),
+            (exit, stdout, stderr),
+            "{args:?}"
+        );
+    }
+    assert!(daemon.requests().is_empty());
+}
+
+/// A session id from the lookup or the list must be a UUID before it reaches a route or a
+/// file name.
+#[tokio::test]
+async fn summarize_refuses_a_malformed_session_id_before_the_generate_route() {
+    let daemon = MockDaemon::start("operator").await;
+    lookup(
+        &daemon,
+        json!({"found": true, "id": "../evil", "ref": "#1", "transcript_path": TRANSCRIPT}),
+    );
+    let output = summarize(&["-s", "#1"], &daemon).await;
+    assert_eq!(
+        (output.exit, output.stdout.as_str(), output.stderr.as_str()),
+        (1, "", "Error: daemon could not look up the session\n")
+    );
+    assert_eq!(daemon.requests().len(), 1);
+
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue(
+        "GET",
+        LIST_PATH,
+        200,
+        json!({
+            "sessions": [{"id": "../evil", "source": "claude", "transcript_path": TRANSCRIPT}],
+            "count": 1,
+            "next_cursor": null,
+        }),
+    );
+    let output = summarize(&[], &daemon).await;
+    assert_eq!(
+        (output.exit, output.stdout.as_str(), output.stderr.as_str()),
+        (1, "", "Error: invalid session list response\n")
+    );
+    assert_eq!(daemon.requests().len(), 1);
+}
