@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::postgres_errors;
 
+pub(crate) mod repair;
+#[cfg(test)]
+mod repair_tests;
+
 pub const REPAIR_COMMAND: &str = "gobby postgres repair-code-index";
 pub const REQUIRED_INDEXES: [&str; 2] = [
     "public.code_symbols_search_bm25",
@@ -43,6 +47,16 @@ pub fn verify(conn: &mut Client) -> Bm25Health {
         healthy: indexes.iter().all(|index| index.state == "healthy"),
         repair_command: REPAIR_COMMAND.to_string(),
         indexes,
+    }
+}
+
+/// The stable degraded payload when PostgreSQL cannot be inspected
+/// (`unavailable_bm25_status`, src/gobby/code_index/bm25_health.py:42-46).
+pub fn unavailable(_error: &str) -> Bm25Health {
+    Bm25Health {
+        healthy: true,
+        repair_command: REPAIR_COMMAND.to_string(),
+        indexes: Vec::new(),
     }
 }
 
