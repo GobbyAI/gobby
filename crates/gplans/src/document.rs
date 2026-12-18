@@ -911,7 +911,7 @@ fn decoding_error(bytes: &[u8], error: std::str::Utf8Error) -> PlanDecodingError
     }
 }
 
-fn split_plan_lines(text: &str) -> Vec<&str> {
+pub(crate) fn split_plan_lines(text: &str) -> Vec<&str> {
     // Match Python's str.splitlines(), including CRLF as one separator.
     let mut lines = Vec::new();
     let mut start = 0;

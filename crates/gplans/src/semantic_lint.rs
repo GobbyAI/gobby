@@ -41,7 +41,13 @@ pub struct SemanticLintIssue {
 impl SemanticLintIssue {
     /// Python's `to_error` text, which existing callers match on.
     pub fn to_error(&self) -> String {
-        String::new()
+        let location = self
+            .line
+            .map_or_else(String::new, |line| format!("line {line}: "));
+        format!(
+            "{}: section {}: {location}{}",
+            self.code, self.section_id, self.message
+        )
     }
 }
 
@@ -54,10 +60,13 @@ pub struct SemanticLintResult {
 
 impl SemanticLintResult {
     pub fn valid(&self) -> bool {
-        true
+        self.issues.is_empty()
     }
 
     pub fn errors(&self) -> Vec<String> {
-        Vec::new()
+        self.issues
+            .iter()
+            .map(SemanticLintIssue::to_error)
+            .collect()
     }
 }
