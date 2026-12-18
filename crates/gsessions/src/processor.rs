@@ -102,6 +102,11 @@ pub enum ProcessorEvent {
     },
     /// A `token_event` or `session_usage_updated` frame whose rows are committed.
     Usage(Value),
+    /// A committed write changed the session's reasoning effort or model.
+    SessionUpdated(Uuid),
+    /// A committed write changed the session's last assistant text or cleared its status
+    /// line.
+    ActivityLineChanged(Uuid),
     /// One rendered message for the attached session's speech feed, after its mirror.
     /// `complete` is false for the open group. A failed feed never stops the
     /// `SessionMessage` that follows it.
@@ -560,14 +565,21 @@ impl Inner {
             }
             state.registrations.insert(session_id, registration.clone());
         }
-        if let (Some(ledger), Some(stats)) = (ledger, resumed)
-            && let Err(error) = store_counts(ledger.pool, session_id, &stats).await
-        {
-            let mut state = self.state();
-            if state.is_current(&registration) {
-                state.registrations.remove(&session_id);
+        if let (Some(ledger), Some(stats)) = (ledger, resumed) {
+            match store_counts(ledger.pool, session_id, &stats).await {
+                Ok(true) => {
+                    let event = ProcessorEvent::ActivityLineChanged(session_id);
+                    let _ = self.host.observe(event).await;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    let mut state = self.state();
+                    if state.is_current(&registration) {
+                        state.registrations.remove(&session_id);
+                    }
+                    return Err(error);
+                }
             }
-            return Err(error);
         }
         Ok(Some(registration.clone()))
     }
