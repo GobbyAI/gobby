@@ -1,0 +1,3325 @@
+{
+ "rows": [
+  {
+   "id": "00000000-0000-4000-8000-000000000001",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: alpha\n- principle: Own the state.\n- prevention: Lock first; Avoid sharing the handle. ;\n\n## Evidence\n{\"file_path\": \"src/a.py:12\"}",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:4cb4854bf9d4",
+    "pattern:alpha-tag"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T08:20:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000002",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n\n## Evidence\n{\"path\": \"src/a.py\"}",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:4cb4854bf9d4"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T08:19:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000003",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: plan\n- principle: Plan\n- prevention: Plan well",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:4cb4854bf9d4",
+    "lesson-domain:plan"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T08:18:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000004",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: hidden\n- principle: Hidden\n- prevention: Hidden",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:4cb4854bf9d4"
+   ],
+   "is_global": false,
+   "hidden": true,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T08:17:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000005",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: global\n- principle: Global\n- prevention: Global",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:4cb4854bf9d4"
+   ],
+   "is_global": true,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T08:16:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000006",
+   "project": "FOREIGN",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: foreign\n- principle: Foreign\n- prevention: Foreign",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:4cb4854bf9d4"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T08:15:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000007",
+   "project": "PROJECT",
+   "memory_type": "fact",
+   "content": "# Review lesson\n- pattern_id: fact\n- principle: Fact\n- prevention: Fact",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:4cb4854bf9d4"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T08:14:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000008",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: stale\n- principle: Stale\n- prevention: Stale",
+   "tags": [
+    "review-lesson",
+    "stale",
+    "lesson-domain:code",
+    "path:4cb4854bf9d4"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T08:13:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000009",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- principle: Both lists",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:4cb4854bf9d4",
+    "scope:unscoped",
+    "pattern:both"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T08:12:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-00000000000a",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: fallback\n- prevention: Prefer the tag.\n\n## Evidence\n{\"path\": \"src/other.py\"}",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:4cb4854bf9d4"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T08:11:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-00000000000b",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- principle: No pattern anywhere",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:4cb4854bf9d4"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T08:10:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000020",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: catalog\n- principle: Catalog principle.\n- prevention: Avoid drift.\n\n## Evidence\n{\"files\": [\"src/a.py\", \"src/b.py\", \"src/c d.py\", \"a\", \"5\", \"True\", \"1.5\", \"['x']\", \"{'k': 'v'}\", \"1e+16\", \"1e-05\", \"1e-07\", \"0.0001\", \"src/a\\n.py:1\", \"src/a.py:\\u00b2\", \"loop/x.py\"]}",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T06:40:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000021",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: nested\n- principle: Nested\n- prevention: Walk the evidence\n\n## Evidence\n{\"finding\": {\"file_path\": \"src/c.py\"}, \"changed_files\": [\"x.py\", {\"path\": \"src/d.py\"}, 7], \"notes\": [{\"line_ref\": \"src/e.py:3:4\"}, \"src/f.py\"], \" Evidence_Path \": \"src/g.py\", \"meta\": {\"inner\": {\"filenames\": [\"src/h.py\"]}}}",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T06:39:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000022",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: last-block\n- principle: Last block wins\n## Evidence\n{\"path\": \"src/first.py\"}\n## Evidence \t\r\n{\"path\": \"src/last.py\"}\n",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T06:38:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000023",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: field-path\n- principle: Field path\n- path: src/line.py\n## Evidence\n[1, 2]",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T06:37:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000024",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n-\t principle:  Tabbed principle. \n- Path: src/wrong.py\n-principle: no\n- prevention : spaced\n  - pattern_id: trimmed-id  \n- path:src/regex.py\n- unknown_key: ignored",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T06:36:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000025",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: avoid-only\n- prevention: Avoid globals.\n- path: src/avoid.py",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T06:35:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000026",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: turkish\n- principle: Same\n- prevention: \u0130\u0130 do it; avoid \u015e\u00c7 now.; \n- path: src/turkish.py",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T06:34:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000027",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: absolute\n- principle: Absolute evidence\n- path: @ROOT@/link/src/abs2.py\n\n## Evidence\n{\"path\": \"@ROOT@/proj/src/abs.py\"}",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T06:33:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000028",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: escape\n- principle: Escapes are refused\n\n## Evidence\n{\"path\": \"../escape.py\"}",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T06:32:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000040",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: bulk-0\n- principle: Bulk 0.\n- path: src/bulk.py",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T01:40:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000041",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: bulk-1\n- principle: Bulk 1.\n- path: src/bulk.py",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T01:41:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000042",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: bulk-2\n- principle: Bulk 2.\n- path: src/bulk.py",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T01:42:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000043",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: bulk-3\n- principle: Bulk 3.\n- path: src/bulk.py",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T01:43:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000044",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: bulk-4\n- principle: Bulk 4.\n- path: src/bulk.py",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T01:44:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000045",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: bulk-5\n- principle: Bulk 5.\n- path: src/bulk.py",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T01:45:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000046",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: bulk-6\n- principle: Bulk 6.\n- path: src/bulk.py",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T01:46:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000047",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: bulk-7\n- principle: Bulk 7.\n- path: src/bulk.py",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T01:47:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000048",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: bulk-8\n- principle: Bulk 8.\n- path: src/bulk.py",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T01:48:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000049",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: bulk-9\n- principle: Bulk 9.\n- path: src/bulk.py",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T01:49:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-00000000004a",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: bulk-10\n- principle: Bulk 10.\n- path: src/bulk.py",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T01:50:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-00000000004b",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: bulk-11\n- principle: Bulk 11.\n- path: src/bulk.py",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "scope:unscoped"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T01:51:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000050",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n\n## Evidence\n{\"path\": \"src/deep.py\"}",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:1808c5a88a49"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T10:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000051",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n\n## Evidence\n{\"path\": \"src/deep.py\"}",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:1808c5a88a49"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T10:01:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000052",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n\n## Evidence\n{\"path\": \"src/deep.py\"}",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:1808c5a88a49"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T10:02:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000053",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n\n## Evidence\n{\"path\": \"src/deep.py\"}",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:1808c5a88a49"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T10:03:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000054",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n\n## Evidence\n{\"path\": \"src/deep.py\"}",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:1808c5a88a49"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T10:04:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000055",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: deep\n- principle: Deep\n- prevention: Found past the first page",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:1808c5a88a49"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T09:50:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000060",
+   "project": "PROJECT",
+   "memory_type": "pattern",
+   "content": "# Review lesson\n- pattern_id: nul\n- principle: Nul\n\n## Evidence\n{\"path\": \"/x\\u0000y\"}",
+   "tags": [
+    "review-lesson",
+    "confirmed",
+    "lesson-domain:code",
+    "path:89438e393794"
+   ],
+   "is_global": false,
+   "hidden": false,
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T09:40:00+00:00"
+  }
+ ],
+ "cases": [
+  {
+   "name": "one touched file",
+   "arguments": {
+    "file_paths": [
+     "src/a.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 3,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000001",
+      "pattern_id": "alpha",
+      "matched_file_path": "src/a.py",
+      "evidence_path": "src/a.py",
+      "principle": "Own the state.",
+      "prevention": "Lock first; Avoid sharing the handle. ;",
+      "do": "Lock first",
+      "avoid": "sharing the handle"
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000009",
+      "pattern_id": "both",
+      "matched_file_path": "src/a.py",
+      "evidence_path": "src/a.py",
+      "principle": "Both lists",
+      "prevention": "",
+      "do": "Both lists",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000000a",
+      "pattern_id": "fallback",
+      "matched_file_path": "src/a.py",
+      "evidence_path": "src/a.py",
+      "principle": "",
+      "prevention": "Prefer the tag.",
+      "do": "Prefer the tag.",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/a.py [alpha]\n  Do: Lock first\n  Avoid: sharing the handle\n  Principle: Own the state\n- src/a.py [both]\n  Do: Both lists\n- src/a.py [fallback]\n  Do: Prefer the tag\n</review-guidance>"
+   }
+  },
+  {
+   "name": "path rows then unscoped",
+   "arguments": {
+    "file_paths": [
+     "src/a.py"
+    ],
+    "limit": 10
+   },
+   "expected": {
+    "success": true,
+    "count": 5,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000001",
+      "pattern_id": "alpha",
+      "matched_file_path": "src/a.py",
+      "evidence_path": "src/a.py",
+      "principle": "Own the state.",
+      "prevention": "Lock first; Avoid sharing the handle. ;",
+      "do": "Lock first",
+      "avoid": "sharing the handle"
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000009",
+      "pattern_id": "both",
+      "matched_file_path": "src/a.py",
+      "evidence_path": "src/a.py",
+      "principle": "Both lists",
+      "prevention": "",
+      "do": "Both lists",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000000a",
+      "pattern_id": "fallback",
+      "matched_file_path": "src/a.py",
+      "evidence_path": "src/a.py",
+      "principle": "",
+      "prevention": "Prefer the tag.",
+      "do": "Prefer the tag.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000000b",
+      "pattern_id": "",
+      "matched_file_path": "src/a.py",
+      "evidence_path": "src/a.py",
+      "principle": "No pattern anywhere",
+      "prevention": "",
+      "do": "No pattern anywhere",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/a.py",
+      "evidence_path": "src/a.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/a.py [alpha]\n  Do: Lock first\n  Avoid: sharing the handle\n  Principle: Own the state\n- src/a.py [both]\n  Do: Both lists\n- src/a.py [fallback]\n  Do: Prefer the tag\n- src/a.py [review-lesson]\n  Do: No pattern anywhere\n- src/a.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "contract path",
+   "arguments": {
+    "file_paths": [
+     "src/synthetic.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "no arguments",
+   "arguments": {},
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "normalized \"  'src/b.py'  \"",
+   "arguments": {
+    "file_paths": [
+     "  'src/b.py'  "
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "normalized '\"src/b.py:12\\n\"'",
+   "arguments": {
+    "file_paths": [
+     "\"src/b.py:12\n\""
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "normalized 'file://src/b.py'",
+   "arguments": {
+    "file_paths": [
+     "file://src/b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "normalized 'src\\\\b.py'",
+   "arguments": {
+    "file_paths": [
+     "src\\b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "normalized 'src/b.py:12:3'",
+   "arguments": {
+    "file_paths": [
+     "src/b.py:12:3"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "normalized 'src/b.py:x'",
+   "arguments": {
+    "file_paths": [
+     "src/b.py:x"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "normalized 'a:1:2'",
+   "arguments": {
+    "file_paths": [
+     "a:1:2"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "a",
+      "evidence_path": "a",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- a [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "normalized 'src/b.py:\u0661\u0662'",
+   "arguments": {
+    "file_paths": [
+     "src/b.py:\u0661\u0662"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "normalized 'src/b.py:\uff11\uff12'",
+   "arguments": {
+    "file_paths": [
+     "src/b.py:\uff11\uff12"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "normalized 'src/a.py:\u00b2'",
+   "arguments": {
+    "file_paths": [
+     "src/a.py:\u00b2"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/a.py:\u00b2",
+      "evidence_path": "src/a.py:\u00b2",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/a.py:\u00b2 [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "normalized '././src/b.py'",
+   "arguments": {
+    "file_paths": [
+     "././src/b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "normalized 'src/./b.py'",
+   "arguments": {
+    "file_paths": [
+     "src/./b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "normalized 'src//b.py'",
+   "arguments": {
+    "file_paths": [
+     "src//b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "normalized 'src/b.py/'",
+   "arguments": {
+    "file_paths": [
+     "src/b.py/"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "normalized '../src/b.py'",
+   "arguments": {
+    "file_paths": [
+     "../src/b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "normalized 'src/../b.py'",
+   "arguments": {
+    "file_paths": [
+     "src/../b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "normalized 'src/a\\n.py:1'",
+   "arguments": {
+    "file_paths": [
+     "src/a\n.py:1"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/a\n.py:1",
+      "evidence_path": "src/a\n.py:1",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/a\n.py:1 [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "normalized '.'",
+   "arguments": {
+    "file_paths": [
+     "."
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "normalized ''",
+   "arguments": {
+    "file_paths": [
+     ""
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "normalized '   '",
+   "arguments": {
+    "file_paths": [
+     "   "
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "normalized 'src/\\x00.py'",
+   "arguments": {
+    "file_paths": [
+     "src/\u0000.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "absolute proj/src/b.py",
+   "arguments": {
+    "file_paths": [
+     "@ROOT@/proj/src/b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "absolute link/src/b.py",
+   "arguments": {
+    "file_paths": [
+     "@ROOT@/link/src/b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "absolute proj/abs/b.py",
+   "arguments": {
+    "file_paths": [
+     "@ROOT@/proj/abs/b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "absolute proj/up/proj/src/b.py",
+   "arguments": {
+    "file_paths": [
+     "@ROOT@/proj/up/proj/src/b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "absolute proj/loop/x.py",
+   "arguments": {
+    "file_paths": [
+     "@ROOT@/proj/loop/x.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "loop/x.py",
+      "evidence_path": "loop/x.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- loop/x.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "absolute outside/src/b.py",
+   "arguments": {
+    "file_paths": [
+     "@ROOT@/outside/src/b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "absolute proj/../proj/src/b.py",
+   "arguments": {
+    "file_paths": [
+     "@ROOT@/proj/../proj/src/b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "absolute proj/src/b.py:7",
+   "arguments": {
+    "file_paths": [
+     "@ROOT@/proj/src/b.py:7"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "absolute proj",
+   "arguments": {
+    "file_paths": [
+     "@ROOT@/proj"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "absolute proj/.//src/./b.py",
+   "arguments": {
+    "file_paths": [
+     "@ROOT@/proj/.//src/./b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "absolute file url",
+   "arguments": {
+    "file_paths": [
+     "file://@ROOT@/proj/src/b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "absolute outside every project",
+   "arguments": {
+    "file_paths": [
+     "/nonexistent-review-root/src/b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "absolute with nul",
+   "arguments": {
+    "file_paths": [
+     "@ROOT@/proj/src/\u0000.py"
+    ]
+   },
+   "expected": {
+    "success": false,
+    "error": "lstat: embedded null character in path"
+   }
+  },
+  {
+   "name": "comma text",
+   "arguments": {
+    "file_paths": "src/a.py, src/b.py,,  "
+   },
+   "expected": {
+    "success": true,
+    "count": 3,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000001",
+      "pattern_id": "alpha",
+      "matched_file_path": "src/a.py",
+      "evidence_path": "src/a.py",
+      "principle": "Own the state.",
+      "prevention": "Lock first; Avoid sharing the handle. ;",
+      "do": "Lock first",
+      "avoid": "sharing the handle"
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000009",
+      "pattern_id": "both",
+      "matched_file_path": "src/a.py",
+      "evidence_path": "src/a.py",
+      "principle": "Both lists",
+      "prevention": "",
+      "do": "Both lists",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000000a",
+      "pattern_id": "fallback",
+      "matched_file_path": "src/a.py",
+      "evidence_path": "src/a.py",
+      "principle": "",
+      "prevention": "Prefer the tag.",
+      "do": "Prefer the tag.",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/a.py [alpha]\n  Do: Lock first\n  Avoid: sharing the handle\n  Principle: Own the state\n- src/a.py [both]\n  Do: Both lists\n- src/a.py [fallback]\n  Do: Prefer the tag\n</review-guidance>"
+   }
+  },
+  {
+   "name": "json list text",
+   "arguments": {
+    "file_paths": "[\"src/b.py\", \"src/c d.py\"]"
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "json string text",
+   "arguments": {
+    "file_paths": "\"src/b.py,src/c d.py\""
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "json number text",
+   "arguments": {
+    "file_paths": "5"
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "5",
+      "evidence_path": "5",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- 5 [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "json null text",
+   "arguments": {
+    "file_paths": "null"
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "json object text",
+   "arguments": {
+    "file_paths": "{\"path\": \"src/b.py\"}"
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "json list field",
+   "arguments": {
+    "file_paths_json": "[\"src/b.py\"]"
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "comma json field",
+   "arguments": {
+    "file_paths_json": "src/b.py ,src/c d.py"
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "list json field",
+   "arguments": {
+    "file_paths_json": [
+     "src/b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "number json field",
+   "arguments": {
+    "file_paths_json": 5
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "5",
+      "evidence_path": "5",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- 5 [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "zero json field",
+   "arguments": {
+    "file_paths_json": 0
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "empty json field",
+   "arguments": {
+    "file_paths_json": ""
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "both fields merge",
+   "arguments": {
+    "file_paths": [
+     "src/b.py"
+    ],
+    "file_paths_json": "[\"src/c d.py\", \"src/b.py\"]"
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "src/b.py",
+      "evidence_path": "src/b.py",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- src/b.py [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "scalar items",
+   "arguments": {
+    "file_paths": [
+     5,
+     true,
+     null,
+     1.5,
+     [
+      "x"
+     ],
+     {
+      "k": "v"
+     },
+     1e+16,
+     1e-05,
+     1e-07,
+     0.0001
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "5",
+      "evidence_path": "5",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- 5 [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "item True",
+   "arguments": {
+    "file_paths": [
+     true
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "True",
+      "evidence_path": "True",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- True [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "item None",
+   "arguments": {
+    "file_paths": [
+     null
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "item 1.5",
+   "arguments": {
+    "file_paths": [
+     1.5
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "1.5",
+      "evidence_path": "1.5",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- 1.5 [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "item ['x']",
+   "arguments": {
+    "file_paths": [
+     [
+      "x"
+     ]
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "['x']",
+      "evidence_path": "['x']",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- ['x'] [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "item {'k': 'v'}",
+   "arguments": {
+    "file_paths": [
+     {
+      "k": "v"
+     }
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "{'k': 'v'}",
+      "evidence_path": "{'k': 'v'}",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- {'k': 'v'} [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "item 1e+16",
+   "arguments": {
+    "file_paths": [
+     1e+16
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "1e+16",
+      "evidence_path": "1e+16",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- 1e+16 [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "item 1e-05",
+   "arguments": {
+    "file_paths": [
+     1e-05
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "1e-05",
+      "evidence_path": "1e-05",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- 1e-05 [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "item 1e-07",
+   "arguments": {
+    "file_paths": [
+     1e-07
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "1e-07",
+      "evidence_path": "1e-07",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- 1e-07 [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "item 0.0001",
+   "arguments": {
+    "file_paths": [
+     0.0001
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "0.0001",
+      "evidence_path": "0.0001",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- 0.0001 [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "scalar number",
+   "arguments": {
+    "file_paths": 5
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "5",
+      "evidence_path": "5",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- 5 [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "scalar boolean",
+   "arguments": {
+    "file_paths": true
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "True",
+      "evidence_path": "True",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- True [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "scalar object",
+   "arguments": {
+    "file_paths": {
+     "k": "v"
+    }
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000020",
+      "pattern_id": "catalog",
+      "matched_file_path": "{'k': 'v'}",
+      "evidence_path": "{'k': 'v'}",
+      "principle": "Catalog principle.",
+      "prevention": "Avoid drift.",
+      "do": "",
+      "avoid": "drift"
+     }
+    ],
+    "message": "<review-guidance>\n- {'k': 'v'} [catalog]\n  Avoid: drift\n  Principle: Catalog principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "null paths",
+   "arguments": {
+    "file_paths": null
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "limit 0",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": 0
+   },
+   "expected": {
+    "success": true,
+    "count": 2,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004b",
+      "pattern_id": "bulk-11",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 11.",
+      "prevention": "",
+      "do": "Bulk 11.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004a",
+      "pattern_id": "bulk-10",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 10.",
+      "prevention": "",
+      "do": "Bulk 10.",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/bulk.py [bulk-11]\n  Do: Bulk 11\n- src/bulk.py [bulk-10]\n  Do: Bulk 10\n</review-guidance>"
+   }
+  },
+  {
+   "name": "limit False",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": false
+   },
+   "expected": {
+    "success": true,
+    "count": 2,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004b",
+      "pattern_id": "bulk-11",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 11.",
+      "prevention": "",
+      "do": "Bulk 11.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004a",
+      "pattern_id": "bulk-10",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 10.",
+      "prevention": "",
+      "do": "Bulk 10.",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/bulk.py [bulk-11]\n  Do: Bulk 11\n- src/bulk.py [bulk-10]\n  Do: Bulk 10\n</review-guidance>"
+   }
+  },
+  {
+   "name": "limit ''",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": ""
+   },
+   "expected": {
+    "success": true,
+    "count": 2,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004b",
+      "pattern_id": "bulk-11",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 11.",
+      "prevention": "",
+      "do": "Bulk 11.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004a",
+      "pattern_id": "bulk-10",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 10.",
+      "prevention": "",
+      "do": "Bulk 10.",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/bulk.py [bulk-11]\n  Do: Bulk 11\n- src/bulk.py [bulk-10]\n  Do: Bulk 10\n</review-guidance>"
+   }
+  },
+  {
+   "name": "limit []",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": []
+   },
+   "expected": {
+    "success": true,
+    "count": 2,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004b",
+      "pattern_id": "bulk-11",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 11.",
+      "prevention": "",
+      "do": "Bulk 11.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004a",
+      "pattern_id": "bulk-10",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 10.",
+      "prevention": "",
+      "do": "Bulk 10.",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/bulk.py [bulk-11]\n  Do: Bulk 11\n- src/bulk.py [bulk-10]\n  Do: Bulk 10\n</review-guidance>"
+   }
+  },
+  {
+   "name": "limit {}",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": {}
+   },
+   "expected": {
+    "success": true,
+    "count": 2,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004b",
+      "pattern_id": "bulk-11",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 11.",
+      "prevention": "",
+      "do": "Bulk 11.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004a",
+      "pattern_id": "bulk-10",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 10.",
+      "prevention": "",
+      "do": "Bulk 10.",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/bulk.py [bulk-11]\n  Do: Bulk 11\n- src/bulk.py [bulk-10]\n  Do: Bulk 10\n</review-guidance>"
+   }
+  },
+  {
+   "name": "limit None",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": null
+   },
+   "expected": {
+    "success": true,
+    "count": 2,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004b",
+      "pattern_id": "bulk-11",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 11.",
+      "prevention": "",
+      "do": "Bulk 11.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004a",
+      "pattern_id": "bulk-10",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 10.",
+      "prevention": "",
+      "do": "Bulk 10.",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/bulk.py [bulk-11]\n  Do: Bulk 11\n- src/bulk.py [bulk-10]\n  Do: Bulk 10\n</review-guidance>"
+   }
+  },
+  {
+   "name": "limit '0'",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": "0"
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "limit '-5'",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": "-5"
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "limit 99",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": 99
+   },
+   "expected": {
+    "success": true,
+    "count": 10,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004b",
+      "pattern_id": "bulk-11",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 11.",
+      "prevention": "",
+      "do": "Bulk 11.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004a",
+      "pattern_id": "bulk-10",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 10.",
+      "prevention": "",
+      "do": "Bulk 10.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000049",
+      "pattern_id": "bulk-9",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 9.",
+      "prevention": "",
+      "do": "Bulk 9.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000048",
+      "pattern_id": "bulk-8",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 8.",
+      "prevention": "",
+      "do": "Bulk 8.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000047",
+      "pattern_id": "bulk-7",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 7.",
+      "prevention": "",
+      "do": "Bulk 7.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000046",
+      "pattern_id": "bulk-6",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 6.",
+      "prevention": "",
+      "do": "Bulk 6.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000045",
+      "pattern_id": "bulk-5",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 5.",
+      "prevention": "",
+      "do": "Bulk 5.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000044",
+      "pattern_id": "bulk-4",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 4.",
+      "prevention": "",
+      "do": "Bulk 4.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000043",
+      "pattern_id": "bulk-3",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 3.",
+      "prevention": "",
+      "do": "Bulk 3.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000042",
+      "pattern_id": "bulk-2",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 2.",
+      "prevention": "",
+      "do": "Bulk 2.",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/bulk.py [bulk-11]\n  Do: Bulk 11\n- src/bulk.py [bulk-10]\n  Do: Bulk 10\n- src/bulk.py [bulk-9]\n  Do: Bulk 9\n- src/bulk.py [bulk-8]\n  Do: Bulk 8\n- src/bulk.py [bulk-7]\n  Do: Bulk 7\n- src/bulk.py [bulk-6]\n  Do: Bulk 6\n- src/bulk.py [bulk-5]\n  Do: Bulk 5\n- src/bulk.py [bulk-4]\n  Do: Bulk 4\n- src/bulk.py [bulk-3]\n  Do: Bulk 3\n- src/bulk.py [bulk-2]\n  Do: Bulk 2\n</review-guidance>"
+   }
+  },
+  {
+   "name": "limit 2.9",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": 2.9
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "limit True",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": true
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "limit ' 4 '",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": " 4 "
+   },
+   "expected": {
+    "success": true,
+    "count": 4,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004b",
+      "pattern_id": "bulk-11",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 11.",
+      "prevention": "",
+      "do": "Bulk 11.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004a",
+      "pattern_id": "bulk-10",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 10.",
+      "prevention": "",
+      "do": "Bulk 10.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000049",
+      "pattern_id": "bulk-9",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 9.",
+      "prevention": "",
+      "do": "Bulk 9.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000048",
+      "pattern_id": "bulk-8",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 8.",
+      "prevention": "",
+      "do": "Bulk 8.",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/bulk.py [bulk-11]\n  Do: Bulk 11\n- src/bulk.py [bulk-10]\n  Do: Bulk 10\n- src/bulk.py [bulk-9]\n  Do: Bulk 9\n- src/bulk.py [bulk-8]\n  Do: Bulk 8\n</review-guidance>"
+   }
+  },
+  {
+   "name": "limit '\u0663'",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": "\u0663"
+   },
+   "expected": {
+    "success": true,
+    "count": 2,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004b",
+      "pattern_id": "bulk-11",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 11.",
+      "prevention": "",
+      "do": "Bulk 11.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004a",
+      "pattern_id": "bulk-10",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 10.",
+      "prevention": "",
+      "do": "Bulk 10.",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/bulk.py [bulk-11]\n  Do: Bulk 11\n- src/bulk.py [bulk-10]\n  Do: Bulk 10\n</review-guidance>"
+   }
+  },
+  {
+   "name": "limit '1_0'",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": "1_0"
+   },
+   "expected": {
+    "success": true,
+    "count": 10,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004b",
+      "pattern_id": "bulk-11",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 11.",
+      "prevention": "",
+      "do": "Bulk 11.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004a",
+      "pattern_id": "bulk-10",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 10.",
+      "prevention": "",
+      "do": "Bulk 10.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000049",
+      "pattern_id": "bulk-9",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 9.",
+      "prevention": "",
+      "do": "Bulk 9.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000048",
+      "pattern_id": "bulk-8",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 8.",
+      "prevention": "",
+      "do": "Bulk 8.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000047",
+      "pattern_id": "bulk-7",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 7.",
+      "prevention": "",
+      "do": "Bulk 7.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000046",
+      "pattern_id": "bulk-6",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 6.",
+      "prevention": "",
+      "do": "Bulk 6.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000045",
+      "pattern_id": "bulk-5",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 5.",
+      "prevention": "",
+      "do": "Bulk 5.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000044",
+      "pattern_id": "bulk-4",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 4.",
+      "prevention": "",
+      "do": "Bulk 4.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000043",
+      "pattern_id": "bulk-3",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 3.",
+      "prevention": "",
+      "do": "Bulk 3.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000042",
+      "pattern_id": "bulk-2",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 2.",
+      "prevention": "",
+      "do": "Bulk 2.",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/bulk.py [bulk-11]\n  Do: Bulk 11\n- src/bulk.py [bulk-10]\n  Do: Bulk 10\n- src/bulk.py [bulk-9]\n  Do: Bulk 9\n- src/bulk.py [bulk-8]\n  Do: Bulk 8\n- src/bulk.py [bulk-7]\n  Do: Bulk 7\n- src/bulk.py [bulk-6]\n  Do: Bulk 6\n- src/bulk.py [bulk-5]\n  Do: Bulk 5\n- src/bulk.py [bulk-4]\n  Do: Bulk 4\n- src/bulk.py [bulk-3]\n  Do: Bulk 3\n- src/bulk.py [bulk-2]\n  Do: Bulk 2\n</review-guidance>"
+   }
+  },
+  {
+   "name": "limit 'x'",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": "x"
+   },
+   "expected": {
+    "success": false,
+    "error": "invalid literal for int() with base 10: 'x'"
+   }
+  },
+  {
+   "name": "limit '2.5'",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": "2.5"
+   },
+   "expected": {
+    "success": false,
+    "error": "invalid literal for int() with base 10: '2.5'"
+   }
+  },
+  {
+   "name": "limit 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+   },
+   "expected": {
+    "success": false,
+    "error": "invalid literal for int() with base 10: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+   }
+  },
+  {
+   "name": "limit [1]",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": [
+     1
+    ]
+   },
+   "expected": {
+    "raises": "TypeError",
+    "error": "int() argument must be a string, a bytes-like object or a real number, not 'list'"
+   }
+  },
+  {
+   "name": "limit {'a': 1}",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ],
+    "limit": {
+     "a": 1
+    }
+   },
+   "expected": {
+    "raises": "TypeError",
+    "error": "int() argument must be a string, a bytes-like object or a real number, not 'dict'"
+   }
+  },
+  {
+   "name": "default limit",
+   "arguments": {
+    "file_paths": [
+     "src/bulk.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 2,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004b",
+      "pattern_id": "bulk-11",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 11.",
+      "prevention": "",
+      "do": "Bulk 11.",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000004a",
+      "pattern_id": "bulk-10",
+      "matched_file_path": "src/bulk.py",
+      "evidence_path": "src/bulk.py",
+      "principle": "Bulk 10.",
+      "prevention": "",
+      "do": "Bulk 10.",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/bulk.py [bulk-11]\n  Do: Bulk 11\n- src/bulk.py [bulk-10]\n  Do: Bulk 10\n</review-guidance>"
+   }
+  },
+  {
+   "name": "bad limit without paths",
+   "arguments": {
+    "file_paths": [],
+    "limit": "x"
+   },
+   "expected": {
+    "success": false,
+    "error": "invalid literal for int() with base 10: 'x'"
+   }
+  },
+  {
+   "name": "path error before limit",
+   "arguments": {
+    "file_paths": [
+     "@ROOT@/proj/src/\u0000.py"
+    ],
+    "limit": "x"
+   },
+   "expected": {
+    "success": false,
+    "error": "lstat: embedded null character in path"
+   }
+  },
+  {
+   "name": "first page only",
+   "arguments": {
+    "file_paths": [
+     "src/deep.py"
+    ],
+    "limit": 1
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "second page reaches",
+   "arguments": {
+    "file_paths": [
+     "src/deep.py"
+    ],
+    "limit": 2
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000055",
+      "pattern_id": "deep",
+      "matched_file_path": "src/deep.py",
+      "evidence_path": "src/deep.py",
+      "principle": "Deep",
+      "prevention": "Found past the first page",
+      "do": "Found past the first page",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/deep.py [deep]\n  Do: Found past the first page\n  Principle: Deep\n</review-guidance>"
+   }
+  },
+  {
+   "name": "nul evidence",
+   "arguments": {
+    "file_paths": [
+     "src/nul-evidence.py"
+    ]
+   },
+   "expected": {
+    "success": false,
+    "error": "lstat: embedded null character in path"
+   }
+  },
+  {
+   "name": "evidence src/regex.py",
+   "arguments": {
+    "file_paths": [
+     "src/regex.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000024",
+      "pattern_id": "trimmed-id",
+      "matched_file_path": "src/regex.py",
+      "evidence_path": "src/regex.py",
+      "principle": "Tabbed principle.",
+      "prevention": "",
+      "do": "Tabbed principle.",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/regex.py [trimmed-id]\n  Do: Tabbed principle\n</review-guidance>"
+   }
+  },
+  {
+   "name": "evidence src/avoid.py",
+   "arguments": {
+    "file_paths": [
+     "src/avoid.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000025",
+      "pattern_id": "avoid-only",
+      "matched_file_path": "src/avoid.py",
+      "evidence_path": "src/avoid.py",
+      "principle": "",
+      "prevention": "Avoid globals.",
+      "do": "",
+      "avoid": "globals"
+     }
+    ],
+    "message": "<review-guidance>\n- src/avoid.py [avoid-only]\n  Avoid: globals\n</review-guidance>"
+   }
+  },
+  {
+   "name": "evidence src/turkish.py",
+   "arguments": {
+    "file_paths": [
+     "src/turkish.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000026",
+      "pattern_id": "turkish",
+      "matched_file_path": "src/turkish.py",
+      "evidence_path": "src/turkish.py",
+      "principle": "Same",
+      "prevention": "\u0130\u0130 do it; avoid \u015e\u00c7 now.;",
+      "do": "\u0130\u0130 do it",
+      "avoid": "now"
+     }
+    ],
+    "message": "<review-guidance>\n- src/turkish.py [turkish]\n  Do: \u0130\u0130 do it\n  Avoid: now\n  Principle: Same\n</review-guidance>"
+   }
+  },
+  {
+   "name": "evidence src/c.py",
+   "arguments": {
+    "file_paths": [
+     "src/c.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000021",
+      "pattern_id": "nested",
+      "matched_file_path": "src/c.py",
+      "evidence_path": "src/c.py",
+      "principle": "Nested",
+      "prevention": "Walk the evidence",
+      "do": "Walk the evidence",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/c.py [nested]\n  Do: Walk the evidence\n  Principle: Nested\n</review-guidance>"
+   }
+  },
+  {
+   "name": "evidence src/d.py",
+   "arguments": {
+    "file_paths": [
+     "src/d.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000021",
+      "pattern_id": "nested",
+      "matched_file_path": "src/d.py",
+      "evidence_path": "src/d.py",
+      "principle": "Nested",
+      "prevention": "Walk the evidence",
+      "do": "Walk the evidence",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/d.py [nested]\n  Do: Walk the evidence\n  Principle: Nested\n</review-guidance>"
+   }
+  },
+  {
+   "name": "evidence src/e.py",
+   "arguments": {
+    "file_paths": [
+     "src/e.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000021",
+      "pattern_id": "nested",
+      "matched_file_path": "src/e.py",
+      "evidence_path": "src/e.py",
+      "principle": "Nested",
+      "prevention": "Walk the evidence",
+      "do": "Walk the evidence",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/e.py [nested]\n  Do: Walk the evidence\n  Principle: Nested\n</review-guidance>"
+   }
+  },
+  {
+   "name": "evidence src/f.py",
+   "arguments": {
+    "file_paths": [
+     "src/f.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "evidence src/g.py",
+   "arguments": {
+    "file_paths": [
+     "src/g.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000021",
+      "pattern_id": "nested",
+      "matched_file_path": "src/g.py",
+      "evidence_path": "src/g.py",
+      "principle": "Nested",
+      "prevention": "Walk the evidence",
+      "do": "Walk the evidence",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/g.py [nested]\n  Do: Walk the evidence\n  Principle: Nested\n</review-guidance>"
+   }
+  },
+  {
+   "name": "evidence src/h.py",
+   "arguments": {
+    "file_paths": [
+     "src/h.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000021",
+      "pattern_id": "nested",
+      "matched_file_path": "src/h.py",
+      "evidence_path": "src/h.py",
+      "principle": "Nested",
+      "prevention": "Walk the evidence",
+      "do": "Walk the evidence",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/h.py [nested]\n  Do: Walk the evidence\n  Principle: Nested\n</review-guidance>"
+   }
+  },
+  {
+   "name": "evidence src/last.py",
+   "arguments": {
+    "file_paths": [
+     "src/last.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000022",
+      "pattern_id": "last-block",
+      "matched_file_path": "src/last.py",
+      "evidence_path": "src/last.py",
+      "principle": "Last block wins",
+      "prevention": "",
+      "do": "Last block wins",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/last.py [last-block]\n  Do: Last block wins\n</review-guidance>"
+   }
+  },
+  {
+   "name": "evidence src/first.py",
+   "arguments": {
+    "file_paths": [
+     "src/first.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "evidence src/line.py",
+   "arguments": {
+    "file_paths": [
+     "src/line.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000023",
+      "pattern_id": "field-path",
+      "matched_file_path": "src/line.py",
+      "evidence_path": "src/line.py",
+      "principle": "Field path",
+      "prevention": "",
+      "do": "Field path",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/line.py [field-path]\n  Do: Field path\n</review-guidance>"
+   }
+  },
+  {
+   "name": "evidence src/abs.py",
+   "arguments": {
+    "file_paths": [
+     "src/abs.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000027",
+      "pattern_id": "absolute",
+      "matched_file_path": "src/abs.py",
+      "evidence_path": "src/abs.py",
+      "principle": "Absolute evidence",
+      "prevention": "",
+      "do": "Absolute evidence",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/abs.py [absolute]\n  Do: Absolute evidence\n</review-guidance>"
+   }
+  },
+  {
+   "name": "evidence src/abs2.py",
+   "arguments": {
+    "file_paths": [
+     "src/abs2.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000027",
+      "pattern_id": "absolute",
+      "matched_file_path": "src/abs2.py",
+      "evidence_path": "src/abs2.py",
+      "principle": "Absolute evidence",
+      "prevention": "",
+      "do": "Absolute evidence",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/abs2.py [absolute]\n  Do: Absolute evidence\n</review-guidance>"
+   }
+  },
+  {
+   "name": "evidence src/wrong.py",
+   "arguments": {
+    "file_paths": [
+     "src/wrong.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "evidence escape.py",
+   "arguments": {
+    "file_paths": [
+     "escape.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 0,
+    "lessons": [],
+    "message": ""
+   }
+  },
+  {
+   "name": "touched order",
+   "arguments": {
+    "file_paths": [
+     "src/e.py",
+     "src/c.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 1,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000021",
+      "pattern_id": "nested",
+      "matched_file_path": "src/e.py",
+      "evidence_path": "src/e.py",
+      "principle": "Nested",
+      "prevention": "Walk the evidence",
+      "do": "Walk the evidence",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/e.py [nested]\n  Do: Walk the evidence\n  Principle: Nested\n</review-guidance>"
+   }
+  },
+  {
+   "name": "mixed touched",
+   "arguments": {
+    "file_paths": [
+     "src/b.py",
+     "src/a.py",
+     "src/b.py"
+    ]
+   },
+   "expected": {
+    "success": true,
+    "count": 3,
+    "lessons": [
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000001",
+      "pattern_id": "alpha",
+      "matched_file_path": "src/a.py",
+      "evidence_path": "src/a.py",
+      "principle": "Own the state.",
+      "prevention": "Lock first; Avoid sharing the handle. ;",
+      "do": "Lock first",
+      "avoid": "sharing the handle"
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-000000000009",
+      "pattern_id": "both",
+      "matched_file_path": "src/a.py",
+      "evidence_path": "src/a.py",
+      "principle": "Both lists",
+      "prevention": "",
+      "do": "Both lists",
+      "avoid": ""
+     },
+     {
+      "memory_id": "00000000-0000-4000-8000-00000000000a",
+      "pattern_id": "fallback",
+      "matched_file_path": "src/a.py",
+      "evidence_path": "src/a.py",
+      "principle": "",
+      "prevention": "Prefer the tag.",
+      "do": "Prefer the tag.",
+      "avoid": ""
+     }
+    ],
+    "message": "<review-guidance>\n- src/a.py [alpha]\n  Do: Lock first\n  Avoid: sharing the handle\n  Principle: Own the state\n- src/a.py [both]\n  Do: Both lists\n- src/a.py [fallback]\n  Do: Prefer the tag\n</review-guidance>"
+   }
+  }
+ ]
+}

@@ -20,6 +20,16 @@ pub struct SkillDetails {
     pub metadata: Option<Value>,
 }
 
+/// One visible skill without its body, for routing and exclusion selectors.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SkillMetadata {
+    pub name: String,
+    pub description: String,
+    pub internal: bool,
+    pub source_type: Option<String>,
+    pub metadata: Option<Value>,
+}
+
 /// The HTTP update body, Python's `SkillUpdateRequest` fields. A null or absent
 /// non-nullable field keeps its column, as in Python. A nullable field keeps its column
 /// when absent and clears it when null; Python clears it in both cases.

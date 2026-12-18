@@ -36,6 +36,8 @@ mod verify;
 pub mod yaml;
 
 pub use config_patch::{ConfigPatchAuthority, ConfigPatchDecision, ConfigPatcher};
+pub use grant::{Fence as GrantFence, read_fence as read_grant_fence};
+pub use presentation::{GrantRevocationLookupError, grant_principal_revoked};
 pub use signed_family::{RUNTIME_SIGNED, RuntimeSignedFamily};
 
 use std::future::Future;
@@ -43,6 +45,21 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+/// Construct the daemon's credential issuer using its canonical managed runtime directory.
+pub fn managed_credentials_for_home(
+    pool: Arc<gobby_core::postgres_pool::Pool>,
+    hub_url: String,
+    machine: uuid::Uuid,
+    home: &std::path::Path,
+) -> managed::ManagedCredentials {
+    managed::ManagedCredentials::new(
+        pool,
+        hub_url,
+        machine,
+        handshake::managed_runtime_root(home),
+    )
+}
 
 use axum::Router;
 use axum::http::header::AUTHORIZATION;
@@ -52,7 +69,7 @@ use axum::routing::{MethodFilter, MethodRouter, on, post};
 use gobby_core::admission::{self, Admission, CallerClass};
 use gobby_core::family::{FamilyContext, lifecycle::HookError};
 use gobby_core::postgres_pool::Pool;
-use gobby_core::route_family::{BoxFut, ProxiedCheck, RouteFamily};
+use gobby_core::route_family::{BoxFut, ForwardScreen, ProxiedCheck, RouteFamily};
 
 /// One natively served route. `path` uses axum 0.8 route syntax; `callers` are the
 /// admitted caller classes the family serves it for.
@@ -422,6 +439,12 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
                 && row.callers.contains(&caller)
                 && row.gate.is_none_or(|gate| gate(parts))
         })
+    }
+    /// Python's save ignores `project_id` and writes the global secret, so a save is checked
+    /// before any forward and only a plainly global one reaches Python.
+    fn forward_screen(&self, method: &Method, path: &str) -> Option<ForwardScreen> {
+        secret_routes::is_save_route(method, path)
+            .then_some(secret_routes::screen_forward as ForwardScreen)
     }
 
     fn check_proxied<'a>(

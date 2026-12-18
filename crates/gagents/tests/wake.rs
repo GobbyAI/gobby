@@ -6,7 +6,7 @@ use gobby_agents::host::{
     WakeEffect, WakeRoute, WakeState, WakeTerminal, WakeWrite,
 };
 use gobby_agents::messaging::wake::{
-    LiveWake, WAKE_PROMPT, WakeMethod, WakeRequest, WebChatWake, dispatch_live_wake,
+    LiveWake, LiveWakeDispatcher, WAKE_PROMPT, WakeMethod, WakeRequest, WebChatWake,
 };
 use gobby_core::domain_error::DomainError;
 use gobby_core::route_family::BoxFut;
@@ -54,6 +54,10 @@ struct Facts {
 }
 
 struct Fixture {
+    session: Uuid,
+    dispatcher: LiveWakeDispatcher,
+    record_lock: AsyncMutex<()>,
+
     composer_lock: AsyncMutex<()>,
     facts: Mutex<Facts>,
 }
@@ -61,6 +65,10 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         Self {
+            session: SESSION,
+            dispatcher: LiveWakeDispatcher::default(),
+            record_lock: AsyncMutex::new(()),
+
             composer_lock: AsyncMutex::new(()),
             facts: Mutex::new(Facts {
                 state: Some(WakeState {
@@ -120,25 +128,26 @@ impl Fixture {
         require_unread: bool,
         bypass_debounce: bool,
     ) -> LiveWake {
-        dispatch_live_wake(
-            self,
-            self,
-            WakeRequest {
-                session: SESSION,
-                prompt,
-                require_unread,
-                bypass_debounce,
-            },
-        )
-        .await
-        .unwrap()
+        self.dispatcher
+            .dispatch(
+                self,
+                self,
+                WakeRequest {
+                    session: self.session,
+                    prompt,
+                    require_unread,
+                    bypass_debounce,
+                },
+            )
+            .await
+            .unwrap()
     }
 }
 
 impl AttentionHost for Fixture {
     fn wake_state(&self, session: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>> {
         Box::pin(async move {
-            assert_eq!(session, SESSION);
+            assert_eq!(session, self.session);
             let locked = self.composer_lock.try_lock().is_err();
             let mut facts = self.facts.lock().unwrap();
             facts.calls.push(Call::ReadState(locked));
@@ -181,7 +190,7 @@ impl AttentionHost for Fixture {
 
     fn wake_sdk<'a>(&'a self, session: Uuid, prompt: &'a str) -> BoxFut<'a, WakeEffect> {
         Box::pin(async move {
-            assert_eq!(session, SESSION);
+            assert_eq!(session, self.session);
             let mut facts = self.facts.lock().unwrap();
             facts.calls.push(Call::Sdk(prompt.into()));
             facts.effect
@@ -190,7 +199,9 @@ impl AttentionHost for Fixture {
 
     fn record_wake(&self, session: Uuid, sent_at: DateTime<Utc>) -> BoxFut<'_, ()> {
         Box::pin(async move {
-            assert_eq!((session, sent_at), (SESSION, SENT_AT));
+            assert_eq!((session, sent_at), (self.session, SENT_AT));
+            let _record = self.record_lock.lock().await;
+
             self.update(|facts| {
                 facts.state.as_mut().unwrap().debounced = true;
                 facts.calls.push(Call::Record);
@@ -202,7 +213,7 @@ impl AttentionHost for Fixture {
 impl WebChatWake for Fixture {
     fn wake_web_chat(&self, session: Uuid) -> BoxFut<'_, WakeEffect> {
         Box::pin(async move {
-            assert_eq!(session, SESSION);
+            assert_eq!(session, self.session);
             let mut facts = self.facts.lock().unwrap();
             facts.calls.push(Call::WebChat);
             facts.effect
@@ -780,4 +791,108 @@ async fn releasing_focus_replays_an_unread_wake_once() {
         [&Call::Prompt(WAKE_PROMPT.into()), &Call::Record]
     );
     assert_eq!(fixture.release_focus().await, None);
+}
+
+fn web_chat_fixture(session: Uuid) -> Fixture {
+    let fixture = Fixture {
+        session,
+        ..Fixture::new()
+    };
+    fixture.update(|facts| facts.state.as_mut().unwrap().route = WakeRoute::WebChat);
+    fixture
+}
+
+fn wake_request(session: Uuid) -> WakeRequest<'static> {
+    WakeRequest {
+        session,
+        prompt: WAKE_PROMPT,
+        require_unread: true,
+        bypass_debounce: false,
+    }
+}
+
+async fn poll_once<F: std::future::Future>(
+    mut future: std::pin::Pin<&mut F>,
+) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await
+}
+
+#[tokio::test]
+async fn same_session_waits_for_recording_then_reads_fresh_wake_state() {
+    let fixture = web_chat_fixture(SESSION);
+    let dispatcher = &fixture.dispatcher;
+    let record = fixture.record_lock.lock().await;
+    let mut first = std::pin::pin!(dispatcher.dispatch(&fixture, &fixture, wake_request(SESSION)));
+    assert!(poll_once(first.as_mut()).await.is_pending());
+    assert_eq!(fixture.calls(), vec![Call::ReadState(false), Call::WebChat]);
+
+    let mut second = std::pin::pin!(dispatcher.dispatch(&fixture, &fixture, wake_request(SESSION)));
+    assert!(poll_once(second.as_mut()).await.is_pending());
+    assert!(
+        fixture.calls().is_empty(),
+        "same-session wake read state before the first wake recorded"
+    );
+
+    drop(record);
+    assert_eq!(
+        first.await.unwrap(),
+        LiveWake::Delivered(WakeMethod::WebChat)
+    );
+    assert_eq!(
+        second.await.unwrap(),
+        LiveWake::Deferred(Some(WakeMethod::WebChat), "debounced")
+    );
+    assert_eq!(fixture.calls(), vec![Call::Record, Call::ReadState(false)]);
+}
+
+#[tokio::test]
+async fn different_sessions_can_wake_while_one_is_recording() {
+    let fixture = web_chat_fixture(SESSION);
+    let peer = web_chat_fixture(Uuid::from_u128(2));
+    let dispatcher = &fixture.dispatcher;
+    let record = fixture.record_lock.lock().await;
+    let mut first = std::pin::pin!(dispatcher.dispatch(&fixture, &fixture, wake_request(SESSION)));
+    assert!(poll_once(first.as_mut()).await.is_pending());
+
+    let mut second = std::pin::pin!(dispatcher.dispatch(&peer, &peer, wake_request(peer.session)));
+    assert!(matches!(
+        poll_once(second.as_mut()).await,
+        std::task::Poll::Ready(Ok(LiveWake::Delivered(WakeMethod::WebChat)))
+    ));
+    assert_eq!(
+        peer.calls(),
+        vec![Call::ReadState(false), Call::WebChat, Call::Record]
+    );
+    assert_eq!(fixture.calls(), vec![Call::ReadState(false), Call::WebChat]);
+    drop(record);
+    assert_eq!(
+        first.await.unwrap(),
+        LiveWake::Delivered(WakeMethod::WebChat)
+    );
+}
+
+#[tokio::test]
+async fn canceling_a_wake_releases_the_session_for_the_next_caller() {
+    let fixture = web_chat_fixture(SESSION);
+    let dispatcher = &fixture.dispatcher;
+    let record = fixture.record_lock.lock().await;
+    let mut first = Box::pin(dispatcher.dispatch(&fixture, &fixture, wake_request(SESSION)));
+    assert!(poll_once(first.as_mut()).await.is_pending());
+    let mut second = std::pin::pin!(dispatcher.dispatch(&fixture, &fixture, wake_request(SESSION)));
+    assert!(poll_once(second.as_mut()).await.is_pending());
+
+    drop(first);
+    drop(record);
+    assert!(matches!(
+        poll_once(second.as_mut()).await,
+        std::task::Poll::Ready(Ok(LiveWake::Delivered(WakeMethod::WebChat)))
+    ));
+    assert_eq!(
+        fixture
+            .calls()
+            .iter()
+            .filter(|call| **call == Call::Record)
+            .count(),
+        1
+    );
 }

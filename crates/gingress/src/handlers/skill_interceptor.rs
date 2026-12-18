@@ -13,6 +13,11 @@ use uuid::Uuid;
 
 use crate::seams::HandlerError;
 
+mod catalog;
+pub mod prompt;
+
+pub use catalog::load_catalog;
+
 /// The hook either falls back on source unavailability or propagates a handler fault.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SkillInterceptionError {
@@ -162,7 +167,8 @@ async fn route(
             .iter()
             .find(|item| item.name == capability_name)
         {
-            return Ok(block(ROUTED, capability_context(capability, args)));
+            let (context, suffix) = capability_context(capability, args, "/gobby");
+            return Ok(block(ROUTED, with_arguments(context, suffix)));
         }
     }
     let installed = installed(source, project, false)
@@ -185,7 +191,13 @@ async fn route(
     ))
 }
 
-fn capability_context(capability: &Capability, args: &str) -> String {
+/// A capability's context and the arguments the Skill tool appends to it. Reference
+/// requests append none.
+fn capability_context<'a>(
+    capability: &Capability,
+    args: &'a str,
+    prefix: &str,
+) -> (String, &'a str) {
     let (command, topic_name) = split(args);
     if command.eq_ignore_ascii_case("references") {
         if let Some(topic) = capability
@@ -193,10 +205,10 @@ fn capability_context(capability: &Capability, args: &str) -> String {
             .iter()
             .find(|topic| topic.name == topic_name)
         {
-            return reference_directive(&topic.path);
+            return (reference_directive(&topic.path), "");
         }
-        let menu = topic_menu(capability);
-        return if topic_name.is_empty() {
+        let menu = topic_menu(capability, prefix);
+        let context = if topic_name.is_empty() {
             menu
         } else {
             format!(
@@ -205,6 +217,7 @@ fn capability_context(capability: &Capability, args: &str) -> String {
                 quoted(topic_name),
             )
         };
+        return (context, "");
     }
 
     let mut context = reference_directive(&capability.overview);
@@ -222,7 +235,7 @@ fn capability_context(capability: &Capability, args: &str) -> String {
             let _ = write!(context, "- {}: {}", topic.path, topic.when);
         }
     }
-    with_arguments(context, args)
+    (context, args)
 }
 
 fn operator_directive(name: &str, args: &str) -> Option<String> {
@@ -296,40 +309,20 @@ async fn help_menu(
             .collect();
         installed.retain(|skill| !exclusions.contains(&skill.name));
     }
-    installed.sort_by(|left, right| left.name.cmp(&right.name));
-    let capabilities = catalog
-        .capabilities
-        .iter()
-        .map(|item| menu_entry(&item.name, &item.description));
-    let names: HashSet<&str> = catalog
-        .capabilities
-        .iter()
-        .map(|item| item.name.as_str())
-        .collect();
-    let standalone = installed
-        .iter()
-        .filter(|skill| skill.visible_in_menu())
-        .map(|skill| {
-            let description = if skill.description.contains("coding standards") {
-                skill.description.split(':').next().unwrap_or_default()
-            } else {
-                &skill.description
-            };
-            if names.contains(skill.name.as_str()) {
-                menu_entry(&format!("skill {}", skill.name), description)
-            } else {
-                menu_entry(&skill.name, description)
-            }
-        });
     Ok(format!(
         "{}\n\nInstalled standalone skills:\n{}",
-        capabilities.collect::<Vec<_>>().join("\n"),
-        standalone.collect::<Vec<_>>().join("\n"),
+        prompt::capability_menu(catalog, "/gobby", 120),
+        prompt::standalone_menu(catalog, &installed, "/gobby", 120),
     ))
 }
 
 impl InstalledSkill {
     fn visible_in_menu(&self) -> bool {
+        self.name != ROUTER && !self.hidden()
+    }
+
+    /// Python `is_internal() or is_always_apply()`.
+    fn hidden(&self) -> bool {
         let flag = |key: &str, namespace: &str| {
             self.metadata.as_ref().is_some_and(|metadata| {
                 metadata
@@ -339,55 +332,17 @@ impl InstalledSkill {
                     .is_some_and(truthy)
             })
         };
-        self.name != ROUTER
-            && !self.internal
-            && !flag("internal", "gobby")
-            && !flag("alwaysApply", "skillport")
+        self.internal || flag("internal", "gobby") || flag("alwaysApply", "skillport")
     }
 }
 
-fn menu_entry(name: &str, description: &str) -> String {
-    let mut entry = format!("- `/gobby {name}`");
-    let summary = menu_description(description);
-    if !summary.is_empty() {
-        entry.push_str(" — ");
-        entry.push_str(&summary);
-    }
-    entry
-}
-
-fn menu_description(description: &str) -> String {
-    let description = description.replace("$gobby", "/gobby");
-    let mut words = description.split_whitespace().peekable();
-    let mut summary = String::new();
-    let mut length = 0;
-    while let Some(word) = words.next() {
-        let separator = usize::from(!summary.is_empty());
-        let word_len = word.chars().count();
-        let final_word = word.ends_with(['.', '!', '?']) || words.peek().is_none();
-        if length + separator + word_len + usize::from(!final_word) > 120 {
-            summary.push('…');
-            break;
-        }
-        if separator != 0 {
-            summary.push(' ');
-        }
-        summary.push_str(word);
-        length += separator + word_len;
-        if final_word {
-            break;
-        }
-    }
-    summary
-}
-
-fn topic_menu(capability: &Capability) -> String {
+fn topic_menu(capability: &Capability, prefix: &str) -> String {
     capability
         .topics
         .iter()
         .map(|topic| {
             format!(
-                "- `/gobby {} references {}` — {}. Load when: {}.",
+                "- `{prefix} {} references {}` — {}. Load when: {}.",
                 capability.name, topic.name, topic.description, topic.when,
             )
         })

@@ -149,7 +149,9 @@ def _client() -> TestClient:
 def test_restart_refuses_before_stopping_when_the_start_proof_fails(
     monkeypatch: pytest.MonkeyPatch, stop_boundaries: dict[str, Any]
 ) -> None:
-    monkeypatch.setattr("gobby.cli.daemon_preflight.restart_start_refusal", lambda _rt: REFUSAL)
+    monkeypatch.setattr(
+        "gobby.cli.daemon_preflight.restart_start_refusal", lambda _rt, **_k: REFUSAL
+    )
 
     response = _client().post("/api/admin/restart")
 
@@ -165,7 +167,9 @@ def test_restart_refuses_before_stopping_when_the_start_proof_fails(
 def test_force_does_not_bypass_the_start_proof(
     monkeypatch: pytest.MonkeyPatch, stop_boundaries: dict[str, Any]
 ) -> None:
-    monkeypatch.setattr("gobby.cli.daemon_preflight.restart_start_refusal", lambda _rt: REFUSAL)
+    monkeypatch.setattr(
+        "gobby.cli.daemon_preflight.restart_start_refusal", lambda _rt, **_k: REFUSAL
+    )
 
     response = _client().post("/api/admin/restart?force=true")
 
@@ -177,7 +181,7 @@ def test_force_does_not_bypass_the_start_proof(
 def test_restart_proceeds_when_the_start_proof_passes(
     monkeypatch: pytest.MonkeyPatch, stop_boundaries: dict[str, Any]
 ) -> None:
-    monkeypatch.setattr("gobby.cli.daemon_preflight.restart_start_refusal", lambda _rt: None)
+    monkeypatch.setattr("gobby.cli.daemon_preflight.restart_start_refusal", lambda _rt, **_k: None)
 
     response = _client().post("/api/admin/restart")
 
@@ -189,7 +193,9 @@ def test_restart_proceeds_when_the_start_proof_passes(
 def test_windows_restart_refuses_before_spawning_the_helper(
     monkeypatch: pytest.MonkeyPatch, stop_boundaries: dict[str, Any]
 ) -> None:
-    monkeypatch.setattr("gobby.cli.daemon_preflight.restart_start_refusal", lambda _rt: REFUSAL)
+    monkeypatch.setattr(
+        "gobby.cli.daemon_preflight.restart_start_refusal", lambda _rt, **_k: REFUSAL
+    )
     spawn = MagicMock()
     monkeypatch.setattr("gobby.runner_windows_restart.spawn_restart_helper", spawn)
     monkeypatch.setattr(_lifecycle, "os", SimpleNamespace(name="nt", getpid=os.getpid))
@@ -209,7 +215,7 @@ def test_slow_start_proof_refuses_before_stopping(
 ) -> None:
     release = threading.Event()
 
-    def slow_proof(_runtime: object) -> None:
+    def slow_proof(_runtime: object, **_kwargs: object) -> None:
         release.wait(5)
 
     monkeypatch.setattr("gobby.cli.daemon_preflight.restart_start_refusal", slow_proof)
@@ -237,7 +243,7 @@ def test_slow_start_proof_timeout_is_logged(
 ) -> None:
     release = threading.Event()
 
-    def slow_proof(_runtime: object) -> None:
+    def slow_proof(_runtime: object, **_kwargs: object) -> None:
         release.wait(5)
 
     monkeypatch.setattr("gobby.cli.daemon_preflight.restart_start_refusal", slow_proof)

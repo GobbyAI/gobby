@@ -13,6 +13,8 @@ use std::path::Path;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 
+use crate::model::ChannelConfig;
+
 /// Why an adapter call did not complete. The text never carries a secret or message content.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AdapterError {
@@ -90,6 +92,14 @@ pub struct OutboundMessage {
     pub content: String,
     pub content_type: String,
     pub platform_thread_id: Option<String>,
+    /// The stored message's id (Python's `CommsMessage.id`); a send that names it may be
+    /// sent again after a reset connection.
+    pub id: Option<String>,
+    /// The Gobby session the message belongs to (Python's `CommsMessage.session_id`).
+    pub session_id: Option<String>,
+    /// Python's `CommsMessage.metadata_json`: per-message options such as a sender label
+    /// or a keyboard.
+    pub metadata: Map<String, Value>,
 }
 
 /// A platform's adapter. One value serves one configured channel.
@@ -107,7 +117,7 @@ pub trait ChannelAdapter: Send + Sync {
     /// or stop waits for a connect in flight.
     fn connect<'a>(
         &'a self,
-        config: &'a Map<String, Value>,
+        channel: &'a ChannelConfig,
         secrets: &'a dyn SecretLookup,
     ) -> AdapterCall<'a, ()>;
 

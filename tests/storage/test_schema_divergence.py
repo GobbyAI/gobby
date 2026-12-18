@@ -584,6 +584,7 @@ def _restart_preflight(
     )
     monkeypatch.setattr("gobby.cli.install_setup_srt.restage_srt_runner", lambda: None)
     monkeypatch.setattr("gobby.agents.srt_runtime.verify_srt_installation", lambda: None)
+    monkeypatch.setattr("gobby.cli.service_preflight.managed_services_refusal", lambda: None)
 
     stopped: list[str] = []
 

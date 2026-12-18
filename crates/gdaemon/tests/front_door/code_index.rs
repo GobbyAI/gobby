@@ -102,12 +102,14 @@ pub(crate) enum Grants {
 }
 
 impl GrantService for Grants {
-    fn context(&self) -> Option<GrantContext> {
-        Some(GrantContext {
-            deployment_token: DEPLOYMENT.to_owned(),
-            fencing_epoch: EPOCH,
-            signing_secret: GRANT_SECRET.to_owned(),
-            local_machine_id: Some(LOCAL_MACHINE.to_owned()),
+    fn context(&self) -> BoxFut<'_, Result<Option<GrantContext>, LookupError>> {
+        Box::pin(async {
+            Ok(Some(GrantContext {
+                deployment_token: DEPLOYMENT.to_owned(),
+                fencing_epoch: EPOCH,
+                signing_secret: GRANT_SECRET.to_owned(),
+                local_machine_id: Some(LOCAL_MACHINE.to_owned()),
+            }))
         })
     }
 

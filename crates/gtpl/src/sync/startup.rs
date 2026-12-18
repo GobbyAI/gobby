@@ -3,16 +3,16 @@ use std::path::Path;
 use gobby_assets::BUNDLED;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 
-use super::agents::{AgentFile, sync_bundled_agents_with_extractor};
-use super::detection::{DetectionFile, sync_bundled_detection_manifests};
+use super::agents::{AgentFile, AgentSyncReport, sync_bundled_agents_with_extractor};
+use super::detection::{DetectionFile, DetectionSyncReport, sync_bundled_detection_manifests};
 use super::mcp_templates::sync_embedded_mcp_templates;
-use super::pipelines::sync_embedded_pipelines;
+use super::pipelines::{PipelineSyncReport, sync_embedded_pipelines};
 use super::prompts::{PromptFile, sync_bundled_prompts};
 use super::rule_store::RegexExtractor;
 use super::rules::{
-    RuleScan, sync_bundled_rules_with_extractor, sync_embedded_rules_with_extractor,
+    RuleScan, RuleSyncReport, sync_bundled_rules_with_extractor, sync_embedded_rules_with_extractor,
 };
-use super::variables::sync_embedded_variables;
+use super::variables::{VariableSyncReport, sync_embedded_variables};
 
 /// A missing directory was not scanned. A present empty slice is a complete scan.
 #[derive(Default)]
@@ -130,21 +130,9 @@ async fn sync_embedded_content(
             contents: asset_text(bytes),
         })
         .collect();
-    let detection: Vec<_> = BUNDLED
-        .under("detection")
-        .map(|(key, bytes)| DetectionFile {
-            relative_path: Path::new(key),
-            contents: asset_text(bytes),
-        })
-        .collect();
+    let detection = embedded_detection();
     let agents: Vec<_> = if extract.is_some() {
-        BUNDLED
-            .under("workflows/agents")
-            .map(|(key, bytes)| AgentFile {
-                relative_path: Path::new(key),
-                contents: asset_text(bytes),
-            })
-            .collect()
+        embedded_agents()
     } else {
         Vec::new()
     };
@@ -162,6 +150,54 @@ async fn sync_embedded_content(
             extract,
         ))
         .await
+}
+
+/// Reports from the bundled writers selected by workflow reload.
+pub struct BundledWorkflowSync {
+    pub agents: AgentSyncReport,
+    pub rules: RuleSyncReport,
+    pub pipelines: PipelineSyncReport,
+    pub variables: VariableSyncReport,
+    pub detection: Result<DetectionSyncReport, String>,
+}
+
+/// Refresh the bundled definitions and manifests used by workflow reload.
+pub async fn sync_embedded_workflow_content(
+    pool: &Pool,
+    extract: RegexExtractor,
+) -> BundledWorkflowSync {
+    let fence = FenceCapture::current().unwrap_or_else(|| pool.capture_fence());
+    fence
+        .scope(async {
+            BundledWorkflowSync {
+                agents: sync_bundled_agents_with_extractor(pool, &embedded_agents(), extract).await,
+                rules: sync_embedded_rules_with_extractor(pool, extract).await,
+                pipelines: sync_embedded_pipelines(pool).await,
+                variables: sync_embedded_variables(pool).await,
+                detection: sync_bundled_detection_manifests(pool, &embedded_detection()).await,
+            }
+        })
+        .await
+}
+
+fn embedded_agents() -> Vec<AgentFile<'static>> {
+    BUNDLED
+        .under("workflows/agents")
+        .map(|(key, bytes)| AgentFile {
+            relative_path: Path::new(key),
+            contents: asset_text(bytes),
+        })
+        .collect()
+}
+
+fn embedded_detection() -> Vec<DetectionFile<'static>> {
+    BUNDLED
+        .under("detection")
+        .map(|(key, bytes)| DetectionFile {
+            relative_path: Path::new(key),
+            contents: asset_text(bytes),
+        })
+        .collect()
 }
 
 fn asset_text(bytes: &[u8]) -> Result<&str, &str> {

@@ -25,6 +25,9 @@ const TERMINAL: Uuid = Uuid::from_u128(601);
 const WORKTREE: Uuid = Uuid::from_u128(701);
 const CLONE: Uuid = Uuid::from_u128(801);
 
+#[path = "run_store/child_session.rs"]
+mod child_session;
+
 fn fixture(test: impl AsyncFnOnce(&Pool)) {
     let url = database_url_for_tests().expect("isolated test hub URL");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)

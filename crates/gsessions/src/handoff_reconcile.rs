@@ -18,10 +18,10 @@ use crate::handoff_state::{
 use crate::refs::python_uuid;
 
 const DELIVERY_FAILURES: &str = "context_compact_handoff_delivery_failures";
-const NOTIFICATION: &str = "compact_notification_started_at";
-const UNCONFIRMED: &str = "compact_unconfirmed";
+pub(crate) const NOTIFICATION: &str = "compact_notification_started_at";
+pub(crate) const UNCONFIRMED: &str = "compact_unconfirmed";
 /// How long after authoring a provider boundary can still deliver an unconfirmed compact.
-const UNCONFIRMED_WINDOW: TimeDelta = TimeDelta::minutes(20);
+pub(crate) const UNCONFIRMED_WINDOW: TimeDelta = TimeDelta::minutes(20);
 const LATE_WINDOW: TimeDelta = TimeDelta::minutes(10);
 
 /// Whether the gate is a failed Codex Enter write recorded before those had an error code.
@@ -107,25 +107,18 @@ pub(crate) async fn reconcile_late_compact(
             LATE_WINDOW
         };
         let deadline = authored + window;
-        let notified = !legacy
-            && variables
-                .get(NOTIFICATION)
-                .and_then(Value::as_str)
-                .is_some_and(|boundary| within(boundary, authored, deadline));
         let transcript: Option<String> = session.get(1);
-        let confirmed = notified
-            || match transcript.filter(|path| source == "codex" && !path.is_empty()) {
-                Some(path) => {
-                    let external_id: String = session.get(2);
-                    // A reader that panics has confirmed nothing.
-                    tokio::task::spawn_blocking(move || {
-                        rollout_compacted(&path, &external_id, authored, deadline)
-                    })
-                    .await
-                    .unwrap_or(false)
-                }
-                None => false,
-            };
+        let external_id = session.get(2);
+        let notification = (!legacy).then(|| variables.get(NOTIFICATION)).flatten();
+        let confirmed = has_compact_boundary(
+            notification,
+            &source,
+            transcript,
+            external_id,
+            authored,
+            deadline,
+        )
+        .await;
         if !confirmed {
             return Ok(None);
         }
@@ -147,6 +140,30 @@ pub(crate) async fn reconcile_late_compact(
         }))
     })
     .await
+}
+
+/// The same bounded provider evidence protects both late delivery and expiry.
+pub(crate) async fn has_compact_boundary(
+    notification: Option<&Value>,
+    source: &str,
+    transcript: Option<String>,
+    external_id: String,
+    since: DateTime<Utc>,
+    deadline: DateTime<Utc>,
+) -> bool {
+    if notification
+        .and_then(Value::as_str)
+        .is_some_and(|boundary| within(boundary, since, deadline))
+    {
+        return true;
+    }
+    let Some(path) = transcript.filter(|path| source == "codex" && !path.is_empty()) else {
+        return false;
+    };
+    // A reader that panics has confirmed nothing.
+    tokio::task::spawn_blocking(move || rollout_compacted(&path, &external_id, since, deadline))
+        .await
+        .unwrap_or(false)
 }
 
 /// Whether the text is a time with an offset between the two.

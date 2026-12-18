@@ -537,19 +537,22 @@ def restart(
     from gobby.cli.runtime import get_cli_runtime
     from gobby.releases.activation import agent_activation_refusal
 
+    backend_only = os.name != "nt" and not full and not docker_flag and expected_identity is None
+    # A backend-only restart never runs Compose, and --docker restarts the containers itself.
+    warns = backend_only or docker_flag
     refusal = agent_activation_refusal("restart") or restart_start_refusal(
-        get_cli_runtime(ctx), expected_identity=expected_identity
+        get_cli_runtime(ctx),
+        expected_identity=expected_identity,
+        warn_unhealthy_services=(lambda text: _step(f"Warning: {text}")) if warns else None,
     )
     if refusal:
-        _step(f"Refusing to restart: {refusal}", error=True)
-        _step("The running daemon was left alone.")
-        sys.exit(1)
+        _refuse_restart(refusal)
 
     if force and wait:
         raise click.UsageError("--force and --wait are mutually exclusive")
 
     logged_stale_markers: set[tuple[str, str | None, str]] = set()
-    if os.name != "nt" and not full and not docker_flag and expected_identity is None:
+    if backend_only:
         result = _restart_backend(
             ctx,
             force=force,
@@ -561,6 +564,9 @@ def restart(
             if not result:
                 sys.exit(1)
             return
+        # The fallback runs the full start half, Compose included, so prove it strictly.
+        if refusal := restart_start_refusal(get_cli_runtime(ctx)):
+            _refuse_restart(refusal)
 
     if not _do_stop(
         ctx,

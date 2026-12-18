@@ -438,3 +438,95 @@ fn linux_clock_correction_checks_the_whole_boot_offset() {
         None
     );
 }
+
+/// Workspace ports that report each pane the store asks to announce, and know no pane.
+struct AnnouncedPanes(tokio::sync::mpsc::UnboundedSender<Uuid>);
+
+impl gobby_terminals::WorkspaceReadPorts for AnnouncedPanes {
+    fn publish(&self, _: &str, _: gobby_terminals::WorkspaceEventScope<'_>, _: Value) {}
+
+    fn read(
+        &self,
+        _: gobby_terminals::WorkspaceReadSelection,
+        _: bool,
+    ) -> BoxFut<'_, Result<gobby_terminals::WorkspaceReadSnapshot, gobby_terminals::WorkspaceOpError>>
+    {
+        panic!("a label announcement reads no snapshot")
+    }
+
+    fn pane(
+        &self,
+        pane: Uuid,
+    ) -> BoxFut<'_, Result<Option<(String, Value)>, gobby_terminals::WorkspaceOpError>> {
+        self.0
+            .send(pane)
+            .expect("the test reads every announcement");
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// The pane a committed rebind cleared is announced once, after the commit. A rolled-back
+/// rebind, a bind that cleared nothing and a refused bind announce nothing
+/// (`runner_broadcasting.py:142-163`).
+#[test]
+fn a_committed_rebind_announces_the_cleared_pane_once() -> anyhow::Result<()> {
+    const CLEARED: Uuid = Uuid::from_u128(0x4560);
+    const ROLLED_BACK: Uuid = Uuid::from_u128(0x4561);
+    with_binding(State::Pending, None, false, async |store, _, _| {
+        let (asked, mut announced) = tokio::sync::mpsc::unbounded_channel();
+        let reader = WorkspaceRead::new(Arc::new(AnnouncedPanes(asked)));
+        let store = store.announcing_labels(Arc::new(reader));
+        let pool = Arc::clone(&store.pool);
+
+        pool.transaction(None, async |tx| -> anyhow::Result<()> {
+            store.announce_cleared(
+                tx,
+                &session_binding::BindOutcome::Bound {
+                    cleared_pane: Some(CLEARED),
+                },
+            );
+            tokio::task::yield_now().await;
+            assert!(
+                announced.try_recv().is_err(),
+                "nothing is announced before the commit"
+            );
+            Ok(())
+        })
+        .await?;
+        let first = tokio::time::timeout(Duration::from_secs(5), announced.recv()).await;
+        assert_eq!(
+            first.ok().flatten(),
+            Some(CLEARED),
+            "the commit announces the pane"
+        );
+
+        let rolled_back = pool
+            .transaction(None, async |tx| -> anyhow::Result<()> {
+                store.announce_cleared(
+                    tx,
+                    &session_binding::BindOutcome::Bound {
+                        cleared_pane: Some(ROLLED_BACK),
+                    },
+                );
+                anyhow::bail!("the rebind rolls back after it cleared the label")
+            })
+            .await;
+        assert!(rolled_back.is_err());
+        for outcome in [
+            session_binding::BindOutcome::Bound { cleared_pane: None },
+            session_binding::BindOutcome::Refused,
+        ] {
+            pool.transaction(None, async |tx| -> anyhow::Result<()> {
+                store.announce_cleared(tx, &outcome);
+                Ok(())
+            })
+            .await?;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            announced.try_recv().is_err(),
+            "only the committed clear is announced, once"
+        );
+        Ok(())
+    })
+}

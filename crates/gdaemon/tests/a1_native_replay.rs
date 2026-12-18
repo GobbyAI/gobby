@@ -1497,12 +1497,14 @@ struct RunGrants {
 }
 
 impl GrantService for RunGrants {
-    fn context(&self) -> Option<GrantContext> {
-        Some(GrantContext {
-            deployment_token: self.deployment_token.clone(),
-            fencing_epoch: seed::FENCING_EPOCH,
-            signing_secret: self.signing_secret.clone(),
-            local_machine_id: Some(MACHINE.to_owned()),
+    fn context(&self) -> BoxFut<'_, Result<Option<GrantContext>, LookupError>> {
+        Box::pin(async {
+            Ok(Some(GrantContext {
+                deployment_token: self.deployment_token.clone(),
+                fencing_epoch: seed::FENCING_EPOCH,
+                signing_secret: self.signing_secret.clone(),
+                local_machine_id: Some(MACHINE.to_owned()),
+            }))
         })
     }
 
@@ -1796,6 +1798,7 @@ fn config_waivers_and_known_bad_rows_parse() {
 #[test]
 fn native_leg_challenge() {
     let outcomes = replay_group(Group::Challenge, None);
+    assert!(!outcomes.is_empty(), "challenge replay has recorded cases");
     assert_native(
         Group::Challenge,
         &outcomes,
@@ -1809,6 +1812,7 @@ fn native_leg_challenge() {
 #[test]
 fn native_leg_handshake_managed() {
     let outcomes = replay_group(Group::HandshakeManaged, None);
+    assert!(!outcomes.is_empty(), "handshake replay has recorded cases");
     assert_native(
         Group::HandshakeManaged,
         &outcomes,
@@ -1823,6 +1827,7 @@ fn native_leg_handshake_managed() {
 #[test]
 fn native_leg_renewal() {
     let outcomes = replay_group(Group::Renewal, None);
+    assert!(!outcomes.is_empty(), "renewal replay has recorded cases");
     assert_native(
         Group::Renewal,
         &outcomes,
@@ -1838,6 +1843,10 @@ fn native_leg_renewal() {
 #[test]
 fn native_leg_maintenance() {
     let outcomes = replay_group(Group::Maintenance, None);
+    assert!(
+        !outcomes.is_empty(),
+        "maintenance replay has recorded cases"
+    );
     assert_native(
         Group::Maintenance,
         &outcomes,
@@ -1934,6 +1943,10 @@ async fn maintenance_bindings(
 #[test]
 fn native_leg_config() {
     let outcomes = replay_group(Group::Config, None);
+    assert!(
+        !outcomes.is_empty(),
+        "configuration replay has recorded cases"
+    );
     assert_native(
         Group::Config,
         &outcomes,
@@ -1945,6 +1958,10 @@ fn native_leg_config() {
 #[test]
 fn native_leg_config_schema() {
     let outcomes = replay_group(Group::ConfigSchema, None);
+    assert!(
+        !outcomes.is_empty(),
+        "configuration schema replay has recorded cases"
+    );
     assert_native(
         Group::ConfigSchema,
         &outcomes,
@@ -1956,6 +1973,10 @@ fn native_leg_config_schema() {
 #[test]
 fn native_leg_config_reads() {
     let outcomes = replay_group(Group::ConfigReads, None);
+    assert!(
+        !outcomes.is_empty(),
+        "configuration read replay has recorded cases"
+    );
     assert_native(
         Group::ConfigReads,
         &outcomes,
@@ -2011,6 +2032,10 @@ fn config_read_replay_seeds_the_recorder_inputs() {
 #[test]
 fn native_leg_grant_routes() {
     let outcomes = replay_group(Group::GrantRoutes, Some(grant_claimant()));
+    assert!(
+        !outcomes.is_empty(),
+        "grant route replay has recorded cases"
+    );
     assert_native(
         Group::GrantRoutes,
         &outcomes,

@@ -247,26 +247,33 @@ async fn compact_web_chat(
 
 /// Drops context queued for the epoch the compact ended.
 async fn clear_queued_context(pool: &Pool, session_id: Uuid) -> Result<(), SessionVariableError> {
+    pool.transaction(None, async |tx| {
+        clear_queued_context_locked(tx, session_id).await
+    })
+    .await
+}
+
+pub(crate) async fn clear_queued_context_locked(
+    tx: &gobby_core::postgres_pool::Transaction<'_>,
+    session_id: Uuid,
+) -> Result<(), SessionVariableError> {
     let keys = [GROK_CONTEXT[0], GROK_CONTEXT[1], GROK_DELIVERY];
-    pool.transaction(None, async |tx| -> Result<_, SessionVariableError> {
-        mutate_in(tx, session_id, &keys, false, |variables| {
-            let mut changed = false;
-            for name in GROK_CONTEXT {
-                if has_component(variables.get(name)) {
-                    variables.insert(name.to_owned(), json!([]));
-                    changed = true;
-                }
-            }
-            let delivery = variables.get(GROK_DELIVERY);
-            if text(delivery, "envelope_id").is_some_and(|envelope| !envelope.is_empty())
-                && has_component(delivery.and_then(|delivery| delivery.get("components")))
-            {
-                variables.insert(GROK_DELIVERY.to_owned(), Value::Null);
+    mutate_in(tx, session_id, &keys, false, |variables| {
+        let mut changed = false;
+        for name in GROK_CONTEXT {
+            if has_component(variables.get(name)) {
+                variables.insert(name.to_owned(), json!([]));
                 changed = true;
             }
-            ((), changed)
-        })
-        .await
+        }
+        let delivery = variables.get(GROK_DELIVERY);
+        if text(delivery, "envelope_id").is_some_and(|envelope| !envelope.is_empty())
+            && has_component(delivery.and_then(|delivery| delivery.get("components")))
+        {
+            variables.insert(GROK_DELIVERY.to_owned(), Value::Null);
+            changed = true;
+        }
+        ((), changed)
     })
     .await
 }

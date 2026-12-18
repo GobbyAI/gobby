@@ -2,7 +2,9 @@
 
 use std::{path::Path, process::Command};
 
-use gobby_plans::completion::{has_landed_recorded_task_commit, has_landed_task_commit};
+use gobby_plans::completion::{
+    has_landed_marked_task_commit, has_landed_recorded_task_commit, has_landed_task_commit,
+};
 
 #[test]
 fn one_commit_must_reach_both_heads() {
@@ -131,6 +133,155 @@ fn recorded_commit_prefix_must_resolve_identically_in_both_checkouts() {
         assert!(!prove_recorded(&shared, &validated, &[prefix]));
         assert!(prove_recorded(&shared, &validated, &[&head]));
     }
+}
+
+#[test]
+fn marked_shared_commit_must_reach_both_heads() {
+    for object_format in ["--object-format=sha1", "--object-format=sha256"] {
+        let temp = tempfile::tempdir().expect("temporary checkout parent");
+        let root = temp
+            .path()
+            .canonicalize()
+            .expect("canonical temporary path");
+        let shared = root.join("shared");
+        let validated = root.join("validated");
+        init(&shared, object_format);
+        // A file named like the revision must not make the history read ambiguous.
+        std::fs::write(shared.join("HEAD"), "").expect("file named HEAD");
+        let marked = commit(&shared, "[any name-#7] feat: caf\u{e9}");
+        git(
+            &shared,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                validated.to_str().expect("fixture path"),
+                &marked,
+            ],
+        );
+        commit(&shared, "[sample-#8] feat: shared side");
+        commit(&validated, "[sample-#9] feat: validated side");
+
+        assert!(
+            prove_marked(&shared, &validated, &[], Some(7)),
+            "marked commit in {object_format}"
+        );
+        assert!(!prove_marked(&shared, &validated, &[], None));
+        assert!(!prove_marked(&shared, &validated, &[], Some(8)));
+        assert!(!prove_marked(&shared, &validated, &[], Some(9)));
+        assert!(prove_marked(&shared, &validated, &[&marked[..12]], None));
+        assert!(prove_marked(&shared, &validated, &[&marked], Some(8)));
+    }
+}
+
+#[test]
+fn only_a_leading_subject_marker_names_the_task() {
+    let temp = tempfile::tempdir().expect("temporary checkout parent");
+    let shared = temp
+        .path()
+        .canonicalize()
+        .expect("canonical temporary path")
+        .join("shared");
+    init(&shared, "--object-format=sha1");
+    for message in [
+        "Body only\n\n[sample-#7] feat: body",
+        "Revert [sample-#7] feat: middle",
+        "[-#7] feat: no prefix",
+        "[sample-#7]feat: no separator",
+        "[sample-#7]",
+        "[sample]-#7] feat: early bracket",
+        "[sample-#17] feat: longer number",
+        "[sample-#70] feat: other number",
+    ] {
+        commit(&shared, message);
+    }
+    assert!(!prove_marked(&shared, &shared, &[], Some(7)));
+
+    commit(&shared, "[sample-#7] feat: marked");
+    assert!(
+        prove_marked(&shared, &shared, &[], Some(7)),
+        "leading marker after false markers"
+    );
+}
+
+#[test]
+fn undecodable_history_proves_nothing_for_a_recorded_commit() {
+    let temp = tempfile::tempdir().expect("temporary checkout parent");
+    let root = temp
+        .path()
+        .canonicalize()
+        .expect("canonical temporary path");
+    let shared = root.join("shared");
+    init(&shared, "--object-format=sha1");
+    let recorded = commit(&shared, "Recorded");
+    // `git commit` would re-encode the byte, so the object is written raw.
+    raw_commit(&root, &shared, &recorded, b"[sample-#7] feat: \xff\n");
+
+    assert!(
+        prove_marked(&shared, &shared, &[&recorded], Some(8)),
+        "history without the undecodable subject"
+    );
+    assert!(
+        !prove_marked(&shared, &shared, &[&recorded], Some(7)),
+        "undecodable marked subject"
+    );
+}
+
+#[test]
+fn oversized_history_proves_nothing_for_a_recorded_commit() {
+    let temp = tempfile::tempdir().expect("temporary checkout parent");
+    let root = temp
+        .path()
+        .canonicalize()
+        .expect("canonical temporary path");
+    let shared = root.join("shared");
+    init(&shared, "--object-format=sha1");
+    let recorded = commit(&shared, "Recorded");
+    // One marked subject longer than the 16 MiB history read cap.
+    let mut message = b"[sample-#7] feat: ".to_vec();
+    message.resize(16 * 1024 * 1024 + 1, b'x');
+    message.push(b'\n');
+    raw_commit(&root, &shared, &recorded, &message);
+
+    assert!(
+        prove_marked(&shared, &shared, &[&recorded], Some(8)),
+        "history without the oversized subject"
+    );
+    assert!(
+        !prove_marked(&shared, &shared, &[&recorded], Some(7)),
+        "oversized marked subject"
+    );
+}
+
+/// Write a commit object with these exact message bytes on top of `parent` and move HEAD to it.
+fn raw_commit(root: &Path, checkout: &Path, parent: &str, message: &[u8]) {
+    let tree = git(checkout, &["rev-parse", "HEAD^{tree}"]);
+    let mut object = format!(
+        "tree {tree}\nparent {parent}\n\
+         author Fixture <fixture@example.invalid> 1700000000 +0000\n\
+         committer Fixture <fixture@example.invalid> 1700000000 +0000\n\n"
+    )
+    .into_bytes();
+    object.extend_from_slice(message);
+    let object_path = root.join("object");
+    std::fs::write(&object_path, object).expect("commit object bytes");
+    let oid = git(
+        checkout,
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            object_path.to_str().expect("fixture path"),
+        ],
+    );
+    git(checkout, &["update-ref", "HEAD", &oid]);
+}
+
+fn prove_marked(shared: &Path, validated: &Path, commits: &[&str], task_seq: Option<i64>) -> bool {
+    runtime().block_on(has_landed_marked_task_commit(
+        shared, validated, commits, task_seq,
+    ))
 }
 
 fn prove(shared: &Path, validated: &Path, commits: &[&str]) -> bool {

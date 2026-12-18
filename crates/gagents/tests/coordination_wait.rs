@@ -667,6 +667,9 @@ mod delivery_worker {
     use std::sync::Arc;
 
     use gobby_agents::coordination_wait::worker::{CoordinationDelivery, run};
+    use gobby_agents::messaging::{Mailbox, Message, WakeDispatcher, WakeOutcome};
+    use gobby_core::domain_error::DomainError;
+    use gobby_core::route_family::BoxFut;
     use tokio::sync::{Notify, mpsc};
     use tokio::time::{Instant, timeout};
     use tokio_postgres::{Client, NoTls};
@@ -889,6 +892,226 @@ mod delivery_worker {
                 Ok(())
             })
             .await
+        })
+    }
+
+    struct RecordingDispatcher {
+        woken: mpsc::Sender<Message>,
+        fail: bool,
+    }
+
+    impl WakeDispatcher for RecordingDispatcher {
+        fn dispatch<'a>(
+            &'a self,
+            messages: &'a [Message],
+        ) -> BoxFut<'a, Result<Vec<WakeOutcome>, DomainError>> {
+            Box::pin(async move {
+                for message in messages {
+                    let _ = self.woken.try_send(message.clone());
+                }
+                if self.fail {
+                    return Err(DomainError::internal(std::io::Error::other(
+                        "live wake fixture failure",
+                    )));
+                }
+                Ok(messages
+                    .iter()
+                    .map(|message| WakeOutcome {
+                        message_id: message.id,
+                        session_id: message.to_session,
+                        delivered: true,
+                        details: Value::Null,
+                    })
+                    .collect())
+            })
+        }
+    }
+
+    fn mailbox_pool(url: &str, acquire_timeout: Duration) -> Result<Arc<Pool>> {
+        Ok(Arc::new(Pool::build(
+            url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-coordination-mailbox-test".into(),
+                acquire_timeout,
+            },
+        )?))
+    }
+
+    fn recording_mailbox(pool: Arc<Pool>, fail: bool) -> (Mailbox, mpsc::Receiver<Message>) {
+        let (woken, receiver) = mpsc::channel(8);
+        (
+            Mailbox::new(pool, Arc::new(RecordingDispatcher { woken, fail })),
+            receiver,
+        )
+    }
+
+    async fn exercise_mailbox(
+        pool: &Pool,
+        mailbox: &Mailbox,
+        attempts: mpsc::Sender<String>,
+        test: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let wake = move |delivery: CoordinationDelivery| {
+            let _ = attempts.try_send(delivery.wait.id.clone());
+            delivery.deliver(mailbox, MACHINE)
+        };
+        exercise_worker(pool, wake, test).await
+    }
+
+    async fn notices(pool: &Pool, wait_id: &str) -> Result<i64> {
+        Ok(pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT count(*) FROM inter_session_messages
+                 WHERE to_session = $1 AND message_type = 'completion_notification'
+                   AND metadata_json->>'wait_id' = $2",
+                &[&WAITER, &wait_id],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
+    async fn terminal_delivery(
+        waits: &CoordinationWaits<'_>,
+        key: &str,
+    ) -> Result<CoordinationDelivery> {
+        let registered = waits.register(request(WaitCondition::Key(key))).await?;
+        Ok(CoordinationDelivery {
+            waiter: WAITER,
+            owner: OWNER,
+            wait: waits.cancel(&registered.id, WAITER).await?,
+        })
+    }
+
+    fn notice_wait_id(notice: &Message) -> Option<&str> {
+        notice.metadata.as_ref()?.get("wait_id")?.as_str()
+    }
+
+    #[test]
+    fn mailbox_delivery_wakes_the_waiter_then_acknowledges() -> Result<()> {
+        with_run_database(async |pool, url| {
+            let waits = CoordinationWaits(pool);
+            let wait_id = completed(&waits, "mailbox-delivery").await?;
+            let (mailbox, mut woken) =
+                recording_mailbox(mailbox_pool(url, Duration::from_secs(5))?, false);
+            let (attempts, mut attempted) = mpsc::channel(8);
+            exercise_mailbox(pool, &mailbox, attempts, async {
+                let first =
+                    receive(&mut attempted, "worker did not attempt mailbox delivery").await?;
+                assert_eq!(first, wait_id);
+                let notice =
+                    receive(&mut woken, "mailbox delivery did not wake the waiter").await?;
+                assert_eq!(
+                    (notice.to_session, notice.message_type.as_str()),
+                    (WAITER, "completion_notification")
+                );
+                assert_eq!(notice_wait_id(&notice), Some(wait_id.as_str()));
+                let barrier = completed(&waits, "after-mailbox-delivery").await?;
+                let next =
+                    receive(&mut attempted, "worker did not continue after delivery").await?;
+                assert_eq!(next, barrier);
+                assert!(!waits.pending_ids(MACHINE).await?.contains(&wait_id));
+                assert_eq!(notices(pool, &wait_id).await?, 1);
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    #[test]
+    fn live_wake_failure_after_the_notice_commits_still_acknowledges() -> Result<()> {
+        with_run_database(async |pool, url| {
+            let waits = CoordinationWaits(pool);
+            let wait_id = completed(&waits, "failed-live-wake").await?;
+            let (mailbox, mut woken) =
+                recording_mailbox(mailbox_pool(url, Duration::from_secs(5))?, true);
+            let (attempts, mut attempted) = mpsc::channel(8);
+            exercise_mailbox(pool, &mailbox, attempts, async {
+                let first =
+                    receive(&mut attempted, "worker did not attempt mailbox delivery").await?;
+                assert_eq!(first, wait_id);
+                let notice = receive(
+                    &mut woken,
+                    "committed notice was not offered to the live wake",
+                )
+                .await?;
+                assert_eq!(notice_wait_id(&notice), Some(wait_id.as_str()));
+                let barrier = completed(&waits, "after-failed-live-wake").await?;
+                let next =
+                    receive(&mut attempted, "worker did not continue after delivery").await?;
+                assert_eq!(next, barrier);
+                assert!(!waits.pending_ids(MACHINE).await?.contains(&wait_id));
+                assert_eq!(notices(pool, &wait_id).await?, 1);
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    #[test]
+    fn already_read_notice_acknowledges_without_another_wake() -> Result<()> {
+        with_run_database(async |pool, url| {
+            let waits = CoordinationWaits(pool);
+            let wait_id = completed(&waits, "already-read").await?;
+            let (mailbox, mut woken) =
+                recording_mailbox(mailbox_pool(url, Duration::from_secs(5))?, false);
+            let read = mailbox
+                .write_coordination_completion(&wait_id, WAITER, MACHINE)
+                .await?
+                .context("fixture notice was not written")?;
+            pool.get()
+                .await?
+                .execute(
+                    "UPDATE inter_session_messages SET delivered_at = clock_timestamp() WHERE id = $1",
+                    &[&read],
+                )
+                .await?;
+            let (attempts, mut attempted) = mpsc::channel(8);
+            exercise_mailbox(pool, &mailbox, attempts, async {
+                let first =
+                    receive(&mut attempted, "worker did not attempt mailbox delivery").await?;
+                assert_eq!(first, wait_id);
+                let barrier = completed(&waits, "after-already-read").await?;
+                let next =
+                    receive(&mut attempted, "worker did not continue after delivery").await?;
+                assert_eq!(next, barrier);
+                assert!(!waits.pending_ids(MACHINE).await?.contains(&wait_id));
+                assert_eq!(notices(pool, &wait_id).await?, 1);
+                let notice = receive(&mut woken, "the next unread notice was not woken").await?;
+                assert_eq!(notice_wait_id(&notice), Some(barrier.as_str()));
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    #[test]
+    fn refused_binding_or_mailbox_error_leaves_the_wait_pending() -> Result<()> {
+        with_run_database(async |pool, url| {
+            let waits = CoordinationWaits(pool);
+            let refused = terminal_delivery(&waits, "refused-binding").await?;
+            let failed = terminal_delivery(&waits, "mailbox-error").await?;
+            let (refused_id, failed_id) = (refused.wait.id.clone(), failed.wait.id.clone());
+            let (mailbox, mut woken) =
+                recording_mailbox(mailbox_pool(url, Duration::from_secs(5))?, false);
+            assert!(!refused.deliver(&mailbox, FOREIGN).await);
+
+            let exhausted = mailbox_pool(url, Duration::from_millis(200))?;
+            let held = (exhausted.get().await?, exhausted.get().await?);
+            let (unavailable, _) = recording_mailbox(Arc::clone(&exhausted), false);
+            assert!(!failed.deliver(&unavailable, MACHINE).await);
+            drop(held);
+            let (refused, failed) = (refused_id, failed_id);
+
+            let pending = waits.pending_ids(MACHINE).await?;
+            for id in [&refused, &failed] {
+                assert!(pending.contains(id));
+                assert_eq!(notices(pool, id).await?, 0);
+            }
+            assert!(woken.try_recv().is_err());
+            Ok(())
         })
     }
 }

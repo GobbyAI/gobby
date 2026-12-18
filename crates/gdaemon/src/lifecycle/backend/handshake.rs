@@ -376,7 +376,7 @@ impl BackendSupervisor {
                     return Ok(StartNext::Exit(exit));
                 }
                 if status.code() == Some(78) {
-                    return Ok(StartNext::Exit(self.refuse_on_exit_78(backend)));
+                    return Ok(StartNext::Exit(self.refuse_on_exit_78()));
                 }
                 self.state.send_replace(BackendStatus::Stopped);
                 return Ok(StartNext::Crash);

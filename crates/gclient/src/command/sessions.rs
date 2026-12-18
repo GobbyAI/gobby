@@ -13,21 +13,36 @@ use super::operator::{
 };
 use super::CommandError;
 
+mod dirty_paths;
+mod restore;
+
 const LIST_PATH: &[&str] = &["api", "sessions"];
 const SHOW_PATH: &[&str] = &["api", "mcp", "gobby-sessions", "tools", "get_session"];
 const ATTENTION_PATH: &[&str] = &["api", "attention", "roster"];
 const STATUSES: &[&str] = &["active", "completed", "awaiting_handoff", "expired"];
 const SOURCES: &[&str] = &["claude", "grok", "codex", "droid", "agy"];
 const PAGE_LIMIT: usize = 1000;
+/// Python's stats verb counts at most this many of the newest sessions.
+const STATS_LIMIT: usize = 10_000;
 
 const GROUP_USAGE: &str = "Usage: gobby sessions [OPTIONS] COMMAND [ARGS]...";
 const LIST_USAGE: &str = "Usage: gobby sessions list [OPTIONS]";
 const SHOW_USAGE: &str = "Usage: gobby sessions show [OPTIONS] SESSION_ID";
-const GROUP_HELP: &str = "\n\n  Manage sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  list  List sessions with optional filtering.\n  show  Show details for a session.\n";
+const STATS_USAGE: &str = "Usage: gobby sessions stats [OPTIONS]";
+const GROUP_HELP: &str = "\n\n  Manage sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  approve-dirty-paths  Let SESSION_REF write exactly PATHS, dirty with no...\n  list                 List sessions with optional filtering.\n  restore              Restore session transcript(s) from gzip archives...\n  show                 Show details for a session.\n  stats                Show session statistics.\n";
 const LIST_HELP: &str = "\n\n  List sessions with optional filtering.\n\nOptions:\n  -p, --project TEXT              Filter by project (name or UUID)\n  -s, --status [active|completed|awaiting_handoff|expired]\n                                  Filter by status\n  --source [claude|grok|codex|droid|agy]\n                                  Filter by source\n  --machine-id TEXT               Filter by client machine id\n  -n, --limit INTEGER RANGE       Max sessions to show  [x>=1]\n  --json                          Output as JSON\n  --help                          Show this message and exit.\n";
 const SHOW_HELP: &str = "\n\n  Show details for a session.\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n";
+const STATS_HELP: &str = "\n\n  Show session statistics.\n\nOptions:\n  -p, --project TEXT  Filter by project (name or UUID)\n  --help              Show this message and exit.\n";
 
 pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
+    match arguments
+        .split_first()
+        .map(|(verb, rest)| (verb.as_str(), rest))
+    {
+        Some(("approve-dirty-paths", rest)) => return dirty_paths::run(rest, cwd, client).await,
+        Some(("restore", rest)) => return restore::run(rest, cwd, client).await,
+        _ => {}
+    }
     let command = match parse(arguments) {
         Ok(command) => command,
         Err(output) => return output,
@@ -35,6 +50,7 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
     let output = match command {
         Command::List(options) => list(options, cwd, client).await,
         Command::Show { reference, json } => show(reference, json, cwd, client).await,
+        Command::Stats { project } => stats(project, cwd, client).await,
     };
     output.unwrap_or_else(OperatorOutput::from_error)
 }
@@ -42,6 +58,7 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
 enum Command<'a> {
     List(ListOptions<'a>),
     Show { reference: &'a str, json: bool },
+    Stats { project: Option<&'a str> },
 }
 
 struct ListOptions<'a> {
@@ -60,6 +77,7 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
     let (syntax, command, help) = match verb.as_str() {
         "list" => (LIST_USAGE, "sessions list", LIST_HELP),
         "show" => (SHOW_USAGE, "sessions show", SHOW_HELP),
+        "stats" => (STATS_USAGE, "sessions stats", STATS_HELP),
         "--help" => return Err(stdout(format!("{GROUP_USAGE}{GROUP_HELP}"))),
         other => {
             let message = if other.starts_with('-') {
@@ -94,17 +112,21 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
         let (flag, attached) = option_parts(raw);
         match (flag, attached) {
             ("--help", None) => return Err(stdout(format!("{syntax}{help}"))),
-            ("--json", None) => {
+            // Stats has no --json option, so it falls through to the refusal below.
+            ("--json", None) if verb != "stats" => {
                 options.json = true;
                 continue;
             }
-            ("--json" | "--help", Some(_)) => {
+            ("--help", Some(_)) => {
+                return Err(invalid(&format!("Option '{flag}' does not take a value.")));
+            }
+            ("--json", Some(_)) if verb != "stats" => {
                 return Err(invalid(&format!("Option '{flag}' does not take a value.")));
             }
             _ => {}
         }
-        if verb != "list"
-            || !matches!(
+        let accepted = match verb.as_str() {
+            "list" => matches!(
                 flag,
                 "-p" | "--project"
                     | "-s"
@@ -113,13 +135,16 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
                     | "--machine-id"
                     | "-n"
                     | "--limit"
-            )
-        {
+            ),
+            "stats" => matches!(flag, "-p" | "--project"),
+            _ => false,
+        };
+        if !accepted {
             return Err(invalid(&format!("No such option '{flag}'.")));
         }
         let value = attached
             .or_else(|| remaining.next())
-            .ok_or_else(|| invalid(&format!("Option '{flag}' requires an argument.")))?;
+            .ok_or_else(|| missing_value(flag))?;
         match flag {
             "-p" | "--project" => options.project = Some(value),
             "-s" | "--status" => {
@@ -153,12 +178,15 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
     }
     match (verb.as_str(), positionals.as_slice()) {
         ("list", []) => Ok(Command::List(options)),
+        ("stats", []) => Ok(Command::Stats {
+            project: options.project,
+        }),
         ("show", [reference]) => Ok(Command::Show {
             reference,
             json: options.json,
         }),
         ("show", []) => Err(invalid("Missing argument 'SESSION_ID'.")),
-        ("show", [_, extra @ ..]) | ("list", extra) => {
+        ("show", [_, extra @ ..]) | ("list" | "stats", extra) => {
             let label = if extra.len() == 1 {
                 "argument"
             } else {
@@ -215,13 +243,33 @@ async fn list(
     filters.extend(options.status.map(|status| ("status", status)));
     filters.extend(options.source.map(|source| ("source", source)));
     filters.extend(options.machine.map(|machine| ("machine_id", machine)));
+    let rows = list_rows(&filters, options.limit, client).await?;
+    if options.json {
+        let rows: Result<Vec<_>, _> = rows
+            .into_iter()
+            .map(|row| cli_row(row, "stored_parent_session_id"))
+            .collect();
+        return OperatorOutput::json(&Value::Array(rows?));
+    }
+    if rows.is_empty() {
+        return Ok(stdout("No sessions found.\n".to_owned()));
+    }
+    render_list(&rows, client).await.map(stdout)
+}
+
+/// Reads up to `limit` of the newest sessions that match `filters`, one page at a time.
+async fn list_rows(
+    filters: &[(&str, &str)],
+    limit: usize,
+    client: &OperatorClient,
+) -> Result<Vec<Value>, CommandError> {
     let mut rows = Vec::new();
     let mut cursor: Option<(String, String)> = None;
-    while rows.len() < options.limit {
-        let count = (options.limit - rows.len()).min(PAGE_LIMIT);
-        let limit = count.to_string();
-        let mut query = filters.clone();
-        query.push(("limit", &limit));
+    while rows.len() < limit {
+        let count = (limit - rows.len()).min(PAGE_LIMIT);
+        let page_limit = count.to_string();
+        let mut query = filters.to_vec();
+        query.push(("limit", &page_limit));
         if let Some((updated_at, id)) = &cursor {
             query.extend([
                 ("cursor_updated_at", updated_at.as_str()),
@@ -237,7 +285,7 @@ async fn list(
         };
         let empty = page.is_empty();
         rows.extend(page.into_iter().take(count));
-        if empty || rows.len() == options.limit || response["next_cursor"].is_null() {
+        if empty || rows.len() == limit || response["next_cursor"].is_null() {
             break;
         }
         let next = &response["next_cursor"];
@@ -255,17 +303,45 @@ async fn list(
         }
         cursor = Some((updated_at.to_owned(), id.to_owned()));
     }
-    if options.json {
-        let rows: Result<Vec<_>, _> = rows
-            .into_iter()
-            .map(|row| cli_row(row, "stored_parent_session_id"))
-            .collect();
-        return OperatorOutput::json(&Value::Array(rows?));
-    }
+    Ok(rows)
+}
+
+async fn stats(
+    project: Option<&str>,
+    cwd: &Path,
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
+    // Python skips the lookup for an empty reference and counts every project.
+    let project = match project.filter(|reference| !reference.is_empty()) {
+        Some(reference) => match resolve_list_project(reference, cwd, client).await? {
+            Some(id) => Some(id),
+            None => return Ok(project_not_found(reference)),
+        },
+        None => None,
+    };
+    let filters: Vec<_> = project
+        .as_deref()
+        .map(|project| ("project_id", project))
+        .into_iter()
+        .collect();
+    let rows = list_rows(&filters, STATS_LIMIT, client).await?;
     if rows.is_empty() {
         return Ok(stdout("No sessions found.\n".to_owned()));
     }
-    render_list(&rows, client).await.map(stdout)
+    let mut by_status = BTreeMap::<&str, usize>::new();
+    let mut by_source = BTreeMap::<&str, usize>::new();
+    for row in &rows {
+        *by_status.entry(field(row, "status")?).or_default() += 1;
+        *by_source.entry(field(row, "source")?).or_default() += 1;
+    }
+    let mut output = format!("Session Statistics:\n  Total Sessions: {}\n", rows.len());
+    for (title, counts) in [("By Status", by_status), ("By Source", by_source)] {
+        let _ = write!(output, "\n  {title}:\n");
+        for (name, count) in counts {
+            let _ = writeln!(output, "    {}: {count}", escape_terminal_text(name));
+        }
+    }
+    Ok(stdout(output))
 }
 
 async fn resolve_list_project(
@@ -531,9 +607,23 @@ fn tokens(row: &Value, name: &str) -> i64 {
 }
 
 fn usage(syntax: &str, command: &str, problem: &str) -> OperatorOutput {
+    // The problem quotes caller arguments, so it is escaped before it reaches the terminal.
+    let problem = escape_terminal_text(problem);
     OperatorOutput {
         exit: 2,
         stderr: format!("{syntax}\nTry 'gobby {command} --help' for help.\n\nError: {problem}\n"),
+        ..OperatorOutput::default()
+    }
+}
+
+/// Click reports an option missing its value with the error line alone, without usage.
+fn missing_value(flag: &str) -> OperatorOutput {
+    OperatorOutput {
+        exit: 2,
+        stderr: format!(
+            "Error: Option '{}' requires an argument.\n",
+            escape_terminal_text(flag)
+        ),
         ..OperatorOutput::default()
     }
 }
@@ -548,7 +638,7 @@ fn stdout(stdout: String) -> OperatorOutput {
 fn project_not_found(reference: &str) -> OperatorOutput {
     OperatorOutput {
         exit: 1,
-        stderr: format!("Project not found: {reference}\n"),
+        stderr: format!("Project not found: {}\n", escape_terminal_text(reference)),
         ..OperatorOutput::default()
     }
 }

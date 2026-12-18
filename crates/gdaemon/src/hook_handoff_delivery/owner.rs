@@ -1,0 +1,414 @@
+use std::{future::Future, panic::AssertUnwindSafe, pin::Pin, sync::Arc};
+
+use chrono::{DateTime, Utc};
+use futures_util::FutureExt;
+use gobby_core::{domain_error::DomainError, postgres_pool::Pool};
+use gobby_sessions::{
+    compact_continuation::SameTerminal,
+    handoff_dispatch::{
+        ClaimSite, CompactExpiry, CompactRecovery, DeliveryClaim, RecoveredCompact,
+        claim_staged_compact, compact_recovery_candidates, expire_codex_readiness,
+        expire_unconfirmed_compact, fail_staged_compact, inspect_reclaimed_compact,
+        prepare_compact_continuation, receipt_staged_compact, release_codex_compact_wait,
+        settle_confirmed_compact,
+    },
+    tail_cursor::TailCursor,
+};
+use tokio::{sync::watch, time::sleep};
+use uuid::Uuid;
+
+use super::{
+    Owner,
+    boundary::{BoundaryBinding, BoundaryRegistry},
+    command::{CompactComposer, Submission, command_for_source, submit_compact_command},
+    watch::{
+        Readiness, Reclaim, WATCH_WINDOW, observe_compact_transcript, reclaim_dispatch,
+        wait_for_codex_readiness,
+    },
+};
+use crate::hook_handlers::compact_continuation::{Owner as ContinuationOwner, Target};
+
+/// Inputs from the verified terminal route. The composer owns its action hold.
+/// The observation future supplies only verified provider boundary evidence.
+pub struct StagedDelivery<C, B, N> {
+    pub binding: BoundaryBinding,
+    pub attempt_id: String,
+    pub site: ClaimSite,
+    pub composer: C,
+    pub observe_boundary: B,
+    pub codex_readiness: Option<CodexReadiness>,
+    pub continuation_owner: Arc<ContinuationOwner>,
+    pub continuation_target: N,
+}
+
+pub struct ContinuationTarget {
+    pub target: Target,
+    pub proof: Option<Arc<dyn SameTerminal>>,
+}
+
+pub type CodexReadiness =
+    Box<dyn FnMut() -> Pin<Box<dyn Future<Output = Readiness> + Send>> + Send>;
+
+impl Owner {
+    /// Called once by the elected owner on startup. The terminal resolver only
+    /// supplies verified host inputs. The worker reclaims and inspects the row.
+    pub async fn resume<C, B, N, Composer, Continued, Resolved>(
+        &self,
+        pool: &Arc<Pool>,
+        machine_id: Uuid,
+        mut resolve: impl FnMut(Uuid, String) -> Resolved,
+    ) -> Result<(), DomainError>
+    where
+        C: Future<Output = Option<Composer>> + Send + 'static,
+        Composer: CompactComposer + 'static,
+        B: Future<Output = bool> + Send + 'static,
+        N: FnOnce(Uuid) -> Continued + Send + 'static,
+        Continued: Future<Output = Option<ContinuationTarget>> + Send,
+        Resolved: Future<Output = StagedDelivery<C, B, N>>,
+    {
+        for candidate in compact_recovery_candidates(pool, machine_id, self.dispatch_owner).await? {
+            match candidate {
+                CompactRecovery::Dispatch {
+                    session_id,
+                    attempt_id,
+                } => {
+                    let mut delivery = resolve(session_id, attempt_id.clone()).await;
+                    if delivery.binding.session_id == session_id
+                        && delivery.attempt_id == attempt_id
+                    {
+                        delivery.site = ClaimSite::Stop;
+                        self.schedule(pool.clone(), delivery).await;
+                    }
+                }
+                CompactRecovery::Expiry {
+                    session_id,
+                    attempt_id,
+                } => {
+                    self.schedule_expiry(pool.clone(), session_id, attempt_id)
+                        .await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Admit before spawning so ordered shutdown can drain even a cancelled caller.
+    pub async fn schedule<C, B, N, Composer, Continued>(
+        &self,
+        pool: Arc<Pool>,
+        delivery: StagedDelivery<C, B, N>,
+    ) -> bool
+    where
+        C: Future<Output = Option<Composer>> + Send + 'static,
+        Composer: CompactComposer + 'static,
+        B: Future<Output = bool> + Send + 'static,
+        N: FnOnce(Uuid) -> Continued + Send + 'static,
+        Continued: Future<Output = Option<ContinuationTarget>> + Send,
+    {
+        let boundary = self.boundary.clone();
+        let dispatch_owner = self.dispatch_owner;
+        self.enqueue(move |shutdown| async move {
+            deliver(pool, boundary, dispatch_owner, delivery, shutdown).await
+        })
+        .await
+    }
+
+    /// The watch and staged delivery use the same waiter registry. A staged
+    /// dispatch decides how to settle its own provider boundary.
+    pub async fn schedule_codex_watch(
+        &self,
+        pool: Arc<Pool>,
+        continuation: Arc<ContinuationOwner>,
+        target: Target,
+        awaiting_since: DateTime<Utc>,
+        cursor: TailCursor,
+    ) -> bool {
+        if !target.compact || target.source.as_str() != "codex" {
+            return false;
+        }
+        let boundary = self.boundary.clone();
+        self.enqueue(move |mut shutdown| async move {
+            let compacted = tokio::select! {
+                _ = shutdown.wait_for(|stopped| *stopped) => return Ok(()),
+                observed = observe_compact_transcript(cursor, "codex") => observed,
+            };
+            if !boundary.has_submitted(target.session_id).await
+                && let Some(attempt_id) = release_codex_compact_wait(&pool, target.session_id, awaiting_since, compacted).await?
+                && let Err(error) = continuation.schedule_for_attempt(&target, None, Utc::now(), &attempt_id).await
+            {
+                tracing::warn!(%error, session_id = %target.session_id, "manual compact continuation could not be scheduled");
+            }
+            Ok(())
+        }).await
+    }
+
+    pub async fn schedule_expiry(
+        &self,
+        pool: Arc<Pool>,
+        session_id: Uuid,
+        attempt_id: String,
+    ) -> bool {
+        self.enqueue(move |mut shutdown| async move {
+            expire_retry_gate(&pool, session_id, &attempt_id, &mut shutdown).await
+        })
+        .await
+    }
+
+    async fn enqueue<F>(&self, run: impl FnOnce(watch::Receiver<bool>) -> F) -> bool
+    where
+        F: Future<Output = Result<(), DomainError>> + Send + 'static,
+    {
+        let mut jobs = self.jobs.lock().await;
+        if *self.shutdown.borrow() {
+            return false;
+        }
+        while let Some(result) = jobs.try_join_next() {
+            if let Err(error) = result {
+                tracing::error!(%error, "compact handoff worker failed");
+            }
+        }
+        let job = run(self.shutdown.subscribe());
+        jobs.spawn(async move {
+            if let Err(error) = job.await {
+                tracing::warn!(%error, "compact handoff did not settle");
+            }
+        });
+        true
+    }
+
+    pub async fn notify_compact(
+        &self,
+        pool: &Pool,
+        binding: &BoundaryBinding,
+    ) -> Result<bool, DomainError> {
+        self.boundary
+            .notify(binding, |claim, continuation| async move {
+                receipt_staged_compact(pool, &claim, continuation).await
+            })
+            .await
+    }
+
+    /// Close admission, end observation waits, and let uncertain writes settle.
+    pub async fn stop(&self) {
+        let mut jobs = self.jobs.lock().await;
+        self.shutdown.send_replace(true);
+        while let Some(result) = jobs.join_next().await {
+            if let Err(error) = result {
+                tracing::error!(%error, "compact handoff worker failed during shutdown");
+            }
+        }
+    }
+}
+
+async fn deliver<C, B, N, Composer, Continued>(
+    pool: Arc<Pool>,
+    boundary: Arc<BoundaryRegistry>,
+    dispatch_owner: Uuid,
+    delivery: StagedDelivery<C, B, N>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), DomainError>
+where
+    C: Future<Output = Option<Composer>> + Send,
+    Composer: CompactComposer,
+    B: Future<Output = bool> + Send,
+    N: FnOnce(Uuid) -> Continued + Send,
+    Continued: Future<Output = Option<ContinuationTarget>> + Send,
+{
+    let StagedDelivery {
+        binding,
+        attempt_id,
+        site,
+        composer,
+        observe_boundary,
+        codex_readiness,
+        continuation_owner,
+        continuation_target,
+    } = delivery;
+    let is_codex = binding.source == "codex";
+    let Some(command) = command_for_source(&binding.source) else {
+        return Ok(());
+    };
+    let Some(claim) =
+        claim_staged_compact(&pool, binding.session_id, &attempt_id, dispatch_owner, site).await?
+    else {
+        return Ok(());
+    };
+    let claim = Arc::new(claim);
+    let recovered = match claim.reclaimed_dispatch_started_at {
+        Some(started) => inspect_reclaimed_compact(&pool, &claim, started).await?,
+        None => RecoveredCompact::Undispatched,
+    };
+    let continuation = match recovered {
+        RecoveredCompact::Superseded => return Ok(()),
+        RecoveredCompact::Receipt(session_id) => Some(session_id),
+        RecoveredCompact::Boundary => receipt_staged_compact(&pool, &claim, binding.session_id)
+            .await?
+            .then_some(binding.session_id),
+        RecoveredCompact::Undispatched | RecoveredCompact::PossiblySubmitted => {
+            let confirm_only = matches!(recovered, RecoveredCompact::PossiblySubmitted);
+            if claim.reclaimed_dispatch_started_at.is_some_and(|started| {
+                reclaim_dispatch(started, Utc::now(), false, confirm_only) == Reclaim::Expired
+            }) {
+                settle_failure(&pool, &claim, true, &mut shutdown).await?;
+                return Ok(());
+            }
+            let Some(mut receipt) = boundary.register(binding, claim.clone()).await else {
+                fail_staged_compact(
+                    &pool,
+                    &claim,
+                    "dispatch_failed",
+                    "compact boundary waiter could not be registered",
+                )
+                .await?;
+                return Ok(());
+            };
+            let submission = if confirm_only {
+                boundary.arm(&claim).await;
+                Submission::Unconfirmed
+            } else {
+                submit(&pool, &boundary, &claim, command, composer, &mut shutdown).await
+            };
+            let mut continuation = None;
+            let observation = async {
+                if !AssertUnwindSafe(observe_boundary)
+                    .catch_unwind()
+                    .await
+                    .unwrap_or(false)
+                {
+                    std::future::pending::<()>().await;
+                }
+            };
+            if submission != Submission::Refused {
+                tokio::select! {
+                    result = &mut receipt => continuation = result.ok(),
+                    () = observation => {
+                        if let Err(error) = boundary.confirm_observed(&claim, |claim, continuation| {
+                            let pool = &pool;
+                            async move { receipt_staged_compact(pool, &claim, continuation).await }
+                        }).await {
+                            tracing::warn!(%error, "observed compact receipt could not be committed");
+                        }
+                    },
+                    () = async { drop(shutdown.wait_for(|stopped| *stopped).await) } => {},
+                    () = sleep(WATCH_WINDOW) => {},
+                }
+            }
+            boundary.unregister(&claim).await;
+            let continuation = continuation.or_else(|| receipt.try_recv().ok());
+            if continuation.is_none() {
+                settle_failure(
+                    &pool,
+                    &claim,
+                    submission != Submission::Refused,
+                    &mut shutdown,
+                )
+                .await?;
+            }
+            continuation
+        }
+    };
+    if let Some(session_id) = continuation {
+        settle_confirmed_compact(&pool, &claim).await?;
+        if is_codex && let Some(observe_ready) = codex_readiness {
+            let outcome = tokio::select! {
+                _ = shutdown.wait_for(|stopped| *stopped) => return Ok(()),
+                outcome = wait_for_codex_readiness(observe_ready) => outcome,
+            };
+            match outcome {
+                Readiness::Ready => {}
+                Readiness::Expired => {
+                    expire_codex_readiness(&pool, &claim).await?;
+                    return Ok(());
+                }
+                Readiness::Waiting | Readiness::WaitForReceipt | Readiness::Stopped => {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(ContinuationTarget { target, proof }) = continuation_target(session_id).await
+            && target.session_id == session_id
+            && let Err(error) = continuation_owner
+                .schedule_for_attempt(&target, proof.as_deref(), Utc::now(), &attempt_id)
+                .await
+        {
+            tracing::warn!(%error, %session_id, "compact continuation could not be scheduled");
+        }
+    }
+    Ok(())
+}
+
+async fn submit<C: CompactComposer>(
+    pool: &Pool,
+    boundary: &BoundaryRegistry,
+    claim: &DeliveryClaim,
+    command: &str,
+    acquire: impl Future<Output = Option<C>>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Submission {
+    let composer = tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stopped| *stopped) => None,
+        composer = AssertUnwindSafe(acquire).catch_unwind() => composer.ok().flatten(),
+    };
+    let Some(composer) = composer else {
+        return Submission::Refused;
+    };
+    let submission = submit_compact_command(composer, command, || async {
+        if *shutdown.borrow() {
+            return false;
+        }
+        match prepare_compact_continuation(pool, claim).await {
+            Ok(true) => boundary.arm(claim).await,
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(%error, "compact continuation marker could not be persisted");
+                false
+            }
+        }
+    });
+    match AssertUnwindSafe(submission).catch_unwind().await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!(session_id = %claim.session_id, "compact command worker failed during dispatch");
+            Submission::Unconfirmed
+        }
+    }
+}
+
+async fn settle_failure(
+    pool: &Pool,
+    claim: &DeliveryClaim,
+    unconfirmed: bool,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), DomainError> {
+    let (code, reason) = if unconfirmed {
+        (
+            "compact_unconfirmed",
+            "provider compact boundary was not confirmed",
+        )
+    } else {
+        ("dispatch_failed", "compact command was not dispatched")
+    };
+    if fail_staged_compact(pool, claim, code, reason).await? && unconfirmed {
+        expire_retry_gate(pool, claim.session_id, &claim.attempt_id, shutdown).await?;
+    }
+    Ok(())
+}
+
+async fn expire_retry_gate(
+    pool: &Pool,
+    session_id: Uuid,
+    attempt_id: &str,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), DomainError> {
+    while let CompactExpiry::DueAt(deadline) =
+        expire_unconfirmed_compact(pool, session_id, attempt_id, Utc::now()).await?
+    {
+        let delay = (deadline - Utc::now()).to_std().unwrap_or_default();
+        tokio::select! {
+            () = sleep(delay) => {},
+            _ = shutdown.wait_for(|stopped| *stopped) => return Ok(()),
+        }
+    }
+    Ok(())
+}

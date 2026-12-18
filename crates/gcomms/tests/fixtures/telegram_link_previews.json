@@ -1,0 +1,178 @@
+{
+ "normalize": [
+  {
+   "value": null,
+   "expected": {
+    "ok": null
+   }
+  },
+  {
+   "value": {},
+   "expected": {
+    "ok": {}
+   }
+  },
+  {
+   "value": {
+    "is_disabled": true,
+    "url": "https://x.test"
+   },
+   "expected": {
+    "ok": {
+     "is_disabled": true,
+     "url": "https://x.test"
+    }
+   }
+  },
+  {
+   "value": {
+    "prefer_small_media": false,
+    "show_above_text": true,
+    "prefer_large_media": true
+   },
+   "expected": {
+    "ok": {
+     "prefer_small_media": false,
+     "show_above_text": true,
+     "prefer_large_media": true
+    }
+   }
+  },
+  {
+   "value": [],
+   "expected": {
+    "error": "f must be an object or null"
+   }
+  },
+  {
+   "value": "x",
+   "expected": {
+    "error": "f must be an object or null"
+   }
+  },
+  {
+   "value": {
+    "bogus": 1,
+    "other": 2,
+    "url": "u"
+   },
+   "expected": {
+    "error": "f contains unsupported fields: bogus, other"
+   }
+  },
+  {
+   "value": {
+    "is_disabled": 1
+   },
+   "expected": {
+    "error": "f.is_disabled must be a boolean"
+   }
+  },
+  {
+   "value": {
+    "url": 5
+   },
+   "expected": {
+    "error": "f.url must be a string"
+   }
+  }
+ ],
+ "resolve": [
+  {
+   "default": null,
+   "metadata": {},
+   "expected": {
+    "ok": null
+   }
+  },
+  {
+   "default": null,
+   "metadata": {
+    "link_preview_options": null
+   },
+   "expected": {
+    "ok": null
+   }
+  },
+  {
+   "default": null,
+   "metadata": {
+    "link_preview_options": {
+     "url": "b"
+    }
+   },
+   "expected": {
+    "ok": {
+     "url": "b"
+    }
+   }
+  },
+  {
+   "default": null,
+   "metadata": {
+    "link_preview_options": {
+     "bogus": true
+    }
+   },
+   "expected": {
+    "error": "message link_preview_options contains unsupported fields: bogus"
+   }
+  },
+  {
+   "default": {
+    "is_disabled": true,
+    "url": "a"
+   },
+   "metadata": {},
+   "expected": {
+    "ok": {
+     "is_disabled": true,
+     "url": "a"
+    }
+   }
+  },
+  {
+   "default": {
+    "is_disabled": true,
+    "url": "a"
+   },
+   "metadata": {
+    "link_preview_options": null
+   },
+   "expected": {
+    "ok": null
+   }
+  },
+  {
+   "default": {
+    "is_disabled": true,
+    "url": "a"
+   },
+   "metadata": {
+    "link_preview_options": {
+     "url": "b"
+    }
+   },
+   "expected": {
+    "ok": {
+     "is_disabled": true,
+     "url": "b"
+    }
+   }
+  },
+  {
+   "default": {
+    "is_disabled": true,
+    "url": "a"
+   },
+   "metadata": {
+    "link_preview_options": {
+     "bogus": true
+    }
+   },
+   "expected": {
+    "error": "message link_preview_options contains unsupported fields: bogus"
+   }
+  }
+ ]
+}
