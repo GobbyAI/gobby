@@ -51,7 +51,8 @@ use super::in_process::{self, BoundDispatch};
 use super::intercept::{self, Invoked, NativeTools, Target};
 use super::preflight::Served;
 use super::proxy_backend::{self, ProxyCall, RestAnswer, Surface};
-use super::routing::{Backend, Dispatch};
+use super::resolve::routed;
+use super::routing::{Backend, BackendTable, Dispatch};
 
 /// The request header naming a call's client-chosen id.
 pub const CALL_ID_HEADER: &str = "x-gobby-call-id";
@@ -438,12 +439,13 @@ impl CallEntry {
             .sessions()
             .resolve(call.inbound, call.session_ref, call.project)
             .await?;
-        let canonical = call.call;
+        let mut canonical = call.call;
         let caller = canonical.clone();
+        canonical.server = routed(self.tools.table(), &canonical.server, &canonical.tool);
         let policy = match self
             .tools
             .table()
-            .dispatch(&canonical.server, &canonical.tool)
+            .resolved_dispatch(&canonical.server, &canonical.tool)
         {
             Dispatch::Native(policy) => Some(policy),
             Dispatch::Proxy => None,
@@ -511,11 +513,13 @@ impl CallEntry {
     /// Only a Native tool is served in process. A memory write alone is bound under the
     /// step's scope, evaluated by the entry's policy by the policy pass's own deadline.
     pub async fn call_in_process(&self, call: InProcessCall<'_>) -> Value {
-        let canonical = call.call;
+        let mut canonical = call.call;
+        let caller = canonical.clone();
+        canonical.server = routed(self.tools.table(), &canonical.server, &canonical.tool);
         let Dispatch::Native(policy) = self
             .tools
             .table()
-            .dispatch(&canonical.server, &canonical.tool)
+            .resolved_dispatch(&canonical.server, &canonical.tool)
         else {
             return super::call_tool::failure(format!(
                 "{}:{} is not served in process",
@@ -552,7 +556,7 @@ impl CallEntry {
         };
         let leg = NativeLeg {
             served: Served::InProcess,
-            caller: canonical.clone(),
+            caller,
             call: canonical,
             enforce: false,
             offload: false,
@@ -586,11 +590,24 @@ impl CallEntry {
             timeout,
             body,
             call: canonical,
+            caller_server,
         } = call;
-        let caller = canonical.clone();
+        let caller = CanonicalCall {
+            server: caller_server,
+            ..canonical.clone()
+        };
         let table = self.tools.table();
         let proxy = self.tools.proxy();
-        let (policy, native) = match table.backend(&canonical.server, &canonical.tool) {
+        // The per-tool route resolves aliases; the call route takes the name as given.
+        let per_tool = matches!(served, Served::RestPerTool);
+        let backend = move |table: &BackendTable, call: &CanonicalCall| {
+            if per_tool {
+                table.resolved_backend(&call.server, &call.tool)
+            } else {
+                table.backend(&call.server, &call.tool)
+            }
+        };
+        let (policy, native) = match backend(table, &canonical) {
             Backend::Native => match table.dispatch(&canonical.server, &canonical.tool) {
                 Dispatch::Native(policy) => (Some(policy), true),
                 Dispatch::Proxy => (None, true),
@@ -705,8 +722,7 @@ impl CallEntry {
                         offload,
                         intent: intent.as_deref(),
                     };
-                    let compared = tools.table().backend(&canonical.server, &canonical.tool)
-                        == Backend::Compare;
+                    let compared = backend(tools.table(), &canonical) == Backend::Compare;
                     let answer = match tools.compare.as_ref().filter(|_| compared) {
                         Some(compare) => compare.rest(&tools, &proxy, leg).await,
                         None => {
@@ -860,8 +876,10 @@ pub struct RestEntryCall<'a> {
     pub timeout: Option<f64>,
     /// The route's request body.
     pub body: &'a Value,
-    /// The call.
+    /// The call, under the server its route resolved.
     pub call: CanonicalCall,
+    /// The server name the caller gave, which completion sees.
+    pub caller_server: String,
 }
 
 /// How a call entry dispatches one Native call.
