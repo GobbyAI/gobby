@@ -195,23 +195,7 @@ fn pin_digest(name: &str) -> Option<&str> {
 
 #[cfg(target_os = "macos")]
 fn verify_macos_pin(pid: i32, images_dir: &Path, comm: &[u8]) -> io::Result<bool> {
-    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // SAFETY: the buffer is writable for the full length passed to libproc.
-    let read = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-    if read <= 0 {
-        let error = io::Error::last_os_error();
-        return if error.kind() == io::ErrorKind::NotFound {
-            Ok(false)
-        } else {
-            Err(error)
-        };
-    }
-    let text_path = std::ffi::CStr::from_bytes_until_nul(&path).map_err(io::Error::other)?;
-    #[cfg(test)]
-    eprintln!("pid {pid} proc_pidpath: {}", text_path.to_string_lossy());
-    // Both kernel queries may report a hard-link alias. Use their path only to
-    // locate the text mapping, then compare its identity with a configured pin.
-    let Some(identity) = executable_region_identity(pid, text_path.to_bytes())? else {
+    let Some(identity) = text_identity(pid)? else {
         return Ok(false);
     };
     let images = match fs::canonicalize(images_dir).and_then(fs::read_dir) {
@@ -267,9 +251,64 @@ struct ProcessRegionWithPath {
     vnode: libc::vnode_info_path,
 }
 
+/// Identifies the process's main executable: the executable mapping that carries the
+/// name `proc_pidpath` reports for the text vnode.
+#[cfg(target_os = "macos")]
+fn text_identity(pid: i32) -> io::Result<Option<(u32, u64)>> {
+    agreed_text_identity(
+        || {
+            let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+            // SAFETY: the buffer is writable for the full length passed to libproc.
+            let read =
+                unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+            if read <= 0 {
+                let error = io::Error::last_os_error();
+                return if error.kind() == io::ErrorKind::NotFound {
+                    Ok(None)
+                } else {
+                    Err(error)
+                };
+            }
+            let text_path =
+                std::ffi::CStr::from_bytes_until_nul(&path).map_err(io::Error::other)?;
+            Ok(Some(text_path.to_bytes().to_vec()))
+        },
+        |text_path| executable_region_identity(pid, text_path),
+    )
+}
+
+/// Rounds of text-path and region queries before the two must have agreed.
+#[cfg(target_os = "macos")]
+const TEXT_IDENTITY_ROUNDS: usize = 3;
+
+/// Both kernel queries name the text vnode afresh and may report different hard-link
+/// aliases if a lookup renames it between them. A round agrees when the reported text
+/// path is unchanged across the region scan and names exactly one executable vnode;
+/// after the bounded rounds nothing is adopted.
+#[cfg(target_os = "macos")]
+fn agreed_text_identity(
+    mut reported_text_path: impl FnMut() -> io::Result<Option<Vec<u8>>>,
+    mut region_named: impl FnMut(&[u8]) -> io::Result<Option<(u32, u64)>>,
+) -> io::Result<Option<(u32, u64)>> {
+    for _ in 0..TEXT_IDENTITY_ROUNDS {
+        let Some(text_path) = reported_text_path()? else {
+            return Ok(None);
+        };
+        let identity = region_named(&text_path)?;
+        let Some(after) = reported_text_path()? else {
+            return Ok(None);
+        };
+        if let Some(identity) = identity.filter(|_| after == text_path) {
+            return Ok(Some(identity));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(target_os = "macos")]
 fn executable_region_identity(pid: i32, path: &[u8]) -> io::Result<Option<(u32, u64)>> {
     const PROC_PIDREGIONPATHINFO: libc::c_int = 8;
+    let mut executable = Vec::new();
     let mut address = 0;
     // Bound the scan if the process changes its mappings during verification.
     for _ in 0..4096 {
@@ -288,8 +327,9 @@ fn executable_region_identity(pid: i32, path: &[u8]) -> io::Result<Option<(u32, 
         };
         if read <= 0 {
             let error = io::Error::last_os_error();
+            // EINVAL past the last region ends a complete scan.
             return if error.raw_os_error() == Some(libc::EINVAL) {
-                Ok(None)
+                Ok(sole_named_identity(&executable, path))
             } else {
                 Err(error)
             };
@@ -297,23 +337,17 @@ fn executable_region_identity(pid: i32, path: &[u8]) -> io::Result<Option<(u32, 
         if read != size {
             return Err(io::Error::other("short process region info"));
         }
-        if region.protection & libc::VM_PROT_EXECUTE as u32 != 0
-            && region
+        if region.protection & libc::VM_PROT_EXECUTE as u32 != 0 {
+            let name = region
                 .vnode
                 .vip_path
                 .as_flattened()
                 .iter()
                 .take_while(|&&byte| byte != 0)
                 .map(|&byte| byte as u8)
-                .eq(path.iter().copied())
-        {
+                .collect::<Vec<_>>();
             let stat = region.vnode.vip_vi.vi_stat;
-            #[cfg(test)]
-            eprintln!(
-                "pid {pid} PROC_PIDREGIONPATHINFO path: {}",
-                String::from_utf8_lossy(path)
-            );
-            return Ok(Some((stat.vst_dev, stat.vst_ino)));
+            executable.push((name, (stat.vst_dev, stat.vst_ino)));
         }
         let Some(next) = region
             .address
@@ -324,7 +358,21 @@ fn executable_region_identity(pid: i32, path: &[u8]) -> io::Result<Option<(u32, 
         };
         address = next;
     }
+    // Only EINVAL past the last region proves the scan complete; an unfinished scan
+    // cannot rule out a second vnode with the same name.
     Ok(None)
+}
+
+/// The one vnode identity among executable regions named `path`. Several regions of one
+/// vnode agree; regions of different vnodes under one name are ambiguous and give none.
+#[cfg(target_os = "macos")]
+fn sole_named_identity(executable: &[(Vec<u8>, (u32, u64))], path: &[u8]) -> Option<(u32, u64)> {
+    let mut named = executable
+        .iter()
+        .filter(|(name, _)| name.as_slice() == path)
+        .map(|(_, identity)| *identity);
+    let first = named.next()?;
+    named.all(|identity| identity == first).then_some(first)
 }
 
 fn digest_matches(mut file: fs::File, digest: &str) -> io::Result<bool> {
