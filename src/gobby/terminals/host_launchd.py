@@ -162,9 +162,18 @@ def _plist_name(label: str) -> str:
 
 def _open_directory(directory: Path) -> int:
     try:
-        return os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as exc:
         raise LaunchdRefusedError("unsafe_directory") from exc
+    # The descriptor itself is checked: a directory swapped in after the path
+    # check must not receive or lose a plist. Its owner must be us and no
+    # group or other bit may be set.
+    info = os.fstat(fd)
+    loose = info.st_mode & 0o077
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or loose:
+        os.close(fd)
+        raise LaunchdRefusedError("unsafe_directory")
+    return fd
 
 
 def write_plist(directory: Path, label: str, data: bytes) -> Path:
@@ -244,9 +253,16 @@ def _listing_int(
     if found is None:
         return None
     parsed = value.fullmatch(found.group(1).strip())
-    if parsed is None or int(parsed.group(1)) not in bounds:
+    if parsed is None:
         raise LaunchdBootstrapError("unreadable_listing")
-    return int(parsed.group(1))
+    try:
+        # int() refuses a digit run past the interpreter's conversion limit.
+        number = int(parsed.group(1))
+    except ValueError as exc:
+        raise LaunchdBootstrapError("unreadable_listing") from exc
+    if number not in bounds:
+        raise LaunchdBootstrapError("unreadable_listing")
+    return number
 
 
 class LaunchdHostJob:

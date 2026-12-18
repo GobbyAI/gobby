@@ -746,6 +746,33 @@ def test_sweep_plist_refuses_a_symlinked_directory(tmp_path: Path) -> None:
     assert planted.read_bytes() == b"planted"
 
 
+def _loose_dir(tmp_path: Path) -> Path:
+    # A real directory swapped in after the path check: the open succeeds, so
+    # only the descriptor check refuses it.
+    directory = tmp_path / "launchd"
+    directory.mkdir()
+    directory.chmod(0o755)
+    return directory
+
+
+def test_write_plist_refuses_a_swapped_loose_directory(tmp_path: Path) -> None:
+    directory = _loose_dir(tmp_path)
+    with pytest.raises(LaunchdRefusedError) as refused:
+        write_plist(directory, VECTOR_LABEL, b"<plist/>")
+    assert refused.value.kind == "unsafe_directory"
+    assert list(directory.iterdir()) == []
+
+
+def test_sweep_plist_refuses_a_swapped_loose_directory(tmp_path: Path) -> None:
+    directory = _loose_dir(tmp_path)
+    planted = directory / f"{VECTOR_LABEL}.plist"
+    planted.write_bytes(b"planted")
+    with pytest.raises(LaunchdRefusedError) as refused:
+        host_launchd.sweep_plist(directory, VECTOR_LABEL)
+    assert refused.value.kind == "unsafe_directory"
+    assert planted.read_bytes() == b"planted"
+
+
 def test_sweep_plist_removes_the_file_and_tolerates_its_absence(tmp_path: Path) -> None:
     directory = prepare_launchd_dir(tmp_path, uid=UID)
     write_plist(directory, VECTOR_LABEL, b"<plist/>")
@@ -789,6 +816,9 @@ def _listing_with(line: str) -> str:
         '"LastExitStatus" = ٥;',
         '"LastExitStatus" = 2147483648;',
         '"LastExitStatus" = -2147483649;',
+        # Past the interpreter's int() digit limit, which raises ValueError.
+        f'"PID" = {"9" * 5000};',
+        f'"LastExitStatus" = -{"9" * 5000};',
     ],
 )
 def test_job_state_refuses_non_canonical_listing_integers(line: str) -> None:

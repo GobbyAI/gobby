@@ -391,6 +391,17 @@ impl PlistDir {
             Mode::empty(),
         )
         .map_err(|_| LaunchdError::Refused(Refusal::UnsafeDirectory))?;
+        // The descriptor itself is checked: a directory swapped in after the
+        // path check must not receive or lose a plist. Its owner must be us
+        // and no group or other bit may be set.
+        let stat =
+            rustix::fs::fstat(&fd).map_err(|_| LaunchdError::Refused(Refusal::UnsafeDirectory))?;
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
+            || stat.st_uid != current_uid()
+            || u32::from(stat.st_mode) & 0o077 != 0
+        {
+            return Err(LaunchdError::Refused(Refusal::UnsafeDirectory));
+        }
         Ok(Self {
             fd,
             path: dir.to_owned(),
@@ -459,13 +470,13 @@ fn run(launchctl: &dyn Launchctl, argv: &[&OsStr]) -> Result<LaunchctlOutput, La
         .map_err(|_| LaunchdError::LaunchctlFailed)
 }
 
-/// `None` when the key is absent; `Some(None)` when its line has no `;` end.
-fn field<'a>(listing: &'a str, key: &str) -> Option<Option<&'a str>> {
+/// The text after `"key" = ` on the key's line, leading whitespace skipped;
+/// `None` when the key is absent.
+fn field<'a>(listing: &'a str, key: &str) -> Option<&'a str> {
     let prefix = format!("\"{key}\" = ");
     listing
         .lines()
-        .find_map(|line| line.trim().strip_prefix(&prefix))
-        .map(|value| value.strip_suffix(';'))
+        .find_map(|line| line.trim_start().strip_prefix(&prefix))
 }
 
 fn ascii_digits(text: &str) -> bool {
@@ -492,6 +503,8 @@ fn listing_int<T>(
     match field(listing, key) {
         None => Ok(None),
         Some(value) => value
+            .trim()
+            .strip_suffix(';')
             .and_then(parse)
             .map(Some)
             .ok_or(LaunchdError::LaunchctlFailed),
@@ -515,8 +528,9 @@ pub fn job_state(launchctl: &dyn Launchctl, label: &str) -> Result<JobState, Lau
     }
     // Fail closed: a listing that does not name this label, or whose PID or
     // status is unreadable, is never read as "not loaded" or "no host".
-    let quoted = format!("\"{label}\"");
-    if field(&output.stdout, "Label") != Some(Some(quoted.as_str())) {
+    // The Label line ends at its ';', with no trailing whitespace, as Python reads it.
+    let quoted = format!("\"{label}\";");
+    if field(&output.stdout, "Label") != Some(quoted.as_str()) {
         return Err(LaunchdError::LaunchctlFailed);
     }
     Ok(JobState {

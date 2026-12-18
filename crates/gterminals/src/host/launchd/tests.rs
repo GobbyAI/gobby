@@ -861,6 +861,39 @@ fn sweep_plist_refuses_a_symlinked_directory() {
     assert_eq!(std::fs::read(&planted).unwrap(), b"planted");
 }
 
+/// A real directory swapped in after the path check: open succeeds, so only
+/// the descriptor check refuses it.
+fn loose_dir(root: &Path) -> PathBuf {
+    let dir = root.join(LAUNCHD_DIR_NAME);
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+#[test]
+fn write_plist_refuses_a_swapped_loose_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = loose_dir(root.path());
+    assert_eq!(
+        write_plist(&dir, VECTOR_LABEL, b"<plist/>"),
+        Err(LaunchdError::Refused(Refusal::UnsafeDirectory))
+    );
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+#[test]
+fn sweep_plist_refuses_a_swapped_loose_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = loose_dir(root.path());
+    let planted = dir.join(format!("{VECTOR_LABEL}.plist"));
+    std::fs::write(&planted, b"planted").unwrap();
+    assert_eq!(
+        sweep_plist(&dir, VECTOR_LABEL),
+        Err(LaunchdError::Refused(Refusal::UnsafeDirectory))
+    );
+    assert_eq!(std::fs::read(&planted).unwrap(), b"planted");
+}
+
 #[test]
 fn sweep_plist_removes_the_file_and_tolerates_its_absence() {
     let root = tempfile::tempdir().unwrap();
@@ -925,6 +958,18 @@ fn job_state_refuses_non_canonical_listing_integers() {
             "listing line {line}"
         );
     }
+}
+
+#[test]
+fn job_state_refuses_a_label_line_with_trailing_whitespace() {
+    // Python's listing pattern ends the Label line at ';'; Rust reads it alike.
+    let listing = RawListing(format!(
+        "{{\n\t\"Label\" = \"{VECTOR_LABEL}\"; \n\t\"PID\" = 5;\n}};\n"
+    ));
+    assert_eq!(
+        job_state(&listing, VECTOR_LABEL),
+        Err(LaunchdError::LaunchctlFailed)
+    );
 }
 
 #[test]
