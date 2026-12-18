@@ -82,6 +82,8 @@ pub struct DormantHookOwners<'a> {
     pub activity_pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
     pub native_bindings: &'a crate::front_door::hook_runtime::observer_host::ComposedObserverReads,
     pub activation: &'a dyn SessionActivation,
+    #[cfg(test)]
+    pub(crate) test_discovery: Option<&'a dyn HookDiscovery>,
 }
 
 impl HookDispatchComposition<'_> {
@@ -153,6 +155,8 @@ impl HookDispatchComposition<'_> {
                 self.remaining_preparation,
             )
             .with_receipt_inbox(self.receipt_inbox);
+            #[cfg(test)]
+            let test_discovery = owners.as_ref().and_then(|owners| owners.test_discovery);
             let owner = match owners {
                 Some(owners) => owner
                     .with_processor(owners.processor)
@@ -215,7 +219,12 @@ impl HookDispatchComposition<'_> {
                 handlers: &handlers,
                 grok: &grok,
                 rules,
-                discovery: discovery.as_ref().map(|owner| owner as &dyn HookDiscovery),
+                discovery: {
+                    let discovery = discovery.as_ref().map(|owner| owner as &dyn HookDiscovery);
+                    #[cfg(test)]
+                    let discovery = test_discovery.or(discovery);
+                    discovery
+                },
                 observers: self.observers,
                 webhooks: self.webhooks,
             };

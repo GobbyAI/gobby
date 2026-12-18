@@ -78,6 +78,8 @@ pub struct HookEditOwner<'a, B> {
     notify_index: Option<IndexNotification<'a>>,
 }
 
+pub(crate) use ledger::is_named_edit;
+
 impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
     pub fn new(
         pool: Arc<Pool>,
