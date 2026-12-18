@@ -4,9 +4,9 @@ use regex::Regex;
 
 use crate::document::{
     PlanArtifactKind, PlanDecodingError, PlanIdentityError, PlanKind, PlanManifestError,
-    PlanManifestInvariantError, PlanOutlineError, PlanSectionDetailError, PlanSectionKind,
-    collect_draft_manifest, collect_section_details, collect_section_outline, compute_fence_mask,
-    decode_plan, resolve_plan_identity, validate_manifest_invariants,
+    PlanManifestInvariantError, PlanOutlineError, PlanSectionDetailError, PlanSectionDetails,
+    PlanSectionKind, collect_draft_manifest, collect_section_details, collect_section_outline,
+    compute_fence_mask, decode_plan, resolve_plan_identity, validate_manifest_invariants,
 };
 
 static CATEGORY_ANNOTATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -25,6 +25,8 @@ pub struct PlanStructure<'a> {
     /// Titles keyed by decimal phase number with leading zeros removed.
     pub phases: BTreeMap<&'a str, String>,
     pub deliverable_count: usize,
+    /// Acceptance details of the accepted deliverable sections.
+    pub details: PlanSectionDetails<'a>,
 }
 
 #[derive(Debug)]
@@ -64,7 +66,7 @@ pub fn validate_implementation_structure<'a>(
     let kind = PlanKind::Implementation;
     let identity = resolve_plan_identity(path, lines, plan_id_override, kind);
     let outline = collect_section_outline(lines, kind);
-    let details = collect_section_details(lines, kind);
+    let mut details = collect_section_details(lines, kind);
     let manifest = collect_draft_manifest(lines, kind);
     let invariants =
         validate_manifest_invariants(&manifest.entries, &outline, &details, identity.plan_id);
@@ -75,7 +77,11 @@ pub fn validate_implementation_structure<'a>(
     }
     errors.extend(identity.error.map(Error::Identity));
     errors.extend(outline.errors.into_iter().map(Error::Outline));
-    errors.extend(details.errors.into_iter().map(Error::Detail));
+    errors.extend(
+        std::mem::take(&mut details.errors)
+            .into_iter()
+            .map(Error::Detail),
+    );
     errors.extend(manifest.errors.into_iter().map(Error::Manifest));
     errors.extend(invariants.into_iter().map(Error::ManifestInvariant));
     if !errors.is_empty() {
@@ -113,8 +119,8 @@ pub fn validate_implementation_structure<'a>(
     // Section details only supply acceptance items for accepted deliverables.
     for item in details
         .sections
-        .into_iter()
-        .flat_map(|section| section.acceptance_items)
+        .iter()
+        .flat_map(|section| &section.acceptance_items)
     {
         if item.artifact_kind == PlanArtifactKind::Test
             && !is_qualified_test_reference(&item.artifact_ref)
@@ -122,7 +128,7 @@ pub fn validate_implementation_structure<'a>(
             return Err(vec![Error::InvalidTestArtifact {
                 line: item.source_line,
                 item_id: item.item_id,
-                reference: item.artifact_ref,
+                reference: item.artifact_ref.clone(),
             }]);
         }
     }
@@ -130,6 +136,7 @@ pub fn validate_implementation_structure<'a>(
         plan_id,
         phases,
         deliverable_count,
+        details,
     })
 }
 

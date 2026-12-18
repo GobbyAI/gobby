@@ -7,8 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::generations::{GenerationLock, promotion_refusal};
-use super::release::{ReleaseIdentity, open_regular, write_release_identity};
-use super::stage::{StagedCandidate, StagingDirectory};
+use super::release::{
+    ReleaseIdentity, open_regular, recheck_component_release, write_release_identity,
+};
+use super::stage::{COMPANION_MEMBERS, StagedCandidate, StagingDirectory};
+use super::stamps::write_stamp;
+use super::trust::trusted_bin_dir;
 use crate::installed_set::{SET_MEMBERS, native_bin_name};
 use crate::version_pins::MANAGED_BIN_VERSION_PINS;
 
@@ -27,6 +31,159 @@ pub struct SwapRequest<'a> {
     pub bin_dir: &'a Path,
     pub members: &'a [SwapMember<'a>],
     pub hold_token: Option<&'a str>,
+}
+
+/// A companion staged directly beneath its destination bin directory.
+pub struct ComponentSwapRequest<'a> {
+    pub bin_dir: &'a Path,
+    pub staged: &'a StagedCandidate,
+    pub hold_token: Option<&'a str>,
+    pub source_commit: Option<&'a str>,
+}
+
+/// Promote one companion under the generation lock, then settle its source-hash
+/// and version stamps under the same lock. The `gobby` alias is not written here.
+pub fn swap_staged_component(request: ComponentSwapRequest<'_>) -> SwapReport {
+    swap_component_with(request, super::release::native::probe_native_version)
+}
+
+fn swap_component_with(
+    request: ComponentSwapRequest<'_>,
+    probe_version: impl Fn(&Path) -> Option<String>,
+) -> SwapReport {
+    match swap_component_locked(request, probe_version) {
+        Ok(report) => report,
+        Err(cause) => SwapReport::preparation_failed(cause),
+    }
+}
+
+fn swap_component_locked(
+    request: ComponentSwapRequest<'_>,
+    probe_version: impl Fn(&Path) -> Option<String>,
+) -> io::Result<SwapReport> {
+    let bin_dir = trusted_bin_dir(request.bin_dir)?;
+    let lock = GenerationLock::acquire(&bin_dir)?;
+    let staged = request.staged;
+    let name = staged.member;
+    if !COMPANION_MEMBERS.contains(&name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "provide a staged companion",
+        ));
+    }
+    let receipt = staged.component_release()?;
+    let directory = staged
+        .path()
+        .parent()
+        .ok_or_else(|| io::Error::other("staged member has no private directory"))?;
+    let stage_dir = directory.canonicalize()?;
+    let source = stage_dir.join(native_bin_name(name));
+    if stage_dir.parent() != Some(bin_dir.as_path()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "companion is staged outside the target bin directory",
+        ));
+    }
+
+    check_component_stage(&bin_dir, directory, &source, staged)?;
+    admit(&bin_dir, staged, request.hold_token)?;
+    for installed_input in [
+        native_bin_name(name),
+        format!(".{name}-release-identity.json"),
+        format!(".{name}-source-sha256"),
+    ] {
+        match fs::symlink_metadata(bin_dir.join(installed_input)) {
+            Ok(metadata) => require_owner_controlled(&metadata, false, 0o022)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+    }
+    let receipt = recheck_component_release(name, &source, &bin_dir, receipt, probe_version)
+        .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
+    check_component_stage(&bin_dir, directory, &source, staged)?;
+    let mut progress = PromotionProgress::retain_with_lock(lock, &[name], 1)?;
+
+    let mut report = SwapReport::default();
+    if let Err(cause) = replace_binary(&bin_dir, name, &source, |from, to| {
+        check_component_stage(&bin_dir, directory, from, staged)?;
+        fs::rename(from, to)
+    }) {
+        report.failure = Some(SwapFailure::Swap {
+            member: name,
+            cause,
+        });
+        return Ok(report);
+    }
+    progress.promoted.push(name);
+    progress.source_commits.push((name, request.source_commit));
+    if let Err(error) = write_release_identity(&bin_dir, name, &receipt) {
+        report.warnings.push(format!(
+            "{name}: could not write new release receipt: {error}"
+        ));
+    }
+    let settled = write_stamp(
+        &bin_dir,
+        &format!(".{name}-source-sha256"),
+        format!("{}\n", staged.artifact_sha256).as_bytes(),
+    )
+    .and_then(|()| {
+        write_stamp(
+            &bin_dir,
+            &format!(".{name}-version"),
+            format!("{}\n", staged.version).as_bytes(),
+        )
+    });
+    if let Err(cause) = settled {
+        report.failure = Some(SwapFailure::Settlement {
+            unsettled: vec![name],
+            cause,
+            earlier_swap: None,
+        });
+    }
+    if let Err(error) = progress.record() {
+        report
+            .warnings
+            .push(format!("could not record binary promotion: {error}"));
+    }
+    report.promoted = std::mem::take(&mut progress.promoted);
+    Ok(report)
+}
+
+fn check_component_stage(
+    bin_dir: &Path,
+    directory: &Path,
+    source: &Path,
+    staged: &StagedCandidate,
+) -> io::Result<()> {
+    require_owner_controlled(&fs::symlink_metadata(bin_dir)?, true, 0o022)?;
+    require_owner_controlled(&fs::symlink_metadata(directory)?, true, 0o077)?;
+    require_owner_controlled(&fs::symlink_metadata(source)?, false, 0o022)?;
+    staged.verify_component_bytes(source)
+}
+
+#[cfg(unix)]
+fn require_owner_controlled(metadata: &fs::Metadata, directory: bool, mask: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: geteuid takes no arguments and does not access caller memory.
+    let owner = unsafe { libc::geteuid() };
+    let required_kind = if directory {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    };
+    if !required_kind || metadata.uid() != owner || metadata.mode() & mask != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "companion swap paths must be owner-controlled and must not be symbolic links",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn require_owner_controlled(_: &fs::Metadata, _: bool, _: u32) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[derive(Debug, Default)]
@@ -257,7 +414,7 @@ pub(super) struct PreparedSwap<'a> {
 
 impl<'a> PreparedSwap<'a> {
     pub(super) fn new(request: SwapRequest<'a>) -> io::Result<Self> {
-        let bin_dir = request.bin_dir.canonicalize()?;
+        let bin_dir = trusted_bin_dir(request.bin_dir)?;
         let mut ordered = Vec::with_capacity(SET_MEMBERS.len());
         for name in SET_MEMBERS {
             let mut entries = request
@@ -422,12 +579,19 @@ struct PromotionProgress<'a> {
 
 impl PromotionProgress<'_> {
     fn retain(bin_dir: &Path, member_count: usize) -> io::Result<Self> {
-        let mut lock = GenerationLock::acquire(bin_dir)?;
         let managed: Vec<&str> = MANAGED_BIN_VERSION_PINS
             .iter()
             .map(|pin| pin.name)
             .collect();
-        lock.retain_outgoing(&managed, SystemTime::now())?;
+        Self::retain_with_lock(GenerationLock::acquire(bin_dir)?, &managed, member_count)
+    }
+
+    fn retain_with_lock(
+        mut lock: GenerationLock,
+        managed: &[&str],
+        member_count: usize,
+    ) -> io::Result<Self> {
+        lock.retain_outgoing(managed, SystemTime::now())?;
         Ok(Self {
             lock,
             promoted: Vec::with_capacity(member_count),

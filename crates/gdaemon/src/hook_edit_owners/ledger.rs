@@ -53,7 +53,7 @@ pub(super) fn tool_name(event: &HookEvent) -> &str {
         .unwrap_or("")
 }
 
-pub(super) fn is_named_edit(name: &str) -> bool {
+pub(crate) fn is_named_edit(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "apply_patch"

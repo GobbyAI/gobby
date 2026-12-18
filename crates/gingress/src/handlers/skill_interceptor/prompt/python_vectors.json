@@ -1,0 +1,470 @@
+{
+ "catalog": "{\"version\": 1, \"capabilities\": [{\"name\": \"synthetic-index\", \"description\": \"Index description. Second sentence.\", \"when\": \"When inspecting an index\", \"overview\": \"references/synthetic/overview.md\", \"topics\": [{\"name\": \"layout\", \"description\": \"Layout description\", \"when\": \"When inspecting a layout\", \"path\": \"references/synthetic/layout.md\"}]}, {\"name\": \"synthetic-route\", \"description\": \"Routes /gobby requests through $gobby carriers with a long-tail-hyphenated-description\", \"when\": \"When routing\", \"overview\": \"references/route/overview.md\", \"topics\": []}]}",
+ "skills": [
+  {
+   "name": "synthetic-index",
+   "description": "Standalone index",
+   "metadata": {}
+  },
+  {
+   "name": "gobby",
+   "description": "Router skill",
+   "metadata": {}
+  },
+  {
+   "name": "synthetic-hyphen",
+   "description": "alpha-beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega-alpha-beta-gamma-delta",
+   "metadata": {}
+  },
+  {
+   "name": "synthetic-dotted",
+   "description": "Uses ASP.NET and .NET daily. Second sentence.",
+   "metadata": {}
+  },
+  {
+   "name": "synthetic-prefix",
+   "description": "Run /gobby plan or $gobby plan, not a/gobby or $gobbyx.",
+   "metadata": {
+    "gobby": {
+     "levels": [
+      "deep"
+     ]
+    }
+   }
+  },
+  {
+   "name": "synthetic-wide",
+   "description": "界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 ",
+   "metadata": {}
+  },
+  {
+   "name": "synthetic-long",
+   "description": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "metadata": {}
+  },
+  {
+   "name": "synthetic-standards",
+   "description": "Synthetic coding standards: topics a, b and c",
+   "metadata": {}
+  },
+  {
+   "name": "synthetic-empty",
+   "description": "",
+   "metadata": {}
+  },
+  {
+   "name": "synthetic-internal",
+   "description": "Internal skill",
+   "metadata": {
+    "gobby": {
+     "internal": true
+    }
+   }
+  },
+  {
+   "name": "synthetic-always",
+   "description": "Always applies",
+   "metadata": {
+    "skillport": {
+     "alwaysApply": true
+    }
+   }
+  },
+  {
+   "name": "gobby-synthetic-short",
+   "description": "Prefixed skill",
+   "metadata": {}
+  }
+ ],
+ "menus": [
+  {
+   "capabilities": "- `/gobby synthetic-index` — Index description.\n- `/gobby synthetic-route` — Routes /gobby requests through /gobby carriers with a long-tail-hyphenated-description",
+   "skills": "- `/gobby gobby-synthetic-short` — Prefixed skill\n- `/gobby synthetic-dotted` — Uses ASP.NET and .NET daily.\n- `/gobby synthetic-empty`\n- `/gobby synthetic-hyphen` — alpha-beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi…\n- `/gobby skill synthetic-index` — Standalone index\n- `/gobby synthetic-long` — …\n- `/gobby synthetic-prefix` — Run /gobby plan or /gobby plan, not a/gobby or $gobbyx.\n- `/gobby synthetic-standards` — Synthetic coding standards\n- `/gobby synthetic-wide` — 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界…",
+   "prefix": "/gobby",
+   "limit": 120
+  },
+  {
+   "capabilities": "- `/gobby synthetic-index` — Index description.\n- `/gobby synthetic-route` — Routes /gobby requests through /gobby carriers with a long-…",
+   "skills": "- `/gobby gobby-synthetic-short` — Prefixed skill\n- `/gobby synthetic-dotted` — Uses ASP.NET and .NET daily.\n- `/gobby synthetic-empty`\n- `/gobby synthetic-hyphen` — alpha-beta gamma delta epsilon zeta eta theta iota kappa…\n- `/gobby skill synthetic-index` — Standalone index\n- `/gobby synthetic-long` — …\n- `/gobby synthetic-prefix` — Run /gobby plan or /gobby plan, not a/gobby or $gobbyx.\n- `/gobby synthetic-standards` — Synthetic coding standards\n- `/gobby synthetic-wide` — 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界…",
+   "prefix": "/gobby",
+   "limit": 60
+  },
+  {
+   "capabilities": "- `/gobby synthetic-index`\n- `/gobby synthetic-route`",
+   "skills": "- `/gobby gobby-synthetic-short`\n- `/gobby synthetic-dotted`\n- `/gobby synthetic-empty`\n- `/gobby synthetic-hyphen`\n- `/gobby skill synthetic-index`\n- `/gobby synthetic-long`\n- `/gobby synthetic-prefix`\n- `/gobby synthetic-standards`\n- `/gobby synthetic-wide`",
+   "prefix": "/gobby",
+   "limit": 0
+  },
+  {
+   "capabilities": "- `$gobby synthetic-index` — Index description.\n- `$gobby synthetic-route` — Routes $gobby requests through $gobby carriers with a long-tail-hyphenated-description",
+   "skills": "- `$gobby gobby-synthetic-short` — Prefixed skill\n- `$gobby synthetic-dotted` — Uses ASP.NET and .NET daily.\n- `$gobby synthetic-empty`\n- `$gobby synthetic-hyphen` — alpha-beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi…\n- `$gobby skill synthetic-index` — Standalone index\n- `$gobby synthetic-long` — …\n- `$gobby synthetic-prefix` — Run $gobby plan or $gobby plan, not a/gobby or $gobbyx.\n- `$gobby synthetic-standards` — Synthetic coding standards\n- `$gobby synthetic-wide` — 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界…",
+   "prefix": "$gobby",
+   "limit": 120
+  },
+  {
+   "capabilities": "- `$gobby synthetic-index` — Index description.\n- `$gobby synthetic-route` — Routes $gobby requests through $gobby carriers with a long-…",
+   "skills": "- `$gobby gobby-synthetic-short` — Prefixed skill\n- `$gobby synthetic-dotted` — Uses ASP.NET and .NET daily.\n- `$gobby synthetic-empty`\n- `$gobby synthetic-hyphen` — alpha-beta gamma delta epsilon zeta eta theta iota kappa…\n- `$gobby skill synthetic-index` — Standalone index\n- `$gobby synthetic-long` — …\n- `$gobby synthetic-prefix` — Run $gobby plan or $gobby plan, not a/gobby or $gobbyx.\n- `$gobby synthetic-standards` — Synthetic coding standards\n- `$gobby synthetic-wide` — 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界…",
+   "prefix": "$gobby",
+   "limit": 60
+  },
+  {
+   "capabilities": "- `$gobby synthetic-index`\n- `$gobby synthetic-route`",
+   "skills": "- `$gobby gobby-synthetic-short`\n- `$gobby synthetic-dotted`\n- `$gobby synthetic-empty`\n- `$gobby synthetic-hyphen`\n- `$gobby skill synthetic-index`\n- `$gobby synthetic-long`\n- `$gobby synthetic-prefix`\n- `$gobby synthetic-standards`\n- `$gobby synthetic-wide`",
+   "prefix": "$gobby",
+   "limit": 0
+  }
+ ],
+ "routes": [
+  {
+   "kind": "help",
+   "prefix": "/gobby",
+   "prompt": "/gobby"
+  },
+  {
+   "kind": "help",
+   "prefix": "$gobby",
+   "prompt": "$gobby"
+  },
+  {
+   "kind": "help",
+   "prefix": "/gobby",
+   "prompt": "/GOBBY help"
+  },
+  {
+   "kind": "help",
+   "prefix": "$gobby",
+   "prompt": "$gobby HELP"
+  },
+  {
+   "kind": "help",
+   "prefix": "/gobby",
+   "prompt": "/gobby skill"
+  },
+  {
+   "kind": "help",
+   "prefix": "/gobby",
+   "prompt": "/gobby help extra words"
+  },
+  {
+   "kind": "help",
+   "prefix": "/gobby",
+   "prompt": "/gobby skill   "
+  },
+  {
+   "kind": "help",
+   "prefix": "/gobby",
+   "prompt": "/gobby:help"
+  },
+  {
+   "kind": "help",
+   "prefix": "/gobby",
+   "prompt": "/gobby:skill"
+  },
+  {
+   "kind": "context",
+   "prefix": "/gobby",
+   "context": "Load and fully read the reference in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"names\":[\"gobby:references/synthetic/overview.md\"]}). Follow page.next_cursor with only cursor until null; it is loaded once a page.completed lists it. Then continue.",
+   "prompt": "/gobby synthetic-index"
+  },
+  {
+   "kind": "context",
+   "prefix": "$gobby",
+   "context": "Load and fully read the reference in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"names\":[\"gobby:references/synthetic/overview.md\"]}). Follow page.next_cursor with only cursor until null; it is loaded once a page.completed lists it. Then continue.\n\nBefore handling the original request, load every applicable topic below in one get_skill(names=[\"gobby:<path>\", ...]) call. Evaluate each loading condition against the request; follow every cursor to null. Tool schemas remain authoritative for parameters.\n- references/synthetic/layout.md: When inspecting a layout",
+   "prompt": "$gobby synthetic-index find the rows\nand more"
+  },
+  {
+   "kind": "context",
+   "prefix": "/gobby",
+   "context": "- `/gobby synthetic-index references layout` — Layout description. Load when: When inspecting a layout.",
+   "prompt": "/gobby synthetic-index references"
+  },
+  {
+   "kind": "context",
+   "prefix": "$gobby",
+   "context": "Load and fully read the reference in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"names\":[\"gobby:references/synthetic/layout.md\"]}). Follow page.next_cursor with only cursor until null; it is loaded once a page.completed lists it. Then continue.",
+   "prompt": "$gobby synthetic-index references layout"
+  },
+  {
+   "kind": "context",
+   "prefix": "/gobby",
+   "context": "Unknown synthetic-index reference 'missing'.\n\n- `/gobby synthetic-index references layout` — Layout description. Load when: When inspecting a layout.",
+   "prompt": "/gobby synthetic-index references missing"
+  },
+  {
+   "kind": "context",
+   "prefix": "/gobby",
+   "context": "Load and fully read the reference in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"names\":[\"gobby:references/synthetic/overview.md\"]}). Follow page.next_cursor with only cursor until null; it is loaded once a page.completed lists it. Then continue.",
+   "prompt": "/gobby SYNTHETIC-INDEX"
+  },
+  {
+   "kind": "context",
+   "prefix": "/gobby",
+   "context": "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-index\"}). Then continue.",
+   "prompt": "/gobby skill synthetic-index"
+  },
+  {
+   "kind": "context",
+   "prefix": "$gobby",
+   "context": "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\": \"synthetic-prefix\", \"level\": \"deep\"}). Follow page.next_cursor using only cursor until null. Then continue.",
+   "prompt": "$gobby synthetic-prefix deep dive"
+  },
+  {
+   "kind": "context",
+   "prefix": "/gobby",
+   "context": "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-prefix\"}). Then continue.",
+   "prompt": "/gobby synthetic-prefix shallow"
+  },
+  {
+   "kind": "context",
+   "prefix": "/gobby",
+   "context": "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"gobby-synthetic-short\"}). Then continue.",
+   "prompt": "/gobby synthetic-short"
+  },
+  {
+   "kind": "context",
+   "prefix": "/gobby",
+   "context": "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-dotted\"}). Then continue.",
+   "prompt": "/gobby synthetic-dot"
+  },
+  {
+   "kind": "context",
+   "prefix": "/gobby",
+   "context": "Activate on the current session. If its schema is not leased in this context, first call get_tool_schema(server_name=\"gobby-agents\", tool_name=\"apply_agent_definition\") in a separate outer tool result. Then call call_tool(\"gobby-agents\", \"apply_agent_definition\", {\"agent\": \"fixture-agent\"}) and report its result. For an invalid name, show the eligible choices returned by the tool.",
+   "prompt": "/gobby agents fixture-agent"
+  },
+  {
+   "kind": "context",
+   "prefix": "$gobby",
+   "context": "Activate on the current session. If its schema is not leased in this context, first call get_tool_schema(server_name=\"gobby-agents\", tool_name=\"apply_persona\") in a separate outer tool result. Then call call_tool(\"gobby-agents\", \"apply_persona\", {\"agent\": \"fixture-persona\"}) and report its result. For an invalid name, show the eligible choices returned by the tool.",
+   "prompt": "$gobby persona fixture-persona"
+  },
+  {
+   "kind": "unknown",
+   "prefix": "/gobby",
+   "name": "agents",
+   "prompt": "/gobby agents fixture-agent extra"
+  },
+  {
+   "kind": "unknown",
+   "prefix": "/gobby",
+   "name": "agents",
+   "prompt": "/gobby agents references"
+  },
+  {
+   "kind": "unknown",
+   "prefix": "/gobby",
+   "name": "agents",
+   "prompt": "/gobby:agents fixture-agent"
+  },
+  {
+   "kind": "context",
+   "prefix": "/gobby",
+   "context": "- `/gobby synthetic-index references layout` — Layout description. Load when: When inspecting a layout.",
+   "prompt": "/gobby:synthetic-index references"
+  },
+  {
+   "kind": "context",
+   "prefix": "/gobby",
+   "context": "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\": \"synthetic-prefix\", \"level\": \"deep\"}). Follow page.next_cursor using only cursor until null. Then continue.",
+   "prompt": "/gobby:synthetic-prefix deep"
+  },
+  {
+   "kind": "unknown",
+   "prefix": "/gobby",
+   "name": "nothing-like-this",
+   "prompt": "/gobby nothing-like-this"
+  },
+  {
+   "kind": "unknown",
+   "prefix": "/gobby",
+   "name": "synthetic",
+   "prompt": "/gobby synthetic"
+  },
+  {
+   "kind": "unknown",
+   "prefix": "$gobby",
+   "name": "help",
+   "prompt": "$gobby skill help"
+  },
+  {
+   "kind": "none",
+   "prompt": "/gobbyx"
+  },
+  {
+   "kind": "none",
+   "prompt": "gobby help"
+  },
+  {
+   "kind": "none",
+   "prompt": " /gobby"
+  },
+  {
+   "kind": "none",
+   "prompt": "/gobby:"
+  },
+  {
+   "kind": "none",
+   "prompt": "please /gobby help"
+  },
+  {
+   "kind": "context",
+   "prefix": "/gobby",
+   "context": "Load and fully read the reference in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"names\":[\"gobby:references/synthetic/overview.md\"]}). Follow page.next_cursor with only cursor until null; it is loaded once a page.completed lists it. Then continue.",
+   "prompt": "/gobby\tsynthetic-index"
+  }
+ ],
+ "not_found": [
+  {
+   "close": [
+    "gobby-synthetic-short",
+    "synthetic-dotted",
+    "synthetic-empty",
+    "synthetic-hyphen",
+    "synthetic-index"
+   ],
+   "text": "Skill 'synthetic' not found.\n\nDid you mean:\n  - `/gobby gobby-synthetic-short`\n  - `/gobby synthetic-dotted`\n  - `/gobby synthetic-empty`\n  - `/gobby synthetic-hyphen`\n  - `/gobby synthetic-index`\n\nRun `/gobby` or `/gobby help` to see all available skills.",
+   "name": "synthetic",
+   "prefix": "/gobby"
+  },
+  {
+   "close": [
+    "gobby-synthetic-short",
+    "synthetic-dotted",
+    "synthetic-empty",
+    "synthetic-hyphen",
+    "synthetic-index"
+   ],
+   "text": "Skill 'SYNTH' not found.\n\nDid you mean:\n  - `/gobby gobby-synthetic-short`\n  - `/gobby synthetic-dotted`\n  - `/gobby synthetic-empty`\n  - `/gobby synthetic-hyphen`\n  - `/gobby synthetic-index`\n\nRun `/gobby` or `/gobby help` to see all available skills.",
+   "name": "SYNTH",
+   "prefix": "/gobby"
+  },
+  {
+   "close": [],
+   "text": "Skill 'nothing-like-this' not found.\n\nRun `/gobby` or `/gobby help` to see all available skills.",
+   "name": "nothing-like-this",
+   "prefix": "/gobby"
+  },
+  {
+   "close": [
+    "gobby",
+    "gobby-synthetic-short"
+   ],
+   "text": "Skill 'obb' not found.\n\nDid you mean:\n  - `/gobby gobby`\n  - `/gobby gobby-synthetic-short`\n\nRun `/gobby` or `/gobby help` to see all available skills.",
+   "name": "obb",
+   "prefix": "/gobby"
+  },
+  {
+   "close": [
+    "gobby-synthetic-short",
+    "synthetic-dotted",
+    "synthetic-empty",
+    "synthetic-hyphen",
+    "synthetic-index"
+   ],
+   "text": "Skill 'synthetic' not found.\n\nDid you mean:\n  - `$gobby gobby-synthetic-short`\n  - `$gobby synthetic-dotted`\n  - `$gobby synthetic-empty`\n  - `$gobby synthetic-hyphen`\n  - `$gobby synthetic-index`\n\nRun `$gobby` or `$gobby help` to see all available skills.",
+   "name": "synthetic",
+   "prefix": "$gobby"
+  },
+  {
+   "close": [
+    "gobby-synthetic-short",
+    "synthetic-dotted",
+    "synthetic-empty",
+    "synthetic-hyphen",
+    "synthetic-index"
+   ],
+   "text": "Skill 'SYNTH' not found.\n\nDid you mean:\n  - `$gobby gobby-synthetic-short`\n  - `$gobby synthetic-dotted`\n  - `$gobby synthetic-empty`\n  - `$gobby synthetic-hyphen`\n  - `$gobby synthetic-index`\n\nRun `$gobby` or `$gobby help` to see all available skills.",
+   "name": "SYNTH",
+   "prefix": "$gobby"
+  },
+  {
+   "close": [],
+   "text": "Skill 'nothing-like-this' not found.\n\nRun `$gobby` or `$gobby help` to see all available skills.",
+   "name": "nothing-like-this",
+   "prefix": "$gobby"
+  },
+  {
+   "close": [
+    "gobby",
+    "gobby-synthetic-short"
+   ],
+   "text": "Skill 'obb' not found.\n\nDid you mean:\n  - `$gobby gobby`\n  - `$gobby gobby-synthetic-short`\n\nRun `$gobby` or `$gobby help` to see all available skills.",
+   "name": "obb",
+   "prefix": "$gobby"
+  }
+ ],
+ "help": [
+  {
+   "prefix": "/gobby",
+   "ceiling": 100000,
+   "text": "Display this help immediately and finish. Make zero tool calls.\n\n# Gobby\n\nCapabilities:\n\n- `/gobby synthetic-index` — Index description.\n- `/gobby synthetic-route` — Routes /gobby requests through /gobby carriers with a long-tail-hyphenated-description\n\nInstalled skills:\n\n- `/gobby gobby-synthetic-short` — Prefixed skill\n- `/gobby synthetic-dotted` — Uses ASP.NET and .NET daily.\n- `/gobby synthetic-empty`\n- `/gobby synthetic-hyphen` — alpha-beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi…\n- `/gobby skill synthetic-index` — Standalone index\n- `/gobby synthetic-long` — …\n- `/gobby synthetic-prefix` — Run /gobby plan or /gobby plan, not a/gobby or $gobbyx.\n- `/gobby synthetic-standards` — Synthetic coding standards\n- `/gobby synthetic-wide` — 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界…\n\nUse `/gobby <capability> references` for topics."
+  },
+  {
+   "prefix": "/gobby",
+   "ceiling": 1130,
+   "text": "Display this help immediately and finish. Make zero tool calls.\n\n# Gobby\n\nCapabilities:\n\n- `/gobby synthetic-index` — Index description.\n- `/gobby synthetic-route` — Routes /gobby requests through /gobby carriers with a long-tail-hyphenated-description\n\nInstalled skills:\n\n- `/gobby gobby-synthetic-short` — Prefixed skill\n- `/gobby synthetic-dotted` — Uses ASP.NET and .NET daily.\n- `/gobby synthetic-empty`\n- `/gobby synthetic-hyphen` — alpha-beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi…\n- `/gobby skill synthetic-index` — Standalone index\n- `/gobby synthetic-long` — …\n- `/gobby synthetic-prefix` — Run /gobby plan or /gobby plan, not a/gobby or $gobbyx.\n- `/gobby synthetic-standards` — Synthetic coding standards\n- `/gobby synthetic-wide` — 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界…\n\nUse `/gobby <capability> references` for topics."
+  },
+  {
+   "prefix": "/gobby",
+   "ceiling": 1129,
+   "text": "Display this help immediately and finish. Make zero tool calls.\n\n# Gobby\n\nCapabilities:\n\n- `/gobby synthetic-index` — Index description.\n- `/gobby synthetic-route` — Routes /gobby requests through /gobby carriers with a long-…\n\nInstalled skills:\n\n- `/gobby gobby-synthetic-short` — Prefixed skill\n- `/gobby synthetic-dotted` — Uses ASP.NET and .NET daily.\n- `/gobby synthetic-empty`\n- `/gobby synthetic-hyphen` — alpha-beta gamma delta epsilon zeta eta theta iota kappa…\n- `/gobby skill synthetic-index` — Standalone index\n- `/gobby synthetic-long` — …\n- `/gobby synthetic-prefix` — Run /gobby plan or /gobby plan, not a/gobby or $gobbyx.\n- `/gobby synthetic-standards` — Synthetic coding standards\n- `/gobby synthetic-wide` — 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界…\n\nUse `/gobby <capability> references` for topics."
+  },
+  {
+   "prefix": "/gobby",
+   "ceiling": 924,
+   "text": "Display this help immediately and finish. Make zero tool calls.\n\n# Gobby\n\nCapabilities:\n\n- `/gobby synthetic-index`\n- `/gobby synthetic-route`\n\nInstalled skills:\n\n- `/gobby gobby-synthetic-short`\n- `/gobby synthetic-dotted`\n- `/gobby synthetic-empty`\n- `/gobby synthetic-hyphen`\n- `/gobby skill synthetic-index`\n- `/gobby synthetic-long`\n- `/gobby synthetic-prefix`\n- `/gobby synthetic-standards`\n- `/gobby synthetic-wide`\n\nUse `/gobby <capability> references` for topics."
+  },
+  {
+   "prefix": "/gobby",
+   "ceiling": 471,
+   "text": "Display this help immediately and finish. Make zero tool calls.\n\nGobby help exceeds the display limit. Use `/gobby skills` to browse skills."
+  },
+  {
+   "prefix": "$gobby",
+   "ceiling": 100000,
+   "text": "Display this help immediately and finish. Make zero tool calls.\n\n# Gobby\n\nCapabilities:\n\n- `$gobby synthetic-index` — Index description.\n- `$gobby synthetic-route` — Routes $gobby requests through $gobby carriers with a long-tail-hyphenated-description\n\nInstalled skills:\n\n- `$gobby gobby-synthetic-short` — Prefixed skill\n- `$gobby synthetic-dotted` — Uses ASP.NET and .NET daily.\n- `$gobby synthetic-empty`\n- `$gobby synthetic-hyphen` — alpha-beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi…\n- `$gobby skill synthetic-index` — Standalone index\n- `$gobby synthetic-long` — …\n- `$gobby synthetic-prefix` — Run $gobby plan or $gobby plan, not a/gobby or $gobbyx.\n- `$gobby synthetic-standards` — Synthetic coding standards\n- `$gobby synthetic-wide` — 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界…\n\nUse `$gobby <capability> references` for topics."
+  },
+  {
+   "prefix": "$gobby",
+   "ceiling": 1130,
+   "text": "Display this help immediately and finish. Make zero tool calls.\n\n# Gobby\n\nCapabilities:\n\n- `$gobby synthetic-index` — Index description.\n- `$gobby synthetic-route` — Routes $gobby requests through $gobby carriers with a long-tail-hyphenated-description\n\nInstalled skills:\n\n- `$gobby gobby-synthetic-short` — Prefixed skill\n- `$gobby synthetic-dotted` — Uses ASP.NET and .NET daily.\n- `$gobby synthetic-empty`\n- `$gobby synthetic-hyphen` — alpha-beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi…\n- `$gobby skill synthetic-index` — Standalone index\n- `$gobby synthetic-long` — …\n- `$gobby synthetic-prefix` — Run $gobby plan or $gobby plan, not a/gobby or $gobbyx.\n- `$gobby synthetic-standards` — Synthetic coding standards\n- `$gobby synthetic-wide` — 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界…\n\nUse `$gobby <capability> references` for topics."
+  },
+  {
+   "prefix": "$gobby",
+   "ceiling": 1129,
+   "text": "Display this help immediately and finish. Make zero tool calls.\n\n# Gobby\n\nCapabilities:\n\n- `$gobby synthetic-index` — Index description.\n- `$gobby synthetic-route` — Routes $gobby requests through $gobby carriers with a long-…\n\nInstalled skills:\n\n- `$gobby gobby-synthetic-short` — Prefixed skill\n- `$gobby synthetic-dotted` — Uses ASP.NET and .NET daily.\n- `$gobby synthetic-empty`\n- `$gobby synthetic-hyphen` — alpha-beta gamma delta epsilon zeta eta theta iota kappa…\n- `$gobby skill synthetic-index` — Standalone index\n- `$gobby synthetic-long` — …\n- `$gobby synthetic-prefix` — Run $gobby plan or $gobby plan, not a/gobby or $gobbyx.\n- `$gobby synthetic-standards` — Synthetic coding standards\n- `$gobby synthetic-wide` — 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界…\n\nUse `$gobby <capability> references` for topics."
+  },
+  {
+   "prefix": "$gobby",
+   "ceiling": 924,
+   "text": "Display this help immediately and finish. Make zero tool calls.\n\n# Gobby\n\nCapabilities:\n\n- `$gobby synthetic-index`\n- `$gobby synthetic-route`\n\nInstalled skills:\n\n- `$gobby gobby-synthetic-short`\n- `$gobby synthetic-dotted`\n- `$gobby synthetic-empty`\n- `$gobby synthetic-hyphen`\n- `$gobby skill synthetic-index`\n- `$gobby synthetic-long`\n- `$gobby synthetic-prefix`\n- `$gobby synthetic-standards`\n- `$gobby synthetic-wide`\n\nUse `$gobby <capability> references` for topics."
+  },
+  {
+   "prefix": "$gobby",
+   "ceiling": 471,
+   "text": "Display this help immediately and finish. Make zero tool calls.\n\nGobby help exceeds the display limit. Use `$gobby skills` to browse skills."
+  }
+ ],
+ "sizes": {
+  "/gobby": [
+   1130,
+   925,
+   472
+  ],
+  "$gobby": [
+   1130,
+   925,
+   472
+  ]
+ },
+ "wide": {
+  "chars": 471,
+  "bytes": 599,
+  "ceiling": 471,
+  "text": "Display this help immediately and finish. Make zero tool calls.\n\n# Gobby\n\nCapabilities:\n\n- `/gobby synthetic-index` — Index description.\n- `/gobby synthetic-route` — Routes /gobby requests through /gobby carriers with a long-…\n\nInstalled skills:\n\n- `/gobby synthetic-wide` — 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界…\n\nUse `/gobby <capability> references` for topics."
+ },
+ "template": {
+  "source": "Synthetic help for {{ command_prefix }}\n{{ capabilities_list }}\n--\n{{ skills_list }}",
+  "text": "Synthetic help for $gobby\n- `$gobby synthetic-index` — Index description.\n- `$gobby synthetic-route` — Routes $gobby requests through $gobby carriers with a long-tail-hyphenated-description\n--\n- `$gobby gobby-synthetic-short` — Prefixed skill\n- `$gobby synthetic-dotted` — Uses ASP.NET and .NET daily.\n- `$gobby synthetic-empty`\n- `$gobby synthetic-hyphen` — alpha-beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi…\n- `$gobby skill synthetic-index` — Standalone index\n- `$gobby synthetic-long` — …\n- `$gobby synthetic-prefix` — Run $gobby plan or $gobby plan, not a/gobby or $gobbyx.\n- `$gobby synthetic-standards` — Synthetic coding standards\n- `$gobby synthetic-wide` — 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界 界…"
+ }
+}

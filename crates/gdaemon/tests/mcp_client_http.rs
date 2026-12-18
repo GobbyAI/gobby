@@ -280,6 +280,7 @@ fn remote(transport: Transport, url: &str, bearer: &str) -> ServerSpec {
         args: Vec::new(),
         env: BTreeMap::new(),
         runtime_hook: None,
+        runtime_launch: None,
         url: Some(url.to_owned()),
         headers: BTreeMap::from([
             ("Authorization".to_owned(), format!("Bearer {bearer}")),

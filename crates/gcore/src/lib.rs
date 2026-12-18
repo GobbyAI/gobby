@@ -68,6 +68,7 @@ pub mod progress;
 pub mod project_metadata;
 pub mod pydantic_int;
 pub mod pyyaml;
+pub mod redaction;
 pub mod session_credential;
 pub mod startup_step;
 pub mod tailscale;

@@ -105,12 +105,51 @@ fn check_reported_release(
     };
     let source_identity = source_identity.or(computed_source.as_deref());
     let artifact_source = format!("artifact:{artifact_sha256}");
-    let mut identity = ReleaseIdentity {
+    let identity = ReleaseIdentity {
         version,
         source_identity: source_identity.unwrap_or(&artifact_source).into(),
         artifact_sha256,
     };
 
+    check_installed_release(
+        name,
+        candidate,
+        bin_dir,
+        workspace,
+        identity,
+        probe_version,
+        same_legacy_executable,
+    )
+}
+
+pub(super) fn recheck_component_release(
+    name: &str,
+    candidate: &Path,
+    bin_dir: &Path,
+    admitted: ReleaseIdentity,
+    probe_version: impl Fn(&Path) -> Option<String>,
+) -> Result<ReleaseIdentity, String> {
+    let workspace = !admitted.source_identity.starts_with("artifact:");
+    check_installed_release(
+        name,
+        candidate,
+        bin_dir,
+        workspace,
+        admitted,
+        probe_version,
+        native::same_legacy_executable,
+    )
+}
+
+fn check_installed_release(
+    name: &str,
+    candidate: &Path,
+    bin_dir: &Path,
+    workspace: bool,
+    mut identity: ReleaseIdentity,
+    probe_version: impl Fn(&Path) -> Option<String>,
+    same_legacy_executable: impl FnOnce(&Path, &Path) -> bool,
+) -> Result<ReleaseIdentity, String> {
     let installed = bin_dir.join(native_bin_name(name));
     let installed_version = match installed.metadata() {
         Ok(metadata) if metadata.is_file() => probe_version(&installed),
@@ -136,6 +175,7 @@ fn check_reported_release(
             "{name}: changed or unverified source under installed version {installed_version}; {remedy}"
         )
     };
+    let artifact_source = format!("artifact:{}", identity.artifact_sha256);
     let receipt = bin_dir.join(format!(".{name}-release-identity.json"));
     match receipt.try_exists() {
         Ok(true) => {

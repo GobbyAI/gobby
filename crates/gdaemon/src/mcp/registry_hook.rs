@@ -173,6 +173,12 @@ fn production_families_with_broker(
             home.0.clone(),
         ));
     }
+    if let Some(reload) = deps
+        .services
+        .get::<crate::serve::native_reload::WorkflowReload>()
+    {
+        families.push(Box::new((*reload).clone()));
+    }
     families.push(gobby_workflows::registry::contribute_session_tools(
         Arc::clone(&deps.pool),
         sessions::definition_capabilities(Arc::clone(&deps.pool)),
@@ -180,6 +186,7 @@ fn production_families_with_broker(
     families.push(crate::agent_tools::family(
         Arc::clone(&deps.pool),
         broker,
+        deps.services.get::<gobby_terminals::WorkspaceRead>(),
         #[cfg(unix)]
         deps.worker_ops.clone(),
     ));

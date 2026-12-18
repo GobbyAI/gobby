@@ -210,6 +210,12 @@ def _reject(options: Mapping[str, Any]) -> None:
         raise TypeError(f"spawn helper cannot take {sorted(rejected)}")
 
 
+def run_target() -> Callable[..., subprocess.CompletedProcess[Any]]:
+    """The function ``run`` hands its command to now, for guards that judge the real runner."""
+    scope = _command_scope.get()
+    return subprocess.run if scope is None else scope.run
+
+
 @overload
 def run(
     argv: Argv,
@@ -252,9 +258,7 @@ def run(
         timeout = options.get("timeout")
         options["timeout"] = remaining if timeout is None else min(timeout, remaining)
     command, executable, directory = _spawn_plan(argv, cwd, env)
-    scope = _command_scope.get()
-    runner = subprocess.run if scope is None else scope.run
-    return runner(  # nosec B603 # argv form, resolved executable
+    return run_target()(  # nosec B603 # argv form, resolved executable
         command,
         executable=executable,
         cwd=directory,

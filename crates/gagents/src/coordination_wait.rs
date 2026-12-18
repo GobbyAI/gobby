@@ -1,5 +1,6 @@
 //! Dormant storage and delivery for cross-session coordination waits.
 
+pub mod tools;
 pub mod worker;
 
 use std::fmt;
@@ -266,6 +267,17 @@ impl CoordinationWaits<'_> {
     }
 
     pub async fn cancel(&self, id: &str, waiter: Uuid) -> Result<CoordinationWait, WaitError> {
+        self.cancel_delivery(id, waiter)
+            .await
+            .map(|delivery| delivery.wait)
+    }
+
+    /// Cancel the caller's own wait, keeping the owner its tool answer reports.
+    async fn cancel_delivery(
+        &self,
+        id: &str,
+        waiter: Uuid,
+    ) -> Result<worker::CoordinationDelivery, WaitError> {
         self.0.transaction_with_local(Some(READ_COMMITTED), None, async |tx| {
             if tx.query_opt(
                 "SELECT id FROM coordination_waits WHERE id = $1 AND waiter_session_id = $2 FOR UPDATE",
@@ -279,7 +291,7 @@ impl CoordinationWaits<'_> {
                  WHERE id = $1 AND outcome = 'waiting'",
                 &[&id],
             ).await?;
-            read_wait(tx, id).await?.map(|state| state.delivery.wait).ok_or(WaitError::Unavailable)
+            read_wait(tx, id).await?.map(|state| state.delivery).ok_or(WaitError::Unavailable)
         }).await
     }
 }
@@ -354,14 +366,9 @@ struct StoredCondition<'a> {
 
 impl<'a> StoredCondition<'a> {
     fn new(request: WaitRequest<'a>) -> Result<Self, WaitError> {
-        if !(request.timeout_seconds > 0.0 && request.timeout_seconds <= 3600.0) {
-            return Err(WaitError::InvalidTimeout);
-        }
-        if matches!(request.condition, WaitCondition::Background(_))
-            != (request.waiter == request.owner)
-        {
-            return Err(WaitError::InvalidOwner);
-        }
+        // Python's order: the condition, a background wait's owner, the timeout, then
+        // any other wait's owner.
+        let background = matches!(request.condition, WaitCondition::Background(_));
         let (key, statuses, reply) = match request.condition {
             WaitCondition::Key(key) | WaitCondition::Background(key) => {
                 if key
@@ -385,6 +392,15 @@ impl<'a> StoredCondition<'a> {
             }
             WaitCondition::Reply => (None, None, true),
         };
+        if background && request.waiter != request.owner {
+            return Err(WaitError::InvalidOwner);
+        }
+        if !(request.timeout_seconds > 0.0 && request.timeout_seconds <= 3600.0) {
+            return Err(WaitError::InvalidTimeout);
+        }
+        if !background && request.waiter == request.owner {
+            return Err(WaitError::InvalidOwner);
+        }
         // Python uses compact json.dumps with ensure_ascii=True for this stored identity.
         let json = json!([key, statuses]).to_string();
         let mut identity = String::with_capacity(json.len());

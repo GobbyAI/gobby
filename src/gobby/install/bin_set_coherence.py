@@ -394,7 +394,7 @@ def _head_commit(workspace_root: Path | None) -> str | None:
     if workspace_root is None:
         return None
     try:
-        result = subprocess.run(
+        result = spawn.run(
             ["git", "rev-parse", "--verify", "HEAD"],
             cwd=workspace_root,
             capture_output=True,

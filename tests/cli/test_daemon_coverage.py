@@ -707,6 +707,38 @@ class TestHealthCommand:
         assert result.exit_code == 1
         assert "Gobby daemon: degraded" in result.output
         assert "hook runtime: schema_mismatch" in result.output
+        assert "Degraded services" not in result.output
+
+    @patch("gobby.cli.daemon_health.httpx.get")
+    @patch("gobby.cli.daemon_health._is_process_alive", return_value=True)
+    @patch("gobby.cli.daemon_health.probe_daemon_lock")
+    @patch("gobby.cli.daemon_health.get_gobby_home")
+    def test_health_names_the_degraded_services(
+        self,
+        mock_home: MagicMock,
+        mock_probe: MagicMock,
+        _alive: MagicMock,
+        mock_get: MagicMock,
+        runner: CliRunner,
+        tmp_path: Path,
+    ) -> None:
+        from gobby.runner_pid_file import ProbeState, SingletonProbe
+
+        mock_home.return_value = tmp_path
+        mock_probe.return_value = SingletonProbe(state=ProbeState.DAEMON, pid=12345, role="daemon")
+        mock_get.return_value.status_code = 200
+        mock_get.return_value.json.return_value = {
+            "status": "degraded",
+            "degraded_services": ["falkordb", "gterm_host"],
+            "hook_runtime": {"state": "ok"},
+        }
+        config = MagicMock(daemon_port=60887)
+
+        result = runner.invoke(health, [], obj=_cli_runtime(config), catch_exceptions=False)
+
+        assert result.exit_code == 1
+        assert "Gobby daemon: degraded" in result.output
+        assert "Degraded services: falkordb, gterm_host" in result.output
 
     @patch("gobby.cli.runtime.get_cli_runtime")
     @patch("gobby.cli.daemon_health.httpx.get")

@@ -61,7 +61,25 @@ pub struct SkillUpdate {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RegistryEvent {
-    Created { skill_id: Uuid },
-    Updated { skill_id: Uuid },
-    Deleted { skill_id: Uuid },
+    Created {
+        skill_id: Uuid,
+    },
+    Updated {
+        skill_id: Uuid,
+    },
+    Deleted {
+        skill_id: Uuid,
+    },
+    /// One bundled synchronization committed. It names no single skill.
+    BulkChanged,
+}
+
+/// What one committed bundled synchronization did to the registry.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BundledSyncReport {
+    pub synced: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub orphaned: usize,
+    pub warnings: Vec<String>,
 }

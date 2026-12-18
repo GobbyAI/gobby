@@ -14,9 +14,13 @@ holds, with the loop's own callees, catch sets and log lines:
   not scheduled, so this step is the only keepalive.
 - code-index maintenance (``code_index_maintenance_loop``): one pass with the attempt's
   code-index config, its failure caught; the missing-root observations carry across attempts.
+- service health: one bounded ping of the graph service, which marks ``falkordb`` in the
+  runner's ``degraded_services`` or clears it. ``/api/health`` reads that set and does no I/O.
+  It has no loop outside the worker. Without a configured password it clears the mark and
+  does not ping.
 
 The gates the starters check once are checked when the groups are built: a node runner builds
-neither hub-only group nor code-index maintenance (its starter follows the hub-only BM25
+no hub-only group, code-index maintenance included (its starter follows the hub-only BM25
 startup phase), capability refresh needs its service and ``refresh_enabled``, and code-index
 maintenance needs ``code_index.enabled`` and the runner's code indexer. The BM25 gate needs
 the database, so the first attempt checks it with the startup phase's own verify-and-repair
@@ -38,6 +42,7 @@ from gobby.config.code_index import CodeIndexConfig
 from gobby.llm import model_registry
 from gobby.llm.model_registry import ModelInfo
 from gobby.mcp_proxy import oauth_keepalive
+from gobby.memory.falkor_client import FalkorClient
 from gobby.providers.capabilities.refresh import CapabilityRefreshCoordinator
 from gobby.worker.periodic.runtime import GroupDef, StepContext, StepDef
 from gobby.worker.periodic.schedule import FixedDelay, Immediate
@@ -53,6 +58,14 @@ MODEL_METADATA = "model-metadata-refresh"
 CAPABILITY_REFRESH = "provider-capability-refresh"
 OAUTH_KEEPALIVE = "mcp-oauth-keepalive"
 CODE_INDEX = "code-index-maintenance"
+SERVICE_HEALTH = "service-health"
+
+GRAPH_SERVICE = "falkordb"
+GRAPH_PING_TIMEOUT_SECONDS = 5.0
+SERVICE_HEALTH_INTERVAL_SECONDS = 60
+# The worker's one live probe, until its client has closed; asyncio keeps only a weak
+# reference to a task.
+_GRAPH_PINGS: set[asyncio.Task[bool]] = set()
 
 
 async def _no_capture() -> object:
@@ -315,6 +328,68 @@ def _code_index_group(owner: object, config: Any) -> GroupDef | None:
     )
 
 
+async def _ping_graph(falkor: Any) -> bool:
+    client = FalkorClient(
+        host=falkor.host,
+        port=falkor.port,
+        password=falkor.password,
+        graph_name=falkor.graph_name,
+        timeout=5.0,
+    )
+    try:
+        return await client.ping()
+    finally:
+        await client.close()
+
+
+def _graph_ping_ended(ping: asyncio.Task[bool]) -> None:
+    """Release the task and read its error, which asyncio would otherwise log in full."""
+    _GRAPH_PINGS.discard(ping)
+    if not ping.cancelled() and (error := ping.exception()) is not None:
+        # The client holds the password, so its error text never reaches a log.
+        logger.debug("Graph service ping failed: %s", type(error).__name__)
+
+
+async def _graph_answers(falkor: Any) -> bool:
+    """Whether the graph service answers one ping within the bound, on a fresh connection.
+
+    ``asyncio.wait`` returns at the bound even when the cancelled client is stuck closing;
+    ``asyncio.timeout`` would wait for that cleanup. While an earlier probe is still closing,
+    the service counts as not answering and no second probe opens.
+    """
+    if _GRAPH_PINGS:
+        return False
+    ping = asyncio.create_task(_ping_graph(falkor), name="graph-ping")
+    _GRAPH_PINGS.add(ping)
+    ping.add_done_callback(_graph_ping_ended)
+    try:
+        done, _ = await asyncio.wait({ping}, timeout=GRAPH_PING_TIMEOUT_SECONDS)
+    finally:
+        ping.cancel()
+    return bool(done) and not ping.cancelled() and ping.exception() is None and ping.result()
+
+
+def _service_health_group(owner: object) -> GroupDef:
+    async def graph_ping(context: StepContext) -> None:
+        degraded: set[str] = cast("GobbyRunner", owner).degraded_services
+        # Read on every pass, so a configuration change needs no restart.
+        falkor = _active_config(owner).databases.falkordb
+        if not falkor.password or await _graph_answers(falkor):
+            degraded.discard(GRAPH_SERVICE)
+            return
+        if GRAPH_SERVICE not in degraded:
+            logger.warning("The graph service does not answer; health reports it degraded")
+        degraded.add(GRAPH_SERVICE)
+
+    return GroupDef(
+        name=SERVICE_HEALTH,
+        steps=(StepDef(name="graph-ping", body=graph_ping),),
+        first_run=Immediate(),
+        capture=_no_capture,
+        next_delay_ms=_fixed_delay_ms(SERVICE_HEALTH_INTERVAL_SECONDS),
+    )
+
+
 def groups(owner: object) -> tuple[GroupDef, ...]:
     """This module's groups, bound to ``owner``'s long-lived instances."""
     config = _active_config(owner)
@@ -326,4 +401,5 @@ def groups(owner: object) -> tuple[GroupDef, ...]:
     built.append(_keepalive_group(owner))
     if hub:
         built.append(_code_index_group(owner, config))
+        built.append(_service_health_group(owner))
     return tuple(definition for definition in built if definition is not None)

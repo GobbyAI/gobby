@@ -1,0 +1,492 @@
+//! Config-bound transport for the admitted AI routes.
+
+use std::ffi::{OsStr, OsString};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gobby_ai::EndpointHealthHttp;
+use gobby_ai::config::{AiConfigSnapshot, SecretSource};
+use gobby_ai::host::{
+    AiHost, CommandError, CommandOutput, GenerationTransportError, HostRequest, HostResponse,
+    TransportError,
+};
+use gobby_ai::llm::readiness::{lm_studio_load_id, strip_local_prefix};
+use gobby_core::child::{
+    CancelSignal, Capture, ChildSpec, EnvPolicy, LeaderExit, LookupMode, ProviderEnvironment,
+    RunOutcome, RunSpec, resolve_executable, run,
+};
+use gobby_core::route_family::BoxFut;
+use hyper::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use hyper::http::{Method, Uri};
+use hyper_rustls::ConfigBuilderExt;
+use rand::Rng;
+use tokio_rustls::rustls::{ClientConfig, crypto::ring};
+
+use crate::ai_transport::{
+    AiHttpTransport, Destination, PeerScope, REFUSED_DESTINATION, SystemResolver,
+};
+
+use super::generation_host::SnapshotReceiver;
+
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_COMMAND_BYTES: usize = 64 * 1024;
+const MAX_COMMAND_TIME: Duration = Duration::from_secs(300);
+
+pub(super) struct NativeHost {
+    config: SnapshotReceiver,
+    secrets: Arc<dyn SecretSource>,
+    tls: ClientConfig,
+    search_path: Option<OsString>,
+}
+
+impl NativeHost {
+    pub(super) fn new(
+        config: SnapshotReceiver,
+        secrets: Arc<dyn SecretSource>,
+    ) -> anyhow::Result<Self> {
+        let tls = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_webpki_roots()
+            .with_no_client_auth();
+        Ok(Self {
+            config,
+            secrets,
+            tls,
+            search_path: std::env::var_os("PATH").and_then(|path| {
+                std::env::join_paths(std::env::split_paths(&path).filter(|p| p.is_absolute())).ok()
+            }),
+        })
+    }
+
+    fn transport(&self, destination: Destination) -> AiHttpTransport {
+        AiHttpTransport::new(
+            vec![destination],
+            Arc::new(SystemResolver),
+            self.tls.clone(),
+            MAX_RESPONSE_BYTES,
+        )
+    }
+
+    async fn embedding(&self, request: HostRequest) -> Result<HostResponse, TransportError> {
+        let mut active = self.config.clone();
+        let config = active.borrow_and_update().clone().ok_or_else(refused)?;
+        let binding = config
+            .embedding_binding(self.secrets.as_ref())
+            .await
+            .map_err(|_| refused())?;
+        let key = binding.api_key.as_deref().filter(|key| !key.is_empty());
+        let base = binding
+            .api_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+            .or_else(|| key.map(|_| "https://api.openai.com/v1"))
+            .ok_or_else(refused)?;
+        let (leaf, credential) = match request.method {
+            Method::POST => ("embeddings", Some(key.unwrap_or("unused"))),
+            Method::GET => ("models", key),
+            _ => return Err(refused()),
+        };
+        if request.url != format!("{}/{leaf}", base.trim_end_matches('/'))
+            || !matches_credential(&request, credential)
+            || active.has_changed().unwrap_or(true)
+        {
+            return Err(refused());
+        }
+        let transport = self.transport(destination(base).ok_or_else(refused)?);
+        tokio::select! {
+            biased;
+            _ = active.changed() => Err(refused()),
+            result = transport.send(request) => result,
+        }
+    }
+}
+
+impl AiHost for NativeHost {
+    fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        Box::pin(self.embedding(request))
+    }
+
+    fn allows_generation(&self, config: &AiConfigSnapshot, endpoint: &str) -> bool {
+        endpoint_destination(&mut self.config.clone(), config, endpoint).is_some()
+    }
+
+    fn send_generation<'a>(
+        &'a self,
+        config: &'a AiConfigSnapshot,
+        endpoint: &'a str,
+        has_key: bool,
+        request: HostRequest,
+    ) -> BoxFut<'a, Result<HostResponse, GenerationTransportError>> {
+        Box::pin(async move {
+            let refused = GenerationTransportError::AuthorityRefused;
+            if has_key != request.headers.contains_key(AUTHORIZATION)
+                || request
+                    .headers
+                    .keys()
+                    .any(|name| name != AUTHORIZATION && name != CONTENT_TYPE)
+            {
+                return Err(refused);
+            }
+            let mut active = self.config.clone();
+            let destination = endpoint_destination(&mut active, config, endpoint).ok_or(refused)?;
+            let transport = self.transport(destination);
+            tokio::select! {
+                biased;
+                _ = active.changed() => Err(GenerationTransportError::AuthorityRefused),
+                result = transport.send(request) => result.map_err(GenerationTransportError::Hop),
+            }
+        })
+    }
+
+    fn run(
+        &self,
+        argv: &[&str],
+        timeout: Duration,
+    ) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        let argv: Vec<_> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        Box::pin(async move {
+            let [program, args @ ..] = argv.as_slice() else {
+                return Err(command_refused());
+            };
+            let mut active = self.config.clone();
+            let config = active
+                .borrow_and_update()
+                .clone()
+                .ok_or_else(command_refused)?;
+            let binding = config
+                .embedding_binding(self.secrets.as_ref())
+                .await
+                .map_err(|_| command_refused())?;
+            let uri = binding
+                .api_base
+                .as_deref()
+                .and_then(|base| base.trim().parse::<Uri>().ok())
+                .ok_or_else(command_refused)?;
+            let host = uri.host().ok_or_else(command_refused)?;
+            if !is_loopback(host) || !matches!(uri.scheme_str(), Some("http" | "https")) {
+                return Err(command_refused());
+            }
+            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+            let active_model = strip_local_prefix(&binding.model);
+            let leader_exit = match (program.as_str(), uri.port_u16(), args.as_slice()) {
+                // A successful start is allowed to leave the local server running.
+                ("lms", Some(1234), ["server", "start"]) => LeaderExit::Return,
+                ("lms", Some(1234), ["server", "status"] | ["ps"]) => LeaderExit::AwaitEof,
+                ("lms", Some(1234), ["load", model, "-y"])
+                    if *model == lm_studio_load_id(active_model) && model_operand(model) =>
+                {
+                    LeaderExit::AwaitEof
+                }
+                ("ollama", Some(11434), ["pull", model])
+                    if *model == active_model && model_operand(model) =>
+                {
+                    LeaderExit::AwaitEof
+                }
+                _ => return Err(command_refused()),
+            };
+            let executable = self.which(program).ok_or(CommandError::NotFound)?;
+            let mut overlay = ProviderEnvironment::new();
+            if let Some(path) = &self.search_path {
+                overlay.insert("PATH".into(), path.clone());
+            }
+            if program == "ollama" {
+                let scheme = uri.scheme_str().ok_or_else(command_refused)?;
+                overlay.insert(
+                    "OLLAMA_HOST".into(),
+                    format!("{scheme}://{host}:11434").into(),
+                );
+            }
+            let environment = ["HOME", "USER", "LOGNAME"]
+                .into_iter()
+                .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value)))
+                .collect();
+            let spec = RunSpec {
+                child: ChildSpec::new(executable, Path::new("/")).args(args).env(
+                    environment,
+                    EnvPolicy::Clear {
+                        allow: &["HOME", "USER", "LOGNAME"],
+                        overlay,
+                    },
+                ),
+                stdin: None,
+                stdout: Capture::Head(MAX_COMMAND_BYTES),
+                stderr: Capture::Head(MAX_COMMAND_BYTES),
+                leader_exit,
+            };
+            if active.has_changed().unwrap_or(true) {
+                return Err(command_refused());
+            }
+            let deadline = Instant::now() + timeout.min(MAX_COMMAND_TIME);
+            let outcome = tokio::select! {
+                biased;
+                _ = active.changed() => return Err(command_refused()),
+                result = run(spec, deadline, CancelSignal::new()) => result,
+            };
+            let (code, capture) = match outcome {
+                RunOutcome::Exited { code, capture, .. } => (Some(code), capture),
+                RunOutcome::Signaled { capture, .. } => (None, capture),
+                RunOutcome::TimedOut { .. } => return Err(CommandError::Timeout),
+                _ => return Err(command_refused()),
+            };
+            if capture.io.is_some()
+                || capture.stdout_total > MAX_COMMAND_BYTES as u64
+                || capture.stderr_total > MAX_COMMAND_BYTES as u64
+            {
+                return Err(CommandError::Other(
+                    "AI readiness command output unavailable".into(),
+                ));
+            }
+            Ok(CommandOutput {
+                code,
+                stdout: String::from_utf8_lossy(&capture.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&capture.stderr).into_owned(),
+            })
+        })
+    }
+
+    fn which(&self, name: &str) -> Option<PathBuf> {
+        if !matches!(
+            name,
+            "claude" | "codex" | "droid" | "grok" | "agy" | "lms" | "ollama"
+        ) {
+            return None;
+        }
+        resolve_executable(
+            OsStr::new(name),
+            Path::new("/"),
+            self.search_path.as_deref(),
+            LookupMode::AbsolutePathOnly,
+        )
+        .map(PathBuf::from)
+    }
+
+    fn jitter(&self, low: f64, high: f64) -> f64 {
+        rand::thread_rng().gen_range(low..=high)
+    }
+}
+
+impl EndpointHealthHttp for NativeHost {
+    fn send(
+        &self,
+        snapshot: Arc<AiConfigSnapshot>,
+        request: HostRequest,
+    ) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        Box::pin(async move {
+            if request.method != Method::GET
+                || request.headers.keys().any(|name| name != AUTHORIZATION)
+            {
+                return Err(refused());
+            }
+            // The health owner holds the sampled snapshot and cancels this future on publication.
+            // Match the probe's exact model-list URL to its configured endpoint before dialing.
+            for endpoint in snapshot.generation_endpoints().into_values() {
+                let uri: Uri = match endpoint.api_base.parse() {
+                    Ok(uri) => uri,
+                    Err(_) => continue,
+                };
+                let Some(authority) = uri.authority() else {
+                    continue;
+                };
+                let Some(scheme) = uri.scheme_str() else {
+                    continue;
+                };
+                if request.url != format!("{scheme}://{authority}/v1/models") {
+                    continue;
+                }
+                let transport =
+                    self.transport(destination(&endpoint.api_base).ok_or_else(refused)?);
+                return transport.send(request).await;
+            }
+            Err(refused())
+        })
+    }
+}
+
+fn matches_credential(request: &HostRequest, key: Option<&str>) -> bool {
+    let mut credentials = request.headers.get_all(AUTHORIZATION).iter();
+    let matches = match (credentials.next(), key) {
+        (None, None) => true,
+        (Some(header), Some(key)) => header.as_bytes() == format!("Bearer {key}").as_bytes(),
+        _ => false,
+    };
+    matches
+        && credentials.next().is_none()
+        && request
+            .headers
+            .keys()
+            .all(|name| name == AUTHORIZATION || name == CONTENT_TYPE)
+}
+
+fn endpoint_destination(
+    active: &mut SnapshotReceiver,
+    config: &AiConfigSnapshot,
+    endpoint: &str,
+) -> Option<Destination> {
+    if active.has_changed().is_err()
+        || !active
+            .borrow_and_update()
+            .as_deref()
+            .is_some_and(|current| std::ptr::eq(current, config))
+    {
+        return None;
+    }
+    destination(&config.generation_endpoints().remove(endpoint)?.api_base)
+}
+
+fn destination(base: &str) -> Option<Destination> {
+    let uri: Uri = base.parse().ok()?;
+    let peers = if is_loopback(uri.host()?) {
+        PeerScope::Loopback
+    } else if uri.scheme_str() == Some("https") {
+        PeerScope::Public
+    } else {
+        return None;
+    };
+    Destination::new(base, peers)
+}
+
+fn is_loopback(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn model_operand(model: &str) -> bool {
+    !model.is_empty()
+        && !model.starts_with('-')
+        && !model
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+fn command_refused() -> CommandError {
+    CommandError::Other("AI readiness command is unavailable".into())
+}
+
+fn refused() -> TransportError {
+    TransportError::Other(REFUSED_DESTINATION.into())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use serde_json::json;
+    use tokio::sync::watch;
+
+    use super::super::{DormantAiHost, publish_ai_config, tests::active_state};
+    use super::*;
+
+    #[tokio::test]
+    async fn native_embedding_host_runs_only_configured_local_readiness_commands() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin = tempfile::tempdir().unwrap();
+        for name in ["lms", "ollama"] {
+            let executable = bin.path().join(name);
+            std::fs::write(
+                &executable,
+                "#!/bin/sh\nset -eu\ntest -z \"${DATABASE_URL-}\"\nprintf '%s\\n' \"$*\" \"${OLLAMA_HOST-}\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (publisher, config) = watch::channel(None);
+        let rejected = AtomicBool::new(false);
+        let publish = |revision, base, model| {
+            publish_ai_config(
+                Some(active_state(
+                    revision,
+                    json!({
+                        "ai.embeddings.api_base": base,
+                        "ai.embeddings.dim": 2,
+                        "ai.embeddings.model": model,
+                    }),
+                )),
+                "fixture",
+                &publisher,
+                &rejected,
+            );
+        };
+        let mut host = NativeHost::new(config, Arc::new(DormantAiHost)).unwrap();
+        host.search_path = Some(bin.path().as_os_str().to_owned());
+        let command_timeout = Duration::from_secs(5);
+        let model = "text-embedding-fixture@q8_0";
+        publish(
+            1,
+            "http://127.0.0.1:1234/v1",
+            "local:lm-studio/text-embedding-fixture@q8_0",
+        );
+        assert_eq!(host.which("lms").unwrap(), bin.path().join("lms"));
+        for (args, expected) in [
+            (&["lms", "server", "status"][..], "server status"),
+            (&["lms", "server", "start"][..], "server start"),
+            (&["lms", "ps"][..], "ps"),
+            (
+                &["lms", "load", model, "-y"][..],
+                "load text-embedding-fixture@q8_0 -y",
+            ),
+        ] {
+            let output = host.run(args, command_timeout).await.unwrap();
+            assert_eq!(output.code, Some(0));
+            assert_eq!(output.stdout.trim(), expected);
+        }
+        for args in [
+            &["lms", "load", "--help", "-y"][..],
+            &["lms", "load", "text-embedding-retired@q8_0", "-y"][..],
+            &["lms", "server", "stop"][..],
+            &["ollama", "pull", model][..],
+        ] {
+            assert!(host.run(args, command_timeout).await.is_err());
+        }
+
+        publish(2, "http://127.0.0.1:1234/v1", "embedding-without-a-load-id");
+        let fallback = "qwen/qwen3-embedding-0.6b@q8_0";
+        let loaded = host
+            .run(&["lms", "load", fallback, "-y"], command_timeout)
+            .await
+            .unwrap();
+        assert_eq!(loaded.code, Some(0));
+        assert_eq!(loaded.stdout.trim(), format!("load {fallback} -y"));
+        assert!(
+            host.run(&["lms", "load", model, "-y"], command_timeout)
+                .await
+                .is_err()
+        );
+
+        publish(
+            3,
+            "http://127.0.0.1:11434/v1",
+            "local:ollama/text-embedding-fixture@q8_0",
+        );
+        let pulled = host
+            .run(&["ollama", "pull", model], command_timeout)
+            .await
+            .unwrap();
+        assert_eq!(pulled.code, Some(0));
+        assert_eq!(
+            pulled.stdout.trim(),
+            "pull text-embedding-fixture@q8_0\nhttp://127.0.0.1:11434"
+        );
+        assert!(
+            host.run(&["ollama", "pull", "unconfigured"], command_timeout)
+                .await
+                .is_err()
+        );
+        assert!(
+            host.run(&["lms", "server", "start"], command_timeout)
+                .await
+                .is_err()
+        );
+
+        publish(4, "https://example.invalid:11434/v1", model);
+        assert!(
+            host.run(&["ollama", "pull", model], command_timeout)
+                .await
+                .is_err()
+        );
+    }
+}

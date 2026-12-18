@@ -41,7 +41,53 @@ pub async fn take_marker(
     proof: Option<&dyn SameTerminal>,
     now: DateTime<Utc>,
 ) -> Result<Option<TakenMarker>, TransactionError> {
+    take_marker_matching(
+        pool,
+        scope,
+        session_id,
+        (source, external_id),
+        proof,
+        now,
+        None,
+    )
+    .await
+}
+
+/// Take only the continuation marker associated with a verified compact receipt.
+pub async fn take_marker_for_attempt(
+    pool: &Pool,
+    scope: HookMutationScope,
+    session_id: Uuid,
+    identity: (&str, &str),
+    proof: Option<&dyn SameTerminal>,
+    now: DateTime<Utc>,
+    attempt_id: &str,
+) -> Result<Option<TakenMarker>, TransactionError> {
+    take_marker_matching(
+        pool,
+        scope,
+        session_id,
+        identity,
+        proof,
+        now,
+        Some(attempt_id),
+    )
+    .await
+}
+
+async fn take_marker_matching(
+    pool: &Pool,
+    scope: HookMutationScope,
+    session_id: Uuid,
+    (source, external_id): (&str, &str),
+    proof: Option<&dyn SameTerminal>,
+    now: DateTime<Utc>,
+    attempt_id: Option<&str>,
+) -> Result<Option<TakenMarker>, TransactionError> {
     let pid = proof.map(|proof| proof.pid().to_string());
+    let matches_attempt = |marker: Option<&Value>| {
+        attempt_id.is_none_or(|expected| crate::handoff_state::names_attempt(marker, expected))
+    };
     pool.transaction(None, async |tx| {
         // Lock sessions in a common order before locking their variables. The
         // PID narrows the scan. The live proof must still verify locked context.
@@ -68,11 +114,16 @@ pub async fn take_marker(
         let Some(target) = rows.iter().find(|row| row.get::<_, Uuid>(0) == session_id) else {
             return Ok(None);
         };
-        if let Some(variables) = lock_variables(tx, session_id).await?
-            && let Some(marker) = take_locked(tx, target, variables).await?
-            && fresh(&marker.payload, now)
-        {
-            return Ok(Some(marker));
+        if let Some(variables) = lock_variables(tx, session_id).await? {
+            let marker = variables.get(MARKER);
+            if marker.is_some() && !matches_attempt(marker) {
+                return Ok(None);
+            }
+            if let Some(marker) = take_locked(tx, target, variables).await?
+                && fresh(&marker.payload, now)
+            {
+                return Ok(Some(marker));
+            }
         }
         let (Some(proof), Some(target_context)) = (proof, target.get::<_, Option<Value>>(1)) else {
             return Ok(None);
@@ -90,7 +141,9 @@ pub async fn take_marker(
             let Some(variables) = lock_variables(tx, sibling_id).await? else {
                 continue;
             };
-            if !variables.get(MARKER).is_some_and(Value::is_object) {
+            if !variables.get(MARKER).is_some_and(Value::is_object)
+                || !matches_attempt(variables.get(MARKER))
+            {
                 continue;
             }
             let Some(context) = row.get::<_, Option<Value>>(1) else {

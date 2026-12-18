@@ -432,8 +432,10 @@ impl Executor {
 
     /// The failure handler (`pipeline_executor.py:819-892`): mark the running step and the
     /// execution failed, then deliver, emit `pipeline_failed`, notify and close the session.
-    /// Storage failures inside the handler are ignored; the original error is returned.
-    async fn fail(&self, run: &mut Run<'_>, error: ExecError) -> ExecError {
+    /// The failed status write stores the error as the run's failure marker. When that write
+    /// errors, the effects still run and the caller receives the store error; any other
+    /// storage failure inside the handler is ignored and the original error is returned.
+    async fn fail(&self, run: &mut Run<'_>, mut error: ExecError) -> ExecError {
         let text = error.to_string();
         if let Some(step) = run.running_step {
             let update = crate::executions::StepUpdate {
@@ -444,17 +446,14 @@ impl Executor {
             let _ = self.store.update_step_execution(step, update).await;
         }
         let outputs = python_json(&json!({"error": text}));
-        if let Ok(Some(failed)) = self
+        match self
             .store
-            .update_execution_status(
-                run.execution.id,
-                ExecutionStatus::Failed,
-                None,
-                Some(&outputs),
-            )
+            .fail_execution(run.execution.id, Some(&outputs), &text)
             .await
         {
-            run.execution = failed;
+            Ok(Some(failed)) => run.execution = failed,
+            Ok(None) => {}
+            Err(store) => error = ExecError::Store(store),
         }
         if let Some(delivery) = &self.delivery {
             delivery

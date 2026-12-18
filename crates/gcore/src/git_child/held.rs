@@ -11,12 +11,32 @@ use tokio::process::Command;
 
 const FALLBACK_PATHS: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
 
+/// [`run_git_in_held_directory`] that keeps at most `cap` bytes from each pipe and fails,
+/// with no partial output, when either pipe carries more.
+pub async fn run_git_in_held_directory_capped(
+    root: &OwnedFd,
+    command: Command,
+    timeout: Duration,
+    cap: u64,
+) -> io::Result<Output> {
+    run_in_held_directory(root, command, timeout, Some(cap)).await
+}
+
 /// Run a caller-configured Git command under a deadline in the held directory.
 /// Repository and Git configuration admission belong to the caller.
 pub async fn run_git_in_held_directory(
     root: &OwnedFd,
+    command: Command,
+    timeout: Duration,
+) -> io::Result<Output> {
+    run_in_held_directory(root, command, timeout, None).await
+}
+
+async fn run_in_held_directory(
+    root: &OwnedFd,
     mut command: Command,
     timeout: Duration,
+    cap: Option<u64>,
 ) -> io::Result<Output> {
     crate::held_directory::start_in(command.as_std_mut(), root.try_clone()?);
     let mut child = command
@@ -30,7 +50,8 @@ pub async fn run_git_in_held_directory(
     let mut group = Group(child.id().and_then(|id| id.try_into().ok()));
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let finished = async {
-        let (stdout, stderr) = tokio::try_join!(read(stdout), read(stderr))?;
+        // A pipe past its cap fails the join at once; the group drop then kills the child.
+        let (stdout, stderr) = tokio::try_join!(read(stdout, cap), read(stderr, cap))?;
         let status = child.wait().await?;
         io::Result::Ok(Output {
             status,
@@ -56,10 +77,24 @@ impl Drop for Group {
     }
 }
 
-async fn read(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
+async fn read(pipe: Option<impl AsyncRead + Unpin>, cap: Option<u64>) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    if let Some(mut pipe) = pipe {
+    let Some(mut pipe) = pipe else {
+        return Ok(bytes);
+    };
+    let Some(cap) = cap else {
         pipe.read_to_end(&mut bytes).await?;
+        return Ok(bytes);
+    };
+    // One byte past the cap is enough to know the pipe carries more.
+    pipe.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "child output past its cap",
+        ));
     }
     Ok(bytes)
 }
@@ -75,4 +110,39 @@ fn search_path() -> OsString {
         }
     }
     env::join_paths(directories).unwrap_or(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+
+    use super::*;
+
+    #[test]
+    fn capped_run_refuses_a_pipe_past_its_cap() {
+        let directory = tempfile::tempdir().expect("held directory");
+        let root = OwnedFd::from(File::open(directory.path()).expect("open held directory"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("capped run runtime");
+        let run = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            runtime.block_on(run_git_in_held_directory_capped(
+                &root,
+                command,
+                Duration::from_secs(10),
+                4,
+            ))
+        };
+
+        let within = run("printf 1234; printf 5678 >&2").expect("output at the cap");
+        assert_eq!(
+            (within.stdout.as_slice(), within.stderr.as_slice()),
+            (&b"1234"[..], &b"5678"[..])
+        );
+        assert!(run("printf 12345").is_err(), "stdout past the cap");
+        assert!(run("printf 12345 >&2").is_err(), "stderr past the cap");
+    }
 }

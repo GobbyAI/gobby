@@ -68,6 +68,11 @@ services:
         PG_SEARCH_SHA256: ${GOBBY_PG_SEARCH_SHA256}
     image: gobby-postgres-local:18-pgsearch
     container_name: gobby-postgres
+    # Docker's init is PID 1, so a health probe's orphaned psql is reaped there. As PID 1,
+    # Postgres would see that orphan die and restart every backend.
+    init: true
+    # Docker's 64 MB default runs out under parallel queries.
+    shm_size: 256mb
     command:
       - postgres
       - -c

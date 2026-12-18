@@ -1,5 +1,6 @@
-//! Publication receipts for native config PATCH.
+//! Publication receipts for native config PATCH, and the scope of a config write's secrets.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -8,9 +9,13 @@ use axum::http::{Method, Request, StatusCode, header::CONTENT_TYPE};
 use gobby_core::family::FamilyContext;
 use gobby_core::grant::deployment_token;
 use gobby_core::route_family::RouteFamily;
+use gobby_runtime::config_write::{self, ConfigWrite};
+use gobby_runtime::secrets::SecretStore;
+use gobby_runtime::validation::candidate::{ConfigPatch, SecretUpdate};
 use gobby_runtime::{NativeConfigPatch, PUBLIC_CONFIG_VALUES_PATH, RuntimeFamily};
 use serde_json::json;
 use tokio::time::{Instant, interval, timeout};
+use uuid::Uuid;
 
 use super::common::{CONFIG_REVISION, api_key_admission, call, database_case, json_body, pool};
 
@@ -117,6 +122,65 @@ async fn write_wait_answers_or_reports_reconcile_failed() -> Result<()> {
             }),
         );
         assert_eq!(context.config_epoch().revision, revision);
+        Ok(())
+    })
+    .await
+}
+
+/// The public PATCH refuses secret keys, so this drives the writer behind it and behind the
+/// secrets route.
+#[tokio::test]
+async fn secret_updates_use_scoped_secrets_set() -> Result<()> {
+    database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let pool = pool(&db.url)?;
+        let store = SecretStore::new(pool.clone(), home.path().to_owned());
+        store.ensure_ready().await?;
+        let project = Uuid::new_v4();
+        db.seed_project(project).await?;
+        store
+            .set_in("mine", "project-value", "mcp_server", None, Some(project))
+            .await?;
+        let client = pool.get().await?;
+        client
+            .execute("UPDATE config_state SET revision = $1", &[&CONFIG_REVISION])
+            .await?;
+
+        for (revision, value) in [(CONFIG_REVISION, "first"), (CONFIG_REVISION + 1, "second")] {
+            let update = SecretUpdate {
+                plaintext: value.to_owned(),
+                name: Some("mine".to_owned()),
+                category: "general".to_owned(),
+                description: None,
+            };
+            let patch = ConfigPatch {
+                values: Vec::new(),
+                unset: BTreeSet::new(),
+                secrets: vec![("databases.qdrant.api_key".to_owned(), update)],
+            };
+            let write = ConfigWrite {
+                patch: &patch,
+                expected_revision: revision,
+                source: "user",
+                allow_internal: false,
+                namespace: None,
+            };
+            config_write::commit(&pool, &store, &write).await?;
+            assert!(
+                store.secret("mine").await?.as_deref() == Some(value),
+                "the config update is not stored as the global secret"
+            );
+            assert!(
+                store.secret_scoped("mine", Some(project)).await?.as_deref()
+                    == Some("project-value"),
+                "the config update changed the project's secret"
+            );
+        }
+        let rows: i64 = client
+            .query_one("SELECT count(*) FROM secrets WHERE name = 'mine'", &[])
+            .await?
+            .get(0);
+        assert_eq!(rows, 2, "a config update made a new row");
         Ok(())
     })
     .await
