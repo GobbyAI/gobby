@@ -642,3 +642,305 @@ async fn test_mailbox_failure_cannot_start_responder_turn() {
         "delivery failure feedback"
     );
 }
+
+// ---- witnesses ----------------------------------------------------------------------------
+//
+// Native witnesses beyond the Python oracle's inbound cases. They pin behavior the 13 ported
+// cases do not read: the agent-menu pass-through, the decision-answer wake, the durable
+// operator path and the feedback reply destination. `RecordingComms` wraps the harness fake
+// unchanged and records the calls it does not keep.
+
+/// Delegates to `FakeComms`, and records wakes, operator-message completions and feedback
+/// metadata.
+struct RecordingComms {
+    inner: Arc<FakeComms>,
+    wake_failure: bool,
+    wakes: Mutex<Vec<Uuid>>,
+    completions: Mutex<Vec<(Uuid, Uuid)>>,
+    feedback_metadata: Mutex<Vec<Map<String, Value>>>,
+}
+
+impl ActionComms for RecordingComms {
+    fn channel_by_name<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFut<'a, Result<Option<ChannelConfig>, StoreError>> {
+        self.inner.channel_by_name(name)
+    }
+
+    fn resolve_session_reference<'a>(
+        &'a self,
+        reference: &'a str,
+        project_id: Option<Uuid>,
+    ) -> BoxFut<'a, Result<Option<Uuid>, StoreError>> {
+        self.inner.resolve_session_reference(reference, project_id)
+    }
+
+    fn session(&self, session_id: Uuid) -> BoxFut<'_, Result<Option<ActionSession>, StoreError>> {
+        self.inner.session(session_id)
+    }
+
+    fn mailbox_send(
+        &self,
+        delivery: MailboxDelivery,
+    ) -> BoxFut<'_, Result<MailboxReceipt, ActionError>> {
+        self.inner.mailbox_send(delivery)
+    }
+
+    fn wake_committed(&self, message_id: Uuid) -> BoxFut<'_, Result<(), ActionError>> {
+        Box::pin(async move {
+            lock(&self.wakes).push(message_id);
+            if self.wake_failure {
+                return Err(ActionError::Mailbox);
+            }
+            Ok(())
+        })
+    }
+
+    fn will_respond<'a>(&'a self, message: &'a CommsMessage) -> BoxFut<'a, bool> {
+        self.inner.will_respond(message)
+    }
+
+    fn operator_conversation<'a>(
+        &'a self,
+        channel_name: &'a str,
+    ) -> BoxFut<'a, Result<Option<OperatorConversation>, StoreError>> {
+        self.inner.operator_conversation(channel_name)
+    }
+
+    fn message_by_platform_id<'a>(
+        &'a self,
+        channel_name: &'a str,
+        platform_message_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<CommsMessage>, StoreError>> {
+        self.inner
+            .message_by_platform_id(channel_name, platform_message_id)
+    }
+
+    fn list_attachments(
+        &self,
+        message_id: Uuid,
+    ) -> BoxFut<'_, Result<Vec<StoredAttachment>, StoreError>> {
+        self.inner.list_attachments(message_id)
+    }
+
+    fn complete_operator_message(
+        &self,
+        message_id: Uuid,
+        session_id: Uuid,
+    ) -> BoxFut<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            lock(&self.completions).push((message_id, session_id));
+            Ok(())
+        })
+    }
+
+    fn send_message<'a>(
+        &'a self,
+        channel_name: &'a str,
+        content: &'a str,
+        session_id: Option<Uuid>,
+        metadata: Map<String, Value>,
+    ) -> BoxFut<'a, Result<(), AdapterError>> {
+        lock(&self.feedback_metadata).push(metadata.clone());
+        self.inner
+            .send_message(channel_name, content, session_id, metadata)
+    }
+}
+
+struct Witness {
+    controller: TelegramActionController,
+    comms: Arc<RecordingComms>,
+}
+
+impl Witness {
+    fn new(session: ActionSession, wake_failure: bool) -> Self {
+        let inner = Arc::new(FakeComms::new());
+        inner.state().sessions = vec![session];
+        let comms = Arc::new(RecordingComms {
+            inner,
+            wake_failure,
+            wakes: Mutex::new(Vec::new()),
+            completions: Mutex::new(Vec::new()),
+            feedback_metadata: Mutex::new(Vec::new()),
+        });
+        let controller = TelegramActionController::new(comms.clone(), SYSTEM_SESSION_ID);
+        Self { controller, comms }
+    }
+
+    fn live() -> Self {
+        Self::new(terminal_session("active", None), false)
+    }
+
+    fn fake(&self) -> MutexGuard<'_, CommsState> {
+        self.comms.inner.state()
+    }
+
+    async fn handle(&self, message: &CommsMessage) -> bool {
+        match self.controller.handle(CHANNEL, message).await {
+            Ok(handled) => handled,
+            Err(error) => panic!("handle failed: {error:?}"),
+        }
+    }
+
+    fn wakes(&self) -> Vec<Uuid> {
+        lock(&self.comms.wakes).clone()
+    }
+
+    fn completions(&self) -> Vec<(Uuid, Uuid)> {
+        lock(&self.comms.completions).clone()
+    }
+
+    fn feedback_metadata(&self) -> Vec<Map<String, Value>> {
+        lock(&self.comms.feedback_metadata).clone()
+    }
+
+    /// Nothing was delivered, sent, resolved, asked of the responder or woken.
+    fn assert_untouched(&self, case: &str) {
+        let state = self.fake();
+        assert!(state.deliveries.is_empty(), "no mailbox send: {case}");
+        assert!(state.sent.is_empty(), "no feedback: {case}");
+        assert!(
+            state.resolve_calls.is_empty(),
+            "no session resolution: {case}"
+        );
+        assert!(
+            state.respond_checks.is_empty(),
+            "no responder check: {case}"
+        );
+        drop(state);
+        assert!(self.wakes().is_empty(), "no wake: {case}");
+        assert!(self.completions().is_empty(), "no completion: {case}");
+    }
+}
+
+fn as_map(value: Value) -> Map<String, Value> {
+    value.as_object().expect("metadata object").clone()
+}
+
+// ---- witness cases ------------------------------------------------------------------------
+
+/// The agent menu belongs to a later port: its callback and the `/agent` command are left
+/// unhandled with no side effect, even when the message names a live session.
+#[tokio::test]
+async fn witness_agent_menu_passes_through_without_side_effects() {
+    let cases = [
+        message(
+            "agents",
+            "callback",
+            json!({
+                "callback_action": "agent_target",
+                "callback_value": "page:2",
+                "callback_session_id": SESSION_ID.to_string(),
+            }),
+        ),
+        text("/agent"),
+        text("  /Agent@gobby_bot more"),
+    ];
+    for message in cases {
+        let witness = Witness::live();
+        let case = format!("{} {}", message.content_type, message.content);
+
+        assert!(!witness.handle(&message).await, "{case}");
+
+        witness.assert_untouched(&case);
+    }
+}
+
+/// A decision answer accepted for the mailbox only needs its committed row woken, best
+/// effort; a responder answer is the responder's. Neither is delivered again.
+#[tokio::test]
+async fn witness_answer_delivery_wakes_the_committed_row_only() {
+    for wake_failure in [false, true] {
+        let witness = Witness::new(terminal_session("active", None), wake_failure);
+        let message = message("Yes", "text", json!({"answer_delivery": "mailbox"}));
+
+        assert!(
+            !witness.handle(&message).await,
+            "wake failure {wake_failure}"
+        );
+
+        assert_eq!(witness.wakes(), vec![message.id]);
+        let state = witness.fake();
+        assert!(state.deliveries.is_empty(), "no second mailbox send");
+        assert!(state.sent.is_empty(), "no feedback");
+    }
+
+    let witness = Witness::live();
+    let message = message("Yes", "text", json!({"answer_delivery": "responder"}));
+
+    assert!(!witness.handle(&message).await);
+
+    witness.assert_untouched("responder answer");
+}
+
+/// A durable operator message carries its own id into the mailbox and is completed once
+/// delivered; a failed delivery stays pending for the retry and asks nothing of the operator.
+#[tokio::test]
+async fn witness_operator_pending_delivery_is_durable() {
+    let witness = Witness::live();
+    let message = message("deploy", "text", json!({"operator_pending": true}));
+
+    assert!(witness.handle(&message).await);
+
+    let delivery = witness.comms.inner.delivery();
+    assert_eq!(delivery.message_id, Some(message.id));
+    assert_eq!(delivery.from_session_id, SYSTEM_SESSION_ID);
+    assert_eq!(delivery.message_type, "telegram_message");
+    assert!(delivery.preserve_content);
+    assert_eq!(witness.completions(), vec![(message.id, SESSION_ID)]);
+    assert!(witness.fake().sent.is_empty(), "no feedback");
+
+    let witness = Witness::live();
+
+    assert!(witness.handle(&text("deploy")).await);
+
+    assert_eq!(witness.comms.inner.delivery().message_id, None);
+    assert!(
+        witness.completions().is_empty(),
+        "only durable input completes"
+    );
+
+    let witness = Witness::live();
+    witness.fake().mailbox_failure = true;
+
+    assert!(witness.handle(&message).await);
+
+    assert_eq!(witness.comms.inner.deliveries().len(), 1, "one attempt");
+    assert!(
+        witness.completions().is_empty(),
+        "failed delivery stays pending"
+    );
+    assert!(witness.fake().sent.is_empty(), "no resend request");
+}
+
+/// Feedback answers in the inbound chat and its forum topic, tied to no session.
+#[tokio::test]
+async fn witness_feedback_replies_in_the_inbound_chat_and_topic() {
+    let witness = Witness::new(terminal_session("expired", Some(7)), false);
+    let message = message(
+        "still there?",
+        "text",
+        json!({"session_route": "reply", "message_thread_id": 17}),
+    );
+
+    assert!(witness.handle(&message).await);
+
+    assert_eq!(witness.comms.inner.feedback().session_id, None);
+    assert_eq!(
+        witness.feedback_metadata(),
+        vec![as_map(
+            json!({"platform_destination": "chat-1", "thread_id": "17"})
+        )]
+    );
+
+    let witness = Witness::live();
+    witness.fake().mailbox_failure = true;
+
+    assert!(witness.handle(&text("reply")).await);
+
+    assert_eq!(
+        witness.feedback_metadata(),
+        vec![as_map(json!({"platform_destination": "chat-1"}))]
+    );
+}
