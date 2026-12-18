@@ -28,3 +28,10 @@ def test_host_config_ranges_reject_and_admit_maximum() -> None:
         TerminalHostConfig(max_attachments_total=3)
     with pytest.raises(ValidationError):
         TerminalHostConfig(native_scrollback_max_lines=499)
+
+
+def test_launchd_job_defaults_off() -> None:
+    assert TerminalHostConfig().launchd_job is False
+    assert TerminalHostConfig.model_validate({"launchd_job": True}).launchd_job is True
+    with pytest.raises(ValidationError):
+        TerminalHostConfig.model_validate({"launchd_job": None})
