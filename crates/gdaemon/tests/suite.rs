@@ -72,6 +72,9 @@ mod ag4_checkouts_admission;
 mod ag4_checkouts_cleanup;
 mod ag4_checkouts_delete;
 
+#[path = "ag4_cargo_target_link.rs"]
+#[cfg(unix)]
+mod ag4_cargo_target_link;
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;
 #[path = "ag4_checkouts_create.rs"]

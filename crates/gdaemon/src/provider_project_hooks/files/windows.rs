@@ -78,6 +78,10 @@ impl Held {
         std::os::windows::fs::symlink_dir(target, self.path.join(name))
     }
 
+    pub(super) fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
+        fs::read_link(self.path.join(name))
+    }
+
     fn open_entry(&self, name: &OsStr, options: &mut OpenOptions) -> io::Result<File> {
         let file = options
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
