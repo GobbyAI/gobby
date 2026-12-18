@@ -81,6 +81,10 @@ def test_every_operation_group_has_corpus_cases() -> None:
             family_cases.test_code_index_maintenance_failure_is_caught_and_the_next_iteration_runs,
             family_cases.test_code_index_gate_withholds_the_group,
         ),
+        family_cases.SERVICE_HEALTH: (
+            family_cases.test_service_health_marks_an_unanswered_ping_and_clears_it_on_recovery,
+            family_cases.test_service_health_marks_a_hung_graph_service_within_its_bound,
+        ),
     }
     assert covered.isdisjoint(call_cases)
     covered.update(call_cases)

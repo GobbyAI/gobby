@@ -84,7 +84,8 @@ def _restart_start_refusal() -> str | None:
     """Name why the start half would fail, or None, before the daemon stops.
 
     The HTTP restart stops the daemon as the CLI restart does, so it proves the same
-    start half with its own runtime. It runs in a worker thread: the proof does git
+    start half with its own runtime. An unhealthy managed service only warns here, as it
+    does for a plain CLI restart. It runs in a worker thread: the proof does git, Docker
     and DB I/O.
     """
     from gobby.cli.daemon_preflight import restart_start_refusal
@@ -92,7 +93,7 @@ def _restart_start_refusal() -> str | None:
 
     runtime = CliRuntime(config_file=None)
     try:
-        return restart_start_refusal(runtime)
+        return restart_start_refusal(runtime, warn_unhealthy_services=logger.warning)
     finally:
         runtime.close()
 
