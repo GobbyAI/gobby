@@ -45,14 +45,14 @@ pub(super) async fn record_confirmed_exit(
     Ok(())
 }
 
-pub(super) async fn observe_process_exit(
+pub(super) async fn observe_process_exit<H: super::OwnedHost>(
     inner: &super::Inner,
     known: &mut Option<ObservedHost>,
-    child: &mut Option<tokio::process::Child>,
+    child: &mut Option<H>,
 ) -> Result<(), HostFailure> {
-    let owned_pid = child.as_ref().and_then(tokio::process::Child::id);
+    let owned_pid = child.as_ref().and_then(super::OwnedHost::pid);
     let owned_exited = match child.as_mut() {
-        Some(child) => child.try_wait().map_err(super::pre_io)?.is_some(),
+        Some(child) => child.try_exited()?,
         None => false,
     };
     if let Some(observed) = known.as_mut() {

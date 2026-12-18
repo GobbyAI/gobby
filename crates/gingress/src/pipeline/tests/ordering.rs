@@ -7,7 +7,7 @@ use gobby_workflows::{
     engine::{
         driver::{
             AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot,
-            PassProject, RuleDriver,
+            PassProject, RuleDriver, SessionBinding,
         },
         pass::Outcome,
         receipt_effects::StagedEffects,
@@ -75,6 +75,14 @@ struct Script {
     recorded_rule: Option<corpus::RecordedRule>,
     has_handler: bool,
     bind_session: bool,
+    /// What the two admission steps and a start's reconcile hand back, in order.
+    prepared_binding: Option<SessionBinding>,
+    activated_binding: Option<SessionBinding>,
+    reconciled_binding: Option<SessionBinding>,
+    /// The provider session id the start handler writes over the delivery's.
+    rewritten_session_id: Option<&'static str>,
+    /// The binding the activation and the rule pass received, in order.
+    bindings: Mutex<Vec<(Action, Option<SessionBinding>)>>,
     prepare_error: Option<DispatchError>,
     project_error: Option<DispatchError>,
     webhook_response: Option<HookResponse>,
@@ -111,6 +119,11 @@ impl Script {
             recorded_rule: None,
             has_handler: true,
             bind_session: true,
+            prepared_binding: None,
+            activated_binding: None,
+            reconciled_binding: None,
+            rewritten_session_id: None,
+            bindings: Mutex::new(vec![]),
             prepare_error: None,
             project_error: None,
             webhook_response: None,
@@ -227,6 +240,7 @@ impl SessionPreparation for Script {
         scope: EpochScope,
         _: Option<&'a CachedProjectSession>,
         deadline: Instant,
+        binding: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async move {
             self.call(Action::Prepare);
@@ -236,6 +250,9 @@ impl SessionPreparation for Script {
             *self.lifecycle.lock().unwrap() = Some(event.lifecycle.clone());
             if let Some(error) = &self.prepare_error {
                 return Err(error.clone());
+            }
+            if let Some(prepared) = &self.prepared_binding {
+                *binding = Some(prepared.clone());
             }
             if self.bind_session && event.event_type != HookEventType::SessionStart {
                 event.metadata.insert(
@@ -250,19 +267,27 @@ impl SessionPreparation for Script {
         &'a self,
         _event: &'a mut HookEvent,
         _scope: EpochScope,
+        binding: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
-        Box::pin(async {
+        Box::pin(async move {
             self.call(Action::PostActivation);
+            if let Some(activated) = &self.activated_binding {
+                *binding = Some(activated.clone());
+            }
             Ok(self.post_activation_response.clone())
         })
     }
     fn reconcile<'a>(
         &'a self,
-        _event: &'a mut HookEvent,
+        event: &'a mut HookEvent,
         _scope: EpochScope,
+        binding: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<(), DispatchError>> {
-        Box::pin(async {
+        Box::pin(async move {
             self.call(Action::Reconcile);
+            if event.event_type == HookEventType::SessionStart {
+                binding.clone_from(&self.reconciled_binding);
+            }
             Ok(())
         })
     }
@@ -287,10 +312,15 @@ impl DeferredMaterialization for Script {
     fn activate<'a>(
         &'a self,
         event: &'a mut HookEvent,
+        binding: Option<&'a SessionBinding>,
         deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
         Box::pin(async move {
             self.call(Action::Activate);
+            self.bindings
+                .lock()
+                .unwrap()
+                .push((Action::Activate, binding.cloned()));
             assert_eq!(deadline, self.deadline);
             assert!(
                 !event.metadata.contains_key(STARTUP_STAGED),
@@ -334,6 +364,9 @@ impl HookHandlers for Script {
         Box::pin(async move {
             assert_eq!(event.event_type, HookEventType::SessionStart);
             self.call(Action::Handle);
+            if let Some(rewritten) = self.rewritten_session_id {
+                event.session_id = rewritten.into();
+            }
             if self.bind_session {
                 event.metadata.insert(
                     "_platform_session_id".into(),
@@ -427,6 +460,10 @@ impl RuleDriver for Script {
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
             self.call(Action::Rule);
+            self.bindings
+                .lock()
+                .unwrap()
+                .push((Action::Rule, input.session_binding.clone()));
             if let Some(error) = self.rule_error {
                 return Err(error);
             }
@@ -2198,4 +2235,138 @@ fn an_ingress_refused_activation_after_staging_keeps_startup_staged_effects_in_t
     assert!(response.metadata.contains_key("_gobby_delivery_receipt"));
     let staged = staged.expect("the refused delivery's receipt was prepared");
     assert_eq!(staged.session_variables, Some(json!({"started": true})));
+}
+
+fn fixture_binding(external_id: &str) -> SessionBinding {
+    SessionBinding {
+        session_id: Uuid::from_u128(1),
+        machine_id: Uuid::from_u128(2),
+        project_id: Uuid::from_u128(3),
+        source: "codex".into(),
+        external_id: external_id.into(),
+    }
+}
+
+// The activation gets the row `prepare` verified, and the rule pass only the one that
+// `post_activation` verified again.
+#[test]
+fn dispatch_carries_the_prepared_session_binding() {
+    use Action::*;
+    let (prepared, activated) = (fixture_binding("prepared"), fixture_binding("activated"));
+    for rechecked in [Some(activated), None] {
+        let mut calls = activated_prompt_calls();
+        calls.extend([BlockingWebhook, Handle, Enrich, Process, Broadcast, Webhook]);
+        let mut script = Script::new(calls);
+        script.activate_deferred = true;
+        script.prepared_binding = Some(prepared.clone());
+        script.activated_binding = rechecked.clone();
+        let mut delivery = event(HookEventType::BeforeAgent);
+        startup_delivery(&script, &mut delivery, true).0.unwrap();
+        script.finished();
+        assert_eq!(
+            script.bindings.into_inner().unwrap(),
+            [(Activate, Some(prepared.clone())), (Rule, rechecked)]
+        );
+    }
+}
+
+// The handler settles the row of a start, so the rule pass gets the row the reconcile after
+// the handler verified, never one an admission step verified before it.
+#[test]
+fn generic_session_start_passes_the_reconciled_binding() {
+    let reconciled = Some(settled_binding());
+    start_rule_binding(reconciled.clone(), settled_response(), None, reconciled);
+}
+
+// A start whose settled row fails the reconcile's check gets no binding, so a claim merge
+// in its pass is refused.
+#[test]
+fn generic_session_start_without_a_reconciled_row_passes_no_binding() {
+    start_rule_binding(None, settled_response(), None, None);
+}
+
+// The handler may write the settled row's provider session id over the delivery's. A row
+// of another provider session than the one admitted gets no binding.
+#[test]
+fn start_binding_refuses_a_row_rewritten_to_another_identity() {
+    let rewritten = SessionBinding {
+        external_id: "rewritten".into(),
+        ..settled_binding()
+    };
+    start_rule_binding(Some(rewritten), settled_response(), Some("rewritten"), None);
+}
+
+// Only the handler's own response proves it settled the row. A platform id left on the event
+// is no proof when the response names no session (a skipped or deferred start)...
+#[test]
+fn start_binding_requires_the_handler_to_settle_the_row() {
+    start_rule_binding(Some(settled_binding()), HookResponse::default(), None, None);
+}
+
+// ...or names a null one (a start answered without a row).
+#[test]
+fn start_binding_refuses_a_response_without_a_settled_row() {
+    let unsettled = HookResponse {
+        metadata: serde_json::Map::from_iter([("session_id".into(), json!(null))]),
+        ..Default::default()
+    };
+    start_rule_binding(Some(settled_binding()), unsettled, None, None);
+}
+
+/// The row the scripted start handler settles, for the event's own provider session.
+const SETTLED: &str = "2851582c-2f9f-463c-852d-7f8bacb39aea";
+
+fn settled_binding() -> SessionBinding {
+    SessionBinding {
+        session_id: SETTLED.parse().unwrap(),
+        machine_id: Uuid::from_u128(2),
+        project_id: Uuid::from_u128(3),
+        source: "claude".into(),
+        external_id: "provider".into(),
+    }
+}
+
+/// What a start handler answers once it has settled the row.
+fn settled_response() -> HookResponse {
+    HookResponse {
+        metadata: serde_json::Map::from_iter([("session_id".into(), json!(SETTLED))]),
+        ..Default::default()
+    }
+}
+
+fn start_rule_binding(
+    reconciled: Option<SessionBinding>,
+    response: HookResponse,
+    rewritten: Option<&'static str>,
+    expected: Option<SessionBinding>,
+) {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        Prepare,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+        Handle,
+        Reconcile,
+        ToolClasses,
+        Rule,
+        BlockingWebhook,
+        Enrich,
+        Process,
+        Broadcast,
+        Webhook,
+    ]);
+    script.prepared_binding = Some(fixture_binding("prepared"));
+    script.activated_binding = Some(fixture_binding("activated"));
+    script.reconciled_binding = reconciled;
+    script.handler_response = Ok(response);
+    script.rewritten_session_id = rewritten;
+    dispatch(&script, &mut event(HookEventType::SessionStart)).unwrap();
+    script.finished();
+    assert_eq!(script.bindings.into_inner().unwrap(), [(Rule, expected)]);
 }

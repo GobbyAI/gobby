@@ -21,6 +21,7 @@ use gobby_daemon::hook_preparation::{
 use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome, PreDispatch};
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
+use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_workflows::engine::driver::{
     DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject, RuleDriver,
 };
@@ -490,11 +491,25 @@ impl RuleDriver for TranscriptAtRuleEntry {
     }
 }
 
-fn session_start_transcript_fixture(delivery_project: &str, expect_repair: bool) -> Result<()> {
+/// The reported rollout lives under the fixture home's configured Codex root, or beside it.
+fn session_start_transcript_fixture(
+    delivery_project: &str,
+    under_codex_root: bool,
+    expect_repair: bool,
+) -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let thread = Uuid::new_v4().to_string();
     hub.session(SESSION, &thread, HUB, "codex", PROJECT)?;
-    let transcript = hub.home.join("rollout.jsonl");
+    let transcript = if under_codex_root {
+        hub.home.join(".codex/sessions/2026/12/17/rollout.jsonl")
+    } else {
+        hub.home.join("rollout.jsonl")
+    };
+    std::fs::create_dir_all(
+        transcript
+            .parent()
+            .ok_or_else(|| anyhow!("the rollout has a folder"))?,
+    )?;
     std::fs::write(
         &transcript,
         json!({"type": "session_meta", "payload": {"id": thread, "originator": "codex-tui"}})
@@ -509,6 +524,7 @@ fn session_start_transcript_fixture(delivery_project: &str, expect_repair: bool)
                 Arc::new(|_| {}),
                 Arc::new(SessionCoordinator::default()),
                 uuid(HUB)?,
+                Some(TranscriptFolders::new(&hub.home, None)),
             )),
             ..seams(&hub)
         },
@@ -559,12 +575,17 @@ fn session_start_transcript_fixture(delivery_project: &str, expect_repair: bool)
 
 #[test]
 fn dormant_session_start_repairs_transcript_before_rules() -> Result<()> {
-    session_start_transcript_fixture(PROJECT, true)
+    session_start_transcript_fixture(PROJECT, true, true)
 }
 
 #[test]
 fn dormant_session_start_leaves_foreign_project_transcript_unwritten() -> Result<()> {
-    session_start_transcript_fixture(NODE_PROJECT, false)
+    session_start_transcript_fixture(NODE_PROJECT, true, false)
+}
+
+#[test]
+fn dormant_session_start_leaves_out_of_root_codex_transcript_unwritten() -> Result<()> {
+    session_start_transcript_fixture(PROJECT, false, false)
 }
 
 #[test]

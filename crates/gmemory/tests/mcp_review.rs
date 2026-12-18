@@ -7,6 +7,7 @@ use gobby_memory::{
     mcp::{
         review_context::recall_context_descriptor,
         review_files::recall_for_files_descriptor,
+        review_record::record_lesson_descriptor,
         review_tools::{list_check_keys_descriptor, recall_by_class_descriptor},
     },
 };
@@ -663,6 +664,386 @@ async fn recall_review_context_matches_python() {
         differences.is_empty(),
         "{} context recall oracle mismatches: {differences:?}",
         differences.len()
+    );
+}
+
+const RECORD_SUCCESS: &str =
+    include_str!("../../../tests/contracts/v3/memory_mcp_record_review_lesson_ok.json");
+const RECORD_INVALID_KIND: &str = include_str!(
+    "../../../tests/contracts/v3/memory_mcp_record_review_lesson_invalid_source_kind.json"
+);
+const RECORD_FAULT: &str =
+    include_str!("../../../tests/contracts/v3/memory_mcp_record_review_lesson_internal_error.json");
+const RECORD_DESCRIPTOR: &str =
+    include_str!("../../../tests/contracts/v3/memory_mcp_schema_record_review_lesson.json");
+const RECORD_FAULT_SEED: &str = include_str!(
+    "../../../tests/contracts/v3/seeds/memory_mcp_record_review_lesson_internal_error.sql"
+);
+/// Python's record_review_lesson over a stub memory manager: each case's reply, the
+/// arguments of the memory it created and the advisory lock key it took.
+const RECORD_ORACLE: &str = include_str!("fixtures/mem4/record_review_lesson.json");
+const RECORD_USER: &str = "00000000-0000-4000-8000-00000000d0a1";
+const RECORD_MACHINE: &str = "00000000-0000-4000-8000-00000000d0b1";
+const RECORD_CLEAN_PROJECT: &str = "00000000-0000-4000-8000-00000000d0c1";
+const RECORD_FAULT_PROJECT: &str = "e095e958-d98b-5d82-8248-7f1001cafbc2";
+
+/// A session bearer whose verified claims name the project and the recorded session.
+fn record_caller(project: &str, session: &str) -> gobby_core::mcp::ToolContext {
+    gobby_core::mcp::ToolContext {
+        session_id: Some(session.into()),
+        project_id: Some(project.into()),
+        caller: Some(gobby_core::mcp::ToolCaller::Session {
+            session_id: session.into(),
+            user_id: Some(RECORD_USER.into()),
+            project_id: project.into(),
+        }),
+        ..gobby_core::mcp::ToolContext::default()
+    }
+}
+
+/// The stored row's fields that Python passed to create_memory, by memory id.
+async fn stored_lesson(db: &gobby_test_support::database::RunDatabase, id: &str) -> Value {
+    let url = db.url().to_owned();
+    let id = id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut connection = gobby_core::postgres::connect_readwrite_without_grant(&url)
+            .expect("open private test database");
+        let row = connection
+            .query_opt(
+                "SELECT json_build_object(
+                    'content', content, 'memory_type', memory_type,
+                    'project_id', project_id::text, 'source_type', source_type,
+                    'source_session_id', source_session_id::text, 'tags', tags,
+                    'rationale', rationale, 'source_task_id', source_task_id::text,
+                    'created_by_agent', created_by_agent, 'is_global', is_global)::text
+                 FROM memories WHERE id::text = $1",
+                &[&id],
+            )
+            .expect("read stored lesson");
+        row.map_or(Value::Null, |row| {
+            serde_json::from_str(&row.get::<_, String>(0)).expect("stored lesson json")
+        })
+    })
+    .await
+    .expect("read task")
+}
+
+async fn memory_count(db: &gobby_test_support::database::RunDatabase) -> i64 {
+    let url = db.url().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut connection = gobby_core::postgres::connect_readwrite_without_grant(&url)
+            .expect("open private test database");
+        connection
+            .query_one("SELECT count(*) FROM memories", &[])
+            .expect("count memories")
+            .get::<_, i64>(0)
+    })
+    .await
+    .expect("count task")
+}
+
+/// Python's stored arguments, with create_memory's defaults for the ones it left out.
+fn expected_lesson(row: &Value) -> Value {
+    json!({
+        "content": row["content"].as_str().expect("recorded content").trim(),
+        "memory_type": row["memory_type"],
+        "project_id": row["project_id"],
+        "source_type": row["source_type"],
+        "source_session_id": row["source_session_id"],
+        "tags": row["tags"],
+        "rationale": row["rationale"],
+        "source_task_id": row["source_task_id"],
+        "created_by_agent": row["created_by_agent"],
+        "is_global": row["is_global"].as_bool().unwrap_or(false),
+    })
+}
+
+/// SHA-256 as lowercase hex, through gobby-core's always-built helper.
+fn sha256_hex(text: &str) -> String {
+    gobby_core::api_key_format::hash(text)
+}
+
+#[tokio::test]
+async fn record_review_lesson_matches_python() {
+    const TOOL: &str = "record_review_lesson";
+    let oracle: Value = serde_json::from_str(RECORD_ORACLE).expect("recorded record oracle");
+    let project = oracle["project"].as_str().expect("recorded project");
+    let session = oracle["session"].as_str().expect("recorded session");
+    let task = oracle["task"].as_str().expect("recorded task");
+    let db = database(true).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .expect("bind isolated review-learning fixture");
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES
+                ('{project}', 'record oracle'),
+                ('{RECORD_CLEAN_PROJECT}', 'record contract'),
+                ('{RECORD_FAULT_PROJECT}', 'record fault');
+             INSERT INTO users (id, email, name, password_hash)
+                VALUES ('{RECORD_USER}', 'lesson@example.test', 'lesson', 'lesson');
+             INSERT INTO machines (id, hostname, owner_user_id)
+                VALUES ('{RECORD_MACHINE}', 'lesson-host', '{RECORD_USER}');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+                VALUES ('{session}', 'lesson-session', '{RECORD_MACHINE}', 'claude', '{project}');
+             INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+                VALUES ('{task}', '{project}', 'Lesson provenance', 1, '{session}');
+             {RECORD_FAULT_SEED}"
+        ),
+    )
+    .await;
+    let mut observations = Vec::new();
+
+    // The recorded contract success derived its lesson id in an unrecorded project: every
+    // other field must match and the id must name the lesson stored in this project.
+    let recording: Value = serde_json::from_str(RECORD_SUCCESS).expect("recorded success");
+    let actual = family
+        .write_tool_fixture(
+            TOOL,
+            &record_caller(RECORD_CLEAN_PROJECT, session),
+            recording["invocation"]["arguments"].clone(),
+        )
+        .await;
+    let mut expected = json!({"success": true});
+    let fields = expected.as_object_mut().expect("reply object");
+    fields.extend(
+        recording["response"]["result"]
+            .as_object()
+            .expect("recorded result")
+            .clone(),
+    );
+    if let Some(id) = actual
+        .as_ref()
+        .and_then(|reply| reply["lesson_id"].as_str())
+    {
+        fields.insert("lesson_id".into(), json!(id));
+        observations.push((
+            json!("contract success stored"),
+            Some(stored_lesson(&db, id).await["project_id"].clone()),
+            json!(RECORD_CLEAN_PROJECT),
+        ));
+    }
+    observations.push((recording["name"].clone(), actual, expected));
+
+    let invalid: Value = serde_json::from_str(RECORD_INVALID_KIND).expect("recorded refusal");
+    observations.push((
+        invalid["name"].clone(),
+        family
+            .write_tool_fixture(
+                TOOL,
+                &record_caller(RECORD_CLEAN_PROJECT, session),
+                invalid["invocation"]["arguments"].clone(),
+            )
+            .await,
+        invalid["response"].clone(),
+    ));
+    let fault: Value = serde_json::from_str(RECORD_FAULT).expect("recorded fault");
+    observations.push((
+        fault["name"].clone(),
+        family
+            .write_tool_fixture(
+                TOOL,
+                &record_caller(RECORD_FAULT_PROJECT, session),
+                fault["invocation"]["arguments"].clone(),
+            )
+            .await,
+        json!({"success": false, "error": "Internal server error"}),
+    ));
+
+    // The oracle cases run in order: later ones repeat earlier occurrences.
+    for case in oracle["cases"].as_array().expect("recorded cases") {
+        let before = memory_count(&db).await;
+        let actual = family
+            .write_tool_fixture(
+                TOOL,
+                &record_caller(project, session),
+                case["arguments"].clone(),
+            )
+            .await;
+        let written = memory_count(&db).await - before;
+        let mut expected = case["expected"].clone();
+        let actual_id = actual
+            .as_ref()
+            .and_then(|reply| reply["lesson_id"].as_str())
+            .map(str::to_owned);
+        let wanted_rows = i64::from(case.get("row").is_some());
+        observations.push((
+            json!(format!("{} rows written", case["name"])),
+            Some(json!(written)),
+            json!(wanted_rows),
+        ));
+        if let Some(row) = case.get("row") {
+            if let Some(id) = &actual_id {
+                expected["lesson_id"] = json!(id);
+                observations.push((
+                    json!(format!("{} stored", case["name"])),
+                    Some(stored_lesson(&db, id).await),
+                    expected_lesson(row),
+                ));
+            }
+        } else if expected.get("lesson_id").is_some() {
+            // A duplicate answers the earlier lesson's id, which must carry this occurrence.
+            let stored = match &actual_id {
+                Some(id) => stored_lesson(&db, id).await,
+                None => Value::Null,
+            };
+            let occurrence = format!(
+                "occurrence:{}",
+                &sha256_hex(expected["occurrence_key"].as_str().unwrap_or_default())[..12]
+            );
+            observations.push((
+                json!(format!("{} names its occurrence", case["name"])),
+                Some(json!(stored["tags"].as_array().is_some_and(|tags| {
+                    tags.iter()
+                        .any(|tag| tag.as_str() == Some(occurrence.as_str()))
+                }))),
+                json!(true),
+            ));
+            if let Some(id) = &actual_id {
+                expected["lesson_id"] = json!(id);
+            }
+        }
+        observations.push((case["name"].clone(), actual, expected));
+    }
+
+    let differences: Vec<_> = observations
+        .into_iter()
+        .filter(|(_, actual, expected)| actual.as_ref() != Some(expected))
+        .collect();
+    assert!(
+        differences.is_empty(),
+        "{} record oracle mismatches: {differences:?}",
+        differences.len()
+    );
+}
+
+/// A global row that already holds a lesson's exact content is left alone: the lesson is
+/// written as a new row of the caller's project, where Python would merge into the global row.
+#[tokio::test]
+async fn record_review_lesson_never_merges_into_a_global_row() {
+    const CALLER: &str = "00000000-0000-4000-8000-00000000d0e1";
+    const GLOBAL: &str = "00000000-0000-4000-8000-00000000d0e2";
+    let oracle: Value = serde_json::from_str(RECORD_ORACLE).expect("recorded record oracle");
+    let case = &oracle["cases"][0];
+    let content = case["row"]["content"]
+        .as_str()
+        .expect("recorded content")
+        .trim();
+    let db = database(false).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .expect("bind isolated review-learning fixture");
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES
+                ('{RECORD_CLEAN_PROJECT}', 'record witness'),
+                ('{RECORD_FAULT_PROJECT}', 'global owner');
+             INSERT INTO users (id, email, name, password_hash)
+                VALUES ('{RECORD_USER}', 'lesson@example.test', 'lesson', 'lesson');
+             INSERT INTO machines (id, hostname, owner_user_id)
+                VALUES ('{RECORD_MACHINE}', 'lesson-host', '{RECORD_USER}');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+                VALUES ('{CALLER}', 'caller-session', '{RECORD_MACHINE}', 'claude',
+                        '{RECORD_CLEAN_PROJECT}');
+             INSERT INTO memories (id, project_id, is_global, memory_type, content, tags)
+                VALUES ('{GLOBAL}', '{RECORD_FAULT_PROJECT}', TRUE, 'pattern',
+                        $content${content}$content$, '[\"kept\"]');"
+        ),
+    )
+    .await;
+    let reply = family
+        .write_tool_fixture(
+            "record_review_lesson",
+            &record_caller(RECORD_CLEAN_PROJECT, CALLER),
+            case["arguments"].clone(),
+        )
+        .await
+        .expect("record answers");
+    let lesson = reply["lesson_id"].as_str().unwrap_or_default();
+    let global = stored_lesson(&db, GLOBAL).await;
+    assert_eq!(
+        (
+            reply["success"].clone(),
+            lesson != GLOBAL,
+            stored_lesson(&db, lesson).await["project_id"].clone(),
+            global["tags"].clone(),
+            memory_count(&db).await,
+        ),
+        (
+            json!(true),
+            true,
+            json!(RECORD_CLEAN_PROJECT),
+            json!(["kept"]),
+            2
+        ),
+        "{reply}"
+    );
+}
+
+#[test]
+fn record_lesson_descriptor_matches_python() {
+    let recording: Value = serde_json::from_str(RECORD_DESCRIPTOR).expect("recorded schema");
+    let expected = &recording["response"]["result"]["structuredContent"]["tool"];
+    let descriptor = record_lesson_descriptor();
+    assert_eq!(descriptor.name, expected["name"]);
+    assert_eq!(descriptor.description, expected["description"]);
+    assert_eq!(descriptor.input_schema, expected["inputSchema"]);
+}
+
+/// An explicit session_id that names another live session of the caller's project is
+/// refused before anything is derived or written: the caller's own session is the authority.
+#[tokio::test]
+async fn record_review_lesson_refuses_a_foreign_explicit_session() {
+    const CALLER: &str = "00000000-0000-4000-8000-00000000d0d1";
+    const OTHER: &str = "00000000-0000-4000-8000-00000000d0d2";
+    let db = database(false).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .expect("bind isolated review-learning fixture");
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES ('{RECORD_CLEAN_PROJECT}', 'record witness');
+             INSERT INTO users (id, email, name, password_hash)
+                VALUES ('{RECORD_USER}', 'lesson@example.test', 'lesson', 'lesson');
+             INSERT INTO machines (id, hostname, owner_user_id)
+                VALUES ('{RECORD_MACHINE}', 'lesson-host', '{RECORD_USER}');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id) VALUES
+                ('{CALLER}', 'caller-session', '{RECORD_MACHINE}', 'claude', '{RECORD_CLEAN_PROJECT}'),
+                ('{OTHER}', 'other-session', '{RECORD_MACHINE}', 'claude', '{RECORD_CLEAN_PROJECT}');"
+        ),
+    )
+    .await;
+    let arguments = json!({
+        "source_kind": "review_comment",
+        "source": "corpus",
+        "source_review": "rev-foreign",
+        "decision": "confirmed",
+        "finding": {"title": "Null check", "principle": "Check for None first"},
+        "evidence": {"commit": "abc123"},
+        "session_id": OTHER,
+    });
+    let reply = family
+        .write_tool_fixture(
+            "record_review_lesson",
+            &record_caller(RECORD_CLEAN_PROJECT, CALLER),
+            arguments,
+        )
+        .await;
+    assert_eq!(
+        (reply, memory_count(&db).await),
+        (
+            Some(json!({
+                "success": false,
+                "error": "session_id does not name the calling session",
+            })),
+            0
+        )
     );
 }
 

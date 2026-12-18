@@ -122,6 +122,9 @@ fn child_row() -> BindingRow {
     BindingRow {
         id: CHILD.into(),
         machine_id: Some(MACHINE.into()),
+        project_id: "21000000-0000-4000-8000-0000000000b1".into(),
+        source: "claude".into(),
+        external_id: "fixture".into(),
         session_type: "terminal".into(),
         terminal_context: None,
     }
@@ -324,6 +327,7 @@ async fn assert_preparation(pool: &Pool) {
                 EpochScope::Local,
                 None,
                 std::time::Instant::now(),
+                &mut None
             )
             .await
             .expect("admitted provisional session prepares")
@@ -336,6 +340,7 @@ async fn assert_preparation(pool: &Pool) {
             EpochScope::Local,
             None,
             std::time::Instant::now(),
+            &mut None,
         )
         .await
     else {

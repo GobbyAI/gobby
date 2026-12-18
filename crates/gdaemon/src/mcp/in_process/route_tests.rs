@@ -23,12 +23,14 @@ use gobby_workflows::event::SessionSource;
 use tokio::sync::{Notify, watch};
 
 use super::*;
-use crate::mcp::cancel::{CallEntry, EntryCall, Registry as CancelRegistry, Upstream};
+use crate::mcp::cancel::{
+    CallEntry, EntryCall, InProcessCall, Registry as CancelRegistry, Upstream,
+};
 use crate::mcp::dispatch::ToolScopeEvaluation;
 use crate::mcp::in_process::memory::MemoryWriteFamily;
 use crate::mcp::in_process::{
-    DecisionsFamily, bind_native_dispatch, dispatch, dispatch_memory_write, dispatch_tool_scope,
-    memory_write_policy, shared_dispatch,
+    DecisionsFamily, VerifiedScopeCaller, bind_daemon_owned_step, bind_native_dispatch, dispatch,
+    dispatch_memory_write, dispatch_tool_scope, memory_write_policy, shared_dispatch,
 };
 use crate::mcp::intercept::{self, Interception};
 use crate::mcp::registry_hook::{NativeToolsSlot, fill_native_tools};
@@ -1918,4 +1920,839 @@ async fn a_nested_call_naming_an_alias_never_dispatches_an_entry_keyed_by_the_al
             vec![handled("wait"), handled("echo")],
         )
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// A pipeline step's memory write, under the daemon-owned caller carrying its run fact.
+
+/// The fixed refusal of a `session_id` argument that names another session.
+const FOREIGN_SESSION: &str = "session_id does not name the calling session";
+
+/// A policy that classifies every step call as `scope`, noting the verified caller it was
+/// asked about as (session, project, run).
+struct StepScopePolicy {
+    scope: ToolScopeEvaluation,
+    pending: bool,
+    asked: Mutex<Vec<(String, String, Option<String>)>>,
+}
+
+impl StepScopePolicy {
+    fn new(scope: ToolScopeEvaluation) -> Self {
+        Self {
+            scope,
+            pending: false,
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn asked(&self) -> Vec<(String, String, Option<String>)> {
+        self.asked.lock().expect("the asked callers").clone()
+    }
+}
+
+impl PreDispatch for StepScopePolicy {
+    fn deadline(&self) -> Duration {
+        Duration::from_millis(300)
+    }
+
+    fn before<'a>(
+        &'a self,
+        _context: &'a CallContext,
+        _call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
+        Box::pin(async { Ok(PolicyOutcome::Allow) })
+    }
+
+    fn evaluate_tool_scope<'a>(
+        &'a self,
+        _context: &'a CallContext,
+        caller: &'a VerifiedScopeCaller<'_>,
+        _call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<ToolScopeEvaluation, PolicyError>> {
+        let (session, project, _machine) = caller.ids();
+        self.asked.lock().expect("the asked callers").push((
+            session.to_owned(),
+            project.to_owned(),
+            caller.run_id().map(str::to_owned),
+        ));
+        let (scope, pending) = (self.scope, self.pending);
+        Box::pin(async move {
+            if pending {
+                return std::future::pending().await;
+            }
+            Ok(scope)
+        })
+    }
+}
+
+/// A run on the isolated hub with one running step, its session and another session of
+/// the same project, and the run fact its step verified.
+struct StepRun {
+    hub: Hub,
+    pool: Arc<Pool>,
+    run: Uuid,
+    session: Uuid,
+    other_session: Uuid,
+    fact: VerifiedRunFact,
+}
+
+impl StepRun {
+    async fn open() -> Option<Self> {
+        let hub = Hub::open().await?;
+        let pool = Arc::new(hub_pool(hub.url()));
+        let project = hub.project;
+        let (user, machine, session, other_session, run) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let db = &hub.client;
+        db.execute(
+            "INSERT INTO users (id, email, name, password_hash)
+             VALUES ($1, 'step-memory@example.test', 'Fixture', 'fixture')",
+            &[&user],
+        )
+        .await
+        .expect("user row");
+        db.execute(
+            "INSERT INTO machines (id, hostname, owner_user_id) VALUES ($1, 'step-memory', $2)",
+            &[&machine, &user],
+        )
+        .await
+        .expect("machine row");
+        for (id, external) in [
+            (session, "step-memory-run"),
+            (other_session, "step-memory-other"),
+        ] {
+            db.execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    &id,
+                    &external,
+                    &machine,
+                    &SessionSource::Claude.as_str(),
+                    &project,
+                ],
+            )
+            .await
+            .expect("session row");
+        }
+        execution(db, run, None, project).await;
+        let row = step(db, run, "write-memory", "running").await;
+        let fact = verify_run_fact(&pool, &run.to_string(), row, &project.to_string())
+            .await
+            .expect("the hub read succeeds")
+            .expect("a running step verifies");
+        Some(Self {
+            hub,
+            pool,
+            run,
+            session,
+            other_session,
+            fact,
+        })
+    }
+
+    fn project(&self) -> String {
+        self.fact.project_id().to_owned()
+    }
+
+    /// The step's launcher: unbound, carrying the verified run fact.
+    fn launcher(&self) -> LauncherScope {
+        LauncherScope::unbound().with_run_fact(self.fact.clone())
+    }
+
+    /// The step's daemon-owned authority over `launcher`.
+    fn authority(&self, launcher: LauncherScope) -> DaemonOwnedAuthority {
+        owned_authority(&self.run.to_string(), launcher)
+    }
+
+    /// The call context of the step: its daemon-owned scope for `session` in `project`,
+    /// with the policy deadline `deadline` when one is given.
+    fn context(
+        &self,
+        launcher: LauncherScope,
+        session: Option<&str>,
+        project: &str,
+        deadline: Option<Duration>,
+    ) -> CallContext {
+        let authority = EffectAuthority::daemon_owned(self.authority(launcher));
+        let context = CallContext::new(session.unwrap_or_default(), Some(project.to_owned()))
+            .with_authority(authority.clone());
+        context
+            .authorized_scope
+            .set(AuthorizedScope::new(
+                authority,
+                session.map(str::to_owned),
+                Some(project.to_owned()),
+                Some(project.to_owned()),
+            ))
+            .expect("set scope once");
+        if let Some(deadline) = deadline {
+            context
+                .policy_not_after
+                .set(tokio::time::Instant::now() + deadline)
+                .expect("set deadline once");
+        }
+        context
+    }
+
+    /// The tool context a handler of the bound step call receives.
+    fn tool_context(&self, context: &CallContext, bound: &BoundDispatch) -> ToolContext {
+        ToolContext {
+            session_id: Some(self.session.to_string()),
+            project_id: Some(self.project()),
+            caller: context
+                .effect_authority
+                .as_ref()
+                .map(EffectAuthority::tool_caller),
+            dispatch_authority: Some(bound.authority().clone()),
+            ..ToolContext::default()
+        }
+    }
+
+    /// A call entry with the Memory family started on the hub, its create tool Native
+    /// under `policy`.
+    async fn entry(&self, policy: Arc<StepScopePolicy>) -> CallEntry {
+        let memory = Arc::new(MemoryFamily::record_fixture());
+        let family_context = context(Extensions::new(), None, Some(Arc::clone(&self.pool)));
+        RouteFamily::<()>::start(memory.as_ref(), &family_context)
+            .await
+            .expect("start the isolated Memory store");
+        let table = BackendTable::new(
+            [(
+                ToolKey::new(MemoryWriteFamily::SERVER, "create_memory"),
+                Backend::Native,
+            )],
+            Some(policy as Arc<dyn PreDispatch>),
+        )
+        .expect("a Native create entry with a policy");
+        CallEntry::new(
+            Arc::new(NativeTools::new(
+                memory_registry(memory),
+                table,
+                Arc::new(Verified(failing_pool())),
+            )),
+            Arc::new(CancelRegistry::new()),
+            Arc::new(UnusedUpstream),
+        )
+    }
+
+    /// The step's in-process create of `content` for `session` in `project`, with the
+    /// further `arguments`.
+    async fn create(
+        &self,
+        entry: &CallEntry,
+        session: Option<&str>,
+        project: &str,
+        content: &str,
+        arguments: Value,
+    ) -> Value {
+        let mut fields = Map::from_iter([
+            ("content".to_owned(), json!(content)),
+            (
+                "rationale".to_owned(),
+                json!("Recorded by a pipeline step."),
+            ),
+        ]);
+        if let Value::Object(more) = arguments {
+            fields.extend(more);
+        }
+        entry
+            .call_in_process(InProcessCall {
+                authority: self.authority(self.launcher()),
+                session_id: session,
+                project_id: Some(project),
+                call: CanonicalCall {
+                    server: MemoryWriteFamily::SERVER.into(),
+                    tool: "create_memory".into(),
+                    arguments: fields,
+                },
+            })
+            .await
+    }
+
+    /// The stored row of the memory whose content is `content`.
+    async fn written(&self, content: &str) -> Option<Value> {
+        self.hub
+            .client
+            .query_opt(
+                "SELECT to_jsonb(memories) FROM memories WHERE content = $1",
+                &[&content],
+            )
+            .await
+            .expect("read isolated memory row")
+            .map(|row| row.get(0))
+    }
+}
+
+/// An update that every scope outcome can classify, a visible-global one included.
+fn step_update_call() -> CanonicalCall {
+    CanonicalCall {
+        server: "gobby-memory".into(),
+        tool: "update_memory".into(),
+        arguments: Map::from_iter([
+            ("memory_id".into(), json!(Uuid::from_u128(802))),
+            ("tags".into(), json!(["fixture"])),
+        ]),
+    }
+}
+
+fn policy_kind(result: Result<gobby_memory::MemoryWritePolicy, PolicyError>) -> &'static str {
+    match result {
+        Ok(gobby_memory::MemoryWritePolicy::Compiled) => "compiled",
+        Ok(gobby_memory::MemoryWritePolicy::Restrict) => "restrict",
+        Ok(gobby_memory::MemoryWritePolicy::VisibleGlobal) => "visible_global",
+        Err(_) => "refused",
+    }
+}
+
+/// The memory write policy a verified agent session's call of `call` gets under `scope`.
+async fn session_policy_kind(call: &CanonicalCall, scope: ToolScopeEvaluation) -> &'static str {
+    let caller = agent_bearer();
+    let inbound = admitted(&caller);
+    let authorized = scope_for(&inbound, &failing_pool()).await;
+    let context = CallContext::new(SESSION, Some(PROJECT.into()))
+        .with_authority(authorized.authority().clone());
+    context
+        .authorized_scope
+        .set(authorized)
+        .expect("set scope once");
+    let policy = AgentScopePolicy {
+        pending_scope: false,
+        relay_scope: scope,
+        classified_call: call.clone(),
+        rewrite: false,
+    };
+    context
+        .policy_not_after
+        .set(tokio::time::Instant::now() + policy.deadline())
+        .expect("set deadline once");
+    let Ok(Some(bound)) = bind_native_dispatch(&inbound, &context, call, Some(&policy)).await
+    else {
+        return "refused";
+    };
+    let tool_context = ToolContext {
+        session_id: Some(SESSION.into()),
+        project_id: Some(PROJECT.into()),
+        caller: Some(expected_caller(&caller)),
+        dispatch_authority: Some(bound.authority().clone()),
+        ..ToolContext::default()
+    };
+    policy_kind(memory_write_policy(&tool_context, call))
+}
+
+#[tokio::test]
+async fn a_step_caller_gets_the_session_callers_memory_write_policy_in_every_scope() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    let call = step_update_call();
+    let (session, project) = (run.session.to_string(), run.project());
+    for (scope, expected) in [
+        (ToolScopeEvaluation::NoMatch, "compiled"),
+        (
+            ToolScopeEvaluation::Decision(ToolScope::Restrict),
+            "restrict",
+        ),
+        (
+            ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal),
+            "visible_global",
+        ),
+        (ToolScopeEvaluation::NotEvaluated, "refused"),
+    ] {
+        let reference = session_policy_kind(&call, scope).await;
+        assert_eq!(reference, expected, "the session caller under {scope:?}");
+        let policy = StepScopePolicy::new(scope);
+        let context = run.context(
+            run.launcher(),
+            Some(&session),
+            &project,
+            Some(policy.deadline()),
+        );
+        let step = match bind_daemon_owned_step(&context, &call, &policy).await {
+            Ok(bound) => policy_kind(memory_write_policy(
+                &run.tool_context(&context, &bound),
+                &call,
+            )),
+            Err(_) => "refused",
+        };
+        assert_eq!(
+            step, reference,
+            "the step caller gets the session caller's policy under {scope:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_step_receipt_carries_the_daemon_owned_run_caller_and_the_run_scope() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    let call = step_update_call();
+    let (session, project) = (run.session.to_string(), run.project());
+    let policy = StepScopePolicy::new(ToolScopeEvaluation::NoMatch);
+    let context = run.context(
+        run.launcher(),
+        Some(&session),
+        &project,
+        Some(policy.deadline()),
+    );
+    let bound = match bind_daemon_owned_step(&context, &call, &policy).await {
+        Ok(bound) => bound,
+        Err(error) => panic!("a running step's memory write binds, got {error:?}"),
+    };
+    assert_eq!(
+        bound.receipt.caller,
+        ToolCaller::DaemonOwned {
+            launcher: run.launcher()
+        },
+        "the receipt names the daemon-owned caller with its run fact"
+    );
+    assert_eq!(
+        policy.asked(),
+        vec![(session, project, None)],
+        "scope is evaluated for the run session and project, with no agent run"
+    );
+}
+
+#[tokio::test]
+async fn a_step_memory_write_without_its_run_fact_session_deadline_or_project_is_refused() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    let call = step_update_call();
+    let (session, project) = (run.session.to_string(), run.project());
+    let other_project = run.hub.other_project.to_string();
+    let deadline = Some(Duration::from_millis(300));
+    let cases = [
+        (
+            "no run fact",
+            run.context(LauncherScope::unbound(), Some(&session), &project, deadline),
+        ),
+        (
+            "no session",
+            run.context(run.launcher(), None, &project, deadline),
+        ),
+        (
+            "another project",
+            run.context(run.launcher(), Some(&session), &other_project, deadline),
+        ),
+        (
+            "no deadline",
+            run.context(run.launcher(), Some(&session), &project, None),
+        ),
+    ];
+    for (case, context) in cases {
+        let policy = StepScopePolicy::new(ToolScopeEvaluation::NoMatch);
+        assert!(
+            matches!(
+                bind_daemon_owned_step(&context, &call, &policy).await,
+                Err(PolicyError::Refused)
+            ),
+            "{case}: refused"
+        );
+    }
+
+    // A verified agent's scope never takes the step path.
+    let inbound = admitted(&agent_bearer());
+    let authorized = scope_for(&inbound, &failing_pool()).await;
+    let context = CallContext::new(SESSION, Some(PROJECT.into()))
+        .with_authority(authorized.authority().clone());
+    context
+        .authorized_scope
+        .set(authorized)
+        .expect("set scope once");
+    let policy = StepScopePolicy::new(ToolScopeEvaluation::NoMatch);
+    context
+        .policy_not_after
+        .set(tokio::time::Instant::now() + policy.deadline())
+        .expect("set deadline once");
+    assert!(
+        matches!(
+            bind_daemon_owned_step(&context, &call, &policy).await,
+            Err(PolicyError::Refused)
+        ),
+        "a verified agent scope is refused"
+    );
+}
+
+#[tokio::test]
+async fn a_step_scope_evaluation_does_not_outlast_the_policy_deadline() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    let call = step_update_call();
+    let (session, project) = (run.session.to_string(), run.project());
+    let policy = StepScopePolicy {
+        pending: true,
+        ..StepScopePolicy::new(ToolScopeEvaluation::NoMatch)
+    };
+    let context = run.context(
+        run.launcher(),
+        Some(&session),
+        &project,
+        Some(policy.deadline()),
+    );
+    let bound = tokio::time::timeout(
+        Duration::from_secs(5),
+        bind_daemon_owned_step(&context, &call, &policy),
+    )
+    .await
+    .expect("the bind ends by the policy deadline");
+    assert!(
+        matches!(bound, Err(PolicyError::Unavailable)),
+        "an unanswered scope evaluation is unavailable at the policy deadline"
+    );
+}
+
+#[tokio::test]
+async fn an_external_request_cannot_present_the_daemon_owned_step_caller() {
+    let presented = Caller::daemon_owned(None, None, Some("fixture-run".into()));
+    assert_eq!(
+        bind_verified_dispatch(&admitted(&presented), &daemon_owned_scope()).err(),
+        Some(InProcessDispatchError::Unauthorized),
+        "a request presenting a daemon-owned caller binds nothing"
+    );
+    let bound = bind_daemon_owned(daemon_owned_scope()).expect("a daemon-owned receipt");
+    let context = ToolContext {
+        session_id: Some(SESSION.into()),
+        project_id: Some(PROJECT.into()),
+        caller: Some(ToolCaller::DaemonOwned {
+            launcher: LauncherScope::unbound(),
+        }),
+        dispatch_authority: Some(bound.authority().clone()),
+        ..ToolContext::default()
+    };
+    assert!(
+        matches!(
+            memory_write_policy(&context, &step_update_call()),
+            Err(PolicyError::Refused)
+        ),
+        "a daemon-owned caller without a run fact has no memory write policy"
+    );
+}
+
+#[tokio::test]
+async fn a_nested_memory_write_under_a_daemon_owned_receipt_stays_unauthorized() {
+    let call = step_update_call();
+    let table = BackendTable::new(
+        [(ToolKey::new(&call.server, &call.tool), Backend::Native)],
+        Some(Arc::new(StepScopePolicy::new(ToolScopeEvaluation::NoMatch)) as Arc<dyn PreDispatch>),
+    )
+    .expect("a Native update entry with a policy");
+    let tools = Arc::new(NativeTools::new(
+        memory_registry(Arc::new(MemoryFamily::record_fixture())),
+        table,
+        Arc::new(Verified(failing_pool())),
+    ));
+    let bound = bind_daemon_owned(daemon_owned_scope()).expect("a daemon-owned receipt");
+    assert_eq!(
+        dispatch(
+            Some(tools),
+            None,
+            (&call.server, &call.tool),
+            call.arguments.clone(),
+            bound.authority(),
+        )
+        .await,
+        Err(InProcessDispatchError::Unauthorized),
+        "a nested memory write never takes the step path"
+    );
+}
+
+#[tokio::test]
+async fn a_step_memory_write_is_attributed_to_the_run_session() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    let entry = run
+        .entry(Arc::new(StepScopePolicy::new(ToolScopeEvaluation::NoMatch)))
+        .await;
+    let (session, project) = (run.session.to_string(), run.project());
+    let content = "A memory a pipeline step wrote.";
+    let reply = run
+        .create(&entry, Some(&session), &project, content, json!({}))
+        .await;
+    let Some(row) = run.written(content).await else {
+        panic!("the step write lands a row; reply {reply}");
+    };
+    assert_eq!(row["source_session_id"], json!(session), "the run session");
+    assert_eq!(
+        row["created_by_agent"],
+        json!(SessionSource::Claude.as_str()),
+        "derived from the run session as Python derives it"
+    );
+    assert_eq!(row["project_id"], json!(project), "the run project");
+}
+
+#[tokio::test]
+async fn a_restricted_step_write_lands_in_the_run_project() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    let entry = run
+        .entry(Arc::new(StepScopePolicy::new(
+            ToolScopeEvaluation::Decision(ToolScope::Restrict),
+        )))
+        .await;
+    let (session, project) = (run.session.to_string(), run.project());
+    let content = "A restricted memory a pipeline step wrote.";
+    let reply = run
+        .create(&entry, Some(&session), &project, content, json!({}))
+        .await;
+    let Some(row) = run.written(content).await else {
+        panic!("the restricted step write lands a row; reply {reply}");
+    };
+    assert_eq!(row["project_id"], json!(project), "the run project");
+}
+
+#[tokio::test]
+async fn a_step_session_id_argument_must_name_the_run_session() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    let entry = run
+        .entry(Arc::new(StepScopePolicy::new(ToolScopeEvaluation::NoMatch)))
+        .await;
+    let (session, project) = (run.session.to_string(), run.project());
+
+    let named = "A memory naming the run session.";
+    let reply = run
+        .create(
+            &entry,
+            Some(&session),
+            &project,
+            named,
+            json!({"session_id": session}),
+        )
+        .await;
+    let Some(row) = run.written(named).await else {
+        panic!("a session_id equal to the run session is admitted; reply {reply}");
+    };
+    assert_eq!(row["source_session_id"], json!(session));
+
+    for (case, reference) in [
+        ("another session", run.other_session.to_string()),
+        ("a malformed reference", "#not-a-session".to_owned()),
+    ] {
+        let content = format!("A memory naming {case}.");
+        let reply = run
+            .create(
+                &entry,
+                Some(&session),
+                &project,
+                &content,
+                json!({"session_id": reference}),
+            )
+            .await;
+        assert_eq!(
+            reply,
+            json!({"success": false, "error": FOREIGN_SESSION}),
+            "{case}: the typed refusal"
+        );
+        assert_eq!(run.written(&content).await, None, "{case}: nothing written");
+    }
+}
+
+#[tokio::test]
+async fn a_step_memory_write_outside_its_run_scope_writes_nothing() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    let entry = run
+        .entry(Arc::new(StepScopePolicy::new(ToolScopeEvaluation::NoMatch)))
+        .await;
+    let (session, project) = (run.session.to_string(), run.project());
+    let other_project = run.hub.other_project.to_string();
+    for (case, session, project) in [
+        ("no session", None, project.as_str()),
+        (
+            "another project",
+            Some(session.as_str()),
+            other_project.as_str(),
+        ),
+    ] {
+        let content = format!("A memory with {case}.");
+        let reply = run
+            .create(&entry, session, project, &content, json!({}))
+            .await;
+        assert_eq!(
+            run.written(&content).await,
+            None,
+            "{case}: nothing written; reply {reply}"
+        );
+    }
+
+    let unevaluated = run
+        .entry(Arc::new(StepScopePolicy::new(
+            ToolScopeEvaluation::NotEvaluated,
+        )))
+        .await;
+    let content = "A memory whose scope was not evaluated.";
+    let reply = run
+        .create(
+            &unevaluated,
+            Some(&session),
+            &run.project(),
+            content,
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        run.written(content).await,
+        None,
+        "an unevaluated scope writes nothing; reply {reply}"
+    );
+}
+
+/// The fixed refusal of a restricted create that asks for a global memory. It names no content.
+const RESTRICTED_GLOBAL: &str = "Memory write policy does not permit a global memory";
+
+impl StepRun {
+    /// A call entry whose step scope evaluates to Restrict.
+    async fn restricted_entry(&self) -> CallEntry {
+        self.entry(Arc::new(StepScopePolicy::new(
+            ToolScopeEvaluation::Decision(ToolScope::Restrict),
+        )))
+        .await
+    }
+
+    /// A live memory of `content` in `project`, global when `is_global`, tagged `seeded`.
+    async fn seed(&self, project: Uuid, is_global: bool, content: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        self.hub
+            .client
+            .execute(
+                "INSERT INTO memories (id, project_id, is_global, content, tags)
+                 VALUES ($1, $2, $3, $4, '[\"seeded\"]'::jsonb)",
+                &[&id, &project, &is_global, &content],
+            )
+            .await
+            .expect("seeded memory");
+        id
+    }
+
+    /// Every stored row whose content is `content`.
+    async fn rows(&self, content: &str) -> Vec<Value> {
+        self.hub
+            .client
+            .query(
+                "SELECT to_jsonb(memories) FROM memories WHERE content = $1",
+                &[&content],
+            )
+            .await
+            .expect("read isolated memory rows")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+}
+
+/// A restricted step's local create of content a live global row of `owner` holds leaves
+/// that row as it was and lands its own local row in the run project.
+async fn restricted_create_beside_a_global_duplicate(run: &StepRun, owner: Uuid) {
+    let entry = run.restricted_entry().await;
+    let (session, project) = (run.session.to_string(), run.project());
+    let content = "Content a global memory already holds.";
+    let global = run.seed(owner, true, content).await;
+    let stored = run.rows(content).await;
+    // A merge would add the step's tag to the global row.
+    let reply = run
+        .create(
+            &entry,
+            Some(&session),
+            &project,
+            content,
+            json!({"tags": ["step"]}),
+        )
+        .await;
+    let rows = run.rows(content).await;
+    let id = |row: &Value| row["id"].as_str().map(str::to_owned);
+    let held = rows
+        .iter()
+        .find(|row| id(row) == Some(global.to_string()))
+        .expect("the global row stays");
+    assert_eq!(
+        held["tags"],
+        json!(["seeded"]),
+        "its tags are unchanged; reply {reply}"
+    );
+    assert_eq!(held["project_id"], json!(owner.to_string()));
+    assert_eq!(
+        std::slice::from_ref(held),
+        stored.as_slice(),
+        "the global row is stored exactly as before; reply {reply}"
+    );
+    assert_ne!(
+        reply["memory"]["id"],
+        json!(global.to_string()),
+        "reply {reply}"
+    );
+    let created = rows
+        .iter()
+        .find(|row| row["id"] == reply["memory"]["id"])
+        .unwrap_or_else(|| panic!("the step's own row; reply {reply}"));
+    assert_eq!(created["project_id"], json!(project), "the run project");
+    assert_eq!(created["is_global"], json!(false), "a local row");
+}
+
+#[tokio::test]
+async fn a_restricted_step_create_leaves_a_foreign_global_duplicate_alone() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    restricted_create_beside_a_global_duplicate(&run, run.hub.other_project).await;
+}
+
+#[tokio::test]
+async fn a_restricted_step_create_leaves_its_projects_global_duplicate_alone() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    restricted_create_beside_a_global_duplicate(&run, run.hub.project).await;
+}
+
+#[tokio::test]
+async fn a_restricted_step_cannot_create_a_global_memory() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    let entry = run.restricted_entry().await;
+    let (session, project) = (run.session.to_string(), run.project());
+    let content = "A global memory a restricted step asked for.";
+    let reply = run
+        .create(
+            &entry,
+            Some(&session),
+            &project,
+            content,
+            json!({"is_global": true}),
+        )
+        .await;
+    assert_eq!(reply, json!({"success": false, "error": RESTRICTED_GLOBAL}));
+    assert_eq!(run.written(content).await, None, "nothing written");
+}
+
+#[tokio::test]
+async fn a_restricted_step_create_still_dedupes_its_projects_local_duplicate() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    let entry = run.restricted_entry().await;
+    let (session, project) = (run.session.to_string(), run.project());
+    let content = "Content a local memory of the run project already holds.";
+    let local = run.seed(run.hub.project, false, content).await;
+    let reply = run
+        .create(&entry, Some(&session), &project, content, json!({}))
+        .await;
+    assert_eq!(
+        reply["memory"]["id"],
+        json!(local.to_string()),
+        "reply {reply}"
+    );
+    assert_eq!(run.rows(content).await.len(), 1, "no second row");
 }

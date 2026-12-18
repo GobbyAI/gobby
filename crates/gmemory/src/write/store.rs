@@ -1,10 +1,13 @@
 //! Authoritative memory transactions. Each one appends its projection change before it commits.
 
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    convert::Infallible,
+};
 
 use gobby_core::{
     embedding_generation::{EmbeddingGenerationState, ProjectionSourceKind},
-    postgres_pool::Transaction,
+    postgres_pool::{LockTarget, Transaction},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -28,6 +31,15 @@ pub(crate) struct NewMemory {
     pub tags: Vec<String>,
     /// Canonical and without duplicates.
     pub supersedes: Vec<Uuid>,
+}
+
+/// The existing rows a create may merge into when its content is already stored.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeReach {
+    /// Python's scope: a live global row, or one of the new memory's own project.
+    Visible,
+    /// Only a row of the new memory's own project and globality, checked again under lock.
+    OwnScope,
 }
 
 pub(crate) struct Created {
@@ -105,31 +117,72 @@ pub(crate) struct Changed {
 impl MemoryStore {
     /// Port of `create_memory_with_outcome` without restore metadata.
     pub(crate) async fn create(&self, new: &NewMemory) -> Result<Created> {
+        self.create_reaching(new, MergeReach::Visible).await
+    }
+
+    /// [`create`](Self::create), merging only into the rows `reach` allows.
+    pub(crate) async fn create_reaching(
+        &self,
+        new: &NewMemory,
+        reach: MergeReach,
+    ) -> Result<Created> {
+        match self
+            .create_guarded(new, reach, None, async |_| Ok(None::<Infallible>))
+            .await?
+        {
+            Ok(created) => Ok(created),
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`create`](Self::create) in one transaction that first takes `lock` and runs `guard`.
+    /// A reply from `guard` is returned in place of the write, which then never happens.
+    pub(crate) async fn create_guarded<T>(
+        &self,
+        new: &NewMemory,
+        reach: MergeReach,
+        lock: Option<&dyn LockTarget>,
+        guard: impl AsyncFnOnce(&Transaction<'_>) -> Result<Option<T>>,
+    ) -> Result<std::result::Result<Created, T>> {
         let content = py_strip(&new.content);
         if content.is_empty() {
             return Err(StoreError::Rejected(EMPTY_CONTENT.into()));
         }
         let derived_id = memory_id(content, &new.project_id, new.is_global, None);
-        let final_id = self.resolve_id(new, content, derived_id).await?;
+        let final_id = self.resolve_id(new, reach, content, derived_id).await?;
         let state = EmbeddingGenerationState::new(self.shared_pool());
         self.pool()
-            .transaction(None, async |tx| {
-                create_in(tx, &state, new, content, derived_id, final_id).await
+            .transaction(lock, async |tx| {
+                if let Some(reply) = guard(tx).await? {
+                    return Ok(Err(reply));
+                }
+                create_in(tx, &state, new, reach, content, derived_id, final_id)
+                    .await
+                    .map(Ok)
             })
             .await
     }
 
     /// The row this content belongs to: a live duplicate, the derived ID, or its alternate when
     /// a row with other content holds the derived one.
-    async fn resolve_id(&self, new: &NewMemory, content: &str, derived_id: Uuid) -> Result<Uuid> {
+    async fn resolve_id(
+        &self,
+        new: &NewMemory,
+        reach: MergeReach,
+        content: &str,
+        derived_id: Uuid,
+    ) -> Result<Uuid> {
         let connection = self.pool().get().await?;
+        let own_scope = reach == MergeReach::OwnScope;
         let duplicate = connection
             .query_opt(
                 "SELECT id FROM memories
                  WHERE content = $1 AND deleted_at IS NULL
-                   AND (is_global IS TRUE OR (NOT $2 AND project_id = $3::text::uuid))
+                   AND CASE WHEN $4
+                       THEN project_id = $3::text::uuid AND is_global = $2
+                       ELSE is_global IS TRUE OR (NOT $2 AND project_id = $3::text::uuid) END
                  ORDER BY is_global, created_at, id LIMIT 1",
-                &[&content, &new.is_global, &new.project_id],
+                &[&content, &new.is_global, &new.project_id, &own_scope],
             )
             .await?;
         if let Some(row) = duplicate {
@@ -244,6 +297,7 @@ async fn create_in(
     tx: &Transaction<'_>,
     state: &EmbeddingGenerationState,
     new: &NewMemory,
+    reach: MergeReach,
     content: &str,
     derived_id: Uuid,
     final_id: Uuid,
@@ -267,6 +321,15 @@ async fn create_in(
     let find = |id: Uuid| rows.iter().find(|row| row.get::<_, Uuid>("id") == id);
 
     let existing = find(final_id);
+    // Read under the row lock: a target that is no longer the new memory's own is refused.
+    if reach == MergeReach::OwnScope
+        && existing.is_some_and(|row| {
+            row.get::<_, &str>("project_id") != new.project_id
+                || row.get::<_, bool>("is_global") != new.is_global
+        })
+    {
+        return Err(StoreError::Rejected("Memory ID collision".into()));
+    }
     let existing_tags: Vec<String> = match existing {
         Some(row) => serde_json::from_str(row.try_get("tags")?)?,
         None => Vec::new(),
@@ -304,10 +367,13 @@ async fn create_in(
              vector_needs_reindex = m.deleted_at IS NOT NULL OR m.vector_needs_reindex,
              updated_at = CASE WHEN m.deleted_at IS NOT NULL THEN excluded.updated_at
                                ELSE m.updated_at END
+         WHERE NOT $12 OR (m.project_id IS NOT DISTINCT FROM excluded.project_id
+                           AND m.is_global IS NOT DISTINCT FROM excluded.is_global)
          RETURNING ({RECORD})::text AS record"
     );
+    // Own scope: a conflicting row of another project or globality is never updated.
     let row = tx
-        .query_one(
+        .query_opt(
             &sql,
             &[
                 &final_id,
@@ -321,9 +387,11 @@ async fn create_in(
                 &new.source_task_id,
                 &new.created_by_agent,
                 &tags_json(&tags),
+                &(reach == MergeReach::OwnScope),
             ],
         )
-        .await?;
+        .await?
+        .ok_or_else(|| StoreError::Rejected("Memory ID collision".into()))?;
     tx.execute(
         "UPDATE memories SET last_dreamed_at = now(), deleted_at = now(), dream_action = 'delete'
          WHERE id = ANY($1)",

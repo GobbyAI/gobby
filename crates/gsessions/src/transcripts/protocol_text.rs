@@ -1,9 +1,9 @@
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::LazyLock;
 
 use gobby_core::admission::{is_py_space, py_strip};
+pub(super) use gobby_core::protocol_text::sanitize_visible;
 use regex::{Captures, Match, Regex};
 use serde_json::{Map, Value, json};
 
@@ -14,7 +14,6 @@ const TOOL_TAGS: &str = concat!(
     "collaboration_mode|turn_aborted|system_instructions|instructions|skills_instructions|",
     "plugins_instructions|plugin_instructions|apps_instructions|recommended_plugins"
 );
-const WRAPPER_TAGS: &str = "proposed_plan|proposed_implementation|search_quality_reflection";
 
 static TOOL_TAG: LazyLock<Regex> = LazyLock::new(|| {
     let tags = TOOL_TAGS.replace('i', "[iİı]");
@@ -25,11 +24,6 @@ static TOOL_TAG: LazyLock<Regex> = LazyLock::new(|| {
 });
 static CODE_SPAN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)```(?:.*?```|.*\z)|`[^`\n]*(?:`|\n?\z)").expect("valid protected span pattern")
-});
-static INLINE_WRAPPER: LazyLock<Regex> = LazyLock::new(|| {
-    let tags = WRAPPER_TAGS.replace('i', "[iİı]");
-    Regex::new(&format!(r"(?i)</?(?:{tags})(?:[\s\x1c-\x1f][^>]*)?>"))
-        .expect("valid inline wrapper pattern")
 });
 static CHILD_OPEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[\s\x1c-\x1f]*<([\p{L}\p{N}_:-]+)>").expect("valid protocol child pattern")
@@ -48,8 +42,6 @@ static BOOTSTRAP_HEADING: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid bootstrap heading pattern")
 });
-static BLANK_LINES: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\n{3,}").expect("valid blank line pattern"));
 
 const HIGH_SIGNAL: [&str; 7] = [
     "platform context",
@@ -94,14 +86,6 @@ pub(super) fn is_instruction_dump(text: &str) -> bool {
         }
     }
     protocol
-}
-
-pub(super) fn sanitize_visible(text: &str) -> Cow<'_, str> {
-    if !text.contains('<') {
-        return Cow::Borrowed(text);
-    }
-    let plain = INLINE_WRAPPER.replace_all(text, "");
-    Cow::Owned(BLANK_LINES.replace_all(&plain, "\n\n").into_owned())
 }
 
 pub(super) fn looks_like_bootstrap(text: &str) -> bool {

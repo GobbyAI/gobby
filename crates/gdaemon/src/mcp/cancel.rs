@@ -510,22 +510,22 @@ impl CallEntry {
     /// The call carries its authority, so its authorized scope is built here from that
     /// authority and the step's session and project; no policy pass runs, nothing is
     /// registered for cancel, the result is never offloaded and no schema lease is written.
-    /// Only a Native tool is served in process.
+    /// Only a Native tool is served in process. A memory write alone is bound under the
+    /// step's scope, evaluated by the entry's policy by the policy pass's own deadline.
     pub async fn call_in_process(&self, call: InProcessCall<'_>) -> Value {
         let mut canonical = call.call;
         let caller = canonical.clone();
         canonical.server = routed(self.tools.table(), &canonical.server, &canonical.tool);
-        if !matches!(
-            self.tools
-                .table()
-                .resolved_dispatch(&canonical.server, &canonical.tool),
-            Dispatch::Native(_)
-        ) {
+        let Dispatch::Native(policy) = self
+            .tools
+            .table()
+            .resolved_dispatch(&canonical.server, &canonical.tool)
+        else {
             return super::call_tool::failure(format!(
                 "{}:{} is not served in process",
                 canonical.server, canonical.tool
             ));
-        }
+        };
         let (session, project) = (
             call.session_id.map(str::to_owned),
             call.project_id.map(str::to_owned),
@@ -539,6 +539,17 @@ impl CallEntry {
         if context.authorized_scope.set(scope).is_err() {
             return super::call_tool::failure("the in-process call has no single scope");
         }
+        let bound = if in_process::requires_memory_write_scope(&canonical.server, &canonical.tool) {
+            context
+                .policy_not_after
+                .get_or_init(|| context.policy_deadline(policy.deadline()));
+            match in_process::bind_daemon_owned_step(&context, &canonical, &*policy).await {
+                Ok(bound) => Some(bound),
+                Err(_) => return super::call_tool::failure("policy evaluation unavailable"),
+            }
+        } else {
+            None
+        };
         let running = match self.cancel.admit(None, None) {
             Ok(running) => running,
             Err(refused) => return refused.payload(&canonical.server, &canonical.tool),
@@ -551,7 +562,7 @@ impl CallEntry {
             offload: false,
             cli_internal: false,
             intent: None,
-            bound: None,
+            bound,
         };
         self.native(context, leg, running).await
     }

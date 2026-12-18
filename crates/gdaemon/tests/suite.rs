@@ -113,6 +113,9 @@ mod child_watchdog;
 #[path = "cli_contract.rs"]
 mod cli_contract;
 
+#[cfg(unix)]
+mod comms_send_ops;
+
 #[path = "compare.rs"]
 mod compare;
 
@@ -451,6 +454,9 @@ mod pid_file_golden;
 #[path = "pipeline_completions.rs"]
 mod pipeline_completions;
 
+#[path = "pipeline_tool_host.rs"]
+mod pipeline_tool_host;
+
 #[path = "pipeline_wait_host.rs"]
 mod pipeline_wait_host;
 
@@ -544,6 +550,8 @@ mod startup_sequence;
 #[path = "tasks_read.rs"]
 mod tasks_read;
 
+#[cfg(unix)]
+mod task_checkout_probe;
 mod task_write_replay;
 #[path = "tasks_write.rs"]
 mod tasks_write;
@@ -578,6 +586,9 @@ mod voice_registration;
 
 #[cfg(unix)]
 mod voice_vocab;
+
+#[path = "web_chat_health.rs"]
+mod web_chat_health;
 
 #[cfg(unix)]
 mod webui_replay;

@@ -3,6 +3,8 @@
 pub mod comms;
 pub mod cron;
 mod help;
+pub mod hooks;
+pub mod mcp_proxy;
 pub mod memory;
 pub mod operator;
 mod refs;

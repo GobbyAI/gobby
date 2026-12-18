@@ -1,0 +1,481 @@
+//! Reply speech over a scripted local speech engine; no model files.
+
+use std::fmt::Write as _;
+use std::num::NonZeroUsize;
+use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use gobby_core::child::{ChildSpec, OwnerLoss};
+use gobby_voice::attached::ReplySpeech;
+use gobby_voice::local_engine::{EngineLimits, LocalEngine};
+use gobby_voice::reply_speech::{EngineSpeech, ReplyAudio, SpeechOutcome, SpeechVoice};
+use gobby_voice_wire::{
+    Command, Event, FailureClass, PROTOCOL_VERSION, read_command, write_command, write_event,
+};
+use tempfile::TempDir;
+use tokio::sync::Mutex;
+use tokio::time::{sleep, timeout};
+
+const RATE: u32 = 24_000;
+const TEST_BOUND: Duration = Duration::from_secs(8);
+const STARTUP: Duration = Duration::from_secs(2);
+const FIRST_PCM: &[u8] = &[1, 0];
+const SECOND_PCM: &[u8] = &[2, 0];
+const REFERENCE_WAV: &str = "fixture-reference.wav";
+const REFERENCE_TEXT: &str = "fixture reference transcript";
+const HANG: &str = "exec /bin/sleep 30\n";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Heard {
+    Audio(u32, Vec<u8>),
+    Finish(SpeechOutcome),
+}
+
+#[derive(Clone, Default)]
+struct Sink(Arc<StdMutex<Vec<Heard>>>);
+
+impl Sink {
+    fn heard(&self) -> Vec<Heard> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+
+    async fn wait_for(&self, count: usize) {
+        let reached = timeout(TEST_BOUND, async {
+            while self.0.lock().unwrap().len() < count {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            reached.is_ok(),
+            "expected {count} sink events, heard {:?}",
+            self.0.lock().unwrap()
+        );
+    }
+}
+
+impl ReplyAudio for Sink {
+    fn audio(&mut self, sample_rate: u32, pcm: &[u8]) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(Heard::Audio(sample_rate, pcm.to_vec()));
+    }
+
+    fn finish(&mut self, outcome: SpeechOutcome) {
+        self.0.lock().unwrap().push(Heard::Finish(outcome));
+    }
+}
+
+struct FakeEngine {
+    dir: TempDir,
+    script: String,
+}
+
+impl FakeEngine {
+    fn new(body: &str) -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            script: format!("printf '%s' \"$$\" > child.pid\n{body}"),
+        }
+    }
+
+    async fn start(&self) -> Arc<Mutex<LocalEngine>> {
+        self.start_with(NonZeroUsize::MIN).await
+    }
+
+    async fn start_with(&self, queue_capacity: NonZeroUsize) -> Arc<Mutex<LocalEngine>> {
+        let spec = ChildSpec::new("/bin/sh", self.dir.path()).args(["-c", self.script.as_str()]);
+        let engine = timeout(
+            TEST_BOUND,
+            LocalEngine::start(
+                spec,
+                OwnerLoss::Survive,
+                EngineLimits {
+                    startup: STARTUP,
+                    reply: TEST_BOUND,
+                    shutdown: Duration::from_millis(500),
+                    reap: STARTUP,
+                    queue_capacity,
+                },
+            ),
+        )
+        .await
+        .expect("startup must settle")
+        .expect("child sent Ready");
+        Arc::new(Mutex::new(engine))
+    }
+
+    fn child_running(&self) -> bool {
+        let pid = std::fs::read_to_string(self.dir.path().join("child.pid")).unwrap();
+        ProcessCommand::new("/bin/kill")
+            .args(["-0", &pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    async fn wait_reaped(&self) {
+        timeout(TEST_BOUND, async {
+            while self.child_running() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("child must be reaped");
+    }
+
+    async fn command(&self, name: &str) -> Option<Command> {
+        let bytes = std::fs::read(self.dir.path().join(name)).unwrap();
+        read_command(&mut bytes.as_slice()).await.unwrap()
+    }
+
+    async fn join(&self, engine: Arc<Mutex<LocalEngine>>) {
+        let engine = Arc::into_inner(engine)
+            .expect("speech released the engine")
+            .into_inner();
+        assert_eq!(
+            timeout(TEST_BOUND, engine.shutdown()).await.unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            self.command("shutdown.frame").await,
+            Some(Command::Shutdown)
+        );
+    }
+}
+
+fn speak(id: u64, text: &str) -> Command {
+    Command::Speak {
+        id,
+        text: text.into(),
+        reference_wav: REFERENCE_WAV.into(),
+        reference_text: REFERENCE_TEXT.into(),
+    }
+}
+
+async fn send_frame(event: Event) -> String {
+    let mut encoded = Vec::new();
+    write_event(&mut encoded, &event).await.unwrap();
+    let mut escaped = String::new();
+    for byte in encoded {
+        write!(escaped, "\\{byte:03o}").unwrap();
+    }
+    format!("printf '{escaped}'\n")
+}
+
+async fn read_frame(command: &Command, name: &str) -> String {
+    let mut bytes = Vec::new();
+    write_command(&mut bytes, command).await.unwrap();
+    format!("/bin/dd bs=1 count={} >{name} 2>/dev/null\n", bytes.len())
+}
+
+async fn ready() -> String {
+    send_frame(Event::Ready {
+        protocol: PROTOCOL_VERSION,
+        sample_rate: RATE,
+    })
+    .await
+}
+
+async fn spoken(id: u64, text: &str, name: &str, pcm: &[u8]) -> String {
+    read_frame(&speak(id, text), name).await
+        + &send_frame(Event::Pcm {
+            id,
+            samples: pcm.to_vec(),
+        })
+        .await
+        + &send_frame(Event::Done { id }).await
+}
+
+async fn shutdown() -> String {
+    read_frame(&Command::Shutdown, "shutdown.frame").await
+}
+
+fn voice() -> Arc<SpeechVoice> {
+    Arc::new(SpeechVoice {
+        reference_wav: REFERENCE_WAV.into(),
+        reference_text: REFERENCE_TEXT.into(),
+        max_chunk_chars: 180,
+    })
+}
+
+fn speech(engine: &Arc<Mutex<LocalEngine>>, sink: &Sink) -> EngineSpeech {
+    EngineSpeech::new(engine.clone(), voice(), Box::new(sink.clone()))
+}
+
+async fn flush(speech: &mut EngineSpeech) -> Result<(), String> {
+    timeout(TEST_BOUND, speech.flush())
+        .await
+        .expect("flush must settle")
+        .map_err(|error| error.to_string())
+}
+
+#[tokio::test]
+async fn sentences_stream_to_the_sink_in_order() {
+    let script = ready().await
+        + &spoken(1, "First sentence.", "one.frame", FIRST_PCM).await
+        + &spoken(2, "Second sentence.", "two.frame", SECOND_PCM).await
+        + &shutdown().await;
+    let fake = FakeEngine::new(&script);
+    let engine = fake.start().await;
+    let sink = Sink::default();
+    let mut speech = speech(&engine, &sink);
+
+    // A finished sentence is spoken while the reply is still streaming.
+    speech.feed("First sentence. Sec").unwrap();
+    sink.wait_for(1).await;
+    assert_eq!(sink.heard(), [Heard::Audio(RATE, FIRST_PCM.to_vec())]);
+
+    speech.feed("ond sentence. ").unwrap();
+    assert_eq!(flush(&mut speech).await, Ok(()));
+    assert_eq!(
+        sink.heard(),
+        [
+            Heard::Audio(RATE, SECOND_PCM.to_vec()),
+            Heard::Finish(SpeechOutcome::Finished),
+        ]
+    );
+    drop(speech);
+    assert_eq!(
+        fake.command("one.frame").await,
+        Some(speak(1, "First sentence."))
+    );
+    assert_eq!(
+        fake.command("two.frame").await,
+        Some(speak(2, "Second sentence."))
+    );
+    fake.join(engine).await;
+}
+
+#[tokio::test]
+async fn inline_wrapper_tags_are_never_spoken() {
+    // Python #18343: the closing tag lands alone in the flush buffer.
+    let script = ready().await
+        + &spoken(1, "The plan is simple.", "one.frame", FIRST_PCM).await
+        + &shutdown().await;
+    let fake = FakeEngine::new(&script);
+    let engine = fake.start().await;
+    let sink = Sink::default();
+    let mut speech = speech(&engine, &sink);
+
+    speech.feed("<proposed_plan>The plan is simple. ").unwrap();
+    speech.feed("</proposed_plan>").unwrap();
+    assert_eq!(flush(&mut speech).await, Ok(()));
+    assert_eq!(
+        sink.heard(),
+        [
+            Heard::Audio(RATE, FIRST_PCM.to_vec()),
+            Heard::Finish(SpeechOutcome::Finished),
+        ]
+    );
+    drop(speech);
+    fake.join(engine).await;
+}
+
+#[tokio::test]
+async fn failure_skips_later_sentences_and_reports_once() {
+    // Python tts_error: only the first sentence reaches synthesis.
+    let script = ready().await
+        + &read_frame(&speak(1, "First sentence."), "one.frame").await
+        + &send_frame(Event::Failed {
+            id: 1,
+            class: FailureClass::InvalidReference,
+        })
+        .await
+        + HANG;
+    let fake = FakeEngine::new(&script);
+    let engine = fake.start().await;
+    let sink = Sink::default();
+    let mut speech = speech(&engine, &sink);
+
+    speech.feed("First sentence. Second sentence. ").unwrap();
+    let error = flush(&mut speech).await.expect_err("speech failed");
+    assert!(
+        !error.contains(REFERENCE_WAV) && !error.contains(REFERENCE_TEXT),
+        "failure text must not carry the reference: {error}"
+    );
+    // One outcome: the skipped sentence is not tried against the stopped engine.
+    assert_eq!(sink.heard(), [Heard::Finish(SpeechOutcome::Failed)]);
+    drop(speech);
+    // The engine stops its child on a failed reply.
+    fake.wait_reaped().await;
+    assert_eq!(
+        fake.command("one.frame").await,
+        Some(speak(1, "First sentence."))
+    );
+}
+
+#[tokio::test]
+async fn dropped_speech_stops_audio_and_leaves_no_stale_pcm() {
+    let script = ready().await
+        + &read_frame(&speak(1, "First sentence."), "one.frame").await
+        + &send_frame(Event::Pcm {
+            id: 1,
+            samples: FIRST_PCM.to_vec(),
+        })
+        .await
+        + HANG;
+    let fake = FakeEngine::new(&script);
+    let engine = fake.start().await;
+    let sink = Sink::default();
+    let mut dropped = speech(&engine, &sink);
+    dropped.feed("First sentence. Second sentence. ").unwrap();
+    sink.wait_for(1).await;
+    drop(dropped);
+    fake.wait_reaped().await;
+
+    let next_sink = Sink::default();
+    let mut next = speech(&engine, &next_sink);
+    next.feed("Next sentence. ").unwrap();
+    assert!(flush(&mut next).await.is_err());
+    assert_eq!(next_sink.heard(), [Heard::Finish(SpeechOutcome::Failed)]);
+    // The dropped reply heard nothing after its first chunk, and no outcome.
+    assert_eq!(sink.heard(), [Heard::Audio(RATE, FIRST_PCM.to_vec())]);
+}
+
+#[tokio::test]
+async fn queued_sentences_are_never_refused() {
+    // Coordinator ruling d64d04ab: like Python's queue, a reply's sentences
+    // take no cap, even while the engine has not read its first request.
+    let script = ready().await + HANG;
+    let fake = FakeEngine::new(&script);
+    let engine = fake.start().await;
+    let sink = Sink::default();
+    let mut speech = speech(&engine, &sink);
+    for index in 0..5000 {
+        assert!(
+            speech.feed(&format!("Sentence {index}. ")).is_ok(),
+            "sentence {index} was refused"
+        );
+    }
+    drop(speech);
+    assert!(sink.heard().is_empty());
+}
+
+#[tokio::test]
+async fn request_ids_stay_fresh_across_replies_on_one_engine() {
+    // LocalEngine::speak takes a fresh ID for each request to its child.
+    let script = ready().await
+        + &spoken(1, "First sentence.", "one.frame", FIRST_PCM).await
+        + &spoken(2, "Second sentence.", "two.frame", SECOND_PCM).await
+        + &shutdown().await;
+    let fake = FakeEngine::new(&script);
+    let engine = fake.start().await;
+    for (text, pcm) in [
+        ("First sentence. ", FIRST_PCM),
+        ("Second sentence. ", SECOND_PCM),
+    ] {
+        let sink = Sink::default();
+        let mut reply = speech(&engine, &sink);
+        reply.feed(text).unwrap();
+        assert_eq!(flush(&mut reply).await, Ok(()));
+        assert_eq!(
+            sink.heard(),
+            [
+                Heard::Audio(RATE, pcm.to_vec()),
+                Heard::Finish(SpeechOutcome::Finished),
+            ]
+        );
+    }
+    assert_eq!(
+        fake.command("two.frame").await,
+        Some(speak(2, "Second sentence."))
+    );
+    fake.join(engine).await;
+}
+
+/// How long the held callback waits for the drop to report back. A fenced
+/// drop cannot report while the callback runs, so it waits this out.
+const HOLD: Duration = Duration::from_secs(1);
+
+/// Holds its first audio callback until the drop reports back or `HOLD`
+/// passes, and records every callback that began after the drop returned.
+struct HeldSink {
+    entered: std::sync::mpsc::Sender<()>,
+    release: Option<std::sync::mpsc::Receiver<()>>,
+    dropped: Arc<AtomicBool>,
+    late: Arc<StdMutex<Vec<Heard>>>,
+}
+
+impl HeldSink {
+    fn note(&self, heard: Heard) {
+        if self.dropped.load(Ordering::SeqCst) {
+            self.late.lock().unwrap().push(heard);
+        }
+    }
+}
+
+impl ReplyAudio for HeldSink {
+    fn audio(&mut self, sample_rate: u32, pcm: &[u8]) {
+        self.note(Heard::Audio(sample_rate, pcm.to_vec()));
+        if let Some(release) = self.release.take() {
+            self.entered.send(()).unwrap();
+            let _ = release.recv_timeout(HOLD);
+        }
+    }
+
+    fn finish(&mut self, outcome: SpeechOutcome) {
+        self.note(Heard::Finish(outcome));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_fences_an_audio_callback_already_running() {
+    // The second chunk is buffered while the sink holds the first, so an
+    // unfenced worker would deliver it after the drop returned.
+    let script = ready().await
+        + &read_frame(&speak(1, "First sentence."), "one.frame").await
+        + &send_frame(Event::Pcm {
+            id: 1,
+            samples: FIRST_PCM.to_vec(),
+        })
+        .await
+        + &send_frame(Event::Pcm {
+            id: 1,
+            samples: SECOND_PCM.to_vec(),
+        })
+        .await
+        + HANG;
+    let fake = FakeEngine::new(&script);
+    // Room for both chunks, so the second is buffered while the first is held.
+    let engine = fake.start_with(NonZeroUsize::new(2).unwrap()).await;
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let late = Arc::new(StdMutex::new(Vec::new()));
+    let sink = HeldSink {
+        entered: entered_tx,
+        release: Some(release_rx),
+        dropped: Arc::clone(&dropped),
+        late: Arc::clone(&late),
+    };
+    let mut speech = EngineSpeech::new(engine.clone(), voice(), Box::new(sink));
+    speech.feed("First sentence. ").unwrap();
+
+    let dropper = {
+        let dropped = Arc::clone(&dropped);
+        std::thread::spawn(move || {
+            entered.recv_timeout(TEST_BOUND).unwrap();
+            drop(speech);
+            dropped.store(true, Ordering::SeqCst);
+            // Unfenced, this frees the held callback while the worker still runs.
+            let _ = release.send(());
+        })
+    };
+    timeout(
+        TEST_BOUND,
+        tokio::task::spawn_blocking(move || dropper.join()),
+    )
+    .await
+    .expect("drop must settle")
+    .unwrap()
+    .unwrap();
+    // The aborted worker releases its engine reply, which stops the child;
+    // any late callback has run by then.
+    fake.wait_reaped().await;
+    assert_eq!(*late.lock().unwrap(), []);
+}

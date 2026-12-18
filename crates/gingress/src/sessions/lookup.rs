@@ -3,7 +3,10 @@
 use std::{borrow::Cow, fmt};
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
-use gobby_workflows::event::{HookEvent, HookEventType};
+use gobby_workflows::{
+    engine::driver::SessionBinding,
+    event::{HookEvent, HookEventType},
+};
 use serde_json::Value;
 
 #[cfg(test)]
@@ -14,6 +17,9 @@ mod tests;
 pub struct BindingRow {
     pub id: String,
     pub machine_id: Option<String>,
+    pub project_id: String,
+    pub source: String,
+    pub external_id: String,
     pub session_type: String,
     pub terminal_context: Option<Value>,
 }
@@ -41,6 +47,19 @@ impl BoundSession {
     pub fn origin(&self) -> BindingOrigin {
         self.origin
     }
+
+    /// The admitted row as the proof a claim merge compares with the stored one, or `None`
+    /// when one of its ids is no UUID.
+    pub(super) fn session_binding(&self) -> Option<SessionBinding> {
+        let row = &self.row;
+        Some(SessionBinding {
+            session_id: row.id.parse().ok()?,
+            machine_id: row.machine_id.as_deref()?.parse().ok()?,
+            project_id: row.project_id.parse().ok()?,
+            source: row.source.clone(),
+            external_id: row.external_id.clone(),
+        })
+    }
 }
 
 /// Common fence for a selected explicit, cached, database or recovered row.
@@ -52,12 +71,17 @@ pub fn bind_lookup_row(
     origin: BindingOrigin,
 ) -> Option<BoundSession> {
     event.metadata.remove("_platform_session_id");
+    event.metadata.remove("_platform_session_machine");
     event.metadata.remove("_native_subagent_binding");
     let machine = admitted_machine(scope, hub_machine);
     let row = row.filter(|row| owns_row(row, &machine))?;
     event
         .metadata
         .insert("_platform_session_id".into(), Value::String(row.id.clone()));
+    event.metadata.insert(
+        "_platform_session_machine".into(),
+        Value::String(machine.into_owned()),
+    );
     if origin == BindingOrigin::NativeChild {
         event
             .metadata

@@ -28,12 +28,25 @@ pub trait AdmissionRelease: Send + Sync {
     fn release(&mut self);
 }
 
+/// The session row a delivery was admitted for, in the row's own project. Its admission owner
+/// builds it from the verified row; event data and metadata never supply it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionBinding {
+    pub session_id: Uuid,
+    pub machine_id: Uuid,
+    pub project_id: Uuid,
+    pub source: String,
+    pub external_id: String,
+}
+
 pub struct DriverInput<'a> {
     pub event: &'a mut HookEvent,
     /// Trusted caller capability for rendering model context on this delivery.
     pub supports_model_context: bool,
     /// Verified internal session identity. Absence permits no session writes.
     pub session_id: Option<Uuid>,
+    /// The admitted row behind `session_id`. Absent, a claim merge is refused.
+    pub session_binding: Option<SessionBinding>,
     pub project: PassProject,
     /// Machine scope verified at admission, independent of the hook payload.
     pub checkout_origin: EpochScope,
@@ -73,6 +86,8 @@ pub enum DriverError {
     StopLoadFailure,
     InputUnavailable,
     SeamUnavailable,
+    /// The stored session no longer matches the admitted binding, or none was given.
+    SessionBindingRefused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

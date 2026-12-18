@@ -123,29 +123,19 @@ async fn agent_end(pool: &Pool, session_id: Uuid, run: &str) -> Result<Value, Do
     let Some(run_id) = python_uuid(run) else {
         return Ok(missing());
     };
-    let parent = pool
-        .transaction(None, async |tx| -> Result<_, TransactionError> {
-            tx.query_opt(
-                "SELECT parent_session_id FROM agent_runs WHERE id = $1",
-                &[&run_id],
-            )
-            .await
-        })
+    let read = agent_end_handoff(pool, run_id, session_id)
         .await
         .map_err(DomainError::internal)?;
-    let Some(parent) = parent else {
+    let Some((parent, handoff)) = read else {
         return Ok(missing());
     };
-    if parent.get::<_, Option<Uuid>>(0) != Some(session_id) {
+    if parent != session_id {
         return Ok(json!({
             "success": false,
             "error": "Agent handoff is available only to the parent session",
             "error_code": "access_denied",
         }));
     }
-    let handoff = agent_end_handoff(pool, run_id)
-        .await
-        .map_err(DomainError::internal)?;
     Ok(json!({
         "success": true,
         "found": handoff.is_some(),

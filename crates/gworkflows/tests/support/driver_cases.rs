@@ -15,7 +15,7 @@ use gobby_workflows::condition::rule_queries::{
 use gobby_workflows::definitions::{DefinitionsUnavailable, RuleTriggerEvent, StoredRule};
 use gobby_workflows::engine::compiled::{CompiledRuleSource, RevisionVector};
 use gobby_workflows::engine::driver::{
-    AdmissionRelease, DriverError, DriverInput, DriverOutcome, PassProject,
+    AdmissionRelease, DriverError, DriverInput, DriverOutcome, PassProject, SessionBinding,
 };
 use gobby_workflows::engine::eval_context::ProjectRecord;
 use gobby_workflows::engine::native_driver::NativeRuleDriver;
@@ -159,6 +159,17 @@ pub fn event(source: SessionSource) -> HookEvent {
     }
 }
 
+/// The binding of the session row `seed_step_fixture` writes.
+pub fn step_binding(session_id: Uuid) -> SessionBinding {
+    SessionBinding {
+        session_id,
+        machine_id: Uuid::from_u128(44),
+        project_id: Uuid::from_u128(45),
+        source: "codex".into(),
+        external_id: "step-fixture".into(),
+    }
+}
+
 pub fn input<'a>(
     event: &'a mut HookEvent,
     session_id: Option<Uuid>,
@@ -169,6 +180,7 @@ pub fn input<'a>(
         event,
         supports_model_context: false,
         session_id,
+        session_binding: session_id.map(step_binding),
         project: PassProject::GlobalOnly,
         checkout_origin: EpochScope::Local,
         tool_classes: classes,

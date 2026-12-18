@@ -9,13 +9,18 @@
 //! comes from an injected [`CheckoutProbe`]; with none bound, every transfer refuses.
 //!
 //! The probe runs after the authority checks and before the task row lock, so the move
-//! rechecks the named holder under the lock. A hand-off writes the recipient's claim
-//! through the shared locked claim body. Before that body, the recipient adopts its pre-claim
-//! edits ([`edit_adoption`]): the probe's [`CheckoutProbe::recipient_fingerprints`] runs before
-//! any lock, and the ledger it read and the rows binding the recipient to that checkout
-//! ([`checkout_binding`]) are rechecked under the transfer lock. A recipient whose pending
-//! edits could not be observed keeps them, and the shared body refuses it as an ordinary claim
-//! would.
+//! rechecks the named holder under the lock. It judges the holder's stored evidence
+//! ([`HolderEvidence`]), which the move reads again under its lock after the authority checks;
+//! evidence that changed, or a row of it another writer holds, refuses
+//! [`TransferRefusal::HolderCheckoutChanged`] and writes nothing. A hand-off writes the
+//! recipient's claim through the shared locked claim body. Before that body, the recipient
+//! adopts its pre-claim edits ([`edit_adoption`]): the probe's
+//! [`CheckoutProbe::recipient_fingerprints`] runs before any lock, and the ledger it read and
+//! the rows binding the recipient to that checkout ([`checkout_binding`]) are rechecked under
+//! the transfer lock. The binding is rechecked before the holder's evidence, so a row both read
+//! refuses [`TransferRefusal::RecipientEditsChanged`]; neither recheck writes. A recipient
+//! whose pending edits could not be observed keeps them, and the shared body refuses it as an
+//! ordinary claim would.
 //!
 //! The final authorization is one point in time inside the write transaction. Its locks
 //! come in this order: the claim-authority transition lock (`ClaimedTransition`), the
@@ -36,6 +41,7 @@
 
 mod checkout_binding;
 pub(crate) mod edit_adoption;
+mod holder_evidence;
 
 use std::collections::BTreeSet;
 
@@ -53,6 +59,7 @@ use super::claims::{
 use super::{WriteError, column, task_json};
 
 pub use edit_adoption::{Fingerprint, FingerprintRead};
+pub use holder_evidence::HolderEvidence;
 
 /// The declared task scope of the acting session's definition (`AgentTaskScope`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -105,6 +112,15 @@ impl<'a> Authority<'a> {
         match self {
             Self::Declared(_) => None,
             Self::Installed { project, .. } => Some(*project),
+        }
+    }
+
+    fn local_machine_id(&self) -> &'a str {
+        match self {
+            Self::Declared(acting) => acting.local_machine_id,
+            Self::Installed {
+                local_machine_id, ..
+            } => local_machine_id,
         }
     }
 
@@ -209,11 +225,9 @@ pub enum CheckoutState {
 /// checkout for the content of its pending pre-claim edits. The claimant, named `recipient`
 /// here, is a hand-off's recipient or the session `claim_task` or `create_task` claims for.
 pub trait CheckoutProbe: Send + Sync {
-    fn holder_checkout<'a>(
-        &'a self,
-        holder: &'a str,
-        task_id: &'a str,
-    ) -> BoxFut<'a, CheckoutState>;
+    /// The holder checkout's state, judged from `evidence` alone: the probe reads no rows. The
+    /// transfer compares the same evidence again under its lock.
+    fn holder_checkout<'a>(&'a self, evidence: &'a HolderEvidence) -> BoxFut<'a, CheckoutState>;
 
     /// The absolute checkout root trusted code binds the `recipient` session to, spelled as
     /// the edit ledger stores roots. Never derived from the recipient's ledger. It must be the
@@ -271,6 +285,9 @@ pub enum TransferRefusal {
     Uncommitted(Vec<String>),
     /// The recipient's pending edits changed between the fingerprint read and the lock.
     RecipientEditsChanged,
+    /// The holder's checkout evidence changed between the probe and the lock, or a row of it
+    /// was locked by another writer.
+    HolderCheckoutChanged,
 }
 
 #[derive(Debug)]
@@ -372,7 +389,14 @@ pub(crate) async fn release_claim_as(
         Ok(())
     })
     .await?;
-    inspect(probe, release.holder, release.task_id).await?;
+    let evidence = inspect(
+        pool,
+        probe,
+        authority.local_machine_id(),
+        release.holder,
+        release.task_id,
+    )
+    .await?;
     pool.transaction(Some(&ClaimedTransition), async |tx| {
         let (mut parties, _) =
             locked_parties(tx, &authority, caller_id, holder_id, None, task_id).await?;
@@ -382,6 +406,9 @@ pub(crate) async fn release_claim_as(
             Some(holder) if may_release(&acting, &parties, holder) => holder,
             _ => return Err(TransferRefusal::ClaimAuthorityRequired.into()),
         };
+        if !evidence.holds(tx).await? {
+            return Err(TransferRefusal::HolderCheckoutChanged.into());
+        }
         release_locked(tx, release.task_id, Some(holder.id)).await?;
         let event_id = record_transfer(
             tx,
@@ -444,7 +471,14 @@ pub(crate) async fn hand_off_claim_as(
         }
     })
     .await?;
-    inspect(probe, hand_off.holder, hand_off.task_id).await?;
+    let evidence = inspect(
+        pool,
+        probe,
+        authority.local_machine_id(),
+        hand_off.holder,
+        hand_off.task_id,
+    )
+    .await?;
     let observed = edit_adoption::observe(pool, recipient_id, hand_off.task_id, probe).await?;
     let recipient_lock = AgentTaskClaimMutation(hand_off.recipient);
     let lock: &dyn LockTarget = &recipient_lock;
@@ -464,6 +498,14 @@ pub(crate) async fn hand_off_claim_as(
         };
         if holder.id == recipient.id {
             return Err(TransferRefusal::SameSeat.into());
+        }
+        // The recipient's binding first: a moved or held row that both rechecks read is the
+        // recipient's conflict. Neither recheck writes.
+        if !edit_adoption::bound(tx, &observed).await? {
+            return Err(TransferRefusal::RecipientEditsChanged.into());
+        }
+        if !evidence.holds(tx).await? {
+            return Err(TransferRefusal::HolderCheckoutChanged.into());
         }
         if !edit_adoption::adopt(tx, recipient.id, hand_off.task_id, &observed).await? {
             return Err(TransferRefusal::RecipientEditsChanged.into());
@@ -520,20 +562,23 @@ fn task_id(task_id: &str) -> Result<Uuid, TransferRefusal> {
     Uuid::parse_str(task_id).map_err(|_| TransferRefusal::TaskNotFound)
 }
 
-/// Ask the probe about the holder's checkout; with none bound, refuse.
+/// Ask the probe about the holder's checkout from its stored evidence; with none bound, refuse.
 async fn inspect(
+    pool: &Pool,
     probe: Option<&dyn CheckoutProbe>,
+    machine: &str,
     holder: &str,
     task_id: &str,
-) -> Result<(), TransferRefusal> {
+) -> Result<HolderEvidence, TransferError> {
     let Some(probe) = probe else {
-        return Err(TransferRefusal::CheckoutUnresolved);
+        return Err(TransferRefusal::CheckoutUnresolved.into());
     };
-    match probe.holder_checkout(holder, task_id).await {
-        CheckoutState::Clean => Ok(()),
-        CheckoutState::Dirty(paths) if paths.is_empty() => Ok(()),
-        CheckoutState::Dirty(paths) => Err(TransferRefusal::Uncommitted(paths)),
-        CheckoutState::Unresolved => Err(TransferRefusal::CheckoutUnresolved),
+    let evidence = HolderEvidence::read(pool, machine, holder, task_id).await?;
+    match probe.holder_checkout(&evidence).await {
+        CheckoutState::Clean => Ok(evidence),
+        CheckoutState::Dirty(paths) if paths.is_empty() => Ok(evidence),
+        CheckoutState::Dirty(paths) => Err(TransferRefusal::Uncommitted(paths).into()),
+        CheckoutState::Unresolved => Err(TransferRefusal::CheckoutUnresolved.into()),
     }
 }
 

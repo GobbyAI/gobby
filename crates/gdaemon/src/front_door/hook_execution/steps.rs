@@ -21,6 +21,7 @@ use gobby_ingress::adapters::{Adapter, AdapterKind};
 use gobby_ingress::encodes_denial;
 use gobby_ingress::envelope::{AdapterDelivery, Envelope};
 use gobby_sessions::model::SessionRow;
+use gobby_workflows::engine::driver::SessionBinding;
 use gobby_workflows::event::{HookEvent, HookEventType, HookResponse};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value};
@@ -32,6 +33,18 @@ use crate::nodes::hooks::codex_observations::{CodexObservationLimits, ReadWindow
 
 type NativeError = Box<dyn Error + Send + Sync>;
 type ContextEffects<'a> = dyn FnMut(ContextEffect) -> Result<(), String> + 'a;
+
+/// The verified row as the proof a claim merge compares with the stored one. Its project is
+/// the row's own, never the delivery's.
+pub(in crate::front_door) fn row_binding(row: &SessionRow) -> SessionBinding {
+    SessionBinding {
+        session_id: row.id,
+        machine_id: row.machine_id,
+        project_id: row.project_id,
+        source: row.source.clone(),
+        external_id: row.external_id.clone(),
+    }
+}
 
 pub(super) struct RenderedDecision {
     pub(super) response: Map<String, Value>,

@@ -227,6 +227,9 @@ fn prepare_expired_session(kind: HookEventType) -> anyhow::Result<SessionRow> {
                 Some(BindingRow {
                     id: id.to_string(),
                     machine_id: Some(MACHINE.into()),
+                    project_id: project.to_string(),
+                    source: "codex".into(),
+                    external_id: THREAD.into(),
                     session_type: "terminal".into(),
                     terminal_context: Some(json!({"cwd": "/fixture/old"})),
                 }),
@@ -273,7 +276,12 @@ fn preparation_session_end_backfills_without_reviving() -> anyhow::Result<()> {
 fn preparation_rechecks_transcript_only_for_the_admitted_project() -> anyhow::Result<()> {
     let database = database()?;
     let directory = tempfile::tempdir()?;
-    let transcript = directory.path().join("rollout.jsonl");
+    let folders =
+        gobby_sessions::transcripts::paths::TranscriptFolders::new(directory.path(), None);
+    let transcript = directory
+        .path()
+        .join(".codex/sessions/2026/12/17/rollout.jsonl");
+    std::fs::create_dir_all(transcript.parent().expect("rollout folder"))?;
     std::fs::write(
         &transcript,
         json!({
@@ -316,13 +324,14 @@ fn preparation_rechecks_transcript_only_for_the_admitted_project() -> anyhow::Re
             let status: StatusSink = Arc::new(|_| {});
             let rows = HookRows::new(&pool, &status, None, machine);
             let coordinator = SessionCoordinator::default();
-            let owner = HookPreparationOwner::new(
+            let mut owner = HookPreparationOwner::new(
                 &pool,
                 &rows,
                 &coordinator,
                 machine,
                 PassProject::Project(project),
             );
+            owner.attach_transcript_folders(&folders);
             let mut event = event();
             event.event_type = HookEventType::BeforeTool;
             event.data.insert("transcript_path".into(), json!(path));
@@ -334,6 +343,9 @@ fn preparation_rechecks_transcript_only_for_the_admitted_project() -> anyhow::Re
                 Some(BindingRow {
                     id: id.to_string(),
                     machine_id: Some(MACHINE.into()),
+                    project_id: project.to_string(),
+                    source: "codex".into(),
+                    external_id: THREAD.into(),
                     session_type: "terminal".into(),
                     terminal_context: None,
                 }),
@@ -378,6 +390,10 @@ fn preparation_rechecks_transcript_only_for_the_admitted_project() -> anyhow::Re
 fn preparation_bounds_unresolved_transcript_rechecks_per_session() -> anyhow::Result<()> {
     let database = database()?;
     let directory = tempfile::tempdir()?;
+    let folders =
+        gobby_sessions::transcripts::paths::TranscriptFolders::new(directory.path(), None);
+    let codex_root = directory.path().join(".codex/sessions/2026/12/17");
+    std::fs::create_dir_all(&codex_root)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -395,19 +411,20 @@ fn preparation_bounds_unresolved_transcript_rechecks_per_session() -> anyhow::Re
             let status: StatusSink = Arc::new(|_| {});
             let rows = HookRows::new(&pool, &status, None, machine);
             let coordinator = SessionCoordinator::default();
-            let owner = HookPreparationOwner::new(
+            let mut owner = HookPreparationOwner::new(
                 &pool,
                 &rows,
                 &coordinator,
                 machine,
                 PassProject::Project(project),
             );
+            owner.attach_transcript_folders(&folders);
             let scope = EpochScope::Local;
             let client = pool.get().await?;
 
             for (thread, misses) in [("exhausted", 8), ("independent", 7)] {
                 let id = Uuid::new_v4();
-                let transcript = directory.path().join(format!("{thread}.jsonl"));
+                let transcript = codex_root.join(format!("{thread}.jsonl"));
                 std::fs::write(
                     &transcript,
                     json!({"type": "session_meta", "payload": {"id": thread, "originator": "fixture"}})
@@ -431,6 +448,9 @@ fn preparation_bounds_unresolved_transcript_rechecks_per_session() -> anyhow::Re
                     Some(BindingRow {
                         id: id.to_string(),
                         machine_id: Some(MACHINE.into()),
+                        project_id: project.to_string(),
+                        source: "codex".into(),
+                        external_id: THREAD.into(),
                         session_type: "terminal".into(),
                         terminal_context: None,
                     }),

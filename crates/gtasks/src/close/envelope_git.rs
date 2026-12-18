@@ -7,6 +7,16 @@ use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Which of `paths` Git reports changed, added, deleted or untracked under the checkout `root`,
+/// or `None` when Git cannot answer in full. A rename counts as both of its paths.
+pub async fn dirty_paths(
+    backend: &DaemonGit,
+    root: &Path,
+    paths: &std::collections::BTreeSet<String>,
+) -> Option<std::collections::BTreeSet<String>> {
+    Git { backend, root }.dirty_paths(paths).await
+}
+
 pub(super) struct Git<'a> {
     pub(super) backend: &'a DaemonGit,
     pub(super) root: &'a Path,

@@ -19,6 +19,7 @@ pub mod git_checkout;
 pub mod git_child;
 pub mod process_identity;
 pub mod project;
+pub mod protocol_text;
 
 // Always available - lightweight foundation modules.
 #[cfg(feature = "acp-client")]
@@ -104,6 +105,8 @@ pub mod break_glass;
 
 mod constant_time;
 pub use constant_time::constant_time_eq;
+
+mod random_token;
 
 #[cfg(feature = "hook-ledger")]
 pub mod hook_ledger;

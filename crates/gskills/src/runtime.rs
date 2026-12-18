@@ -5,14 +5,19 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::{Pin, pin};
 use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncRead, ReadBuf};
 
 use gobby_core::child::{
     self, CancelSignal, Capture, ChildSpec, EnvPolicy, LeaderExit, LookupMode, OwnedChild,
     OwnerLoss, ProviderEnvironment, RunOutcome, RunSpec, StdioSpec, StopLadder, Watchdog,
     resolve_executable,
 };
+use gobby_core::degradation::redact_terminal_output;
 use uuid::Uuid;
 
 use crate::materialize::{MaterializeError, PublishedScripts, SCRIPTS_DIR};
@@ -24,7 +29,7 @@ use crate::script_cache::{
 /// How one child run ended, as the shared child owner reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildEnd {
-    /// Child output is never captured, so public warnings stay fixed.
+    /// A failed exit's warning carries the head of the child's stderr, as Python's does.
     Exited {
         code: i32,
     },
@@ -36,11 +41,114 @@ pub enum ChildEnd {
     NotLaunched,
 }
 
-/// One owned run: its end, and whether the shared watchdog confirmed the whole tree is gone.
+/// One owned run: its end, whether the shared watchdog confirmed the whole tree is gone, and
+/// the head of its stderr.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildRun {
     pub end: ChildEnd,
     pub teardown_confirmed: bool,
+    pub stderr: StderrHead,
+}
+
+/// The head of a child's stderr: at most the bound is kept and every byte is counted, so a
+/// cut stays visible. The bound keeps a child's unbounded output out of daemon memory and out
+/// of one MCP reply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StderrHead {
+    pub kept: Vec<u8>,
+    pub total: u64,
+}
+
+/// The buffer one read fills; the head's bound is the caller's `limit`.
+const READ_CHUNK: usize = 8 * 1024;
+
+/// Reads `reader` to its end, keeping the first `limit` bytes and counting the rest. A read
+/// error discards the head: its last line may be incomplete and nothing would mark it.
+pub async fn read_head(mut reader: impl AsyncRead + Unpin, limit: usize) -> StderrHead {
+    let mut head = StderrHead::default();
+    let mut chunk = vec![0; READ_CHUNK];
+    loop {
+        let mut buf = ReadBuf::new(&mut chunk);
+        let read = std::future::poll_fn(|cx| Pin::new(&mut reader).poll_read(cx, &mut buf)).await;
+        match read {
+            Ok(()) if buf.filled().is_empty() => break,
+            Ok(()) => {
+                let filled = buf.filled();
+                let room = limit.saturating_sub(head.kept.len());
+                head.kept
+                    .extend_from_slice(&filled[..filled.len().min(room)]);
+                head.total = head
+                    .total
+                    .saturating_add(u64::try_from(filled.len()).unwrap_or(u64::MAX));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return StderrHead::default(),
+        }
+    }
+    head
+}
+
+/// Runs `work` while `reading` drains the child's stderr, so a full pipe never stalls the
+/// child, then gives the drain at most `grace` to reach its end: a process outside the reaped
+/// tree may still hold the pipe. A drain that does not end in time yields no stderr. Both
+/// futures are owned here, so dropping the caller drops the drain with it.
+async fn with_drain<T>(
+    reading: impl Future<Output = StderrHead>,
+    work: impl Future<Output = T>,
+    grace: Duration,
+) -> (T, StderrHead) {
+    let mut reading = pin!(reading);
+    let mut work = pin!(work);
+    let mut drained = None;
+    let done = loop {
+        tokio::select! {
+            done = &mut work => break done,
+            head = &mut reading, if drained.is_none() => drained = Some(head),
+        }
+    };
+    let head = match drained {
+        Some(head) => head,
+        None => tokio::time::timeout(grace, reading)
+            .await
+            .unwrap_or_default(),
+    };
+    (done, head)
+}
+
+/// Python's failure text: the child's stderr, redacted and trimmed, or `fallback` when nothing
+/// is left. A cut head shows only its complete lines, since redaction cannot recognize a
+/// secret whose end was cut off, and ends with a marker naming how much was kept.
+fn child_output(stderr: &StderrHead, fallback: &str) -> String {
+    let kept = u64::try_from(stderr.kept.len()).unwrap_or(u64::MAX);
+    let cut = stderr.total > kept;
+    let shown = if cut {
+        stderr
+            .kept
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(&[][..], |end| &stderr.kept[..=end])
+    } else {
+        &stderr.kept[..]
+    };
+    let redacted = redact_terminal_output(&String::from_utf8_lossy(shown));
+    let text = match redacted.trim_matches(is_python_space) {
+        "" => fallback,
+        text => text,
+    };
+    if cut {
+        format!(
+            "{text} [stderr cut: first {kept} of {} bytes]",
+            stderr.total
+        )
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Python `str.isspace`, which `str.strip()` strips: Unicode `White_Space` plus the separators
+/// U+001C to U+001F.
+fn is_python_space(character: char) -> bool {
+    character.is_whitespace() || matches!(character, '\u{1c}'..='\u{1f}')
 }
 
 /// One command for the shared child owner. `overlay` is added to its environment.
@@ -285,7 +393,7 @@ pub async fn ensure_dependencies(
             ))),
         };
     }
-    blocking(move || finish_dependencies(lock, &paths, run.end, &display)).await?
+    blocking(move || finish_dependencies(lock, &paths, run, &display)).await?
 }
 
 #[derive(Clone)]
@@ -362,14 +470,14 @@ fn prepare_dependencies(
 fn finish_dependencies(
     _lock: CacheLock,
     paths: &DependencyPaths,
-    end: ChildEnd,
+    run: ChildRun,
     display: &str,
 ) -> Result<Preparation, MaterializeError> {
     // The boundary is checked again before the stage is touched; a failure keeps it guarded.
     paths.check_boundary()?;
     // Recorded before any further work, so a crash after this point leaves a sweepable stage.
     cache::write_stage_state(&paths.stage, StageState::TeardownConfirmed)?;
-    let outcome = match end {
+    let outcome = match run.end {
         ChildEnd::Exited { code: 0 } => {
             attach_dependencies(&paths.stage, &paths.target, &paths.lockfile)
                 .map(|()| Preparation::ready())
@@ -378,7 +486,7 @@ fn finish_dependencies(
         ChildEnd::TimedOut => Ok(install_failed(&format!("Timed out running {display}"))),
         ChildEnd::Cancelled => Err(MaterializeError::Interrupted),
         ChildEnd::Exited { .. } | ChildEnd::Unknown | ChildEnd::NotLaunched => {
-            Ok(install_failed(&"npm ci failed"))
+            Ok(install_failed(&child_output(&run.stderr, "npm ci failed")))
         }
     };
     fs::remove_dir_all(&paths.stage)?;
@@ -477,7 +585,7 @@ pub async fn ensure_browser(
             )),
         };
     }
-    let end = run.end;
+    let ChildRun { end, stderr, .. } = run;
     blocking(move || {
         let _lock = lock;
         browser_boundary(&cache_root)?;
@@ -495,9 +603,9 @@ pub async fn ensure_browser(
             }
             ChildEnd::TimedOut => Err(MaterializeError::TimedOut(display)),
             ChildEnd::Cancelled => Err(MaterializeError::Interrupted),
-            ChildEnd::Exited { .. } | ChildEnd::Unknown | ChildEnd::NotLaunched => {
-                Ok(Preparation::missed("Puppeteer browser fetch failed"))
-            }
+            ChildEnd::Exited { .. } | ChildEnd::Unknown | ChildEnd::NotLaunched => Ok(
+                Preparation::missed(child_output(&stderr, "Puppeteer browser fetch failed")),
+            ),
         }
     })
     .await?
@@ -576,7 +684,8 @@ const BROWSER_CACHE: &str = "puppeteer";
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 /// How quickly a cancellation is noticed; `CancelSignal` exposes no awaitable.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
-/// The node version probe prints one short line; the bound only guards a hostile binary.
+/// The most child output kept: the node probe's stdout, which is one short line, and the head
+/// of an owned run's stderr.
 const PROBE_OUTPUT: usize = 64 * 1024;
 
 /// The production [`ChildRunner`]: owned runs start under the shared watchdog, which reaps the
@@ -662,7 +771,7 @@ impl ChildRunner for SharedChildren {
             .spec(&command)
             .stdin(StdioSpec::Null)
             .stdout(StdioSpec::Null)
-            .stderr(StdioSpec::Null);
+            .stderr(StdioSpec::Piped);
         let loss = OwnerLoss::ReapTree {
             watchdog: Watchdog::new(&self.watchdog),
         };
@@ -671,24 +780,37 @@ impl ChildRunner for SharedChildren {
             return ChildRun {
                 end: ChildEnd::Unknown,
                 teardown_confirmed: false,
+                stderr: StderrHead::default(),
             };
         };
         if let Some(pid) = child.id() {
             spawned(pid);
         }
-        let ended = tokio::select! {
-            status = child.wait() => match status {
-                Ok(status) => Ok(status.code().unwrap_or(-1)),
-                Err(_) => Err(ChildEnd::Unknown),
-            },
-            () = expired(self.run_limit) => Err(ChildEnd::TimedOut),
-            () = cancelled(&self.cancel) => Err(ChildEnd::Cancelled),
+        let pipe = child.take_stderr();
+        let reading = async move {
+            match pipe {
+                Some(pipe) => read_head(pipe, PROBE_OUTPUT).await,
+                None => StderrHead::default(),
+            }
         };
-        // Only the watchdog's answer proves the whole tree is gone, after an exit too.
-        let teardown_confirmed = child
-            .stop(StopLadder::graceful(TERMINATE_GRACE, TERMINATE_GRACE))
-            .await
-            .is_ok();
+        let work = async {
+            let ended = tokio::select! {
+                status = child.wait() => match status {
+                    Ok(status) => Ok(status.code().unwrap_or(-1)),
+                    Err(_) => Err(ChildEnd::Unknown),
+                },
+                () = expired(self.run_limit) => Err(ChildEnd::TimedOut),
+                () = cancelled(&self.cancel) => Err(ChildEnd::Cancelled),
+            };
+            // Only the watchdog's answer proves the whole tree is gone, after an exit too.
+            let teardown_confirmed = child
+                .stop(StopLadder::graceful(TERMINATE_GRACE, TERMINATE_GRACE))
+                .await
+                .is_ok();
+            (ended, teardown_confirmed)
+        };
+        let ((ended, teardown_confirmed), stderr) =
+            with_drain(reading, work, TERMINATE_GRACE).await;
         let end = match ended {
             Ok(code) => ChildEnd::Exited { code },
             Err(end) => end,
@@ -696,6 +818,7 @@ impl ChildRunner for SharedChildren {
         ChildRun {
             end,
             teardown_confirmed,
+            stderr,
         }
     }
 }
@@ -724,6 +847,7 @@ mod tests {
             scripts_dir: PathBuf::from(scripts_dir),
             files_written: 0,
             node_floor: None,
+            runtime_warning: None,
             warnings: Vec::new(),
         }
     }
@@ -751,5 +875,87 @@ mod tests {
                 "accepted {unbound:?}"
             );
         }
+    }
+
+    /// The head stops at the bound across reads, and every byte past it is still counted.
+    #[tokio::test]
+    async fn read_head_keeps_the_bound_and_counts_the_rest() {
+        let text = b"0123456789";
+        assert_eq!(
+            read_head(&text[..], 4).await,
+            StderrHead {
+                kept: b"0123".to_vec(),
+                total: 10
+            }
+        );
+        assert_eq!(
+            read_head(&text[..], 64).await,
+            StderrHead {
+                kept: text.to_vec(),
+                total: 10
+            }
+        );
+        assert_eq!(
+            read_head(&text[..], 0).await,
+            StderrHead {
+                kept: Vec::new(),
+                total: 10
+            }
+        );
+        let long = vec![b'x'; 3 * 8192 + 5];
+        let head = read_head(&long[..], 8192 + 3).await;
+        assert_eq!((head.kept.len(), head.total), (8192 + 3, 3 * 8192 + 5));
+    }
+
+    /// A reader that yields its bytes once, then fails.
+    struct FailingAfter(&'static [u8], bool);
+
+    impl AsyncRead for FailingAfter {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            if self.1 {
+                return std::task::Poll::Ready(Err(io::Error::other("synthetic read failure")));
+            }
+            self.1 = true;
+            buf.put_slice(self.0);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A read error discards the head, whose last line nothing would mark as incomplete.
+    #[tokio::test]
+    async fn read_head_discards_a_head_ended_by_a_read_error() {
+        let head = read_head(FailingAfter(b"npm ERR! https://user:partial", false), 64).await;
+        assert_eq!(head, StderrHead::default());
+    }
+
+    /// A drain still open after the work ends gets only the grace: a pipe held by a process
+    /// outside the tree yields no stderr instead of a stalled run. One that ends in time is kept.
+    #[tokio::test]
+    async fn with_drain_bounds_the_join_after_the_work() {
+        let held = with_drain(
+            std::future::pending::<StderrHead>(),
+            async { 7 },
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(held, (7, StderrHead::default()));
+        let late = StderrHead {
+            kept: b"late".to_vec(),
+            total: 4,
+        };
+        let finished = with_drain(
+            async {
+                tokio::task::yield_now().await;
+                late.clone()
+            },
+            async { 8 },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(finished, (8, late));
     }
 }

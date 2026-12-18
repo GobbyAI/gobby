@@ -13,6 +13,7 @@ use super::lookup::BindingRow;
 pub(super) const HUB: &str = "40000000-0000-4000-8000-000000000001";
 pub(super) const OTHER: &str = "40000000-0000-4000-8000-000000000002";
 pub(super) const SESSION: &str = "40000000-0000-4000-8000-000000000003";
+pub(super) const PROJECT: &str = "40000000-0000-4000-8000-000000000004";
 pub(super) const EXTERNAL: &str = "cli-thread";
 
 pub(super) fn event(event_type: HookEventType, source: SessionSource) -> HookEvent {
@@ -37,6 +38,9 @@ pub(super) fn row(machine: &str) -> BindingRow {
     BindingRow {
         id: SESSION.into(),
         machine_id: Some(machine.into()),
+        project_id: PROJECT.into(),
+        source: "codex".into(),
+        external_id: EXTERNAL.into(),
         session_type: "terminal".into(),
         terminal_context: None,
     }
