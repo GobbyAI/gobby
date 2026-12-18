@@ -255,6 +255,7 @@ fn named_rule_is_published_in_its_exact_scope() {
             Some(PROJECT),
             body,
             extract_nothing,
+            |_| true,
         ))
         .expect("import named rule");
     let row = fixture
@@ -286,6 +287,7 @@ fn grouped_rule_file_writes_all_members_with_defaults_and_allows_cross_kind_name
         &fixture.pool, Some(PROJECT),
         json!({"group":"fixture-group","tags":["fixture-file"],"rules":{"fixture-first":rule(),"fixture-second":rule()}}),
         extract_nothing,
+        |_| true,
     )).expect("import grouped rule file");
     let stored = fixture.rules();
     assert_eq!(
@@ -308,6 +310,7 @@ fn invalid_grouped_rule_file_leaves_earlier_members_unmodified() {
         &fixture.pool, Some(PROJECT),
         json!({"rules":{"fixture-a-valid":rule(),"fixture-z-invalid":{"event":"before_tool","priority":"invalid"}}}),
         extract_nothing,
+        |_| true,
     )).expect_err("reject the entire grouped file");
     assert!(
         fixture.rules().is_empty(),
@@ -445,6 +448,7 @@ fn grouped_rule_import_preserves_live_project_rows_without_sync_ownership() {
             Some(PROJECT),
             json!({"rules":{"fixture-db-only":rule(),"fixture-new":rule()}}),
             extract_nothing,
+            |_| true,
         ))
         .expect("publish the unclaimed name and leave the DB-only row alone");
     let after = fixture.rules();

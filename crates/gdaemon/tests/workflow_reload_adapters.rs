@@ -34,7 +34,7 @@ struct Fixture {
     service: WorkflowReload,
     client: Client,
     unregistered: TempDir,
-    _checkout: TempDir,
+    checkout: TempDir,
     home: TempDir,
     _database: RunDatabase,
 }
@@ -102,7 +102,7 @@ impl Fixture {
             service,
             client,
             unregistered,
-            _checkout: checkout,
+            checkout,
             home,
             _database: database,
         })
@@ -368,5 +368,48 @@ async fn http_reload_wraps_delivery_disposition_failure() {
         result["details"]
             .get("detection_manifests_reloaded")
             .is_none()
+    );
+}
+
+/// Replays the captured Python outcome in
+/// tests/contracts/v3/catalog_tpl_mcp_reload_cache_rule_refused.json: a grouped rule file
+/// whose condition calls a function outside its event's contract keeps the valid sibling,
+/// skips the refused rule and reports the file as one import error.
+#[tokio::test]
+async fn mcp_reload_skips_a_refused_grouped_rule_and_keeps_its_sibling() {
+    let Some(fixture) = Fixture::open().await else {
+        return;
+    };
+    let rules = fixture.checkout.path().join(".gobby/workflows/rules");
+    std::fs::create_dir_all(&rules).expect("rule directory");
+    std::fs::write(
+        rules.join("mixed.yaml"),
+        "group: fixture-group\nrules:\n  fixture-refused:\n    event: task_close\n    when: \"fixture_missing()\"\n    effects:\n      - type: block\n        reason: fixture\n  fixture-sibling:\n    event: task_close\n    when: \"False\"\n    effects:\n      - type: block\n        reason: fixture\n",
+    )
+    .expect("grouped rule file");
+
+    let result = fixture
+        .reload(api_key(), MACHINE, json!({"project_id": PROJECT}))
+        .await;
+
+    assert_eq!(result["success"], true);
+    assert_eq!(result["imported_workflows_synced"], 1);
+    assert_eq!(result["imported_workflows_retired"], 0);
+    let errors = result["imported_workflow_sync_errors"].as_array();
+    assert_eq!(errors.map(Vec::len), Some(1));
+    assert!(errors.unwrap()[0].as_str().unwrap().contains("mixed.yaml"));
+    let rules: Value = fixture
+        .client
+        .query_one(
+            "SELECT COALESCE(jsonb_agg(jsonb_build_array(name, tags) ORDER BY name), '[]')
+             FROM rule_definitions WHERE project_id = $1 AND deleted_at IS NULL",
+            &[&PROJECT],
+        )
+        .await
+        .expect("read project rules")
+        .get(0);
+    assert_eq!(
+        rules,
+        json!([["fixture-sibling", ["user", "project-workflow-import"]]])
     );
 }
