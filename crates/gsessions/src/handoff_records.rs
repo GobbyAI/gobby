@@ -294,33 +294,43 @@ pub(crate) struct AgentEndHandoff {
     pub markdown: String,
 }
 
-/// Reads an agent run's final handoff without consuming it. A row whose Markdown or hash
-/// does not match its fields reads as none.
+/// Reads an agent run's current parent and its final handoff, without consuming it, in one
+/// statement snapshot. The handoff is read only for a caller that is the run's current
+/// parent, and only a handoff written by the run's current child counts. `None` means no
+/// such run. A row whose Markdown or hash does not match its fields reads as no handoff.
 pub(crate) async fn agent_end_handoff(
     pool: &Pool,
     agent_run_id: Uuid,
-) -> Result<Option<AgentEndHandoff>, TransactionError> {
+    caller: Uuid,
+) -> Result<Option<(Uuid, Option<AgentEndHandoff>)>, TransactionError> {
     let attempt_id = agent_run_id.simple().to_string();
     let row = pool
         .transaction(None, async |tx| -> Result<_, TransactionError> {
             tx.query_opt(
-                "SELECT h.id, h.session_id, to_jsonb(h)
-                 FROM session_handoffs h JOIN session_handoff_deliveries d ON d.handoff_id = h.id
-                 WHERE d.attempt_id = $1 AND d.boundary_kind = 'agent_end' LIMIT 1",
-                &[&attempt_id],
+                "SELECT r.parent_session_id, h.id, h.session_id, to_jsonb(h)
+                 FROM agent_runs r
+                 LEFT JOIN (session_handoff_deliveries d
+                            JOIN session_handoffs h ON h.id = d.handoff_id)
+                   ON d.attempt_id = $2 AND d.boundary_kind = 'agent_end'
+                  AND h.session_id = r.child_session_id AND r.parent_session_id = $3
+                 WHERE r.id = $1 LIMIT 1",
+                &[&agent_run_id, &attempt_id, &caller],
             )
             .await
         })
         .await?;
-    Ok(row.and_then(|row| {
-        let Value::Object(stored) = row.get(2) else {
-            return None;
+    Ok(row.map(|row| {
+        let handoff = match row.get::<_, Option<Value>>(3) {
+            Some(Value::Object(stored)) => {
+                verified_markdown(&stored).map(|markdown| AgentEndHandoff {
+                    id: row.get(1),
+                    session_id: row.get(2),
+                    markdown,
+                })
+            }
+            _ => None,
         };
-        Some(AgentEndHandoff {
-            id: row.get(0),
-            session_id: row.get(1),
-            markdown: verified_markdown(&stored)?,
-        })
+        (row.get(0), handoff)
     }))
 }
 
