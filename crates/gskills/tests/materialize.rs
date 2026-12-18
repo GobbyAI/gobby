@@ -949,11 +949,15 @@ async fn runtime_failure_warnings_carry_bounded_child_stderr() -> Result<()> {
     assert!(!published.scripts_dir().join("node_modules").exists());
     assert_eq!(native_stages(published.root())?, Vec::<PathBuf>::new());
 
-    let cut = failing(failed_with(b"npm ERR! head", 100));
+    // A cut head shows only its complete lines: the credential cut before its `@` never shows.
+    let cut = failing(failed_with(
+        b"npm ERR! head\nnpm ERR! https://user:synthetic-pa",
+        100,
+    ));
     let result = ensure_dependencies(&cut, &published, false, &node(), &cache).await?;
     assert_eq!(
         result.warning.as_deref(),
-        Some("Parser dependency install failed: npm ERR! head [stderr cut: first 13 of 100 bytes]")
+        Some("Parser dependency install failed: npm ERR! head [stderr cut: first 48 of 100 bytes]")
     );
 
     let fixture = Fixture::new()?;
@@ -975,11 +979,14 @@ async fn runtime_failure_warnings_carry_bounded_child_stderr() -> Result<()> {
     );
     assert!(!record.exists());
 
-    let cut = fetching(failed_with(b"synthetic head", 64 * 1024 + 1));
+    let cut = fetching(failed_with(
+        b"synthetic head\nsynthetic tail",
+        64 * 1024 + 1,
+    ));
     let result = ensure_browser(&cut, &fixture.0, &published, true, false).await?;
     assert_eq!(
         result.warning.as_deref(),
-        Some("synthetic head [stderr cut: first 14 of 65537 bytes]")
+        Some("synthetic head [stderr cut: first 29 of 65537 bytes]")
     );
 
     // Stderr that trims to nothing keeps Python's fallback text.
@@ -988,6 +995,50 @@ async fn runtime_failure_warnings_carry_bounded_child_stderr() -> Result<()> {
     assert_eq!(
         result.warning.as_deref(),
         Some("Puppeteer browser fetch failed")
+    );
+    Ok(())
+}
+
+/// Child stderr is redacted before it is trimmed, unlike Python's raw text, and the trim strips
+/// Python's whitespace set. A cut head that trims to nothing keeps the fallback and the marker.
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_failure_warnings_redact_secrets_and_mark_a_blank_cut() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let files = dependency_files();
+    let published = publish_scripts(&fixture.0, &snapshot("skill-1", "example", &files))?;
+    let cache = fixture.0.join("cache/puppeteer");
+    let stderr =
+        b"\x1c npm ERR! fetch https://user:synthetic-pass@registry.example.invalid/pkg\n\x1f";
+    let install = FakeRunner {
+        run: failed_with(stderr, stderr.len()),
+        ..FakeRunner::new(ChildEnd::NotLaunched, true)
+    };
+    let result = ensure_dependencies(&install, &published, false, &node(), &cache).await?;
+    assert_eq!(
+        result.warning.as_deref(),
+        Some(
+            "Parser dependency install failed: npm ERR! fetch \
+             https://user:<redacted>@registry.example.invalid/pkg"
+        )
+    );
+
+    let fixture = Fixture::new()?;
+    let published = browser_published(&fixture.0)?;
+    let blank = FakeRunner {
+        run: failed_with(b" \n\t", 70_000),
+        record: Some(
+            fixture
+                .0
+                .join("cache/puppeteer")
+                .join(BROWSER_FETCH_OWNER_FILE),
+        ),
+        ..FakeRunner::new(ChildEnd::NotLaunched, true)
+    };
+    let result = ensure_browser(&blank, &fixture.0, &published, true, false).await?;
+    assert_eq!(
+        result.warning.as_deref(),
+        Some("Puppeteer browser fetch failed [stderr cut: first 3 of 70000 bytes]")
     );
     Ok(())
 }
