@@ -4,6 +4,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_core::write_fence::WriteFence;
 use gobby_ingress::sessions::coordinator::{SessionCoordinator, register_startup};
 use gobby_ingress::sessions::lookup::{BindingOrigin, bind_lookup_row};
 use gobby_ingress::sessions::preparation::{PreparationEffect, PreparationOwner};
@@ -27,6 +28,8 @@ const MACHINE: &str = "7c300000-0000-4000-8000-000000000002";
 const PROJECT: &str = "7c300000-0000-4000-8000-000000000003";
 const FOREIGN: &str = "7c300000-0000-4000-8000-000000000004";
 const THREAD: &str = "startup-registration-fixture";
+/// The write fence the startup-mark writes hold arms the fixture pools with this deployment.
+const DEPLOYMENT: &str = "startup-registration-deployment";
 
 fn database() -> anyhow::Result<RunDatabase> {
     let url = database_url_for_tests()?;
@@ -54,7 +57,9 @@ fn database() -> anyhow::Result<RunDatabase> {
             ('7c300000-0000-4000-8000-000000000002', '7c300000-0000-4000-8000-000000000001'),
             ('7c300000-0000-4000-8000-000000000004', '7c300000-0000-4000-8000-000000000001');
          INSERT INTO projects (id, name) VALUES
-            ('7c300000-0000-4000-8000-000000000003', 'startup-registration-fixture');",
+            ('7c300000-0000-4000-8000-000000000003', 'startup-registration-fixture');
+         INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+            VALUES ('startup-registration-deployment', 1, 'synthetic');",
     )?;
     for (machine, pid, birth) in [(MACHINE, 701, 1234.5), (FOREIGN, 702, 2345.5)] {
         client.execute(
@@ -104,7 +109,8 @@ fn startup_registration_commits_durable_pin_before_consuming_own_mark() -> anyho
                     application_name: "gobby-gdaemon-hook-startup-registration-test".into(),
                     acquire_timeout: Duration::from_secs(5),
                 },
-            )?;
+            )?
+            .with_fence(WriteFence::new(DEPLOYMENT, 1));
             let status: StatusSink = Arc::new(|_| {});
             let rows = HookRows::new(&pool, &status, None, Uuid::parse_str(MACHINE)?);
             let owner = HookStartupRegistration::new(&pool, &rows);
@@ -518,7 +524,8 @@ fn mark_writer_runtime<T>(
                     application_name: "gobby-gdaemon-startup-mark-writer-test".into(),
                     acquire_timeout: Duration::from_secs(5),
                 },
-            )?;
+            )?
+            .with_fence(WriteFence::new(DEPLOYMENT, 1));
             let status: StatusSink = Arc::new(|_| {});
             let rows = HookRows::new(&pool, &status, None, Uuid::parse_str(MACHINE)?);
             let owner = HookStartupRegistration::new(&pool, &rows);

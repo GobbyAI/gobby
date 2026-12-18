@@ -788,6 +788,58 @@ async fn absent_manager_answers_retry_unavailable() {
     assert!(report.is_empty(), "{report}");
 }
 
+/// The Notification envelope with `levels` nested JSON containers in all: the envelope
+/// object, its `input_data` object, and a chain of arrays under `input_data.nested`.
+fn nested_envelope(levels: usize) -> Value {
+    let mut chain = json!([]);
+    for _ in 3..levels {
+        chain = Value::Array(vec![chain]);
+    }
+    let mut body = envelope(HUB_MACHINE_ID, json!("Notification"));
+    body["input_data"]["nested"] = chain;
+    body
+}
+
+/// serde_json parses 127 nested containers and refuses the 128th
+/// (`serde_json::de::Deserializer::remaining_depth`). The door answers a body past that bound
+/// as it answers any body that is not a JSON object: 400 `JSON object required`, before the
+/// envelope is claimed. The same envelope one level shallower parses and reaches the
+/// absent hook manager.
+#[tokio::test]
+async fn a_body_nested_past_the_parse_bound_is_refused_before_its_claim() {
+    let retry = corpus_rows("retry_classes");
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let mut rows = Rows::default();
+    for (name, levels, want) in [
+        (
+            "128 levels",
+            128,
+            json!({"status": 400, "body": {"detail": "JSON object required"}}),
+        ),
+        ("127 levels", 127, expected(&retry["manager_unavailable"])),
+    ] {
+        let home = Home::new(Some(HUB_MACHINE_ID));
+        let door = door(&home.path, unkeyed_resolver());
+        let envelope_id = format!("n-1767225600000-fixture-depth-{levels}");
+        let response = door
+            .handle(
+                hook_post(&envelope_id, &nested_envelope(levels), None),
+                peer,
+                false,
+            )
+            .await;
+        rows.check(name, want, observe(response).await);
+        if levels == 128 {
+            assert!(
+                !home.marker_path(&envelope_id).exists(),
+                "{name}: the refused envelope was claimed"
+            );
+        }
+    }
+    let report = rows.report();
+    assert!(report.is_empty(), "{report}");
+}
+
 // Red 2b-seam: rows Python recorded over a synthetic adapter. A scripted binding of the
 // adapter execution port stands in for the CLI adapter, so each row also asserts how many
 // times the door ran it (the corpus's adapter_calls).

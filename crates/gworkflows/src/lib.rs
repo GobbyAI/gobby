@@ -9,6 +9,7 @@ pub mod family;
 pub mod matching;
 pub mod normalize;
 pub mod registry;
+pub mod rule_validation;
 pub mod seams;
 pub mod templates;
 

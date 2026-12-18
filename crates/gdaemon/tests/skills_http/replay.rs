@@ -337,7 +337,7 @@ async fn receive(
     let revoked = case["name"] == "catalog_skills_http_create_cookie_revoked";
     let browser = case["credential"] == "browser:caller" || revoked;
     let family = Box::leak(Box::new(
-        SkillsFamily::with_http_services(registry.clone(), scanner, None).with_bundled_assets(
+        SkillsFamily::with_http_services(registry.clone(), scanner).with_bundled_assets(
             registry,
             DEFAULTS.to_vec(),
             || None,

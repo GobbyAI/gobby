@@ -28,6 +28,18 @@ const TOOL_INPUT_FIELD_ALIASES: [(&str, &str); 6] = [
     ("DirectoryPath", "file_path"),
 ];
 
+/// Whether a `set_variable` string value is an expression (`EffectsMixin.is_expression`): a
+/// marker appears once whitespace outside string literals is collapsed, as YAML folding leaves
+/// newlines Python's `_normalize_expr` removes. Text the normalizer refuses (Python raises
+/// `IndentationError` there) counts as an expression, so evaluation reports the refusal.
+pub(crate) fn is_expression(text: &str) -> bool {
+    crate::condition::normalize(text).map_or(true, |normalized| {
+        EXPRESSION_MARKERS
+            .iter()
+            .any(|mark| normalized.contains(mark))
+    })
+}
+
 /// Substrings that mark a `set_variable` string value as an expression.
 const EXPRESSION_MARKERS: [&str; 11] = [
     "assistant_response_matches_any(",
@@ -176,12 +188,10 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
         }
         let value = match &effect.value {
             Json::String(text) if text.contains("{{") => coerce(self.render(text).await?),
-            Json::String(text) if EXPRESSION_MARKERS.iter().any(|mark| text.contains(mark)) => {
-                match self.expression(text).await? {
-                    Some(value) => value,
-                    None => return Ok(false),
-                }
-            }
+            Json::String(text) if is_expression(text) => match self.expression(text).await? {
+                Some(value) => value,
+                None => return Ok(false),
+            },
             literal => literal.clone(),
         };
         self.variables.insert(name.clone(), value.clone());
