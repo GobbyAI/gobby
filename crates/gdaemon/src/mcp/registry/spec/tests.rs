@@ -284,6 +284,8 @@ async fn secrets_resolve_project_first_then_global_and_never_in_the_url() -> Res
     assert_eq!(spec.env["PLAIN"], "x");
 
     stdio.project_id = BARE_PROJECT;
+    // holder exists only in PROJECT; this step checks the global fallback for env alone.
+    stdio.args = None;
     let spec = build_spec(&pool, &secrets, &stdio)
         .await
         .context("fallback spec")?;
@@ -313,7 +315,10 @@ async fn missing_secrets_refuse_naming_each_once_without_values() -> Result<()> 
     set_secret(&secrets, "present", SECRET_VALUE, Some(PROJECT)).await?;
 
     let mut stdio = row("stdio");
-    stdio.headers = Some(json!({"X-Fixture": "$secret:absent_three"}));
+    // Stored order, not key order: Z comes before A.
+    stdio.headers = Some(json!(
+        r#"{"Z-Fixture": "$secret:absent_three", "A-Fixture": "$secret:absent_zero"}"#
+    ));
     stdio.env = Some(json!({"FIRST": "$secret:absent_two", "SECOND": "$secret:present"}));
     stdio.args = Some(json!([
         "$secret:absent_one",
@@ -323,7 +328,10 @@ async fn missing_secrets_refuse_naming_each_once_without_values() -> Result<()> 
     let error = refusal(build_spec(&pool, &secrets, &stdio).await, "missing");
     match &error {
         SpecError::NeedsConfiguration { missing, .. } => {
-            assert_eq!(missing, &["absent_three", "absent_two", "absent_one"]);
+            assert_eq!(
+                missing,
+                &["absent_three", "absent_zero", "absent_two", "absent_one"]
+            );
         }
         other => panic!("expected needs configuration, got {other:?}"),
     }
@@ -331,7 +339,7 @@ async fn missing_secrets_refuse_naming_each_once_without_values() -> Result<()> 
     let display = error.to_string();
     assert_eq!(
         display,
-        "Server 'fixture-server' needs configuration: missing secret(s) absent_three, absent_two, absent_one"
+        "Server 'fixture-server' needs configuration: missing secret(s) absent_three, absent_zero, absent_two, absent_one"
     );
     assert!(!format!("{error:?}").contains(SECRET_VALUE));
     Ok(())
