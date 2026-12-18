@@ -82,6 +82,9 @@ async fn execute(
         },
         Some("show") => show::run(args, client).await,
         Some("doc") => doc::run(args, client).await,
+        Some("enable") => mutate::toggle(args, client, true).await,
+        Some("disable") => mutate::toggle(args, client, false).await,
+        Some("meta") => mutate::meta(args, client).await,
         Some(command) => Err(usage_error(
             GROUP_USAGE,
             "gobby skills",
@@ -387,7 +390,35 @@ fn stdout(stdout: String) -> OperatorOutput {
     }
 }
 
+/// Python's lookup of a skill by name: the first global row. The list route without a
+/// project id lists only global rows, and every row is fetched so none is cut off by a
+/// page limit.
+async fn global_row(client: &OperatorClient, name: &str) -> Result<Option<Value>, CommandError> {
+    let reply = client
+        .request(
+            Method::GET,
+            &["api", "skills"],
+            &[("limit", "-1")],
+            None,
+            None,
+        )
+        .await?
+        .into_json()?;
+    let Some(Value::Array(skills)) = reply.get("skills") else {
+        return Err(CommandError::connection("invalid skills list response"));
+    };
+    Ok(skills
+        .iter()
+        .find(|skill| {
+            skill.get("name").and_then(Value::as_str) == Some(name)
+                && skill.get("project_id").is_none_or(Value::is_null)
+        })
+        .cloned())
+}
+
 mod doc;
+mod meta_value;
+mod mutate;
 mod show;
 
 #[cfg(test)]

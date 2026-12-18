@@ -1,11 +1,11 @@
 //! `gobby skills show NAME [--json]`: one global skill by name, as Python prints it.
 
-use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    ascii_json, is_option, pretty_json, split_option, stdout, unknown_option, usage_error,
+    ascii_json, global_row, is_option, pretty_json, split_option, stdout, unknown_option,
+    usage_error,
 };
 use crate::command::operator::{
     escape_terminal_multiline, escape_terminal_text, OperatorClient, OperatorOutput,
@@ -28,24 +28,12 @@ pub(super) async fn run<'a>(
     let Some((name, json)) = parse(args)? else {
         return Ok(stdout(HELP.into()));
     };
-    // Python reads the global row by name; the list route without a project id lists
-    // only global rows, and every row is fetched so none is cut off by a page limit.
-    let reply = client
-        .request(
-            Method::GET,
-            &["api", "skills"],
-            &[("limit", "-1")],
-            None,
-            None,
-        )
+    let found = global_row(client, name)
         .await?
-        .into_json()?;
-    let Rows { skills } = serde_json::from_value(reply)
+        .map(serde_json::from_value::<Row>)
+        .transpose()
         .map_err(|_| CommandError::connection("invalid skills list response"))?;
-    let found = skills
-        .iter()
-        .find(|skill| skill.name == name && skill.project_id.is_null());
-    match (found, json) {
+    match (found.as_ref(), json) {
         (Some(skill), true) => {
             let mut output = pretty_json(&skill.projection())?;
             output.push('\n');
@@ -124,11 +112,6 @@ fn not_found(stdout: String) -> OperatorOutput {
 }
 
 #[derive(Deserialize)]
-struct Rows {
-    skills: Vec<Row>,
-}
-
-#[derive(Deserialize)]
 struct Row {
     name: String,
     description: Option<String>,
@@ -141,8 +124,6 @@ struct Row {
     compatibility: Option<String>,
     #[serde(default)]
     metadata: Value,
-    #[serde(default)]
-    project_id: Value,
 }
 
 /// Python's `skills show --json` keys, in its order.
