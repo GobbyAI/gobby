@@ -302,6 +302,28 @@ async fn restore_text_posts_the_looked_up_uuid_and_prints_python_lines() {
 }
 
 #[tokio::test]
+async fn restore_reports_the_path_the_route_restored_to() {
+    // A hook writer can move transcript_path between the lookup and the restore; the route
+    // restores to the row it rereads, so its reply names the real destination.
+    let moved = "/synthetic/home/moved.jsonl";
+    let daemon = MockDaemon::start("operator").await;
+    lookup(&daemon, row(json!("ext-1"), json!(TRANSCRIPT)));
+    restored(&daemon, moved);
+    let output = restore(&[SESSION], &daemon).await;
+    assert_eq!(
+        output.stdout,
+        format!("Restored a3110000-000 -> {moved}\n\nRestored 1 transcript(s)\n")
+    );
+
+    let daemon = MockDaemon::start("operator").await;
+    lookup(&daemon, row(json!("ext-1"), json!(TRANSCRIPT)));
+    restored(&daemon, moved);
+    let output = restore(&[SESSION, "--json"], &daemon).await;
+    let rows: Value = serde_json::from_str(&output.stdout).expect("json output");
+    assert_eq!(rows[0]["path"], moved);
+}
+
+#[tokio::test]
 async fn restore_json_prints_python_list_of_one() {
     let daemon = MockDaemon::start("operator").await;
     lookup(&daemon, row(json!("ext-1"), json!(TRANSCRIPT)));
@@ -367,6 +389,16 @@ async fn restore_reports_refusals_server_errors_and_invalid_answers() {
         (
             200,
             json!({"status": "skipped"}),
+            "Error: daemon returned an invalid restore response\n",
+        ),
+        (
+            200,
+            json!({"status": "restored", "session_id": SESSION, "path": ""}),
+            "Error: daemon returned an invalid restore response\n",
+        ),
+        (
+            200,
+            json!({"status": "restored", "session_id": SESSION}),
             "Error: daemon returned an invalid restore response\n",
         ),
         (401, json!({"detail": "unauthorized"}), LOGIN_HINT),
