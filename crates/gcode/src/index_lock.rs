@@ -174,6 +174,20 @@ pub(crate) fn lock_project_files(
     paths: &[PathBuf],
     policy: IndexLockPolicy,
 ) -> anyhow::Result<ProjectFileLockSet> {
+    lock_project_files_on(ctx, paths, policy, || {
+        db::connect_readwrite(&ctx.database_url)
+            .with_context(|| "failed to connect PostgreSQL hub for gcode file locks")
+    })
+}
+
+/// [`lock_project_files`] on the connection `connect` supplies, which then holds the
+/// locks. Locking only runs `SELECT`s, so a read-only connection serves.
+pub(crate) fn lock_project_files_on(
+    ctx: &Context,
+    paths: &[PathBuf],
+    policy: IndexLockPolicy,
+    connect: impl FnOnce() -> anyhow::Result<Client>,
+) -> anyhow::Result<ProjectFileLockSet> {
     let mut ordered_paths = paths
         .iter()
         .map(|path| normalize_file_lock_path(&ctx.project_root, path))
@@ -193,8 +207,7 @@ pub(crate) fn lock_project_files(
     }
 
     let project_key = project_lock_key(&ctx.project_id);
-    let mut conn = db::connect_readwrite(&ctx.database_url)
-        .with_context(|| "failed to connect PostgreSQL hub for gcode file locks")?;
+    let mut conn = connect()?;
     let started = Instant::now();
     if !acquire_advisory_key(&mut conn, project_key, policy, AdvisoryLockMode::Shared)? {
         return Ok(ProjectFileLockSet {

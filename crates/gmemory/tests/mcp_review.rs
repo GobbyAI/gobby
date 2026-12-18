@@ -2,7 +2,13 @@
 
 use super::{PROJECT, context, database, execute, pool};
 use gobby_core::{bootstrap::RouteBackend, route_family::RouteFamily};
-use gobby_memory::{MEMORY, MemoryFamily, mcp::review_tools::list_check_keys_descriptor};
+use gobby_memory::{
+    MEMORY, MemoryFamily,
+    mcp::{
+        review_files::recall_for_files_descriptor,
+        review_tools::{list_check_keys_descriptor, recall_by_class_descriptor},
+    },
+};
 use serde_json::{Value, json};
 
 const SUCCESS: &str =
@@ -13,6 +19,29 @@ const DESCRIPTOR: &str =
     include_str!("../../../tests/contracts/v3/memory_mcp_schema_list_check_keys.json");
 const FAULT_SEED: &str =
     include_str!("../../../tests/contracts/v3/seeds/memory_mcp_list_check_keys_internal_error.sql");
+const RECALL_DESCRIPTOR: &str = include_str!(
+    "../../../tests/contracts/v3/memory_mcp_schema_recall_review_lessons_by_class.json"
+);
+const FILES_DESCRIPTOR: &str = include_str!(
+    "../../../tests/contracts/v3/memory_mcp_schema_recall_review_lessons_for_files.json"
+);
+const RECALL_SUCCESS: &str =
+    include_str!("../../../tests/contracts/v3/memory_mcp_recall_review_lessons_by_class_ok.json");
+const RECALL_NO_TYPES: &str = include_str!(
+    "../../../tests/contracts/v3/memory_mcp_recall_review_lessons_by_class_no_types.json"
+);
+const RECALL_FAULT_SEED: &str = include_str!(
+    "../../../tests/contracts/v3/seeds/memory_mcp_recall_review_lessons_by_class_internal_error.sql"
+);
+/// Synthetic rows with the answers Python's tool gave over them.
+const RECALL_ORACLE: &str = include_str!("fixtures/mem4/recall_by_class.json");
+const FILES_SUCCESS: &str =
+    include_str!("../../../tests/contracts/v3/memory_mcp_recall_review_lessons_for_files_ok.json");
+const FILES_FAULT_SEED: &str = include_str!(
+    "../../../tests/contracts/v3/seeds/memory_mcp_recall_review_lessons_for_files_internal_error.sql"
+);
+/// Synthetic rows and file layout with the answers Python's tool gave over them.
+const FILES_ORACLE: &str = include_str!("fixtures/mem4/recall_for_files.json");
 
 #[test]
 fn list_check_keys_descriptor_matches_python() {
@@ -154,6 +183,285 @@ async fn list_check_keys_matches_python() {
     assert!(
         differences.is_empty(),
         "check-key oracle mismatches: {differences:?}"
+    );
+}
+
+#[test]
+fn recall_by_class_descriptor_matches_python() {
+    let recording: Value = serde_json::from_str(RECALL_DESCRIPTOR).expect("recorded schema");
+    let expected = &recording["response"]["result"]["structuredContent"]["tool"];
+    let descriptor = recall_by_class_descriptor();
+    assert_eq!(descriptor.name, expected["name"]);
+    assert_eq!(descriptor.description, expected["description"]);
+    assert_eq!(descriptor.input_schema, expected["inputSchema"]);
+}
+
+#[test]
+fn recall_for_files_descriptor_matches_python() {
+    let recording: Value = serde_json::from_str(FILES_DESCRIPTOR).expect("recorded schema");
+    let expected = &recording["response"]["result"]["structuredContent"]["tool"];
+    let descriptor = recall_for_files_descriptor();
+    assert_eq!(descriptor.name, expected["name"]);
+    assert_eq!(descriptor.description, expected["description"]);
+    assert_eq!(descriptor.input_schema, expected["inputSchema"]);
+}
+
+#[tokio::test]
+async fn recall_review_lessons_by_class_matches_python() {
+    const TOOL: &str = "recall_review_lessons_by_class";
+    const FOREIGN: &str = "00000000-0000-0000-0000-000000000b01";
+    const FAULT_PROJECT: &str = "eb85b07d-1c44-5dc4-bb56-4ef30aed3bb2";
+    let db = database(true).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .expect("bind isolated review-learning fixture");
+    let mut observations = Vec::new();
+
+    for source in [RECALL_SUCCESS, RECALL_NO_TYPES] {
+        let recording: Value = serde_json::from_str(source).expect("recorded Python case");
+        let arguments = recording["invocation"]["arguments"].clone();
+        let actual = family
+            .read_tool_fixture(TOOL, Some(PROJECT), arguments)
+            .await;
+        // The REST gateway wraps successful tool fields under `result`.
+        let mut expected = recording["response"].clone();
+        let fields = expected.as_object_mut().expect("recorded response object");
+        if let Some(result) = fields.remove("result") {
+            fields.extend(result.as_object().expect("recorded result object").clone());
+        }
+        observations.push((recording["name"].clone(), actual, expected));
+    }
+
+    let oracle: Value = serde_json::from_str(RECALL_ORACLE).expect("recorded recall oracle");
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES
+                ('{FOREIGN}', 'foreign lesson fixture'),
+                ('{FAULT_PROJECT}', 'Recorded fault fixture');
+             INSERT INTO memories
+                (id, project_id, memory_type, content, tags, is_global, deleted_at, created_at)
+                SELECT id, CASE project WHEN 'PROJECT' THEN '{PROJECT}'::uuid ELSE '{FOREIGN}' END,
+                    memory_type, content, tags, is_global, CASE WHEN hidden THEN now() END, created_at
+                FROM jsonb_to_recordset($rows${}$rows$::jsonb) AS seeded(
+                    id uuid, project text, memory_type text, content text, tags jsonb,
+                    is_global boolean, hidden boolean, created_at timestamptz);
+             INSERT INTO memories (id, project_id, memory_type, content, tags, created_at)
+                SELECT ('00000000-0000-4000-8000-' || lpad(to_hex(4096 + n), 12, '0'))::uuid,
+                    '{PROJECT}', 'pattern', E'- pattern_id: paged\\n- principle: Paged',
+                    jsonb_build_array('review-lesson', 'confirmed', 'lesson-domain:code',
+                        'lesson-type:paged', 'occurrence:' || n, 'pattern:paged'),
+                    '2026-01-01T00:00:00Z'
+                FROM generate_series(1, 101) AS n;
+             {RECALL_FAULT_SEED}",
+            oracle["rows"]
+        ),
+    )
+    .await;
+
+    for case in oracle["cases"].as_array().expect("recorded recall cases") {
+        let actual = family
+            .read_tool_fixture(TOOL, Some(PROJECT), case["arguments"].clone())
+            .await;
+        observations.push((case["name"].clone(), actual, case["expected"].clone()));
+    }
+
+    let paged = json!({"lesson_domain": "code", "lesson_types": ["paged"]});
+    observations.push((
+        json!("every page counts"),
+        family
+            .read_tool_fixture(TOOL, Some(PROJECT), paged.clone())
+            .await,
+        json!({
+            "success": true,
+            "count": 1,
+            "lessons": [{
+                "memory_id": "00000000-0000-4000-8000-000000001001",
+                "pattern_id": "paged",
+                "lesson_domain": "code",
+                "lesson_type": "paged",
+                "source_kind": "",
+                "category": "",
+                "check_key": "",
+                "occurrence_count": 101,
+                "principle": "Paged",
+                "prevention": "",
+                "do": "Paged",
+                "avoid": ""
+            }],
+            "message": "<review-guidance>\n- matched lesson class [paged]\n  Do: Paged\n</review-guidance>"
+        }),
+    ));
+
+    // Python's `repr` prints marks and variation selectors and escapes format characters.
+    let quoted = json!({
+        "lesson_domain": "code",
+        "lesson_types": ["synthetic"],
+        "source_kinds": ["e\u{301}\u{2764}\u{fe0f}\u{1f600}\u{a0}\u{e0001}"]
+    });
+    observations.push((
+        json!("quoted source kind"),
+        family.read_tool_fixture(TOOL, Some(PROJECT), quoted).await,
+        json!({
+            "success": false,
+            "error": "unknown source kind: 'e\u{301}\u{2764}\u{fe0f}\u{1f600}\\xa0\\U000e0001'"
+        }),
+    ));
+
+    let redacted = json!({"success": false, "error": "Internal server error"});
+    let synthetic = json!({"lesson_domain": "code", "lesson_types": ["synthetic"]});
+    observations.push((
+        json!("unreadable timestamp"),
+        family
+            .read_tool_fixture(TOOL, Some(FAULT_PROJECT), synthetic)
+            .await,
+        redacted.clone(),
+    ));
+    execute(
+        &db,
+        "ALTER TABLE memories RENAME TO review_fixture_fault_sentinel".to_owned(),
+    )
+    .await;
+    observations.push((
+        json!("missing table"),
+        family.read_tool_fixture(TOOL, Some(PROJECT), paged).await,
+        redacted,
+    ));
+
+    let differences: Vec<_> = observations
+        .into_iter()
+        .filter(|(_, actual, expected)| actual.as_ref() != Some(expected))
+        .collect();
+    assert!(
+        differences.is_empty(),
+        "class recall oracle mismatches: {differences:?}"
+    );
+}
+
+/// Builds the file layout the oracle was recorded over, outside every project checkout.
+fn touched_file_layout() -> std::path::PathBuf {
+    use std::{fs, os::unix::fs::symlink};
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("review-files-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(root.join("proj/.gobby")).expect("project marker folder");
+    fs::create_dir_all(root.join("proj/src")).expect("project source folder");
+    fs::create_dir_all(root.join("outside/src")).expect("outside folder");
+    fs::write(root.join("proj/.gobby/project.json"), "{}").expect("project marker");
+    symlink("proj", root.join("link")).expect("relative link");
+    symlink("loop", root.join("proj/loop")).expect("self link");
+    symlink(root.join("proj/src"), root.join("proj/abs")).expect("absolute link");
+    symlink("..", root.join("proj/up")).expect("parent link");
+    root
+}
+
+#[tokio::test]
+async fn recall_review_lessons_for_files_matches_python() {
+    const TOOL: &str = "recall_review_lessons_for_files";
+    const FOREIGN: &str = "00000000-0000-0000-0000-000000000b02";
+    const FAULT_PROJECT: &str = "1403990b-0245-5b98-9764-b786fdecda11";
+    let root = touched_file_layout();
+    let db = database(true).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .expect("bind isolated review-learning fixture");
+    let mut observations = Vec::new();
+
+    let recording: Value = serde_json::from_str(FILES_SUCCESS).expect("recorded Python case");
+    let mut expected = recording["response"].clone();
+    let fields = expected.as_object_mut().expect("recorded response object");
+    if let Some(result) = fields.remove("result") {
+        fields.extend(result.as_object().expect("recorded result object").clone());
+    }
+    observations.push((
+        recording["name"].clone(),
+        family
+            .read_tool_fixture(
+                TOOL,
+                Some(PROJECT),
+                recording["invocation"]["arguments"].clone(),
+            )
+            .await,
+        expected,
+    ));
+
+    // The recorded paths name the layout root by a placeholder; its text needs no escaping.
+    let root_text = root.to_str().expect("utf-8 temp root");
+    assert!(
+        root_text
+            .chars()
+            .all(|c| c.is_ascii_graphic() && c != '"' && c != '\\')
+    );
+    let oracle: Value = serde_json::from_str(&FILES_ORACLE.replace("@ROOT@", root_text))
+        .expect("recorded files oracle");
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES
+                ('{FOREIGN}', 'foreign lesson fixture'),
+                ('{FAULT_PROJECT}', 'Recorded fault fixture');
+             INSERT INTO memories (id, project_id, memory_type, content, tags, is_global,
+                    deleted_at, created_at, updated_at)
+                SELECT id, CASE project WHEN 'PROJECT' THEN '{PROJECT}'::uuid ELSE '{FOREIGN}' END,
+                    memory_type, content, tags, is_global, CASE WHEN hidden THEN now() END,
+                    created_at, updated_at
+                FROM jsonb_to_recordset($rows${}$rows$::jsonb) AS seeded(
+                    id uuid, project text, memory_type text, content text, tags jsonb,
+                    is_global boolean, hidden boolean, created_at timestamptz,
+                    updated_at timestamptz);
+             {FILES_FAULT_SEED}",
+            oracle["rows"]
+        ),
+    )
+    .await;
+
+    for case in oracle["cases"].as_array().expect("recorded files cases") {
+        let actual = family
+            .read_tool_fixture(TOOL, Some(PROJECT), case["arguments"].clone())
+            .await;
+        let mut expected = case["expected"].clone();
+        // Python lets a TypeError escape the tool; the port answers its text as a refusal.
+        if expected.get("raises").is_some() {
+            expected = json!({"success": false, "error": expected["error"]});
+        }
+        observations.push((case["name"].clone(), actual, expected));
+    }
+
+    let redacted = json!({"success": false, "error": "Internal server error"});
+    let synthetic = json!({"file_paths": ["src/synthetic.py"]});
+    observations.push((
+        json!("unreadable timestamp"),
+        family
+            .read_tool_fixture(TOOL, Some(FAULT_PROJECT), synthetic.clone())
+            .await,
+        redacted.clone(),
+    ));
+    execute(
+        &db,
+        "ALTER TABLE memories RENAME TO review_files_fault_sentinel".to_owned(),
+    )
+    .await;
+    observations.push((
+        json!("missing table"),
+        family
+            .read_tool_fixture(TOOL, Some(PROJECT), synthetic)
+            .await,
+        redacted,
+    ));
+    std::fs::remove_dir_all(&root).expect("remove the file layout");
+
+    let differences: Vec<_> = observations
+        .into_iter()
+        .filter(|(_, actual, expected)| actual.as_ref() != Some(expected))
+        .collect();
+    assert!(
+        differences.is_empty(),
+        "{} file recall oracle mismatches: {differences:?}",
+        differences.len()
     );
 }
 

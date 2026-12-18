@@ -1,0 +1,275 @@
+{
+ "secrets": {
+  "proxy": "http://user:pass@proxy.test:8080",
+  "spaced": "  socks5h://user:pass@proxy.test:1080\n",
+  "empty": "",
+  "blank": "   ",
+  "ftp": "ftp://user:pass@proxy.test"
+ },
+ "resolve": [
+  {
+   "name": "absent",
+   "value": null,
+   "url": null
+  },
+  {
+   "name": "empty text",
+   "value": "",
+   "url": null
+  },
+  {
+   "name": "only spaces",
+   "value": "   ",
+   "error": "Telegram proxy_url must use http, socks5, or socks5h"
+  },
+  {
+   "name": "a number",
+   "value": 8080,
+   "error": "Telegram proxy_url must be a string"
+  },
+  {
+   "name": "false",
+   "value": false,
+   "error": "Telegram proxy_url must be a string"
+  },
+  {
+   "name": "a list",
+   "value": [
+    "http://proxy.test"
+   ],
+   "error": "Telegram proxy_url must be a string"
+  },
+  {
+   "name": "http",
+   "value": "http://proxy.test:8080",
+   "url": "http://proxy.test:8080"
+  },
+  {
+   "name": "socks5",
+   "value": "socks5://proxy.test:1080",
+   "url": "socks5://proxy.test:1080"
+  },
+  {
+   "name": "socks5h",
+   "value": "socks5h://proxy.test:1080",
+   "url": "socks5h://proxy.test:1080"
+  },
+  {
+   "name": "upper case scheme",
+   "value": "HTTP://Proxy.Test:8080",
+   "url": "HTTP://Proxy.Test:8080"
+  },
+  {
+   "name": "surrounding space is dropped",
+   "value": "  http://proxy.test:8080 \n",
+   "url": "http://proxy.test:8080"
+  },
+  {
+   "name": "surrounding Unicode space is dropped",
+   "value": "\u00a0http://proxy.test:8080\u2003",
+   "url": "http://proxy.test:8080"
+  },
+  {
+   "name": "no port",
+   "value": "http://proxy.test",
+   "url": "http://proxy.test"
+  },
+  {
+   "name": "a path stays",
+   "value": "http://proxy.test:8080/path?q#f",
+   "url": "http://proxy.test:8080/path?q#f"
+  },
+  {
+   "name": "port is not checked",
+   "value": "http://proxy.test:port",
+   "url": "http://proxy.test:port"
+  },
+  {
+   "name": "IPv6",
+   "value": "socks5://[::1]:1080",
+   "url": "socks5://[::1]:1080"
+  },
+  {
+   "name": "IPv6 without its end",
+   "value": "socks5://[::1:1080",
+   "error": "Telegram proxy_url is invalid"
+  },
+  {
+   "name": "brackets around a name",
+   "value": "http://[proxy]:1",
+   "error": "Telegram proxy_url is invalid"
+  },
+  {
+   "name": "text before the brackets",
+   "value": "http://a[::1]:1",
+   "error": "Telegram proxy_url is invalid"
+  },
+  {
+   "name": "a full-width slash in the host",
+   "value": "http://proxy\uff0ftest",
+   "error": "Telegram proxy_url is invalid"
+  },
+  {
+   "name": "https",
+   "value": "https://proxy.test",
+   "error": "Telegram proxy_url must use http, socks5, or socks5h"
+  },
+  {
+   "name": "socks4",
+   "value": "socks4://proxy.test",
+   "error": "Telegram proxy_url must use http, socks5, or socks5h"
+  },
+  {
+   "name": "no scheme",
+   "value": "proxy.test:8080",
+   "error": "Telegram proxy_url must use http, socks5, or socks5h"
+  },
+  {
+   "name": "no slashes",
+   "value": "http:proxy.test",
+   "error": "Telegram proxy_url must include a host"
+  },
+  {
+   "name": "no host",
+   "value": "http://",
+   "error": "Telegram proxy_url must include a host"
+  },
+  {
+   "name": "a port and no host",
+   "value": "http://:8080",
+   "error": "Telegram proxy_url must include a host"
+  },
+  {
+   "name": "a space in the host",
+   "value": "http://proxy test:8080",
+   "error": "Telegram proxy_url must include a host"
+  },
+  {
+   "name": "a tab in the host is dropped",
+   "value": "http://pro\txy.test:8080",
+   "url": "http://pro\txy.test:8080"
+  },
+  {
+   "name": "a control character in front",
+   "value": "\u0001http://proxy.test",
+   "url": "\u0001http://proxy.test"
+  },
+  {
+   "name": "user and password",
+   "value": "http://user:pass@proxy.test:8080",
+   "error": "Telegram proxy_url credentials must use a $secret: reference"
+  },
+  {
+   "name": "user only",
+   "value": "http://user@proxy.test:8080",
+   "error": "Telegram proxy_url credentials must use a $secret: reference"
+  },
+  {
+   "name": "an empty user",
+   "value": "http://@proxy.test:8080",
+   "error": "Telegram proxy_url credentials must use a $secret: reference"
+  },
+  {
+   "name": "an at sign in the path",
+   "value": "http://proxy.test/a@b",
+   "url": "http://proxy.test/a@b"
+  },
+  {
+   "name": "secret",
+   "value": "$secret:proxy",
+   "url": "http://user:pass@proxy.test:8080"
+  },
+  {
+   "name": "secret with spaces around it",
+   "value": "$secret:spaced",
+   "url": "socks5h://user:pass@proxy.test:1080"
+  },
+  {
+   "name": "secret without a name",
+   "value": "$secret:",
+   "error": "Telegram proxy_url $secret: reference must name a secret"
+  },
+  {
+   "name": "unknown secret",
+   "value": "$secret:other",
+   "error": "Could not resolve Telegram proxy_url"
+  },
+  {
+   "name": "empty secret",
+   "value": "$secret:empty",
+   "error": "Could not resolve Telegram proxy_url"
+  },
+  {
+   "name": "blank secret",
+   "value": "$secret:blank",
+   "error": "Telegram proxy_url must use http, socks5, or socks5h"
+  },
+  {
+   "name": "secret with another scheme",
+   "value": "$secret:ftp",
+   "error": "Telegram proxy_url must use http, socks5, or socks5h"
+  },
+  {
+   "name": "space before the secret reference",
+   "value": " $secret:proxy",
+   "error": "Telegram proxy_url must use http, socks5, or socks5h"
+  }
+ ],
+ "targets": [
+  {
+   "url": "http://proxy.test",
+   "socks": false,
+   "host": "proxy.test",
+   "port": 80,
+   "auth": null
+  },
+  {
+   "url": "http://proxy.test:8080",
+   "socks": false,
+   "host": "proxy.test",
+   "port": 8080,
+   "auth": null
+  },
+  {
+   "url": "http://user:p%40ss@proxy.test:8080",
+   "socks": false,
+   "host": "proxy.test",
+   "port": 8080,
+   "auth": [
+    "user",
+    "p@ss"
+   ]
+  },
+  {
+   "url": "socks5://proxy.test",
+   "socks": true,
+   "host": "proxy.test",
+   "port": 1080,
+   "auth": null
+  },
+  {
+   "url": "socks5://proxy.test:9050",
+   "socks": true,
+   "host": "proxy.test",
+   "port": 9050,
+   "auth": null
+  },
+  {
+   "url": "socks5h://proxy.test",
+   "socks": true,
+   "host": "proxy.test",
+   "port": 1080,
+   "auth": null
+  },
+  {
+   "url": "socks5h://user:pass@proxy.test:9050",
+   "socks": true,
+   "host": "proxy.test",
+   "port": 9050,
+   "auth": [
+    "user",
+    "pass"
+   ]
+  }
+ ]
+}

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{Pool, PoolError};
+use gobby_core::redaction::redact_and_bound;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -22,7 +23,6 @@ use uuid::Uuid;
 use crate::adapter::{AdapterError, ChannelAdapter, SecretLookup};
 use crate::model::{ChannelConfig, python_isoformat};
 use crate::polling::PollingManager;
-use crate::redaction::redact_and_bound;
 use crate::store::{self, StoreError};
 
 /// The longest stored `init_error`, in characters (`lifecycle.py:157`).
