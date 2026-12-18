@@ -1,13 +1,12 @@
 //! Verify the prepared checkout's identity again under the shared metadata guard.
 
 use std::fs::{self, File};
-use std::io::{self, Write as _};
+use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use gobby_ai::llm::TextGenerationRequest;
 use gobby_core::project_metadata::{self, MAX_LOCK_WAIT, Metadata, MetadataGuard, MetadataRefusal};
-use rustix::fs::{Mode, OFlags, openat};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -38,6 +37,25 @@ pub struct VerificationRefresh {
 impl VerificationRefresh {
     /// Collect local evidence and select commands without mutating the checkout.
     pub fn prepare(root: &Path, synthesis: Synthesis<'_>) -> Result<Self, RefreshError> {
+        Self::prepare_bound(root, None, synthesis)
+    }
+
+    /// [`Self::prepare`] for the checkout registered to `project`: a readable marker naming
+    /// another project is refused before any evidence is collected. A marker unreadable as an
+    /// object names no project and stays the corrupt-marker recovery path.
+    pub fn prepare_for(
+        root: &Path,
+        project: Uuid,
+        synthesis: Synthesis<'_>,
+    ) -> Result<Self, RefreshError> {
+        Self::prepare_bound(root, Some(project), synthesis)
+    }
+
+    fn prepare_bound(
+        root: &Path,
+        expected: Option<Uuid>,
+        synthesis: Synthesis<'_>,
+    ) -> Result<Self, RefreshError> {
         let root = fs::canonicalize(root).map_err(RefreshError::Io)?;
         let checkout = evidence::open_checkout(&root).map_err(RefreshError::Io)?;
         let bytes = evidence::marker_bytes(&checkout).map_err(|error| {
@@ -50,6 +68,9 @@ impl VerificationRefresh {
         let marker = evidence::parse_marker(&bytes);
         let project = marker.as_ref().ok().and_then(project_id);
         if marker.is_ok() && project.is_none() {
+            return Err(RefreshError::ProjectChanged);
+        }
+        if expected.is_some() && project.is_some() && project != expected {
             return Err(RefreshError::ProjectChanged);
         }
         let evidence = evidence::collect(&checkout, marker.as_ref().map_err(String::clone));
@@ -172,8 +193,14 @@ impl VerificationRefresh {
             Err(MetadataRefusal::Malformed | MetadataRefusal::NotObject)
                 if self.project.is_none() =>
             {
-                let bytes = evidence::marker_bytes(&self.checkout).map_err(RefreshError::Io)?;
-                backup(&self.checkout, &bytes).map_err(RefreshError::Io)?;
+                // Read and back up through the guard-held directory, never a reopened path.
+                let bytes = guard
+                    .read_raw_bounded(evidence::MAX_FILE_BYTES)
+                    .map_err(RefreshError::Metadata)?
+                    .ok_or(RefreshError::ProjectChanged)?;
+                guard
+                    .replace_private_file(BACKUP, &bytes)
+                    .map_err(RefreshError::Io)?;
                 Metadata::from_iter([("verification".to_owned(), self.verification.clone())])
             }
             Err(refusal) => return Err(RefreshError::Metadata(refusal)),
@@ -199,25 +226,6 @@ impl VerificationRefresh {
         }
         Ok(())
     }
-}
-
-/// Writes the corrupt marker's bytes to `.gobby/project.json.bak` through the held
-/// checkout, owner-only, refusing a backup path that is a link or multiply linked.
-fn backup(checkout: &File, bytes: &[u8]) -> io::Result<()> {
-    let directory = evidence::metadata_directory(checkout)?;
-    let mut file = File::from(openat(
-        &directory,
-        BACKUP,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::RUSR | Mode::WUSR,
-    )?);
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.nlink() != 1 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    file.set_len(0)?;
-    file.write_all(bytes)?;
-    file.sync_all()
 }
 
 /// Merge commands selected without synthesis into a marker read under a guard the

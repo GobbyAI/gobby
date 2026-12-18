@@ -107,11 +107,12 @@ async fn refresh(
     }
 
     let path = PathBuf::from(&root);
-    let mut refresh =
-        tokio::task::spawn_blocking(move || VerificationRefresh::prepare(&path, Synthesis::Off))
-            .await
-            .map_err(|error| internal(&error))?
-            .map_err(|error| refused(&root, error))?;
+    let mut refresh = tokio::task::spawn_blocking(move || {
+        VerificationRefresh::prepare_for(&path, id, Synthesis::Off)
+    })
+    .await
+    .map_err(|error| internal(&error))?
+    .map_err(|error| refused(&root, error))?;
     let ai = synthesize(services, &mut refresh, &options).await?;
     let changed = refresh.changed();
     let (refresh, written) = if options.fix && changed {
@@ -258,7 +259,7 @@ fn options(body: &Map<String, Value>) -> Result<Options, Vec<Value>> {
     if let Some(value) = body.get("fix") {
         match boolean(value) {
             Ok(fix) => options.fix = fix,
-            Err((kind, message)) => errors.push(error(&["fix"], kind, message, value)),
+            Err((kind, message)) => errors.push(error(&[json!("fix")], kind, message, value)),
         }
     }
     if let Some(value) = body.get("ai") {
@@ -268,7 +269,7 @@ fn options(body: &Map<String, Value>) -> Result<Options, Vec<Value>> {
             Some("off") => options.mode = Mode::Off,
             _ => {
                 let mut literal = error(
-                    &["ai"],
+                    &[json!("ai")],
                     "literal_error",
                     "Input should be 'auto', 'on' or 'off'",
                     value,
@@ -281,7 +282,7 @@ fn options(body: &Map<String, Value>) -> Result<Options, Vec<Value>> {
     match body.get("profile") {
         None | Some(Value::Null) => {}
         Some(Value::String(profile)) => options.profile = Some(profile.clone()),
-        Some(value) => errors.push(string_error(&["profile"], value)),
+        Some(value) => errors.push(string_error(&[json!("profile")], value)),
     }
     match body.get("candidates") {
         None | Some(Value::Null) => {}
@@ -290,13 +291,13 @@ fn options(body: &Map<String, Value>) -> Result<Options, Vec<Value>> {
             for (index, value) in values.iter().enumerate() {
                 match value {
                     Value::String(model) => models.push(model.clone()),
-                    value => errors.push(string_error(&["candidates", &index.to_string()], value)),
+                    value => errors.push(string_error(&[json!("candidates"), json!(index)], value)),
                 }
             }
             options.models = Some(models);
         }
         Some(value) => errors.push(error(
-            &["candidates"],
+            &[json!("candidates")],
             "list_type",
             "Input should be a valid list",
             value,
@@ -307,7 +308,7 @@ fn options(body: &Map<String, Value>) -> Result<Options, Vec<Value>> {
         .filter(|(key, _)| !FIELDS.contains(&key.as_str()))
     {
         errors.push(error(
-            &[key],
+            &[json!(key)],
             "extra_forbidden",
             "Extra inputs are not permitted",
             value,
@@ -342,7 +343,7 @@ fn boolean(value: &Value) -> Result<bool, (&'static str, &'static str)> {
     }
 }
 
-fn string_error(location: &[&str], value: &Value) -> Value {
+fn string_error(location: &[Value], value: &Value) -> Value {
     error(
         location,
         "string_type",
@@ -351,13 +352,10 @@ fn string_error(location: &[&str], value: &Value) -> Value {
     )
 }
 
-/// One error entry; a location part that is an index is a number, as for a list item.
-fn error(location: &[&str], kind: &str, message: &str, input: &Value) -> Value {
+/// One error entry under `body`: a key is a string, a list item's index a number.
+fn error(location: &[Value], kind: &str, message: &str, input: &Value) -> Value {
     let mut loc = vec![json!("body")];
-    loc.extend(location.iter().map(|part| match part.parse::<u64>() {
-        Ok(index) => json!(index),
-        Err(_) => json!(part),
-    }));
+    loc.extend_from_slice(location);
     json!({"type": kind, "loc": loc, "msg": message, "input": input})
 }
 

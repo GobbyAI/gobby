@@ -222,10 +222,6 @@ pub(super) fn open_in(root: &File, path: &Path, flags: OFlags) -> io::Result<Fil
     Ok(directory)
 }
 
-pub(super) fn metadata_directory(root: &File) -> io::Result<File> {
-    open_in(root, Path::new(".gobby"), directory_flags())
-}
-
 fn regular(root: &File, path: &Path) -> io::Result<File> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let file = open_in(root, path, flags)?;
