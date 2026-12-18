@@ -26,6 +26,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+/// Names why a cell blocks the proof without echoing its command text (Python
+/// `hooks_adapter._UNREADABLE_CELL`).
+const UNREADABLE_CELL: &str = "unattributed pending call blocks every proof: a pending \
+     functions.exec cell's exec_command is not statically readable (computed, repeated in a \
+     loop or callback, or built by a template substitution)";
+
 /// Read budgets from the active Gobby configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CodexObservationLimits {
@@ -373,6 +379,22 @@ fn pending_shell(lines: &[String], command: &str) -> Option<PendingShell> {
         if entry.session_id.is_none() {
             pending.insert(entry.outer_call_id.as_str(), entry);
         }
+    }
+    // A cell whose own launch is unreadable may run any command, so it blocks every proof.
+    if pending.iter().any(|(id, entry)| {
+        entry.literal_command.is_none()
+            && inputs.get(*id).is_some_and(|input| {
+                FUNCTIONS_EXEC_NAMES.contains(&input.name.as_str())
+                    && !input
+                        .arguments
+                        .as_str()
+                        .and_then(literal_exec_calls)
+                        .is_some_and(|calls| calls.len() > 1)
+            })
+    }) {
+        return Some(PendingShell::Refused {
+            reason: UNREADABLE_CELL.into(),
+        });
     }
     let mut matching = None;
     for (id, entry) in pending {

@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -90,25 +91,29 @@ fn literal_arguments(source: &str) -> Option<Map<String, Value>> {
         .then_some(fields)
 }
 
-pub(super) fn repeated_spans(code: &str) -> Option<Vec<std::ops::Range<usize>>> {
-    REPEATED
-        .find_iter(code)
-        .map(|matched| Some(matched.start()..scope_end(code, matched)?))
-        .collect()
+/// Spans that may run zero or many times: loop, callback and function bodies. A for-of
+/// iterable runs once, so it is left out. None means a span could not be bounded.
+pub(super) fn repeated_spans(code: &str) -> Option<Vec<Range<usize>>> {
+    let mut spans = Vec::new();
+    for matched in REPEATED.find_iter(code) {
+        spans.extend(scope_spans(code, matched)?);
+    }
+    Some(spans)
 }
 
-fn scope_end(code: &str, matched: Match<'_>) -> Option<usize> {
-    match matched.as_str() {
-        "=>" | "do" => body_end(code, matched.end()),
+fn scope_spans(code: &str, matched: Match<'_>) -> Option<Vec<Range<usize>>> {
+    let start = matched.start();
+    let end = match matched.as_str() {
+        "=>" | "do" => body_end(code, matched.end())?,
         "function" => {
             let params = matched.end() + code[matched.end()..].find('(')?;
             let brace = skip_space(code, close(code, params)?);
             (code.as_bytes().get(brace) == Some(&b'{'))
                 .then(|| close(code, brace))
-                .flatten()
+                .flatten()?
         }
-        caller if caller.starts_with('.') => close(code, matched.end() - 1),
-        _ => {
+        caller if caller.starts_with('.') => close(code, matched.end() - 1)?,
+        keyword => {
             let mut header = skip_space(code, matched.end());
             if code[header..].starts_with("await") {
                 header = skip_space(code, header + "await".len());
@@ -116,9 +121,48 @@ fn scope_end(code: &str, matched: Match<'_>) -> Option<usize> {
             if code.as_bytes().get(header) != Some(&b'(') {
                 return None;
             }
-            body_end(code, close(code, header)?)
+            let header_end = close(code, header)?;
+            let end = body_end(code, header_end)?;
+            if keyword == "for"
+                && let Some(separator) = for_of_separator(&code[header + 1..header_end - 1])
+            {
+                return Some(vec![start..header + 1 + separator, header_end..end]);
+            }
+            end
+        }
+    };
+    Some(vec![start..end])
+}
+
+/// The offset of a for-of header's last top-level `of`, or None to keep the header whole.
+/// A top-level `;` (a classic for) or `in` keeps it whole. The real separator is at or
+/// before the last top-level `of`, so the run-once iterable after it can only shrink.
+fn for_of_separator(header: &str) -> Option<usize> {
+    let mut depth = 0_usize;
+    let mut separator = None;
+    let mut word = None;
+    for (index, character) in header.char_indices().chain([(header.len(), ' ')]) {
+        if character == '$' || py_word(character) {
+            word.get_or_insert(index);
+            continue;
+        }
+        if let Some(begin) = word.take()
+            && depth == 0
+        {
+            match &header[begin..index] {
+                "in" => return None,
+                "of" => separator = Some(begin),
+                _ => {}
+            }
+        }
+        match character {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.checked_sub(1)?,
+            ';' if depth == 0 => return None,
+            _ => {}
         }
     }
+    separator
 }
 
 fn skip_space(code: &str, start: usize) -> usize {
