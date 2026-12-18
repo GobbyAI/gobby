@@ -754,9 +754,7 @@ async fn reconcile_job_matches_python() {
     assert_eq!(delay, Some(Duration::from_secs(24 * 60 * 60)));
     assert_eq!(graph.query(entity_dimension)[0]["dim"], json!(3));
 
-    let slot = context
-        .extension::<Arc<EmbeddingServingSlot>>()
-        .expect("isolated serving slot");
+    let slot = gobby_memory::serve_handles::serving_slot(&context).expect("isolated serving slot");
     let current = slot.current().expect("initial serving generation");
     let mut successor = current.binding.clone();
     successor.revision += 1;
