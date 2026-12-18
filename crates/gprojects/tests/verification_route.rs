@@ -503,6 +503,73 @@ async fn corrupt_marker_matches_python() {
 }
 
 #[tokio::test]
+async fn corrupt_marker_backup_ends_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let route = Route::new(None).await.expect("isolated test hub required");
+    let root = route.checkout(PROJECT).await;
+    fs::write(marker(&root), b"{not json").unwrap();
+    let backup = root.join(".gobby/project.json.bak");
+    fs::write(&backup, b"an older backup").unwrap();
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let (status, body) = route.post(PROJECT, json!({"ai": "off", "fix": true})).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["written"], true);
+    assert_eq!(fs::read(&backup).unwrap(), b"{not json");
+    let mode = fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "an existing permissive backup must end owner-only"
+    );
+}
+
+#[tokio::test]
+async fn foreign_marker_is_refused_before_synthesis() {
+    const FOREIGN: &str = "21000000-0000-4000-8000-0000000000aa";
+    let reply = json!({"commands": {"unit_tests": command("cargo test", 0.94)}});
+    let (service, host) = scripted(vec![content(&reply)]);
+    let route = Route::new(Some(service))
+        .await
+        .expect("isolated test hub required");
+    // A stale registration: the checkout registered for PROJECT now holds another project.
+    let root = route.checkout(PROJECT).await;
+    fs::write(
+        marker(&root),
+        json!({"id": FOREIGN, "name": "Elsewhere"}).to_string(),
+    )
+    .unwrap();
+    let before = fs::read(marker(&root)).unwrap();
+
+    let (status, body) = route
+        .post(
+            PROJECT,
+            json!({"ai": "on", "fix": true, "candidates": [SYNTHETIC]}),
+        )
+        .await;
+
+    conflict(status, &body, "MarkerMismatchError");
+    assert!(
+        host.requests.lock().unwrap().is_empty(),
+        "a foreign checkout's evidence must not reach synthesis"
+    );
+    assert_eq!(fs::read(marker(&root)).unwrap(), before);
+}
+
+#[tokio::test]
+async fn unknown_numeric_key_keeps_a_string_location() {
+    let route = Route::new(None).await.expect("isolated test hub required");
+    route.checkout(PROJECT).await;
+
+    let (status, reply) = route.post(PROJECT, json!({"fix": true, "0": 1})).await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["detail"][0]["type"], "extra_forbidden", "{reply}");
+    assert_eq!(reply["detail"][0]["loc"], json!(["body", "0"]), "{reply}");
+}
+
+#[tokio::test]
 async fn on_without_service_is_refused() {
     let route = Route::new(None).await.expect("isolated test hub required");
     let root = route.checkout(PROJECT).await;
