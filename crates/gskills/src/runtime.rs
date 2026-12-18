@@ -8,6 +8,8 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use tokio::io::AsyncRead;
+
 use gobby_core::child::{
     self, CancelSignal, Capture, ChildSpec, EnvPolicy, LeaderExit, LookupMode, OwnedChild,
     OwnerLoss, ProviderEnvironment, RunOutcome, RunSpec, StdioSpec, StopLadder, Watchdog,
@@ -24,7 +26,7 @@ use crate::script_cache::{
 /// How one child run ended, as the shared child owner reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildEnd {
-    /// Child output is never captured, so public warnings stay fixed.
+    /// A failed exit's warning carries the head of the child's stderr, as Python's does.
     Exited {
         code: i32,
     },
@@ -36,11 +38,28 @@ pub enum ChildEnd {
     NotLaunched,
 }
 
-/// One owned run: its end, and whether the shared watchdog confirmed the whole tree is gone.
+/// One owned run: its end, whether the shared watchdog confirmed the whole tree is gone, and
+/// the head of its stderr.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildRun {
     pub end: ChildEnd,
     pub teardown_confirmed: bool,
+    pub stderr: StderrHead,
+}
+
+/// The head of a child's stderr: at most the bound is kept and every byte is counted, so a
+/// cut stays visible. The bound keeps a child's unbounded output out of daemon memory and out
+/// of one MCP reply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StderrHead {
+    pub kept: Vec<u8>,
+    pub total: u64,
+}
+
+/// Reads `reader` to its end, keeping the first `limit` bytes and counting the rest.
+pub async fn read_head(reader: impl AsyncRead + Unpin, limit: usize) -> StderrHead {
+    let _ = (reader, limit);
+    StderrHead::default()
 }
 
 /// One command for the shared child owner. `overlay` is added to its environment.
@@ -671,6 +690,7 @@ impl ChildRunner for SharedChildren {
             return ChildRun {
                 end: ChildEnd::Unknown,
                 teardown_confirmed: false,
+                stderr: StderrHead::default(),
             };
         };
         if let Some(pid) = child.id() {
@@ -696,6 +716,7 @@ impl ChildRunner for SharedChildren {
         ChildRun {
             end,
             teardown_confirmed,
+            stderr: StderrHead::default(),
         }
     }
 }
@@ -752,5 +773,35 @@ mod tests {
                 "accepted {unbound:?}"
             );
         }
+    }
+
+    /// The head stops at the bound across reads, and every byte past it is still counted.
+    #[tokio::test]
+    async fn read_head_keeps_the_bound_and_counts_the_rest() {
+        let text = b"0123456789";
+        assert_eq!(
+            read_head(&text[..], 4).await,
+            StderrHead {
+                kept: b"0123".to_vec(),
+                total: 10
+            }
+        );
+        assert_eq!(
+            read_head(&text[..], 64).await,
+            StderrHead {
+                kept: text.to_vec(),
+                total: 10
+            }
+        );
+        assert_eq!(
+            read_head(&text[..], 0).await,
+            StderrHead {
+                kept: Vec::new(),
+                total: 10
+            }
+        );
+        let long = vec![b'x'; 3 * 8192 + 5];
+        let head = read_head(&long[..], 8192 + 3).await;
+        assert_eq!((head.kept.len(), head.total), (8192 + 3, 3 * 8192 + 5));
     }
 }
