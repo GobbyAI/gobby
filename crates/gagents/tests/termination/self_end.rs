@@ -579,3 +579,126 @@ fn a_replaced_attempt_is_neither_stopped_nor_ended() {
     assert_eq!(steps, []);
     fixture.teardown();
 }
+
+/// Starts a new pending attempt on the run's terminal, as `bump_attempt_generation` in
+/// `src/gobby/storage/terminal_settlement.py` does for a same-row retry.
+fn retried_attempt() -> String {
+    format!(
+        "UPDATE terminals SET state = 'pending', attempt_generation = attempt_generation + 1,
+             locator = NULL, locator_key = NULL, host_epoch = NULL
+         WHERE id = '{}'",
+        terminal_for(RUN)
+    )
+}
+
+/// The run is still running, and its terminal is the pending replacement, not exited.
+#[track_caller]
+fn assert_replacement_kept(fixture: &Fixture, steps: &[TailStep]) {
+    assert_eq!(stored_run(fixture, RUN)["status"], json!("running"));
+    let terminal = fixture.stored(TERMINAL_ROW, terminal_for(RUN));
+    assert_eq!(terminal["state"], json!("pending"));
+    assert_eq!(terminal["attempt_generation"], json!(ATTEMPT + 1));
+    assert_eq!(steps, []);
+}
+
+/// A retry that replaces the terminal's attempt after the host stopped the locked one is not
+/// ended: the ending is bound to the locked incarnation, so the replacement is not exited.
+#[test]
+fn an_attempt_replaced_after_the_stop_is_not_ended() {
+    let fixture = seeded();
+    set_attempt(&fixture, ATTEMPT);
+    let terminal =
+        FakeTerminal::holding(ATTEMPT, None).meanwhile(&fixture, "stop", retried_attempt());
+    let (answer, steps) = end(&fixture, &terminal, own_session());
+    assert_eq!(answer, failure(CHANGED, "capture_conflict"));
+    assert_eq!(terminal.effects(), ["stop"]);
+    assert_replacement_kept(&fixture, &steps);
+    fixture.teardown();
+}
+
+/// With the terminal exited under the lock there is no host call, and an attempt that
+/// replaces it before the ending is stored is still not exited by that ending.
+#[test]
+fn an_attempt_replaced_without_a_host_call_is_not_ended() {
+    let fixture = seeded();
+    set_attempt(&fixture, ATTEMPT);
+    fixture.change_binding(&format!(
+        "UPDATE terminals SET state = 'exited' WHERE id = '{}'",
+        terminal_for(RUN)
+    ));
+    // The retry lands once the intent is stored, after the terminal was read under the lock.
+    connect_readwrite_without_grant(fixture.database.url())
+        .expect("retry connection")
+        .batch_execute(&format!(
+            "CREATE FUNCTION retry_attempt() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN {}; RETURN NULL; END $$;
+             CREATE TRIGGER retry_attempt AFTER UPDATE ON agent_runs FOR EACH ROW
+               WHEN (OLD.pending_terminal_action IS NULL
+                     AND NEW.pending_terminal_action IS NOT NULL)
+               EXECUTE FUNCTION retry_attempt();",
+            retried_attempt()
+        ))
+        .expect("retry the attempt after the intent");
+    let terminal = FakeTerminal::live();
+    let (answer, steps) = end(&fixture, &terminal, own_session());
+    assert_eq!(answer, failure(CHANGED, "capture_conflict"));
+    assert!(terminal.calls().is_empty(), "{:?}", terminal.calls());
+    assert_replacement_kept(&fixture, &steps);
+    fixture.teardown();
+}
+
+/// Another writer that ends the run before this ending is stored keeps its ending: the call
+/// answers that the run is already terminal, releases no claim and hands nothing off.
+#[test]
+fn a_run_another_writer_ends_first_is_not_handed_off() {
+    let fixture = seeded();
+    let terminal = FakeTerminal::live().meanwhile(
+        &fixture,
+        "present",
+        format!("UPDATE agent_runs SET status = 'failed' WHERE id = '{RUN}'"),
+    );
+    terminal.leave();
+    let (answer, steps) = end(&fixture, &terminal, own_session());
+    assert_eq!(
+        answer,
+        failure(
+            "agent run already terminal (status=failed)",
+            "already_terminal"
+        )
+    );
+    assert_eq!(steps, []);
+    assert_eq!(stored_run(&fixture, RUN)["status"], json!("failed"));
+    assert_eq!(
+        fixture.stored(TERMINAL_ROW, terminal_for(RUN))["state"],
+        json!("live")
+    );
+    fixture.teardown();
+}
+
+/// A handoff that storage refuses answers one public text, never the storage error, and
+/// writes nothing.
+#[test]
+fn a_handoff_storage_cannot_keep_is_refused_without_its_error() {
+    let fixture = seeded();
+    connect_readwrite_without_grant(fixture.database.url())
+        .expect("fault connection")
+        .batch_execute(
+            "CREATE FUNCTION refuse_handoff() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN RAISE EXCEPTION 'synthetic storage failure'; END $$;
+             CREATE TRIGGER refuse_handoff BEFORE INSERT ON session_handoffs
+               FOR EACH ROW EXECUTE FUNCTION refuse_handoff();",
+        )
+        .expect("make handoff storage fail");
+    let before = stored_run(&fixture, RUN);
+    let terminal = FakeTerminal::live();
+    let (answer, steps) = end(&fixture, &terminal, own_session());
+    assert_eq!(
+        answer,
+        failure(
+            "agent-end handoff could not be stored",
+            "handoff_persistence_failed"
+        )
+    );
+    assert_untouched(&fixture, &terminal, &before, &steps);
+    fixture.teardown();
+}
