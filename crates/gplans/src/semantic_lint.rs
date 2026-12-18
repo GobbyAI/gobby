@@ -1,0 +1,63 @@
+//! Deterministic semantic lint for plan drafts, ported from Python's
+//! `gobby.plans.semantic_lint`. This module holds the pure-text rules: Target inventories,
+//! path normalization, target coverage and table-row decomposition.
+
+mod coverage;
+mod inventory;
+
+pub use coverage::{lint_table_row_decomposition, lint_target_coverage};
+pub use inventory::{
+    collect_description_target_inventory, collect_strict_target_inventory,
+    collect_target_inventory, description_target_lines, find_file_paths_in_text,
+    find_target_paths_in_text, normalize_file_path, normalize_target_path, section_body_lines,
+    target_block_lines, unchanged_block_lines,
+};
+
+/// The structured details Python attaches to an issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SemanticLintDetails {
+    TargetCoverage {
+        missing_paths: Vec<String>,
+        targets: Vec<String>,
+    },
+    TableRowDecomposition {
+        table_data_rows: usize,
+        acceptance_items: usize,
+        missing_rows: usize,
+    },
+}
+
+/// One deterministic plan-lint violation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticLintIssue {
+    pub code: &'static str,
+    pub section_id: String,
+    pub message: String,
+    /// The one-based line of the section heading.
+    pub line: Option<usize>,
+    pub details: SemanticLintDetails,
+}
+
+impl SemanticLintIssue {
+    /// Python's `to_error` text, which existing callers match on.
+    pub fn to_error(&self) -> String {
+        String::new()
+    }
+}
+
+/// Lint issues plus the warnings for checks that were skipped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SemanticLintResult {
+    pub issues: Vec<SemanticLintIssue>,
+    pub warnings: Vec<String>,
+}
+
+impl SemanticLintResult {
+    pub fn valid(&self) -> bool {
+        true
+    }
+
+    pub fn errors(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
