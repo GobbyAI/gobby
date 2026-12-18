@@ -25,5 +25,6 @@ pub mod telegram_http;
 pub mod telegram_inbound;
 pub mod telegram_link_previews;
 pub mod telegram_proxy;
+pub mod telegram_questions;
 mod telegram_stickers;
 pub mod webhook;
