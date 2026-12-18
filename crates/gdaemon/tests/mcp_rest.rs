@@ -2806,3 +2806,39 @@ fn a_per_tool_call_naming_an_alias_is_served_as_a_call_naming_its_target() {
         );
     });
 }
+
+/// The call route takes no alias, as Python's `POST /api/mcp/tools/call` resolves none: a
+/// call naming an alias of a Native tool's server selects that name exactly as given, a
+/// Proxy call whose before phase is the resolving one, so it is never handed to the Native
+/// tool its target serves, while the same call naming the target takes the Native phase.
+#[test]
+fn a_rest_call_naming_an_alias_is_not_served_under_its_target() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let mut observed = Vec::new();
+        for server in [NATIVE, NATIVE_ALIAS] {
+            let (handed, ops) = (fixture.log.handed().len(), fixture.log.ops().len());
+            fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+            let mut decided = allow(NATIVE, "native_tool", json!({"a": 1}), json!({}));
+            decided["effective_session_id"] = json!(AGENT_SESSION);
+            fixture.decide(decided);
+            fixture
+                .send(&Req::call(server, "native_tool", json!({"a": 1})).agent())
+                .await;
+            let resolving: Vec<Value> = fixture.log.ops()[ops..]
+                .iter()
+                .filter(|op| op["phase"] == "before")
+                .map(|op| op["resolve"].clone())
+                .collect();
+            observed.push((server, fixture.log.handed().len() - handed, resolving));
+        }
+        assert_eq!(
+            observed,
+            [
+                (NATIVE, 1, vec![json!(false)]),
+                (NATIVE_ALIAS, 0, vec![json!(true)])
+            ]
+        );
+    });
+}

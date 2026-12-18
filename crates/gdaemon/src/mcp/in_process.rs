@@ -445,7 +445,8 @@ async fn dispatch(
     let Some(tools) = tools else {
         return Err(InProcessDispatchError::SeamUnavailable);
     };
-    match tools.table().dispatch(server, tool) {
+    let server = &super::resolve::routed(tools.table(), server, tool);
+    match tools.table().resolved_dispatch(server, tool) {
         // This path does not evaluate the nested call's own policy.
         Dispatch::Native(_) if requires_memory_write_scope(server, tool) => {
             Err(InProcessDispatchError::Unauthorized)

@@ -107,6 +107,40 @@ fn an_alias_table_whose_target_is_an_alias_is_refused() {
     assert_eq!(observed, [Err(AliasError(TARGET.into())), Ok(())]);
 }
 
+/// A route that resolves aliases selects an aliased call's backend under the alias's
+/// target, as Python replaces the alias before any lookup: an alias of a Compare tool's
+/// server selects Compare, and an entry keyed by the alias itself is never selected, so an
+/// alias whose target holds no entry selects Proxy. A route that takes no alias selects
+/// the name exactly as given.
+#[test]
+fn an_aliased_call_selects_the_backend_of_its_target() {
+    let table = BackendTable::new(
+        [
+            (ToolKey::new(TARGET, "compared"), Backend::Compare),
+            (ToolKey::new(ALIAS, "shadowed"), Backend::Compare),
+        ],
+        None,
+    )
+    .expect("Compare entries build without a policy")
+    .with_aliases(
+        AliasTable::new([(ALIAS.into(), TARGET.into())]).expect("a single-hop alias table"),
+    );
+    assert_eq!(
+        [
+            table.resolved_backend(ALIAS, "compared"),
+            table.resolved_backend(ALIAS, "shadowed"),
+            table.backend(ALIAS, "compared"),
+            table.backend(ALIAS, "shadowed"),
+        ],
+        [
+            Backend::Compare,
+            Backend::Proxy,
+            Backend::Proxy,
+            Backend::Compare
+        ]
+    );
+}
+
 /// The bundled alias table is Python's `SERVER_SUGGESTIONS`, entry for entry, and is a
 /// single hop: no target is itself an alias. A table built without explicit aliases
 /// resolves through it.

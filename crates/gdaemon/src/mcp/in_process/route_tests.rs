@@ -468,6 +468,15 @@ impl Gateway {
     }
 
     async fn with_decisions(policy: Arc<dyn PreDispatch>, ai: Option<Arc<AiState>>) -> Self {
+        Self::with_entries(policy, ai, Vec::new()).await
+    }
+
+    /// The gateway with `extra` table entries beside the carrier's.
+    async fn with_entries(
+        policy: Arc<dyn PreDispatch>,
+        ai: Option<Arc<AiState>>,
+        extra: Vec<(ToolKey, Backend)>,
+    ) -> Self {
         let probe = Arc::new(Probe::default());
         let mut families: Vec<Box<dyn ToolFamily>> =
             vec![Box::new(CarrierFamily(Arc::clone(&probe)))];
@@ -475,6 +484,7 @@ impl Gateway {
             ["relay", "echo", wait_tool()]
                 .map(|tool| (ToolKey::new(CARRIER, tool), Backend::Native)),
         );
+        entries.extend(extra);
         if let Some(ai) = ai {
             families.push(Box::new(DecisionsFamily::new(ai)));
             entries.push((
@@ -1871,6 +1881,41 @@ async fn a_nested_call_naming_an_alias_dispatches_the_target_and_the_namespace_g
                 ),
             ],
             vec![handled("wait"), handled("echo"), handled("echo")],
+        )
+    );
+}
+
+/// A nested call naming an alias is routed by the alias's target alone, as Python replaces
+/// the alias first: a Native entry keyed by the alias itself, for a tool the target does
+/// not hold, is never dispatched, and the call goes to the Proxy backend, which this
+/// fixture leaves unbound, so nothing runs natively.
+#[tokio::test]
+async fn a_nested_call_naming_an_alias_never_dispatches_an_entry_keyed_by_the_alias() {
+    let gateway = Gateway::with_entries(
+        Arc::new(Scoping),
+        None,
+        vec![(ToolKey::new(CARRIER_ALIAS, "shadowed"), Backend::Native)],
+    )
+    .await;
+    let mut answering = tokio::spawn(Gateway::call(
+        Arc::clone(&gateway.runtime),
+        wait_tool(),
+        json!({"timeout": 900}),
+    ));
+    handler_started(&gateway.probe, &mut answering).await;
+    let carrier = gateway.probe.carrier(0);
+    let answer = gateway
+        .probe
+        .slot
+        .call(CARRIER_ALIAS, "shadowed", Map::new(), &carrier)
+        .await;
+    gateway.probe.release.notify_one();
+    answering.await.expect("the call answers");
+    assert_eq!(
+        (answer, gateway.probe.handled()),
+        (
+            Err(InProcessDispatchError::SeamUnavailable),
+            vec![handled("wait"), handled("echo")],
         )
     );
 }

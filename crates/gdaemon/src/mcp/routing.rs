@@ -125,7 +125,8 @@ impl BackendTable {
         }
     }
 
-    /// The compiled backend of `server:tool`; a tool with no entry is Proxy.
+    /// The compiled backend of `server:tool` exactly as named; a tool with no entry is
+    /// Proxy. Routes that take no alias select with it.
     pub fn backend(&self, server: &str, tool: &str) -> Backend {
         self.entries
             .get(&ToolKey::new(server, tool))
@@ -133,10 +134,27 @@ impl BackendTable {
             .unwrap_or(Backend::Proxy)
     }
 
+    /// The backend a route that resolves aliases selects for `server:tool`: its alias
+    /// target's, as Python replaces the alias before any lookup, so an entry keyed by an
+    /// alias is never selected there. A name that is no alias selects as [`Self::backend`].
+    pub fn resolved_backend(&self, server: &str, tool: &str) -> Backend {
+        self.backend(self.aliases.target(server).unwrap_or(server), tool)
+    }
+
     /// How a call to `server:tool` is dispatched: Native with the bound
     /// policy, or Proxy for a Proxy, Compare or missing entry.
     pub fn dispatch(&self, server: &str, tool: &str) -> Dispatch {
-        match (self.backend(server, tool), &self.policy) {
+        self.select(self.backend(server, tool))
+    }
+
+    /// How a route that resolves aliases dispatches `server:tool`, selected by
+    /// [`Self::resolved_backend`].
+    pub fn resolved_dispatch(&self, server: &str, tool: &str) -> Dispatch {
+        self.select(self.resolved_backend(server, tool))
+    }
+
+    fn select(&self, backend: Backend) -> Dispatch {
+        match (backend, &self.policy) {
             (Backend::Native, Some(policy)) => Dispatch::Native(Arc::clone(policy)),
             // `new` refuses a Native entry without a policy, and Compare
             // dispatches as Proxy while it has no binding.
