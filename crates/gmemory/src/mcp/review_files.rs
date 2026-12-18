@@ -177,7 +177,7 @@ impl Resolver {
 }
 
 /// Python's truth test, which decides whether a limit or JSON field counts as given.
-fn truthy(value: &Value) -> bool {
+pub(super) fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(flag) => *flag,
