@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::speech::ChatSpeech;
 use crate::ws_config::{ConfigTarget, LiveConfig, PendingChatConfig};
 use crate::ws_heartbeat::{ChatBinding, ChatRuntime, LiveConversation, caller_permits};
 
@@ -99,10 +100,12 @@ pub struct TurnOutput<'a> {
     sender: &'a dyn WsSender,
     request: &'a TurnRequest,
     session: &'a TurnSession,
+    text: String,
 }
 
 impl TurnOutput<'_> {
     pub async fn chunk(&mut self, chunk: TurnChunk) -> Result<(), WsHandlerError> {
+        self.text.push_str(&chunk.content);
         let mut frame = self.stream_frame(false, &chunk.content);
         frame["content_blocks"] = json!(chunk.content_blocks);
         send(self.sender, frame).await
@@ -240,6 +243,14 @@ impl ChatRuntime {
         if !self.pending_project_matches(&id, Some(&target.project_id)) {
             return error(sender, request_id, "Chat target is unavailable").await;
         }
+        if let (Some(speech), Some(enabled)) = (
+            &self.speech,
+            frame.get("tts_enabled").and_then(Value::as_bool),
+        ) {
+            speech
+                .set_speech(connection.id, &target.session_id, enabled)
+                .await;
+        }
         let request = TurnRequest {
             target,
             request_id: request_id.to_owned(),
@@ -263,7 +274,7 @@ impl ChatRuntime {
         request: TurnRequest,
     ) -> Result<(), WsHandlerError> {
         let sender = connection.sender.as_ref();
-        if self.cancel_turn(&request.target).await
+        if self.interrupt(&request.target).await
             && let Err(message) = host.end(&request.target, TurnEnd::Superseded)
         {
             return error(sender, &request.request_id, &message).await;
@@ -294,8 +305,10 @@ impl ChatRuntime {
         );
         let target = request.target.clone();
         let (host, sender) = (Arc::clone(host), Arc::clone(&connection.sender));
+        let speech = self.speech.clone();
         let task = tokio::spawn(async move {
-            let _ = run_turn(host.as_ref(), sender.as_ref(), request, session).await;
+            let speech = speech.as_deref();
+            let _ = run_turn(host.as_ref(), sender.as_ref(), speech, request, session).await;
         });
         state.active_turns.insert(
             id,
@@ -339,14 +352,14 @@ impl ChatRuntime {
                     .state()
                     .active_turns
                     .get(&id)
-                    .is_none_or(|turn| turn.connection != connection.id)
+                    .is_none_or(|turn| turn.connection != connection.id || turn.task.is_finished())
             {
                 continue;
             }
             if let Some(target) = self
                 .live_target(&id)
                 .filter(|target| permits(connection, frame, &id, target))
-                && self.cancel_turn(&target).await
+                && self.interrupt(&target).await
                 && let Err(message) = host.end(&target, TurnEnd::Stop)
             {
                 return error(
@@ -392,7 +405,7 @@ impl ChatRuntime {
             return error(sender, request_id, "Chat target is unavailable").await;
         }
         if let Some(target) = target {
-            self.cancel_turn(&target).await;
+            self.interrupt(&target).await;
             if let Err(message) = host.end(&target, reason) {
                 return error(sender, request_id, &message).await;
             }
@@ -431,12 +444,21 @@ impl ChatRuntime {
     }
 
     pub(crate) async fn cancel_configured_turn(&self, id: &str, live: &LiveConversation) {
-        self.cancel_turn(&TurnIdentity {
+        self.interrupt(&TurnIdentity {
             conversation_id: id.to_owned(),
             project_id: live.project_id.clone(),
             session_id: live.session_id.clone(),
         })
         .await;
+    }
+
+    /// Cancels the turn, then stops the session's speech whether or not a turn ran.
+    async fn interrupt(&self, target: &TurnIdentity) -> bool {
+        let cancelled = self.cancel_turn(target).await;
+        if let Some(speech) = &self.speech {
+            speech.stop(&target.session_id).await;
+        }
+        cancelled
     }
 
     async fn cancel_turn(&self, target: &TurnIdentity) -> bool {
@@ -513,6 +535,7 @@ fn permits(connection: &WsConnection, frame: &Value, id: &str, target: &TurnIden
 async fn run_turn(
     host: &dyn TurnHost,
     sender: &dyn WsSender,
+    speech: Option<&dyn ChatSpeech>,
     request: TurnRequest,
     session: TurnSession,
 ) -> Result<(), WsHandlerError> {
@@ -538,9 +561,23 @@ async fn run_turn(
         sender,
         request: &request,
         session: &session,
+        text: String::new(),
     };
     match host.stream(&request, &mut output).await {
-        Ok(completion) => output.done(completion).await,
+        Ok(completion) => {
+            if let Some(speech) = speech
+                && !output.text.trim().is_empty()
+            {
+                speech
+                    .final_reply(
+                        &request.target.session_id,
+                        &session.message_id,
+                        &output.text,
+                    )
+                    .await;
+            }
+            output.done(completion).await
+        }
         Err(message) => error(sender, &request.request_id, &message).await,
     }
 }
