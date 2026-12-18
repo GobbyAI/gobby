@@ -33,6 +33,7 @@ use crate::{
     hook_dispatch_composition::DormantHookOwners,
     hook_preparation_composition::test_processor,
     hook_startup_registration::HookStartupRegistration,
+    mcp::registry_hook::NativeToolsSlot,
     nodes::hooks::codex_observations::SessionCodexObservations,
 };
 
@@ -396,6 +397,7 @@ fn replay_inner(
                 status: Arc::new(|_| {}),
                 hub_machine: HUB,
                 rules: Arc::clone(&driver),
+                tools: Arc::new(NativeToolsSlot::default()),
                 webhooks: deferred_webhooks.clone(),
                 help: activation_ports.clone(),
                 body: Arc::new(HubMaterializedActivation::new(

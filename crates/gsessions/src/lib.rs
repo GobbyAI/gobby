@@ -1,6 +1,7 @@
 //! Session records and the Sessions route family.
 
 pub mod activity_pulse;
+pub mod agent_end_stage;
 pub mod analyzer;
 pub mod analyzer_turns;
 pub mod approved_tools;

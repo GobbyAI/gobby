@@ -26,10 +26,11 @@ use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverInput, PassProject, RuleDriver, SessionBinding,
 };
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{ContextPart, HookDecision, HookEvent, HookEventType, HookResponse};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+
+use crate::front_door::hook_runtime::policy::RegisteredTools;
 
 pub mod agent_instructions;
 mod body;
@@ -230,6 +231,8 @@ pub struct HubDeferredMaterialization {
     pub status: StatusSink,
     pub hub_machine: Uuid,
     pub rules: Arc<dyn RuleDriver>,
+    /// The gateway's registrations, which classify tools for the startup pass.
+    pub tools: Arc<dyn RegisteredTools>,
     pub webhooks: Arc<dyn Webhooks>,
     pub help: Arc<dyn HelpRouting + Send + Sync>,
     pub body: Arc<dyn MaterializedActivation>,
@@ -299,7 +302,7 @@ impl DeferredMaterialization for HubDeferredMaterialization {
             } else {
                 EpochScope::Remote(session.machine_id)
             };
-            let tool_classes = ToolClassPolicy::default();
+            let tool_classes = self.tools.tool_classes();
             let pass = self
                 .rules
                 .evaluate(DriverInput {

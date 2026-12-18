@@ -530,3 +530,50 @@ fn reap_tolerates_an_orphan_another_session_dropped_first() {
         "the orphan survived both drops"
     );
 }
+
+/// Raw run databases started at once all succeed, and each finds the roles migration 482 needs
+/// already in place, so no fixture races another on `CREATE ROLE`.
+#[test]
+fn parallel_raw_starts_find_the_migration_roles_in_place() {
+    let Some(url) = test_hub_url() else {
+        return;
+    };
+    let admin = maintenance_url(&url);
+    let guard = strict_guard(&url);
+    let starts = 4;
+    let barrier = std::sync::Barrier::new(starts);
+    let runs: Vec<_> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..starts)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    start_run_database(&guard)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a start thread finishes"))
+            .collect()
+    });
+    for run in runs {
+        run.expect("every parallel start succeeds")
+            .teardown()
+            .expect("teardown drops the run database");
+    }
+    assert!(
+        scalar_bool(
+            &admin,
+            "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gobby_query_readonly' \
+             AND NOT rolcanlogin AND NOT rolinherit)"
+        ),
+        "gobby_query_readonly exists as NOLOGIN NOINHERIT"
+    );
+    assert!(
+        scalar_bool(
+            &admin,
+            "SELECT pg_has_role('gobby_daemon_runtime', 'gobby_query_readonly', 'MEMBER')"
+        ),
+        "gobby_daemon_runtime is a member of gobby_query_readonly"
+    );
+}

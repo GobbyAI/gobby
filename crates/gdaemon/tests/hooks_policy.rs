@@ -18,6 +18,8 @@ mod proxy_block_audit;
 mod step_helper_reads;
 #[path = "hooks_policy/terminal_denial_recheck.rs"]
 mod terminal_denial_recheck;
+#[path = "hooks_policy/tool_classes.rs"]
+pub(crate) mod tool_classes;
 
 use std::collections::{BTreeSet, HashMap};
 use std::os::unix::fs::PermissionsExt;
@@ -46,7 +48,8 @@ use gobby_daemon::front_door::hook_runtime::helper_queries::HookRuleHelperQuerie
 use gobby_daemon::front_door::hook_runtime::observer_host::ObserverHost;
 use gobby_daemon::front_door::hook_runtime::path_host::{HubPathFacts, path_host};
 use gobby_daemon::front_door::hook_runtime::policy::{
-    PendingToolContexts, PolicySeams, UnboundActivation, adapter_execution, rule_pass, status_sink,
+    PendingToolContexts, PolicySeams, RegisteredTools, UnboundActivation, adapter_execution,
+    rule_pass, status_sink,
 };
 use gobby_daemon::front_door::hook_runtime::proxy_hooks::native_proxy_hooks;
 use gobby_daemon::front_door::internal_call::VerifiedCredential;
@@ -1225,11 +1228,6 @@ fn context_with_config(
     (config_publisher, config): (Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>),
 ) -> Result<FamilyContext> {
     let mut extensions = ContextExtensions::new();
-    assert_eq!(
-        pass.tool_classes,
-        ToolClassPolicy::default(),
-        "no tool class source is bound yet"
-    );
     extensions.insert(pass);
     extensions.insert(session_codex_observations(None));
     extensions.insert(hub.transcripts.clone());
@@ -1400,6 +1398,12 @@ struct NoRegistrations;
 impl ToolRegistrations for NoRegistrations {
     fn is_read_only<'a>(&'a self, _: &'a str, _: &'a str) -> QueryFuture<'a, bool> {
         Box::pin(async { Ok(false) })
+    }
+}
+
+impl RegisteredTools for NoRegistrations {
+    fn tool_classes(&self) -> ToolClassPolicy {
+        ToolClassPolicy::default()
     }
 }
 
