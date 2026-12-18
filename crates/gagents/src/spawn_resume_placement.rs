@@ -23,7 +23,8 @@ pub struct ResumePlacementPane<'a> {
 
 pub struct ResumePlacementTab<'a> {
     pub id: &'a str,
-    pub title: &'a str,
+    /// A stored tab may have no title.
+    pub title: Option<&'a str>,
 }
 
 pub struct ResumePlacementWorkspace<'a> {
@@ -96,7 +97,10 @@ pub fn plan_resume_placement<'a>(
     let panes = workspace.map_or(&[][..], |workspace| workspace.panes);
 
     let (tab_id, beside_id, axis) = if snapshot.get("kind").and_then(Value::as_str) == Some("tab") {
-        let tab_id = tabs.iter().find(|tab| tab.title == title).map(|tab| tab.id);
+        let tab_id = tabs
+            .iter()
+            .find(|tab| tab.title.unwrap_or("") == title)
+            .map(|tab| tab.id);
         (tab_id, None, "down")
     } else {
         let axis = match snapshot.get("axis").and_then(Value::as_str) {

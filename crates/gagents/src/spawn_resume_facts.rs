@@ -33,11 +33,16 @@ pub struct ResumeTargetFacts {
     pub live_pane: bool,
     pub agent_run_id: Option<Uuid>,
     pub linked_run_status: Option<String>,
+    /// The session's stored workspace path, for the checkout fallback.
+    pub workspace_path: Option<String>,
+    /// The session's saved launch model and effort, the resume defaults.
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ResumeTargetLookup {
-    Found(ResumeTargetFacts),
+    Found(Box<ResumeTargetFacts>),
     /// The reference resolved to no single session.
     Unresolved(SessionReference),
     /// The reference resolved, but the session row is gone.
@@ -167,7 +172,7 @@ pub async fn read_resume_target(
     let stored_definition = stored_or_default(tx, session.id, "_agent_type")
         .await
         .map_err(ResumeFactReadError::Variables)?;
-    Ok(ResumeTargetLookup::Found(ResumeTargetFacts {
+    Ok(ResumeTargetLookup::Found(Box::new(ResumeTargetFacts {
         session_id: session.id,
         project_id: session.project_id,
         provider: session.source,
@@ -177,7 +182,10 @@ pub async fn read_resume_target(
         live_pane,
         agent_run_id: session.agent_run_id,
         linked_run_status,
-    }))
+        workspace_path: None,
+        model: None,
+        reasoning_effort: None,
+    })))
 }
 
 /// Read the admitted session's seat facts from its linked run.
