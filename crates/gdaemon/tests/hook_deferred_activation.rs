@@ -306,8 +306,12 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
-/// A delivery of `event_type` for the bound session, whose own machine and project claim
-/// other values than its row.
+/// The metadata key the session binding leaves the admitted row's machine under.
+const PLATFORM_SESSION_MACHINE: &str = "_platform_session_machine";
+
+/// A delivery of `event_type` bound to the hub session, as preparation leaves it: the
+/// admitted row's id and machine in metadata and the admitted project pinned. Its own
+/// `machine_id` claims a value the activation never trusts.
 fn event(event_type: HookEventType, data: Value) -> HookEvent {
     HookEvent {
         event_type,
@@ -318,10 +322,13 @@ fn event(event_type: HookEventType, data: Value) -> HookEvent {
         machine_id: Some(HUB.to_owned()),
         cwd: Some("/fixture/event-cwd".to_owned()),
         user_id: None,
-        project_id: Some(Uuid::nil().to_string()),
+        project_id: Some(PROJECT.to_owned()),
         task_id: None,
         workflow_id: None,
-        metadata: Map::from_iter([("_platform_session_id".to_owned(), json!(SESSION))]),
+        metadata: Map::from_iter([
+            ("_platform_session_id".to_owned(), json!(SESSION)),
+            (PLATFORM_SESSION_MACHINE.to_owned(), json!(HUB)),
+        ]),
         lifecycle: Default::default(),
     }
 }
@@ -408,6 +415,9 @@ fn startup_runs_on_the_verified_row_and_stages_its_context() -> Result<()> {
     delivery
         .metadata
         .insert("_session_start_context_mode".to_owned(), json!("full"));
+    delivery
+        .metadata
+        .insert(PLATFORM_SESSION_MACHINE.to_owned(), json!(NODE));
 
     let activated = runtime.block_on(world.service.activate(&mut delivery, deadline()));
     assert_eq!(activated, Ok(None));
@@ -901,5 +911,180 @@ fn failed_activation_preserves_the_start_pass_receipt() -> Result<()> {
         }
         assert_eq!(work.metadata.get(STARTUP_STAGED_EFFECTS), Some(&expected));
     }
+    Ok(())
+}
+
+/// A deferred hub session whose activation `delivery` must not run: the delivery is not
+/// resumable, activation answers nothing, and no startup, deferral or staged effect is
+/// written for the header-selected row.
+fn assert_platform_session_not_activated(
+    variables: Value,
+    delivery: impl Fn() -> HookEvent,
+) -> Result<()> {
+    let world = world(
+        HUB,
+        variables.clone(),
+        Rules::answering(rule_context()),
+        None,
+    )?;
+    let runtime = runtime()?;
+    assert!(
+        !runtime.block_on(world.service.has_deferred_help_activation(&delivery())),
+        "the delivery does not resume the row's deferred startup"
+    );
+    let mut delivery = delivery();
+    let activated = runtime.block_on(world.service.activate(&mut delivery, deadline()));
+    assert_eq!(activated, Ok(None));
+    assert_eq!(world.variables()?, variables, "no deferral write");
+    assert_eq!(world.rules.seen(), Vec::new(), "no startup pass");
+    assert_eq!(world.calls.all(), Vec::<String>::new(), "no startup step");
+    assert_eq!(delivery.metadata.get(STARTUP_STAGED_EFFECTS), None);
+    Ok(())
+}
+
+fn work_prompt() -> HookEvent {
+    event(
+        HookEventType::BeforeAgent,
+        json!({"prompt": "fix the build"}),
+    )
+}
+
+fn help_prompt() -> HookEvent {
+    event(HookEventType::BeforeAgent, json!({"prompt": "/gobby help"}))
+}
+
+#[test]
+fn a_platform_session_selected_for_another_external_session_does_not_activate() -> Result<()> {
+    // Same machine and project: the header names a deferred row whose CLI session is another.
+    let other = |mut event: HookEvent| {
+        event.session_id = "other-external".to_owned();
+        event
+    };
+    assert_platform_session_not_activated(json!({DEFERRED: true}), || other(work_prompt()))?;
+    assert_platform_session_not_activated(json!({}), || other(help_prompt()))
+}
+
+#[test]
+fn a_platform_session_selected_by_another_source_does_not_activate() -> Result<()> {
+    let claude = |mut event: HookEvent| {
+        event.source = SessionSource::Claude;
+        event
+    };
+    assert_platform_session_not_activated(json!({DEFERRED: true}), || claude(work_prompt()))?;
+    assert_platform_session_not_activated(json!({}), || claude(help_prompt()))
+}
+
+#[test]
+fn a_native_grok_child_binding_activates_its_platform_session() -> Result<()> {
+    let world = world(
+        HUB,
+        json!({DEFERRED: true}),
+        Rules::answering(rule_context()),
+        None,
+    )?;
+    let runtime = runtime()?;
+    let child = || {
+        let mut event = work_prompt();
+        event.session_id = "native-child-external".to_owned();
+        event
+            .metadata
+            .insert("_native_subagent_binding".to_owned(), json!(true));
+        event
+    };
+    assert!(runtime.block_on(world.service.has_deferred_help_activation(&child())));
+    let activated = runtime.block_on(world.service.activate(&mut child(), deadline()));
+    assert_eq!(activated, Ok(None));
+    assert_eq!(world.rules.seen().len(), 1, "one synthetic start pass");
+    assert_eq!(world.variables()?[DEFERRED], json!(false));
+    Ok(())
+}
+
+#[test]
+fn a_native_grok_child_binding_for_another_project_does_not_activate_its_platform_session()
+-> Result<()> {
+    assert_platform_session_not_activated(json!({DEFERRED: true}), || {
+        let mut event = work_prompt();
+        event.session_id = "native-child-external".to_owned();
+        event.project_id = Some(Uuid::nil().to_string());
+        event
+            .metadata
+            .insert("_native_subagent_binding".to_owned(), json!(true));
+        event
+    })
+}
+
+#[test]
+fn a_platform_session_admitted_for_another_project_does_not_activate() -> Result<()> {
+    let elsewhere = |mut event: HookEvent| {
+        event.project_id = Some(Uuid::nil().to_string());
+        event
+    };
+    assert_platform_session_not_activated(json!({DEFERRED: true}), || elsewhere(work_prompt()))?;
+    assert_platform_session_not_activated(json!({}), || elsewhere(help_prompt()))?;
+    let unpinned = |mut event: HookEvent| {
+        event.project_id = None;
+        event
+    };
+    assert_platform_session_not_activated(json!({DEFERRED: true}), || unpinned(work_prompt()))
+}
+
+#[test]
+fn a_platform_session_without_its_admitted_machine_does_not_activate() -> Result<()> {
+    let without = |mut event: HookEvent| {
+        event.metadata.remove(PLATFORM_SESSION_MACHINE);
+        event
+    };
+    assert_platform_session_not_activated(json!({DEFERRED: true}), || without(work_prompt()))?;
+    assert_platform_session_not_activated(json!({}), || without(help_prompt()))?;
+    let foreign = |mut event: HookEvent| {
+        event
+            .metadata
+            .insert(PLATFORM_SESSION_MACHINE.to_owned(), json!(NODE));
+        event
+    };
+    assert_platform_session_not_activated(json!({DEFERRED: true}), || foreign(work_prompt()))
+}
+
+#[test]
+fn a_launch_bound_platform_session_activates_its_first_work_prompt() -> Result<()> {
+    use gobby_sessions::hook_rows::{
+        HookLaunchBinding, HookLaunchRowKind, HookMutationScope, HookRows,
+    };
+    use gobby_sessions::mutate::StatusSink;
+
+    // A spawned seat's row starts unbound (its own id) and its SessionStart adopts the CLI's
+    // session id; the first work prompt from that CLI then binds the adopted row.
+    let world = world(
+        HUB,
+        json!({DEFERRED: true}),
+        Rules::answering(rule_context()),
+        None,
+    )?;
+    let mut admin = connect_readwrite_without_grant(world.hub.database.url())?;
+    admin.execute(
+        "UPDATE sessions SET external_id = $1 WHERE id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    let runtime = runtime()?;
+    let status: StatusSink = Arc::new(|_| {});
+    let rows = HookRows::new(&world.hub.pool, &status, None, uuid(HUB)?);
+    let bound = runtime.block_on(rows.bind_launch(HookLaunchBinding {
+        session_id: uuid(SESSION)?,
+        scope: HookMutationScope {
+            machine_id: uuid(HUB)?,
+            project_id: uuid(PROJECT)?,
+        },
+        source: "grok",
+        kind: HookLaunchRowKind::Terminal,
+        expected_external_id: SESSION,
+        observed_external_id: EXTERNAL,
+    }))?;
+    assert!(bound, "the SessionStart adoption binds the launch row");
+
+    assert!(runtime.block_on(world.service.has_deferred_help_activation(&work_prompt())));
+    let activated = runtime.block_on(world.service.activate(&mut work_prompt(), deadline()));
+    assert_eq!(activated, Ok(None));
+    assert_eq!(world.rules.seen().len(), 1, "one synthetic start pass");
+    assert_eq!(world.variables()?[DEFERRED], json!(false));
     Ok(())
 }

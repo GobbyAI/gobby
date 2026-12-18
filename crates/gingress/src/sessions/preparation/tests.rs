@@ -713,3 +713,51 @@ fn transcript_recheck_budget_resets_only_for_verified_local_lifecycle_events() {
         );
     }
 }
+
+#[test]
+fn preparation_keeps_an_inbound_platform_session_id_only_for_an_owned_hub_row() {
+    // The deferred activation trusts this key after preparation, so preparation must
+    // drop an inbound value the hub does not prove this machine owns.
+    let cases = [
+        ("hub has no such row", SelectedSession::Miss, None),
+        ("row owned by another machine", found(OTHER, false), None),
+        ("owned hub row", found(HUB, false), Some(SESSION)),
+    ];
+    for (name, read, kept) in cases {
+        let script = Script {
+            calls: Mutex::default(),
+            reads: Mutex::new(VecDeque::from([read])),
+            alive: false,
+        };
+        let coordinator = SessionCoordinator::default();
+        let preparation = CoordinatedPreparation {
+            coordinator: &coordinator,
+            hub_machine: HUB,
+            owner: &script,
+            terminal: &script,
+            managed: &script,
+            refs: None,
+        };
+        let mut event = event(HookEventType::BeforeAgent, SessionSource::Claude);
+        event.session_id.clear();
+        event
+            .metadata
+            .insert("_platform_session_id".into(), json!(SESSION));
+        event
+            .metadata
+            .insert("_platform_session_machine".into(), json!(OTHER));
+
+        let prepared =
+            ready(preparation.prepare(&mut event, EpochScope::Local, None, Instant::now()));
+
+        assert_eq!(prepared, Ok(None), "{name}");
+        let binding = |key| event.metadata.get(key).and_then(serde_json::Value::as_str);
+        assert_eq!(binding("_platform_session_id"), kept, "{name}");
+        assert_eq!(
+            binding("_platform_session_machine"),
+            kept.map(|_| HUB),
+            "{name}: the admitted machine rides only with the kept id"
+        );
+        assert!(script.reads.into_inner().unwrap().is_empty(), "{name}");
+    }
+}
