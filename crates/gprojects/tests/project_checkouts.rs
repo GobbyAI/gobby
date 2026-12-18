@@ -172,6 +172,50 @@ async fn rest_init_matches_python() {
     assert_eq!(events[0]["checkout"], checkout(&root));
 }
 
+/// Python's init runs the deterministic verification refresh, so a recognizable checkout gains
+/// the commands its evidence selects and a checkout with no evidence gains none.
+#[tokio::test]
+async fn rest_init_writes_verification_commands_like_python() {
+    let Some(fixture) = Checkouts::new().await else {
+        return;
+    };
+    let root = fixture.root("verified");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"verification-fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("nextest.toml"), "[profile.default]\n").unwrap();
+    let (status, _) = fixture.post(INIT, json!({"path": root})).await;
+    assert_eq!(status, StatusCode::OK);
+    let marker: Value =
+        serde_json::from_slice(&fs::read(root.join(".gobby/project.json")).unwrap()).unwrap();
+    assert_eq!(marker["id"], PROJECT);
+    assert_eq!(
+        marker["verification"],
+        json!({
+            "build": "cargo build",
+            "unit_tests": "cargo nextest run",
+            "doc_tests": "cargo test --doc",
+            "format": "cargo fmt --check",
+            "lint": "cargo clippy",
+        })
+    );
+
+    let bare = fixture
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("bare");
+    fs::create_dir(&bare).unwrap();
+    let (status, _) = fixture.post(INIT, json!({"path": bare})).await;
+    assert_eq!(status, StatusCode::OK);
+    let marker: Value =
+        serde_json::from_slice(&fs::read(bare.join(".gobby/project.json")).unwrap()).unwrap();
+    assert!(marker.get("verification").is_none(), "{marker}");
+}
+
 #[tokio::test]
 async fn concurrent_rest_init_publishes_one_marker_and_checkout() {
     let Some(fixture) = Checkouts::new().await else {

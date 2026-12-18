@@ -21,6 +21,9 @@ mod blocked;
 #[path = "tasks_stats.rs"]
 mod stats;
 
+#[path = "tasks_search.rs"]
+mod search;
+
 #[cfg(test)]
 #[path = "../../tests/tasks_ready_verb.rs"]
 mod ready_tests;
@@ -32,6 +35,10 @@ mod blocked_tests;
 #[cfg(test)]
 #[path = "../../tests/tasks_stats_verb.rs"]
 mod stats_tests;
+
+#[cfg(test)]
+#[path = "../../tests/tasks_search_verb.rs"]
+mod search_tests;
 
 /// Run the dormant tasks group using arguments after `tasks`.
 pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
@@ -76,6 +83,9 @@ async fn run_in_terminal(
         }
         if verb == "stats" {
             return stats::run(rest, cwd, client).await;
+        }
+        if verb == "search" {
+            return search::run(rest, cwd, client).await;
         }
     }
     let reference = match arguments {

@@ -2,7 +2,10 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, TimeZone, Utc};
-use gobby_agents::coordination_wait::tools::{cancel_coordination_wait, coordination_wait_payload};
+use gobby_agents::coordination_wait::tools::{
+    WaitArguments, WaitCaller, cancel_coordination_wait, coordination_wait_payload,
+    wait_for_coordination,
+};
 use gobby_agents::coordination_wait::{
     CoordinationWait, CoordinationWaits, WaitCondition, WaitOutcome, WaitRequest,
 };
@@ -19,6 +22,7 @@ const OWNER: Uuid = Uuid::from_u128(2);
 const MACHINE: Uuid = Uuid::from_u128(3);
 const USER: Uuid = Uuid::from_u128(4);
 const PROJECT: Uuid = Uuid::from_u128(5);
+const CHILD: Uuid = Uuid::from_u128(6);
 
 fn with_db(test: impl AsyncFnOnce(&Pool) -> Result<()>) -> Result<()> {
     let url = database_url_for_tests()?;
@@ -195,6 +199,292 @@ fn cancel_refuses_without_a_session_or_ownership() -> Result<()> {
             (still_waiting.id, still_waiting.outcome),
             (registered.id, WaitOutcome::Waiting)
         );
+        Ok(())
+    })
+}
+
+fn caller(session: Uuid) -> WaitCaller<'static> {
+    WaitCaller {
+        session,
+        project: Some(PROJECT),
+        headless_provider: None,
+    }
+}
+
+fn on_owner() -> WaitArguments {
+    WaitArguments {
+        owner_session: Some(OWNER.to_string()),
+        ..WaitArguments::default()
+    }
+}
+
+fn key(key: &str) -> Option<String> {
+    Some(key.to_owned())
+}
+
+async fn wait(pool: &Pool, session: Uuid, arguments: WaitArguments) -> Result<Value> {
+    Ok(wait_for_coordination(pool, Some(caller(session)), arguments).await?)
+}
+
+fn keys(value: &Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .map(|object| object.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn wait_refuses_without_a_session_and_for_a_headless_run_first() -> Result<()> {
+    with_db(async |pool| {
+        assert_eq!(
+            wait_for_coordination(pool, None, on_owner()).await?,
+            refusal("Coordination waits require active session services")
+        );
+        let headless = WaitCaller {
+            headless_provider: Some("codex"),
+            ..caller(WAITER)
+        };
+        // No condition is given: the headless refusal comes before argument checks.
+        assert_eq!(
+            wait_for_coordination(pool, Some(headless), on_owner()).await?,
+            json!({
+                "success": false,
+                "error": "wait_for_coordination ends the turn to wait, and this codex agent run \
+                          is headless: the CLI exits when the turn yields, so the wake payload \
+                          would have no process to resume.",
+                "error_code": "headless_agent_run",
+                "retry_guidance": "Do not call a wait_for_* tool again in this run. Send the \
+                                   other session a durable message with \
+                                   gobby-agents:send_message, keep working in this turn, and \
+                                   read any reply from a later tool result.",
+            })
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn wait_returns_the_brief_projection_or_the_full_payload() -> Result<()> {
+    with_db(async |pool| {
+        let keyed = || WaitArguments {
+            coordination_key: key("brief-key"),
+            ..on_owner()
+        };
+        let brief = wait(pool, WAITER, keyed()).await?;
+        assert_eq!(keys(&brief), ["expires_at", "outcome", "wait_id"]);
+        assert_eq!(brief["outcome"], "waiting");
+        let full = wait(
+            pool,
+            WAITER,
+            WaitArguments {
+                brief: false,
+                ..keyed()
+            },
+        )
+        .await?;
+        assert_eq!(
+            full,
+            json!({
+                "success": true,
+                "wait_id": brief["wait_id"],
+                "owner_session_id": OWNER.to_string(),
+                "outcome": "waiting",
+                "completed": false,
+                "notification_registered": true,
+                "expires_at": brief["expires_at"],
+                "matched_status": null,
+                "message_id": null,
+            })
+        );
+        let matched = wait(
+            pool,
+            WAITER,
+            WaitArguments {
+                statuses: Some(vec!["active".into()]),
+                ..on_owner()
+            },
+        )
+        .await?;
+        assert_eq!(
+            keys(&matched),
+            ["expires_at", "matched_status", "outcome", "wait_id"]
+        );
+        assert_eq!(
+            (&matched["outcome"], &matched["matched_status"]),
+            (&json!("status_matched"), &json!("active"))
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn wait_resolves_the_owner_like_python() -> Result<()> {
+    with_db(async |pool| {
+        pool.get()
+            .await?
+            .batch_execute(&format!(
+                "INSERT INTO sessions
+                   (id, external_id, machine_id, source, project_id, status, parent_session_id)
+                 VALUES ('{CHILD}', 'child', '{MACHINE}', 'codex', '{PROJECT}', 'active',
+                         '{OWNER}');"
+            ))
+            .await?;
+        let keyed = WaitArguments {
+            coordination_key: key("owner-key"),
+            ..WaitArguments::default()
+        };
+        assert_eq!(
+            wait(pool, WAITER, keyed.clone()).await?,
+            refusal("owner_session is required")
+        );
+        assert_eq!(
+            wait(
+                pool,
+                WAITER,
+                WaitArguments {
+                    owner_session: key("nope"),
+                    ..keyed.clone()
+                }
+            )
+            .await?,
+            refusal("Session 'nope' not found")
+        );
+        let reply = WaitArguments {
+            reply: true,
+            brief: false,
+            ..WaitArguments::default()
+        };
+        assert_eq!(
+            wait(pool, WAITER, reply.clone()).await?,
+            refusal("This session has no parent to reply; name owner_session instead")
+        );
+        let replied = wait(pool, CHILD, reply).await?;
+        assert_eq!(
+            (&replied["owner_session_id"], &replied["outcome"]),
+            (&json!(OWNER.to_string()), &json!("waiting"))
+        );
+        let background = WaitArguments {
+            background_task_id: key("provider-task-1"),
+            brief: false,
+            ..WaitArguments::default()
+        };
+        assert_eq!(
+            wait(
+                pool,
+                WAITER,
+                WaitArguments {
+                    owner_session: Some(OWNER.to_string()),
+                    ..background.clone()
+                }
+            )
+            .await?,
+            refusal("Omit owner_session with background_task_id: you own it")
+        );
+        let own = wait(pool, WAITER, background).await?;
+        assert_eq!(
+            (&own["owner_session_id"], &own["outcome"]),
+            (&json!(WAITER.to_string()), &json!("waiting"))
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn wait_refuses_conditions_with_python_texts_in_python_order() -> Result<()> {
+    with_db(async |pool| {
+        let exactly_one = refusal(
+            "Provide exactly one of coordination_key, statuses, reply, or background_task_id",
+        );
+        let statuses = refusal("statuses must be a nonempty set of canonical session statuses");
+        let key_text = refusal("coordination_key must contain 1–256 characters");
+        let timeout = refusal("timeout must be greater than zero and at most 3600 seconds");
+        let cases = [
+            (on_owner(), exactly_one.clone()),
+            (
+                WaitArguments {
+                    coordination_key: key("both"),
+                    reply: true,
+                    ..on_owner()
+                },
+                exactly_one,
+            ),
+            (
+                WaitArguments {
+                    statuses: Some(Vec::new()),
+                    ..on_owner()
+                },
+                statuses.clone(),
+            ),
+            (
+                WaitArguments {
+                    statuses: Some(vec!["bogus".into()]),
+                    ..on_owner()
+                },
+                statuses,
+            ),
+            // The condition is checked before the timeout, as Python does.
+            (
+                WaitArguments {
+                    coordination_key: key("   "),
+                    timeout: 0.0,
+                    ..on_owner()
+                },
+                key_text.clone(),
+            ),
+            (
+                WaitArguments {
+                    coordination_key: Some("k".repeat(257)),
+                    ..on_owner()
+                },
+                key_text.clone(),
+            ),
+            (
+                WaitArguments {
+                    background_task_id: key("  "),
+                    ..WaitArguments::default()
+                },
+                refusal("background_task_id must contain 1–256 characters"),
+            ),
+            (
+                WaitArguments {
+                    coordination_key: key("late"),
+                    timeout: 0.0,
+                    ..on_owner()
+                },
+                timeout.clone(),
+            ),
+            (
+                WaitArguments {
+                    coordination_key: key("late"),
+                    timeout: 3600.5,
+                    ..on_owner()
+                },
+                timeout,
+            ),
+            (
+                WaitArguments {
+                    owner_session: Some(WAITER.to_string()),
+                    coordination_key: key("self"),
+                    ..WaitArguments::default()
+                },
+                refusal("The coordination owner must be another session"),
+            ),
+            // The condition is checked before the owner, as Python does.
+            (
+                WaitArguments {
+                    owner_session: Some(WAITER.to_string()),
+                    coordination_key: key(""),
+                    ..WaitArguments::default()
+                },
+                key_text,
+            ),
+        ];
+        for (arguments, expected) in cases {
+            let label = format!("{arguments:?}");
+            assert_eq!(wait(pool, WAITER, arguments).await?, expected, "{label}");
+        }
         Ok(())
     })
 }

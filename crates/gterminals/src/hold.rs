@@ -172,8 +172,7 @@ impl<T> ActionGate<T> {
 
     /// Renew an idle hold without admitting a write or altering its queue.
     pub fn renew(&mut self, token: HoldToken, now: Instant) -> Result<(), HoldError> {
-        self.lapse(now);
-        self.current(token)?;
+        self.validate(token, now)?;
         if self.in_flight.is_some() {
             return Err(HoldError::EffectInFlight);
         }
@@ -181,6 +180,11 @@ impl<T> ActionGate<T> {
             hold.expires = now + HOLD_TTL;
         }
         Ok(())
+    }
+
+    pub(crate) fn validate(&mut self, token: HoldToken, now: Instant) -> Result<(), HoldError> {
+        self.lapse(now);
+        self.current(token)
     }
 
     /// Admits one step under the hold and renews its TTL.

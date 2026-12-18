@@ -70,6 +70,7 @@ pub mod spawn_provider;
 pub mod spawn_reasoning;
 pub mod spawn_resume_admission;
 pub mod spawn_resume_context;
+pub mod spawn_resume_facts;
 pub mod spawn_resume_metadata;
 pub mod spawn_resume_placement;
 pub mod spawn_write_grants;

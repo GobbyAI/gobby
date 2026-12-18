@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::repository::Terminal;
 use crate::workspace::pane_io::{
-    PaneCapture, PaneCaptureError, PaneIoError, PaneSnapshot, PaneWaitOptions, PaneWaitResult,
-    PaneWaitState, WorkspacePaneIo,
+    Matcher, PaneCapture, PaneCaptureError, PaneIoError, PaneSnapshot, PaneWaitOptions,
+    PaneWaitResult, PaneWaitState, WorkspacePaneIo, admit_fallback_repeats,
 };
 
 use super::{FIRST, LOCAL_MACHINE, PROJECT, fixture::Fixture};
@@ -292,6 +292,77 @@ struct WaitDialectCase {
 
 fn wait_dialect_cases() -> Vec<WaitDialectCase> {
     serde_json::from_str(include_str!("pane_wait_dialect.json")).unwrap()
+}
+
+#[tokio::test]
+async fn pane_wait_regex_backtrack_budget_fails_closed() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let script = Script::new([Ok(Snapshot {
+        text: "abab",
+        ..READY
+    })]);
+    let pattern = r"^(a|ab)\1$";
+    // Use a zero test budget to exercise the engine's real error on tiny input.
+    let regex = fancy_regex::RegexBuilder::new(pattern)
+        .backtrack_limit(0)
+        .build()?;
+    let io = WorkspacePaneIo {
+        pool: &fixture.pool,
+        local_machine: id(LOCAL_MACHINE),
+        capture: &script,
+    };
+    let result = bounded(io.poll_wait(
+        id(TERMINAL),
+        PaneWaitOptions {
+            pattern,
+            timeout_seconds: 5.0,
+            poll_interval_seconds: 0.1,
+        },
+        Matcher::Fallback(Arc::new(regex)),
+        || script.elapsed(),
+        async |_| unreachable!("budget exhaustion ends the wait before another poll"),
+        || std::future::ready(Ok(None)),
+    ))
+    .await;
+    assert_eq!(
+        result,
+        Err(PaneIoError {
+            code: "invalid_op",
+            reason: "pattern execution exceeded its time budget".into(),
+        })
+    );
+    script.assert_calls(&[200]);
+    Ok(())
+}
+
+#[test]
+fn pane_wait_fallback_repeat_admission_uses_saturating_budget() -> anyhow::Result<()> {
+    let refused = || {
+        Err(PaneIoError {
+            code: "invalid_op",
+            reason: "Invalid regular expression: repeat counts exceed the fallback budget".into(),
+        })
+    };
+    for (pattern, admitted) in [
+        // The locked parser refuses a repeat directly on a lookaround, so a group wraps it.
+        (r"((?=a)){10}", true),
+        (r"((?=a)){11}", false),
+        (r"(((?=a)){5}){2}", true),
+        (r"(((?=a)){4}){3}", false),
+        (r"((?=a)){0,11}", false),
+        (r"((?=a)){10,}", true),
+        (r"((?=a)){11,}", false),
+        (r"(((?=a)){4294967296}){4294967296}", false),
+    ] {
+        let tree = fancy_regex::Expr::parse_tree(pattern)?;
+        let expected = if admitted { Ok(()) } else { refused() };
+        assert_eq!(
+            admit_fallback_repeats(&tree.expr, 10),
+            expected,
+            "{pattern}"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]

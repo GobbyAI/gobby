@@ -47,16 +47,19 @@ pub(super) async fn scope_rows(
     rows.iter()
         .map(|row| {
             let name: String = row.try_get("name")?;
-            let metadata: Option<Value> = row.try_get("metadata")?;
-            let metadata = metadata.as_ref().and_then(Value::as_object);
             let owned = if project.is_some() {
-                metadata.is_some_and(|value| value.contains_key(PROJECT_SYNC))
+                let metadata: Option<Value> = row.try_get("metadata")?;
+                metadata
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .is_some_and(|value| value.contains_key(PROJECT_SYNC))
             } else {
+                // Only bundled sync writes 'filesystem' at the exact relative path; move,
+                // refresh and update leave both columns alone. Metadata is user-editable,
+                // so it neither grants nor removes ownership.
                 let source_type: Option<&str> = row.try_get("source_type")?;
                 let source_path: Option<&str> = row.try_get("source_path")?;
-                metadata.is_some_and(|value| value.contains_key("gobby"))
-                    || (matches!(source_type, Some("filesystem" | "local"))
-                        && bundled_path(source_path, &name))
+                source_type == Some("filesystem") && bundled_path(source_path, &name)
             };
             Ok(ScopeRow {
                 id: row.try_get("id")?,
@@ -69,17 +72,19 @@ pub(super) async fn scope_rows(
         .collect()
 }
 
+/// The exact path bundled reconciliation records for `name`; no other prefix counts.
 fn bundled_path(path: Option<&str>, name: &str) -> bool {
     if matches!(name, "" | "." | "..") || name.contains(['/', '\\']) {
         return false;
     }
-    let suffix = format!("gobby/install/shared/skills/{name}/SKILL.md");
-    path.is_some_and(|path| {
-        path == suffix
-            || path
-                .strip_suffix(&suffix)
-                .is_some_and(|prefix| prefix.ends_with('/'))
-    })
+    path == Some(format!("gobby/install/shared/skills/{name}/SKILL.md").as_str())
+}
+
+/// What one publication did. A live row owned by the user counts as `Unchanged`.
+pub(super) enum Outcome {
+    Created,
+    Updated,
+    Unchanged,
 }
 
 pub(super) async fn publish(
@@ -87,12 +92,12 @@ pub(super) async fn publish(
     project: Option<Uuid>,
     rows: &[ScopeRow],
     snapshot: &Snapshot,
-) -> Result<(), Failure> {
+) -> Result<Outcome, Failure> {
     let document = &snapshot.document;
     let mut matching = rows.iter().filter(|row| row.name == document.name);
     let live = matching.clone().find(|row| row.live);
     if live.is_some_and(|row| !row.owned) {
-        return Ok(());
+        return Ok(Outcome::Unchanged);
     }
     let existing = live.or_else(|| matching.find(|row| row.owned));
     let id = existing.map_or_else(Uuid::new_v4, |row| row.id);
@@ -101,7 +106,7 @@ pub(super) async fn publish(
     } else {
         "installed"
     };
-    tx.execute(
+    let row_changed = tx.execute(
         "INSERT INTO skills (id, name, description, content, version, license, compatibility,
                              allowed_tools, metadata, source_path, source_type, always_apply,
                              injection_format, project_id, source)
@@ -111,8 +116,7 @@ pub(super) async fn publish(
              allowed_tools = EXCLUDED.allowed_tools, metadata = EXCLUDED.metadata,
              source_path = EXCLUDED.source_path, source_type = EXCLUDED.source_type, source_ref = NULL,
              always_apply = EXCLUDED.always_apply, injection_format = EXCLUDED.injection_format,
-             enabled = CASE WHEN skills.deleted_at IS NOT NULL AND EXCLUDED.project_id IS NOT NULL
-                            THEN TRUE ELSE skills.enabled END,
+             enabled = CASE WHEN skills.deleted_at IS NOT NULL THEN TRUE ELSE skills.enabled END,
              deleted_at = NULL, updated_at = now()
          WHERE (skills.description, skills.content, skills.version, skills.license, skills.compatibility,
                 skills.allowed_tools, skills.metadata, skills.source_path, skills.source_type, skills.source_ref,
@@ -127,7 +131,7 @@ pub(super) async fn publish(
           &document.allowed_tools.as_ref().map(|tools| serde_json::json!(tools)),
           &document.metadata.as_ref().map(|metadata| serde_json::json!(metadata)),
           &snapshot.source_path, &document.always_apply, &document.injection_format, &project, &source],
-    ).await?;
+    ).await? != 0;
 
     let mut files_changed = false;
     for file in &snapshot.files {
@@ -160,7 +164,13 @@ pub(super) async fn publish(
         tx.execute("UPDATE skills SET updated_at = now() WHERE id = $1", &[&id])
             .await?;
     }
-    Ok(())
+    Ok(if existing.is_none() {
+        Outcome::Created
+    } else if row_changed || files_changed {
+        Outcome::Updated
+    } else {
+        Outcome::Unchanged
+    })
 }
 
 pub(super) async fn retire_missing(
@@ -168,7 +178,7 @@ pub(super) async fn retire_missing(
     preceding: &[ScopeRow],
     current: &[ScopeRow],
     snapshots: &[Snapshot],
-) -> Result<(), TransactionError> {
+) -> Result<usize, TransactionError> {
     let on_disk: HashSet<_> = snapshots
         .iter()
         .map(|snapshot| snapshot.document.name.as_str())
@@ -178,6 +188,7 @@ pub(super) async fn retire_missing(
         .filter(|row| row.live && row.owned)
         .map(|row| (row.id, row.revision.as_str()))
         .collect();
+    let mut retired = 0;
     for row in current {
         if row.live
             && row.owned
@@ -185,7 +196,8 @@ pub(super) async fn retire_missing(
             && prior.get(&row.id) == Some(&row.revision.as_str())
         {
             repo::soft_delete(tx, row.id).await?;
+            retired += 1;
         }
     }
-    Ok(())
+    Ok(retired)
 }

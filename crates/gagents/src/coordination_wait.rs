@@ -366,14 +366,9 @@ struct StoredCondition<'a> {
 
 impl<'a> StoredCondition<'a> {
     fn new(request: WaitRequest<'a>) -> Result<Self, WaitError> {
-        if !(request.timeout_seconds > 0.0 && request.timeout_seconds <= 3600.0) {
-            return Err(WaitError::InvalidTimeout);
-        }
-        if matches!(request.condition, WaitCondition::Background(_))
-            != (request.waiter == request.owner)
-        {
-            return Err(WaitError::InvalidOwner);
-        }
+        // Python's order: the condition, a background wait's owner, the timeout, then
+        // any other wait's owner.
+        let background = matches!(request.condition, WaitCondition::Background(_));
         let (key, statuses, reply) = match request.condition {
             WaitCondition::Key(key) | WaitCondition::Background(key) => {
                 if key
@@ -397,6 +392,15 @@ impl<'a> StoredCondition<'a> {
             }
             WaitCondition::Reply => (None, None, true),
         };
+        if background && request.waiter != request.owner {
+            return Err(WaitError::InvalidOwner);
+        }
+        if !(request.timeout_seconds > 0.0 && request.timeout_seconds <= 3600.0) {
+            return Err(WaitError::InvalidTimeout);
+        }
+        if !background && request.waiter == request.owner {
+            return Err(WaitError::InvalidOwner);
+        }
         // Python uses compact json.dumps with ensure_ascii=True for this stored identity.
         let json = json!([key, statuses]).to_string();
         let mut identity = String::with_capacity(json.len());

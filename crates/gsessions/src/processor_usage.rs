@@ -62,17 +62,18 @@ pub(crate) async fn stored_session(
 }
 
 /// Stores counts that come from no new text: those of a resumed or a replaced transcript.
+/// Returns whether the stored text changed.
 pub(crate) async fn store_counts(
     pool: &Pool,
     session_id: Uuid,
     stats: &MessageStats,
-) -> Result<(), DomainError> {
+) -> Result<bool, DomainError> {
     let text = stats
         .last_assistant_content
         .as_deref()
         .map(AssistantText::Seed);
     pool.transaction(None, async |tx| {
-        write_stats(tx, session_id, stats, text).await.map(drop)
+        write_stats(tx, session_id, stats, text).await
     })
     .await
     .map_err(DomainError::internal)
@@ -223,7 +224,8 @@ async fn store_subagents(
 }
 
 /// Stores the occupancy and effort at the end of a transcript whose catch-up has several
-/// passes left, so readers see the live context size meanwhile.
+/// passes left, so readers see the live context size meanwhile. Also returns whether the
+/// stored effort changed.
 pub(crate) async fn store_tail(
     ledger: &LiveLedger<'_>,
     row: &SessionRow,
@@ -231,13 +233,13 @@ pub(crate) async fn store_tail(
     mut primary: ConfinedPrimary,
     format: CliFormat,
     now: DateTime<Utc>,
-) -> Result<ConfinedPrimary, DomainError> {
+) -> Result<(ConfinedPrimary, bool), DomainError> {
     let Some(source) = snapshot_source(&registration.source) else {
-        return Ok(primary);
+        return Ok((primary, false));
     };
     // Their lines carry no occupancy.
     if matches!(format, CliFormat::Droid | CliFormat::Agy) {
-        return Ok(primary);
+        return Ok((primary, false));
     }
     let mut limit = TAIL_BYTES;
     loop {
@@ -249,7 +251,7 @@ pub(crate) async fn store_tail(
         .await?;
         primary = held;
         let Ok((records, whole)) = read else {
-            return Ok(primary);
+            return Ok((primary, false));
         };
         let snapshot = tail_snapshot(row, source, &records, ledger.windows).await;
         // One long line can fill any window, so a window without a reading grows.
@@ -258,18 +260,18 @@ pub(crate) async fn store_tail(
             continue;
         }
         let effort = observed_effort(messages(&records));
-        ledger
+        let changed = ledger
             .pool
             .transaction(None, async |tx| {
-                write_effort(tx, row.id, effort.as_deref()).await?;
+                let changed = write_effort(tx, row.id, effort.as_deref()).await?;
                 if let Some(snapshot) = &snapshot {
                     write_context_usage(tx, row.id, &snapshot.usage(now)).await?;
                 }
-                Ok::<_, TransactionError>(())
+                Ok::<_, TransactionError>(changed)
             })
             .await
             .map_err(DomainError::internal)?;
-        return Ok(primary);
+        return Ok((primary, changed));
     }
 }
 
@@ -335,20 +337,23 @@ fn observed_effort<'a>(
     })
 }
 
+/// Returns whether the stored effort changed.
 async fn write_effort(
     tx: &Transaction<'_>,
     session_id: Uuid,
     effort: Option<&str>,
-) -> Result<(), TransactionError> {
-    if effort.is_some() {
-        tx.execute(
+) -> Result<bool, TransactionError> {
+    if effort.is_none() {
+        return Ok(false);
+    }
+    let changed = tx
+        .execute(
             "UPDATE sessions SET reasoning_effort = $2, updated_at = CURRENT_TIMESTAMP
              WHERE id = $1 AND reasoning_effort IS DISTINCT FROM $2",
             &[&session_id, &effort],
         )
         .await?;
-    }
-    Ok(())
+    Ok(changed > 0)
 }
 
 /// What the messages of one pass say about the session.
@@ -510,39 +515,56 @@ pub(crate) struct LiveWrite<'a> {
     pub(crate) now: DateTime<Utc>,
 }
 
-/// Returns the frames to send once the transaction is committed.
+/// What a pass announces once its transaction is committed, in the order sent.
+#[derive(Default)]
+pub(crate) struct LiveNotices {
+    /// The stored effort or model changed.
+    pub(crate) session_updated: bool,
+    pub(crate) frames: Vec<Value>,
+    /// The stored text changed or its status line was cleared.
+    pub(crate) activity_line_changed: bool,
+}
+
 pub(crate) async fn write_live(
     tx: &Transaction<'_>,
     write: LiveWrite<'_>,
-) -> Result<Vec<Value>, TransactionError> {
+) -> Result<LiveNotices, TransactionError> {
     let (row, now) = (write.row, write.now);
     if !write.runs.is_empty() {
         upsert_runs(tx, row.id, write.runs).await?;
     }
     let Some((plan, stats, live_text)) = write.activity else {
-        return Ok(Vec::new());
+        return Ok(LiveNotices::default());
     };
-    write_effort(tx, row.id, plan.effort.as_deref()).await?;
-    let frames = match plan.usage {
-        Some(usage) => write_usage(tx, row, plan.model.as_deref(), usage, now).await?,
-        None => {
-            if plan.model.is_some() && plan.model != row.model {
-                tx.execute(
-                    "UPDATE sessions SET model = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1",
+    let effort_changed = write_effort(tx, row.id, plan.effort.as_deref()).await?;
+    let (frames, model_changed) = match plan.usage {
+        Some(usage) => {
+            let frames = write_usage(tx, row, plan.model.as_deref(), usage, now).await?;
+            (frames, false)
+        }
+        None if plan.model.is_some() && plan.model != row.model => {
+            let changed = tx
+                .execute(
+                    "UPDATE sessions SET model = $2, updated_at = CURRENT_TIMESTAMP
+                     WHERE id = $1 AND model IS DISTINCT FROM $2",
                     &[&row.id, &plan.model],
                 )
                 .await?;
-            }
-            Vec::new()
+            (Vec::new(), changed > 0)
         }
+        None => (Vec::new(), false),
     };
     let text = latest_assistant_text(write.records).map(if live_text {
         AssistantText::Live
     } else {
         AssistantText::Reread
     });
-    write_stats(tx, row.id, stats, text).await?;
-    Ok(frames)
+    let activity_line_changed = write_stats(tx, row.id, stats, text).await?;
+    Ok(LiveNotices {
+        session_updated: effort_changed || model_changed,
+        frames,
+        activity_line_changed,
+    })
 }
 
 async fn write_usage(

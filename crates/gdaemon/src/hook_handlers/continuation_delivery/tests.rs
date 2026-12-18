@@ -1062,7 +1062,22 @@ async fn write_attention(pool: &Pool, payload: Value) -> Result<(), TransactionE
     .await
 }
 
+enum NativeHold {
+    Absent,
+    Live,
+    Rotated,
+}
+
 fn run_native(mode: NativeMode) -> anyhow::Result<(TypedDelivery, Vec<Kind>)> {
+    run_native_with_hold(mode, NativeHold::Absent)
+}
+
+fn run_native_with_hold(
+    mode: NativeMode,
+    custody: NativeHold,
+) -> anyhow::Result<(TypedDelivery, Vec<Kind>)> {
+    use gobby_terminals::write_api::{Route, TokenSlot};
+
     with_native(async |pool| {
         let mut ledger = ComposerLedger::default();
         ledger.record_spawn(&NATIVE_ID.to_string(), NATIVE_EPOCH);
@@ -1077,16 +1092,35 @@ fn run_native(mode: NativeMode) -> anyhow::Result<(TypedDelivery, Vec<Kind>)> {
             receipts: PromptReceiptBook::default(),
         });
         let (registry, _events) = Registry::new(16);
-        let writer = Coordinator::new(
+        let writer = Arc::new(Coordinator::new(
             pool.clone(),
             Arc::new(registry),
             Runtimes {
                 native: Some(script.clone()),
             },
-        );
+        ));
+        let token = TokenSlot::default();
+        let _installed = token.install("continuation-hold-fixture".into());
+        let route = Route::new(Arc::clone(&writer), token.clone());
+        let hold = match custody {
+            NativeHold::Absent => None,
+            NativeHold::Live | NativeHold::Rotated => {
+                let authority = token.current().expect("the fixture installed its token");
+                Some(
+                    route
+                        .acquire_action_hold(NATIVE_ID, None, &authority)
+                        .await?,
+                )
+            }
+        };
+        let _replacement = match custody {
+            NativeHold::Rotated => Some(token.install("replacement-continuation-token".into())),
+            _ => None,
+        };
         let delivery = ContinuationDelivery::new(NativeContinuationHost {
             pool: &pool,
             writer: &writer,
+            action_hold: hold.as_ref(),
             ledger: &ledger,
             probe: script.as_ref(),
             pane: script.as_ref(),
@@ -1096,6 +1130,21 @@ fn run_native(mode: NativeMode) -> anyhow::Result<(TypedDelivery, Vec<Kind>)> {
         let writes = script.writes.lock().unwrap().clone();
         Ok((outcome, writes))
     })
+}
+
+#[test]
+fn native_continuation_with_live_action_hold_submits() -> anyhow::Result<()> {
+    let (outcome, writes) = run_native_with_hold(NativeMode::Confirm, NativeHold::Live)?;
+    assert_eq!(outcome, TypedDelivery::ConfirmedBeforeAgent);
+    assert_eq!(writes, [Kind::Text, Kind::Key]);
+    Ok(())
+}
+
+#[test]
+fn native_continuation_with_rotated_action_hold_writes_nothing() -> anyhow::Result<()> {
+    let (outcome, writes) = run_native_with_hold(NativeMode::Confirm, NativeHold::Rotated)?;
+    assert_eq!((outcome, writes), (TypedDelivery::NotSent, Vec::new()));
+    Ok(())
 }
 
 #[test]

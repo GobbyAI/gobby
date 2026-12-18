@@ -1,6 +1,6 @@
 //! Calls to the Telegram Bot API: the client, its retries and its errors (Python's
 //! `TelegramAdapter._post_json` and `BaseChannelAdapter._retry_request` in
-//! `src/gobby/communications/adapters/`). Nothing calls it yet.
+//! `src/gobby/communications/adapters/`), file downloads included. Nothing calls it yet.
 
 use std::error::Error;
 use std::io;
@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use reqwest::header::RETRY_AFTER;
+use reqwest::multipart::Form;
 use reqwest::redirect::Policy;
-use reqwest::{Client, Proxy, Url};
+use reqwest::{Client, Proxy, RequestBuilder, Response, Url};
 use serde_json::{Map, Value};
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
@@ -24,8 +25,8 @@ pub const MAX_RETRY_WAIT: Duration = Duration::from_secs(120);
 
 const MAX_RETRIES: u32 = 3;
 
-/// The longest answer that is read; Python reads any length. File downloads do not come
-/// through here.
+/// The longest answer that is read; Python reads any length. A downloaded file is not an
+/// answer: its caller reads it within the caller's own cap.
 const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
 /// The most characters of Telegram's reason an error keeps.
@@ -92,6 +93,8 @@ impl From<reqwest::Error> for TelegramHttpError {
 /// A client for one bot. It has no `Debug`, so the token cannot reach a log through it.
 pub struct TelegramHttp {
     client: Client,
+    /// The API root every call and every file download goes to.
+    root: String,
     base: String,
     token: String,
 }
@@ -113,6 +116,7 @@ impl TelegramHttp {
         }
         Ok(Self {
             client: builder.build().map_err(|_| TelegramHttpError::Client)?,
+            root: api_root.to_owned(),
             base: format!("{api_root}/bot{token}"),
             token: token.to_owned(),
         })
@@ -134,7 +138,79 @@ impl TelegramHttp {
         if let Some(payload) = payload {
             request = request.json(payload);
         }
-        let mut response = request.send().await?;
+        self.answer(method, request).await
+    }
+
+    /// Calls `method` once with a `multipart/form-data` body, within [`REQUEST_TIMEOUT`].
+    pub async fn call_form_once(
+        &self,
+        method: &str,
+        form: Form,
+    ) -> Result<Map<String, Value>, TelegramHttpError> {
+        let request = self
+            .client
+            .post(format!("{}/{method}", self.base))
+            .multipart(form);
+        self.answer(method, request).await
+    }
+
+    /// The download URL of the bot's file at `file_path`, on the client's own API root.
+    /// `None` unless the parsed URL keeps the root's origin, has no query or fragment and its
+    /// path is exactly `<root path>/file/bot<token>/<file_path>`, so no path (percent-encoded
+    /// or not) can move the download elsewhere. The URL holds the token: never show or log it.
+    pub(crate) fn file_url(&self, file_path: &str) -> Option<Url> {
+        let root = Url::parse(&self.root).ok()?;
+        let url = Url::parse(&format!(
+            "{}/file/bot{}/{file_path}",
+            self.root.trim_end_matches('/'),
+            self.token
+        ))
+        .ok()?;
+        let expected = format!(
+            "{}/file/bot{}/{file_path}",
+            root.path().trim_end_matches('/'),
+            self.token
+        );
+        let exact = url.origin() == root.origin()
+            && url.path() == expected
+            && url.query().is_none()
+            && url.fragment().is_none();
+        exact.then_some(url)
+    }
+
+    /// Starts one download of `url` (from [`Self::file_url`]) and returns the response with
+    /// its body unread once the status is 2xx. Any other answer fails as a
+    /// [`TelegramHttpError::Status`] of `file download`, its reason cleaned of the token; no
+    /// error carries the URL.
+    pub(crate) async fn download_once(&self, url: &Url) -> Result<Response, TelegramHttpError> {
+        let response = self.client.get(url.clone()).send().await?;
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        // A non-2xx answer always reads as an error.
+        Err(self
+            .read_answer("file download", response)
+            .await
+            .err()
+            .unwrap_or(TelegramHttpError::Failed))
+    }
+
+    /// Sends `request` and reads its answer.
+    async fn answer(
+        &self,
+        method: &str,
+        request: RequestBuilder,
+    ) -> Result<Map<String, Value>, TelegramHttpError> {
+        let response = request.send().await?;
+        self.read_answer(method, response).await
+    }
+
+    /// Reads an answer of at most [`MAX_ANSWER_BYTES`].
+    async fn read_answer(
+        &self,
+        method: &str,
+        mut response: Response,
+    ) -> Result<Map<String, Value>, TelegramHttpError> {
         let status = response.status().as_u16();
         let retry_after = response
             .headers()

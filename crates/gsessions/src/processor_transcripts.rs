@@ -280,7 +280,14 @@ pub(crate) async fn run_pass(
     let (start, end, caught_up) = (batch.starts[0], batch.end, batch.caught_up);
     let primary = match (&ledger, &stored) {
         (Some(ledger), Some((row, _))) if batch.metadata.len() - start > CATCHUP_CHUNK_BYTES => {
-            store_tail(ledger, row, registration, primary, format, now).await?
+            let (primary, effort_changed) =
+                store_tail(ledger, row, registration, primary, format, now).await?;
+            if effort_changed {
+                let _ = host
+                    .observe(ProcessorEvent::SessionUpdated(session_id))
+                    .await;
+            }
+            primary
         }
         _ => primary,
     };
@@ -335,13 +342,23 @@ pub(crate) async fn run_pass(
             records: &parsed.records,
             now,
         };
-        let frames = ledger
+        let notices = ledger
             .pool
             .transaction(None, async |tx| write_live(tx, write).await)
             .await
             .map_err(DomainError::internal)?;
-        for frame in frames {
+        if notices.session_updated {
+            let _ = host
+                .observe(ProcessorEvent::SessionUpdated(session_id))
+                .await;
+        }
+        for frame in notices.frames {
             let _ = host.observe(ProcessorEvent::Usage(frame)).await;
+        }
+        if notices.activity_line_changed {
+            let _ = host
+                .observe(ProcessorEvent::ActivityLineChanged(session_id))
+                .await;
         }
     }
 
