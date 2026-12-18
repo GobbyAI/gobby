@@ -171,7 +171,7 @@ pub fn usable_hook_transcript(path: &Path) -> bool {
 }
 
 /// Discover a local transcript without walking a provider's recovery history.
-/// Reported Codex paths must name the row's thread.
+/// A reported Codex path must lie under the configured Codex folder and name the row's thread.
 pub fn find_hook_transcript_replacement(
     folders: Option<&TranscriptFolders>,
     source: &str,
@@ -179,14 +179,21 @@ pub fn find_hook_transcript_replacement(
     cwd: Option<&Path>,
     reported: Option<&Path>,
 ) -> io::Result<Option<PathBuf>> {
-    if source == "codex" {
-        return Ok(reported
-            .filter(|path| codex_header_matches(path, external_id))
-            .map(Path::to_path_buf));
-    }
     let Some(folders) = folders else {
         return Ok(None);
     };
+    if source == "codex" {
+        let Some(root) = folders.of(source) else {
+            return Ok(None);
+        };
+        return Ok(reported
+            .filter(|path| {
+                !external_id.is_empty()
+                    && open_confined(root, path)
+                        .is_some_and(|file| codex_reader_matches(file, external_id))
+            })
+            .map(Path::to_path_buf));
+    }
     find_transcript_on_disk(
         folders,
         source,
@@ -215,17 +222,9 @@ pub fn find_deferred_hook_transcript(
     {
         return None;
     }
-    let root = folders.of(source)?.to_path_buf();
-    let open = |path: &Path| {
-        if !path.is_absolute() || !path.starts_with(&root) {
-            return None;
-        }
-        ConfinedPrimary::new(path.to_path_buf(), std::slice::from_ref(&root))
-            .ok()?
-            .open()
-            .ok()
-    };
-    let candidate = hook_candidate(&root, source, external_id, cwd);
+    let root = folders.of(source)?;
+    let open = |path: &Path| open_confined(root, path);
+    let candidate = hook_candidate(root, source, external_id, cwd);
     if let Some(path) = reported {
         let bound = if source == "codex" {
             open(path).is_some_and(|file| codex_reader_matches(file, external_id))
@@ -242,14 +241,16 @@ pub fn find_deferred_hook_transcript(
     candidate.filter(|path| open(path).is_some())
 }
 
-fn codex_header_matches(path: &Path, external_id: &str) -> bool {
-    if external_id.is_empty() {
-        return false;
+/// `path` opened through a folder held inside `root`, or `None` when it lies outside `root`,
+/// is a link, or is not a regular file.
+fn open_confined(root: &Path, path: &Path) -> Option<fs::File> {
+    if !path.is_absolute() || !path.starts_with(root) {
+        return None;
     }
-    let Ok(file) = open_regular_io(path) else {
-        return false;
-    };
-    codex_reader_matches(file, external_id)
+    ConfinedPrimary::new(path.to_path_buf(), &[root.to_path_buf()])
+        .ok()?
+        .open()
+        .ok()
 }
 
 fn codex_reader_matches(file: impl Read, external_id: &str) -> bool {
