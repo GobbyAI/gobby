@@ -448,6 +448,9 @@ mod pid_file_golden;
 #[path = "pipeline_completions.rs"]
 mod pipeline_completions;
 
+#[path = "pipeline_tool_host.rs"]
+mod pipeline_tool_host;
+
 #[path = "pipeline_wait_host.rs"]
 mod pipeline_wait_host;
 

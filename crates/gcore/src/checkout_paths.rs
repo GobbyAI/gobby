@@ -95,6 +95,17 @@ impl Target {
         Ok((enter(self.root, parent)?, name.to_owned()))
     }
 
+    /// Whether the leaf is positively absent: its parent is held and a no-follow look at the leaf
+    /// there reports `NOENT`. Any other outcome, an unreachable parent included, is not absence.
+    pub fn is_absent(self) -> bool {
+        self.parent().is_ok_and(|(parent, name)| {
+            matches!(
+                statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW),
+                Err(Errno::NOENT)
+            )
+        })
+    }
+
     /// Finds the regular file the path names.
     pub fn file(self) -> Result<FileEntry, PathError> {
         let (parent, name) = self.parent()?;
@@ -158,9 +169,15 @@ impl FileEntry {
 pub struct Child {
     pub name: OsString,
     stat: Result<Stat, Errno>,
+    link: bool,
 }
 
 impl Child {
+    /// Whether the name itself is a link, looked at in the held directory without following it.
+    pub fn is_link(&self) -> bool {
+        self.link
+    }
+
     pub fn is_dir(&self) -> bool {
         self.stat
             .as_ref()
@@ -181,7 +198,8 @@ pub fn children(directory: &OwnedFd) -> io::Result<Vec<Child>> {
             continue;
         }
         let stat = statat(directory, &name, AtFlags::empty());
-        children.push(Child { name, stat });
+        let link = is_link(directory, &name);
+        children.push(Child { name, stat, link });
     }
     Ok(children)
 }
@@ -483,5 +501,35 @@ mod tests {
         }
         let absolute = fixture.local.join("docs/guide.md");
         assert!(resolve(absolute.to_str().unwrap()).unwrap().file().is_ok());
+    }
+
+    #[test]
+    fn absence_is_reported_only_below_a_held_parent() {
+        let fixture = Fixture::new();
+        assert!(fixture.target("docs/absent.md").is_absent());
+        assert!(!fixture.target("docs/guide.md").is_absent());
+        assert!(!fixture.target("absent/below.md").is_absent());
+    }
+
+    #[test]
+    fn a_listed_link_is_known_without_following_it() {
+        let fixture = Fixture::new();
+        let docs = fixture.local.join("docs");
+        symlink("guide.md", docs.join("inside.md")).unwrap();
+        symlink("absent.md", docs.join("dangling.md")).unwrap();
+        let listed = children(&fixture.target("docs").directory().unwrap()).unwrap();
+        let mut links: Vec<_> = listed
+            .iter()
+            .map(|child| (child.name.to_str().unwrap().to_owned(), child.is_link()))
+            .collect();
+        links.sort_unstable();
+        assert_eq!(
+            links,
+            [
+                ("dangling.md".to_owned(), true),
+                ("guide.md".to_owned(), false),
+                ("inside.md".to_owned(), true),
+            ]
+        );
     }
 }

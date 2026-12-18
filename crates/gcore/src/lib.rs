@@ -106,6 +106,8 @@ pub mod break_glass;
 mod constant_time;
 pub use constant_time::constant_time_eq;
 
+mod random_token;
+
 #[cfg(feature = "hook-ledger")]
 pub mod hook_ledger;
 

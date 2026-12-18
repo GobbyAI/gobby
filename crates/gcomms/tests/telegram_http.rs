@@ -6,7 +6,8 @@ use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use gobby_comms::telegram_http::{
     REQUEST_TIMEOUT, TelegramHttp, TelegramHttpError, read_reply, with_retries,
 };
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 const TOKEN: &str = "123:fake-token";
@@ -307,8 +309,9 @@ fn a_description_is_one_short_line_without_the_token() {
     assert_eq!(*description, format!("{}***xx", "é".repeat(495)));
 }
 
+/// A server that never answers: the wait for the answer gets [`REQUEST_TIMEOUT`].
 #[tokio::test(start_paused = true)]
-async fn a_whole_request_has_thirty_seconds() {
+async fn a_silent_answer_times_out_after_thirty_seconds() {
     let (root, server) = serve(vec![Answer::Hold]);
     let client = client(&root);
     let begun = Instant::now();
@@ -320,6 +323,212 @@ async fn a_whole_request_has_thirty_seconds() {
     assert_eq!(begun.elapsed().as_secs(), REQUEST_TIMEOUT.as_secs());
     assert!(!shown(&error).contains(TOKEN));
     drop(server);
+}
+
+/// One step of a scripted answer.
+enum Step {
+    Wait(Duration),
+    Write(&'static str),
+}
+
+/// Serves one connection on a task of the test's own runtime, its waits on the paused clock
+/// that [`ticking`] moves. Reads the request, then plays `steps` until they end or the client
+/// hangs up. Returns the root, the count of writes made so far, and what the server saw.
+fn serve_steps(steps: Vec<Step>) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<Served>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let root = format!("http://{}", listener.local_addr().expect("address"));
+    let written = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&written);
+    let server = tokio::spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let request = read_request_async(&mut stream).await;
+        let received = Instant::now();
+        let mut last_write = None;
+        for step in steps {
+            match step {
+                Step::Wait(gap) => tokio::time::sleep(gap).await,
+                Step::Write(text) => {
+                    if stream.write_all(text.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    last_write = Some(Instant::now());
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        Served {
+            request,
+            answering: last_write.map(|at| at - received),
+        }
+    });
+    (root, written, server)
+}
+
+/// What [`serve_steps`] saw, its times on the paused clock.
+struct Served {
+    request: String,
+    /// From the whole request being in to the last write made.
+    answering: Option<Duration>,
+}
+
+/// [`read_request`] on a tokio stream.
+async fn read_request_async(stream: &mut tokio::net::TcpStream) -> String {
+    let mut request = Vec::new();
+    let mut part = [0; 1024];
+    loop {
+        let text = String::from_utf8_lossy(&request).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")?
+                        .parse()
+                        .ok()
+                })
+                .unwrap_or(0);
+            if body.len() >= length {
+                return text;
+            }
+        }
+        let read = stream.read(&mut part).await.expect("read request");
+        assert!(read > 0, "the request ended early: {text}");
+        request.extend_from_slice(&part[..read]);
+    }
+}
+
+/// The parts of [`SENT`]'s 33-byte body.
+const SENT_PARTS: [&str; 5] = ["{\"ok\":", "true,", "\"result\"", ":{\"id\"", ":12345}}"];
+const SENT_HEAD: &str = "HTTP/1.1 200 OK\r\ncontent-length: 33\r\nconnection: close\r\n\r\n";
+
+/// The head of [`SENT`] at once, then each part of its body after `gap`.
+fn trickled(gap: Duration) -> Vec<Step> {
+    let mut steps = vec![Step::Write(SENT_HEAD)];
+    for part in SENT_PARTS {
+        steps.push(Step::Wait(gap));
+        steps.push(Step::Write(part));
+    }
+    steps
+}
+
+/// Well under [`REQUEST_TIMEOUT`].
+const TRICKLE_GAP: Duration = Duration::from_secs(10);
+
+/// How far [`ticking`] moves the paused clock at a time.
+const TICK: Duration = Duration::from_secs(1);
+
+/// The most ticks [`ticking`] gives a call before the test fails.
+const MAX_TICKS: u32 = 600;
+
+/// Runs `call` while the paused clock moves one [`TICK`] at a time, each tick only after the
+/// sockets have had real time to carry what was written, so no timer fires before bytes sent
+/// ahead of it arrive. Returns the call's result and the time it took on that clock.
+async fn ticking<T: Send + 'static>(
+    call: impl Future<Output = T> + Send + 'static,
+) -> (T, Duration) {
+    // An unfinished blocking task keeps the paused clock from jumping on its own.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let holder = tokio::task::spawn_blocking(move || held.recv().ok());
+    let begun = Instant::now();
+    let task = tokio::spawn(call);
+    let mut ticks = 0;
+    loop {
+        // Lets the runtime carry loopback bytes in real time while the clock stands still.
+        tokio::task::spawn_blocking(|| thread::sleep(Duration::from_millis(5)))
+            .await
+            .expect("settle");
+        if task.is_finished() {
+            break;
+        }
+        ticks += 1;
+        assert!(ticks <= MAX_TICKS, "the call never ended");
+        tokio::time::advance(TICK).await;
+    }
+    let took = begun.elapsed();
+    drop(release);
+    holder.await.expect("holder");
+    (task.await.expect("call"), took)
+}
+
+/// Python's limits are per phase: each read of the answer gets [`REQUEST_TIMEOUT`], and an
+/// ordinary call has no total limit. An answer still arriving after 50 s, never silent for
+/// 30 s, is read whole.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_keeps_arriving_has_no_total_limit() {
+    let (root, written, server) = serve_steps(trickled(TRICKLE_GAP));
+    let client = client(&root);
+    let (answer, took) = ticking(async move {
+        client
+            .post_json("sendMessage", &json!({"text": "hi"}), None, &|_| {})
+            .await
+    })
+    .await;
+    let answer = answer.unwrap_or_else(|error| {
+        panic!(
+            "{error:?} after {took:?} with {} of 6 writes made",
+            written.load(Ordering::SeqCst)
+        )
+    });
+    assert_eq!(
+        Value::Object(answer),
+        json!({"ok": true, "result": {"id": 12345}})
+    );
+    // Timed by the server, so a late accept or read on real time cannot shift it.
+    let served = server.await.expect("server");
+    assert_eq!(served.answering, Some(5 * TRICKLE_GAP));
+    assert!(took >= 5 * TRICKLE_GAP, "the call took only {took:?}");
+    let request = served.request;
+    assert!(request.starts_with("POST /bot123:fake-token/sendMessage HTTP/1.1\r\n"));
+    assert!(request.ends_with("\r\n\r\n{\"text\":\"hi\"}"), "{request}");
+}
+
+/// The limit a long poll gives `call_within` bounds the whole call: an answer that keeps
+/// arriving fails at that limit, not later.
+#[tokio::test(start_paused = true)]
+async fn a_long_poll_keeps_its_own_total_limit() {
+    let limit = Duration::from_secs(35);
+    let mut steps = trickled(TRICKLE_GAP);
+    // Twice as slow as the limit allows in all.
+    steps.extend(trickled(TRICKLE_GAP).into_iter().skip(1));
+    let (root, written, server) = serve_steps(steps);
+    let client = client(&root);
+    let (error, took) =
+        ticking(async move { client.call_within("getUpdates", None, limit).await }).await;
+    let error = error.expect_err("the limit passes first");
+    assert_eq!(error, TelegramHttpError::TimedOut);
+    assert_eq!(took, limit);
+    // The head and three parts arrived before the limit.
+    assert_eq!(written.load(Ordering::SeqCst), 4);
+    assert!(!shown(&error).contains(TOKEN));
+    server.abort();
+}
+
+/// A long poll is silent until Telegram has an update or its own wait ends; its limit, not
+/// [`REQUEST_TIMEOUT`], bounds that silence.
+#[tokio::test(start_paused = true)]
+async fn a_long_poll_may_be_silent_past_thirty_seconds() {
+    let limit = Duration::from_secs(35);
+    let silence = Duration::from_secs(32);
+    let (root, written, server) = serve_steps(vec![Step::Wait(silence), Step::Write(SENT)]);
+    let client = client(&root);
+    let (answer, took) =
+        ticking(async move { client.call_within("getUpdates", None, limit).await }).await;
+    let answer = answer.unwrap_or_else(|error| {
+        panic!(
+            "{error:?} after {took:?} with {} writes made",
+            written.load(Ordering::SeqCst)
+        )
+    });
+    assert_eq!(
+        Value::Object(answer),
+        json!({"ok": true, "result": {"id": 12345}})
+    );
+    // Timed by the server, so a late accept or read on real time cannot shift it.
+    let served = server.await.expect("server");
+    assert_eq!(served.answering, Some(silence));
+    assert!(took >= silence, "the call took only {took:?}");
 }
 
 #[tokio::test]
