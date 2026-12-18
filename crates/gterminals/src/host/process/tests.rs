@@ -215,6 +215,7 @@ async fn observe_changed_pin(change: impl FnOnce(&Path, &Path)) -> Result<bool, 
     let mut child = Command::new(&pin)
         .args(["-c", "read -r line"])
         .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -222,13 +223,70 @@ async fn observe_changed_pin(change: impl FnOnce(&Path, &Path)) -> Result<bool, 
     let before = process_is_host(pid, socket_dir.path()).await;
     change(&pin, &source);
     let after = process_is_host(pid, socket_dir.path()).await;
-    let still_running = child.try_wait().unwrap().is_none();
+    let exited = child.try_wait().unwrap();
+    if exited.is_none() {
+        kill_and_reap_fixture(&mut child)
+            .await
+            .expect("reap changed-pin fixture");
+    }
+    let report = format!(
+        "exit={exited:?} signal={:?} before={before:?} after={after:?} stderr={:?}",
+        exited.and_then(|status| std::os::unix::process::ExitStatusExt::signal(&status)),
+        fixture_stderr(&mut child).await,
+    );
+    assert!(
+        before.as_ref().is_ok_and(|verified| *verified),
+        "the original executable pin is valid: {report}"
+    );
+    assert!(
+        exited.is_none(),
+        "the pin change keeps the fixture alive: {report}"
+    );
+    after
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn reported_alias_of_a_live_pin_verifies_by_inode() {
+    use super::verify_reported_text;
+
+    let socket_dir = TempDir::new().unwrap();
+    let images = socket_dir.path().join("gterm-images");
+    std::fs::create_dir(&images).unwrap();
+    let source = named_gterm(socket_dir.path()).await;
+    let digest = digest_hex(&Sha256::digest(std::fs::read(&source).unwrap()));
+    let pin_name = format!("gterm-{digest}");
+    let pin = images.join(&pin_name);
+    std::fs::rename(&source, &pin).unwrap();
+    let mut child = Command::new(&pin)
+        .args(["-c", "read -r line"])
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = i32::try_from(child.id().expect("spawned fixture PID")).unwrap();
+    // The kernel never reported this name, so no mapping carries it as its path.
+    let alias = socket_dir.path().join("unreported-alias");
+    std::fs::hard_link(&pin, &alias).unwrap();
+    let observed = verify_reported_text(pid, &alias, &images, pin_name.as_bytes());
     kill_and_reap_fixture(&mut child)
         .await
-        .expect("reap changed-pin fixture");
-    assert!(before.unwrap(), "the original executable pin is valid");
-    assert!(still_running, "the pin change keeps the fixture alive");
-    after
+        .expect("reap alias fixture");
+    assert!(
+        observed.unwrap(),
+        "a reported hard-link alias of the live pin verifies by inode"
+    );
+}
+
+/// Reads whatever the fixture wrote to its piped stderr before it exited or was reaped.
+async fn fixture_stderr(child: &mut tokio::process::Child) -> String {
+    use tokio::io::AsyncReadExt;
+
+    let mut text = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = timeout(FIXTURE_EXIT_TIMEOUT, stderr.read_to_string(&mut text)).await;
+    }
+    text
 }
 
 #[tokio::test]

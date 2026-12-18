@@ -209,11 +209,44 @@ fn verify_macos_pin(pid: i32, images_dir: &Path, comm: &[u8]) -> io::Result<bool
     let text_path = std::ffi::CStr::from_bytes_until_nul(&path).map_err(io::Error::other)?;
     #[cfg(test)]
     eprintln!("pid {pid} proc_pidpath: {}", text_path.to_string_lossy());
-    // Both kernel queries may report a hard-link alias. Use their path only to
-    // locate the text mapping, then compare its identity with a configured pin.
-    let Some(identity) = executable_region_identity(pid, text_path.to_bytes())? else {
-        return Ok(false);
+    verify_reported_text(
+        pid,
+        Path::new(std::ffi::OsStr::from_bytes(text_path.to_bytes())),
+        images_dir,
+        comm,
+    )
+}
+
+/// Verifies the executable the kernel reported for `pid` against a configured pin.
+#[cfg(target_os = "macos")]
+fn verify_reported_text(
+    pid: i32,
+    text_path: &Path,
+    images_dir: &Path,
+    comm: &[u8],
+) -> io::Result<bool> {
+    // Each kernel query may name a hard-linked text vnode by a different alias, so
+    // bind the reported name to an executable mapping by inode, never by path text,
+    // then compare that identity with a configured pin.
+    let text = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(text_path)
+    {
+        Ok(text) => text,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
     };
+    let text = text.metadata()?;
+    let identity = (text.dev() as u32, text.ino());
+    if !text.is_file() || !maps_executable(pid, identity)? {
+        return Ok(false);
+    }
     let images = match fs::canonicalize(images_dir).and_then(fs::read_dir) {
         Ok(images) => images,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -268,7 +301,7 @@ struct ProcessRegionWithPath {
 }
 
 #[cfg(target_os = "macos")]
-fn executable_region_identity(pid: i32, path: &[u8]) -> io::Result<Option<(u32, u64)>> {
+fn maps_executable(pid: i32, identity: (u32, u64)) -> io::Result<bool> {
     const PROC_PIDREGIONPATHINFO: libc::c_int = 8;
     let mut address = 0;
     // Bound the scan if the process changes its mappings during verification.
@@ -289,7 +322,7 @@ fn executable_region_identity(pid: i32, path: &[u8]) -> io::Result<Option<(u32, 
         if read <= 0 {
             let error = io::Error::last_os_error();
             return if error.raw_os_error() == Some(libc::EINVAL) {
-                Ok(None)
+                Ok(false)
             } else {
                 Err(error)
             };
@@ -297,23 +330,25 @@ fn executable_region_identity(pid: i32, path: &[u8]) -> io::Result<Option<(u32, 
         if read != size {
             return Err(io::Error::other("short process region info"));
         }
+        let stat = region.vnode.vip_vi.vi_stat;
         if region.protection & libc::VM_PROT_EXECUTE as u32 != 0
-            && region
-                .vnode
-                .vip_path
-                .as_flattened()
-                .iter()
-                .take_while(|&&byte| byte != 0)
-                .map(|&byte| byte as u8)
-                .eq(path.iter().copied())
+            && (stat.vst_dev, stat.vst_ino) == identity
         {
-            let stat = region.vnode.vip_vi.vi_stat;
             #[cfg(test)]
             eprintln!(
                 "pid {pid} PROC_PIDREGIONPATHINFO path: {}",
-                String::from_utf8_lossy(path)
+                String::from_utf8_lossy(
+                    &region
+                        .vnode
+                        .vip_path
+                        .as_flattened()
+                        .iter()
+                        .take_while(|&&byte| byte != 0)
+                        .map(|&byte| byte as u8)
+                        .collect::<Vec<_>>()
+                )
             );
-            return Ok(Some((stat.vst_dev, stat.vst_ino)));
+            return Ok(true);
         }
         let Some(next) = region
             .address
@@ -324,7 +359,7 @@ fn executable_region_identity(pid: i32, path: &[u8]) -> io::Result<Option<(u32, 
         };
         address = next;
     }
-    Ok(None)
+    Ok(false)
 }
 
 fn digest_matches(mut file: fs::File, digest: &str) -> io::Result<bool> {
