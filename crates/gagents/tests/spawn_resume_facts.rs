@@ -200,6 +200,23 @@ fn tab(tab: Uuid, title: Option<&str>) -> ResumeSeatTab {
     }
 }
 
+// The seeded workspace in storage order.
+fn recorded_workspace() -> ResumeSeatWorkspace {
+    ResumeSeatWorkspace {
+        id: WORKSPACE.to_string(),
+        tabs: vec![
+            tab(TAB_B, None),
+            tab(TAB_C, Some("other")),
+            tab(TAB_A, Some("seat")),
+        ],
+        panes: vec![
+            pane(PANE_B1, TAB_B, Some("first")),
+            pane(PANE_B2, TAB_B, None),
+            pane(PANE_A, TAB_A, Some("kept")),
+        ],
+    }
+}
+
 fn single_run(metadata: Value) -> ResumeSeatFacts {
     ResumeSeatFacts {
         latest_run_id: Some(RUN.to_string()),
@@ -399,19 +416,45 @@ fn seat_walks_the_resume_chain_to_the_recorded_workspace_in_storage_order() -> R
                     run_row(RUN2, previous(RUN3)),
                     run_row(RUN3, placement(Some(RUN4))),
                 ],
-                workspace: Some(ResumeSeatWorkspace {
-                    id: WORKSPACE.to_string(),
-                    tabs: vec![
-                        tab(TAB_B, None),
-                        tab(TAB_C, Some("other")),
-                        tab(TAB_A, Some("seat")),
-                    ],
-                    panes: vec![
-                        pane(PANE_B1, TAB_B, Some("first")),
-                        pane(PANE_B2, TAB_B, None),
-                        pane(PANE_A, TAB_A, Some("kept")),
-                    ],
-                }),
+                workspace: Some(recorded_workspace()),
+                ..ResumeSeatFacts::default()
+            }
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn seat_decodes_metadata_stored_as_an_encoded_object() -> Result<()> {
+    with_db(async |pool| {
+        seed_workspace(&pool).await?;
+        insert_run(&pool, RUN, &json!(previous(RUN2).to_string())).await?;
+        insert_run(&pool, RUN2, &json!(placement(None).to_string())).await?;
+        assert_eq!(
+            seat(&pool, Some(RUN)).await??,
+            ResumeSeatFacts {
+                latest_run_id: Some(RUN.to_string()),
+                runs: vec![run_row(RUN, previous(RUN2)), run_row(RUN2, placement(None))],
+                workspace: Some(recorded_workspace()),
+                ..ResumeSeatFacts::default()
+            }
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn seat_drops_metadata_that_is_not_an_object() -> Result<()> {
+    with_db(async |pool| {
+        insert_run(&pool, RUN, &json!([previous(RUN2)])).await?;
+        assert_eq!(
+            seat(&pool, Some(RUN)).await??,
+            ResumeSeatFacts {
+                latest_run_id: Some(RUN.to_string()),
+                runs: vec![ResumeSeatRun {
+                    metadata: None,
+                    ..run_row(RUN, json!({}))
+                }],
                 ..ResumeSeatFacts::default()
             }
         );
