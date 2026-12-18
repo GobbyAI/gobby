@@ -93,7 +93,8 @@ impl StepStatus {
 }
 
 /// One execution row. `Debug` shows whether the inputs, outputs, resume token,
-/// continuation prompt, `definition_json` and `review_json` are present, never their values.
+/// continuation prompt, `definition_json`, `review_json` and `failure_error` are present, never
+/// their values.
 #[derive(Clone, PartialEq)]
 pub struct PipelineExecution {
     pub id: Uuid,
@@ -111,6 +112,9 @@ pub struct PipelineExecution {
     pub continuation_prompt: Option<String>,
     pub definition_json: Option<Value>,
     pub review_json: Option<Value>,
+    /// The failure text a native writer stored when it marked the run failed. Python rows
+    /// leave it NULL.
+    pub failure_error: Option<String>,
 }
 
 impl std::fmt::Debug for PipelineExecution {
@@ -157,6 +161,10 @@ impl std::fmt::Debug for PipelineExecution {
                 "review_json",
                 &format_args!("{}", present(&self.review_json)),
             )
+            .field(
+                "failure_error",
+                &format_args!("{}", present(&self.failure_error)),
+            )
             .finish()
     }
 }
@@ -186,6 +194,7 @@ impl PipelineExecution {
             continuation_prompt: column(row, "continuation_prompt")?,
             definition_json: column(row, "definition_json")?,
             review_json: column(row, "review_json")?,
+            failure_error: column(row, "failure_error")?,
         })
     }
 }
@@ -393,7 +402,9 @@ impl ExecutionStore {
         observed_status: ExecutionStatus,
         observed_updated_at: DateTime<Utc>,
         outputs_json: Option<&str>,
+        failure_error: Option<&str>,
     ) -> Result<Option<PipelineExecution>, DomainError> {
+        let _ = failure_error;
         let valid_transition = (observed_status == ExecutionStatus::Running
             && matches!(status, ExecutionStatus::Running | ExecutionStatus::Failed))
             || (observed_status == ExecutionStatus::Pending && status == ExecutionStatus::Failed);

@@ -546,6 +546,7 @@ fn update_stalled_pending_to_failed_completes_and_clears_dispatch_mutex() {
             ExecutionStatus::Pending,
             observed,
             Some("{\"error\": \"stalled\"}"),
+            None,
         ))
         .unwrap();
     assert!(
@@ -579,6 +580,7 @@ fn update_stalled_status_is_a_compare_and_swap_on_observed_state() {
             ExecutionStatus::Running,
             stale,
             None,
+            None,
         ))
         .unwrap();
     assert_eq!(raced, None);
@@ -588,6 +590,7 @@ fn update_stalled_status_is_a_compare_and_swap_on_observed_state() {
             ExecutionStatus::Failed,
             ExecutionStatus::Pending,
             observed,
+            None,
             None,
         ))
         .unwrap();
@@ -601,6 +604,7 @@ fn update_stalled_status_is_a_compare_and_swap_on_observed_state() {
             ExecutionStatus::Running,
             ExecutionStatus::Running,
             observed,
+            None,
             None,
         ))
         .unwrap();
@@ -632,6 +636,7 @@ fn update_stalled_status_rejects_invalid_transitions_before_writing() {
             status,
             observed_status,
             observed,
+            None,
             None,
         ));
         assert_eq!(
