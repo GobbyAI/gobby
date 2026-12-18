@@ -140,6 +140,7 @@ fn own_pool(dir: &Path, mode: &str, text: String) -> ExitCode {
             dir.display().to_string(),
         )]),
         runtime_hook: None,
+        runtime_launch: None,
         url: None,
         headers: BTreeMap::new(),
         connect_timeout_ms: 60_000,
