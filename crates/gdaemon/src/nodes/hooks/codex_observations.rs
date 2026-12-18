@@ -637,6 +637,39 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_pending_cell_names_why_it_blocks_the_proof() -> std::io::Result<()> {
+        let directory = private_directory()?;
+        let path = directory.path().join("session.jsonl");
+        let call = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "computed-1",
+                "input": "const c = \"pwd\"; text(await tools.exec_command({cmd:c,workdir:\"/repo\"}));"
+            }
+        });
+        std::fs::write(&path, format!("{call}\n"))?;
+        let roots = TranscriptRoots {
+            transcript_roots: &[directory.path().to_path_buf()],
+            archive_dir: directory.path(),
+        };
+        let row = session(&path);
+        let observations =
+            SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(&row), &roots);
+        assert_eq!(
+            observations.pending_shell_call(&Map::new(), "printf hello"),
+            Some(PendingShell::Refused {
+                reason: "unattributed pending call blocks every proof: a pending functions.exec \
+                         cell's exec_command is not statically readable (computed, repeated in a \
+                         loop or callback, or built by a template substitution)"
+                    .into(),
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
     fn missing_session_or_rollout_declines_observations() -> std::io::Result<()> {
         let directory = private_directory()?;
         let row = session(&directory.path().join("unavailable.jsonl"));
