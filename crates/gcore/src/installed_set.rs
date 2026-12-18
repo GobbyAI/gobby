@@ -24,6 +24,11 @@ pub const IDENTITY_STAMP_NAME: &str = ".gdaemon-schema-identity.json";
 pub const REBUILD_REMEDY: &str = "rebuild and install all three together";
 /// Each member probe's bound (`bin_set_coherence.py:45`).
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// [`probe_member`]'s bound in unit tests. Their fixtures are freshly written scripts, and macOS
+/// can stall a new executable's first exec for minutes while syspolicyd assesses it. The tests
+/// that prove the bound itself call [`probe_member_within`] with their own.
+#[cfg(test)]
+const TEST_PROBE_TIMEOUT: Duration = Duration::from_secs(180);
 /// The most of each of a probe's stdout and stderr that is kept (D124 (5)); the rest is drained.
 pub const OUTPUT_LIMIT: usize = 64 * 1024;
 
@@ -169,7 +174,11 @@ pub fn native_bin_dir_for(user_home: &Path) -> PathBuf {
 
 /// Probes one member's embedded schema identity under [`PROBE_TIMEOUT`].
 pub fn probe_member(binary: &Path, member: &str) -> Result<Identity, String> {
-    probe_member_within(binary, member, PROBE_TIMEOUT)
+    #[cfg(not(test))]
+    let timeout = PROBE_TIMEOUT;
+    #[cfg(test)]
+    let timeout = TEST_PROBE_TIMEOUT;
+    probe_member_within(binary, member, timeout)
 }
 
 /// Probes the installed members under `bin_dir` and compares them with the pin. A member that

@@ -108,6 +108,19 @@ impl MetadataGuard {
         }
     }
 
+    /// Reads the held marker's raw bytes with a byte limit, whether or not they parse.
+    #[cfg(unix)]
+    pub fn read_raw_bounded(&self, max_bytes: u64) -> Result<Option<Vec<u8>>, MetadataRefusal> {
+        platform::read_metadata_bounded(&self.dir, max_bytes)
+    }
+
+    /// Publishes `bytes` as a fresh owner-only file `name` beside the marker in the held
+    /// directory, replacing any existing entry. `name` is one component other than the marker.
+    #[cfg(unix)]
+    pub fn replace_private_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        platform::replace_private_file(&self.dir, name, bytes)
+    }
+
     /// Publish a marker if absent. Returns false when a marker already exists.
     pub fn publish(&self, metadata: &Metadata) -> io::Result<bool> {
         platform::store_metadata(&self.dir, metadata, ExistingMarker::Keep)

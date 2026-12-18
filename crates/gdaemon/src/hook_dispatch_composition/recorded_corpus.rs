@@ -65,7 +65,7 @@ use gobby_workflows::{
         compiled::HubRuleSource,
         driver::{
             AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeCounts, PassProject,
-            RuleDriver,
+            RuleDriver, SessionBinding,
         },
         lifecycle::{
             EnforcementDenial, EnforcementInput, NativeLifecycle, ProcessIdentity, ProxyContext,
@@ -2008,6 +2008,7 @@ impl DeferredMaterialization for GrokReplayActivation<'_> {
     fn activate<'a>(
         &'a self,
         event: &'a mut HookEvent,
+        binding: Option<&'a SessionBinding>,
         deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
         Box::pin(async move {
@@ -2058,6 +2059,7 @@ impl DeferredMaterialization for GrokReplayActivation<'_> {
                     event: &mut startup,
                     supports_model_context: false,
                     session_id: Some(row.id),
+                    session_binding: binding.cloned(),
                     project: PassProject::Project(row.project_id),
                     checkout_origin: EpochScope::Local,
                     tool_classes: &ToolClassPolicy::default(),

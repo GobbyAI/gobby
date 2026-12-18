@@ -67,6 +67,8 @@ pub fn node_host_options(home: &Path, machine_id: String) -> HostOptions {
         .into_iter()
         .flat_map(|(flag, value)| [flag.to_owned(), value.to_string()])
         .collect(),
+        // A node has no config epoch to read terminal_host.launchd_job from.
+        launchctl: None,
     }
 }
 

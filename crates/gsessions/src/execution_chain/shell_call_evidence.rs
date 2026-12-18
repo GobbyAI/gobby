@@ -69,7 +69,6 @@ pub(crate) fn functions_command(arguments: &Value) -> Option<String> {
     let mut calls = EXEC_CALL.find_iter(&code);
     let call = calls.next()?;
     if calls.next().is_some()
-        || source.contains("${")
         || CONCURRENT.is_match(&code)
         || repeated_spans(&code)?
             .iter()

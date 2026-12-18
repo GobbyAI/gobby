@@ -144,8 +144,16 @@ impl MemoryStore {
         Arc::clone(&self.pool)
     }
 
-    pub(crate) fn extension<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        self.context.extension()
+    /// The daemon's shared text-generation service, when serve registered one.
+    pub(crate) fn text_generation(&self) -> Option<Arc<gobby_ai::llm::TextGenerationService>> {
+        crate::serve_handles::text_generation(&self.context)
+    }
+
+    /// The embedding serving slot, when serve registered one.
+    pub(crate) fn serving_slot(
+        &self,
+    ) -> Option<Arc<gobby_core::embedding_generation::EmbeddingServingSlot>> {
+        crate::serve_handles::serving_slot(&self.context)
     }
 
     /// Whether the memory exists and, with an owner, belongs to it.

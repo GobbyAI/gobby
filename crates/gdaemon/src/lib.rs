@@ -22,6 +22,8 @@ pub mod checkout_create_effects;
 pub mod closure_evaluator;
 pub mod codex_thread_credential;
 pub mod codex_thread_hosts;
+#[cfg(unix)]
+pub mod comms_send_ops;
 pub mod completion_delivery;
 pub mod cron_runtime;
 pub mod family_start;
@@ -91,5 +93,6 @@ pub mod transcript_mirror_ops;
 pub mod tree_adoption;
 pub mod ui_serving;
 pub mod voice_audio;
+pub mod web_chat_health;
 pub mod websocket;
 mod workspace_effects;

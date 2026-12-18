@@ -711,7 +711,11 @@ def test_unattributed_pending_cell_blocks_every_literal_proof(tmp_path: Path, na
     ]
     lookup = _lookup(tmp_path, records, PYTEST)
     assert lookup.workdir is None
-    assert lookup.refusal == "unattributed pending call blocks every proof"
+    assert lookup.refusal == (
+        "unattributed pending call blocks every proof: a pending functions.exec cell's "
+        "exec_command is not statically readable (computed, repeated in a loop or callback, "
+        "or built by a template substitution)"
+    )
 
 
 def test_matched_batch_member_without_absolute_workdir_is_not_validated(tmp_path: Path) -> None:

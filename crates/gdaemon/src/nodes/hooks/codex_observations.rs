@@ -26,6 +26,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+/// Names why a cell blocks the proof without echoing its command text (Python
+/// `hooks_adapter._UNREADABLE_CELL`).
+const UNREADABLE_CELL: &str = "unattributed pending call blocks every proof: a pending \
+     functions.exec cell's exec_command is not statically readable (computed, repeated in a \
+     loop or callback, or built by a template substitution)";
+
 /// Read budgets from the active Gobby configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CodexObservationLimits {
@@ -355,13 +361,7 @@ fn pending_shell(lines: &[String], command: &str) -> Option<PendingShell> {
     }
     let chain: PendingSnapshot =
         serde_json::from_value(parser.snapshot_state()["execution_chain"].clone()).ok()?;
-    if !chain.pending_complete
-        || !chain.ambiguous_cells.is_empty()
-        || chain
-            .sessions
-            .values()
-            .any(|entry| entry.literal_command.is_none())
-    {
+    if !chain.pending_complete || !chain.ambiguous_cells.is_empty() {
         return None;
     }
 
@@ -373,6 +373,35 @@ fn pending_shell(lines: &[String], command: &str) -> Option<PendingShell> {
         if entry.session_id.is_none() {
             pending.insert(entry.outer_call_id.as_str(), entry);
         }
+    }
+    // An open session whose launch command is unreadable can still take typed input and run
+    // it, so it blocks every proof as a pending call does. One a cell launched names the cell.
+    let unreadable_sessions: Vec<_> = chain
+        .sessions
+        .values()
+        .filter(|entry| entry.literal_command.is_none())
+        .collect();
+    let unreadable_cell = pending
+        .values()
+        .chain(&unreadable_sessions)
+        .filter(|entry| entry.literal_command.is_none())
+        .any(|entry| {
+            inputs.get(&entry.outer_call_id).is_some_and(|input| {
+                FUNCTIONS_EXEC_NAMES.contains(&input.name.as_str())
+                    && !input
+                        .arguments
+                        .as_str()
+                        .and_then(literal_exec_calls)
+                        .is_some_and(|calls| calls.len() > 1)
+            })
+        });
+    if unreadable_cell {
+        return Some(PendingShell::Refused {
+            reason: UNREADABLE_CELL.into(),
+        });
+    }
+    if !unreadable_sessions.is_empty() {
+        return None;
     }
     let mut matching = None;
     for (id, entry) in pending {
@@ -631,6 +660,79 @@ mod tests {
             Some(PendingShell::Proven {
                 workdir: workdir.to_string_lossy().into_owned(),
                 outer_call_id: None,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_pending_cell_names_why_it_blocks_the_proof() -> std::io::Result<()> {
+        let directory = private_directory()?;
+        let path = directory.path().join("session.jsonl");
+        let call = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "computed-1",
+                "input": "const c = \"pwd\"; text(await tools.exec_command({cmd:c,workdir:\"/repo\"}));"
+            }
+        });
+        std::fs::write(&path, format!("{call}\n"))?;
+        let roots = TranscriptRoots {
+            transcript_roots: &[directory.path().to_path_buf()],
+            archive_dir: directory.path(),
+        };
+        let row = session(&path);
+        let observations =
+            SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(&row), &roots);
+        assert_eq!(
+            observations.pending_shell_call(&Map::new(), "printf hello"),
+            Some(PendingShell::Refused {
+                reason: "unattributed pending call blocks every proof: a pending functions.exec \
+                         cell's exec_command is not statically readable (computed, repeated in a \
+                         loop or callback, or built by a template substitution)"
+                    .into(),
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn running_session_from_unreadable_cell_names_why_it_blocks_the_proof() -> std::io::Result<()> {
+        let directory = private_directory()?;
+        let path = directory.path().join("session.jsonl");
+        let records = [
+            serde_json::json!({"type": "response_item", "payload": {
+                "type": "custom_tool_call", "name": "exec", "call_id": "launch",
+                "input": "const run = tools[\"exec_\" + \"command\"]; const r = await run({cmd:\"pytest\",workdir:\"/repo\",tty:true,yield_time_ms:1000}); text(r);"
+            }}),
+            serde_json::json!({"type": "response_item", "payload": {
+                "type": "custom_tool_call_output", "call_id": "launch",
+                "output": "Script running with cell ID cell-0\nWall time 31.2 seconds\nOutput:\n"
+            }}),
+            serde_json::json!({"type": "response_item", "payload": {
+                "type": "function_call", "name": "wait", "call_id": "wait-0",
+                "arguments": "{\"cell_id\": \"cell-0\", \"yield_time_ms\": 30000}"
+            }}),
+            serde_json::json!({"type": "response_item", "payload": {
+                "type": "function_call_output", "call_id": "wait-0",
+                "output": [{"type": "input_text", "text": "{\"session_id\": 801, \"output\": \"still running\"}"}]
+            }}),
+        ];
+        let text: String = records.iter().map(|record| format!("{record}\n")).collect();
+        std::fs::write(&path, text)?;
+        let roots = TranscriptRoots {
+            transcript_roots: &[directory.path().to_path_buf()],
+            archive_dir: directory.path(),
+        };
+        let row = session(&path);
+        let observations =
+            SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(&row), &roots);
+        assert_eq!(
+            observations.pending_shell_call(&Map::new(), "printf hello"),
+            Some(PendingShell::Refused {
+                reason: UNREADABLE_CELL.into(),
             })
         );
         Ok(())

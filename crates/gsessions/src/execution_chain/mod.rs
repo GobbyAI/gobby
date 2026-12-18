@@ -68,4 +68,6 @@ pub fn extract_wait_cell_id(data: &Map<String, Value>) -> Option<String> {
 }
 
 #[cfg(test)]
+mod cell_template_cases;
+#[cfg(test)]
 mod tests;
