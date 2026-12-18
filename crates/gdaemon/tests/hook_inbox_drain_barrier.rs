@@ -6,15 +6,22 @@
 //! reports the residue's identities. `stop` ends the drain's passes. Dispatches here are gated
 //! by the rows, so a row that must time out holds its dispatch until it has.
 //!
-//! Native difference pinned here: identity headers match in any ASCII case, as the drain's
-//! own session selector does; Python reads two exact spellings.
+//! Native differences pinned here: identity headers match in any ASCII case, as the drain's
+//! own session selector does; Python reads two exact spellings. Renewals never pass a hard
+//! limit from the barrier's start, which Python lacks (record.md T-17). A hook file the drain
+//! cannot read is retained and counted as residue; Python quarantines it, but the drain
+//! cannot without an open handle (T-4).
+//!
+//! Python parity pinned here (T-4): a ledger read before dispatch, a settled hook's processed
+//! mark and a receipt's acknowledgment that fail end the pass and fail the barrier, as
+//! Python's uncaught raise does.
 
 use super::*;
 use gobby_core::{
     family::{FamilyContext, lifecycle::SpawnKind},
     recovery_step::{NativeRecoveryStep, StepInput, StepOutput},
 };
-use gobby_daemon::hook_inbox_drain::{BARRIER_BUDGET, BARRIER_POLL};
+use gobby_daemon::hook_inbox_drain::{BARRIER_BUDGET, BARRIER_HARD_LIMIT, BARRIER_POLL};
 use std::{sync::mpsc, time::Instant};
 use tokio::sync::Semaphore;
 
@@ -40,6 +47,8 @@ enum Step {
     ReplaceRejected(Vec<u8>),
     /// Takes the processing claim and is refused.
     ClaimRejected,
+    /// Turns the ledger's directory into a plain file, so marking the hook fails, then settles.
+    BreakLedger,
 }
 
 struct Gate {
@@ -104,6 +113,12 @@ impl ReplayDispatch for Gate {
                     ledger.claim(envelope_id).await.unwrap();
                     DispatchOutcome::AuthRejected
                 }
+                Some(Step::BreakLedger) => {
+                    let processed = self.inbox.join("processed");
+                    let _ = fs::remove_dir_all(&processed);
+                    fs::write(&processed, b"").unwrap();
+                    DispatchOutcome::Settled
+                }
             }
         })
     }
@@ -131,7 +146,12 @@ fn barrier(
     budget: Duration,
 ) -> DrainFields {
     runtime
-        .block_on(guarded(drain.barrier(HORIZON_MS, budget, BARRIER_POLL)))
+        .block_on(guarded(drain.barrier(
+            HORIZON_MS,
+            budget,
+            BARRIER_HARD_LIMIT,
+            BARRIER_POLL,
+        )))
         .expect("the barrier returns its fields")
 }
 
@@ -423,7 +443,13 @@ fn another_passes_settlements_renew_the_budget_but_are_not_replayed() {
     let second = runtime.spawn({
         let drain = drain.clone();
         async move {
-            guarded(drain.barrier(HORIZON_MS, Duration::from_secs(3), BARRIER_POLL)).await
+            guarded(drain.barrier(
+                HORIZON_MS,
+                Duration::from_secs(3),
+                BARRIER_HARD_LIMIT,
+                BARRIER_POLL,
+            ))
+            .await
         }
     });
     let second = runtime
@@ -451,7 +477,13 @@ fn stop_ends_the_leftover_pass_and_admits_no_more() {
     let waiting = runtime.spawn({
         let drain = drain.clone();
         async move {
-            guarded(drain.barrier(HORIZON_MS, Duration::from_secs(5), BARRIER_POLL)).await
+            guarded(drain.barrier(
+                HORIZON_MS,
+                Duration::from_secs(5),
+                BARRIER_HARD_LIMIT,
+                BARRIER_POLL,
+            ))
+            .await
         }
     });
     // test-quality: allow SLEEP_IN_TEST -- gives the waiting barrier time to reach the pass lock before stop; either order must refuse, so the wait only biases toward the waiting case
@@ -471,6 +503,7 @@ fn stop_ends_the_leftover_pass_and_admits_no_more() {
             .block_on(guarded(drain.barrier(
                 HORIZON_MS,
                 Duration::from_secs(1),
+                BARRIER_HARD_LIMIT,
                 BARRIER_POLL
             )))
             .is_err(),
@@ -525,6 +558,7 @@ fn recovery_step_runs_the_barrier() {
     let Some(hub) = hub() else { return };
     let runtime = runtime();
     assert_eq!(BARRIER_BUDGET, Duration::from_secs(5));
+    assert_eq!(BARRIER_HARD_LIMIT, Duration::from_secs(60));
     assert_eq!(BARRIER_POLL, Duration::from_millis(50));
     let inbox = Inbox::new();
     inbox.put(&residue_id("held"), &hook(LOCAL));
@@ -610,4 +644,145 @@ fn quarantined_refusal_releases_its_processing_claim() {
     assert_eq!(inbox.quarantined(), vec!["replay_auth_rejected"]);
     assert_eq!(marker(&runtime, &inbox, &id), None, "the claim is released");
     assert!(!processed(&runtime, &inbox, &id));
+}
+
+/// T-17 (record.md:2799): a backlog that settles a hook inside every budget still ends at the
+/// hard limit, timed out with residue left, while its pass runs on. Python has no bound.
+#[test]
+fn renewals_stop_at_the_hard_limit() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let ids: Vec<String> = (0..16)
+        .map(|n| residue_id(&format!("steady-{n:02}")))
+        .collect();
+    for id in &ids {
+        inbox.put(id, &hook(LOCAL));
+    }
+    // Each hook settles about every half second, well inside the budget, so only the hard
+    // limit can end the barrier before the eight-second backlog is done.
+    let gate = Gate::new(
+        &inbox,
+        ids.iter()
+            .map(|id| (id.clone(), Step::Slow(Duration::from_millis(500)))),
+    );
+    let hard = Duration::from_secs(4);
+    let started = Instant::now();
+    let fields_after = runtime
+        .block_on(guarded(drain(&hub, &inbox, &gate).barrier(
+            HORIZON_MS,
+            EXPIRY,
+            hard,
+            BARRIER_POLL,
+        )))
+        .expect("the barrier returns its fields");
+    let elapsed = started.elapsed();
+    assert!(
+        fields_after.timed_out,
+        "the hard limit ends a barrier that keeps renewing: {fields_after:?}"
+    );
+    assert!(elapsed >= hard, "the barrier ran to its hard limit");
+    assert!(fields_after.residue_hook_count > 0, "the backlog is not done");
+    assert!(fields_after.replayed < 16);
+}
+
+/// T-4 (record.md:2786): a drain error ends the pass, so the barrier fails and the recovery
+/// order skips the classification, fail-closed. Python parity: the hook's ledger read
+/// (`src/gobby/hooks/inbox.py:587-589`) has no try, and `read_envelope_marker`
+/// (`src/gobby/hooks/envelope_dedupe.py:299-302`) catches only a missing marker, so the raise
+/// ends the pass (`inbox.py:539-549`, `:865`). Here the ledger cannot be read before dispatch.
+#[test]
+fn an_unreadable_ledger_fails_the_pass_and_the_barrier() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let path = inbox.put(&residue_id("unread-ledger"), &hook(LOCAL));
+    // The ledger's directory is a plain file, so reading the hook's marker fails.
+    fs::write(inbox.path().join("processed"), b"").unwrap();
+    let gate = Gate::new(&inbox, []);
+    let drain = drain(&hub, &inbox, &gate);
+    let pass = runtime.block_on(guarded(drain.drain_once(HORIZON_MS)));
+    let barrier = runtime.block_on(guarded(drain.barrier(
+        HORIZON_MS,
+        EXPIRY,
+        BARRIER_HARD_LIMIT,
+        BARRIER_POLL,
+    )));
+    pass.expect_err("an unreadable ledger fails the pass");
+    barrier.expect_err("an unreadable ledger fails the barrier");
+    assert!(gate.calls().is_empty());
+    assert!(path.exists(), "the file is kept for a later pass");
+}
+
+/// T-4 native difference: a hook file the drain cannot read is retained, the pass goes on, and
+/// the barrier times out with it counted as residue. Python's `load_envelope`
+/// (`src/gobby/hooks/inbox_envelopes.py:144-156`) quarantines it; the drain cannot, because
+/// it moves a file only through an open handle.
+#[test]
+fn an_unreadable_hook_is_retained_as_residue() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let path = inbox.put(&residue_id("unreadable"), &hook(LOCAL));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let refused = fs::File::open(&path).is_err();
+    let gate = Gate::new(&inbox, []);
+    let drain = drain(&hub, &inbox, &gate);
+    let pass = runtime.block_on(guarded(drain.drain_once(HORIZON_MS)));
+    let fields_after = barrier(&runtime, &drain, Duration::from_millis(300));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(refused, "mode 000 refuses this test's reads");
+    pass.expect("an unreadable hook leaves the pass going");
+    assert!(fields_after.timed_out, "{fields_after:?}");
+    assert_eq!(fields_after.residue_hook_count, 1, "{fields_after:?}");
+    assert!(gate.calls().is_empty());
+    assert!(path.exists(), "the file is kept for a later pass");
+}
+
+/// T-4: a receipt whose acknowledgment cannot be marked fails the pass. Retained, it would be
+/// counted as a receipt, never residue, so the barrier would answer clean.
+#[test]
+fn a_receipt_whose_ack_cannot_be_marked_fails_the_pass_and_the_barrier() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let path = inbox.put(&live_id("ack"), &receipt("n-1-original"));
+    let before = inode(&path);
+    // The ledger's directory is a plain file, so every ledger write fails.
+    fs::write(inbox.path().join("processed"), b"").unwrap();
+    let drain = HubInboxDrain::new(
+        hub.pool.clone(),
+        inbox.home(),
+        inbox.path(),
+        Gate::new(&inbox, []),
+        Acks::answering(ReceiptAckOutcome::Committed {
+            carrying_envelope_ids: Vec::new(),
+        }),
+    );
+    let pass = runtime.block_on(guarded(drain.drain_once(HORIZON_MS)));
+    let barrier = runtime.block_on(guarded(drain.barrier(
+        HORIZON_MS,
+        EXPIRY,
+        BARRIER_HARD_LIMIT,
+        BARRIER_POLL,
+    )));
+    pass.expect_err("an unmarked acknowledgment fails the pass");
+    barrier.expect_err("an unmarked acknowledgment fails the barrier");
+    assert_eq!(inode(&path), before, "the claim is restored in place");
+}
+
+/// T-4: a settled hook that cannot be marked processed fails the pass; the file stays.
+#[test]
+fn a_settled_hook_that_cannot_be_marked_fails_the_pass() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("unmarked");
+    let path = inbox.put(&id, &hook(LOCAL));
+    let gate = Gate::new(&inbox, [(id.clone(), Step::BreakLedger)]);
+    let pass = runtime.block_on(guarded(drain(&hub, &inbox, &gate).drain_once(HORIZON_MS)));
+    pass.expect_err("an unmarked settlement fails the pass");
+    assert_eq!(gate.calls(), vec![id]);
+    assert!(path.exists(), "the file is kept for a later pass");
 }

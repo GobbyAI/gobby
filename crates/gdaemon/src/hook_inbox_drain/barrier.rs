@@ -41,7 +41,7 @@ pub(super) struct Budget {
 }
 
 impl Budget {
-    fn new(length: Duration, now: Instant) -> Self {
+    fn new(length: Duration, _hard: Duration, now: Instant) -> Self {
         Self {
             length,
             deadline: Mutex::new(Some(now + length)),
@@ -95,8 +95,8 @@ impl Core {
         }
     }
 
-    fn register(&self, length: Duration) -> Registered<'_> {
-        let budget = Arc::new(Budget::new(length, Instant::now()));
+    fn register(&self, length: Duration, hard: Duration) -> Registered<'_> {
+        let budget = Arc::new(Budget::new(length, hard, Instant::now()));
         locked(&self.budgets).push(budget.clone());
         Registered { core: self, budget }
     }
@@ -149,10 +149,11 @@ impl HubInboxDrain {
         &self,
         restart_horizon_ms: i64,
         budget: Duration,
+        hard: Duration,
         poll: Duration,
     ) -> Result<DrainFields, HookError> {
         let core = &self.core;
-        let registered = core.register(budget);
+        let registered = core.register(budget, hard);
         let budget = &*registered.budget;
         let own = Arc::new(AtomicU64::new(0));
         // Everything up to the timeout snapshot runs inside the budget, as in Python: a lock,
@@ -267,14 +268,18 @@ mod tests {
     /// passed: the deadline decides, so the output is dropped and the budget stays out.
     #[tokio::test]
     async fn work_ready_only_after_the_deadline_is_a_timeout() {
-        let budget = Budget::new(Duration::ZERO, Instant::now());
+        let budget = Budget::new(Duration::ZERO, Duration::ZERO, Instant::now());
         assert_eq!(within(&budget, std::future::ready(7)).await, None);
         assert_eq!(budget.deadline(), None);
     }
 
     #[tokio::test]
     async fn work_ready_inside_the_budget_is_kept() {
-        let budget = Budget::new(Duration::from_secs(3_600), Instant::now());
+        let budget = Budget::new(
+            Duration::from_secs(3_600),
+            Duration::from_secs(3_600),
+            Instant::now(),
+        );
         assert_eq!(within(&budget, std::future::ready(7)).await, Some(7));
     }
 
@@ -283,7 +288,7 @@ mod tests {
     #[test]
     fn a_spent_budget_is_never_renewed() {
         let start = Instant::now();
-        let budget = Budget::new(Duration::from_secs(10), start);
+        let budget = Budget::new(Duration::from_secs(10), Duration::from_secs(3_600), start);
         budget.renew(start + Duration::from_secs(4));
         assert_eq!(budget.deadline(), Some(start + Duration::from_secs(14)));
         budget.renew(start + Duration::from_secs(14));
@@ -293,5 +298,30 @@ mod tests {
         budget.renew(start + Duration::from_secs(5));
         assert_eq!(budget.deadline(), None);
         assert!(budget.expire_if_due(start));
+    }
+
+    /// The hard limit bounds the budget from the barrier's start: renewals slide the deadline
+    /// only up to it, and it is spent there however recently a hook settled.
+    #[test]
+    fn renewals_never_pass_the_hard_limit() {
+        let start = Instant::now();
+        let budget = Budget::new(Duration::from_secs(10), Duration::from_secs(25), start);
+        budget.renew(start + Duration::from_secs(8));
+        assert_eq!(budget.deadline(), Some(start + Duration::from_secs(18)));
+        budget.renew(start + Duration::from_secs(17));
+        assert_eq!(budget.deadline(), Some(start + Duration::from_secs(25)));
+        budget.renew(start + Duration::from_secs(24));
+        assert_eq!(budget.deadline(), Some(start + Duration::from_secs(25)));
+        assert!(!budget.expire_if_due(start + Duration::from_secs(24)));
+        assert!(budget.expire_if_due(start + Duration::from_secs(25)));
+        assert_eq!(budget.deadline(), None);
+    }
+
+    /// A hard limit shorter than one budget bounds the very first deadline.
+    #[test]
+    fn a_hard_limit_inside_the_budget_bounds_the_first_deadline() {
+        let start = Instant::now();
+        let budget = Budget::new(Duration::from_secs(10), Duration::from_secs(4), start);
+        assert_eq!(budget.deadline(), Some(start + Duration::from_secs(4)));
     }
 }

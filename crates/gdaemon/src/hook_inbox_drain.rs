@@ -46,6 +46,9 @@ use uuid::Uuid;
 
 /// Python `drain_restart_hook_inbox(timeout_seconds=5.0)`: the startup barrier's budget.
 pub const BARRIER_BUDGET: Duration = Duration::from_secs(5);
+/// The barrier's absolute bound from its start, which no renewal passes. Python has none; a
+/// hard timeout only fences the residue, and the periodic pass reruns the barrier.
+pub const BARRIER_HARD_LIMIT: Duration = Duration::from_secs(60);
 /// Python's barrier poll between passes.
 pub const BARRIER_POLL: Duration = Duration::from_millis(50);
 
@@ -653,9 +656,14 @@ impl NativeRecoveryStep for HubInboxDrain {
         input: StepInput<'a>,
     ) -> BoxFut<'a, Result<StepOutput, HookError>> {
         Box::pin(async move {
-            self.barrier(input.restart_horizon_ms, BARRIER_BUDGET, BARRIER_POLL)
-                .await
-                .map(StepOutput::Drain)
+            self.barrier(
+                input.restart_horizon_ms,
+                BARRIER_BUDGET,
+                BARRIER_HARD_LIMIT,
+                BARRIER_POLL,
+            )
+            .await
+            .map(StepOutput::Drain)
         })
     }
 }
