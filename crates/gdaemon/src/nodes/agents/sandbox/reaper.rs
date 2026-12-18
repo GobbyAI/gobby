@@ -22,12 +22,17 @@ use crate::hook_session_end::{
     ReapedSessionEndSandbox, SessionEndSandboxReaping, SessionEndSandboxRequest,
 };
 
+/// Marks a run root pruned to its exec-holding subtrees; its age starts the exec grace.
+pub const EXEC_GRACE_MARKER: &str = ".gobby-exec-grace";
+
 /// `SandboxReapResult`: what one reap removed, skipped and retained.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SandboxReap {
     pub removed_roots: usize,
     pub removed_bytes: u64,
     pub skipped_roots: usize,
+    /// Roots pruned to their exec-holding subtrees and kept for the exec grace.
+    pub retained_roots: usize,
     pub first_skipped_path: Option<PathBuf>,
     pub retained_violation_log: Option<PathBuf>,
     pub retained_settings: Option<PathBuf>,

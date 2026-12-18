@@ -636,3 +636,45 @@ fn a_session_id_with_no_safe_characters_is_refused() -> Result<()> {
     assert!(error.to_string().contains("safe characters"), "{error}");
     Ok(())
 }
+
+/// A run root kept for the exec grace is never admitted again: a new or resumed run under the
+/// same id is refused, whichever root (the policy directory or a managed execution) it lands in.
+#[test]
+fn a_root_kept_for_the_exec_grace_is_never_readmitted() -> Result<()> {
+    use crate::nodes::agents::sandbox::reaper::EXEC_GRACE_MARKER;
+
+    let dir = tempfile::tempdir()?;
+    let gobby_home = dir.path().join("gobby");
+    let build_root = dir.path().join("GobbyBuild");
+    let workspace = dir.path().join("checkout");
+    for path in [&gobby_home, &build_root, &workspace] {
+        fs::create_dir_all(path)?;
+    }
+    let build_root = build_root.canonicalize()?;
+    let inputs = inputs_with_build_root(&gobby_home, &build_root, &workspace);
+    let policy_root = gobby_home.join("run").join("sandbox").join("run-one");
+    fs::create_dir_all(&policy_root)?;
+    fs::write(policy_root.join(EXEC_GRACE_MARKER), b"")?;
+
+    let error = run_layout(&inputs, &BTreeMap::new())
+        .err()
+        .context("a root kept for the exec grace must be refused")?;
+    assert!(error.to_string().contains("exec grace"), "{error}");
+
+    let managed = resolve_nonstrict(&gobby_home.join("runtime").join("managed-executions"));
+    let execution = managed.join("execution-one");
+    fs::create_dir_all(&execution)?;
+    fs::write(execution.join(EXEC_GRACE_MARKER), b"")?;
+    let env = BTreeMap::from([(
+        "GOBBY_MANAGED_EXECUTION_BOOTSTRAP".to_string(),
+        text(&execution.join("bootstrap.json")),
+    )]);
+    let error = run_layout(&inputs, &env)
+        .err()
+        .context("a managed root kept for the exec grace must be refused")?;
+    assert!(error.to_string().contains("exec grace"), "{error}");
+
+    fs::remove_file(policy_root.join(EXEC_GRACE_MARKER))?;
+    run_layout(&inputs, &BTreeMap::new())?;
+    Ok(())
+}

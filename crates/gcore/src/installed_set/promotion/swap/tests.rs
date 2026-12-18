@@ -789,3 +789,97 @@ fn assert_companion_refusal(install: &Install, name: &str, report: &SwapReport, 
         assert!(entries.all(|entry| !entry.unwrap().file_type().unwrap().is_dir()));
     }
 }
+
+/// No private install link stays beside the installed set.
+fn install_links(bin_dir: &Path) -> Vec<String> {
+    fs::read_dir(bin_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("-install-"))
+        .collect()
+}
+
+/// Install links the staged copy into place and renames the link: the staged path stays a
+/// second name of the installed inode, so a deferred exec scan of a probed stage still finds it.
+#[test]
+#[cfg(unix)]
+fn install_keeps_the_staged_path_as_a_link_to_the_installed_inode() {
+    use std::os::unix::fs::MetadataExt;
+
+    let install = Install::new();
+    let stage = install.stage("ghook");
+    let staged_path = stage.path().to_path_buf();
+    let receipt = receipt();
+    let outgoing = fs::File::open(install.binary("ghook")).unwrap();
+    let report = swap_staged(install.request(&[member(&stage, &receipt)]), |_, _| Ok(()));
+
+    assert!(report.failure.is_none(), "{report:?}");
+    let staged = fs::symlink_metadata(&staged_path).unwrap();
+    let installed = fs::symlink_metadata(install.binary("ghook")).unwrap();
+    assert_eq!(
+        (staged.dev(), staged.ino()),
+        (installed.dev(), installed.ino())
+    );
+    assert_eq!(installed.nlink(), 2);
+    assert_ne!(outgoing.metadata().unwrap().ino(), installed.ino());
+    assert_eq!(fs::read(install.binary("ghook")).unwrap(), b"signed");
+    assert!(install_links(&install.bin).is_empty());
+}
+
+/// A failed rename removes the private install link and leaves the stage and the outgoing
+/// binary as they were.
+#[test]
+#[cfg(unix)]
+fn failed_install_rename_removes_its_link_and_keeps_the_stage() {
+    let install = Install::new();
+    let stage = install.stage("ghook");
+    let receipt = receipt();
+    let report = swap_with(
+        install.request(&[member(&stage, &receipt)]),
+        |_, _| panic!("failed rename must not settle"),
+        |from, _| {
+            assert_ne!(from, stage.path(), "the stage itself must never be renamed");
+            assert_eq!(fs::read(from)?, b"signed");
+            Err(io::Error::other("injected rename failure"))
+        },
+        |_, _, _| panic!("failed rename must not write a fresh receipt"),
+    );
+
+    assert!(
+        matches!(
+            report.failure,
+            Some(SwapFailure::Swap {
+                member: "ghook",
+                ..
+            })
+        ),
+        "{report:?}"
+    );
+    assert!(install_links(&install.bin).is_empty());
+    assert_eq!(fs::read(stage.path()).unwrap(), b"signed");
+    assert_eq!(fs::read(install.binary("ghook")).unwrap(), b"outgoing");
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_install_keeps_its_probed_stage_path_alive() {
+    use std::os::unix::fs::MetadataExt;
+
+    let install = Install::new();
+    let (staged, _) = stage_companion(&install, "gterm");
+    let staged_path = staged.path().to_path_buf();
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        Some("1.2.2".into())
+    });
+
+    assert!(report.failure.is_none(), "{report:?}");
+    let kept = fs::symlink_metadata(&staged_path).unwrap();
+    let installed = fs::symlink_metadata(install.binary("gterm")).unwrap();
+    assert_eq!((kept.dev(), kept.ino()), (installed.dev(), installed.ino()));
+    assert!(install_links(&install.bin).is_empty());
+    drop(staged);
+    assert!(
+        staged_path.exists(),
+        "a probed companion stage is kept for the sweep"
+    );
+}

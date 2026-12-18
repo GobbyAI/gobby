@@ -5,8 +5,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-#[cfg(target_os = "macos")]
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -105,6 +104,23 @@ impl fmt::Debug for StagedCandidate {
             .field("path", &self.path)
             .finish_non_exhaustive()
     }
+}
+
+/// A kept exec stage is swept once older than this. It must outlast the deferred Gatekeeper
+/// exec scan of the staged path; the reason and the observed lag are in order 4910's record.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "RED 4909 stub; GREEN 4910 sweeps before staging")
+)]
+pub(super) const STAGE_SWEEP_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// RED stub for order 4909: GREEN removes kept exec stages older than `STAGE_SWEEP_AGE`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "RED 4909 stub; GREEN 4910 sweeps before staging")
+)]
+pub(super) fn sweep_stale_stages(_bin_dir: &Path, _now: SystemTime) -> io::Result<usize> {
+    Ok(0)
 }
 
 pub(super) struct StagingDirectory(PathBuf);
