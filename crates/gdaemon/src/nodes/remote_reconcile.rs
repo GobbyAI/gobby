@@ -340,11 +340,56 @@ pub enum DeadTerminalReason {
 impl DeadTerminalReason {
     /// The dead reason handed to `select_dead_cleanup`; `None` for a clean exit.
     pub fn dead_reason(&self) -> Option<String> {
-        None
+        match self {
+            Self::Died => Some("terminal session died unexpectedly".to_owned()),
+            Self::EndedWithoutCompleting(disposition) => Some(format!(
+                "agent exited after its last turn ended without completing ({})",
+                disposition_token(*disposition)
+            )),
+            Self::CompletionUnsettled => Some(
+                "agent exited after its last turn completed, but its completion did not settle"
+                    .to_owned(),
+            ),
+            Self::AwaitTerminationOwner | Self::CompleteRun { .. } => None,
+        }
     }
 }
 
 /// Python's `_dead_terminal_reason` (`agent_health.py:250`) as a pure decision.
-pub fn select_dead_terminal_reason(_run: &DeadTerminalRun) -> DeadTerminalReason {
-    DeadTerminalReason::AwaitTerminationOwner
+pub fn select_dead_terminal_reason(run: &DeadTerminalRun) -> DeadTerminalReason {
+    if run.interactive || !run.exits_without_session_end {
+        return DeadTerminalReason::Died;
+    }
+    let Some(child) = run.bound_child else {
+        return DeadTerminalReason::Died;
+    };
+    let Some(disposition) = child.disposition else {
+        return DeadTerminalReason::Died;
+    };
+    if child.generation == 0 || !child.turn_terminal {
+        return DeadTerminalReason::Died;
+    }
+    if disposition != TurnDisposition::Completed {
+        return DeadTerminalReason::EndedWithoutCompleting(disposition);
+    }
+    if run.completion_unsettled {
+        return if run.pending_terminal_action {
+            DeadTerminalReason::AwaitTerminationOwner
+        } else {
+            DeadTerminalReason::CompletionUnsettled
+        };
+    }
+    DeadTerminalReason::CompleteRun {
+        attested_turns: (!run.on_this_machine).then_some(child.generation),
+    }
+}
+
+/// The wire token Python stores for a disposition.
+fn disposition_token(disposition: TurnDisposition) -> &'static str {
+    match disposition {
+        TurnDisposition::Completed => "completed",
+        TurnDisposition::EndedNonUser => "ended_non_user",
+        TurnDisposition::UserInterrupted => "user_interrupted",
+        TurnDisposition::Unknown => "unknown",
+    }
 }
