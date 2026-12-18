@@ -75,9 +75,10 @@ struct Script {
     recorded_rule: Option<corpus::RecordedRule>,
     has_handler: bool,
     bind_session: bool,
-    /// What the two admission steps hand back, in order.
+    /// What the two admission steps and a start's reconcile hand back, in order.
     prepared_binding: Option<SessionBinding>,
     activated_binding: Option<SessionBinding>,
+    reconciled_binding: Option<SessionBinding>,
     /// The binding the activation and the rule pass received, in order.
     bindings: Mutex<Vec<(Action, Option<SessionBinding>)>>,
     prepare_error: Option<DispatchError>,
@@ -118,6 +119,7 @@ impl Script {
             bind_session: true,
             prepared_binding: None,
             activated_binding: None,
+            reconciled_binding: None,
             bindings: Mutex::new(vec![]),
             prepare_error: None,
             project_error: None,
@@ -2258,9 +2260,21 @@ fn dispatch_carries_the_prepared_session_binding() {
     }
 }
 
-// The handler settles the row of a start, so no admission step can vouch for it here.
+// The handler settles the row of a start, so the rule pass gets the row the reconcile after
+// the handler verified, never one an admission step verified before it.
 #[test]
-fn born_passing_generic_session_start_passes_no_binding() {
+fn generic_session_start_passes_the_reconciled_binding() {
+    start_rule_binding(Some(fixture_binding("reconciled")));
+}
+
+// A start whose settled row fails the reconcile's check gets no binding, so a claim merge
+// in its pass is refused.
+#[test]
+fn generic_session_start_without_a_reconciled_row_passes_no_binding() {
+    start_rule_binding(None);
+}
+
+fn start_rule_binding(reconciled: Option<SessionBinding>) {
     use Action::*;
     let mut script = Script::new([
         Health,
@@ -2284,7 +2298,8 @@ fn born_passing_generic_session_start_passes_no_binding() {
     ]);
     script.prepared_binding = Some(fixture_binding("prepared"));
     script.activated_binding = Some(fixture_binding("activated"));
+    script.reconciled_binding = reconciled.clone();
     dispatch(&script, &mut event(HookEventType::SessionStart)).unwrap();
     script.finished();
-    assert_eq!(script.bindings.into_inner().unwrap(), [(Rule, None)]);
+    assert_eq!(script.bindings.into_inner().unwrap(), [(Rule, reconciled)]);
 }
