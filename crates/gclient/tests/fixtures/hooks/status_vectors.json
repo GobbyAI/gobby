@@ -1,5 +1,5 @@
 {
- "generator": "gen_status_vectors.py",
+ "generator": "Recorded by a lead-workspace script (gen_status_vectors.py, not in the repo) that runs Python's real click commands `gobby hooks status`, `enable` and `disable` (src/gobby/cli/extensions.py) in-process under a temp cwd. The CLI runtime is a fake, so no database is opened. get_rtk_status is replaced by a synthetic status that either returns the case's `rtk` object or raises with the failed-read text gclient produces (`HTTP <rtk_error_status>`). GOBBY_HOOKS_DIR points into the temp tree. Per coordinator ruling 1de8959d, get_verification_config and get_hooks_config are bound to the cwd. Temp paths read <ROOT>. Python's stderr log lines are recorded but not compared.",
  "cases": [
   {
    "name": "status_no_project",

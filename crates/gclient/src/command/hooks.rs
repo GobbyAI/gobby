@@ -133,7 +133,7 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
 }
 
 fn list(arguments: &[&str]) -> OperatorOutput {
-    let parsed = match parse(arguments, false) {
+    let parsed = match parse(arguments, false, true) {
         Ok(parsed) => parsed,
         Err(error) => return parse_failure(LIST_HELP, error),
     };
@@ -161,7 +161,7 @@ fn list(arguments: &[&str]) -> OperatorOutput {
 }
 
 async fn test(arguments: &[&str], client: &OperatorClient) -> OperatorOutput {
-    let parsed = match parse(arguments, true) {
+    let parsed = match parse(arguments, true, true) {
         Ok(parsed) => parsed,
         Err(error) => return parse_failure(TEST_HELP, error),
     };
@@ -220,7 +220,8 @@ async fn test(arguments: &[&str], client: &OperatorClient) -> OperatorOutput {
         }
     };
     if reply.status != StatusCode::OK {
-        let message = if reply.text.is_empty() {
+        // Every 5xx shows its status alone (standing security rule): no server body prints.
+        let message = if reply.text.is_empty() || reply.status.is_server_error() {
             format!("HTTP {}", reply.status.as_u16())
         } else {
             escape_terminal_text(&reply.text).into_owned()
@@ -343,7 +344,11 @@ enum ParseError {
     Bare(String),
 }
 
-fn parse<'a>(arguments: &[&'a str], takes_source: bool) -> Result<Parsed<'a>, ParseError> {
+fn parse<'a>(
+    arguments: &[&'a str],
+    takes_source: bool,
+    takes_json: bool,
+) -> Result<Parsed<'a>, ParseError> {
     let mut parsed = Parsed::default();
     let mut words = arguments.iter().copied();
     let mut positional_only = false;
@@ -365,12 +370,12 @@ fn parse<'a>(arguments: &[&'a str], takes_source: bool) -> Result<Parsed<'a>, Pa
                         .ok_or_else(|| requires_argument(&option))?;
                     parsed.source = Some(value);
                 }
-                "json" | "help" if value.is_some() => {
+                "json" | "help" if value.is_some() && (takes_json || name == "help") => {
                     return Err(ParseError::Bare(format!(
                         "Option '{option}' does not take a value."
                     )))
                 }
-                "json" => parsed.json = true,
+                "json" if takes_json => parsed.json = true,
                 "help" => parsed.help = true,
                 _ => return Err(ParseError::Usage(no_such_option(&option))),
             }

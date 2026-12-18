@@ -140,27 +140,40 @@ pub(super) async fn closed_url() -> String {
     url
 }
 
+/// Exit, stdout and stderr, in the order a recorded golden lists them.
+pub(super) fn outcome(output: &OperatorOutput) -> (i32, &str, &str) {
+    (output.exit, &output.stdout, &output.stderr)
+}
+
+pub(super) fn recorded(golden: &CliGolden) -> (i32, &str, &str) {
+    (
+        golden.response.exit,
+        &golden.response.stdout,
+        &golden.response.stderr,
+    )
+}
+
+fn expected(case: &Value) -> (i32, &str, &str) {
+    let exit = i32::try_from(case["exit"].as_i64().expect("exit")).expect("exit fits i32");
+    (
+        exit,
+        case["stdout"].as_str().expect("stdout"),
+        case["stderr"].as_str().expect("stderr"),
+    )
+}
+
 #[track_caller]
 fn assert_matches(case: &Value, output: &OperatorOutput) {
-    let label = format!("argv {:?} reply {}", case["argv"], case["reply"]);
     assert_eq!(
-        output.stdout,
-        case["stdout"].as_str().expect("stdout"),
-        "stdout: {label}"
-    );
-    assert_eq!(
-        output.stderr,
-        case["stderr"].as_str().expect("stderr"),
-        "stderr: {label}"
-    );
-    assert_eq!(
-        i64::from(output.exit),
-        case["exit"].as_i64().expect("exit"),
-        "exit: {label}"
+        outcome(output),
+        expected(case),
+        "argv {:?} reply {}",
+        case["argv"],
+        case["reply"]
     );
 }
 
-async fn replay_golden(name: &str, reply: Option<(u16, &str)>) {
+async fn replay_golden(name: &str, reply: Option<(u16, &str)>) -> (CliGolden, OperatorOutput) {
     let golden = CliGolden::load(name).expect("recorded hooks case");
     let arguments = golden.invocation.argv[1..].to_vec();
     let url = match reply {
@@ -168,12 +181,13 @@ async fn replay_golden(name: &str, reply: Option<(u16, &str)>) {
         None => closed_url().await,
     };
     let output = run_against(&url, &arguments).await;
-    golden.assert_output(output.exit, &output.stdout, &output.stderr);
+    (golden, output)
 }
 
 #[tokio::test]
 async fn list_text_matches_the_golden() {
-    replay_golden("cli_v5a_hooks_list", None).await;
+    let (golden, output) = replay_golden("cli_v5a_hooks_list", None).await;
+    assert_eq!(outcome(&output), recorded(&golden));
 }
 
 #[tokio::test]
@@ -183,12 +197,13 @@ async fn list_json_matches_python() {
         .find(|case| argv(case) == ["list", "--json"])
         .expect("list --json vector");
     let output = run_against(&closed_url().await, &argv(&case)).await;
-    assert_matches(&case, &output);
+    assert_eq!(outcome(&output), expected(&case));
 }
 
 #[tokio::test]
 async fn usage_errors_match_python() {
-    replay_golden("cli_v5a_hooks_list_unknown_option", None).await;
+    let (golden, output) = replay_golden("cli_v5a_hooks_list_unknown_option", None).await;
+    assert_eq!(outcome(&output), recorded(&golden));
     let url = closed_url().await;
     let failures: Vec<Value> = local_cases()
         .into_iter()
@@ -270,16 +285,11 @@ async fn test_renders_replies_like_python() {
 
 #[tokio::test]
 async fn test_refusals_match_python() {
-    replay_golden(
-        "cli_v5a_hooks_test",
-        Some((403, r#"{"code":"hook_machine_mismatch"}"#)),
-    )
-    .await;
-    replay_golden(
-        "cli_v5a_hooks_test_unknown_event",
-        Some((403, r#"{"code":"hook_machine_mismatch"}"#)),
-    )
-    .await;
+    for name in ["cli_v5a_hooks_test", "cli_v5a_hooks_test_unknown_event"] {
+        let (golden, output) =
+            replay_golden(name, Some((403, r#"{"code":"hook_machine_mismatch"}"#))).await;
+        assert_eq!(outcome(&output), recorded(&golden), "{name}");
+    }
     let refusals: Vec<Value> = sent_cases()
         .into_iter()
         .filter(|case| case["status"] != 200)
@@ -312,7 +322,7 @@ async fn daemon_down_prints_pythons_not_running_text() {
         .find(|case| case["healthy"] == false)
         .expect("daemon-down vector");
     let output = run_against(&closed_url().await, &argv(&case)).await;
-    assert_matches(&case, &output);
+    assert_eq!(outcome(&output), expected(&case));
 }
 
 /// Every 5xx shows its status alone, even with a body. Python prints the body; this is a

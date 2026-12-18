@@ -22,7 +22,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use super::super::run;
-use super::super::tests::{closed_url, OneShot};
+use super::super::tests::{closed_url, outcome, recorded, OneShot};
 use super::status;
 use crate::command::operator::cli_golden::CliGolden;
 use crate::command::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
@@ -200,7 +200,7 @@ async fn status_replays_the_recorded_golden() {
     let body = r#"{"binary_path":null,"version":null,"rule_enabled":false,"direct_artifact_conflicts":[],"health":"disabled","managed_binary":false}"#;
     let daemon = OneShot::start(200, body.into()).await;
     let output = status_in(&tree, &daemon.url, &golden.invocation.argv[1..], None).await;
-    golden.assert_output(output.exit, &output.stdout, &output.stderr);
+    assert_eq!(outcome(&output), recorded(&golden));
 }
 
 #[tokio::test]
@@ -349,7 +349,7 @@ async fn usage_matches_python() {
         let golden = CliGolden::load(name).expect("recorded case");
         let cwd = tempfile::tempdir().expect("cwd");
         let output = run_in(cwd.path(), &golden.invocation.argv[1..]).await;
-        golden.assert_output(output.exit, &output.stdout, &output.stderr);
+        assert_eq!(outcome(&output), recorded(&golden));
     }
 }
 
@@ -450,6 +450,56 @@ async fn disable_waits_for_the_shared_lock_like_python() {
             ),
         }
     );
+    assert_eq!(
+        fs::read_to_string(tree.marker()).expect("marker"),
+        r#"{"a": 1}"#
+    );
+}
+
+/// The recorded V5A goldens for enable and disable. The `cwd: project` cases run in a
+/// synthetic project, and each modifies its project.json as the recorded side effect says.
+#[tokio::test]
+async fn enable_and_disable_replay_the_recorded_goldens() {
+    for name in ["cli_v5a_hooks_disable", "cli_v5a_hooks_enable"] {
+        let golden = CliGolden::load(name).expect("recorded case");
+        let tree = Tree::new();
+        tree.write_marker(r#"{"hooks_disabled": false, "id": "synthetic"}"#);
+        let output = run_in(&tree.project, &golden.invocation.argv[1..]).await;
+        assert_eq!(outcome(&output), recorded(&golden));
+        let written = fs::read_to_string(tree.marker()).expect("marker");
+        assert_ne!(
+            written, r#"{"hooks_disabled": false, "id": "synthetic"}"#,
+            "{name}"
+        );
+    }
+    let golden = CliGolden::load("cli_v5a_hooks_disable_not_a_project").expect("recorded case");
+    let cwd = tempfile::tempdir().expect("cwd");
+    let output = run_in(cwd.path(), &golden.invocation.argv[1..]).await;
+    assert_eq!(outcome(&output), recorded(&golden));
+}
+
+/// gcore publishes only into a `.gobby` writable by its owner alone, where Python writes into
+/// any. The refusal names the reason and leaves the marker unchanged (a recorded difference).
+#[tokio::test]
+async fn enable_and_disable_refuse_a_shared_gobby_dir() {
+    let tree = Tree::new();
+    tree.write_marker(r#"{"a": 1}"#);
+    let gobby = tree.project.join(".gobby");
+    fs::set_permissions(&gobby, fs::Permissions::from_mode(0o775)).expect("group-writable");
+    for verb in ["disable", "enable"] {
+        let output = run_in(&tree.project, &[verb.to_owned()]).await;
+        assert_eq!(
+            output,
+            OperatorOutput {
+                exit: 1,
+                stdout: String::new(),
+                stderr: "Failed to write project.json: project metadata writes require a \
+                         directory writable only by its owner (run: chmod g-w,o-w .gobby)\n"
+                    .into(),
+            },
+            "{verb}"
+        );
+    }
     assert_eq!(
         fs::read_to_string(tree.marker()).expect("marker"),
         r#"{"a": 1}"#
