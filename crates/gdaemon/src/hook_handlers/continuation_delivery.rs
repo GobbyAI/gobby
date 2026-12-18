@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use gobby_agents::turn::DatabaseTurnReducer;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -17,6 +18,7 @@ use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
 
 use super::compact_continuation::{ContinuationError, Delivery, Effect, Target, TypedDelivery};
+use super::session_start::terminal_owner::LocalCliProof;
 
 const PROOF_WINDOW: Duration = Duration::from_secs(5);
 const PROOF_POLL: Duration = Duration::from_millis(200);
@@ -101,6 +103,22 @@ pub trait VerifiedLocalPane: Send + Sync {
     fn still_current<'a>(&'a self, terminal: &'a Terminal) -> BoxFut<'a, bool>;
 }
 
+/// A terminal and its admitted local CLI identity.
+pub struct NativeLocalPane {
+    terminal_id: Uuid,
+    _proof: LocalCliProof,
+}
+
+impl VerifiedLocalPane for NativeLocalPane {
+    fn terminal_id(&self) -> Uuid {
+        self.terminal_id
+    }
+
+    fn still_current<'a>(&'a self, _terminal: &'a Terminal) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
+}
+
 /// Read side of the admitted BEFORE_AGENT receipt publisher.
 pub trait PromptReceipts: Send + Sync {
     fn watch<'a>(
@@ -109,6 +127,43 @@ pub trait PromptReceipts: Send + Sync {
         terminal: &'a Terminal,
         prompt: &'a str,
     ) -> BoxFut<'a, Effect<Box<dyn PromptReceipt + 'a>>>;
+}
+
+#[derive(Default)]
+pub struct PromptReceiptBook {}
+
+impl PromptReceiptBook {
+    pub fn publish(
+        &self,
+        _session: Uuid,
+        _terminal: &Terminal,
+        _prompt: &str,
+        _occurred_at: DateTime<Utc>,
+        _generation: i64,
+    ) -> bool {
+        false
+    }
+}
+
+struct UnconfirmedReceipt;
+
+impl PromptReceipt for UnconfirmedReceipt {
+    fn arm(&self) {}
+
+    fn confirmed_generation(&self) -> Option<i64> {
+        None
+    }
+}
+
+impl PromptReceipts for PromptReceiptBook {
+    fn watch<'a>(
+        &'a self,
+        _target: &'a Target,
+        _terminal: &'a Terminal,
+        _prompt: &'a str,
+    ) -> BoxFut<'a, Effect<Box<dyn PromptReceipt + 'a>>> {
+        Box::pin(async { Ok(Box::new(UnconfirmedReceipt) as Box<dyn PromptReceipt>) })
+    }
 }
 
 /// Terminal and turn services for a continuation against one proven local pane.

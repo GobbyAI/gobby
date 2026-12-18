@@ -705,6 +705,266 @@ impl PromptReceipts for NativeScript {
     }
 }
 
+fn native_terminal(target: &Target) -> Terminal {
+    let now = chrono::Utc::now();
+    Terminal {
+        id: NATIVE_ID,
+        backend: Backend::Native,
+        ownership: Ownership::Gobby,
+        state: State::Live,
+        spawn_key: Some("continuation-delivery-fixture".into()),
+        machine_id: target.scope.machine_id,
+        project_id: target.scope.project_id,
+        session_id: Some(target.session_id),
+        agent_run_id: None,
+        locator: Some(json!({ "host_terminal_id": NATIVE_ID })),
+        locator_key: Some(format!("native:{NATIVE_EPOCH}:{NATIVE_ID}")),
+        title: None,
+        host_epoch: Some(NATIVE_EPOCH.into()),
+        rows: None,
+        cols: None,
+        attempt_generation: 1,
+        attempt_started_at: now,
+        process: None,
+        unresolved_writes: json!({}),
+        automatic_write_quarantined_at: None,
+        automatic_write_quarantine_action_key: None,
+        created_at: now,
+        updated_at: now,
+        liveness_at: Some(now),
+    }
+}
+
+#[cfg(unix)]
+mod native_pane {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+
+    use gobby_core::process_identity::process_birth_identity;
+
+    use super::*;
+    use crate::hook_handlers::session_start::terminal_owner::native::{
+        Verification, verify_terminal,
+    };
+
+    struct ChildSession {
+        child: Child,
+        _controller: Option<OwnedFd>,
+        host_stamp: f64,
+    }
+
+    impl ChildSession {
+        fn spawn(with_tty: bool) -> io::Result<Self> {
+            let mut command = Command::new("/bin/sleep");
+            command
+                .arg("120")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let controller = if with_tty {
+                let (master, slave) = open_pty()?;
+                command.stdin(Stdio::from(slave));
+                Some(master)
+            } else {
+                command.stdin(Stdio::null());
+                None
+            };
+            // SAFETY: the child only sets its session and controlling terminal;
+            // neither call accesses the parent's memory or locks.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::setsid() < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if with_tty && libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = command.spawn()?;
+            let host_stamp = chrono::Utc::now().timestamp_micros() as f64 / 1_000_000.0;
+            Ok(Self {
+                child,
+                _controller: controller,
+                host_stamp,
+            })
+        }
+
+        fn proof(&self) -> anyhow::Result<LocalCliProof> {
+            let pid = self.child.id();
+            let birth = process_birth_identity(pid)
+                .ok_or_else(|| anyhow::anyhow!("fixture child has no process birth"))?;
+            Ok(LocalCliProof { pid, birth })
+        }
+
+        fn terminal(&self) -> Terminal {
+            let mut terminal = native_terminal(&target());
+            terminal.process =
+                Some(json!({"pgid": self.child.id(), "start_time": self.host_stamp}));
+            terminal
+        }
+    }
+
+    impl Drop for ChildSession {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: the descriptors are output parameters and the optional pointers may be null.
+        let opened = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if opened < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openpty succeeded and both file descriptors are newly owned.
+        let pair = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        for fd in [&pair.0, &pair.1] {
+            // SAFETY: fd is live and the flag argument matches F_SETFD.
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(pair)
+    }
+
+    fn pane(proof: LocalCliProof) -> NativeLocalPane {
+        NativeLocalPane {
+            terminal_id: NATIVE_ID,
+            _proof: proof,
+        }
+    }
+
+    #[tokio::test]
+    async fn verifies_current_local_pane() -> anyhow::Result<()> {
+        let child = ChildSession::spawn(true)?;
+        let proof = child.proof()?;
+        let terminal = child.terminal();
+        assert!(matches!(
+            verify_terminal(&proof, &terminal).await,
+            Verification::Verified
+        ));
+        assert!(pane(proof).still_current(&terminal).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refuses_replaced_cli_birth() -> anyhow::Result<()> {
+        let child = ChildSession::spawn(true)?;
+        let mut proof = child.proof()?;
+        proof.birth.created_at -= 3.0;
+        let terminal = child.terminal();
+        assert!(matches!(
+            verify_terminal(&proof, &terminal).await,
+            Verification::Unavailable
+        ));
+        assert!(!pane(proof).still_current(&terminal).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refuses_cli_on_different_tty() -> anyhow::Result<()> {
+        let shell = ChildSession::spawn(true)?;
+        let cli = ChildSession::spawn(true)?;
+        let proof = cli.proof()?;
+        let terminal = shell.terminal();
+        assert!(matches!(
+            verify_terminal(&proof, &terminal).await,
+            Verification::Refused
+        ));
+        assert!(!pane(proof).still_current(&terminal).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refuses_cli_without_controlling_tty() -> anyhow::Result<()> {
+        let shell = ChildSession::spawn(true)?;
+        let cli = ChildSession::spawn(false)?;
+        let proof = cli.proof()?;
+        let terminal = shell.terminal();
+        assert!(matches!(
+            verify_terminal(&proof, &terminal).await,
+            Verification::Unavailable
+        ));
+        assert!(!pane(proof).still_current(&terminal).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refuses_replaced_shell_birth() -> anyhow::Result<()> {
+        let child = ChildSession::spawn(true)?;
+        let proof = child.proof()?;
+        let mut terminal = child.terminal();
+        terminal.process =
+            Some(json!({"pgid": child.child.id(), "start_time": child.host_stamp - 3.0}));
+        assert!(matches!(
+            verify_terminal(&proof, &terminal).await,
+            Verification::Refused
+        ));
+        assert!(!pane(proof).still_current(&terminal).await);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn continuation_receipt_accepts_only_a_matching_event_after_enter() -> anyhow::Result<()> {
+    let target = target();
+    let terminal = native_terminal(&target);
+    let book = PromptReceiptBook::default();
+    let receipt = book.watch(&target, &terminal, PROMPT).await?;
+    let before_enter = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+    let after_enter = chrono::Utc::now() + chrono::Duration::seconds(30);
+
+    assert!(!book.publish(SESSION, &terminal, PROMPT, after_enter, 2));
+    receipt.arm();
+    assert!(!book.publish(SESSION, &terminal, PROMPT, before_enter, 2));
+    assert!(!book.publish(SESSION, &terminal, "different", after_enter, 2));
+    assert!(!book.publish(Uuid::nil(), &terminal, PROMPT, after_enter, 2));
+
+    let mut replacement = native_terminal(&target);
+    replacement.attempt_generation += 1;
+    assert!(!book.publish(SESSION, &replacement, PROMPT, after_enter, 2));
+    assert_eq!(receipt.confirmed_generation(), None);
+    assert!(book.publish(SESSION, &terminal, PROMPT, after_enter, 2));
+    assert!(!book.publish(SESSION, &terminal, PROMPT, after_enter, 3));
+    assert_eq!(receipt.confirmed_generation(), Some(2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn continuation_receipt_retires_without_replaying_to_the_next_attempt() -> anyhow::Result<()>
+{
+    let target = target();
+    let terminal = native_terminal(&target);
+    let book = PromptReceiptBook::default();
+    let event_time = chrono::Utc::now() + chrono::Duration::seconds(30);
+    assert!(!book.publish(SESSION, &terminal, PROMPT, event_time, 5));
+
+    let cancelled = book.watch(&target, &terminal, PROMPT).await?;
+    cancelled.arm();
+    drop(cancelled);
+    assert!(!book.publish(SESSION, &terminal, PROMPT, event_time, 5));
+
+    let replacement = book.watch(&target, &terminal, PROMPT).await?;
+    assert_eq!(replacement.confirmed_generation(), None);
+    replacement.arm();
+    assert!(book.publish(SESSION, &terminal, PROMPT, event_time, 6));
+    assert_eq!(replacement.confirmed_generation(), Some(6));
+    Ok(())
+}
+
 fn with_native<T>(test: impl AsyncFnOnce(Arc<Pool>) -> anyhow::Result<T>) -> anyhow::Result<T> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
@@ -730,33 +990,7 @@ fn with_native<T>(test: impl AsyncFnOnce(Arc<Pool>) -> anyhow::Result<T>) -> any
             acquire_timeout: Duration::from_secs(5),
         })?);
         let target = target();
-        let now = chrono::Utc::now();
-        let terminal = Terminal {
-            id: NATIVE_ID,
-            backend: Backend::Native,
-            ownership: Ownership::Gobby,
-            state: State::Live,
-            spawn_key: Some("continuation-delivery-fixture".into()),
-            machine_id: target.scope.machine_id,
-            project_id: target.scope.project_id,
-            session_id: Some(target.session_id),
-            agent_run_id: None,
-            locator: Some(json!({ "host_terminal_id": NATIVE_ID })),
-            locator_key: Some(format!("native:{NATIVE_EPOCH}:{NATIVE_ID}")),
-            title: None,
-            host_epoch: Some(NATIVE_EPOCH.into()),
-            rows: None,
-            cols: None,
-            attempt_generation: 1,
-            attempt_started_at: now,
-            process: None,
-            unresolved_writes: json!({}),
-            automatic_write_quarantined_at: None,
-            automatic_write_quarantine_action_key: None,
-            created_at: now,
-            updated_at: now,
-            liveness_at: Some(now),
-        };
+        let terminal = native_terminal(&target);
         pool.transaction(None, async |tx| {
             tx.execute("INSERT INTO users(id,email,name,password_hash) VALUES ($1,'delivery@example.invalid','Fixture','unused')", &[&NATIVE_USER]).await?;
             tx.execute("INSERT INTO machines(id,owner_user_id) VALUES ($1,$2)", &[&target.scope.machine_id, &NATIVE_USER]).await?;
