@@ -1,0 +1,428 @@
+//! Replays Python `validate_rule` outcomes for synthetic rules. Field, code and level match
+//! exactly; a message is compared only where its text is Gobby's own (ruling D1).
+
+use gobby_workflows::rule_validation::{
+    IssueCode, IssueLevel, RuleValidationReport, ValidationContext, validate_rule,
+};
+use serde_json::{Value, json};
+
+use IssueCode::{Evaluation, Expression, Label, Regex, Schema, Template, Unresolved};
+use IssueLevel::{Error, Warning};
+
+/// `(field, code, level, message)`; `None` leaves a message that is not Gobby's own uncompared.
+type Expected<'a> = (&'a str, IssueCode, IssueLevel, Option<&'a str>);
+
+fn block(reason: &str) -> Value {
+    json!({"type": "block", "reason": reason})
+}
+
+fn rule(when: Option<&str>, effect: Value) -> Value {
+    let mut body = json!({"event": "before_tool", "effects": [effect]});
+    if let Some(when) = when {
+        body["when"] = json!(when);
+    }
+    body
+}
+
+async fn run(name: &str, definition: Value) -> RuleValidationReport {
+    validate_rule(&definition, name, &ValidationContext::default()).await
+}
+
+/// Asserts a report's issues, trace and validity; see `report_matches`.
+macro_rules! assert_report {
+    ($($argument:expr),+ $(,)?) => {
+        report_matches($($argument),+)
+    };
+}
+
+fn report_matches(
+    report: &RuleValidationReport,
+    issues: &[Expected<'_>],
+    trace: Value,
+    valid: bool,
+) {
+    let observed: Vec<_> = report
+        .issues
+        .iter()
+        .map(|issue| (issue.field.as_str(), issue.code, issue.level))
+        .collect();
+    let wanted: Vec<_> = issues
+        .iter()
+        .map(|(field, code, level, _)| (*field, *code, *level))
+        .collect();
+    assert_eq!(observed, wanted);
+    for (issue, (_, _, _, message)) in report.issues.iter().zip(issues) {
+        if let Some(message) = message {
+            assert_eq!(issue.message, *message, "message at {}", issue.field);
+        }
+    }
+    let rendered: Vec<_> = report
+        .trace
+        .iter()
+        .map(|effect| json!([effect.effect_type, effect.fields]))
+        .collect();
+    assert_eq!(Value::Array(rendered), trace);
+    assert_eq!(report.valid(), valid);
+}
+
+fn fixture_block() -> Value {
+    json!([["block", {"type": "block", "reason": "fixture"}]])
+}
+
+#[tokio::test]
+async fn a_valid_rule_has_no_issues_and_traces_its_effect() {
+    let report = run("fixture-valid", rule(Some("True"), block("fixture"))).await;
+    assert_report!(&report, &[], fixture_block(), true);
+}
+
+#[tokio::test]
+async fn a_name_too_long_for_its_label_is_refused_before_anything_else() {
+    let name = "x".repeat(200);
+    let report = run(&name, rule(None, block("fixture"))).await;
+    let message = format!("rule '{name}' makes a 205-character context label; the limit is 200");
+    assert_report!(
+        &report,
+        &[("name", Label, Error, Some(&message))],
+        json!([]),
+        false,
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_event_is_a_schema_error_at_event() {
+    let definition = json!({"event": "no_such_event", "effects": [block("fixture")]});
+    let report = run("fixture-schema", definition).await;
+    assert_report!(&report, &[("event", Schema, Error, None)], json!([]), false);
+}
+
+#[tokio::test]
+async fn an_effect_missing_a_required_field_is_a_schema_error_at_the_effect() {
+    let report = run(
+        "fixture-schema-effect",
+        rule(None, json!({"type": "block"})),
+    )
+    .await;
+    assert_report!(
+        &report,
+        &[("effects.0", Schema, Error, None)],
+        json!([]),
+        false,
+    );
+}
+
+#[tokio::test]
+async fn an_extra_effect_field_is_a_schema_error_at_that_field() {
+    let effect = json!({"type": "block", "reason": "fixture", "fixture_extra": 1});
+    let report = run("fixture-schema-extra", rule(None, effect)).await;
+    assert_report!(
+        &report,
+        &[("effects.0.fixture_extra", Schema, Error, None)],
+        json!([]),
+        false,
+    );
+}
+
+#[tokio::test]
+async fn a_condition_syntax_error_is_an_expression_error() {
+    let report = run("fixture-syntax", rule(Some("("), block("fixture"))).await;
+    assert_report!(
+        &report,
+        &[("when", Expression, Error, None)],
+        fixture_block(),
+        false,
+    );
+}
+
+#[tokio::test]
+async fn a_closure_rule_refuses_a_function_outside_its_vocabulary() {
+    let definition = json!({
+        "event": "task_close",
+        "when": "fixture_missing()",
+        "effects": [block("fixture")],
+    });
+    let report = run("fixture-closure", definition).await;
+    assert_report!(
+        &report,
+        &[(
+            "when",
+            Expression,
+            Error,
+            Some("Function not allowed: fixture_missing"),
+        )],
+        fixture_block(),
+        false,
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_condition_function_is_refused() {
+    let report = run(
+        "fixture-unknown",
+        rule(Some("fixture_missing()"), block("fixture")),
+    )
+    .await;
+    assert_report!(
+        &report,
+        &[(
+            "when",
+            Expression,
+            Error,
+            Some("Function not allowed: fixture_missing"),
+        )],
+        fixture_block(),
+        false,
+    );
+}
+
+#[tokio::test]
+async fn a_condition_regex_helper_is_outside_the_dry_vocabulary() {
+    let report = run(
+        "fixture-regex",
+        rule(Some("regex_search('(', 'x')"), block("fixture")),
+    )
+    .await;
+    assert_report!(
+        &report,
+        &[(
+            "when",
+            Expression,
+            Error,
+            Some("Function not allowed: regex_search"),
+        )],
+        fixture_block(),
+        false,
+    );
+}
+
+#[tokio::test]
+async fn a_runtime_variable_is_an_unresolved_warning() {
+    let report = run(
+        "fixture-runtime",
+        rule(Some("fixture_flag"), block("fixture")),
+    )
+    .await;
+    assert_report!(
+        &report,
+        &[(
+            "when",
+            Unresolved,
+            Warning,
+            Some("Invalid expression: Runtime variable 'fixture_flag' is unavailable"),
+        )],
+        fixture_block(),
+        true,
+    );
+}
+
+#[tokio::test]
+async fn a_context_variable_resolves_the_condition() {
+    let context = ValidationContext {
+        variables: json!({"fixture_flag": true}).as_object().cloned().unwrap(),
+    };
+    let definition = rule(Some("fixture_flag"), block("fixture"));
+    let report = validate_rule(&definition, "fixture-context", &context).await;
+    assert_report!(&report, &[], fixture_block(), true);
+}
+
+/// The text differs from Python's `int()` message (ruling D3); field, code and level match.
+#[tokio::test]
+async fn a_pure_evaluation_failure_is_an_evaluation_error() {
+    let report = run(
+        "fixture-pure",
+        rule(Some("int('x') == 1"), block("fixture")),
+    )
+    .await;
+    assert_report!(
+        &report,
+        &[("when", Evaluation, Error, None)],
+        fixture_block(),
+        false,
+    );
+}
+
+#[tokio::test]
+async fn an_effect_condition_is_checked_at_its_own_field() {
+    let effect = json!({"type": "block", "reason": "fixture", "when": "("});
+    let report = run("fixture-effect-when", rule(None, effect)).await;
+    assert_report!(
+        &report,
+        &[("effects.0.when", Expression, Error, None)],
+        fixture_block(),
+        false,
+    );
+}
+
+#[tokio::test]
+async fn a_recovery_condition_is_checked_at_its_own_field() {
+    let effect =
+        json!({"type": "block", "reason": "fixture", "recovery_when": "fixture_missing()"});
+    let report = run("fixture-recovery", rule(None, effect)).await;
+    assert_report!(
+        &report,
+        &[(
+            "effects.0.recovery_when",
+            Expression,
+            Error,
+            Some("Function not allowed: fixture_missing"),
+        )],
+        fixture_block(),
+        false,
+    );
+}
+
+#[tokio::test]
+async fn a_template_calling_an_unknown_function_is_a_template_error() {
+    let reason = "{{ fixture_missing() }}";
+    let report = run("fixture-template-fn", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[(
+            "effects.0.reason",
+            Template,
+            Error,
+            Some("Function not allowed: fixture_missing"),
+        )],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        false,
+    );
+}
+
+#[tokio::test]
+async fn an_undefined_template_value_is_an_unresolved_warning() {
+    let reason = "{{ fixture_value }}";
+    let report = run("fixture-template-undef", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[("effects.0.reason", Unresolved, Warning, None)],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        true,
+    );
+}
+
+#[tokio::test]
+async fn a_template_syntax_error_is_a_template_error() {
+    let reason = "{{ ( }}";
+    let report = run("fixture-template-syntax", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[("effects.0.reason", Template, Error, None)],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        false,
+    );
+}
+
+#[tokio::test]
+async fn a_template_renders_into_the_trace() {
+    let report = run("fixture-template-ok", rule(None, block("{{ 1 + 2 }}"))).await;
+    assert_report!(
+        &report,
+        &[],
+        json!([["block", {"type": "block", "reason": "3"}]]),
+        true,
+    );
+}
+
+#[tokio::test]
+async fn a_template_macro_is_a_local_name() {
+    let reason = "{% macro m() %}x{% endmacro %}{{ m() }}";
+    let report = run("fixture-template-macro", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[],
+        json!([["block", {"type": "block", "reason": "x"}]]),
+        true,
+    );
+}
+
+/// Python crashes here: `prepare()` in rule_validation.py does not catch `re.error`. The port
+/// reports the bad pattern as a regex error (coordinator ruling d79ea751).
+#[tokio::test]
+async fn an_invalid_template_regex_is_a_regex_error() {
+    let reason = r#"{{ "a" | regex_search("(") }}"#;
+    let report = run("fixture-template-regex", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[("effects.0.reason", Regex, Error, None)],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        false,
+    );
+}
+
+/// Python renders "b" for this pattern; the native engine has no lookaround, so the pattern is a
+/// regex error (ruling D2).
+#[tokio::test]
+async fn a_lookaround_template_regex_is_a_regex_error() {
+    let reason = r#"{{ "ab" | regex_search("(?<=a)b") }}"#;
+    let report = run("fixture-lookaround", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[("effects.0.reason", Regex, Error, None)],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        false,
+    );
+}
+
+#[tokio::test]
+async fn a_set_variable_expression_is_evaluated() {
+    let effect = json!({"type": "set_variable", "variable": "fixture_seen", "value": "1 + 2"});
+    let report = run("fixture-set", rule(None, effect)).await;
+    assert_report!(
+        &report,
+        &[],
+        json!([["set_variable", {"type": "set_variable", "variable": "fixture_seen", "value": 3}]]),
+        true,
+    );
+}
+
+#[tokio::test]
+async fn a_set_variable_literal_is_kept_as_text() {
+    let effect = json!({"type": "set_variable", "variable": "fixture_seen", "value": "plain text"});
+    let report = run("fixture-set-literal", rule(None, effect)).await;
+    assert_report!(
+        &report,
+        &[],
+        json!([["set_variable", {"type": "set_variable", "variable": "fixture_seen", "value": "plain text"}]]),
+        true,
+    );
+}
+
+#[tokio::test]
+async fn an_unresolved_set_variable_value_is_a_warning_and_traces_null() {
+    let effect =
+        json!({"type": "set_variable", "variable": "fixture_seen", "value": "fixture_other + 1"});
+    let report = run("fixture-set-unresolved", rule(None, effect)).await;
+    assert_report!(
+        &report,
+        &[(
+            "effects.0.value",
+            Unresolved,
+            Warning,
+            Some("Invalid expression: Runtime variable 'fixture_other' is unavailable"),
+        )],
+        json!([["set_variable", {"type": "set_variable", "variable": "fixture_seen", "value": null}]]),
+        true,
+    );
+}
+
+#[tokio::test]
+async fn a_json_string_definition_is_parsed() {
+    let text = r#"{"event": "before_tool", "effects": [{"type": "block", "reason": "x"}]}"#;
+    let report = run("fixture-json", Value::String(text.to_owned())).await;
+    assert_report!(
+        &report,
+        &[],
+        json!([["block", {"type": "block", "reason": "x"}]]),
+        true,
+    );
+}
+
+#[tokio::test]
+async fn malformed_json_text_is_a_schema_error_at_definition() {
+    let report = run("fixture-bad-json", Value::String("{not json".to_owned())).await;
+    assert_report!(
+        &report,
+        &[("definition", Schema, Error, None)],
+        json!([]),
+        false,
+    );
+}
