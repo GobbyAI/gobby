@@ -12,7 +12,7 @@ use minijinja::{AutoEscape, Environment, Error, ErrorKind, State, UndefinedBehav
 use serde_json::{Map, Value as Json};
 
 use super::filters;
-use super::{HelperError, TemplateHelper, TemplateMode};
+use super::{DryHelper, HelperError, TemplateHelper, TemplateMode};
 use crate::condition::{Args, value::Value as ConditionValue};
 
 type Value = minijinja::Value;
@@ -254,6 +254,17 @@ pub(super) fn context(data: &Map<String, Json>, helpers: &[(&str, TemplateHelper
     )
 }
 
+/// The render context of a bounded render: a snapshot of the caller's data with dry helpers
+/// merged over it.
+pub(super) fn dry_context(data: &Map<String, Json>, helpers: &[(&str, DryHelper)]) -> Value {
+    context_with_bindings(
+        data,
+        helpers
+            .iter()
+            .map(|(name, helper)| (*name, dry_helper_value(Arc::clone(helper)))),
+    )
+}
+
 pub(super) fn context_with_bindings<'a>(
     data: &Map<String, Json>,
     bindings: impl IntoIterator<Item = (&'a str, Value)>,
@@ -292,6 +303,17 @@ fn helper_value(helper: TemplateHelper) -> Value {
             kwargs.assert_all_used()?;
             let args = args.iter().map(to_json).collect::<Result<Vec<_>, _>>()?;
             helper_result(helper(&args))
+        },
+    )
+}
+
+/// A dry helper reads no argument value, so neither an undefined argument nor a keyword stops
+/// the call before its shape is judged, as Python's dry wrapper binds before anything else.
+fn dry_helper_value(helper: DryHelper) -> Value {
+    Value::from_function(
+        move |args: Rest<Value>, kwargs: Kwargs| -> Result<Value, Error> {
+            let keywords: Vec<&str> = kwargs.args().collect();
+            helper_result(Err(helper(args.len(), &keywords)))
         },
     )
 }
