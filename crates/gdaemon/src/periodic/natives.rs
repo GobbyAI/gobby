@@ -1,5 +1,6 @@
 //! The native steps bound before admission at each lease's start.
 
+mod comms_retention;
 mod skills_retention;
 
 use std::io;
