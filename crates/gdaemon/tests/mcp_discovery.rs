@@ -664,7 +664,10 @@ impl Discovery {
         });
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
             .expect("Native entries with a bound policy build")
-            .with_aliases(AliasTable::new([(NATIVE_ALIAS.into(), NATIVE.into())]));
+            .with_aliases(
+                AliasTable::new([(NATIVE_ALIAS.into(), NATIVE.into())])
+                    .expect("a single-hop alias table"),
+            );
         let leases = Arc::new(Leases::new(store));
         let hooked: Shared<usize> = Arc::default();
         let tools = NativeTools::new(registry(&dispatched), table, sessions)
@@ -2354,13 +2357,14 @@ fn the_brief_is_pythons_progressive_discovery_brief() {
     assert_eq!(observed, wanted);
 }
 
-/// `get_tool_schema` of an alias of a Native tool's server, or of the proxy namespace, is
-/// answered from the registry schema of the server the name resolves to, as Python's lookup
-/// replaces the alias and then resolves the namespace to the tool's owner: one probe, no
+/// `get_tool_schema` of an alias of a Native tool's server is answered from the registry
+/// schema of the alias's target, as Python's lookup replaces the alias: one probe, no
 /// policy pass, nothing relayed. Python records the lease under the name the caller gave,
-/// so the lease is that name with the tool.
+/// so the lease is that name with the tool. A lookup naming the proxy namespace is relayed
+/// whole with no probe, though one Native server owns the tool, so Python's owner lookup
+/// answers it and writes its lease (coordinator ruling 7932fd04).
 #[tokio::test]
-async fn get_tool_schema_of_an_alias_or_the_namespace_answers_the_resolved_tool_under_the_callers_lease()
+async fn get_tool_schema_of_an_alias_answers_the_target_under_the_callers_lease_and_the_namespace_relays()
  {
     let store = Arc::new(RecordingStore::default());
     let gateway = Discovery::new(Arc::clone(&store) as Arc<dyn LeaseStore>).await;
@@ -2373,7 +2377,8 @@ async fn get_tool_schema_of_an_alias_or_the_namespace_answers_the_resolved_tool_
     let mut wanted = Vec::new();
     for (id, (server, tool)) in (2..).zip(rows) {
         gateway.ensure_entry(api_key_owner("key-1"));
-        let answer = send(&door, &schema(id, server, tool)).await;
+        let probe = schema(id, server, tool);
+        let answer = send(&door, &probe).await;
         observed.push((
             server,
             answer.status,
@@ -2381,13 +2386,17 @@ async fn get_tool_schema_of_an_alias_or_the_namespace_answers_the_resolved_tool_
             gateway.effects(),
             take(&store.appends),
         ));
-        wanted.push((
-            server,
-            200,
-            schema_pin(id, tool),
-            native_effects(0),
-            vec![(CALLER_SESSION.to_owned(), format!("{server}:{tool}"))],
-        ));
+        wanted.push(if server == PROXY_NAMESPACE {
+            (server, 200, probe.relayed(), relay_effects(0), Vec::new())
+        } else {
+            (
+                server,
+                200,
+                schema_pin(id, tool),
+                native_effects(0),
+                vec![(CALLER_SESSION.to_owned(), format!("{server}:{tool}"))],
+            )
+        });
     }
     assert_eq!(observed, wanted);
 }

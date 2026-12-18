@@ -485,7 +485,10 @@ impl Gateway {
         let registry = ToolRegistry::new(families).expect("the fixture registry");
         let table = BackendTable::new(entries, Some(policy))
             .expect("the carrier table")
-            .with_aliases(AliasTable::new([(CARRIER_ALIAS.into(), CARRIER.into())]));
+            .with_aliases(
+                AliasTable::new([(CARRIER_ALIAS.into(), CARRIER.into())])
+                    .expect("a single-hop alias table"),
+            );
         let tools = NativeTools::new(
             registry,
             table,
@@ -1831,11 +1834,13 @@ async fn an_ended_invocation_refuses_new_calls_while_an_earlier_one_is_in_flight
     );
 }
 
-/// A nested in-process call naming an alias of a Native tool's server, or the proxy
-/// namespace, is dispatched natively under the server Python resolves, as Python's
-/// in-process `call_tool` aliases and then resolves the namespace to the tool's owner.
+/// A nested in-process call naming an alias of a Native tool's server is dispatched
+/// natively under the alias's target, as Python's in-process `call_tool` aliases. A call
+/// naming the proxy namespace goes to the Proxy backend as given, though one Native server
+/// owns the tool, so Python's owner lookup decides it (coordinator ruling 7932fd04); this
+/// fixture binds no Proxy backend, so that leg is unavailable and nothing runs natively.
 #[tokio::test]
-async fn a_nested_call_naming_an_alias_or_the_namespace_dispatches_the_resolved_tool() {
+async fn a_nested_call_naming_an_alias_dispatches_the_target_and_the_namespace_goes_to_the_proxy() {
     let gateway = Gateway::new().await;
     let mut answering = tokio::spawn(Gateway::call(
         Arc::clone(&gateway.runtime),
@@ -1860,14 +1865,12 @@ async fn a_nested_call_naming_an_alias_or_the_namespace_dispatches_the_resolved_
         (
             vec![
                 (CARRIER_ALIAS, Ok(json!({"echo": true}))),
-                (PROXY_NAMESPACE, Ok(json!({"echo": true}))),
+                (
+                    PROXY_NAMESPACE,
+                    Err(InProcessDispatchError::SeamUnavailable)
+                ),
             ],
-            vec![
-                handled("wait"),
-                handled("echo"),
-                handled("echo"),
-                handled("echo")
-            ],
+            vec![handled("wait"), handled("echo"), handled("echo")],
         )
     );
 }

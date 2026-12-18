@@ -3,10 +3,11 @@
 //! Python's call, list and schema paths replace an alias with its target before any lookup
 //! (`tool_execution.py` `_call_tool_impl`, `tool_discovery.py`), so an alias whose target
 //! is absent resolves to that target and an alias key beats a server of the same name.
-//! The proxy namespace resolves to the server that owns the tool on the call and schema
-//! paths; a namespace list aggregates every server, so the list path keeps it. An external
-//! name resolves to the caller project's config before the global one, and a name that is
-//! a config's id resolves only when that config is visible in the caller's project
+//! The proxy namespace is kept as given: Python resolves it to the first internal registry
+//! that owns the tool, which the native registry cannot see while it holds only part of
+//! Python's internal tools (coordinator ruling 7932fd04). An external name resolves to the
+//! caller project's config before the global one, and a name that is a config's id
+//! resolves only when that config is visible in the caller's project
 //! (`server_resolution.py` `resolve_server`). Every name here is synthetic.
 
 use std::collections::BTreeMap;
@@ -15,7 +16,7 @@ use std::time::Duration;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_daemon::mcp::resolve::{
-    AliasTable, External, PROXY_NAMESPACE, ResolveOptions, Resolved, resolve, resolve_external,
+    AliasError, AliasTable, External, PROXY_NAMESPACE, Resolved, resolve, resolve_external,
 };
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use uuid::Uuid;
@@ -37,10 +38,13 @@ fn table(keys: &[(&str, &str)]) -> BackendTable {
         None,
     )
     .expect("Proxy entries build without a policy")
-    .with_aliases(AliasTable::new([
-        (ALIAS.into(), TARGET.into()),
-        (ABSENT_ALIAS.into(), ABSENT.into()),
-    ]))
+    .with_aliases(
+        AliasTable::new([
+            (ALIAS.into(), TARGET.into()),
+            (ABSENT_ALIAS.into(), ABSENT.into()),
+        ])
+        .expect("a single-hop alias table"),
+    )
 }
 
 fn resolved(raw: &str, server: &str) -> Resolved {
@@ -53,7 +57,8 @@ fn resolved(raw: &str, server: &str) -> Resolved {
 /// An alias is replaced by its target before any lookup, and the caller's name is kept
 /// beside it: when the target holds the tool, when no entry holds the target (Python then
 /// fails naming the target, with no fallback to the caller's name), and when a server of
-/// the alias's own name holds the tool (the alias wins). The list path aliases too.
+/// the alias's own name holds the tool (the alias wins). The proxy namespace, even with
+/// one server owning the tool, and a plain name are kept as given.
 #[test]
 fn an_alias_is_replaced_by_its_target_before_any_lookup() {
     let rows = [
@@ -61,86 +66,45 @@ fn an_alias_is_replaced_by_its_target_before_any_lookup() {
             "target holds the tool",
             vec![(TARGET, "tool")],
             ALIAS,
-            ResolveOptions::CALL,
             TARGET,
         ),
-        (
-            "target absent",
-            vec![(OTHER, "tool")],
-            ABSENT_ALIAS,
-            ResolveOptions::CALL,
-            ABSENT,
-        ),
+        ("target absent", vec![(OTHER, "tool")], ABSENT_ALIAS, ABSENT),
         (
             "a server named like the alias",
             vec![(ALIAS, "tool"), (TARGET, "tool")],
             ALIAS,
-            ResolveOptions::CALL,
             TARGET,
         ),
         (
-            "the list path",
+            "the namespace with one owner",
             vec![(TARGET, "tool")],
-            ALIAS,
-            ResolveOptions::LIST,
-            TARGET,
+            PROXY_NAMESPACE,
+            PROXY_NAMESPACE,
         ),
+        ("a plain name", vec![(OTHER, "tool")], OTHER, OTHER),
     ];
     let mut observed = Vec::new();
     let mut wanted = Vec::new();
-    for (label, keys, raw, options, server) in rows {
-        observed.push((label, resolve(&table(&keys), raw, "tool", options)));
+    for (label, keys, raw, server) in rows {
+        observed.push((label, resolve(&table(&keys), raw)));
         wanted.push((label, resolved(raw, server)));
     }
     assert_eq!(observed, wanted);
 }
 
-/// The proxy namespace resolves to the one server that owns the tool on the call path. A
-/// tool no server owns, or more than one owns, keeps the namespace, so Python answers it
-/// as it does today; the list path keeps the namespace, which lists every server; and a
-/// name that is neither an alias nor the namespace is unchanged.
+/// An alias table is refused when a target is itself an alias, which one hop cannot
+/// resolve, naming that target; a table whose targets are all server names builds.
 #[test]
-fn the_namespace_resolves_to_the_tools_only_owner_on_the_call_path() {
-    let keys = [(TARGET, "owned"), (TARGET, "shared"), (OTHER, "shared")];
-    let rows = [
-        (
-            "one owner",
-            PROXY_NAMESPACE,
-            "owned",
-            ResolveOptions::CALL,
-            TARGET,
-        ),
-        (
-            "no owner",
-            PROXY_NAMESPACE,
-            "unowned",
-            ResolveOptions::CALL,
-            PROXY_NAMESPACE,
-        ),
-        (
-            "two owners",
-            PROXY_NAMESPACE,
-            "shared",
-            ResolveOptions::CALL,
-            PROXY_NAMESPACE,
-        ),
-        (
-            "the list path",
-            PROXY_NAMESPACE,
-            "owned",
-            ResolveOptions::LIST,
-            PROXY_NAMESPACE,
-        ),
-        ("a plain name", OTHER, "owned", ResolveOptions::CALL, OTHER),
+fn an_alias_table_whose_target_is_an_alias_is_refused() {
+    let observed = [
+        AliasTable::new([(ALIAS.into(), TARGET.into()), (TARGET.into(), OTHER.into())]).map(|_| ()),
+        AliasTable::new([
+            (ALIAS.into(), TARGET.into()),
+            (ABSENT_ALIAS.into(), TARGET.into()),
+        ])
+        .map(|_| ()),
     ];
-    let table = table(&keys);
-    let mut observed = Vec::new();
-    let mut wanted = Vec::new();
-    for (label, raw, tool, options, server) in rows {
-        observed.push((label, resolve(&table, raw, tool, options)));
-        wanted.push((label, resolved(raw, server)));
-    }
-    assert_eq!(observed, wanted);
+    assert_eq!(observed, [Err(AliasError(TARGET.into())), Ok(())]);
 }
 
 /// The bundled alias table is Python's `SERVER_SUGGESTIONS`, entry for entry, and is a

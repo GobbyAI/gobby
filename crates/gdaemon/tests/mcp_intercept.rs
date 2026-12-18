@@ -714,7 +714,10 @@ impl Gateway {
             .collect();
         let table = BackendTable::new(entries, Some(Arc::clone(&policy) as Arc<dyn PreDispatch>))
             .expect("Native entries with a bound policy build")
-            .with_aliases(AliasTable::new([(SERVER_ALIAS.into(), SERVER.into())]));
+            .with_aliases(
+                AliasTable::new([(SERVER_ALIAS.into(), SERVER.into())])
+                    .expect("a single-hop alias table"),
+            );
         let tools = NativeTools::new(registry, table, Arc::new(FixtureSessions))
             .with_post_dispatch(Arc::new(FixtureHook {
                 seen: Arc::clone(&hooked),
@@ -3035,12 +3038,13 @@ async fn an_mcp_call_has_no_cancel_namespace() {
     );
 }
 
-/// A `call_tool` naming an alias of a Native tool's server, or the proxy namespace, is
-/// served natively under the server Python resolves: the alias is replaced by its target,
-/// the namespace by the server that owns the tool, and the policy pass sees the resolved
-/// name, as Python's proxy pass does. The tool is dispatched once and nothing is relayed.
+/// A `call_tool` naming an alias of a Native tool's server is served natively under the
+/// alias's target, and the policy pass sees the target, as Python's proxy pass does: the
+/// tool is dispatched once and nothing is relayed. A call naming the proxy namespace is
+/// relayed whole, though one Native server owns the tool, so Python's owner lookup decides
+/// it (coordinator ruling 7932fd04).
 #[tokio::test]
-async fn an_aliased_or_namespaced_call_is_served_natively_under_the_resolved_server() {
+async fn an_aliased_call_is_served_natively_under_its_target_and_the_namespace_relays() {
     let gateway = Gateway::new().await;
     let door = gateway.door(GatewayMount::Native, "key-1");
     let given = json!({"a": 1});
@@ -3053,20 +3057,24 @@ async fn an_aliased_or_namespaced_call_is_served_natively_under_the_resolved_ser
         ));
         let (body, passes, calls, relayed, _) = serve(&gateway, &door, &probe).await;
         observed.push((server, body, passes, calls, relayed));
-        wanted.push((
-            server,
-            native(id, ECHO_TEXT, false),
-            vec![(
-                caller(),
-                CanonicalCall {
-                    server: SERVER.into(),
-                    tool: "native_echo".into(),
-                    arguments: object(given.clone()),
-                },
-            )],
-            vec![dispatched("native_echo", given.clone())],
-            0,
-        ));
+        wanted.push(if server == PROXY_NAMESPACE {
+            (server, probe.relayed(), vec![], vec![], 1)
+        } else {
+            (
+                server,
+                native(id, ECHO_TEXT, false),
+                vec![(
+                    caller(),
+                    CanonicalCall {
+                        server: SERVER.into(),
+                        tool: "native_echo".into(),
+                        arguments: object(given.clone()),
+                    },
+                )],
+                vec![dispatched("native_echo", given.clone())],
+                0,
+            )
+        });
     }
     assert_eq!(observed, wanted);
 }

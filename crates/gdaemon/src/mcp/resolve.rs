@@ -2,14 +2,20 @@
 //!
 //! Python's call, list and schema paths overwrite the caller's name with its alias
 //! before any lookup, so an alias whose target is absent fails naming the target and an
-//! alias key beats a real server of the same name. The proxy namespace then names the
-//! server that owns the tool. A name no native server answers is left for the Proxy
-//! backend, which resolves it again; alias targets are never keys, so that is idempotent.
-//! An external name, or a server id visible in the caller's project, resolves through
-//! [`resolve_external`]. The REST call and schema routes check the caller's name without
-//! aliases or the namespace, and resolve nothing here.
+//! alias key beats a real server of the same name. A name no native server answers is
+//! left for the Proxy backend, which resolves it again; alias targets are never keys, so
+//! that is idempotent. An external name, or a server id visible in the caller's project,
+//! resolves through [`resolve_external`]. The REST call and schema routes check the
+//! caller's name without aliases, and resolve nothing here.
+//!
+//! The proxy namespace is never resolved here (coordinator ruling 7932fd04): Python
+//! resolves it to the first internal registry that owns the tool, and the native registry
+//! holds only part of Python's internal tools, so it is forwarded as given and Python
+//! decides. Once the native registry holds every internal server, the namespace resolves
+//! natively in registry order.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use anyhow::Result;
 use gobby_core::postgres_pool::Pool;
@@ -24,10 +30,22 @@ pub const PROXY_NAMESPACE: &str = "gobby";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AliasTable(BTreeMap<String, String>);
 
+/// An alias table whose target `0` is also an alias, which a single hop cannot resolve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasError(pub String);
+
+impl fmt::Display for AliasError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "alias target '{}' is itself an alias", self.0)
+    }
+}
+
+impl std::error::Error for AliasError {}
+
 impl AliasTable {
-    /// A table of `(alias, target)` entries.
-    pub fn new(entries: impl IntoIterator<Item = (String, String)>) -> Self {
-        Self(entries.into_iter().collect())
+    /// A table of `(alias, target)` entries, refused when a target is also an alias.
+    pub fn new(entries: impl IntoIterator<Item = (String, String)>) -> Result<Self, AliasError> {
+        Ok(Self(entries.into_iter().collect()))
     }
 
     /// The bundled table, ported from Python's tool proxy.
@@ -48,28 +66,6 @@ impl AliasTable {
     }
 }
 
-/// Which of Python's steps one caller's route takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResolveOptions {
-    /// Replace an alias with its target before any lookup.
-    pub alias: bool,
-    /// Replace the proxy namespace with the server that owns the tool.
-    pub namespace: bool,
-}
-
-impl ResolveOptions {
-    /// Python's call and schema paths: alias, then the namespace.
-    pub const CALL: Self = Self {
-        alias: true,
-        namespace: true,
-    };
-    /// Python's list path: alias only; a namespace list aggregates every server.
-    pub const LIST: Self = Self {
-        alias: true,
-        namespace: false,
-    };
-}
-
 /// A caller's server name and the server it resolves to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
@@ -79,14 +75,9 @@ pub struct Resolved {
     pub server: String,
 }
 
-/// Resolves the caller's `server` for `tool` over `table`'s aliases and entries.
-pub fn resolve(
-    table: &BackendTable,
-    server: &str,
-    tool: &str,
-    options: ResolveOptions,
-) -> Resolved {
-    let _ = (table, tool, options);
+/// Resolves the caller's `server` through `table`'s aliases.
+pub fn resolve(table: &BackendTable, server: &str) -> Resolved {
+    let _ = table;
     Resolved {
         raw: server.to_owned(),
         server: server.to_owned(),

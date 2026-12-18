@@ -941,7 +941,10 @@ impl Fixture {
         let policy = Arc::new(Preflight::new(WorkerHandle::new(current.clone())));
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
             .expect("Native entries build with the preflight bound")
-            .with_aliases(AliasTable::new([(NATIVE_ALIAS.into(), NATIVE.into())]));
+            .with_aliases(
+                AliasTable::new([(NATIVE_ALIAS.into(), NATIVE.into())])
+                    .expect("a single-hop alias table"),
+            );
         let script = Arc::new(Script::default());
         let address = python(Arc::clone(&log), Arc::clone(&script)).await;
         let secret = AuthState::new("compat-boot-secret".into(), None, Default::default())
