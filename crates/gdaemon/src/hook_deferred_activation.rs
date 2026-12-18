@@ -38,6 +38,10 @@ pub use gobby_ingress::pipeline::ordering::STARTUP_STAGED_EFFECTS;
 const DEFERRED: &str = "_help_deferred_activation";
 /// The event metadata key naming the delivery's bound session row.
 const PLATFORM_SESSION: &str = "_platform_session_id";
+/// The event metadata key naming the machine the binding admitted the row on.
+const PLATFORM_SESSION_MACHINE: &str = "_platform_session_machine";
+/// The event metadata flag the binding sets for a verified native child of the row.
+const NATIVE_CHILD: &str = "_native_subagent_binding";
 /// The startup context mode the session-start flow left on the event (materialize.py:42).
 const CONTEXT_MODE: &str = "_session_start_context_mode";
 /// The session-start activation body of a materialized session
@@ -238,8 +242,13 @@ impl DeferredMaterialization for HubDeferredMaterialization {
             if event.event_type != HookEventType::BeforeAgent || self.is_help(event) {
                 return false;
             }
-            let Some(session_id) = platform_session(event) else {
-                return false;
+            let session_id = match self.bound_session(event).await {
+                Ok(Some(session)) => session.id,
+                Ok(None) => return false,
+                Err(error) => {
+                    tracing::warn!(%error, "Deferred help activation read failed");
+                    return false;
+                }
             };
             let read = self
                 .pool
@@ -263,22 +272,14 @@ impl DeferredMaterialization for HubDeferredMaterialization {
         deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
         Box::pin(async move {
-            let Some(session_id) = platform_session(event) else {
+            let Some(session) = self.bound_session(event).await? else {
                 return Ok(None);
             };
             if event.event_type == HookEventType::BeforeAgent && self.is_help(event) {
                 // Help produces, claims and acknowledges no startup; activation waits.
-                self.mark_deferred(session_id, true).await?;
+                self.mark_deferred(session.id, true).await?;
                 return Ok(None);
             }
-            let rows = HookRows::new(&self.pool, &self.status, None, self.hub_machine);
-            let session = rows
-                .get(session_id)
-                .await
-                .map_err(|error| handler(format!("{error:?}")))?
-                .ok_or_else(|| HandlerError::Ingress {
-                    reason: "the deferred session's row is not on the hub".to_owned(),
-                })?;
             let transcript_path = self.transcript.rederive(event, &session).await?;
             let mut context = self
                 .body
@@ -401,6 +402,49 @@ impl DeferredMaterialization for HubDeferredMaterialization {
 }
 
 impl HubDeferredMaterialization {
+    /// The delivery's bound session row, reread before any activation write. It answers the
+    /// row only when the row sits in the delivery's admitted project on the machine the
+    /// binding admitted, and the delivering CLI session is the row's own (source and a
+    /// nonempty external id) or a native child the binding verified for this delivery.
+    /// Anything else activates nothing.
+    async fn bound_session(&self, event: &HookEvent) -> Result<Option<SessionRow>, HandlerError> {
+        let Some(session_id) = platform_session(event) else {
+            return Ok(None);
+        };
+        let rows = HookRows::new(&self.pool, &self.status, None, self.hub_machine);
+        let session = rows
+            .get(session_id)
+            .await
+            .map_err(|error| handler(format!("{error:?}")))?
+            .ok_or_else(|| HandlerError::Ingress {
+                reason: "the deferred session's row is not on the hub".to_owned(),
+            })?;
+        let uuid_at = |value: Option<&str>| value.and_then(|id| Uuid::parse_str(id).ok());
+        let project = uuid_at(event.project_id.as_deref()) == Some(session.project_id);
+        let machine = uuid_at(
+            event
+                .metadata
+                .get(PLATFORM_SESSION_MACHINE)
+                .and_then(Value::as_str),
+        ) == Some(session.machine_id);
+        let own = !event.session_id.is_empty()
+            && session.source == event.source.as_str()
+            && session.external_id == event.session_id;
+        let child = event.metadata.get(NATIVE_CHILD) == Some(&Value::Bool(true));
+        if project && machine && (own || child) {
+            return Ok(Some(session));
+        }
+        tracing::warn!(
+            session_id = %session.id,
+            project,
+            machine,
+            own,
+            child,
+            "Deferred activation refused a delivery not bound to its session row"
+        );
+        Ok(None)
+    }
+
     /// Whether `event` is a help prompt (`gobby_help_prefix(event.data.get("prompt"))`).
     fn is_help(&self, event: &HookEvent) -> bool {
         event

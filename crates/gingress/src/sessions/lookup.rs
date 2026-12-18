@@ -52,12 +52,17 @@ pub fn bind_lookup_row(
     origin: BindingOrigin,
 ) -> Option<BoundSession> {
     event.metadata.remove("_platform_session_id");
+    event.metadata.remove("_platform_session_machine");
     event.metadata.remove("_native_subagent_binding");
     let machine = admitted_machine(scope, hub_machine);
     let row = row.filter(|row| owns_row(row, &machine))?;
     event
         .metadata
         .insert("_platform_session_id".into(), Value::String(row.id.clone()));
+    event.metadata.insert(
+        "_platform_session_machine".into(),
+        Value::String(machine.into_owned()),
+    );
     if origin == BindingOrigin::NativeChild {
         event
             .metadata
