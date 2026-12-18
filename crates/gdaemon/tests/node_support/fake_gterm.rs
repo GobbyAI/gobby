@@ -1,10 +1,10 @@
 //! Isolated terminal-host protocol double; never contacts the installed host.
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::Path,
-    process::{Child, Command},
+    process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -21,6 +21,7 @@ pub const TOKEN: &str = "node-host-fixture-token";
 pub const EPOCH: &str = "node-host-fixture-epoch";
 
 pub struct FakeGterm {
+    _launch: gobby_test_support::signed_bash::LaunchDir,
     script: Arc<Mutex<HostScript>>,
     writes: Arc<WriteGate>,
     process: Child,
@@ -91,19 +92,17 @@ impl FakeGterm {
     }
 
     pub async fn start_with_inventory(home: &Path, inventory: Vec<Value>) -> Result<Self> {
-        let binary = home.join("bin/gterm");
-        std::fs::create_dir_all(binary.parent().context("binary parent")?)?;
-        crate::host_process_fixture::install(&binary)?;
-        #[cfg(target_os = "macos")]
-        anyhow::ensure!(
-            Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-"])
-                .arg(&binary)
-                .status()?
-                .success(),
-            "sign fixture executable"
-        );
-        let mut process = Command::new(&binary).spawn()?;
+        // The executable lives in a kept launch directory, which `home/bin` names, so a
+        // late Gatekeeper scan finds it after the caller removes `home`.
+        let launch = gobby_test_support::signed_bash::launch_dir()?;
+        std::os::unix::fs::symlink(launch.path(), home.join("bin"))?;
+        let binary = launch.path().join("gterm");
+        // A shell builtin blocks without spawning another process; the held stdin keeps it.
+        gobby_test_support::signed_bash::link_signed_bash(&binary)?;
+        let mut process = Command::new(&binary)
+            .args(["-c", "read -r line"])
+            .stdin(Stdio::piped())
+            .spawn()?;
         let setup = (|| -> Result<UnixListener> {
             std::fs::write(home.join("gterm.pid"), process.id().to_string())?;
             std::fs::write(home.join("gterm-control.token"), format!("{TOKEN}\n"))?;
@@ -299,6 +298,7 @@ impl FakeGterm {
             }
         });
         Ok(Self {
+            _launch: launch,
             script,
             writes,
             process,

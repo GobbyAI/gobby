@@ -3,6 +3,7 @@
 #![cfg(unix)]
 #![allow(dead_code)]
 
+use gobby_test_support::signed_bash::{launch_dir, LaunchDir};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -30,7 +31,7 @@ static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 pub struct HostProc {
     child: Child,
     socket_dir: PathBuf,
-    owned_socket_dir: Option<tempfile::TempDir>,
+    owned_socket_dir: Option<LaunchDir>,
     pgids: Vec<i32>,
 }
 
@@ -55,7 +56,7 @@ impl HostProc {
         &self.socket_dir
     }
 
-    pub fn own_socket_dir(&mut self, dir: tempfile::TempDir) {
+    pub fn own_socket_dir(&mut self, dir: LaunchDir) {
         assert_eq!(dir.path(), self.socket_dir);
         self.owned_socket_dir = Some(dir);
     }
@@ -79,14 +80,11 @@ pub fn gterm_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_gterm"))
 }
 
-/// macOS `sockaddr_un.sun_path` is 104 bytes. Sandbox `TMPDIR` is already long,
-/// so the default `tempfile` prefix does not leave enough room for `gterm-control.sock`.
-pub fn temp_socket_dir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("g")
-        .rand_bytes(4)
-        .tempdir()
-        .expect("socket tempdir")
+/// A host socket directory. The host re-execs from a pin inside it, so it is a kept
+/// launch directory, whose short path also leaves room for `gterm-control.sock` within
+/// macOS's 104-byte `sockaddr_un.sun_path`.
+pub fn temp_socket_dir() -> LaunchDir {
+    launch_dir().expect("socket launch directory")
 }
 
 pub fn write_token(dir: &Path, token: &str) {
