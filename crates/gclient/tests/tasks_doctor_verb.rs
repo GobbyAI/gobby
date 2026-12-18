@@ -155,7 +155,7 @@ async fn doctor_reports_issues_on_stderr_and_exits_1_as_python_does() {
         output.stderr,
         concat!(
             "Found 2 tasks with invalid projects:\n",
-            "  Task t-x: Red \\x1b[31m flag (Project ID: p-gone)\n",
+            "  Task t-x: Red \\u{1b}[31m flag (Project ID: p-gone)\n",
             "  Task t-y: No project (Project ID: None)\n",
         )
     );
@@ -175,7 +175,7 @@ async fn doctor_reports_a_refusal_escaped_without_stdout() {
     let output = run(&daemon, &["doctor"], &cwd).await;
     assert_eq!((output.exit, output.stdout.as_str()), (1, ""));
     assert!(
-        output.stderr.contains("refused \\x1b[2J here"),
+        output.stderr.contains("refused \\u{1b}[2J here"),
         "{}",
         output.stderr
     );

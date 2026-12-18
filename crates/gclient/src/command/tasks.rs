@@ -36,6 +36,9 @@ mod validation_history;
 #[path = "tasks_diff.rs"]
 mod diff;
 
+#[path = "tasks_doctor.rs"]
+mod doctor;
+
 #[cfg(test)]
 #[path = "../../tests/tasks_ready_verb.rs"]
 mod ready_tests;
@@ -123,6 +126,9 @@ async fn run_in_terminal(
         }
         if verb == "diff" {
             return diff::run(rest, cwd, client).await;
+        }
+        if verb == "doctor" {
+            return doctor::run(rest, client).await;
         }
     }
     let reference = match arguments {
