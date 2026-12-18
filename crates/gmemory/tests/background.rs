@@ -170,7 +170,7 @@ async fn context(
         .expect("prepare isolated serving target");
     slot.publish_retarget(capture, binding, serving_lease)
         .expect("publish isolated serving target");
-    extensions.insert(slot);
+    extensions.insert_shared(slot);
     let (config_publisher, config) = config_channel(epoch);
     FamilyContext::new(ContextParts {
         publisher: Arc::new(NoPublisher),
@@ -958,7 +958,11 @@ fn queue_context(
     .expect("queue endpoint snapshot");
     let (_, ai_config) = watch::channel(Some(Arc::new(ai)));
     let mut extensions = Extensions::new();
-    extensions.insert_shared(AiState::new(ai_config, Arc::new(QueueSecrets), host));
+    let state = AiState::new(ai_config, Arc::new(QueueSecrets), host);
+    extensions.insert_shared(Arc::new(gobby_ai::llm::TextGenerationService::new(
+        Arc::clone(&state),
+    )));
+    extensions.insert(state);
     extensions.insert(progress);
     let (config_publisher, config) = config_channel(ConfigEpoch {
         revision: 0,

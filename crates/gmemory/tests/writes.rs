@@ -869,7 +869,7 @@ async fn projection_context(
     slot.publish_retarget(capture, binding, Arc::clone(&lease))
         .unwrap();
     let mut extensions = Extensions::new();
-    extensions.insert(slot);
+    extensions.insert_shared(slot);
     (context_with_extensions(pool, epoch, extensions), lease)
 }
 
