@@ -4,6 +4,8 @@
 mod backup;
 #[path = "graph_reads.rs"]
 mod graph_reads;
+#[path = "mark_due.rs"]
+mod mark_due;
 #[path = "mcp_descriptors.rs"]
 mod mcp_descriptors;
 #[path = "mcp_reads.rs"]

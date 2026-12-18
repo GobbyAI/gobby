@@ -85,6 +85,19 @@ impl Folder {
         )?)
     }
 
+    /// The handle comes from the create itself, so it names the owner-only folder just made. It
+    /// carries `DELETE` so the folder can later be removed through it.
+    pub(in crate::files_home) fn create_private_folder(
+        &self,
+        name: &OsStr,
+    ) -> Result<Self, FilesHomeError> {
+        Self::admit(nt::create_private_folder_at(
+            &self.0,
+            &entry_name(name)?,
+            DIRECTORY_ACCESS | DELETE,
+        )?)
+    }
+
     pub(in crate::files_home) fn create(&self, name: &OsStr) -> Result<File, FilesHomeError> {
         let created = nt::open_at(
             &self.0,
@@ -102,13 +115,34 @@ impl Folder {
         from: &OsStr,
         to: &OsStr,
     ) -> Result<(), FilesHomeError> {
+        self.rename_new_into(from, self, to)
+    }
+
+    pub(in crate::files_home) fn rename_new_into(
+        &self,
+        from: &OsStr,
+        folder: &Self,
+        to: &OsStr,
+    ) -> Result<(), FilesHomeError> {
         let (from, to) = (entry_name(from)?, entry_name(to)?);
         let file = self.deletable(&from)?;
-        Ok(nt::rename(&file, None, &to, false)?)
+        Ok(nt::rename(&file, Some(&folder.0), &to, false)?)
     }
 
     pub(in crate::files_home) fn remove(&self, name: &OsStr) -> Result<(), FilesHomeError> {
         Ok(nt::delete(&self.deletable(&entry_name(name)?)?)?)
+    }
+
+    /// Deletes `folder` through its own handle, never by name, so a swap can't redirect it. The
+    /// deletion completes when its last handle closes.
+    pub(in crate::files_home) fn remove_private_folder(
+        &self,
+        name: &OsStr,
+        folder: &Self,
+    ) -> Result<bool, FilesHomeError> {
+        entry_name(name)?;
+        nt::delete(&folder.0)?;
+        Ok(true)
     }
 
     /// Opens the file `name` itself, never what it links to, with the access a rename or a

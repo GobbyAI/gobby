@@ -7,10 +7,10 @@ use uuid::Uuid;
 
 use admission::native::NativeStartAdmission;
 use admission::{StartDisposition, StartMode, admit_session_start_verified};
-use materialize::LifecycleScope;
 use materialize::native::{
     NativeStartInputs, NativeStartRows, StartTerminalEffects, materialize_native_session_start,
 };
+use materialize::{LifecycleScope, VerifiedResume};
 use response::native::NativeSessionStartResponse;
 
 pub mod admission;
@@ -76,7 +76,12 @@ impl NativeSessionStart<'_> {
             machine,
             project,
             verified_precreated: precreated.map(|row| row.id),
-            verified_resume: verified_resume.map(VerifiedSession::session_id),
+            verified_resume: verified_resume.and_then(|proof| {
+                Some(VerifiedResume {
+                    session_id: proof.session_id(),
+                    owner: proof.resume_owner()?,
+                })
+            }),
             verified_compact,
         };
         let terminal_context = event

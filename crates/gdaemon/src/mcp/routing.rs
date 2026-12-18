@@ -14,6 +14,7 @@ use std::sync::Arc;
 use gobby_core::mcp::ToolRegistry;
 
 use super::dispatch::PreDispatch;
+use super::resolve::AliasTable;
 
 /// A tool's compiled backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +77,7 @@ impl std::error::Error for RoutingError {}
 pub struct BackendTable {
     entries: BTreeMap<ToolKey, Backend>,
     policy: Option<Arc<dyn PreDispatch>>,
+    aliases: AliasTable,
 }
 
 impl BackendTable {
@@ -98,7 +100,11 @@ impl BackendTable {
                 tool: key.tool.clone(),
             });
         }
-        Ok(Self { entries, policy })
+        Ok(Self {
+            entries,
+            policy,
+            aliases: AliasTable::bundled(),
+        })
     }
 
     /// The compiled default: every tool `registry` composes, on Proxy, with no
@@ -115,10 +121,12 @@ impl BackendTable {
         Self {
             entries,
             policy: None,
+            aliases: AliasTable::bundled(),
         }
     }
 
-    /// The compiled backend of `server:tool`; a tool with no entry is Proxy.
+    /// The compiled backend of `server:tool` exactly as named; a tool with no entry is
+    /// Proxy. Routes that take no alias select with it.
     pub fn backend(&self, server: &str, tool: &str) -> Backend {
         self.entries
             .get(&ToolKey::new(server, tool))
@@ -126,10 +134,27 @@ impl BackendTable {
             .unwrap_or(Backend::Proxy)
     }
 
+    /// The backend a route that resolves aliases selects for `server:tool`: its alias
+    /// target's, as Python replaces the alias before any lookup, so an entry keyed by an
+    /// alias is never selected there. A name that is no alias selects as [`Self::backend`].
+    pub fn resolved_backend(&self, server: &str, tool: &str) -> Backend {
+        self.backend(self.aliases.target(server).unwrap_or(server), tool)
+    }
+
     /// How a call to `server:tool` is dispatched: Native with the bound
     /// policy, or Proxy for a Proxy, Compare or missing entry.
     pub fn dispatch(&self, server: &str, tool: &str) -> Dispatch {
-        match (self.backend(server, tool), &self.policy) {
+        self.select(self.backend(server, tool))
+    }
+
+    /// How a route that resolves aliases dispatches `server:tool`, selected by
+    /// [`Self::resolved_backend`].
+    pub fn resolved_dispatch(&self, server: &str, tool: &str) -> Dispatch {
+        self.select(self.resolved_backend(server, tool))
+    }
+
+    fn select(&self, backend: Backend) -> Dispatch {
+        match (backend, &self.policy) {
             (Backend::Native, Some(policy)) => Dispatch::Native(Arc::clone(policy)),
             // `new` refuses a Native entry without a policy, and Compare
             // dispatches as Proxy while it has no binding.
@@ -140,5 +165,16 @@ impl BackendTable {
     /// Every entry in server:tool order.
     pub fn entries(&self) -> impl Iterator<Item = (&ToolKey, Backend)> {
         self.entries.iter().map(|(key, backend)| (key, *backend))
+    }
+
+    /// The table with `aliases` in place of the bundled server-name aliases.
+    pub fn with_aliases(mut self, aliases: AliasTable) -> Self {
+        self.aliases = aliases;
+        self
+    }
+
+    /// The server-name aliases callers' names resolve through.
+    pub fn aliases(&self) -> &AliasTable {
+        &self.aliases
     }
 }

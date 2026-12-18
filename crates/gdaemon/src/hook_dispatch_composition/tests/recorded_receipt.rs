@@ -121,7 +121,7 @@ impl ProcessIdentity for ReceiptLifecyclePorts {
     }
 }
 
-fn native_receipt_lifecycle() -> Arc<dyn DriverLifecycle> {
+pub(super) fn native_receipt_lifecycle() -> Arc<dyn DriverLifecycle> {
     let ports = Arc::new(ReceiptLifecyclePorts);
     Arc::new(NativeLifecycle::new(
         ports.clone(),
@@ -131,7 +131,7 @@ fn native_receipt_lifecycle() -> Arc<dyn DriverLifecycle> {
     ))
 }
 
-fn recorded_staged_case() -> Result<Value> {
+pub(super) fn recorded_staged_case() -> Result<Value> {
     let delivery: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/contracts/rules/cases/delivery.json"
@@ -571,7 +571,11 @@ async fn seed_recorded_rule(pool: &Pool, recorded: &Value, native: bool) -> Resu
     Ok(())
 }
 
-async fn insert_recorded_rule(pool: &Pool, name: &str, definition: &Value) -> Result<()> {
+pub(super) async fn insert_recorded_rule(
+    pool: &Pool,
+    name: &str,
+    definition: &Value,
+) -> Result<()> {
     pool.get()
         .await?
         .execute(
@@ -660,7 +664,7 @@ async fn execute_recorded_after_tool(
     Ok(Value::Object(outcome.response))
 }
 
-fn before_tool(session: Uuid) -> HookEvent {
+pub(super) fn before_tool(session: Uuid) -> HookEvent {
     let mut event = event(session);
     event.event_type = HookEventType::BeforeTool;
     event.data.insert("tool_name".into(), json!("Read"));

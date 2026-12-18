@@ -1,0 +1,629 @@
+{
+ "now": "2026-12-01T00:00:00+00:00",
+ "project": "00000000-0000-4000-8000-00000000aaaa",
+ "foreign": "00000000-0000-4000-8000-00000000bbbb",
+ "rows": [
+  {
+   "id": "00000000-0000-4000-8000-000000000010",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": false,
+   "content": "mkalpha rten",
+   "memory_type": "fact",
+   "created_at": "2026-03-01T00:00:00+00:00",
+   "updated_at": "2026-03-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000011",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": true,
+   "content": "mkalpha releven",
+   "memory_type": "fact",
+   "created_at": "2026-03-01T00:00:00+00:00",
+   "updated_at": "2026-03-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000012",
+   "project": "00000000-0000-4000-8000-00000000bbbb",
+   "is_global": false,
+   "hidden": false,
+   "content": "mkalpha rtwelve",
+   "memory_type": "fact",
+   "created_at": "2026-03-01T00:00:00+00:00",
+   "updated_at": "2026-03-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000013",
+   "project": "00000000-0000-4000-8000-00000000bbbb",
+   "is_global": true,
+   "hidden": false,
+   "content": "mkalpha rthirteen",
+   "memory_type": "fact",
+   "created_at": "2026-03-01T00:00:00+00:00",
+   "updated_at": "2026-03-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000014",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": false,
+   "content": "mkalpha rfourteen",
+   "memory_type": "fact",
+   "created_at": "2099-01-01T00:00:00+00:00",
+   "updated_at": "2099-01-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000015",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": false,
+   "content": "mkalpha rfifteen",
+   "memory_type": "fact",
+   "created_at": "2026-07-01T00:00:00+00:00",
+   "updated_at": "2026-07-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000020",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": false,
+   "content": "vecone",
+   "memory_type": "fact",
+   "created_at": "2026-03-01T00:00:00+00:00",
+   "updated_at": "2026-03-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000021",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": false,
+   "content": "vectwo",
+   "memory_type": "fact",
+   "created_at": "2026-03-01T00:00:00+00:00",
+   "updated_at": "2026-03-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000022",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": false,
+   "content": "vecthree",
+   "memory_type": "fact",
+   "created_at": "2026-03-01T00:00:00+00:00",
+   "updated_at": "2026-03-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000023",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": false,
+   "content": "vecfour",
+   "memory_type": "fact",
+   "created_at": "2026-03-01T00:00:00+00:00",
+   "updated_at": "2026-03-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000024",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": false,
+   "content": "vecfive",
+   "memory_type": "fact",
+   "created_at": "2026-03-01T00:00:00+00:00",
+   "updated_at": "2026-03-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000025",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": false,
+   "content": "veclow",
+   "memory_type": "fact",
+   "created_at": "2026-03-01T00:00:00+00:00",
+   "updated_at": "2026-03-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000026",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": true,
+   "content": "vechidden",
+   "memory_type": "fact",
+   "created_at": "2026-03-01T00:00:00+00:00",
+   "updated_at": "2026-03-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000027",
+   "project": "00000000-0000-4000-8000-00000000bbbb",
+   "is_global": true,
+   "hidden": false,
+   "content": "vecglobal",
+   "memory_type": "fact",
+   "created_at": "2026-03-01T00:00:00+00:00",
+   "updated_at": "2026-03-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000028",
+   "project": "00000000-0000-4000-8000-00000000bbbb",
+   "is_global": true,
+   "hidden": false,
+   "content": "vecglobaltwo",
+   "memory_type": "fact",
+   "created_at": "2026-07-01T00:00:00+00:00",
+   "updated_at": "2026-07-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000029",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": false,
+   "content": "vecfuture",
+   "memory_type": "fact",
+   "created_at": "2099-01-01T00:00:00+00:00",
+   "updated_at": "2099-01-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000030",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": true,
+   "content": "mkbeta rthirty",
+   "memory_type": "fact",
+   "created_at": "2026-05-01T00:00:00+00:00",
+   "updated_at": "2026-05-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000031",
+   "project": "00000000-0000-4000-8000-00000000bbbb",
+   "is_global": true,
+   "hidden": false,
+   "content": "mkgamma rthirtyone",
+   "memory_type": "fact",
+   "created_at": "2026-02-01T00:00:00+00:00",
+   "updated_at": "2026-02-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000032",
+   "project": "00000000-0000-4000-8000-00000000bbbb",
+   "is_global": true,
+   "hidden": false,
+   "content": "mkgamma rthirtytwo",
+   "memory_type": "fact",
+   "created_at": "2099-01-01T00:00:00+00:00",
+   "updated_at": "2099-01-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000033",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": false,
+   "content": "mkgamma rthirtythree",
+   "memory_type": "fact",
+   "created_at": "2026-03-01T00:00:00+00:00",
+   "updated_at": "2026-03-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000034",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": false,
+   "content": "mkdelta rthirtyfour",
+   "memory_type": "fact",
+   "created_at": "2026-01-01T00:00:00+00:00",
+   "updated_at": "2026-01-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000035",
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "hidden": false,
+   "content": "mkdelta rthirtyfive",
+   "memory_type": "fact",
+   "created_at": "2026-04-01T00:00:00+00:00",
+   "updated_at": "2026-04-01T00:00:00+00:00"
+  },
+  {
+   "id": "00000000-0000-4000-8000-000000000040",
+   "project": "00000000-0000-4000-8000-00000000d001",
+   "is_global": false,
+   "hidden": false,
+   "content": "veclesson",
+   "memory_type": "fact",
+   "created_at": "2026-03-01T00:00:00+00:00",
+   "updated_at": "2026-03-01T00:00:00+00:00"
+  }
+ ],
+ "cases": [
+  {
+   "name": "created_keyword_and_vector",
+   "content": "mkalpha cfresh",
+   "outcome": "created",
+   "flag": true,
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "memory_id": "00000000-0000-4000-8000-00000000ffff",
+   "created_at": "2026-12-01T00:00:00+00:00",
+   "reactivates": null,
+   "vectors": [
+    [
+     "00000000-0000-4000-8000-000000000020",
+     0.9
+    ],
+    [
+     "00000000-0000-4000-8000-000000000025",
+     0.2
+    ],
+    [
+     "00000000-0000-4000-8000-000000000026",
+     0.8
+    ],
+    [
+     "00000000-0000-4000-8000-000000000029",
+     0.7
+    ]
+   ],
+   "scheduled": true,
+   "mark_calls": [
+    {
+     "ids": [
+      "00000000-0000-4000-8000-000000000010",
+      "00000000-0000-4000-8000-000000000020",
+      "00000000-0000-4000-8000-000000000015"
+     ],
+     "expected_project_id": "00000000-0000-4000-8000-00000000aaaa"
+    }
+   ],
+   "due": [
+    "00000000-0000-4000-8000-000000000010",
+    "00000000-0000-4000-8000-000000000015",
+    "00000000-0000-4000-8000-000000000020"
+   ],
+   "logs": [],
+   "searches": [
+    {
+     "query": "mkalpha cfresh",
+     "scope": "project_only",
+     "project": "00000000-0000-4000-8000-00000000aaaa",
+     "ids": [
+      "00000000-0000-4000-8000-000000000010",
+      "00000000-0000-4000-8000-000000000014",
+      "00000000-0000-4000-8000-000000000015",
+      "00000000-0000-4000-8000-00000000ffff"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "created_top_k_cut",
+   "content": "mkzeta clonely",
+   "outcome": "created",
+   "flag": true,
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "memory_id": "00000000-0000-4000-8000-00000000ffff",
+   "created_at": "2026-12-01T00:00:00+00:00",
+   "reactivates": null,
+   "vectors": [
+    [
+     "00000000-0000-4000-8000-000000000020",
+     0.95
+    ],
+    [
+     "00000000-0000-4000-8000-000000000021",
+     0.9
+    ],
+    [
+     "00000000-0000-4000-8000-000000000022",
+     0.85
+    ],
+    [
+     "00000000-0000-4000-8000-000000000023",
+     0.8
+    ],
+    [
+     "00000000-0000-4000-8000-000000000024",
+     0.75
+    ]
+   ],
+   "scheduled": true,
+   "mark_calls": [
+    {
+     "ids": [
+      "00000000-0000-4000-8000-000000000020",
+      "00000000-0000-4000-8000-000000000021",
+      "00000000-0000-4000-8000-000000000022"
+     ],
+     "expected_project_id": "00000000-0000-4000-8000-00000000aaaa"
+    }
+   ],
+   "due": [
+    "00000000-0000-4000-8000-000000000020",
+    "00000000-0000-4000-8000-000000000021",
+    "00000000-0000-4000-8000-000000000022"
+   ],
+   "logs": [],
+   "searches": [
+    {
+     "query": "mkzeta clonely",
+     "scope": "project_only",
+     "project": "00000000-0000-4000-8000-00000000aaaa",
+     "ids": [
+      "00000000-0000-4000-8000-00000000ffff"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "flag_off",
+   "content": "mkalpha cflagoff",
+   "outcome": "created",
+   "flag": false,
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "memory_id": "00000000-0000-4000-8000-00000000ffff",
+   "created_at": "2026-12-01T00:00:00+00:00",
+   "reactivates": null,
+   "vectors": [
+    [
+     "00000000-0000-4000-8000-000000000020",
+     0.9
+    ]
+   ],
+   "scheduled": false,
+   "mark_calls": [],
+   "due": [],
+   "logs": [],
+   "searches": []
+  },
+  {
+   "name": "deduped",
+   "content": "mkalpha cdeduped",
+   "outcome": "deduped",
+   "flag": true,
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "memory_id": "00000000-0000-4000-8000-00000000ffff",
+   "created_at": "2026-12-01T00:00:00+00:00",
+   "reactivates": null,
+   "vectors": [
+    [
+     "00000000-0000-4000-8000-000000000020",
+     0.9
+    ]
+   ],
+   "scheduled": false,
+   "mark_calls": [],
+   "due": [],
+   "logs": [],
+   "searches": []
+  },
+  {
+   "name": "updated",
+   "content": "mkalpha cupdated",
+   "outcome": "updated",
+   "flag": true,
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "memory_id": "00000000-0000-4000-8000-00000000ffff",
+   "created_at": "2026-12-01T00:00:00+00:00",
+   "reactivates": null,
+   "vectors": [
+    [
+     "00000000-0000-4000-8000-000000000020",
+     0.9
+    ]
+   ],
+   "scheduled": false,
+   "mark_calls": [],
+   "due": [],
+   "logs": [],
+   "searches": []
+  },
+  {
+   "name": "no_vector_store",
+   "content": "mkalpha cnostore",
+   "outcome": "created",
+   "flag": true,
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "memory_id": "00000000-0000-4000-8000-00000000ffff",
+   "created_at": "2026-12-01T00:00:00+00:00",
+   "reactivates": null,
+   "vectors": null,
+   "scheduled": true,
+   "mark_calls": [],
+   "due": [],
+   "logs": [
+    "Background related-memory mark-due failed for 00000000-0000-4000-8000-00000000ffff: channel=vector attempts=0 detail=no vector store configured"
+   ],
+   "searches": []
+  },
+  {
+   "name": "reactivated_anchor",
+   "content": "mkbeta rthirty",
+   "outcome": "reactivated",
+   "flag": true,
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "memory_id": "00000000-0000-4000-8000-000000000030",
+   "created_at": null,
+   "reactivates": "00000000-0000-4000-8000-000000000030",
+   "vectors": [
+    [
+     "00000000-0000-4000-8000-000000000015",
+     0.9
+    ],
+    [
+     "00000000-0000-4000-8000-000000000020",
+     0.85
+    ],
+    [
+     "00000000-0000-4000-8000-000000000029",
+     0.8
+    ]
+   ],
+   "scheduled": true,
+   "mark_calls": [
+    {
+     "ids": [
+      "00000000-0000-4000-8000-000000000015",
+      "00000000-0000-4000-8000-000000000020"
+     ],
+     "expected_project_id": "00000000-0000-4000-8000-00000000aaaa"
+    }
+   ],
+   "due": [
+    "00000000-0000-4000-8000-000000000015",
+    "00000000-0000-4000-8000-000000000020"
+   ],
+   "logs": [],
+   "searches": [
+    {
+     "query": "mkbeta rthirty",
+     "scope": "project_only",
+     "project": "00000000-0000-4000-8000-00000000aaaa",
+     "ids": [
+      "00000000-0000-4000-8000-000000000030"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "global_scope",
+   "content": "mkgamma cglobal",
+   "outcome": "created",
+   "flag": true,
+   "project": "00000000-0000-4000-8000-00000000bbbb",
+   "is_global": true,
+   "memory_id": "00000000-0000-4000-8000-00000000ffff",
+   "created_at": "2026-12-01T00:00:00+00:00",
+   "reactivates": null,
+   "vectors": [
+    [
+     "00000000-0000-4000-8000-000000000027",
+     0.9
+    ],
+    [
+     "00000000-0000-4000-8000-000000000028",
+     0.85
+    ]
+   ],
+   "scheduled": true,
+   "mark_calls": [
+    {
+     "ids": [
+      "00000000-0000-4000-8000-000000000027",
+      "00000000-0000-4000-8000-000000000031",
+      "00000000-0000-4000-8000-000000000028"
+     ],
+     "expected_project_id": null
+    }
+   ],
+   "due": [
+    "00000000-0000-4000-8000-000000000027",
+    "00000000-0000-4000-8000-000000000028",
+    "00000000-0000-4000-8000-000000000031"
+   ],
+   "logs": [],
+   "searches": [
+    {
+     "query": "mkgamma cglobal",
+     "scope": "global_only",
+     "project": null,
+     "ids": [
+      "00000000-0000-4000-8000-000000000031",
+      "00000000-0000-4000-8000-000000000032",
+      "00000000-0000-4000-8000-00000000ffff"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "restored_old_anchor",
+   "content": "mkdelta crestored",
+   "outcome": "created",
+   "flag": true,
+   "project": "00000000-0000-4000-8000-00000000aaaa",
+   "is_global": false,
+   "memory_id": "00000000-0000-4000-8000-00000000ffff",
+   "created_at": "2026-03-01T00:00:00+00:00",
+   "reactivates": null,
+   "vectors": [
+    [
+     "00000000-0000-4000-8000-000000000021",
+     0.9
+    ]
+   ],
+   "scheduled": true,
+   "mark_calls": [
+    {
+     "ids": [
+      "00000000-0000-4000-8000-000000000034"
+     ],
+     "expected_project_id": "00000000-0000-4000-8000-00000000aaaa"
+    }
+   ],
+   "due": [
+    "00000000-0000-4000-8000-000000000034"
+   ],
+   "logs": [],
+   "searches": [
+    {
+     "query": "mkdelta crestored",
+     "scope": "project_only",
+     "project": "00000000-0000-4000-8000-00000000aaaa",
+     "ids": [
+      "00000000-0000-4000-8000-000000000034",
+      "00000000-0000-4000-8000-000000000035",
+      "00000000-0000-4000-8000-00000000ffff"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "review_lesson",
+   "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 9:rev-basic24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-basic\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+   "outcome": "created",
+   "flag": true,
+   "project": "00000000-0000-4000-8000-00000000d001",
+   "is_global": false,
+   "memory_id": "00000000-0000-4000-8000-00000000ffff",
+   "created_at": "2026-12-01T00:00:00+00:00",
+   "reactivates": null,
+   "vectors": [
+    [
+     "00000000-0000-4000-8000-000000000040",
+     0.9
+    ],
+    [
+     "00000000-0000-4000-8000-000000000020",
+     0.85
+    ]
+   ],
+   "scheduled": true,
+   "mark_calls": [
+    {
+     "ids": [
+      "00000000-0000-4000-8000-000000000040"
+     ],
+     "expected_project_id": "00000000-0000-4000-8000-00000000d001"
+    }
+   ],
+   "due": [
+    "00000000-0000-4000-8000-000000000040"
+   ],
+   "logs": [],
+   "searches": [
+    {
+     "query": "pattern_id check-for-none-first-0fa5afa8d5ac pattern_key review-signal-check-for-none-first-0fa5afa8d5ac finding_fingerprint 148b945c7a92ddbc occurrence_key rev-basic24 source_kind review_comment source_review guardrail_target root_cause rule_id rule_url start_line end_line diagnostic_format query_hints \"abc123\" Review Lesson Null check",
+     "scope": "project_only",
+     "project": "00000000-0000-4000-8000-00000000d001",
+     "ids": [
+      "00000000-0000-4000-8000-00000000ffff"
+     ]
+    }
+   ]
+  }
+ ]
+}

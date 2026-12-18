@@ -72,6 +72,9 @@ mod ag4_checkouts_admission;
 mod ag4_checkouts_cleanup;
 mod ag4_checkouts_delete;
 
+#[path = "ag4_cargo_target_link.rs"]
+#[cfg(unix)]
+mod ag4_cargo_target_link;
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;
 #[path = "ag4_checkouts_create.rs"]
@@ -112,6 +115,9 @@ mod child_watchdog;
 
 #[path = "cli_contract.rs"]
 mod cli_contract;
+
+#[cfg(unix)]
+mod comms_send_ops;
 
 #[path = "compare.rs"]
 mod compare;
@@ -351,6 +357,9 @@ mod mcp_proxy_compat;
 
 #[path = "mcp_registry_hook.rs"]
 mod mcp_registry_hook;
+
+#[path = "mcp_resolve.rs"]
+mod mcp_resolve;
 
 #[cfg(unix)]
 #[path = "native_daemon_notices.rs"]
