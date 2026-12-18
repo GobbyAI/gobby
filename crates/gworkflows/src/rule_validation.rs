@@ -4,7 +4,9 @@
 //! The passes follow Python's order: the context label, the schema, the definition's regexes,
 //! the rule condition, then each effect's conditions, rendered templates and `set_variable`
 //! expression. A helper never runs: [`unavailable_helper`] answers every call in a condition
-//! or a template, and a call that needs runtime context is an `unresolved` warning.
+//! or a template, and a call that needs runtime context is an `unresolved` warning. As in
+//! Python, the call is first bound to the helper's declared signature, so a reached call that
+//! cannot bind is an `evaluation` or `template` error instead.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -13,6 +15,7 @@ use std::sync::Arc;
 use ruff_python_ast::visitor::{Visitor, walk_expr};
 use serde_json::{Map, Value};
 
+use crate::condition::helpers::signatures::{bind, signature};
 use crate::condition::regex_specs::cap_patterns;
 use crate::condition::value::Value as ConditionValue;
 use crate::condition::{
@@ -25,7 +28,7 @@ use crate::engine::is_expression;
 use crate::matching::patterns;
 use crate::normalize::python_source::{ast, parse_expression};
 use crate::templates::{
-    HelperError as TemplateHelperError, RenderError, TemplateHelper, TemplateMode, Templates,
+    DryHelper, HelperError as TemplateHelperError, RenderError, TemplateMode, Templates,
 };
 
 /// The kind of problem an issue reports.
@@ -121,6 +124,12 @@ const PURE: [&str; 9] = [
 /// whatever its arguments.
 fn unavailable_helper(name: &str) -> String {
     format!("Helper '{name}' requires runtime context")
+}
+
+/// Binds a call's shape to the helper's declared signature, as Python's dry wrapper does before
+/// it answers; `Err` holds Python's binding text. A name without a signature binds.
+fn bind_call(name: &str, positional: usize, keywords: &[&str]) -> Result<(), String> {
+    signature(name).map_or(Ok(()), |params| bind(params, positional, keywords))
 }
 
 /// Validates a rule definition: an object, or a JSON string holding one.
@@ -423,6 +432,7 @@ impl<'c> DryRun<'c> {
             functions: self.functions,
             variables: self.variables,
             missing: RefCell::new(None),
+            unbound: None,
         };
         match prepared.evaluate(&mut scope).await {
             Ok(value) => Some(value.to_json()),
@@ -442,10 +452,11 @@ impl<'c> DryRun<'c> {
                 None
             }
             Err(failure) => {
+                let detail = scope.unbound.unwrap_or_else(|| reason(failure).to_owned());
                 self.push(
                     field,
                     IssueCode::Evaluation,
-                    format!("Invalid expression: {}", reason(failure)),
+                    format!("Invalid expression: {detail}"),
                     IssueLevel::Error,
                 );
                 None
@@ -512,14 +523,18 @@ impl<'c> DryRun<'c> {
             self.push(path, IssueCode::Template, message, IssueLevel::Error);
             return None;
         }
-        let mut helpers: Vec<(&str, TemplateHelper)> = Vec::new();
+        let mut helpers: Vec<(&str, DryHelper)> = Vec::new();
         for name in &calls {
             if PURE.contains(&name.as_str()) || helpers.iter().any(|(seen, _)| seen == name) {
                 continue;
             }
-            let message = unavailable_helper(name);
-            let helper: TemplateHelper =
-                Arc::new(move |_| Err(TemplateHelperError::Unavailable(message.clone())));
+            let owned = name.clone();
+            let helper: DryHelper = Arc::new(move |positional, keywords| {
+                match bind_call(&owned, positional, keywords) {
+                    Ok(()) => TemplateHelperError::Unavailable(unavailable_helper(&owned)),
+                    Err(unbound) => TemplateHelperError::Failed(unbound),
+                }
+            });
             helpers.push((name, helper));
         }
         let rendered = self
@@ -609,6 +624,8 @@ struct DryScope<'c> {
     functions: FunctionSet,
     variables: &'c Map<String, Value>,
     missing: RefCell<Option<String>>,
+    /// Python's binding text for a call that cannot bind to its helper's signature.
+    unbound: Option<String>,
 }
 
 impl Scope for DryScope<'_> {
@@ -635,7 +652,17 @@ impl Scope for DryScope<'_> {
         self.functions.admits(name) && !PURE.contains(&name)
     }
 
-    fn call<'a>(&'a mut self, name: &'a str, _args: Args) -> HelperFuture<'a> {
+    /// Binds the call's shape, never its values, then answers without running the helper.
+    fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
+        let keywords: Vec<&str> = args
+            .keywords
+            .iter()
+            .map(|(keyword, _)| &**keyword)
+            .collect();
+        if let Err(unbound) = bind_call(name, args.positional.len(), &keywords) {
+            self.unbound = Some(unbound);
+            return Box::pin(async { Err(HelperError::Exception) });
+        }
         *self.missing.get_mut() = Some(unavailable_helper(name));
         Box::pin(async { Err(HelperError::UnavailableReader) })
     }
