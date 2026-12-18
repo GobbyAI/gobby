@@ -875,7 +875,7 @@ fn a_settled_hook_that_cannot_be_marked_fails_the_pass() {
 /// and the pass fails with the file kept. Once the ledger is back, the next pass finds the
 /// mark and unlinks the file without dispatching it again. Python parity: the route marks
 /// the envelope processed (`src/gobby/servers/routes/mcp/hooks.py:326-337`), so after the
-/// drain's raise at `inbox.py:659` the next pass unlinks it as processed (`:599-602`).
+/// drain's raise at `inbox.py:659` the next pass unlinks it as processed (`:598-601`).
 #[test]
 fn a_finalized_hook_is_not_dispatched_again_after_its_mark_fails() {
     let Some(hub) = hub() else { return };
@@ -978,7 +978,7 @@ fn a_failed_pass_names_only_the_file_and_the_error_kind() {
 
 /// T-4: a settled hook whose file cannot be unlinked fails the pass and the barrier, with
 /// its mark kept. Once the inbox is writable, the next pass unlinks it without dispatch.
-/// Python parity: `unlink_envelope` (`inbox.py:677`) has no try.
+/// Python parity: `unlink_envelope` (`inbox.py:673`) has no try.
 #[test]
 fn a_settled_hook_that_cannot_be_unlinked_fails_the_pass_and_the_barrier() {
     use std::os::unix::fs::PermissionsExt;

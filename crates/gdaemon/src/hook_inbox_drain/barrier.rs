@@ -5,7 +5,10 @@
 //! Every pass runs in a task the drain owns and holds the pass lock until it ends, so a barrier
 //! that stops waiting leaves its pass running and queues nothing behind it. A hook settled by
 //! any pass renews every waiting barrier's budget from the instant it settled; a budget that
-//! has run out stays out. `stop` refuses new passes and ends the owned ones.
+//! has run out stays out. No renewal passes the hard limit from the barrier's start, which
+//! Python lacks (record.md T-17). A pass that fails, as on a ledger or inbox file error
+//! Python lets propagate, fails the barrier too (T-4). `stop` refuses new passes and ends the
+//! owned ones.
 
 use super::{Core, HubInboxDrain, SESSION_HEADER, header, nonempty, ordinary};
 use gobby_core::{family::lifecycle::HookError, recovery_step::DrainFields};
@@ -34,17 +37,30 @@ pub(super) struct Passes {
     tasks: Vec<JoinHandle<()>>,
 }
 
-/// A barrier's budget. `None` once it has run out, so no later settlement revives it.
+/// A barrier's budget. `None` once it has run out, so no later settlement revives it. Every
+/// deadline stays at or before `cap`, the hard limit from the barrier's start.
 pub(super) struct Budget {
     length: Duration,
+    cap: Option<Instant>,
     deadline: Mutex<Option<Instant>>,
 }
 
 impl Budget {
-    fn new(length: Duration, _hard: Duration, now: Instant) -> Self {
+    fn new(length: Duration, hard: Duration, now: Instant) -> Self {
+        let cap = now.checked_add(hard);
         Self {
             length,
-            deadline: Mutex::new(Some(now + length)),
+            cap,
+            deadline: Mutex::new(Self::bounded(now, length, cap)),
+        }
+    }
+
+    /// One budget from `now`, no later than `cap`. An end no `Instant` holds is left to the
+    /// other bound; with neither, the budget is spent.
+    fn bounded(now: Instant, length: Duration, cap: Option<Instant>) -> Option<Instant> {
+        match (now.checked_add(length), cap) {
+            (Some(end), Some(cap)) => Some(end.min(cap)),
+            (end, cap) => end.or(cap),
         }
     }
 
@@ -52,7 +68,7 @@ impl Budget {
     pub(super) fn renew(&self, now: Instant) {
         let mut deadline = locked(&self.deadline);
         if deadline.is_some_and(|deadline| now < deadline) {
-            *deadline = Some(now + self.length);
+            *deadline = Self::bounded(now, self.length, self.cap);
         }
     }
 
