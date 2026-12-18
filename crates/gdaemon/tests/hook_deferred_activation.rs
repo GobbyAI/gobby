@@ -927,6 +927,15 @@ fn assert_platform_session_not_activated(
         Rules::answering(rule_context()),
         None,
     )?;
+    assert_not_activated(&world, variables, delivery)
+}
+
+/// As [`assert_platform_session_not_activated`], on a `world` whose row the caller shaped.
+fn assert_not_activated(
+    world: &World,
+    variables: Value,
+    delivery: impl Fn() -> HookEvent,
+) -> Result<()> {
     let runtime = runtime()?;
     assert!(
         !runtime.block_on(world.service.has_deferred_help_activation(&delivery())),
@@ -1086,5 +1095,33 @@ fn a_launch_bound_platform_session_activates_its_first_work_prompt() -> Result<(
     assert_eq!(activated, Ok(None));
     assert_eq!(world.rules.seen().len(), 1, "one synthetic start pass");
     assert_eq!(world.variables()?[DEFERRED], json!(false));
+    Ok(())
+}
+
+#[test]
+fn an_empty_external_session_id_does_not_activate_a_row_with_an_empty_external_id() -> Result<()> {
+    // Same source, project and machine: an empty CLI session id names no session, even when
+    // the row's stored external id is empty too.
+    let empty = |mut event: HookEvent| {
+        event.session_id.clear();
+        event
+    };
+    for (variables, delivery) in [
+        (json!({DEFERRED: true}), work_prompt as fn() -> HookEvent),
+        (json!({}), help_prompt),
+    ] {
+        let world = world(
+            HUB,
+            variables.clone(),
+            Rules::answering(rule_context()),
+            None,
+        )?;
+        let mut admin = connect_readwrite_without_grant(world.hub.database.url())?;
+        admin.execute(
+            "UPDATE sessions SET external_id = '' WHERE id = $1::text::uuid",
+            &[&SESSION],
+        )?;
+        assert_not_activated(&world, variables, || empty(delivery()))?;
+    }
     Ok(())
 }
