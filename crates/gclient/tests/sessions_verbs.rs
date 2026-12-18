@@ -156,6 +156,26 @@ async fn list_rejects_unresolved_project_before_listing() {
     }
 }
 
+#[tokio::test]
+async fn list_and_stats_print_only_the_status_of_a_list_server_error() {
+    for verb in ["list", "stats"] {
+        for status in [500, 504] {
+            let daemon = MockDaemon::start("operator").await;
+            daemon.enqueue("GET", LIST_PATH, status, json!({"detail": "server detail"}));
+            let client =
+                OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+            let cwd = project_dir();
+            let output = sessions::run(&[verb.to_owned()], cwd.path(), &client).await;
+            assert_eq!(
+                (output.exit, output.stdout.as_str(), output.stderr),
+                (1, "", format!("daemon returned HTTP {status}\n")),
+                "{verb} {status}"
+            );
+            assert_eq!(daemon.requests().len(), 1, "{verb} {status}");
+        }
+    }
+}
+
 async fn show_replay(name: &str, result: Value) -> usize {
     let case = golden(name);
     let daemon = MockDaemon::start("operator").await;
@@ -609,6 +629,71 @@ async fn option_missing_its_value_prints_only_the_error_line() {
         assert_eq!(
             output.stderr,
             format!("Error: Option '{flag}' requires an argument.\n"),
+            "{args:?}"
+        );
+    }
+    assert!(daemon.requests().is_empty(), "usage errors sent no request");
+}
+
+/// Click reports a flag given a value with the error line alone, without usage.
+#[tokio::test]
+async fn flag_given_a_value_prints_only_the_error_line() {
+    let daemon = MockDaemon::start("operator").await;
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    for (args, flag) in [
+        (vec!["list", "--json=1"], "--json"),
+        (vec!["list", "--help=1"], "--help"),
+        (vec!["show", "--json=1", SESSION], "--json"),
+        (vec!["stats", "--help=1"], "--help"),
+        (vec!["approve-dirty-paths", "--help=1"], "--help"),
+    ] {
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let output = sessions::run(&args, cwd.path(), &client).await;
+        assert_eq!(
+            (output.exit, output.stdout.as_str(), output.stderr),
+            (
+                2,
+                "",
+                format!("Error: Option '{flag}' does not take a value.\n")
+            ),
+            "{args:?}"
+        );
+    }
+    assert!(daemon.requests().is_empty(), "usage errors sent no request");
+}
+
+/// Click parses every argument before it answers `--help`, so a parse error after `--help`
+/// is reported instead of the help text.
+#[tokio::test]
+async fn help_before_a_parse_error_reports_the_parse_error() {
+    let daemon = MockDaemon::start("operator").await;
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    for (args, syntax) in [
+        (vec!["list", "--help", "--bogus"], "list [OPTIONS]"),
+        (
+            vec!["show", "--help", "--bogus"],
+            "show [OPTIONS] SESSION_ID",
+        ),
+        (vec!["stats", "--help", "--bogus"], "stats [OPTIONS]"),
+        (
+            vec!["restore", "--help", "--bogus"],
+            "restore [OPTIONS] [SESSION_REF]",
+        ),
+    ] {
+        let verb = args[0];
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let output = sessions::run(&args, cwd.path(), &client).await;
+        assert_eq!(
+            (output.exit, output.stdout.as_str(), output.stderr),
+            (
+                2,
+                "",
+                format!(
+                    "Usage: gobby sessions {syntax}\nTry 'gobby sessions {verb} --help' for help.\n\nError: No such option '--bogus'.\n"
+                )
+            ),
             "{args:?}"
         );
     }

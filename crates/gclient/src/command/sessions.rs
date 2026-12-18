@@ -9,12 +9,13 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::operator::{
-    escape_terminal_multiline, escape_terminal_text, OperatorClient, OperatorOutput,
+    escape_terminal_multiline, escape_terminal_text, status_error, OperatorClient, OperatorOutput,
 };
 use super::CommandError;
 
 mod dirty_paths;
 mod restore;
+mod summarize;
 
 const LIST_PATH: &[&str] = &["api", "sessions"];
 const SHOW_PATH: &[&str] = &["api", "mcp", "gobby-sessions", "tools", "get_session"];
@@ -29,7 +30,7 @@ const GROUP_USAGE: &str = "Usage: gobby sessions [OPTIONS] COMMAND [ARGS]...";
 const LIST_USAGE: &str = "Usage: gobby sessions list [OPTIONS]";
 const SHOW_USAGE: &str = "Usage: gobby sessions show [OPTIONS] SESSION_ID";
 const STATS_USAGE: &str = "Usage: gobby sessions stats [OPTIONS]";
-const GROUP_HELP: &str = "\n\n  Manage sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  approve-dirty-paths  Let SESSION_REF write exactly PATHS, dirty with no...\n  list                 List sessions with optional filtering.\n  restore              Restore session transcript(s) from gzip archives...\n  show                 Show details for a session.\n  stats                Show session statistics.\n";
+const GROUP_HELP: &str = "\n\n  Manage sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  approve-dirty-paths  Let SESSION_REF write exactly PATHS, dirty with no...\n  list                 List sessions with optional filtering.\n  restore              Restore session transcript(s) from gzip archives...\n  show                 Show details for a session.\n  stats                Show session statistics.\n  summarize            Create a transcript-based archival summary for a...\n";
 const LIST_HELP: &str = "\n\n  List sessions with optional filtering.\n\nOptions:\n  -p, --project TEXT              Filter by project (name or UUID)\n  -s, --status [active|completed|awaiting_handoff|expired]\n                                  Filter by status\n  --source [claude|grok|codex|droid|agy]\n                                  Filter by source\n  --machine-id TEXT               Filter by client machine id\n  -n, --limit INTEGER RANGE       Max sessions to show  [x>=1]\n  --json                          Output as JSON\n  --help                          Show this message and exit.\n";
 const SHOW_HELP: &str = "\n\n  Show details for a session.\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n";
 const STATS_HELP: &str = "\n\n  Show session statistics.\n\nOptions:\n  -p, --project TEXT  Filter by project (name or UUID)\n  --help              Show this message and exit.\n";
@@ -41,6 +42,7 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
     {
         Some(("approve-dirty-paths", rest)) => return dirty_paths::run(rest, cwd, client).await,
         Some(("restore", rest)) => return restore::run(rest, cwd, client).await,
+        Some(("summarize", rest)) => return summarize::run(rest, cwd, client).await,
         _ => {}
     }
     let command = match parse(arguments) {
@@ -68,6 +70,14 @@ struct ListOptions<'a> {
     machine: Option<&'a str>,
     limit: usize,
     json: bool,
+}
+
+/// The list options whose values click checks after parsing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Checked {
+    Status = 0,
+    Source = 1,
+    Limit = 2,
 }
 
 fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
@@ -98,31 +108,33 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
         json: false,
     };
     let mut positionals = Vec::new();
+    let (mut show_help, mut order) = (false, Vec::new());
+    let mut raw: [Option<&str>; 3] = [None; 3];
     let mut scanning_options = true;
     let mut remaining = arguments.iter().map(String::as_str);
-    while let Some(raw) = remaining.next() {
-        if scanning_options && raw == "--" {
+    while let Some(argument) = remaining.next() {
+        if scanning_options && argument == "--" {
             scanning_options = false;
             continue;
         }
-        if !scanning_options || !raw.starts_with('-') || raw == "-" {
-            positionals.push(raw);
+        if !scanning_options || !argument.starts_with('-') || argument == "-" {
+            positionals.push(argument);
             continue;
         }
-        let (flag, attached) = option_parts(raw);
+        let (flag, attached) = option_parts(argument);
         match (flag, attached) {
-            ("--help", None) => return Err(stdout(format!("{syntax}{help}"))),
+            // Click answers --help only after every argument parses.
+            ("--help", None) => {
+                show_help = true;
+                continue;
+            }
             // Stats has no --json option, so it falls through to the refusal below.
             ("--json", None) if verb != "stats" => {
                 options.json = true;
                 continue;
             }
-            ("--help", Some(_)) => {
-                return Err(invalid(&format!("Option '{flag}' does not take a value.")));
-            }
-            ("--json", Some(_)) if verb != "stats" => {
-                return Err(invalid(&format!("Option '{flag}' does not take a value.")));
-            }
+            ("--help", Some(_)) => return Err(no_value(flag)),
+            ("--json", Some(_)) if verb != "stats" => return Err(no_value(flag)),
             _ => {}
         }
         let accepted = match verb.as_str() {
@@ -145,18 +157,43 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
         let value = attached
             .or_else(|| remaining.next())
             .ok_or_else(|| missing_value(flag))?;
-        match flag {
-            "-p" | "--project" => options.project = Some(value),
-            "-s" | "--status" => {
+        let checked = match flag {
+            "-p" | "--project" => {
+                options.project = Some(value);
+                continue;
+            }
+            "--machine-id" => {
+                options.machine = Some(value);
+                continue;
+            }
+            "-s" | "--status" => Checked::Status,
+            "--source" => Checked::Source,
+            "-n" | "--limit" => Checked::Limit,
+            _ => unreachable!("list option was checked"),
+        };
+        // Click keeps an option's last value and checks values in first-use order.
+        if !order.contains(&checked) {
+            order.push(checked);
+        }
+        raw[checked as usize] = Some(value);
+    }
+    if show_help {
+        return Err(stdout(format!("{syntax}{help}")));
+    }
+    for checked in order {
+        let Some(value) = raw[checked as usize] else {
+            continue;
+        };
+        match checked {
+            Checked::Status => {
                 options.status =
                     Some(choice(value, STATUSES, "'-s' / '--status'").map_err(|e| invalid(&e))?);
             }
-            "--source" => {
+            Checked::Source => {
                 options.source =
                     Some(choice(value, SOURCES, "'--source'").map_err(|e| invalid(&e))?);
             }
-            "--machine-id" => options.machine = Some(value),
-            "-n" | "--limit" => {
+            Checked::Limit => {
                 options.limit = value
                     .trim()
                     .parse::<usize>()
@@ -173,7 +210,6 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
                         ))
                     })?;
             }
-            _ => unreachable!("list option was checked"),
         }
     }
     match (verb.as_str(), positionals.as_slice()) {
@@ -276,10 +312,17 @@ async fn list_rows(
                 ("cursor_id", id.as_str()),
             ]);
         }
-        let mut response = client
+        let reply = client
             .request(Method::GET, LIST_PATH, &query, None, None)
-            .await?
-            .into_json()?;
+            .await?;
+        // A server error's body can carry internal detail: report its status alone.
+        if reply.status.is_server_error() {
+            return Err(CommandError {
+                code: 1,
+                message: status_error(reply.status),
+            });
+        }
+        let mut response = reply.into_json()?;
         let Some(Value::Array(page)) = response.get_mut("sessions").map(Value::take) else {
             return Err(CommandError::connection("invalid session list response"));
         };
@@ -622,6 +665,18 @@ fn missing_value(flag: &str) -> OperatorOutput {
         exit: 2,
         stderr: format!(
             "Error: Option '{}' requires an argument.\n",
+            escape_terminal_text(flag)
+        ),
+        ..OperatorOutput::default()
+    }
+}
+
+/// Click reports a flag given a value with the error line alone, without usage.
+fn no_value(flag: &str) -> OperatorOutput {
+    OperatorOutput {
+        exit: 2,
+        stderr: format!(
+            "Error: Option '{}' does not take a value.\n",
             escape_terminal_text(flag)
         ),
         ..OperatorOutput::default()
