@@ -156,8 +156,10 @@ fn confirmed_session_start_worker_failure_completes_without_fallback() -> anyhow
             ledger: &ledger,
             epoch_scope: EpochScope::Local,
             received_at: OffsetDateTime::UNIX_EPOCH,
+            deadline: std::time::Instant::now() + Duration::from_secs(60),
             claim_owner: ClaimOwner::New("fixture-owner"),
             active_task: None,
+            tdd_skill: None,
             observers: None,
         };
         let mut delivery = event(HookEventType::SessionStart);
@@ -289,6 +291,9 @@ async fn grok_delivery(
         Some(BindingRow {
             id: SESSION.to_string(),
             machine_id: Some(MACHINE.to_string()),
+            project_id: PROJECT.to_string(),
+            source: SessionSource::Grok.as_str().to_owned(),
+            external_id: EXTERNAL.into(),
             session_type: "terminal".into(),
             terminal_context: None,
         }),
