@@ -348,17 +348,54 @@ async fn an_invalid_template_regex_is_a_regex_error() {
     );
 }
 
-/// Python renders "b" for this pattern; the native engine has no lookaround, so the pattern is a
-/// regex error (ruling D2).
+/// Python renders "b" for this pattern; the native fallback engine accepts lookaround, so the
+/// result is the same (ruling D2, re-ruled to parity).
 #[tokio::test]
-async fn a_lookaround_template_regex_is_a_regex_error() {
+async fn a_lookaround_template_regex_renders_as_python_does() {
     let reason = r#"{{ "ab" | regex_search("(?<=a)b") }}"#;
     let report = run("fixture-lookaround", rule(None, block(reason))).await;
     assert_report!(
         &report,
-        &[("effects.0.reason", Regex, Error, None)],
+        &[],
+        json!([["block", {"type": "block", "reason": "b"}]]),
+        true,
+    );
+}
+
+#[tokio::test]
+async fn a_helper_in_a_template_is_an_unresolved_warning() {
+    let reason = "{{ tool_call_failed() }}";
+    let report = run("fixture-helper", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[(
+            "effects.0.reason",
+            Unresolved,
+            Warning,
+            Some("Helper 'tool_call_failed' requires runtime context"),
+        )],
         json!([["block", {"type": "block", "reason": reason}]]),
-        false,
+        true,
+    );
+}
+
+#[tokio::test]
+async fn a_helper_in_a_condition_is_an_unresolved_warning() {
+    let report = run(
+        "fixture-helper",
+        rule(Some("tool_call_failed()"), block("fixture")),
+    )
+    .await;
+    assert_report!(
+        &report,
+        &[(
+            "when",
+            Unresolved,
+            Warning,
+            Some("Invalid expression: Helper 'tool_call_failed' requires runtime context"),
+        )],
+        fixture_block(),
+        true,
     );
 }
 
