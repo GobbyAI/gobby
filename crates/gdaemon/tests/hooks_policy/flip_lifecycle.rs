@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::hook_ledger::Ledger;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_runtime::allow_audit::{AllowAudit, AllowAuditSettings};
 use gobby_daemon::front_door::hook_runtime::policy::{RulePasses, rule_pass};
@@ -327,5 +329,170 @@ fn drain_once_errors_after_shutdown() -> Result<()> {
     let drain = lifecycle.drain().context("Native holds the drain")?;
     let after = runtime.block_on(drain.drain_once(HORIZON_MS));
     assert!(after.is_err(), "a stopped drain refuses a pass: {after:?}");
+    Ok(())
+}
+
+/// A second hub session, distinct from `SESSION`.
+const OTHER: &str = "66666666-7777-4888-9999-aaaaaaaaaaaa";
+
+#[test]
+fn unbound_replay_without_an_envelope_machine_is_refused() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let mut envelope = envelope(SESSION, HUB);
+    envelope["input_data"] = json!({});
+    let (outcome, calls) = replay(&hub, &envelope, unbound()?)?;
+    assert_eq!(
+        outcome,
+        DispatchOutcome::BindingChanged,
+        "an envelope naming no machine is refused"
+    );
+    assert_eq!(calls, 0, "a refused replay has no effect");
+    Ok(())
+}
+
+#[test]
+fn unbound_replay_with_a_non_uuid_envelope_machine_is_refused() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let (outcome, calls) = replay(&hub, &envelope(SESSION, "not-a-machine"), unbound()?)?;
+    assert_eq!(
+        outcome,
+        DispatchOutcome::BindingChanged,
+        "an envelope machine that is not a UUID is refused"
+    );
+    assert_eq!(calls, 0, "a refused replay has no effect");
+    Ok(())
+}
+
+#[test]
+fn unbound_replay_whose_binding_names_another_hub_is_refused() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let binding = ReplayBinding {
+        hub_machine: uuid(NODE)?,
+        session: None,
+    };
+    let (outcome, calls) = replay(&hub, &envelope(SESSION, NODE), binding)?;
+    assert_eq!(
+        outcome,
+        DispatchOutcome::BindingChanged,
+        "a binding whose hub is not the home's machine is refused"
+    );
+    assert_eq!(calls, 0, "a refused replay has no effect");
+    Ok(())
+}
+
+#[test]
+fn unbound_replay_without_a_readable_hub_machine_is_refused() -> Result<()> {
+    let hub = Hub::new(None)?;
+    let (outcome, calls) = replay(&hub, &envelope(SESSION, HUB), unbound()?)?;
+    assert_eq!(
+        outcome,
+        DispatchOutcome::BindingChanged,
+        "a home with no machine id fails closed"
+    );
+    assert_eq!(calls, 0, "a refused replay has no effect");
+    Ok(())
+}
+
+#[test]
+fn bound_replay_whose_envelope_names_another_session_is_refused() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(OTHER, "claude-external-other", HUB, "claude", PROJECT)?;
+    let (outcome, calls) = replay(&hub, &envelope(OTHER, HUB), bound()?)?;
+    assert_eq!(
+        outcome,
+        DispatchOutcome::BindingChanged,
+        "the envelope's target is not the bound session"
+    );
+    assert_eq!(calls, 0, "a refused replay has no effect");
+    Ok(())
+}
+
+#[test]
+fn bound_replay_whose_target_row_is_gone_is_refused() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let (outcome, calls) = replay(&hub, &envelope(SESSION, HUB), bound()?)?;
+    assert_eq!(
+        outcome,
+        DispatchOutcome::BindingChanged,
+        "a bound session with no row is refused"
+    );
+    assert_eq!(calls, 0, "a refused replay has no effect");
+    Ok(())
+}
+
+/// Moves the bound session to another project after the drain's recheck, then replays through
+/// the admitted dispatcher.
+struct MovesThenAdmits {
+    pool: Arc<Pool>,
+    admitted: AdmittedDispatch,
+}
+
+impl ReplayDispatch for MovesThenAdmits {
+    fn dispatch<'a>(
+        &'a self,
+        envelope_id: &'a str,
+        envelope: &'a Value,
+        binding: ReplayBinding,
+    ) -> BoxFut<'a, DispatchOutcome> {
+        Box::pin(async move {
+            let moved = uuid(NODE_PROJECT).expect("a project id");
+            let session = uuid(SESSION).expect("a session id");
+            self.pool
+                .transaction::<_, TransactionError, _>(None, async |tx| {
+                    tx.execute(
+                        "UPDATE sessions SET project_id = $1 WHERE id = $2",
+                        &[&moved, &session],
+                    )
+                    .await?;
+                    Ok(())
+                })
+                .await
+                .expect("move the session to another project");
+            self.admitted.dispatch(envelope_id, envelope, binding).await
+        })
+    }
+}
+
+#[test]
+fn refused_replay_through_the_drain_settles_nothing() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let inbox = hub.home.join("hook-inbox");
+    std::fs::create_dir_all(&inbox)?;
+    let id = "n-1767225600000-flip-moved";
+    let path = inbox.join(format!("{id}.json"));
+    std::fs::write(&path, serde_json::to_vec(&envelope(SESSION, HUB))?)?;
+    let inner = Arc::new(Inner::default());
+    let dispatch = Arc::new(MovesThenAdmits {
+        pool: Arc::clone(&hub.pool),
+        admitted: AdmittedDispatch::new(
+            Arc::clone(&hub.pool),
+            hub.home.clone(),
+            Arc::clone(&inner) as Arc<dyn ReplayDispatch>,
+        ),
+    });
+    let drain = HubInboxDrain::new(
+        Arc::clone(&hub.pool),
+        hub.home.clone(),
+        inbox.clone(),
+        dispatch,
+        Arc::new(NoReceipts),
+    );
+    let runtime = runtime()?;
+    let fields = runtime
+        .block_on(drain.drain_once(HORIZON_MS))
+        .map_err(|error| anyhow!("{error:?}"))?;
+    assert_eq!(
+        inner.calls.load(Ordering::SeqCst),
+        0,
+        "the refused replay reaches no effect"
+    );
+    assert!(path.exists(), "the refused envelope stays in the inbox");
+    assert!(
+        !runtime.block_on(Ledger::new(inbox).is_processed(id))?,
+        "a refused envelope is not marked processed"
+    );
+    assert_eq!(fields.replayed, 0, "a refusal counts as no replay");
     Ok(())
 }
