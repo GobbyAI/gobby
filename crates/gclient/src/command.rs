@@ -8,6 +8,7 @@ pub mod mcp_proxy;
 pub mod memory;
 pub mod operator;
 mod refs;
+pub mod rollback;
 pub mod rules;
 pub mod sessions;
 pub mod skills;

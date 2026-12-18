@@ -18,7 +18,26 @@ pub use state::{
     burn_version, clear_hold, extend_hold, extend_pin, find_generation, hold_status, list_pins,
     pin_generation, set_hold, unpin_generation,
 };
-pub use store::{GenerationLock, retain_outgoing, retention_refusal};
+pub use store::{GenerationLock, installed_digest, retain_outgoing, retention_refusal};
+
+/// One retained generation as its manifest records it, for `gobby rollback list` and `burn`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetainedGeneration {
+    /// The generation's directory name.
+    pub id: String,
+    pub seq: u64,
+    /// The manifest's `created_at`, or null when it has none.
+    pub created_at: Value,
+    /// The manifest's member records by binary name, in manifest order.
+    pub members: Map<String, Value>,
+}
+
+/// The retained generations, oldest first, read with the store's link-skipping,
+/// no-follow scan. A store that does not exist has none.
+pub fn list_generations(bin_dir: &Path) -> io::Result<Vec<RetainedGeneration>> {
+    let _ = bin_dir;
+    Err(io::Error::other("listing generations is not implemented"))
+}
 
 #[cfg(test)]
 mod tests;

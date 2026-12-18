@@ -243,7 +243,8 @@ pub(super) fn installed_members<'a>(
         .collect()
 }
 
-pub(super) fn installed_digest(bin_dir: &Path, name: &str) -> io::Result<Option<String>> {
+/// The SHA-256 of the installed binary `name` under `bin_dir`, or `None` when it is not installed.
+pub fn installed_digest(bin_dir: &Path, name: &str) -> io::Result<Option<String>> {
     let path = bin_dir.join(native_bin_name(name));
     path.is_file()
         .then(|| release::file_digest(&path))
