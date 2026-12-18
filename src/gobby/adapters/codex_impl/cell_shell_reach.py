@@ -16,6 +16,7 @@ _PRIMITIVE_RE = re.compile(
     r"globalThis|Reflect|setTimeout|setInterval|setImmediate)\b"
 )
 _TOOLS_RE = re.compile(r"\btools\b")
+_LINE_TERMINATOR_RE = re.compile("[\n\r\u2028\u2029]")
 _STATIC_TOOL_CALL_RE = re.compile(r"\btools(?:\.[$A-Za-z_][$\w]*)+\s*\(")
 # Left in code after blanking, a slash, quote or backslash is lexical syntax this module
 # does not read: a regex literal, division, an unmatched quote, or an escape.
@@ -98,8 +99,9 @@ def _mask_inert(source: str) -> str | None:
         char = source[index]
         pair = source[index : index + 2]
         if pair == "//":
-            stop = source.find("\n", index)
-            stop = len(source) if stop == -1 else stop
+            # JavaScript ends a line comment at any line terminator, not only LF.
+            terminator = _LINE_TERMINATOR_RE.search(source, index)
+            stop = len(source) if terminator is None else terminator.start()
             _blank(chars, index, stop)
             index = stop
             continue

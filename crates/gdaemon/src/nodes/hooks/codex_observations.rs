@@ -361,13 +361,7 @@ fn pending_shell(lines: &[String], command: &str) -> Option<PendingShell> {
     }
     let chain: PendingSnapshot =
         serde_json::from_value(parser.snapshot_state()["execution_chain"].clone()).ok()?;
-    if !chain.pending_complete
-        || !chain.ambiguous_cells.is_empty()
-        || chain
-            .sessions
-            .values()
-            .any(|entry| entry.literal_command.is_none())
-    {
+    if !chain.pending_complete || !chain.ambiguous_cells.is_empty() {
         return None;
     }
 
@@ -380,10 +374,19 @@ fn pending_shell(lines: &[String], command: &str) -> Option<PendingShell> {
             pending.insert(entry.outer_call_id.as_str(), entry);
         }
     }
-    // A cell whose own launch is unreadable may run any command, so it blocks every proof.
-    if pending.iter().any(|(id, entry)| {
-        entry.literal_command.is_none()
-            && inputs.get(*id).is_some_and(|input| {
+    // An open session whose launch command is unreadable can still take typed input and run
+    // it, so it blocks every proof as a pending call does. One a cell launched names the cell.
+    let unreadable_sessions: Vec<_> = chain
+        .sessions
+        .values()
+        .filter(|entry| entry.literal_command.is_none())
+        .collect();
+    let unreadable_cell = pending
+        .values()
+        .chain(&unreadable_sessions)
+        .filter(|entry| entry.literal_command.is_none())
+        .any(|entry| {
+            inputs.get(&entry.outer_call_id).is_some_and(|input| {
                 FUNCTIONS_EXEC_NAMES.contains(&input.name.as_str())
                     && !input
                         .arguments
@@ -391,10 +394,14 @@ fn pending_shell(lines: &[String], command: &str) -> Option<PendingShell> {
                         .and_then(literal_exec_calls)
                         .is_some_and(|calls| calls.len() > 1)
             })
-    }) {
+        });
+    if unreadable_cell {
         return Some(PendingShell::Refused {
             reason: UNREADABLE_CELL.into(),
         });
+    }
+    if !unreadable_sessions.is_empty() {
+        return None;
     }
     let mut matching = None;
     for (id, entry) in pending {

@@ -15,6 +15,7 @@ static STATIC_CALL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\btools(?:\.[$A-Za-z_][$\p{L}\p{N}_]*)+[\s\x1c-\x1f]*\(")
         .expect("valid static call pattern")
 });
+const LINE_TERMINATORS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
 static AMBIGUOUS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"[/\\"'`]"#).expect("valid ambiguous syntax pattern"));
 static INERT_POLL: LazyLock<Regex> = LazyLock::new(|| {
@@ -148,7 +149,8 @@ pub(super) fn static_code(source: &str) -> Option<String> {
         let rest = &source[index..];
         let character = rest.chars().next()?;
         let end = if rest.starts_with("//") {
-            Some(index + rest.find('\n').unwrap_or(rest.len()))
+            // JavaScript ends a line comment at any line terminator, not only LF.
+            Some(index + rest.find(LINE_TERMINATORS).unwrap_or(rest.len()))
         } else if let Some(comment) = rest.strip_prefix("/*") {
             Some(index + 4 + comment.find("*/")?)
         } else if matches!(character, '\'' | '"' | '`') {
