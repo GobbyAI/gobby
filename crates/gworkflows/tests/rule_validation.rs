@@ -463,3 +463,52 @@ async fn malformed_json_text_is_a_schema_error_at_definition() {
         false,
     );
 }
+
+/// Jinja's StrictUndefined raises its undefined error on a method call, so Python warns.
+#[tokio::test]
+async fn a_method_call_on_an_undefined_template_value_is_an_unresolved_warning() {
+    let reason = "{{ fixture_missing.get('k') }}";
+    let report = run("fixture-undefined-method", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[("effects.0.reason", Unresolved, Warning, None)],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        true,
+    );
+}
+
+/// An undefined argument to a template helper is a warning in Python. The message is not
+/// compared: Python names the helper, the native validator the undefined value (ruled
+/// difference).
+#[tokio::test]
+async fn an_undefined_template_helper_argument_is_an_unresolved_warning() {
+    let reason = "{{ schema_lease_key(fixture_missing) }}";
+    let report = run("fixture-undefined-argument", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[("effects.0.reason", Unresolved, Warning, None)],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        true,
+    );
+}
+
+/// Python binds `variables` only when the caller supplies them.
+#[tokio::test]
+async fn variables_without_a_context_are_an_unresolved_warning() {
+    let report = run(
+        "fixture-no-variables",
+        rule(Some("variables.get('fixture_flag')"), block("fixture")),
+    )
+    .await;
+    assert_report!(
+        &report,
+        &[(
+            "when",
+            Unresolved,
+            Warning,
+            Some("Invalid expression: Runtime variable 'variables' is unavailable"),
+        )],
+        fixture_block(),
+        true,
+    );
+}
