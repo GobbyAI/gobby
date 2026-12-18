@@ -255,6 +255,7 @@ const FILTER: &str = "($1::uuid IS NULL OR project_id = $1)
     AND ($5::uuid IS NULL OR parent_execution_id = $5)";
 
 const STALL_TRANSITION: &str = "Stalled executions can only remain running or transition to failed";
+const STALL_MARKER: &str = "A stalled execution can only fail with a nonempty failure_error";
 
 /// Definition snapshot of exactly one execution, across every project.
 ///
@@ -441,6 +442,9 @@ impl ExecutionStore {
             || (observed_status == ExecutionStatus::Pending && status == ExecutionStatus::Failed);
         if !valid_transition {
             return Err(validation(STALL_TRANSITION));
+        }
+        if status == ExecutionStatus::Failed && failure_error.is_none_or(str::is_empty) {
+            return Err(validation(STALL_MARKER));
         }
         let status_text = status.as_str();
         let observed_text = observed_status.as_str();
