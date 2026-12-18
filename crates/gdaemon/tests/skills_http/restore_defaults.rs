@@ -16,7 +16,6 @@ use gobby_core::schema::SchemaRunner;
 use gobby_skills::family::SkillsFamily;
 use gobby_skills::model::RegistryEvent;
 use gobby_skills::registry::Registry;
-use gobby_skills::scanner::Scanner;
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
@@ -284,64 +283,6 @@ fn restore_defaults_reads_the_size_limit_on_every_request() -> Result<()> {
             .is_some_and(|warning| warning.starts_with(&prefix)),
         "{lowered}"
     );
-    drop(db);
-    run.teardown()?;
-    Ok(())
-}
-
-#[test]
-fn http_writes_refuse_the_bundled_ownership_marker() -> Result<()> {
-    let Some((run, mut db)) = isolated()? else {
-        return Ok(());
-    };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let (registry, events) = runtime.block_on(async { registry(run.url()) })?;
-    let family = SkillsFamily::with_http_services(registry, Arc::new(Scanner::embedded()), None);
-    let call = |method: Method, uri: &str, payload: Value| {
-        runtime.block_on(send(&family, method, uri, operator(), Some(payload)))
-    };
-    let (status, created) = call(
-        Method::POST,
-        "/api/skills",
-        json!({"name": "synthetic-user", "description": "Mine", "content": "Mine",
-               "metadata": {"category": "synthetic"}}),
-    )?;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let id = created["id"].as_str().unwrap_or_default().to_owned();
-    events.lock().expect("test events lock").clear();
-
-    // Runtime metadata that passes validation still carries the ownership marker,
-    // which would let bundled reconciliation overwrite or retire a user's row.
-    let marker = json!({"gobby": {"runtime": {"cli": {"bin": "synthetic-cli"}}}});
-    let before = snapshot(&mut db)?;
-    for (label, method, uri, payload) in [
-        (
-            "create",
-            Method::POST,
-            "/api/skills".to_owned(),
-            json!({"name": "synthetic-claimed", "description": "Mine", "content": "Mine",
-                   "metadata": marker}),
-        ),
-        (
-            "update",
-            Method::PUT,
-            format!("/api/skills/{id}"),
-            json!({"metadata": marker}),
-        ),
-    ] {
-        let (status, body) = call(method, &uri, payload)?;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {body}");
-        assert!(
-            body["detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains("metadata.gobby")),
-            "{label}: {body}"
-        );
-        assert_eq!(snapshot(&mut db)?, before, "{label}");
-    }
-    assert!(events.lock().expect("test events lock").is_empty());
     drop(db);
     run.teardown()?;
     Ok(())

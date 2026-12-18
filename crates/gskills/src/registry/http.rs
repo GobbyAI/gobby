@@ -378,6 +378,11 @@ impl Registry {
     pub(crate) fn http_updated(&self, id: Uuid) {
         (self.publish)(RegistryEvent::Updated { skill_id: id });
     }
+
+    /// Announce one committed bundled synchronization.
+    pub(crate) fn bulk_changed(&self) {
+        (self.publish)(RegistryEvent::BulkChanged);
+    }
 }
 
 fn wire(text: String) -> Result<Value, Failure> {

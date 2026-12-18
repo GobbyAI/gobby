@@ -20,6 +20,15 @@ const ENTRY: &str = "SKILL.md";
 const PROJECT_SYNC: &str = "project_sync";
 // Python skills/limits.py: combined selected entry and companion bytes.
 pub(crate) const MAX_SKILL_TOTAL_BYTES: usize = 10 * 1024 * 1024;
+// Python skills/authoring.py DECOMPOSITION_GUIDANCE.
+const DECOMPOSITION_GUIDANCE: &str = "Decompose this bundled instruction file:
+1. Keep SKILL.md as purpose, common path, invariants, and topic index.
+2. Move conditional detail to topic-named references.
+3. Keep each reference within the same limit.
+4. Provide the exact condition and get_skill_file call for every reference.
+5. Split semantically rather than into numbered parts.
+6. Keep normal workflows within a three-reference activation budget.
+7. Preserve expected artifacts, validators, and recovery behavior.";
 
 struct Snapshot {
     document: ParsedSkill,
@@ -37,24 +46,35 @@ struct Companion {
 
 impl Registry {
     /// Reconcile the immutable entries supplied by the host's embedded asset tree.
+    ///
+    /// One transaction publishes every entry and retires the bundled rows that left
+    /// the tree. A text above `max_content_size` draws a warning; `None` draws none.
     pub async fn reconcile_bundled_skills<'a>(
         &self,
         assets: impl IntoIterator<Item = (&'a str, &'a [u8])>,
-        _max_content_size: Option<usize>,
+        max_content_size: Option<usize>,
     ) -> Result<BundledSyncReport, DomainError> {
-        let snapshots = bundled_snapshots(assets)?;
-        // Missing bundled rows retire only after the host completes the
-        // instruction-reference migration, outside this publication step.
-        self.pool()
+        let (snapshots, warnings) = bundled_snapshots(assets, max_content_size)?;
+        if snapshots.is_empty() {
+            return Err(invalid("No embedded Skills documents"));
+        }
+        let report = self
+            .pool()
             .transaction(None, async |tx| -> Result<_, Failure> {
                 let rows = store::scope_rows(tx, None, true).await?;
+                let mut report = BundledSyncReport::default();
                 for snapshot in &snapshots {
-                    store::publish(tx, None, &rows, snapshot).await?;
+                    match store::publish(tx, None, &rows, snapshot).await? {
+                        store::Outcome::Created => report.synced += 1,
+                        store::Outcome::Updated => report.updated += 1,
+                        store::Outcome::Unchanged => report.skipped += 1,
+                    }
                 }
-                Ok(())
+                report.orphaned = store::retire_missing(tx, &rows, &rows, &snapshots).await?;
+                Ok(report)
             })
             .await?;
-        Ok(BundledSyncReport::default())
+        Ok(BundledSyncReport { warnings, ..report })
     }
 
     /// Reconcile a project from its already-admitted checkout.
@@ -101,7 +121,8 @@ impl Registry {
 
 fn bundled_snapshots<'a>(
     assets: impl IntoIterator<Item = (&'a str, &'a [u8])>,
-) -> Result<Vec<Snapshot>, DomainError> {
+    max_content_size: Option<usize>,
+) -> Result<(Vec<Snapshot>, Vec<String>), DomainError> {
     let mut groups = BTreeMap::<_, BTreeMap<_, _>>::new();
     for (key, bytes) in assets {
         let Some((folder, relative)) = key
@@ -123,8 +144,12 @@ fn bundled_snapshots<'a>(
         }
     }
     let mut snapshots = Vec::new();
+    let mut warnings = Vec::new();
     let mut names = BTreeSet::new();
     for (folder, mut files) in groups {
+        if let Some(limit) = max_content_size {
+            warnings.extend(oversized_texts(folder, &files, limit));
+        }
         let Some(document) = files.remove(ENTRY) else {
             continue;
         };
@@ -141,7 +166,31 @@ fn bundled_snapshots<'a>(
         }
         snapshots.push(snapshot);
     }
-    Ok(snapshots)
+    Ok((snapshots, warnings))
+}
+
+/// Python skills/authoring.py `find_bundled_content_violations`: the entry document and
+/// every reference, measured in characters and in UTF-8 bytes after CRLF and lone CR
+/// become LF, as Python's text read does. A text that is not UTF-8 is not measured.
+fn oversized_texts<'a>(
+    folder: &'a str,
+    files: &'a BTreeMap<&str, &[u8]>,
+    limit: usize,
+) -> impl Iterator<Item = String> + 'a {
+    files.iter().filter_map(move |(relative, bytes)| {
+        if *relative != ENTRY && !relative.starts_with("references/") {
+            return None;
+        }
+        let text = std::str::from_utf8(bytes).ok()?;
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let characters = text.chars().count();
+        (characters > limit || text.len() > limit).then(|| {
+            format!(
+                "gobby/install/shared/skills/{folder}/{relative}: {characters} characters, {} UTF-8 bytes; configured limit {limit}. {DECOMPOSITION_GUIDANCE}",
+                text.len()
+            )
+        })
+    })
 }
 
 fn portable_key(path: &str) -> bool {
