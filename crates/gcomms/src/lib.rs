@@ -17,6 +17,7 @@ pub mod rate_limiter;
 pub mod runtime;
 pub mod store;
 pub mod teams_webhook;
+pub mod telegram_actions;
 pub mod telegram_adapter;
 mod telegram_attachments;
 pub mod telegram_callbacks;
