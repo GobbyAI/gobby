@@ -167,6 +167,10 @@ impl TurnHost for FakeHost {
         Box::pin(async move {
             let chunks: &[&str] = match request.content.as_str() {
                 "block" => {
+                    output
+                        .chunk(chunk("unfinished"))
+                        .await
+                        .map_err(|_| "output closed".to_owned())?;
                     self.started.notify_one();
                     std::future::pending::<()>().await;
                     &[]
@@ -495,6 +499,56 @@ async fn superseding_clearing_deleting_and_reconfiguring_stop_speech() {
             stopped(),
         ]
     );
+}
+
+#[tokio::test]
+async fn refused_clear_delete_and_reconfigure_stop_nothing() {
+    let fixture = fixture();
+    let owner = connection(&fixture.log, PROJECT);
+    complete(&fixture, &owner, "live").await;
+    let foreign_log = Arc::new(Log::default());
+    let foreign = connection(&foreign_log, "wrong-project");
+    for frame in [
+        json!({"type":"clear_chat", "conversation_id":"shared"}),
+        json!({"type":"delete_chat", "conversation_id":"shared"}),
+        json!({"type":"set_provider", "conversation_id":"shared", "provider":"codex"}),
+    ] {
+        dispatch(&fixture.runtime, &foreign, frame).await;
+    }
+    let refusals = foreign_log
+        .entries()
+        .iter()
+        .filter(|entry| matches!(entry, Entry::Frame(frame) if frame["type"] == "error"))
+        .count();
+    assert_eq!(refusals, 3, "every foreign frame is refused");
+    assert_eq!(fixture.log.speech(), [stopped(), spoken("hello world")]);
+}
+
+#[tokio::test]
+async fn pending_project_mismatch_sets_and_stops_nothing() {
+    let fixture = fixture();
+    let operator_log = Arc::new(Log::default());
+    let mut operator = connection(&operator_log, PROJECT);
+    operator.caller = Caller::BreakGlass;
+    dispatch(
+        &fixture.runtime,
+        &operator,
+        json!({"type":"set_project", "conversation_id":"pending", "project_id":"successor-project"}),
+    )
+    .await;
+    let owner = connection(&fixture.log, PROJECT);
+    dispatch(
+        &fixture.runtime,
+        &owner,
+        json!({"type":"chat_message", "conversation_id":"pending", "request_id":"mismatch",
+               "content":"hello", "tts_enabled":true}),
+    )
+    .await;
+    fixture
+        .log
+        .wait_for(|frame| frame["type"] == "error" && frame["request_id"] == "mismatch")
+        .await;
+    assert!(fixture.log.speech().is_empty());
 }
 
 #[tokio::test]
