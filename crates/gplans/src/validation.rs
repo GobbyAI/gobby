@@ -4,9 +4,9 @@ use regex::Regex;
 
 use crate::document::{
     PlanArtifactKind, PlanDecodingError, PlanIdentityError, PlanKind, PlanManifestError,
-    PlanManifestInvariantError, PlanOutlineError, PlanSectionDetailError, PlanSectionKind,
-    collect_draft_manifest, collect_section_details, collect_section_outline, compute_fence_mask,
-    decode_plan, resolve_plan_identity, validate_manifest_invariants,
+    PlanManifestInvariantError, PlanOutlineError, PlanSectionDetailError, PlanSectionDetails,
+    PlanSectionKind, collect_draft_manifest, collect_section_details, collect_section_outline,
+    compute_fence_mask, decode_plan, resolve_plan_identity, validate_manifest_invariants,
 };
 
 static CATEGORY_ANNOTATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -25,6 +25,8 @@ pub struct PlanStructure<'a> {
     /// Titles keyed by decimal phase number with leading zeros removed.
     pub phases: BTreeMap<&'a str, String>,
     pub deliverable_count: usize,
+    /// Acceptance details of the accepted deliverable sections.
+    pub details: PlanSectionDetails<'a>,
 }
 
 #[derive(Debug)]
@@ -130,6 +132,7 @@ pub fn validate_implementation_structure<'a>(
         plan_id,
         phases,
         deliverable_count,
+        details: PlanSectionDetails::default(),
     })
 }
 
