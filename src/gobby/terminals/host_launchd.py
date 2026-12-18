@@ -9,7 +9,14 @@ plain spawn would pass.
 
 from __future__ import annotations
 
+import hashlib
+import logging
+import os
+import plistlib
+import re
+import stat
 import subprocess  # nosec B404
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +35,14 @@ LAUNCHCTL_TIMEOUT_SECONDS = 10.0
 STDERR_EXCERPT_CHARS = 200
 # `launchctl list <label>` exits with this status when the label is not loaded.
 LAUNCHCTL_NOT_FOUND_EXIT = 113
+# What `poll` reports once launchd no longer knows the label.
+_NOT_LOADED_STATUS = -1
+_LABEL_PATTERN = re.compile(re.escape(LABEL_PREFIX) + rf"\.[0-9a-f]{{{LABEL_DIGEST_CHARS}}}")
+_LISTING_LABEL = re.compile(r'^\s*"Label" = "([^"]*)";$', re.MULTILINE)
+_LISTING_PID = re.compile(r'^\s*"PID" = (\d+);$', re.MULTILINE)
+_LISTING_STATUS = re.compile(r'^\s*"LastExitStatus" = (-?\d+);$', re.MULTILINE)
+
+logger = logging.getLogger(__name__)
 
 Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 
@@ -60,11 +75,30 @@ class JobState:
 
 
 def label_for_resolved(resolved_socket_dir: str) -> str:
-    raise NotImplementedError
+    digest = hashlib.sha256(resolved_socket_dir.encode("utf-8")).hexdigest()
+    return f"{LABEL_PREFIX}.{digest[:LABEL_DIGEST_CHARS]}"
 
 
 def job_label(socket_dir: Path) -> str:
-    raise NotImplementedError
+    return label_for_resolved(str(socket_dir.resolve()))
+
+
+def _is_xml_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        code in (0x9, 0xA, 0xD)
+        or 0x20 <= code <= 0xD7FF
+        or 0xE000 <= code <= 0xFFFD
+        or 0x10000 <= code <= 0x10FFFF
+    )
+
+
+def _require_xml_text(values: Sequence[str]) -> None:
+    # Fail closed: a value XML 1.0 cannot carry refuses the job; it is never
+    # dropped or altered. The refusal names no value.
+    for value in values:
+        if not all(_is_xml_char(ch) for ch in value):
+            raise LaunchdRefusedError("forbidden_character")
 
 
 def plist_bytes(
@@ -75,19 +109,120 @@ def plist_bytes(
     log_path: Path,
     cwd: Path,
 ) -> bytes:
-    raise NotImplementedError
+    _require_xml_text([label, str(cwd), str(log_path), *argv, *env.keys(), *env.values()])
+    document: dict[str, object] = {
+        "Label": label,
+        "ProgramArguments": list(argv),
+        "EnvironmentVariables": dict(env),
+        "WorkingDirectory": str(cwd),
+        "StandardOutPath": str(log_path),
+        "StandardErrorPath": str(log_path),
+        "RunAtLoad": True,
+        "KeepAlive": False,
+        "ProcessType": "Interactive",
+        "AbandonProcessGroup": True,
+    }
+    return plistlib.dumps(document)
 
 
 def prepare_launchd_dir(socket_dir: Path, *, uid: int) -> Path:
-    raise NotImplementedError
+    directory = socket_dir / LAUNCHD_DIR_NAME
+    try:
+        # Created at its final mode, so there is no window with looser bits.
+        os.mkdir(directory, 0o700)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise LaunchdRefusedError("unsafe_directory") from exc
+    info = directory.lstat()
+    # Refuse, never repair: a symlink, a non-directory, a foreign owner or any
+    # group/other bit means someone else may control what launchd reads.
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+        raise LaunchdRefusedError("unsafe_directory")
+    return directory
+
+
+def _plist_name(label: str) -> str:
+    if not _LABEL_PATTERN.fullmatch(label):
+        raise LaunchdRefusedError("invalid_label")
+    return f"{label}.plist"
+
+
+def _open_directory(directory: Path) -> int:
+    try:
+        return os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise LaunchdRefusedError("unsafe_directory") from exc
 
 
 def write_plist(directory: Path, label: str, data: bytes) -> Path:
-    raise NotImplementedError
+    name = _plist_name(label)
+    dir_fd = _open_directory(directory)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+        except FileExistsError as exc:
+            raise LaunchdRefusedError("plist_exists") from exc
+        except OSError as exc:
+            raise LaunchdRefusedError("plist_unwritable") from exc
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+        except BaseException:
+            os.unlink(name, dir_fd=dir_fd)
+            raise
+    finally:
+        os.close(dir_fd)
+    return directory / name
+
+
+def _remove_plist(directory: Path, label: str) -> None:
+    # unlink removes a symlink itself and never follows it.
+    dir_fd = _open_directory(directory)
+    try:
+        os.unlink(_plist_name(label), dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _excerpt(text: str) -> str:
+    printable = "".join(ch if ch.isprintable() else " " for ch in text)
+    return printable.strip()[:STDERR_EXCERPT_CHARS]
+
+
+def _run(runner: Runner, argv: list[str]) -> subprocess.CompletedProcess[str]:
+    # Errors name the verb only: launchctl argv carries paths and the label.
+    verb = argv[1]
+    try:
+        return runner(argv)
+    except subprocess.TimeoutExpired as exc:
+        raise LaunchdBootstrapError("launchctl_timeout", verb) from exc
+    except OSError as exc:
+        raise LaunchdBootstrapError("launchctl_unavailable", verb) from exc
 
 
 def job_state(label: str, *, runner: Runner) -> JobState:
-    raise NotImplementedError
+    completed = _run(runner, [LAUNCHCTL_PATH, "list", label])
+    if completed.returncode == LAUNCHCTL_NOT_FOUND_EXIT:
+        return JobState(loaded=False, pid=None, last_exit_status=None)
+    if completed.returncode != 0:
+        raise LaunchdBootstrapError("list_failed", f"exit {completed.returncode}")
+    out = completed.stdout or ""
+    # Fail closed: a listing that does not name this label is never read as
+    # "not loaded" or "no host".
+    label_match = _LISTING_LABEL.search(out)
+    if label_match is None or label_match.group(1) != label:
+        raise LaunchdBootstrapError("unreadable_listing")
+    pid_match = _LISTING_PID.search(out)
+    status_match = _LISTING_STATUS.search(out)
+    return JobState(
+        loaded=True,
+        pid=int(pid_match.group(1)) if pid_match else None,
+        last_exit_status=int(status_match.group(1)) if status_match else None,
+    )
 
 
 class LaunchdHostJob:
@@ -104,7 +239,21 @@ class LaunchdHostJob:
         self._runner = runner
 
     def poll(self) -> int | None:
-        raise NotImplementedError
+        try:
+            state = job_state(self.label, runner=self._runner)
+        except LaunchdError:
+            # An unreadable record keeps the host counted as running, so the
+            # caller never rotates the token under a live host.
+            return None
+        if state.pid is not None:
+            return None
+        if not state.loaded:
+            return _NOT_LOADED_STATUS
+        return state.last_exit_status if state.last_exit_status is not None else 0
+
+
+def _bootout(label: str, *, runner: Runner, uid: int) -> subprocess.CompletedProcess[str]:
+    return _run(runner, [LAUNCHCTL_PATH, "bootout", f"gui/{uid}/{label}"])
 
 
 def launch_host_job(
@@ -117,19 +266,91 @@ def launch_host_job(
     runner: Runner,
     uid: int,
 ) -> LaunchdHostJob:
-    raise NotImplementedError
+    label = job_label(socket_dir)
+    data = plist_bytes(label=label, argv=argv, env=env, log_path=log_path, cwd=cwd)
+    directory = prepare_launchd_dir(socket_dir, uid=uid)
+    state = job_state(label, runner=runner)
+    if state.pid is not None:
+        raise LaunchdHostLiveError("host_running")
+    if state.loaded:
+        # A loaded label with no process is a finished host; bootstrap refuses
+        # a label that is still loaded.
+        _bootout(label, runner=runner, uid=uid)
+    _remove_plist(directory, label)
+    path = write_plist(directory, label, data)
+    try:
+        completed = _run(runner, [LAUNCHCTL_PATH, "bootstrap", f"gui/{uid}", str(path)])
+    finally:
+        _remove_plist(directory, label)
+    if completed.returncode != 0:
+        raise LaunchdBootstrapError(
+            "bootstrap_failed",
+            f"exit {completed.returncode}: {_excerpt(completed.stderr or '')}",
+        )
+    return LaunchdHostJob(label, runner=runner)
+
+
+def launch_or_none(
+    *,
+    socket_dir: Path,
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    log_path: Path,
+    cwd: Path,
+    runner: Runner,
+) -> LaunchdHostJob | None:
+    """Launch the job, or return None after one warning so the caller spawns plainly.
+
+    A host launchd reports running is never bypassed: that error propagates.
+    The plain spawn that follows a refusal keeps its own single-owner guard
+    (pidfile, socket and ping), so a host launchd could not report is not doubled.
+    """
+    try:
+        return launch_host_job(
+            socket_dir=socket_dir,
+            argv=argv,
+            env=env,
+            log_path=log_path,
+            cwd=cwd,
+            runner=runner,
+            uid=os.getuid(),
+        )
+    except LaunchdHostLiveError:
+        raise
+    except LaunchdError as exc:
+        logger.warning(
+            "gterm host launchd job %s unavailable (%s); using the plain spawn",
+            job_label(socket_dir),
+            exc.kind,
+        )
+        return None
 
 
 def bootout_exited_job(label: str, *, runner: Runner, uid: int) -> bool:
-    raise NotImplementedError
+    """Remove launchd's record of a finished host; never touch a running one."""
+    try:
+        state = job_state(label, runner=runner)
+        if not state.loaded or state.pid is not None:
+            return False
+        return _bootout(label, runner=runner, uid=uid).returncode == 0
+    except LaunchdError as exc:
+        logger.warning("gterm host launchd job %s not booted out (%s)", label, exc.kind)
+        return False
 
 
 def system_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    raise NotImplementedError
+    # Explicit argv, no shell; on timeout subprocess.run kills and reaps the child.
+    return subprocess.run(  # nosec B603
+        list(argv),
+        capture_output=True,
+        text=True,
+        timeout=LAUNCHCTL_TIMEOUT_SECONDS,
+        check=False,
+    )
 
 
 def platform_runner() -> Runner | None:
-    raise NotImplementedError
+    return system_runner if sys.platform == "darwin" else None
 
 
 __all__ = [
@@ -145,6 +366,7 @@ __all__ = [
     "job_label",
     "job_state",
     "launch_host_job",
+    "launch_or_none",
     "platform_runner",
     "plist_bytes",
     "prepare_launchd_dir",

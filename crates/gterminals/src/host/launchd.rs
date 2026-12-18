@@ -7,10 +7,15 @@
 //! host's environment is what the plain spawn passes, minus the supervisor
 //! descriptor, which names nothing inside a launchd job.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 
 use super::HostOptions;
 
@@ -30,6 +35,10 @@ pub const STDERR_EXCERPT_CHARS: usize = 200;
 /// `launchctl list <label>` exits with this status when the label is not loaded.
 pub const NOT_FOUND_EXIT: i32 = 113;
 
+/// Keys the job's environment never inherits from the daemon.
+const STRIPPED_ENV: [&str; 3] = ["GOBBY_SUPERVISOR_FD", "GOBBY_PANE_ID", "GOBBY_PANE_REF"];
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchctlOutput {
     pub status: i32,
@@ -47,14 +56,59 @@ pub trait Launchctl: Send + Sync + std::fmt::Debug {
 pub struct SystemLaunchctl;
 
 impl Launchctl for SystemLaunchctl {
-    fn run(&self, _argv: &[OsString]) -> std::io::Result<LaunchctlOutput> {
-        todo!("pair 1 GREEN")
+    fn run(&self, argv: &[OsString]) -> std::io::Result<LaunchctlOutput> {
+        let Some(args) = argv.get(1..) else {
+            return Err(std::io::Error::other("empty launchctl argv"));
+        };
+        // The program is always the fixed absolute path; argv[0] is not trusted.
+        let mut child = Command::new(LAUNCHCTL)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdout = drain(child.stdout.take());
+        let stderr = drain(child.stderr.take());
+        let deadline = Instant::now() + LAUNCHCTL_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "launchctl timed out",
+                ));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        };
+        Ok(LaunchctlOutput {
+            status: status.code().unwrap_or(-1),
+            stdout: stdout.join().unwrap_or_default(),
+            stderr: stderr.join().unwrap_or_default(),
+        })
     }
+}
+
+fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
 }
 
 /// The launchctl runner the daemon uses: macOS only.
 pub fn platform_launchctl() -> Option<Arc<dyn Launchctl>> {
-    None
+    if cfg!(target_os = "macos") {
+        Some(Arc::new(SystemLaunchctl))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +116,7 @@ pub enum Refusal {
     ForbiddenCharacter,
     UnsafeDirectory,
     PlistExists,
+    InvalidLabel,
 }
 
 impl Refusal {
@@ -70,6 +125,7 @@ impl Refusal {
             Self::ForbiddenCharacter => "forbidden_character",
             Self::UnsafeDirectory => "unsafe_directory",
             Self::PlistExists => "plist_exists",
+            Self::InvalidLabel => "invalid_label",
         }
     }
 }
@@ -113,8 +169,9 @@ pub struct JobState {
     pub last_exit_status: Option<i32>,
 }
 
-/// What the plain spawn would run, as one job.
-#[derive(Debug, Clone)]
+/// What the plain spawn would run, as one job. It carries argv and the whole
+/// environment, so it deliberately has no `Debug`: it is never formatted.
+#[derive(Clone)]
 pub struct JobSpec<'a> {
     pub socket_dir: &'a Path,
     pub argv: &'a [OsString],
@@ -123,59 +180,411 @@ pub struct JobSpec<'a> {
     pub cwd: &'a Path,
 }
 
-pub fn label_for_resolved(_resolved_socket_dir: &str) -> String {
-    todo!("pair 1 GREEN")
+pub fn label_for_resolved(resolved_socket_dir: &str) -> String {
+    let digest = Sha256::digest(resolved_socket_dir.as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{LABEL_PREFIX}.{}", &hex[..LABEL_DIGEST_CHARS])
 }
 
-pub fn job_label(_socket_dir: &Path) -> std::io::Result<String> {
-    todo!("pair 1 GREEN")
+pub fn job_label(socket_dir: &Path) -> std::io::Result<String> {
+    let resolved = std::fs::canonicalize(socket_dir)?;
+    let resolved = resolved.to_str().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "socket dir is not UTF-8")
+    })?;
+    Ok(label_for_resolved(resolved))
+}
+
+fn is_job_label(label: &str) -> bool {
+    label
+        .strip_prefix(LABEL_PREFIX)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(|digest| {
+            digest.len() == LABEL_DIGEST_CHARS
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
 }
 
 /// The argv the plain spawn runs for `options`.
-pub fn host_argv(_options: &HostOptions) -> Vec<OsString> {
-    todo!("pair 1 GREEN")
+pub fn host_argv(options: &HostOptions) -> Vec<OsString> {
+    let mut argv = vec![
+        options.binary_path.clone().into_os_string(),
+        OsString::from("host"),
+        OsString::from("--socket-dir"),
+        options.socket_dir.clone().into_os_string(),
+    ];
+    argv.extend(options.spawn_args.iter().map(OsString::from));
+    argv
 }
 
 /// The plain spawn's environment from `base`, minus the supervisor descriptor.
 pub fn host_environment(
-    _base: impl IntoIterator<Item = (OsString, OsString)>,
-    _options: &HostOptions,
+    base: impl IntoIterator<Item = (OsString, OsString)>,
+    options: &HostOptions,
 ) -> Vec<(OsString, OsString)> {
-    todo!("pair 1 GREEN")
+    let log = options.socket_dir.join("logs").join("gterm.log");
+    let mut set: Vec<(OsString, OsString)> =
+        vec![(OsString::from("GTERM_LOG_FILE"), log.into_os_string())];
+    if let Some(home) = &options.gobby_home {
+        set.push((OsString::from("GOBBY_HOME"), home.clone().into_os_string()));
+    }
+    let mut environment: Vec<(OsString, OsString)> = base
+        .into_iter()
+        .filter(|(key, _)| {
+            !STRIPPED_ENV.iter().any(|stripped| key == stripped)
+                && !set.iter().any(|(set_key, _)| set_key == key)
+        })
+        .collect();
+    environment.extend(set);
+    environment
 }
 
-pub fn plist_xml(_label: &str, _spec: &JobSpec<'_>) -> Result<Vec<u8>, LaunchdError> {
-    todo!("pair 1 GREEN")
+/// XML 1.0 text: valid UTF-8 and only characters the spec allows. Rust `char`
+/// excludes surrogates, so only the C0 controls and U+FFFE/U+FFFF remain.
+fn xml_text(value: &OsStr) -> Result<&str, LaunchdError> {
+    let text = value
+        .to_str()
+        .ok_or(LaunchdError::Refused(Refusal::ForbiddenCharacter))?;
+    let allowed = |ch: char| {
+        matches!(ch, '\t' | '\n' | '\r') || (ch >= ' ' && !matches!(ch, '\u{FFFE}' | '\u{FFFF}'))
+    };
+    if text.chars().all(allowed) {
+        Ok(text)
+    } else {
+        Err(LaunchdError::Refused(Refusal::ForbiddenCharacter))
+    }
 }
 
-pub fn prepare_dir(_socket_dir: &Path, _uid: u32) -> Result<PathBuf, LaunchdError> {
-    todo!("pair 1 GREEN")
+fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
-pub fn write_plist(_dir: &Path, _label: &str, _data: &[u8]) -> Result<PathBuf, LaunchdError> {
-    todo!("pair 1 GREEN")
+pub fn plist_xml(label: &str, spec: &JobSpec<'_>) -> Result<Vec<u8>, LaunchdError> {
+    // Validate every written string before producing any output (fail closed).
+    let label = xml_text(OsStr::new(label))?;
+    let cwd = xml_text(spec.cwd.as_os_str())?;
+    let log = xml_text(spec.log_path.as_os_str())?;
+    let argv = spec
+        .argv
+        .iter()
+        .map(|arg| xml_text(arg))
+        .collect::<Result<Vec<_>, _>>()?;
+    let env = spec
+        .env
+        .iter()
+        .map(|(key, value)| Ok((xml_text(key)?, xml_text(value)?)))
+        .collect::<Result<Vec<_>, LaunchdError>>()?;
+
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n",
+    );
+    let string = |xml: &mut String, key: &str, value: &str| {
+        xml.push_str(&format!(
+            "\t<key>{key}</key>\n\t<string>{}</string>\n",
+            escape(value)
+        ));
+    };
+    string(&mut xml, "Label", label);
+    xml.push_str("\t<key>ProgramArguments</key>\n\t<array>\n");
+    for arg in argv {
+        xml.push_str(&format!("\t\t<string>{}</string>\n", escape(arg)));
+    }
+    xml.push_str("\t</array>\n\t<key>EnvironmentVariables</key>\n\t<dict>\n");
+    for (key, value) in env {
+        xml.push_str(&format!(
+            "\t\t<key>{}</key>\n\t\t<string>{}</string>\n",
+            escape(key),
+            escape(value)
+        ));
+    }
+    xml.push_str("\t</dict>\n");
+    string(&mut xml, "WorkingDirectory", cwd);
+    string(&mut xml, "StandardOutPath", log);
+    string(&mut xml, "StandardErrorPath", log);
+    xml.push_str(
+        "\t<key>RunAtLoad</key>\n\t<true/>\n\
+         \t<key>KeepAlive</key>\n\t<false/>\n\
+         \t<key>ProcessType</key>\n\t<string>Interactive</string>\n\
+         \t<key>AbandonProcessGroup</key>\n\t<true/>\n\
+         </dict>\n</plist>\n",
+    );
+    Ok(xml.into_bytes())
 }
 
-pub fn job_state(_launchctl: &dyn Launchctl, _label: &str) -> Result<JobState, LaunchdError> {
-    todo!("pair 1 GREEN")
+pub fn prepare_dir(socket_dir: &Path, uid: u32) -> Result<PathBuf, LaunchdError> {
+    let dir = socket_dir.join(LAUNCHD_DIR_NAME);
+    // Created at its final mode, so there is no window with looser bits.
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(LaunchdError::Refused(Refusal::UnsafeDirectory)),
+    }
+    // Refuse, never repair: a symlink, a non-directory, a foreign owner or any
+    // group/other bit means someone else may control what launchd reads.
+    let meta = std::fs::symlink_metadata(&dir)
+        .map_err(|_| LaunchdError::Refused(Refusal::UnsafeDirectory))?;
+    if !meta.file_type().is_dir()
+        || meta.uid() != uid
+        || meta.permissions().mode() & 0o7777 != 0o700
+    {
+        return Err(LaunchdError::Refused(Refusal::UnsafeDirectory));
+    }
+    Ok(dir)
+}
+
+fn plist_path(dir: &Path, label: &str) -> Result<PathBuf, LaunchdError> {
+    if !is_job_label(label) {
+        return Err(LaunchdError::Refused(Refusal::InvalidLabel));
+    }
+    Ok(dir.join(format!("{label}.plist")))
+}
+
+pub fn write_plist(dir: &Path, label: &str, data: &[u8]) -> Result<PathBuf, LaunchdError> {
+    let path = plist_path(dir, label)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => LaunchdError::Refused(Refusal::PlistExists),
+            _ => LaunchdError::Refused(Refusal::UnsafeDirectory),
+        })?;
+    if file.write_all(data).is_err() {
+        drop(file);
+        remove_plist(&path);
+        return Err(LaunchdError::Refused(Refusal::UnsafeDirectory));
+    }
+    Ok(path)
+}
+
+/// `unlink` removes a symlink itself and never follows it.
+fn remove_plist(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// Deletes the written plist on every exit path, unwinding included.
+struct PlistGuard(PathBuf);
+
+impl Drop for PlistGuard {
+    fn drop(&mut self) {
+        remove_plist(&self.0);
+    }
+}
+
+fn run(launchctl: &dyn Launchctl, argv: &[&OsStr]) -> Result<LaunchctlOutput, LaunchdError> {
+    let argv: Vec<OsString> = argv.iter().map(|arg| arg.to_os_string()).collect();
+    launchctl
+        .run(&argv)
+        .map_err(|_| LaunchdError::LaunchctlFailed)
+}
+
+fn field<T: std::str::FromStr>(listing: &str, key: &str) -> Option<Option<T>> {
+    let prefix = format!("\"{key}\" = ");
+    for line in listing.lines() {
+        if let Some(value) = line.trim().strip_prefix(&prefix) {
+            return Some(value.strip_suffix(';').and_then(|value| value.parse().ok()));
+        }
+    }
+    None
+}
+
+pub fn job_state(launchctl: &dyn Launchctl, label: &str) -> Result<JobState, LaunchdError> {
+    let output = run(
+        launchctl,
+        &[OsStr::new(LAUNCHCTL), OsStr::new("list"), OsStr::new(label)],
+    )?;
+    if output.status == NOT_FOUND_EXIT {
+        return Ok(JobState {
+            loaded: false,
+            pid: None,
+            last_exit_status: None,
+        });
+    }
+    if output.status != 0 {
+        return Err(LaunchdError::LaunchctlFailed);
+    }
+    // Fail closed: a listing that does not name this label, or whose PID or
+    // status is unreadable, is never read as "not loaded" or "no host".
+    let quoted = format!("\"{label}\"");
+    if field::<String>(&output.stdout, "Label") != Some(Some(quoted)) {
+        return Err(LaunchdError::LaunchctlFailed);
+    }
+    let pid = match field::<u32>(&output.stdout, "PID") {
+        None => None,
+        Some(Some(pid)) => Some(pid),
+        Some(None) => return Err(LaunchdError::LaunchctlFailed),
+    };
+    let last_exit_status = match field::<i32>(&output.stdout, "LastExitStatus") {
+        None => None,
+        Some(Some(status)) => Some(status),
+        Some(None) => return Err(LaunchdError::LaunchctlFailed),
+    };
+    Ok(JobState {
+        loaded: true,
+        pid,
+        last_exit_status,
+    })
+}
+
+fn bootout(launchctl: &dyn Launchctl, uid: u32, label: &str) -> Result<bool, LaunchdError> {
+    let target = format!("gui/{uid}/{label}");
+    let output = run(
+        launchctl,
+        &[
+            OsStr::new(LAUNCHCTL),
+            OsStr::new("bootout"),
+            OsStr::new(&target),
+        ],
+    )?;
+    Ok(output.status == 0)
+}
+
+fn excerpt(stderr: &str) -> String {
+    let printable: String = stderr
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    printable
+        .trim()
+        .chars()
+        .take(STDERR_EXCERPT_CHARS)
+        .collect()
 }
 
 /// Bootstrap the host job and return its label.
 pub fn launch(
-    _launchctl: &dyn Launchctl,
-    _uid: u32,
-    _spec: &JobSpec<'_>,
+    launchctl: &dyn Launchctl,
+    uid: u32,
+    spec: &JobSpec<'_>,
 ) -> Result<String, LaunchdError> {
-    todo!("pair 1 GREEN")
+    let label =
+        job_label(spec.socket_dir).map_err(|_| LaunchdError::Refused(Refusal::UnsafeDirectory))?;
+    let data = plist_xml(&label, spec)?;
+    let dir = prepare_dir(spec.socket_dir, uid)?;
+    let state = job_state(launchctl, &label)?;
+    if state.pid.is_some() {
+        return Err(LaunchdError::HostRunning);
+    }
+    if state.loaded {
+        // A loaded label with no process is a finished host; bootstrap refuses
+        // a label that is still loaded.
+        bootout(launchctl, uid, &label)?;
+    }
+    // Sweep a plist a crashed launch left behind; only inside the checked dir.
+    remove_plist(&plist_path(&dir, &label)?);
+    let path = write_plist(&dir, &label, &data)?;
+    let _guard = PlistGuard(path.clone());
+    let domain = format!("gui/{uid}");
+    let output = run(
+        launchctl,
+        &[
+            OsStr::new(LAUNCHCTL),
+            OsStr::new("bootstrap"),
+            OsStr::new(&domain),
+            path.as_os_str(),
+        ],
+    )?;
+    if output.status != 0 {
+        return Err(LaunchdError::BootstrapFailed(format!(
+            "exit {}: {}",
+            output.status,
+            excerpt(&output.stderr)
+        )));
+    }
+    Ok(label)
 }
 
 /// Boot out `label` only when launchd shows no host running under it.
 pub fn bootout_exited(
-    _launchctl: &dyn Launchctl,
-    _uid: u32,
-    _label: &str,
+    launchctl: &dyn Launchctl,
+    uid: u32,
+    label: &str,
 ) -> Result<bool, LaunchdError> {
-    todo!("pair 1 GREEN")
+    let state = job_state(launchctl, label)?;
+    if !state.loaded || state.pid.is_some() {
+        return Ok(false);
+    }
+    bootout(launchctl, uid, label)
+}
+
+fn current_uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+/// A label for a warning: a digest, so it names no path. Never the JobSpec.
+fn warning_label(socket_dir: &Path) -> String {
+    job_label(socket_dir).unwrap_or_else(|_| LABEL_PREFIX.to_owned())
+}
+
+/// Start the host as a job for `options`. `Ok(Some(label))` is a bootstrapped
+/// job; `Ok(None)` means take the plain spawn (one warning, label and kind
+/// only). A host launchd reports running is never bypassed: that is an error.
+pub(super) fn spawn_job(
+    options: &HostOptions,
+    launchctl: &dyn Launchctl,
+) -> Result<Option<String>, super::HostFailure> {
+    let argv = host_argv(options);
+    let env = host_environment(std::env::vars_os(), options);
+    let log_path = options.socket_dir.join("logs").join("gterm.log");
+    let launched = std::env::current_dir()
+        .map_err(|_| LaunchdError::Refused(Refusal::UnsafeDirectory))
+        .and_then(|cwd| {
+            launch(
+                launchctl,
+                current_uid(),
+                &JobSpec {
+                    socket_dir: &options.socket_dir,
+                    argv: &argv,
+                    env: &env,
+                    log_path: &log_path,
+                    cwd: &cwd,
+                },
+            )
+        });
+    match launched {
+        Ok(label) => Ok(Some(label)),
+        Err(error) if !error.falls_back() => Err(super::HostFailure::PreAdoptionIo(
+            "launchd reports a gterm host running under its job label".into(),
+        )),
+        Err(error) => {
+            eprintln!(
+                "gterm host launchd job {} unavailable ({}); using the plain spawn",
+                warning_label(&options.socket_dir),
+                error.kind()
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// After an explicit drain, remove launchd's record of the finished job.
+pub(super) fn bootout_after_drain(launchctl: &dyn Launchctl, socket_dir: &Path) {
+    let Ok(label) = job_label(socket_dir) else {
+        return;
+    };
+    if let Err(error) = bootout_exited(launchctl, current_uid(), &label) {
+        eprintln!(
+            "gterm host launchd job {label} not booted out ({})",
+            error.kind()
+        );
+    }
 }
 
 #[cfg(test)]

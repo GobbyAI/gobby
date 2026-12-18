@@ -32,6 +32,7 @@ from gobby.terminals.host_event_reader import InputActivitySink, arm_events
 from gobby.terminals.host_events import HostEventStream
 from gobby.terminals.host_identity import PidIdentity, is_live_gterm, pid_matches_ping
 from gobby.terminals.host_launchd import Runner as LaunchctlRunner
+from gobby.terminals.host_launchd import bootout_exited_job, job_label, launch_or_none
 from gobby.terminals.host_protocol import (
     CONTROL_PROTOCOL_VERSION,
     CONTROL_TOKEN_FILE_NAME,
@@ -344,6 +345,14 @@ class TerminalHostManager(HostShutdown):
             return
         self.host_drained = True
         await self._drain_host()
+        if self._launchctl_runner is not None:
+            # launchd keeps a finished job's record; a running one is never touched.
+            await asyncio.to_thread(
+                bootout_exited_job,
+                job_label(self.socket_dir),
+                runner=self._launchctl_runner,
+                uid=os.getuid(),
+            )
         await self.close_clients()
         self.running = False
         self.host_pid = None
@@ -770,21 +779,33 @@ class TerminalHostManager(HostShutdown):
         env["GTERM_LOG_FILE"] = str(log_path)
         total = self.config.max_attachments_total
         total_args = [] if total is None else ["--max-attachments-total", str(total)]
+        argv = [
+            binary,
+            "host",
+            "--socket-dir",
+            str(self.socket_dir),
+            *total_args,
+            "--max-attachments-per-terminal",
+            str(self.config.max_attachments_per_terminal),
+            "--native-scrollback-max-lines",
+            str(self.config.native_scrollback_max_lines),
+            "--native-scrollback-max-bytes",
+            str(self.config.native_scrollback_max_bytes),
+        ]
+        if self._launchctl_runner is not None:
+            job = launch_or_none(
+                socket_dir=self.socket_dir,
+                argv=argv,
+                env=env,
+                log_path=log_path,
+                cwd=Path.cwd(),
+                runner=self._launchctl_runner,
+            )
+            if job is not None:
+                return job
         with log_path.open("a", encoding="utf-8") as log_file:
             return __import__("subprocess").Popen(  # nosec B603
-                [
-                    binary,
-                    "host",
-                    "--socket-dir",
-                    str(self.socket_dir),
-                    *total_args,
-                    "--max-attachments-per-terminal",
-                    str(self.config.max_attachments_per_terminal),
-                    "--native-scrollback-max-lines",
-                    str(self.config.native_scrollback_max_lines),
-                    "--native-scrollback-max-bytes",
-                    str(self.config.native_scrollback_max_bytes),
-                ],
+                argv,
                 stdin=__import__("subprocess").DEVNULL,
                 stdout=log_file,
                 stderr=log_file,
