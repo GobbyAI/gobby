@@ -284,7 +284,7 @@ impl std::error::Error for SwapFailure {
     }
 }
 
-/// Install signed staged copies by rename, then settle members already installed.
+/// Install signed staged copies by link and rename, then settle members already installed.
 ///
 /// Retention, swaps, settlement and provenance share the generation lock.
 /// Settlement runs in set order and must not reacquire that lock. Its failure
@@ -531,7 +531,18 @@ fn replace_binary(
         Err(error) => return Err(error),
     }
 
-    if let Err(replace) = rename(staged, &bin_dir.join(native_bin_name(member))) {
+    // Install a second name of the staged inode, never the stage itself: a probed stage path
+    // must still exist for a deferred exec scan. One fresh inode replaces the installed name.
+    let name = native_bin_name(member);
+    let link = bin_dir.join(format!(".{name}-install-{}", uuid::Uuid::new_v4().simple()));
+    let installed = fs::hard_link(staged, &link).and_then(|()| {
+        rename(&link, &bin_dir.join(&name)).inspect_err(|_| {
+            if let Err(error) = fs::remove_file(&link) {
+                log::warn!("could not remove install link {}: {error}", link.display());
+            }
+        })
+    });
+    if let Err(replace) = installed {
         if let Some(backup) = backup
             && let Err(restore) = fs::rename(backup.path().join("receipt"), &receipt)
         {

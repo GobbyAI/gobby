@@ -250,3 +250,36 @@ fn shell_overlay_restores_launcher() {
         env.get("GOBBY_CARGO_ORIGINAL_ZDOTDIR")
     );
 }
+
+/// A live run's launcher keeps its inode across preparations with the same bytes: a deferred
+/// Gatekeeper exec scan of the previous launcher must not find its path deleted and recreated.
+/// Changed bytes are still rewritten.
+#[test]
+fn repeated_preparation_keeps_unchanged_assets_in_place() {
+    use std::os::unix::fs::MetadataExt;
+
+    let run = Run::new();
+    run.prepare(&run.path_env(text(&run.bin))).unwrap();
+    let launcher = run.assets.join("cargo-bin").join("cargo");
+    let runner = run.assets.join("cargo-runner.mjs");
+    let inode = |path: &Path| fs::symlink_metadata(path).unwrap().ino();
+    let (launcher_inode, runner_inode) = (inode(&launcher), inode(&runner));
+
+    run.prepare(&run.path_env(text(&run.bin))).unwrap();
+    assert_eq!(inode(&launcher), launcher_inode);
+    assert_eq!(inode(&runner), runner_inode);
+    assert_eq!(mode(&launcher), 0o500);
+    assert_eq!(mode(&runner), 0o400);
+
+    let moved = run.bin.parent().unwrap().join("moved-bin");
+    fs::create_dir_all(&moved).unwrap();
+    fs::copy(run.bin.join("cargo"), moved.join("cargo")).unwrap();
+    fs::set_permissions(moved.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    run.prepare(&run.path_env(text(&moved))).unwrap();
+    assert!(
+        fs::read_to_string(&launcher)
+            .unwrap()
+            .contains(&quote(&text(&moved.join("cargo"))))
+    );
+    assert_eq!(mode(&launcher), 0o500);
+}
