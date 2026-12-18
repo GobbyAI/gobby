@@ -93,7 +93,8 @@ impl StepStatus {
 }
 
 /// One execution row. `Debug` shows whether the inputs, outputs, resume token,
-/// continuation prompt, `definition_json` and `review_json` are present, never their values.
+/// continuation prompt, `definition_json`, `review_json` and `failure_error` are present, never
+/// their values.
 #[derive(Clone, PartialEq)]
 pub struct PipelineExecution {
     pub id: Uuid,
@@ -111,6 +112,9 @@ pub struct PipelineExecution {
     pub continuation_prompt: Option<String>,
     pub definition_json: Option<Value>,
     pub review_json: Option<Value>,
+    /// The failure text a native writer stored when it marked the run failed. Python rows
+    /// leave it NULL.
+    pub failure_error: Option<String>,
 }
 
 impl std::fmt::Debug for PipelineExecution {
@@ -157,6 +161,10 @@ impl std::fmt::Debug for PipelineExecution {
                 "review_json",
                 &format_args!("{}", present(&self.review_json)),
             )
+            .field(
+                "failure_error",
+                &format_args!("{}", present(&self.failure_error)),
+            )
             .finish()
     }
 }
@@ -186,6 +194,7 @@ impl PipelineExecution {
             continuation_prompt: column(row, "continuation_prompt")?,
             definition_json: column(row, "definition_json")?,
             review_json: column(row, "review_json")?,
+            failure_error: column(row, "failure_error")?,
         })
     }
 }
@@ -246,6 +255,7 @@ const FILTER: &str = "($1::uuid IS NULL OR project_id = $1)
     AND ($5::uuid IS NULL OR parent_execution_id = $5)";
 
 const STALL_TRANSITION: &str = "Stalled executions can only remain running or transition to failed";
+const STALL_MARKER: &str = "A stalled execution can only fail with a nonempty failure_error";
 
 /// Definition snapshot of exactly one execution, across every project.
 ///
@@ -358,6 +368,36 @@ impl ExecutionStore {
         resume_token: Option<&str>,
         outputs_json: Option<&str>,
     ) -> Result<Option<PipelineExecution>, DomainError> {
+        self.write_status(execution_id, status, resume_token, outputs_json, None)
+            .await
+    }
+
+    /// Mark a non-terminal run failed, storing `failure_error` as its failure marker in the
+    /// same UPDATE.
+    pub async fn fail_execution(
+        &self,
+        execution_id: Uuid,
+        outputs_json: Option<&str>,
+        failure_error: &str,
+    ) -> Result<Option<PipelineExecution>, DomainError> {
+        self.write_status(
+            execution_id,
+            ExecutionStatus::Failed,
+            None,
+            outputs_json,
+            Some(failure_error),
+        )
+        .await
+    }
+
+    async fn write_status(
+        &self,
+        execution_id: Uuid,
+        status: ExecutionStatus,
+        resume_token: Option<&str>,
+        outputs_json: Option<&str>,
+        failure_error: Option<&str>,
+    ) -> Result<Option<PipelineExecution>, DomainError> {
         let status_text = status.as_str();
         let terminal = status.is_terminal();
         let row = self
@@ -366,6 +406,7 @@ impl ExecutionStore {
                  SET status = $1,
                      resume_token = COALESCE($2, resume_token),
                      outputs_json = COALESCE($3::text::jsonb, outputs_json),
+                     failure_error = COALESCE($7::text, failure_error),
                      completed_at = CASE WHEN $4::boolean THEN statement_timestamp()
                                          ELSE completed_at END,
                      updated_at = statement_timestamp()
@@ -380,6 +421,7 @@ impl ExecutionStore {
                     &terminal,
                     &execution_id,
                     &self.project_id,
+                    &failure_error,
                 ],
             )
             .await?;
@@ -393,12 +435,16 @@ impl ExecutionStore {
         observed_status: ExecutionStatus,
         observed_updated_at: DateTime<Utc>,
         outputs_json: Option<&str>,
+        failure_error: Option<&str>,
     ) -> Result<Option<PipelineExecution>, DomainError> {
         let valid_transition = (observed_status == ExecutionStatus::Running
             && matches!(status, ExecutionStatus::Running | ExecutionStatus::Failed))
             || (observed_status == ExecutionStatus::Pending && status == ExecutionStatus::Failed);
         if !valid_transition {
             return Err(validation(STALL_TRANSITION));
+        }
+        if status == ExecutionStatus::Failed && failure_error.is_none_or(str::is_empty) {
+            return Err(validation(STALL_MARKER));
         }
         let status_text = status.as_str();
         let observed_text = observed_status.as_str();
@@ -412,6 +458,8 @@ impl ExecutionStore {
                         "UPDATE pipeline_executions
                          SET status = $1,
                              outputs_json = COALESCE($2::text::jsonb, outputs_json),
+                             failure_error = CASE WHEN $3::boolean THEN $8::text
+                                                  ELSE failure_error END,
                              completed_at = CASE WHEN $3::boolean THEN statement_timestamp()
                                                  ELSE completed_at END,
                              updated_at = statement_timestamp()
@@ -428,6 +476,7 @@ impl ExecutionStore {
                             &self.project_id,
                             &observed_text,
                             &observed_updated_at,
+                            &failure_error,
                         ],
                     )
                     .await?;
@@ -454,7 +503,8 @@ impl ExecutionStore {
         let row = self
             .write_opt(
                 "UPDATE pipeline_executions
-                 SET status = $1, completed_at = NULL, updated_at = statement_timestamp()
+                 SET status = $1, completed_at = NULL, failure_error = NULL,
+                     updated_at = statement_timestamp()
                  WHERE id = $2
                    AND status = $3
                    AND ($4::uuid IS NULL OR project_id = $4)

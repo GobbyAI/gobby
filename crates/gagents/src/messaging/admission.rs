@@ -563,6 +563,18 @@ pub trait DefinitionSource: Send + Sync {
         role: &'a str,
         project_id: Uuid,
     ) -> BoxFut<'a, Result<Option<DefinitionFacts>, DomainError>>;
+
+    /// [`Self::enabled`] read inside the caller's transaction. A source that reads the
+    /// database overrides it, so a caller holding row locks takes no second connection; the
+    /// default reads through [`Self::enabled`].
+    fn enabled_in<'a>(
+        &'a self,
+        _tx: &'a Transaction<'_>,
+        role: &'a str,
+        project_id: Uuid,
+    ) -> BoxFut<'a, Result<Option<DefinitionFacts>, DomainError>> {
+        self.enabled(role, project_id)
+    }
 }
 
 /// A session's durable seat row, before any definition lookup.
@@ -585,6 +597,20 @@ impl SeatRow {
             _ => Ok(None),
         }
     }
+
+    /// [`Self::definition`] read inside the caller's transaction.
+    pub(crate) async fn definition_in(
+        &self,
+        tx: &Transaction<'_>,
+        definitions: &dyn DefinitionSource,
+    ) -> Result<Option<DefinitionFacts>, DomainError> {
+        match self.role.as_deref() {
+            Some(role) if !role.is_empty() => {
+                definitions.enabled_in(tx, role, self.project_id).await
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 /// The seat rows of `ids` (Python `_SEATS` and `operator_terminal`,
@@ -595,17 +621,26 @@ pub(crate) async fn seat_rows(pool: &Pool, ids: &[Uuid]) -> Result<Vec<SeatRow>,
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = pool
-        .transaction(None, async |tx| {
-            tx.query(
-                "SELECT s.id, s.project_id, s.agent_run_id IS NOT NULL, \
-                 COALESCE(s.agent_depth, 0) <> 0, v.variables ->> '_agent_type' \
-                 FROM sessions s LEFT JOIN session_variables v ON v.session_id = s.id \
-                 WHERE s.id = ANY($1)",
-                &[&ids],
-            )
-            .await
-        })
+    pool.transaction(None, async |tx| {
+        Ok::<_, TransactionError>(seat_rows_in(tx, ids).await)
+    })
+    .await
+    .map_err(DomainError::internal)?
+}
+
+/// [`seat_rows`] read inside the caller's transaction.
+pub(crate) async fn seat_rows_in(
+    tx: &Transaction<'_>,
+    ids: &[Uuid],
+) -> Result<Vec<SeatRow>, DomainError> {
+    let rows = tx
+        .query(
+            "SELECT s.id, s.project_id, s.agent_run_id IS NOT NULL, \
+             COALESCE(s.agent_depth, 0) <> 0, v.variables ->> '_agent_type' \
+             FROM sessions s LEFT JOIN session_variables v ON v.session_id = s.id \
+             WHERE s.id = ANY($1)",
+            &[&ids],
+        )
         .await
         .map_err(DomainError::internal)?;
     let mut seats = Vec::with_capacity(rows.len());

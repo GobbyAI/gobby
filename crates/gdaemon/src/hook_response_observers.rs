@@ -64,6 +64,19 @@ impl<'a> NativeResponseObservers<'a> {
             settings,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_publisher(
+        enricher: &'a dyn ResponseObservers,
+        publisher: &'a dyn FramePublisher,
+        settings: &'a HookBroadcastSettings,
+    ) -> Self {
+        Self {
+            enricher,
+            publisher,
+            settings: Some(settings),
+        }
+    }
 }
 
 impl ResponseObservers for NativeResponseObservers<'_> {

@@ -46,6 +46,7 @@ impl CompletionReads {
             status,
             outputs_json,
             continuation_prompt,
+            failure_error,
             ..
         } = run;
         let prompt = continuation_prompt.as_deref();
@@ -59,8 +60,10 @@ impl CompletionReads {
                 execution_result(status.as_str(), &pipeline_name, outputs_json, None, prompt)
             }
             ExecutionStatus::Failed => {
-                let error = match stored_error(outputs_json.as_ref()) {
-                    Some(error) => error.to_owned(),
+                let error = match failure_error
+                    .or_else(|| stored_error(outputs_json.as_ref()).map(str::to_owned))
+                {
+                    Some(error) => error,
                     None => self.failed_steps_error(completion_id).await?,
                 };
                 execution_result(status.as_str(), &pipeline_name, None, Some(&error), prompt)
@@ -150,12 +153,12 @@ pub(super) fn execution_result(
     result
 }
 
-/// The error a failed run stored as its only output, which the failure handler writes.
+/// The error a failed run stored as its only output, read only when the row carries no
+/// failure marker (a Python-written row).
 ///
-/// Known divergence: a run whose failed steps leave one string output named `error` stores
-/// the same shape, so this read reports that output while the live notification reports the
-/// failed steps. The stored row cannot tell the two apart. The wait host does not go live
-/// until the executor stores an explicit failure marker and this read uses it.
+/// Known divergence for those rows: a run whose failed steps leave one string output named
+/// `error` stores the same shape, so this read reports that output while the live
+/// notification reports the failed steps. Native rows carry the marker, which is read first.
 fn stored_error(outputs: Option<&Value>) -> Option<&str> {
     let outputs = outputs?.as_object()?;
     if outputs.len() != 1 {

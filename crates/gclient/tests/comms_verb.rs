@@ -11,6 +11,9 @@ use crate::command::operator::cli_golden::CliGolden;
 use crate::command::operator::{OperatorClient, OperatorOutput};
 use crate::mock_daemon::MockDaemon;
 
+#[path = "comms_send_verb.rs"]
+mod send;
+
 const SLACK: &str = "c5b00000-0000-4000-8000-000000000001";
 const RETIRED: &str = "c5b00000-0000-4000-8000-000000000002";
 /// The three spellings that read the channel list.

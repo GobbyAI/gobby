@@ -57,6 +57,9 @@ mod project_metadata_windows;
 #[path = "public_boundary.rs"]
 mod public_boundary;
 
+#[path = "redaction.rs"]
+mod redaction;
+
 #[cfg(feature = "route-family")]
 #[path = "route_claims.rs"]
 mod route_claims;

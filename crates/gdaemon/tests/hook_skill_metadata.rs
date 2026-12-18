@@ -325,6 +325,59 @@ fn storage_and_definition_failures_are_errors() -> Result<()> {
 }
 
 #[test]
+fn malformed_skill_metadata_is_an_error_for_exclusions() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.skill(None, "fixture-a", true, &json!({}))?;
+    rig.variables(SESSION, &json!({"_agent_type": "fixture-agent"}))?;
+
+    for (selector, valid, malformed) in [
+        (
+            "category:hidden",
+            json!({"gobby": {"category": "hidden"}}),
+            json!({"gobby": "hidden"}),
+        ),
+        (
+            "category:hidden",
+            json!({"gobby": {"category": "hidden"}}),
+            json!({"gobby": {"category": 7}}),
+        ),
+        (
+            "tag:hidden",
+            json!({"gobby": {"tags": ["hidden"]}}),
+            json!({"gobby": {"tags": [7]}}),
+        ),
+    ] {
+        rig.sql("DELETE FROM skills WHERE name = 'fixture-b'; DELETE FROM agent_definitions WHERE name = 'fixture-agent'",
+        )?;
+        rig.definition(
+            None,
+            "fixture-agent",
+            &excluding("fixture-agent", &[selector]),
+        )?;
+        rig.skill(None, "fixture-b", true, &valid)?;
+        assert_eq!(
+            rig.excluded(Some(PROJECT))?,
+            names(&["fixture-b"]),
+            "{selector} {valid}"
+        );
+
+        rig.sql("DELETE FROM skills WHERE name = 'fixture-b'")?;
+        rig.skill(None, "fixture-b", true, &malformed)?;
+        let excluded = rig.excluded(Some(PROJECT))?;
+        assert!(
+            matches!(excluded, Err(HandlerError::Handler { .. })),
+            "{selector} {malformed}: {excluded:?}"
+        );
+        let listed = rig.runtime.block_on(
+            rig.source
+                .excluded_names(Some(uuid(PROJECT)?), uuid(SESSION)?),
+        );
+        assert!(listed.is_err(), "{selector} {malformed}: {listed:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn list_skills_exclusions_match_the_hook_answer() -> Result<()> {
     let rig = Rig::new()?;
     for name in ["fixture-a", "fixture-b"] {

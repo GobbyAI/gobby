@@ -11,11 +11,11 @@ use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use gobby_core::redaction::redact_and_bound;
 use gobby_core::route_family::BoxFut;
 use tokio::task::JoinHandle;
 
 use crate::adapter::{AdapterError, ChannelAdapter, InboundDelivery, InboundMessage};
-use crate::redaction::redact_and_bound;
 use crate::runtime::RetryPolicy;
 
 /// The poll interval of a channel that sets none (`polling.py:26`).

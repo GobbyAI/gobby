@@ -12,6 +12,7 @@ use super::release::{
 };
 use super::stage::{COMPANION_MEMBERS, StagedCandidate, StagingDirectory};
 use super::stamps::write_stamp;
+use super::trust::trusted_bin_dir;
 use crate::installed_set::{SET_MEMBERS, native_bin_name};
 use crate::version_pins::MANAGED_BIN_VERSION_PINS;
 
@@ -60,7 +61,7 @@ fn swap_component_locked(
     request: ComponentSwapRequest<'_>,
     probe_version: impl Fn(&Path) -> Option<String>,
 ) -> io::Result<SwapReport> {
-    let bin_dir = request.bin_dir.canonicalize()?;
+    let bin_dir = trusted_bin_dir(request.bin_dir)?;
     let lock = GenerationLock::acquire(&bin_dir)?;
     let staged = request.staged;
     let name = staged.member;
@@ -413,7 +414,7 @@ pub(super) struct PreparedSwap<'a> {
 
 impl<'a> PreparedSwap<'a> {
     pub(super) fn new(request: SwapRequest<'a>) -> io::Result<Self> {
-        let bin_dir = request.bin_dir.canonicalize()?;
+        let bin_dir = trusted_bin_dir(request.bin_dir)?;
         let mut ordered = Vec::with_capacity(SET_MEMBERS.len());
         for name in SET_MEMBERS {
             let mut entries = request

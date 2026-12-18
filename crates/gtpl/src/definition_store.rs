@@ -244,14 +244,29 @@ pub(crate) async fn get_by_name(
     name: &str,
     project_id: Option<&str>,
 ) -> Result<Option<StoredRow>, ReadFailed> {
-    let sql = format!(
+    let client = pool.get().await?;
+    let row = client
+        .query_opt(&by_name_sql(), &[&name, &project_id])
+        .await?;
+    row.as_ref().map(StoredRow::from_row).transpose()
+}
+
+/// [`get_by_name`] inside the caller's transaction.
+async fn get_by_name_in(
+    tx: &Transaction<'_>,
+    name: &str,
+    project_id: Option<&str>,
+) -> Result<Option<StoredRow>, ReadFailed> {
+    let row = tx.query_opt(&by_name_sql(), &[&name, &project_id]).await?;
+    row.as_ref().map(StoredRow::from_row).transpose()
+}
+
+fn by_name_sql() -> String {
+    format!(
         "{SELECT_HYDRATED} WHERE a.name = $1 \
          AND (a.project_id = $2::text::uuid OR a.project_id IS NULL) \
          AND a.deleted_at IS NULL ORDER BY a.project_id IS NULL LIMIT 1"
-    );
-    let client = pool.get().await?;
-    let row = client.query_opt(&sql, &[&name, &project_id]).await?;
-    row.as_ref().map(StoredRow::from_row).transpose()
+    )
 }
 
 /// The stored effective agent and its inline step workflow, if any.
@@ -338,6 +353,23 @@ pub async fn enabled_definition(
     let row = get_by_name(pool, name, Some(&project_id.to_string()))
         .await
         .map_err(|_| DefinitionUnread::Failed)?;
+    enabled_body(row)
+}
+
+/// [`enabled_definition`] read inside the caller's transaction, so a caller holding row
+/// locks takes no second connection.
+pub async fn enabled_definition_in(
+    tx: &Transaction<'_>,
+    name: &str,
+    project_id: Uuid,
+) -> Result<Option<AgentDefinitionBody>, DefinitionUnread> {
+    let row = get_by_name_in(tx, name, Some(&project_id.to_string()))
+        .await
+        .map_err(|_| DefinitionUnread::Failed)?;
+    enabled_body(row)
+}
+
+fn enabled_body(row: Option<StoredRow>) -> Result<Option<AgentDefinitionBody>, DefinitionUnread> {
     let Some(StoredRow { name, mut body, .. }) = row.filter(|row| row.enabled) else {
         return Ok(None);
     };

@@ -14,6 +14,7 @@ use super::operator::{
 use super::CommandError;
 
 mod dirty_paths;
+mod restore;
 
 const LIST_PATH: &[&str] = &["api", "sessions"];
 const SHOW_PATH: &[&str] = &["api", "mcp", "gobby-sessions", "tools", "get_session"];
@@ -28,17 +29,19 @@ const GROUP_USAGE: &str = "Usage: gobby sessions [OPTIONS] COMMAND [ARGS]...";
 const LIST_USAGE: &str = "Usage: gobby sessions list [OPTIONS]";
 const SHOW_USAGE: &str = "Usage: gobby sessions show [OPTIONS] SESSION_ID";
 const STATS_USAGE: &str = "Usage: gobby sessions stats [OPTIONS]";
-const GROUP_HELP: &str = "\n\n  Manage sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  approve-dirty-paths  Let SESSION_REF write exactly PATHS, dirty with no...\n  list                 List sessions with optional filtering.\n  show                 Show details for a session.\n  stats                Show session statistics.\n";
+const GROUP_HELP: &str = "\n\n  Manage sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  approve-dirty-paths  Let SESSION_REF write exactly PATHS, dirty with no...\n  list                 List sessions with optional filtering.\n  restore              Restore session transcript(s) from gzip archives...\n  show                 Show details for a session.\n  stats                Show session statistics.\n";
 const LIST_HELP: &str = "\n\n  List sessions with optional filtering.\n\nOptions:\n  -p, --project TEXT              Filter by project (name or UUID)\n  -s, --status [active|completed|awaiting_handoff|expired]\n                                  Filter by status\n  --source [claude|grok|codex|droid|agy]\n                                  Filter by source\n  --machine-id TEXT               Filter by client machine id\n  -n, --limit INTEGER RANGE       Max sessions to show  [x>=1]\n  --json                          Output as JSON\n  --help                          Show this message and exit.\n";
 const SHOW_HELP: &str = "\n\n  Show details for a session.\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n";
 const STATS_HELP: &str = "\n\n  Show session statistics.\n\nOptions:\n  -p, --project TEXT  Filter by project (name or UUID)\n  --help              Show this message and exit.\n";
 
 pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
-    if let Some(("approve-dirty-paths", rest)) = arguments
+    match arguments
         .split_first()
         .map(|(verb, rest)| (verb.as_str(), rest))
     {
-        return dirty_paths::run(rest, cwd, client).await;
+        Some(("approve-dirty-paths", rest)) => return dirty_paths::run(rest, cwd, client).await,
+        Some(("restore", rest)) => return restore::run(rest, cwd, client).await,
+        _ => {}
     }
     let command = match parse(arguments) {
         Ok(command) => command,

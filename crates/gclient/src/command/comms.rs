@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 
+use gobby_core::redaction::{redact_and_bound, redact_for_attachment, MAX_LOG_ATTACHMENT_BYTES};
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Map, Value};
 
@@ -76,7 +77,32 @@ Options:
   --yes   Confirm the action without prompting.
   --help  Show this message and exit.
 ";
+const SEND_HELP: &str = "
+  Send a message to a specific channel.
+
+Options:
+  --redact  Scrub secrets and home paths, then cut the message to Telegram's
+            message-length limit. For alerts that quote log lines.
+  --help    Show this message and exit.
+";
+const ATTACH_HELP: &str = "
+  Send stdin as a redacted text document, or a short omission note when it is
+  too big.
+
+  Secrets and home paths are scrubbed first. Content over 64 KiB after
+  redaction is not sent; the channel gets a one-line note instead.
+
+Options:
+  --caption TEXT  Short caption for the document.
+  --help          Show this message and exit.
+";
 const CONFIRM_REMOVE: &str = "Are you sure you want to remove this channel?";
+/// Telegram's message-length limit, which `send --redact` cuts to (Python's
+/// `TELEGRAM_MAX_MESSAGE_LENGTH`; gcomms holds the adapter's own copy).
+const TELEGRAM_MAX_MESSAGE_LENGTH: usize = 4096;
+/// The most standard input `attach` reads. Redaction can shrink text, so more than the
+/// attachment cap is read, but past this the input is omitted unread.
+const MAX_ATTACH_INPUT_BYTES: usize = 16 * MAX_LOG_ATTACHMENT_BYTES;
 /// The bytes Python's two-digit color codes add to a styled cell. Its table counts them.
 const COLOR_WIDTH: usize = 9;
 
@@ -121,6 +147,16 @@ const REMOVE: Spec = Spec {
     path: "comms channels remove",
     options: "[OPTIONS] NAME",
     help: REMOVE_HELP,
+};
+const SEND: Spec = Spec {
+    path: "comms send",
+    options: "[OPTIONS] CHANNEL_NAME MESSAGE",
+    help: SEND_HELP,
+};
+const ATTACH: Spec = Spec {
+    path: "comms attach",
+    options: "[OPTIONS] CHANNEL_NAME FILENAME",
+    help: ATTACH_HELP,
 };
 
 /// How a channel type's prompt reads its answer, and where the answer goes.
@@ -180,7 +216,7 @@ fn questions(channel_type: &str) -> Option<&'static [(Ask, &'static str, &'stati
 }
 
 /// Run the words after `comms`. Prompts read from `console`, which shows what is printed
-/// before each one; the output holds the rest. `send` and `attach` are not ported yet.
+/// before each one; the output holds the rest. `attach` reads the rest of the input.
 pub async fn run(
     arguments: &[String],
     client: &OperatorClient,
@@ -199,6 +235,8 @@ async fn dispatch(
 ) -> Result<OperatorOutput, OperatorOutput> {
     let (spec, rest) = match COMMS.subcommand(arguments)? {
         ("status", rest) => (STATUS, rest),
+        ("send", rest) => return send(rest, client).await,
+        ("attach", rest) => return attach(rest, client, console).await,
         ("channels", rest) => match CHANNELS.subcommand(rest)? {
             ("list", rest) => (LIST, rest),
             ("list-default", rest) => (LIST_DEFAULT, rest),
@@ -259,13 +297,39 @@ impl Spec {
         flags: &[&str],
         names: &[&str],
     ) -> Result<(Vec<&'a str>, bool), OperatorOutput> {
+        let (positions, flagged, _) = self.parse(arguments, flags, None, names)?;
+        Ok((positions, flagged))
+    }
+
+    /// [`Self::words`] with one more option, `valued`, that takes a value as its next word or
+    /// after `=`. Returns its last value too.
+    fn parse<'a>(
+        &self,
+        arguments: &'a [String],
+        flags: &[&str],
+        valued: Option<&str>,
+        names: &[&str],
+    ) -> Result<(Vec<&'a str>, bool, Option<&'a str>), OperatorOutput> {
         let mut help = false;
         let mut flagged = false;
+        let mut value = None;
         let mut positions = Vec::new();
         let mut words = arguments.iter().map(String::as_str);
         while let Some(word) = words.next() {
             if word == "--" {
                 positions.extend(words.by_ref());
+            } else if let Some(option) = valued.filter(|option| word == *option) {
+                let Some(given) = words.next() else {
+                    return Err(
+                        self.usage_error(&format!("Option '{option}' requires an argument."))
+                    );
+                };
+                value = Some(given);
+            } else if let Some(given) = valued
+                .and_then(|option| word.strip_prefix(option))
+                .and_then(|rest| rest.strip_prefix('='))
+            {
+                value = Some(given);
             } else if is_option(word) {
                 self.check_option(word, flags)?;
                 if word == "--help" {
@@ -285,7 +349,7 @@ impl Spec {
         }
         let extra = &positions[names.len()..];
         if extra.is_empty() {
-            return Ok((positions, flagged));
+            return Ok((positions, flagged, value));
         }
         let noun = if extra.len() == 1 {
             "argument"
@@ -462,6 +526,103 @@ fn configure(
     config.retain(|_, value| value.as_str() != Some(""));
     secrets.retain(|_, value| value.as_str() != Some(""));
     Ok((config, secrets))
+}
+
+/// `comms send`: post the message, scrubbed and cut to Telegram's limit with `--redact`.
+async fn send(
+    arguments: &[String],
+    client: &OperatorClient,
+) -> Result<OperatorOutput, OperatorOutput> {
+    let (positions, redact) = SEND.words(arguments, &["--redact"], &["CHANNEL_NAME", "MESSAGE"])?;
+    let (channel, message) = (positions[0], positions[1]);
+    let content = if redact {
+        redact_and_bound(message, TELEGRAM_MAX_MESSAGE_LENGTH)
+            .map_err(|error| failed(&error.to_string()))?
+    } else {
+        message.to_owned()
+    };
+    let body = json!({"channel_name": channel, "content": content});
+    let reply = client
+        .request(
+            Method::POST,
+            &["api", "comms", "send"],
+            &[],
+            None,
+            Some(&body),
+        )
+        .await
+        .map_err(OperatorOutput::from_error)?;
+    if reply.status != StatusCode::OK {
+        return Err(failed(&format!(
+            "Failed to send message: {}",
+            reason(&reply)
+        )));
+    }
+    Ok(printed(format!(
+        "Message sent to {}\n",
+        escape_terminal_text(channel)
+    )))
+}
+
+/// `comms attach`: send standard input, scrubbed, as a text document, or a fixed note that
+/// names no file when it is over the attachment cap.
+async fn attach(
+    arguments: &[String],
+    client: &OperatorClient,
+    console: &mut Console,
+) -> Result<OperatorOutput, OperatorOutput> {
+    let (positions, _, caption) = ATTACH.parse(
+        arguments,
+        &[],
+        Some("--caption"),
+        &["CHANNEL_NAME", "FILENAME"],
+    )?;
+    let (channel, filename) = (positions[0], positions[1]);
+    let input = console
+        .rest(MAX_ATTACH_INPUT_BYTES)
+        .map_err(|_| failed("Cannot read standard input as UTF-8 text."))?;
+    let content = input.as_deref().and_then(redact_for_attachment);
+    let (path, body) = match &content {
+        Some(content) => (
+            "attachment",
+            json!({
+                "channel_name": channel, "filename": filename,
+                "content": content, "caption": caption.unwrap_or(""),
+            }),
+        ),
+        None => (
+            "send",
+            json!({
+                "channel_name": channel,
+                "content": format!(
+                    "Log attachment omitted: over the {} KiB cap.",
+                    MAX_LOG_ATTACHMENT_BYTES / 1024
+                ),
+            }),
+        ),
+    };
+    let reply = client
+        .request(
+            Method::POST,
+            &["api", "comms", path],
+            &[],
+            None,
+            Some(&body),
+        )
+        .await
+        .map_err(OperatorOutput::from_error)?;
+    let shown = escape_terminal_text(filename);
+    if reply.status != StatusCode::OK {
+        return Err(failed(&format!(
+            "Failed to send {shown}: {}",
+            reason(&reply)
+        )));
+    }
+    Ok(printed(if content.is_some() {
+        format!("{shown} attached to {}\n", escape_terminal_text(channel))
+    } else {
+        format!("{shown} over the attachment cap; omission note sent\n")
+    }))
 }
 
 /// `comms channels remove`: confirm, find the channel's ID by name, then delete it.

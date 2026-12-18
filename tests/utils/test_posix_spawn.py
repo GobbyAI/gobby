@@ -140,7 +140,6 @@ _MUST_FORK = {
     ),
     "cli/installers/service_common.py::_ensure_cli_on_path": "`gobby install` only",
     "cli/install_setup.py::_run_npm_install": "`gobby install` only",
-    "cli/install_setup_gdaemon.py::_codesign": "`gobby install` only",
     "cli/install_setup_gdaemon.py::_install_from_workspace": "`gobby install` only",
     "cli/install_setup_gdaemon.py::_probe_identity": "`gobby install` only",
     "cli/install_setup_gdaemon.py::_probe_version": "`gobby install` only",

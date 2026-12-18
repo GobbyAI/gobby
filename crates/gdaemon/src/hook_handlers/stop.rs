@@ -54,6 +54,7 @@ pub struct FailureTransition {
 pub enum WakeOutcome {
     Delivered,
     SessionActive,
+    ScopeChanged,
     Failed,
 }
 
@@ -298,7 +299,7 @@ pub async fn resume_provider_failure(
         .await;
     if !matches!(
         wake,
-        Ok(WakeOutcome::Delivered | WakeOutcome::SessionActive)
+        Ok(WakeOutcome::Delivered | WakeOutcome::SessionActive | WakeOutcome::ScopeChanged)
     ) {
         block_provider_failure(ports, attempt).await;
     }
