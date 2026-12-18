@@ -44,11 +44,19 @@ pub struct PolicySeams {
     pub hub_paths: Option<HubPathFacts>,
     pub proxies: Arc<dyn ProxyHooks>,
     pub observer_host: ObserverHost,
-    pub registrations: Arc<dyn ToolRegistrations>,
+    pub registrations: Arc<dyn RegisteredTools>,
     pub helpers: Arc<dyn HelperHost>,
     pub runs: Arc<dyn RunTermination>,
     pub pending_tool_contexts: Arc<dyn PendingToolContexts>,
     pub activation: Arc<dyn SessionActivation>,
+}
+
+/// The gateway's tool registrations as a rule pass reads them: each tool's `read_only` flag, and
+/// the operator class its `terminal_control` flag declares. One handle answers both, so the two
+/// classifications come from the same registry.
+pub trait RegisteredTools: ToolRegistrations {
+    /// The operator tools registered now.
+    fn tool_classes(&self) -> ToolClassPolicy;
 }
 
 /// The repair of a session's durable activation state that runs ahead of its rule pass

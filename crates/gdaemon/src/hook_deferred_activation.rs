@@ -31,6 +31,8 @@ use gobby_workflows::event::{ContextPart, HookDecision, HookEvent, HookEventType
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::front_door::hook_runtime::policy::RegisteredTools;
+
 pub mod agent_instructions;
 mod body;
 pub use body::HubMaterializedActivation;
@@ -230,6 +232,8 @@ pub struct HubDeferredMaterialization {
     pub status: StatusSink,
     pub hub_machine: Uuid,
     pub rules: Arc<dyn RuleDriver>,
+    /// The gateway's registrations, which classify tools for the startup pass.
+    pub tools: Arc<dyn RegisteredTools>,
     pub webhooks: Arc<dyn Webhooks>,
     pub help: Arc<dyn HelpRouting + Send + Sync>,
     pub body: Arc<dyn MaterializedActivation>,
