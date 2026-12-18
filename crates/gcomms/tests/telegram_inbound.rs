@@ -45,6 +45,7 @@ fn expected_message(python: &Value) -> Option<InboundMessage> {
                 platform_file_id: text(&file["file_id"]).unwrap_or_default(),
                 filename: text(&file["filename"]),
                 content_type: text(&file["content_type"]),
+                media_type: text(&file["media_type"]),
             })
             .collect(),
         metadata,

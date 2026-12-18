@@ -36,6 +36,7 @@ struct Recorder {
     effort: Option<&'static str>,
     prefix: Option<&'static str>,
     turn_key: Option<&'static str>,
+    transition: Option<TurnTransition>,
     disposition: Option<TurnDisposition>,
 }
 
@@ -128,7 +129,11 @@ impl AgentHostEffects for Recorder {
 }
 
 impl AgentTurns for Recorder {
-    fn begin(&self, session: Uuid, evidence: TurnEvidence) -> BoxFut<'_, Result<(), HandlerError>> {
+    fn begin(
+        &self,
+        session: Uuid,
+        evidence: TurnEvidence,
+    ) -> BoxFut<'_, Result<Option<TurnTransition>, HandlerError>> {
         Box::pin(async move {
             assert_eq!(Some(session), self.owner);
             assert_eq!(evidence.provider_turn_key.as_deref(), self.turn_key);
@@ -137,7 +142,8 @@ impl AgentTurns for Recorder {
                 evidence.event_time,
                 chrono::DateTime::<chrono::Utc>::UNIX_EPOCH
             );
-            self.record("begin")
+            self.record("begin")?;
+            Ok(self.transition.clone())
         })
     }
     fn end(
@@ -330,6 +336,130 @@ fn prompt(text: &str) -> HookEvent {
     let mut hook = supplied_event(HookEventType::BeforeAgent);
     hook.data.insert("prompt".into(), json!(text));
     hook
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PublishedPrompt {
+    session: Uuid,
+    prompt: String,
+    occurred_at: DateTime<Utc>,
+    generation: i64,
+}
+
+#[derive(Default)]
+struct PublishedPrompts(Mutex<Vec<PublishedPrompt>>);
+
+impl PromptReceiptPublisher for PublishedPrompts {
+    fn publish<'a>(
+        &'a self,
+        session: &'a SessionRow,
+        prompt: &'a str,
+        occurred_at: DateTime<Utc>,
+        generation: i64,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(PublishedPrompt {
+                session: session.id,
+                prompt: prompt.to_owned(),
+                occurred_at,
+                generation,
+            });
+        })
+    }
+}
+
+fn receipt_transition(reason: Option<gobby_agents::turn::TransitionReason>) -> TurnTransition {
+    TurnTransition {
+        applied: reason.is_none(),
+        session_id: OWNER,
+        generation: 7,
+        status: Some("active".into()),
+        reason,
+        queued_prompt_adopted: false,
+    }
+}
+
+#[test]
+fn continuation_receipt_requires_valid_occurrence_from_the_admitted_envelope() {
+    assert_eq!(admitted_occurrence(None), None);
+    assert_eq!(admitted_occurrence(Some("malformed timestamp")), None);
+    assert_eq!(admitted_occurrence(Some("9999-12-31T00:00:00Z")), None);
+    assert_eq!(
+        admitted_occurrence(Some("2026-01-01T01:00:00+01:00")),
+        DateTime::from_timestamp(1_767_225_600, 0)
+    );
+}
+
+#[tokio::test]
+async fn continuation_receipt_publishes_only_the_admitted_prompt_and_generation() {
+    let recorder = Recorder {
+        transition: Some(receipt_transition(None)),
+        ..admitted()
+    };
+    let row = session();
+    let mut hook = prompt("  exact continuation prompt  ");
+    let receipts = PublishedPrompts::default();
+    let occurred_at = DateTime::from_timestamp(42, 0).expect("fixture occurrence time");
+    assert_response(
+        before_agent_with_receipts(
+            &mut hook,
+            &recorder.ports(Some(&row)),
+            Some(AdmittedPromptReceipt {
+                publisher: &receipts,
+                occurred_at,
+            }),
+        )
+        .await
+        .expect("admitted prompt"),
+        allow(),
+    );
+    assert_eq!(
+        receipts.0.lock().unwrap().as_slice(),
+        &[PublishedPrompt {
+            session: OWNER,
+            prompt: "  exact continuation prompt  ".into(),
+            occurred_at,
+            generation: 7,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn continuation_receipt_refusals_and_begin_failure_preserve_before_agent_response() {
+    use gobby_agents::turn::TransitionReason::*;
+
+    let row = session();
+    let refusals = [
+        (Some(receipt_transition(Some(Duplicate))), None),
+        (Some(receipt_transition(Some(SessionNotFound))), None),
+        (Some(receipt_transition(Some(SessionTerminal))), None),
+        (None, None),
+        (Some(receipt_transition(None)), Some("begin")),
+    ];
+    for (transition, failure) in refusals {
+        let recorder = Recorder {
+            transition,
+            failure,
+            ..admitted()
+        };
+        let mut hook = prompt("exact continuation prompt");
+        let receipts = PublishedPrompts::default();
+        assert_response(
+            before_agent_with_receipts(
+                &mut hook,
+                &recorder.ports(Some(&row)),
+                Some(AdmittedPromptReceipt {
+                    publisher: &receipts,
+                    occurred_at: DateTime::<Utc>::UNIX_EPOCH,
+                }),
+            )
+            .await
+            .expect("best effort survives begin refusal"),
+            allow(),
+        );
+        assert!(recorder.calls().contains(&"begin"));
+        assert!(receipts.0.lock().unwrap().is_empty());
+    }
 }
 
 fn completion(disposition: TurnDisposition) -> HookEvent {
