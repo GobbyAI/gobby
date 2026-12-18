@@ -280,6 +280,10 @@ impl MemoryFamily {
         context: &gobby_core::mcp::ToolContext,
         arguments: serde_json::Value,
     ) -> Option<serde_json::Value> {
+        if tool == mcp::review_record::RECORD_LESSON {
+            let store = self.state().get().filter(|_| self.records_bound)?;
+            return Some(mcp::review_record::record_lesson(store, context, &arguments).await);
+        }
         if self.records_bound
             && let Some(tool) = mcp::backup_tools::BackupTool::from_name(tool)
         {
