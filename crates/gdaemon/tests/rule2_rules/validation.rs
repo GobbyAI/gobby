@@ -1,6 +1,6 @@
 //! Rule authoring diagnostics and publication boundaries.
 
-use super::{DETAIL, PROBE, RULES, definition, seed, status, stored};
+use super::{DETAIL, PROBE, RULES, TOGGLE, definition, seed, status, stored};
 use crate::rule2_support::Fixture;
 use anyhow::{Context, Result};
 use axum::http::Method;
@@ -731,10 +731,10 @@ async fn authored_template_with_an_unknown_function_refuses_without_publication(
     Ok(())
 }
 
-/// An undefined template value is only a warning in Python: the rule publishes and its detail
-/// lists the warning at the effect field.
+/// An undefined template value is only a warning in Python: the rule publishes and the create
+/// reply lists the warning at the effect field.
 #[tokio::test]
-async fn rule_detail_warns_on_an_undefined_template_value() -> Result<()> {
+async fn authored_undefined_template_value_publishes_with_a_warning() -> Result<()> {
     let fixture = Fixture::open().await?;
     let mut body = definition("synthetic-group");
     body["effects"][0]["reason"] = json!("{{ synthetic_value }}");
@@ -747,22 +747,26 @@ async fn rule_detail_warns_on_an_undefined_template_value() -> Result<()> {
         )
         .await?;
     status(&created, 201, "warning-only template publishes");
+    let warnings = created.body["rule"]["warnings"]
+        .as_array()
+        .context("warnings list")?;
+    let located: Vec<_> = warnings
+        .iter()
+        .map(|warning| (&warning["field"], &warning["code"]))
+        .collect();
+    assert_eq!(
+        located,
+        [(&json!("effects.0.reason"), &json!("unresolved"))]
+    );
     let detail = fixture
         .send(Method::GET, DETAIL, &Value::Null, None)
         .await?;
-    status(&detail, 200, "read template warning");
-    for reply in [&created.body, &detail.body] {
-        let warnings = reply["rule"]["warnings"]
-            .as_array()
-            .context("warnings list")?;
-        let located: Vec<_> = warnings
-            .iter()
-            .map(|warning| (&warning["field"], &warning["code"]))
-            .collect();
-        assert_eq!(
-            located,
-            [(&json!("effects.0.reason"), &json!("unresolved"))]
-        );
-    }
+    status(&detail, 200, "read stored rule");
+    assert_eq!(detail.body["rule"]["warnings"], json!([]));
+    let disabled = fixture
+        .send(Method::PUT, TOGGLE, &json!({"enabled": false}), None)
+        .await?;
+    status(&disabled, 200, "disable stored rule");
+    assert_eq!(disabled.body["rule"]["warnings"], json!([]));
     Ok(())
 }

@@ -14,6 +14,7 @@ pub mod denial;
 pub mod denial_count;
 pub mod driver;
 mod effects;
+pub(crate) use effects::is_expression;
 pub mod enforcement;
 pub mod enforcement_completion;
 pub mod eval_context;

@@ -550,3 +550,228 @@ async fn a_template_past_the_output_limit_is_refused() {
         false,
     );
 }
+
+/// Python folds whitespace outside quotes before it looks for an expression marker, so a
+/// multiline sum is still evaluated.
+#[tokio::test]
+async fn a_multiline_set_variable_expression_is_evaluated() {
+    let effect = json!({"type": "set_variable", "variable": "fixture_seen", "value": "1\n+\n2"});
+    let report = run("fixture-set-multiline", rule(None, effect)).await;
+    assert_report!(
+        &report,
+        &[],
+        json!([["set_variable", {"type": "set_variable", "variable": "fixture_seen", "value": 3}]]),
+        true,
+    );
+}
+
+/// A bad regex in a field does not hide that field's admission error, which Python also reports.
+#[tokio::test]
+async fn a_template_regex_error_keeps_the_admission_error() {
+    let reason = r#"{{ fixture_unknown() }} {{ 'a' | regex_search('(') }}"#;
+    let report = run("fixture-regex-admission", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[
+            ("effects.0.reason", Regex, Error, None),
+            (
+                "effects.0.reason",
+                Template,
+                Error,
+                Some("Function not allowed: fixture_unknown"),
+            ),
+        ],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        false,
+    );
+}
+
+/// Python renders the part before a bad regex, so an undefined value there still warns.
+#[tokio::test]
+async fn a_template_regex_error_keeps_an_earlier_unresolved_warning() {
+    let reason = r#"{{ fixture_missing }} {{ 'a' | regex_search('(') }}"#;
+    let report = run("fixture-regex-unresolved", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[
+            ("effects.0.reason", Regex, Error, None),
+            ("effects.0.reason", Unresolved, Warning, None),
+        ],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        false,
+    );
+}
+
+/// One output allowance covers a whole validation: each field fits alone, both together do not
+/// (security ruling; Python renders without a bound).
+#[tokio::test]
+async fn the_output_limit_is_shared_across_a_rule() {
+    let text = "{{ 'x' * 1500000 }}";
+    let inject = json!({"type": "inject_context", "template": text});
+    let definition = json!({"event": "before_tool", "effects": [inject, block(text)]});
+    let report = run("fixture-shared-output", definition).await;
+    assert_report!(
+        &report,
+        &[(
+            "effects.1.reason",
+            Template,
+            Error,
+            Some("template output limit exceeded"),
+        )],
+        json!([
+            ["inject_context", {"type": "inject_context", "template": "x".repeat(1_500_000)}],
+            ["block", {"type": "block", "reason": text}],
+        ]),
+        false,
+    );
+}
+
+/// A native filter pays the render's fuel before it allocates or matches, so a large
+/// intermediate that never reaches the output is still refused (security ruling; Python
+/// renders without a bound).
+#[tokio::test]
+async fn a_native_regex_filter_pays_the_work_budget() {
+    let reason = "{{ ('x' * 200000) | regex_replace('x', 'yyyyyyyyyy') | length }}";
+    let report = run("fixture-regex-budget", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[(
+            "effects.0.reason",
+            Template,
+            Error,
+            Some("template work limit exceeded"),
+        )],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        false,
+    );
+}
+
+/// Each matcher call pays for the remaining subject it may scan, so a pattern that rescans the
+/// rest of the subject on every call is refused while its output stays small (security ruling;
+/// Python renders "0").
+#[tokio::test]
+async fn a_rescanning_regex_pays_for_each_call() {
+    let reason = "{{ ('x' * 20000) | regex_replace('x*y|x', '') | length }}";
+    let report = run("fixture-regex-rescan", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[(
+            "effects.0.reason",
+            Template,
+            Error,
+            Some("template work limit exceeded"),
+        )],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        false,
+    );
+}
+
+/// Choosing the form of a pattern with a word test reads the whole subject on every call, so
+/// matches at the end of a long subject still pay for all of it (security ruling; Python
+/// renders "101001").
+#[tokio::test]
+async fn a_word_test_pays_for_the_whole_subject_per_call() {
+    let reason =
+        "{{ (('é' * 100000) ~ ('a ' * 1000)) | regex_replace('\\\\ba\\\\b', '') | length }}";
+    let report = run("fixture-regex-word", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[(
+            "effects.0.reason",
+            Template,
+            Error,
+            Some("template work limit exceeded"),
+        )],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        false,
+    );
+}
+
+/// Each backtrack of the fallback engine may delegate a scan of the rest of the subject, so one
+/// search pays the step limit times the subject (coordinator ruling; Python renders "").
+#[tokio::test]
+async fn a_fallback_search_pays_for_delegated_rescans() {
+    let reason = "{{ ('x' * 5000) | regex_search('(?=x)x*y') }}";
+    let report = run("fixture-regex-delegate", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[(
+            "effects.0.reason",
+            Template,
+            Error,
+            Some("template work limit exceeded"),
+        )],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        false,
+    );
+}
+
+/// A call that may run the fallback engine pays that engine's step limit (security ruling;
+/// Python renders "0").
+#[tokio::test]
+async fn a_fallback_regex_pays_its_step_limit_per_call() {
+    let reason = "{{ ('x' * 20) | regex_replace('(?=x)x', '') | length }}";
+    let report = run("fixture-regex-fallback", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[(
+            "effects.0.reason",
+            Template,
+            Error,
+            Some("template work limit exceeded"),
+        )],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        false,
+    );
+}
+
+/// `tojson` pays for its indented text before building it (security ruling; Python renders
+/// without a bound).
+#[tokio::test]
+async fn a_native_json_filter_pays_the_work_budget() {
+    let reason = "{{ range(100) | list | tojson(100000) | length }}";
+    let report = run("fixture-json-budget", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[(
+            "effects.0.reason",
+            Template,
+            Error,
+            Some("template work limit exceeded"),
+        )],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        false,
+    );
+}
+
+/// A runtime render has no fuel, so the same filters still render in full there.
+#[test]
+fn a_runtime_render_does_not_pay_the_validation_budget() {
+    let templates = gobby_workflows::templates::Templates::new();
+    let rendered = templates.render(
+        gobby_workflows::templates::TemplateMode::StrictWorkflow,
+        "{{ range(100) | list | tojson(100000) | length }}",
+        &serde_json::Map::new(),
+    );
+    assert_eq!(rendered.ok().as_deref(), Some("10000392"));
+}
+
+/// Naming the owner of a missing attribute needs its base evaluated. A bounded render
+/// evaluates only a name and its lookups, so for any other base the message stays generic
+/// (named difference: Python names the owner type).
+#[tokio::test]
+async fn an_undefined_attribute_of_a_computed_value_keeps_a_generic_message() {
+    let reason = "{{ ('a' ~ 'b').fixture_missing }}";
+    let report = run("fixture-computed-base", rule(None, block(reason))).await;
+    let located: Vec<_> = report
+        .issues
+        .iter()
+        .map(|issue| (issue.field.as_str(), issue.code, issue.level))
+        .collect();
+    assert_eq!(located, [("effects.0.reason", Unresolved, Warning)]);
+    assert_ne!(
+        report.issues[0].message,
+        "'str object' has no attribute 'fixture_missing'"
+    );
+    assert!(report.valid());
+}
