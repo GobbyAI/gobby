@@ -14,8 +14,8 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::adapter::{
-    AdapterCall, AdapterError, ChannelAdapter, InboundAttachment, InboundDelivery, InboundMessage,
-    OutboundMessage, SecretLookup,
+    AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
+    InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, SecretLookup,
 };
 use crate::commands::telegram_bot_commands;
 use crate::model::ChannelConfig;
@@ -634,9 +634,10 @@ impl ChannelAdapter for TelegramAdapter {
     fn send_attachment<'a>(
         &'a self,
         message: &'a OutboundMessage,
+        attachment: &'a OutboundAttachment,
         file: &'a Path,
     ) -> AdapterCall<'a, Option<String>> {
-        let _ = (message, file);
+        let _ = (message, attachment, file);
         Box::pin(async { Err(AdapterError::Unsupported) })
     }
 
@@ -644,8 +645,9 @@ impl ChannelAdapter for TelegramAdapter {
         &'a self,
         attachment: &'a InboundAttachment,
         into: &'a Path,
-    ) -> AdapterCall<'a, ()> {
-        let _ = (attachment, into);
+        max_bytes: u64,
+    ) -> AdapterCall<'a, FetchedAttachment> {
+        let _ = (attachment, into, max_bytes);
         Box::pin(async { Err(AdapterError::Unsupported) })
     }
 }

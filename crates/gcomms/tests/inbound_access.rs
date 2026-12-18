@@ -5,8 +5,9 @@
 use std::path::Path;
 
 use gobby_comms::adapter::{
-    AdapterCall, AdapterError, ChannelAdapter, InboundAttachment, InboundDelivery, InboundMessage,
-    OutboundMessage, PlatformIdentity, SecretLookup,
+    AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
+    InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, PlatformIdentity,
+    SecretLookup,
 };
 use gobby_comms::inbound_access::{
     allowed_senders, channel_for_adapter, evaluate_group_message, is_deliberate_start,
@@ -61,6 +62,7 @@ impl ChannelAdapter for Modes {
     fn send_attachment<'a>(
         &'a self,
         _message: &'a OutboundMessage,
+        _attachment: &'a OutboundAttachment,
         _file: &'a Path,
     ) -> AdapterCall<'a, Option<String>> {
         Box::pin(async { Err(AdapterError::Unsupported) })
@@ -70,7 +72,8 @@ impl ChannelAdapter for Modes {
         &'a self,
         _attachment: &'a InboundAttachment,
         _into: &'a Path,
-    ) -> AdapterCall<'a, ()> {
+        _max_bytes: u64,
+    ) -> AdapterCall<'a, FetchedAttachment> {
         Box::pin(async { Err(AdapterError::Unsupported) })
     }
 }

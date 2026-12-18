@@ -20,7 +20,7 @@ gobby-core = { path = "../gcore", features = ["route-family"] }
 hex = "0.4"
 hmac = "0.12"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "socks"] }
 ring = "0.17"
 schemars = "1.2"
 serde = { version = "1", features = ["derive"] }
