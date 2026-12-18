@@ -30,6 +30,7 @@ use gobby_daemon::front_door::hook_execution::{
     receipt_store, session_codex_observations,
 };
 use gobby_daemon::front_door::hook_runtime::policy::UnboundActivation;
+use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
@@ -62,7 +63,6 @@ use gobby_workflows::engine::driver::{
 };
 use gobby_workflows::engine::pass::Outcome;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookDecision, HookEventType, HookResponse};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
@@ -506,7 +506,7 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
     if let Some(driver) = parts.pass {
         extensions.insert(RulePass {
             driver,
-            tool_classes: ToolClassPolicy::default(),
+            tools: Arc::new(NativeToolsSlot::default()),
             activation: Arc::new(UnboundActivation),
         });
     }

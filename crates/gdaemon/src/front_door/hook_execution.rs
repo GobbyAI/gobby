@@ -53,7 +53,6 @@ use gobby_workflows::engine::driver::{
 use gobby_workflows::engine::lifecycle::tool_identity;
 use gobby_workflows::engine::native_driver::{BlockAuditRow, DriverStore, HubDriverStore};
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest};
 use serde_json::{Map, Value, json};
@@ -61,7 +60,9 @@ use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 use super::hook_runtime::helper_queries::HookRuleHelperQueries;
-use super::hook_runtime::policy::{SessionActivation, reconcile_ahead, status_sink};
+use super::hook_runtime::policy::{
+    RegisteredTools, SessionActivation, reconcile_ahead, status_sink,
+};
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_rule_queries::HookRuleSessionQueries;
 use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
@@ -76,7 +77,7 @@ use steps::{CodexReads, GrokOverflow, TranscriptRead, Translator, forces_continu
 /// variables, and derives whether it may rewrite tool input from the event's source.
 pub struct RulePass {
     pub driver: Arc<dyn RuleDriver>,
-    pub tool_classes: ToolClassPolicy,
+    pub tools: Arc<dyn RegisteredTools>,
     pub activation: Arc<dyn SessionActivation>,
 }
 
@@ -525,7 +526,7 @@ impl HookExecution {
                 session_binding: bound,
                 project: PassProject::Project(project),
                 checkout_origin: binding.scope,
-                tool_classes: &binding.pass.tool_classes,
+                tool_classes: &binding.pass.tools.tool_classes(),
                 deadline: binding.deadline,
                 admission,
                 ownership: None,

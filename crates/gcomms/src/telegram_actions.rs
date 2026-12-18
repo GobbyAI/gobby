@@ -36,7 +36,7 @@ const AGENT_COMMAND: &str = "agent";
 /// Routes that name one session explicitly: the responder must not answer in its place.
 const EXPLICIT_SESSION_ROUTES: [&str; 3] = ["reply", "attached", "callback"];
 /// Python's `LIVE_SESSION_STATUSES` (`src/gobby/storage/sessions/_constants.py`).
-const LIVE_SESSION_STATUSES: [&str; 8] = [
+pub(crate) const LIVE_SESSION_STATUSES: [&str; 8] = [
     "active",
     "paused",
     "waiting",

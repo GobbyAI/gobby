@@ -5,6 +5,7 @@
 //! until its route lands.
 
 pub mod adapter;
+pub mod attachments;
 pub mod commands;
 pub mod family;
 mod http;
@@ -14,6 +15,7 @@ pub mod model;
 pub mod polling;
 mod query;
 pub mod rate_limiter;
+pub mod retention;
 pub mod runtime;
 pub mod send;
 pub mod store;

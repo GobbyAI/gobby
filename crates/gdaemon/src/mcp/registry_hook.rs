@@ -18,6 +18,7 @@ use gobby_workflows::condition::rule_queries::QueryFuture;
 use gobby_workflows::engine::hub_enforcement::ToolRegistrations;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 
+use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::front_door::sessions;
 #[cfg(unix)]
 use crate::lifecycle::worker_ops::WorkerOps;
@@ -73,6 +74,15 @@ impl ToolRegistrations for NativeToolsSlot {
                     .is_some_and(|registration| registration.read_only())
             }))
         })
+    }
+}
+
+/// The rule pass reads both classes from the slot on each pass, because serve fills it after the
+/// pass is built. Before the fill and after serve drops the tools, no tool is an operator tool:
+/// a terminal-control tool then gets no exemption from a step's MCP list, which fails closed.
+impl RegisteredTools for NativeToolsSlot {
+    fn tool_classes(&self) -> ToolClassPolicy {
+        self.tool_class_policy()
     }
 }
 
