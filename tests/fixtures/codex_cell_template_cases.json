@@ -73,7 +73,7 @@
     },
     {
       "id": "string_concat_hides_write_inside_sole_write_text",
-      "source": "const x = \"tools.write_stdin({session_id:5,a:\" + tools.write_stdin({session_id:6,chars:y}) + \"})\";",
+      "source": "const x = \"tools.write_stdin({session_id:5,a:\" + tools.write_stdin({session_id:s,chars:y}) + \"})\";",
       "calls": null,
       "command": null,
       "typed": {"session": "5", "sole": null}
