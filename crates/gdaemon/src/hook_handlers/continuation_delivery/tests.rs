@@ -132,7 +132,7 @@ impl ContinuationHost for &TestHost {
     fn acquire<'a>(
         &'a self,
         target: &'a Target,
-        _baseline: Option<i64>,
+        baseline: Option<i64>,
     ) -> BoxFut<'a, Effect<Option<Box<dyn ComposerAttempt + 'a>>>> {
         Box::pin(async move {
             let lock = self.lock.clone().lock_owned().await;
@@ -141,6 +141,8 @@ impl ContinuationHost for &TestHost {
             }
             let attempt: Box<dyn ComposerAttempt + 'a> = Box::new(Attempt {
                 host: self,
+                target,
+                baseline,
                 _lock: lock,
             });
             Ok(Some(attempt))
@@ -150,6 +152,8 @@ impl ContinuationHost for &TestHost {
 
 struct Attempt<'a> {
     host: &'a TestHost,
+    target: &'a Target,
+    baseline: Option<i64>,
     _lock: OwnedMutexGuard<()>,
 }
 
@@ -173,6 +177,17 @@ impl PromptReceipt for Receipt<'_> {
 }
 
 impl ComposerAttempt for Attempt<'_> {
+    fn writable(&self) -> BoxFut<'_, bool> {
+        Box::pin(async move {
+            matches!(self.turn().await, Ok(Some(turn))
+                if turn.writable() && Some(turn.generation) == self.baseline)
+        })
+    }
+
+    fn turn(&self) -> BoxFut<'_, Effect<Option<TurnState>>> {
+        self.host.turn(self.target)
+    }
+
     fn watch_prompt<'a>(
         &'a self,
         prompt: &'a str,
