@@ -127,7 +127,7 @@ fn recorded_unread_call_tool_runs_native_hook_and_scoped_discovery() -> Result<(
                 &observed,
                 &mut manager,
                 &mut event,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + REPLAY_DEADLINE,
                 Some("recorded-unread-call-tool"),
             )
             .await?;
