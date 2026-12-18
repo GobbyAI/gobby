@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::json::{CANONICAL, Json, dumps};
-use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
+use gobby_core::postgres_pool::{Pool, PoolError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
 use gobby_tasks::detail::{ReadError, read_rule_task};
@@ -63,9 +63,14 @@ impl<'p> HubDriverStore<'p> {
     /// the loser back, so one lost deadlock per merge runs the whole transaction again, with the
     /// same binding and inside the caller's deadline.
     ///
-    /// With `claims.deadline`, no attempt starts after the cutoff, and each attempt first sets
-    /// its lock and statement timeouts to the time left. A wait then ends on the server, which
-    /// rolls back and leaves the connection clean; a timeout is never retried.
+    /// With `claims.deadline` the merge is bounded by that cutoff. There is no load before the
+    /// first attempt; a stored claim it misses is locked by the next attempt. No attempt starts
+    /// after the cutoff, and each runs in [`Pool::transaction_until`], so its checkout and the
+    /// fence's wait end by the cutoff too. After the checkout the attempt measures the time
+    /// left, refuses if none is left, and sets its lock and statement timeouts to it. Those
+    /// apply to each statement, so a run of waits can pass the cutoff; the cutoff is checked
+    /// again before the write, and nothing is written after it. A timeout is never retried. A
+    /// caller that drops the merge leaves no connection in the pool that has not settled.
     async fn merge_claims(
         &self,
         session_id: Uuid,
@@ -87,114 +92,127 @@ impl<'p> HubDriverStore<'p> {
         keys.extend(["claimed_tasks", "task_claimed", "task_has_commits"]);
         keys.extend(SKILL_KEYS);
         let mut task_ids = claim_ids(changes);
-        task_ids.extend(claim_ids(&self.load(session_id).await?));
+        if claims.deadline.is_none() {
+            task_ids.extend(claim_ids(&self.load(session_id).await?));
+        }
         task_ids.extend(claims.observed_claim_task_id.clone());
         loop {
-            let bound = match claims.deadline {
-                None => None,
-                Some(cutoff) => match cutoff.checked_duration_since(Instant::now()) {
-                    Some(left) if !left.is_zero() => Some(format!("{}ms", left.as_millis().max(1))),
-                    _ => return Err(DriverError::DeadlineExceeded),
-                },
-            };
+            if claims
+                .deadline
+                .is_some_and(|cutoff| time_left(cutoff).is_none())
+            {
+                return Err(DriverError::DeadlineExceeded);
+            }
             let locked: Vec<&String> = task_ids.iter().collect();
-            let attempt = self
-                .pool
-                .transaction(None, async |txn| -> Result<_, MergeFailure> {
-                    if let Some(bound) = &bound {
-                        txn.execute(SET_RELEASE_BOUNDS, &[bound, bound]).await?;
-                    }
-                    let rows = txn
-                        .query(LOCK_CLAIMS, &[&locked, &session, &project])
-                        .await?;
-                    let mut covered = task_ids.clone();
-                    let mut owned = Map::new();
-                    // The owned rows, locked above, in `claimed_tasks` order for the skill
-                    // refresh (:96).
-                    let mut tasks = Vec::new();
-                    for row in rows {
-                        let id: String = row.get(0);
-                        covered.insert(id.clone());
-                        if row.get(2) {
-                            // :60: Python reads a zero seq_num as absent.
-                            let label = match row.get::<_, Option<i32>>(1) {
-                                Some(seq) if seq != 0 => format!("#{seq}"),
-                                _ => id[..8].to_owned(),
-                            };
-                            tasks.push(TaskRow {
-                                id: id.clone(),
-                                labels: row.get(3),
-                                additional_skills: row.get(4),
-                                validation_criteria: row.get(5),
-                                category: row.get(6),
-                                ..TaskRow::default()
-                            });
-                            owned.insert(id, Value::String(label));
-                        }
-                    }
-                    txn.acquire_lock(&SessionVariableMutation { session_id })
-                        .await?;
-                    let admitted = txn
-                        .query_opt(
-                            LOCK_SESSION,
-                            &[
-                                &session,
-                                &machine,
-                                &project,
-                                &binding.source,
-                                &binding.external_id,
-                            ],
-                        )
-                        .await?;
-                    if admitted.is_none() {
-                        return Err(MergeFailure::Refused);
-                    }
-                    let uncovered = mutate_in(txn, session_id, &keys, false, |variables| {
-                        let current = claim_ids(variables);
-                        if !current.is_subset(&covered) {
-                            return (Some(current), false);
-                        }
-                        if claims.keep_matching
-                            && changes.is_empty()
-                            && cache_matches(variables, &owned)
-                        {
-                            return (None, false);
-                        }
-                        // :77-83: with no claim state, a predecessor's selection that is still
-                        // owned replaces the stored one.
-                        let inherited = claims.inherited_active_task_id.as_deref().filter(|id| {
-                            current.is_empty()
-                                && !variables.contains_key("task_selection_history")
-                                && owned.contains_key(*id)
-                        });
-                        // :89-93: the selection survives the changes while it is still owned;
-                        // with no claim state, a sole claim is the active one.
-                        let mut active = inherited
-                            .or_else(|| variables.get("active_task_id").and_then(Value::as_str))
-                            .filter(|id| owned.contains_key(*id))
-                            .map(str::to_owned);
-                        if active.is_none() && owned.len() == 1 && current.is_empty() {
-                            active = owned.keys().next().cloned();
-                        }
-                        variables.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));
-                        variables.insert("active_task_id".to_owned(), active.into());
-                        variables.insert("task_claimed".to_owned(), (!owned.is_empty()).into());
-                        if owned.is_empty() {
-                            variables.insert("task_has_commits".to_owned(), false.into());
-                        }
-                        variables.insert("claimed_tasks".to_owned(), Value::Object(owned));
-                        let refreshed = skill_state(&tasks, claims.tdd_skill.as_deref(), variables);
-                        variables.extend(refreshed);
-                        (None, true)
-                    })
+            let body = async |txn: &Transaction<'_>| -> Result<_, MergeFailure> {
+                if let Some(cutoff) = claims.deadline {
+                    let bound = time_left(cutoff).ok_or(MergeFailure::Spent)?;
+                    txn.execute(SET_RELEASE_BOUNDS, &[&bound, &bound]).await?;
+                }
+                let rows = txn
+                    .query(LOCK_CLAIMS, &[&locked, &session, &project])
                     .await?;
-                    Ok(uncovered)
+                let mut covered = task_ids.clone();
+                let mut owned = Map::new();
+                // The owned rows, locked above, in `claimed_tasks` order for the skill
+                // refresh (:96).
+                let mut tasks = Vec::new();
+                for row in rows {
+                    let id: String = row.get(0);
+                    covered.insert(id.clone());
+                    if row.get(2) {
+                        // :60: Python reads a zero seq_num as absent.
+                        let label = match row.get::<_, Option<i32>>(1) {
+                            Some(seq) if seq != 0 => format!("#{seq}"),
+                            _ => id[..8].to_owned(),
+                        };
+                        tasks.push(TaskRow {
+                            id: id.clone(),
+                            labels: row.get(3),
+                            additional_skills: row.get(4),
+                            validation_criteria: row.get(5),
+                            category: row.get(6),
+                            ..TaskRow::default()
+                        });
+                        owned.insert(id, Value::String(label));
+                    }
+                }
+                txn.acquire_lock(&SessionVariableMutation { session_id })
+                    .await?;
+                let admitted = txn
+                    .query_opt(
+                        LOCK_SESSION,
+                        &[
+                            &session,
+                            &machine,
+                            &project,
+                            &binding.source,
+                            &binding.external_id,
+                        ],
+                    )
+                    .await?;
+                if admitted.is_none() {
+                    return Err(MergeFailure::Refused);
+                }
+                mutate_in(txn, session_id, &keys, false, |variables| {
+                    let current = claim_ids(variables);
+                    if !current.is_subset(&covered) {
+                        return (Ok(Some(current)), false);
+                    }
+                    if claims.keep_matching
+                        && changes.is_empty()
+                        && cache_matches(variables, &owned)
+                    {
+                        return (Ok(None), false);
+                    }
+                    // Every lock is held now; after the cutoff nothing is written.
+                    if claims
+                        .deadline
+                        .is_some_and(|cutoff| Instant::now() >= cutoff)
+                    {
+                        return (Err(MergeFailure::Spent), false);
+                    }
+                    // :77-83: with no claim state, a predecessor's selection that is still
+                    // owned replaces the stored one.
+                    let inherited = claims.inherited_active_task_id.as_deref().filter(|id| {
+                        current.is_empty()
+                            && !variables.contains_key("task_selection_history")
+                            && owned.contains_key(*id)
+                    });
+                    // :89-93: the selection survives the changes while it is still owned;
+                    // with no claim state, a sole claim is the active one.
+                    let mut active = inherited
+                        .or_else(|| variables.get("active_task_id").and_then(Value::as_str))
+                        .filter(|id| owned.contains_key(*id))
+                        .map(str::to_owned);
+                    if active.is_none() && owned.len() == 1 && current.is_empty() {
+                        active = owned.keys().next().cloned();
+                    }
+                    variables.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    variables.insert("active_task_id".to_owned(), active.into());
+                    variables.insert("task_claimed".to_owned(), (!owned.is_empty()).into());
+                    if owned.is_empty() {
+                        variables.insert("task_has_commits".to_owned(), false.into());
+                    }
+                    variables.insert("claimed_tasks".to_owned(), Value::Object(owned));
+                    let refreshed = skill_state(&tasks, claims.tdd_skill.as_deref(), variables);
+                    variables.extend(refreshed);
+                    (Ok(None), true)
                 })
-                .await;
+                .await?
+            };
+            let attempt = match claims.deadline {
+                None => self.pool.transaction(None, body).await,
+                Some(cutoff) => {
+                    let cutoff = tokio::time::Instant::from_std(cutoff);
+                    self.pool.transaction_until(cutoff, None, body).await
+                }
+            };
             match attempt {
                 Ok(Some(current)) => task_ids.extend(current),
                 Ok(None) => return Ok(()),
                 Err(MergeFailure::Refused) => return Err(DriverError::SessionBindingRefused),
+                Err(MergeFailure::Spent) => return Err(DriverError::DeadlineExceeded),
                 Err(MergeFailure::Store(error)) if !deadlocked && lost_deadlock(&error) => {
                     deadlocked = true;
                 }
@@ -312,7 +330,16 @@ pub(super) fn statement_error(sqlstate: Option<&str>) -> DriverError {
 enum MergeFailure {
     /// The stored session row is not the admitted binding's.
     Refused,
+    /// The merge's cutoff passed before the write.
+    Spent,
     Store(SessionVariableError),
+}
+
+/// The time left until `cutoff` as a server timeout: at least 1 ms, since 0 turns the timeout
+/// off. None when the cutoff has passed.
+fn time_left(cutoff: Instant) -> Option<String> {
+    let left = cutoff.saturating_duration_since(Instant::now());
+    (!left.is_zero()).then(|| format!("{}ms", left.as_millis().max(1)))
 }
 
 impl From<SessionVariableError> for MergeFailure {
@@ -350,10 +377,18 @@ fn cache_matches(variables: &Map<String, Value>, owned: &Map<String, Value>) -> 
     claimed && flag != owned.is_empty()
 }
 
+/// Only a bounded merge sets a lock timeout or a deadline, so a lock timeout (55P03) or a
+/// deadline spent before the body is that merge's cutoff.
 fn merge_error(error: SessionVariableError) -> DriverError {
     match error {
         SessionVariableError::Transaction(TransactionError::Server(error)) => {
-            statement_error(error.code().map(|code| code.code()))
+            match error.code().map(|code| code.code()) {
+                Some("55P03") => DriverError::DeadlineExceeded,
+                code => statement_error(code),
+            }
+        }
+        SessionVariableError::Transaction(TransactionError::DeadlinePassed) => {
+            DriverError::DeadlineExceeded
         }
         _ => DriverError::SeamUnavailable,
     }

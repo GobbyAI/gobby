@@ -1045,10 +1045,6 @@ fn isolated_bounded_merge_refuses_a_retry_checkout_past_its_cutoff() {
     assert!(elapsed < Duration::from_millis(2250), "{elapsed:?}");
 }
 
-/// Backends of `name` waiting on a lock, in this database.
-const LOCK_WAITS: &str = "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1 \
-     AND datname = current_database() AND wait_event_type = 'Lock'";
-
 // The retry's checkout comes back 600 ms before the cutoff, and the variable lock is held past
 // it. The retry's bound must be measured after its checkout: one measured before it keeps the
 // abandoned backend waiting more than a second past the cutoff.
@@ -1062,6 +1058,11 @@ fn isolated_bounded_merge_measures_its_retry_bound_after_the_checkout() {
             .batch_execute(&lock_variables("pg_advisory_lock"))
             .await
             .expect("hold the variable lock");
+        let holder_pid = holder
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .expect("read the backend pid")
+            .get::<_, i32>(0);
         let cutoff = Instant::now() + Duration::from_secs(2);
         let until = tokio::time::Instant::from_std(cutoff);
         let store = HubDriverStore::new(&subject);
@@ -1094,20 +1095,15 @@ fn isolated_bounded_merge_measures_its_retry_bound_after_the_checkout() {
             Some(merged) => merged,
             None => merge.as_mut().await,
         };
-        let reads = fixture.reads.get().await.expect("fixture client");
-        let mut waiting: i64;
-        loop {
-            waiting = reads
-                .query_one(LOCK_WAITS, &[&name])
-                .await
-                .expect("count lock waits")
-                .get(0);
-            if waiting == 0 || tokio::time::Instant::now() >= until + Duration::from_millis(400) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        tokio::time::sleep_until(until + Duration::from_secs(3)).await;
+        tokio::time::sleep_until(until + Duration::from_millis(250)).await;
+        let release = until + Duration::from_secs(3);
+        let still_blocked = becomes_true(
+            fixture,
+            &blocked_by(holder_pid),
+            release.saturating_duration_since(tokio::time::Instant::now()),
+        )
+        .await;
+        tokio::time::sleep_until(release).await;
         holder
             .batch_execute(&lock_variables("pg_advisory_unlock"))
             .await
@@ -1116,7 +1112,7 @@ fn isolated_bounded_merge_measures_its_retry_bound_after_the_checkout() {
         (
             merged.ok(),
             retried,
-            waiting,
+            still_blocked,
             claim_view(&variables(&fixture.reads).await),
         )
     }) else {
@@ -1127,7 +1123,7 @@ fn isolated_bounded_merge_measures_its_retry_bound_after_the_checkout() {
         (
             Some(Err(DriverError::DeadlineExceeded)),
             true,
-            0,
+            false,
             claim_view(&ghost_claims())
         )
     );
@@ -1228,4 +1224,173 @@ fn isolated_bounded_merge_returns_by_its_cutoff_while_the_pool_is_busy() {
         )
     );
     assert!(elapsed < Duration::from_millis(550), "{elapsed:?}");
+}
+
+// The variable lock frees 300 ms before the cutoff and the session row only long after it. A
+// later lock must be bounded by the time left when it starts: a bound measured once, at the
+// first statement, keeps the backend waiting on the session row, with the task rows locked,
+// well past the cutoff. The merge must be seen waiting on the session row's holder, so a
+// release delayed past the cutoff cannot pass without the later lock being exercised.
+#[test]
+fn isolated_bounded_merge_bounds_each_later_lock_by_its_cutoff() {
+    let name = "gobby-gdaemon-claim-locks";
+    let Some(seen) = with_fixture(stored_claims(), async |fixture| {
+        let (subject, kept) = one_lendable(&fixture.url, name).await;
+        let holder = fixture.holders.get().await.expect("fixture lock holder");
+        let session_holder = fixture.holders.get().await.expect("fixture session holder");
+        holder
+            .batch_execute(&lock_variables("pg_advisory_lock"))
+            .await
+            .expect("hold the variable lock");
+        session_holder.batch_execute("BEGIN").await.expect("begin");
+        session_holder
+            .execute(SESSION_ROW, &[&SESSION.to_string()])
+            .await
+            .expect("hold the session row");
+        let session_pid = session_holder
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .expect("read the backend pid")
+            .get::<_, i32>(0);
+        let cutoff = Instant::now() + Duration::from_secs(2);
+        let until = tokio::time::Instant::from_std(cutoff);
+        let store = HubDriverStore::new(&subject);
+        let changes = note_change();
+        let claims = bounded(cutoff);
+        let mut merge = pin!(tokio::time::timeout_at(
+            until + Duration::from_millis(250),
+            store.merge(SESSION, &changes, &claims),
+        ));
+        let mut finished = None;
+        let session_waited = alongside(&mut merge, &mut finished, async {
+            assert!(
+                becomes_true(fixture, &waits_for_variables(), WAIT).await,
+                "the merge reaches the variable lock"
+            );
+            tokio::time::sleep_until(until - Duration::from_millis(300)).await;
+            holder
+                .batch_execute(&lock_variables("pg_advisory_unlock"))
+                .await
+                .expect("release the variable lock");
+            becomes_true(fixture, &blocked_by(session_pid), WAIT).await
+        })
+        .await;
+        let merged = match finished {
+            Some(merged) => merged,
+            None => merge.as_mut().await,
+        };
+        tokio::time::sleep_until(until + Duration::from_millis(250)).await;
+        let release = until + Duration::from_secs(3);
+        let still_blocked = becomes_true(
+            fixture,
+            &blocked_by(session_pid),
+            release.saturating_duration_since(tokio::time::Instant::now()),
+        )
+        .await;
+        tokio::time::sleep_until(release).await;
+        session_holder
+            .batch_execute("ROLLBACK")
+            .await
+            .expect("roll back");
+        drop(kept);
+        (
+            merged.ok(),
+            session_waited,
+            still_blocked,
+            claim_view(&variables(&fixture.reads).await),
+        )
+    }) else {
+        return;
+    };
+    assert_eq!(
+        seen,
+        (
+            Some(Err(DriverError::DeadlineExceeded)),
+            true,
+            false,
+            claim_view(&stored_claims())
+        )
+    );
+}
+
+/// The stored variables row, locked by a writer that does not take the variable lock.
+const VARIABLES_ROW: &str =
+    "SELECT 1 FROM session_variables WHERE session_id = $1::text::uuid FOR UPDATE";
+
+// The variable lock holds every statement until 1 s, so the write's check passes before the
+// cutoff, and the write then waits on the variables row until 500 ms after it. Nothing may be
+// written, and from 250 ms after the cutoff nothing may still wait on that row.
+#[test]
+fn isolated_bounded_merge_writes_nothing_once_its_write_waits_past_the_cutoff() {
+    let Some(seen) = with_fixture(stored_claims(), async |fixture| {
+        let (subject, kept) = one_lendable(&fixture.url, "gobby-gdaemon-claim-write").await;
+        let holder = fixture.holders.get().await.expect("fixture lock holder");
+        let row_holder = fixture.holders.get().await.expect("fixture row holder");
+        holder
+            .batch_execute(&lock_variables("pg_advisory_lock"))
+            .await
+            .expect("hold the variable lock");
+        row_holder.batch_execute("BEGIN").await.expect("begin");
+        row_holder
+            .execute(VARIABLES_ROW, &[&SESSION.to_string()])
+            .await
+            .expect("hold the variables row");
+        let row_pid = row_holder
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .expect("read the backend pid")
+            .get::<_, i32>(0);
+        let started = Instant::now();
+        let cutoff = started + Duration::from_secs(2);
+        let until = tokio::time::Instant::from_std(cutoff);
+        let store = HubDriverStore::new(&subject);
+        let changes = note_change();
+        let claims = bounded(cutoff);
+        let mut merge = pin!(tokio::time::timeout(
+            WAIT,
+            store.merge(SESSION, &changes, &claims)
+        ));
+        let mut finished = None;
+        let (write_waited, waits_after_cutoff) = alongside(&mut merge, &mut finished, async {
+            assert!(
+                becomes_true(fixture, &waits_for_variables(), WAIT).await,
+                "the merge reaches the variable lock"
+            );
+            let start = tokio::time::Instant::from_std(started);
+            tokio::time::sleep_until(start + Duration::from_secs(1)).await;
+            holder
+                .batch_execute(&lock_variables("pg_advisory_unlock"))
+                .await
+                .expect("release the variable lock");
+            let waited = becomes_true(fixture, &blocked_by(row_pid), WAIT).await;
+            tokio::time::sleep_until(until + Duration::from_millis(250)).await;
+            let after =
+                becomes_true(fixture, &blocked_by(row_pid), Duration::from_millis(250)).await;
+            row_holder
+                .batch_execute("COMMIT")
+                .await
+                .expect("release the variables row");
+            (waited, after)
+        })
+        .await;
+        let merged = finish(&mut merge, finished).await;
+        drop(kept);
+        (
+            merged.ok(),
+            write_waited,
+            waits_after_cutoff,
+            claim_view(&variables(&fixture.reads).await),
+        )
+    }) else {
+        return;
+    };
+    assert_eq!(
+        seen,
+        (
+            Some(Err(DriverError::DeadlineExceeded)),
+            true,
+            false,
+            claim_view(&stored_claims())
+        )
+    );
 }

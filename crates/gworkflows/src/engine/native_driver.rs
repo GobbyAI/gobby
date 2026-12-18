@@ -242,7 +242,7 @@ pub struct ClaimMerge {
     pub binding: Option<SessionBinding>,
     /// Write nothing when the stored claims already match and there are no changes.
     pub keep_matching: bool,
-    /// The cutoff of a bounded merge: PostgreSQL ends its waits there and no attempt starts later.
+    /// The cutoff of a bounded merge: no attempt starts and nothing is written after it.
     pub deadline: Option<Instant>,
 }
 

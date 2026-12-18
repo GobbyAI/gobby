@@ -300,11 +300,12 @@ impl NativeSessionStartResponse<'_> {
     /// Repair the stored claim cache from the tasks the settled row owns in its own project.
     /// A cache that already matches is not written.
     ///
-    /// The repair gets half the time left before the delivery's deadline: PostgreSQL ends its
-    /// lock and statement waits at that cutoff. The outer bound, halfway from the cutoff to the
-    /// deadline, covers the pool checkout and a run of slow statements. If it fires inside the
-    /// transaction, the blocked statement still ends on the server within one statement bound,
-    /// and its connection is clean after that. With no time left the repair is skipped.
+    /// The repair's cutoff is half the time left before the delivery's deadline. The merge
+    /// starts no attempt and writes nothing after it, but its server timeouts apply to each
+    /// statement, so it can run past the cutoff. The outer bound, halfway from the cutoff to the
+    /// deadline, limits how long the response waits. A merge dropped there closes its
+    /// connection, whose statement ends on the server within one statement bound. With no time
+    /// left the repair is skipped.
     async fn reconcile_claims(&self, row: &StartRow) -> Result<(), HandlerError> {
         let now = Instant::now();
         let left = self.deadline.saturating_duration_since(now);

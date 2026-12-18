@@ -2,7 +2,8 @@
 //! advisory locks and after-commit callbacks that belong to it.
 //!
 //! A checkout guard owns the pooled connection. It is armed before `COMMIT`
-//! or `ROLLBACK` is awaited and disarmed only when the rollback succeeds, the
+//! or `ROLLBACK` is awaited, or from the checkout when the transaction has a
+//! deadline, and disarmed only when the rollback succeeds, the
 //! commit succeeds, or `COMMIT` returns a definite server rejection; dropped
 //! armed, it detaches the connection from the pool and closes it. A failed
 //! `ROLLBACK` is therefore never logged or returned: its connection is
@@ -383,7 +384,7 @@ impl Transaction<'_> {
 struct Checkout {
     object: Option<deadpool_postgres::Client>,
     /// Set while `COMMIT` or `ROLLBACK` is unresolved, when the session's
-    /// transaction state is unknown.
+    /// transaction state is unknown, and for the whole of a transaction with a deadline.
     armed: bool,
 }
 
@@ -438,7 +439,9 @@ impl Pool {
 
     /// [`Self::fenced_transaction`] whose lock waits before `f`, the write fence's and
     /// `lock`'s, end by `deadline` as measured here, plus the one-way trip of the pipeline
-    /// that carries each wait's bound to the server. The deadline is charged after the
+    /// that carries each wait's bound to the server. The checkout wait ends at the deadline
+    /// too, and the transaction is armed from its checkout, so one dropped before it settles
+    /// closes its connection. The deadline is charged after the
     /// checkout and BEGIN, at each wait; one found spent refuses with
     /// [`TransactionError::DeadlinePassed`], sending nothing more, and the transaction rolls
     /// back. Inside `f` the last bound stays only as a per-wait limit; `f` sets its own
@@ -457,7 +460,12 @@ impl Pool {
             .await
     }
 
-    /// [`Self::transaction`] bounded by `deadline`; the deadline is not charged yet.
+    /// [`Self::transaction`] whose waits before `f` end by `deadline`: the checkout, and on an
+    /// armed pool the write fence's and `lock`'s waits, as in
+    /// [`Self::fenced_transaction_until`]. A dormant pool sends nothing extra and is not
+    /// refused. Inside `f` nothing is bounded; `f` sets its own timeouts. Dropped before it
+    /// settles, the transaction closes its connection, so the pool never lends one that is
+    /// still running a statement.
     pub async fn transaction_until<T, E, F>(
         &self,
         deadline: Instant,
@@ -468,8 +476,10 @@ impl Pool {
         F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
-        let _ = deadline;
-        self.transaction(lock, f).await
+        self.transaction_inner(None, Some(deadline), lock, false, async |txn| {
+            f(&*txn).await
+        })
+        .await
     }
 
     /// Run an observational snapshot against a consistent database view.
@@ -601,13 +611,21 @@ impl Pool {
         // The checkout drops at the end of this block, after everything that
         // borrows it, so the callbacks run with the connection back in the pool.
         let (value, callbacks) = {
+            // A transaction with a deadline is armed from its checkout: its caller may drop it
+            // at that deadline, mid-statement, and such a connection must not go back.
             let mut checkout = Checkout {
                 object: None,
-                armed: false,
+                armed: deadline.is_some(),
+            };
+            let checked_out = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, self.get())
+                    .await
+                    .map_err(|_| TransactionError::DeadlinePassed)?,
+                None => self.get().await,
             };
             let object = checkout
                 .object
-                .insert(self.get().await.map_err(TransactionError::from)?);
+                .insert(checked_out.map_err(TransactionError::from)?);
             // The fence's epoch read is fresh only under READ COMMITTED, so a guarded
             // transaction opens in it whatever the connection defaults to.
             let mut opening = object.build_transaction();
