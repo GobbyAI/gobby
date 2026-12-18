@@ -614,3 +614,31 @@ async fn option_missing_its_value_prints_only_the_error_line() {
     }
     assert!(daemon.requests().is_empty(), "usage errors sent no request");
 }
+
+/// Click reports a flag given a value with the error line alone, without usage.
+#[tokio::test]
+async fn flag_given_a_value_prints_only_the_error_line() {
+    let daemon = MockDaemon::start("operator").await;
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    for (args, flag) in [
+        (vec!["list", "--json=1"], "--json"),
+        (vec!["list", "--help=1"], "--help"),
+        (vec!["show", "--json=1", SESSION], "--json"),
+        (vec!["stats", "--help=1"], "--help"),
+        (vec!["approve-dirty-paths", "--help=1"], "--help"),
+    ] {
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let output = sessions::run(&args, cwd.path(), &client).await;
+        assert_eq!(
+            (output.exit, output.stdout.as_str(), output.stderr),
+            (
+                2,
+                "",
+                format!("Error: Option '{flag}' does not take a value.\n")
+            ),
+            "{args:?}"
+        );
+    }
+    assert!(daemon.requests().is_empty(), "usage errors sent no request");
+}
