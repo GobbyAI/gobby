@@ -1,5 +1,6 @@
 //! Dormant storage and delivery for cross-session coordination waits.
 
+pub mod tools;
 pub mod worker;
 
 use std::fmt;
