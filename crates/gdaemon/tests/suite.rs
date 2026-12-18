@@ -81,6 +81,8 @@ mod ag4_checkouts_attribution;
 mod ag4_checkouts_create;
 #[path = "ag4_checkouts_mcp_callers.rs"]
 mod ag4_checkouts_mcp_callers;
+#[path = "ag4_checkouts_merge.rs"]
+mod ag4_checkouts_merge;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
 #[path = "ag4_checkouts_status.rs"]
