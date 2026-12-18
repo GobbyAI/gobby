@@ -10,8 +10,8 @@ pub const PLACEMENT_WAIT: Duration = Duration::from_secs(30);
 
 /// The placement wait bound: the spawn's own timeout, capped at the default.
 /// `spawn_timeout` is `None` when the spawn has no timeout.
-pub fn placement_wait(_spawn_timeout: Option<Duration>) -> Duration {
-    Duration::ZERO
+pub fn placement_wait(spawn_timeout: Option<Duration>) -> Duration {
+    spawn_timeout.map_or(PLACEMENT_WAIT, |timeout| timeout.min(PLACEMENT_WAIT))
 }
 
 /// How the launch attempt ended.
@@ -55,10 +55,28 @@ pub struct LaunchSettlement<'a> {
 }
 
 /// Settle the pane and the attempt after a placed launch.
-pub fn settle_placed_launch<'a>(_launch: &PlacedLaunch<'a>) -> LaunchSettlement<'a> {
+pub fn settle_placed_launch<'a>(launch: &PlacedLaunch<'a>) -> LaunchSettlement<'a> {
+    let pane = match launch.outcome {
+        LaunchOutcome::Launched => PaneSettlement::Settle,
+        LaunchOutcome::InDoubt => PaneSettlement::Hold,
+        LaunchOutcome::Failed | LaunchOutcome::NotDispatched => PaneSettlement::Release {
+            // A busy bind lost the terminal to another pane: unbind nothing.
+            terminal: if launch.bind_error == Some("busy") {
+                None
+            } else {
+                launch.bound_terminal
+            },
+        },
+    };
     LaunchSettlement {
-        pane: PaneSettlement::Hold,
-        compensate_attempt: true,
-        placement_error: Some("unsettled"),
+        pane,
+        compensate_attempt: matches!(
+            launch.outcome,
+            LaunchOutcome::Failed | LaunchOutcome::NotDispatched
+        ),
+        placement_error: match launch.outcome {
+            LaunchOutcome::Launched => None,
+            _ => launch.bind_error,
+        },
     }
 }
