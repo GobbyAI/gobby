@@ -656,6 +656,24 @@ fn project_not_found_purges_only_when_the_root_is_gone() {
     assert!(h.has("purge p1"));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_permission_error_on_the_root_never_purges() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new(&[("a.py", "python")]);
+    let parent = h.root.parent().unwrap().to_path_buf();
+    let locked = parent.clone();
+    h.projector.hook(move |_| {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    });
+    h.projector.script_vector(vec![not_found("a.py")]);
+    let outcome = h.pass();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(outcome, Ok(0));
+    assert!(!h.has("purge p1"));
+    assert_eq!(h.calls("graph"), 0, "the stat error escapes the file");
+}
+
 // --- graph sync (sync_worker.py:51-82, :120-145, :605-702) ---
 
 #[test]
