@@ -220,6 +220,11 @@ pub enum HelperError {
 /// An allowlisted callable exposed to a rule-mode render.
 pub type TemplateHelper = Arc<dyn Fn(&[Value]) -> Result<Value, HelperError> + Send + Sync>;
 
+/// A helper a bounded render answers without running: it sees only the call's shape (how many
+/// positional arguments, and the keyword names in order), never an argument value, and always
+/// fails. Jinja passes an undefined argument through to the call, so the shape is judged first.
+pub type DryHelper = Arc<dyn Fn(usize, &[&str]) -> HelperError + Send + Sync>;
+
 /// The three immutable template environments.
 pub struct Templates {
     rule: Environment<'static>,
@@ -267,7 +272,7 @@ impl Templates {
         &mut self,
         source: &str,
         context: &Map<String, Value>,
-        helpers: &[(&str, TemplateHelper)],
+        helpers: &[(&str, DryHelper)],
     ) -> Result<String, RenderError> {
         let mut output = CappedOutput {
             bytes: Vec::new(),
@@ -286,7 +291,7 @@ impl Templates {
         &self,
         source: &str,
         context: &Map<String, Value>,
-        helpers: &[(&str, TemplateHelper)],
+        helpers: &[(&str, DryHelper)],
         output: &mut CappedOutput,
     ) -> Result<(), RenderError> {
         let env = &self.bounded;
@@ -295,7 +300,7 @@ impl Templates {
                 minijinja::Error::new(ErrorKind::SyntaxError, error.to_string())
             })?;
             template
-                .render_captured_to(sandbox::context(context, helpers), &mut *output)
+                .render_captured_to(sandbox::dry_context(context, helpers), &mut *output)
                 .map(drop)
         });
         match rendered {
