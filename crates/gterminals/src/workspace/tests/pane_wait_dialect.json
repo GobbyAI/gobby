@@ -17,8 +17,8 @@
   {"name":"backreference","pattern":"(ready) \\1","text":"ready ready","python_match":true},
   {"name":"fallback-multiline","pattern":"^ready(?= now)","text":"waiting\nready now","python_match":true},
   {"name":"fallback-no-match","pattern":"ready(?= now)","text":"ready later","python_match":false},
-  {"name":"fallback-nested-repeat-within-budget","pattern":"^(?:(?:(?=r)){3}){2}ready","text":"waiting\nready","python_match":true},
-  {"name":"fallback-nested-repeat-over-budget","pattern":"(?:(?:(?=a)){1001}){1000}","text":"a","python_match":null,"native_refusal":"repeat counts exceed the fallback budget"},
-  {"name":"fallback-upper-bound-over-budget","pattern":"(?:(?:(?=a)){0,1001}){1000}","text":"a","python_match":true,"native_refusal":"repeat counts exceed the fallback budget"},
-  {"name":"fallback-open-minimum-over-budget","pattern":"(?:(?:(?=a)){1001,}){1000}","text":"a","python_match":null,"native_refusal":"repeat counts exceed the fallback budget"}
+  {"name":"fallback-nested-repeat-within-budget","pattern":"^(((?=r)){3}){2}ready","text":"waiting\nready","python_match":true},
+  {"name":"fallback-nested-repeat-over-budget","pattern":"(((?=a)){1001}){1000}","text":"a","python_match":null,"native_refusal":"repeat counts exceed the fallback budget"},
+  {"name":"fallback-upper-bound-over-budget","pattern":"(((?=a)){0,1001}){1000}","text":"a","python_match":true,"native_refusal":"repeat counts exceed the fallback budget"},
+  {"name":"fallback-open-minimum-over-budget","pattern":"(((?=a)){1001,}){1000}","text":"a","python_match":null,"native_refusal":"repeat counts exceed the fallback budget"}
 ]
