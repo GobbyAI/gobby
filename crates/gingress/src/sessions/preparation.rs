@@ -570,16 +570,33 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
+        binding: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<(), DispatchError>> {
         Box::pin(async move {
-            if matches!(scope, EpochScope::Local)
-                && event.event_type == HookEventType::SessionStart
-                && let Some((session, _)) = self
-                    .validate_platform_id(event, scope, BindingOrigin::Ordinary)
+            if event.event_type == HookEventType::SessionStart {
+                let local = matches!(scope, EpochScope::Local);
+                // Only a local start's event takes the check's metadata, as before; any other
+                // start is checked on a copy, so its event is left as it was.
+                let mut copy;
+                let checked = if local {
+                    &mut *event
+                } else {
+                    copy = event.clone();
+                    &mut copy
+                };
+                if let Some((session, _)) = self
+                    .validate_platform_id(checked, scope, BindingOrigin::Ordinary)
                     .await?
-                && let Ok(id) = Uuid::parse_str(&session.row().id)
-            {
-                self.coordinator.clear_transcript_rechecks(id);
+                {
+                    // The handler settled this row for the delivery's own provider session.
+                    let row = session.row();
+                    if row.source == event.source.as_str() && row.external_id == event.session_id {
+                        *binding = session.session_binding();
+                    }
+                    if local && let Ok(id) = Uuid::parse_str(&row.id) {
+                        self.coordinator.clear_transcript_rechecks(id);
+                    }
+                }
             }
             self.owner.reconcile(event).await
         })

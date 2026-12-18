@@ -705,7 +705,7 @@ fn transcript_recheck_budget_resets_only_for_verified_local_lifecycle_events() {
             .metadata
             .insert("_platform_session_id".into(), json!(SESSION));
         if kind == SessionStart {
-            ready(preparation.reconcile(&mut event, EpochScope::Local)).unwrap();
+            ready(preparation.reconcile(&mut event, EpochScope::Local, &mut None)).unwrap();
         } else {
             assert_eq!(
                 ready(preparation.post_activation(&mut event, EpochScope::Local, &mut None)),
@@ -778,4 +778,52 @@ fn preparation_hands_back_the_verified_session_binding() {
         external_id: EXTERNAL.into(),
     });
     assert_eq!((prepared, activated), (verified.clone(), verified));
+}
+
+// A start's reconcile hands back the settled row only when it verifies for the delivery's own
+// machine and provider session. A non-local start's event is left as it was.
+#[test]
+fn start_reconcile_binds_only_the_verified_settled_row() {
+    let remote = EpochScope::Remote(OTHER.parse().unwrap());
+    let verified = |machine: &str| SessionBinding {
+        session_id: SESSION.parse().unwrap(),
+        machine_id: machine.parse().unwrap(),
+        project_id: PROJECT.parse().unwrap(),
+        source: "codex".into(),
+        external_id: EXTERNAL.into(),
+    };
+    for (scope, machine, external, expected) in [
+        (EpochScope::Local, HUB, EXTERNAL, Some(verified(HUB))),
+        (EpochScope::Local, HUB, "another-thread", None),
+        (EpochScope::Local, OTHER, EXTERNAL, None),
+        (remote, OTHER, EXTERNAL, Some(verified(OTHER))),
+        (remote, OTHER, "another-thread", None),
+    ] {
+        let script = Script {
+            calls: Mutex::default(),
+            reads: Mutex::new([found(machine, false)].into()),
+            alive: false,
+        };
+        let coordinator = SessionCoordinator::default();
+        let preparation = CoordinatedPreparation {
+            coordinator: &coordinator,
+            hub_machine: HUB,
+            owner: &script,
+            terminal: &script,
+            managed: &script,
+            refs: None,
+        };
+        let mut event = event(HookEventType::SessionStart, SessionSource::Codex);
+        event.session_id = external.into();
+        event
+            .metadata
+            .insert("_platform_session_id".into(), json!(SESSION));
+        let before = event.metadata.clone();
+        let mut binding = None;
+        ready(preparation.reconcile(&mut event, scope, &mut binding)).unwrap();
+        assert_eq!(binding, expected, "{scope:?} {machine} {external}");
+        if scope != EpochScope::Local {
+            assert_eq!(event.metadata, before);
+        }
+    }
 }

@@ -59,10 +59,13 @@ pub trait SessionPreparation: Send + Sync {
         scope: EpochScope,
         binding: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>>;
+    /// For a SessionStart, also sets `binding` to the row its handler settled, once verified,
+    /// and leaves it `None` when that row does not verify. Other events never set it.
     fn reconcile<'a>(
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
+        binding: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<(), DispatchError>>;
     fn record_post_compact<'a>(
         &'a self,
@@ -528,16 +531,21 @@ async fn route_unsettled(
     } else {
         None
     };
+    let mut reconciled = None;
     if start
         || matches!(
             event.event_type,
             HookEventType::BeforeAgent | HookEventType::BeforeTool
         )
     {
-        ports.sessions.reconcile(event, scope).await?;
+        ports
+            .sessions
+            .reconcile(event, scope, &mut reconciled)
+            .await?;
     }
-    // A start's row is settled by its handler, after the admission steps, so none vouches for it.
-    let binding = admitted.filter(|_| !start);
+    // A start's row is settled by its handler, after the admission steps, so only the reconcile
+    // after the handler vouches for it.
+    let binding = if start { reconciled } else { admitted };
     let RuleEvaluation {
         response: rule,
         session_id,
