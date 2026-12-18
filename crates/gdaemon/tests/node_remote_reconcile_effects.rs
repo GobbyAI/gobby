@@ -4,9 +4,12 @@ use std::time::Duration;
 use anyhow::Result;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::write_fence::WriteFence;
-use gobby_daemon::node_commands::{ExitReason, ReportExit};
+use gobby_daemon::node_commands::{ExitReason, ReportAgent, ReportExit};
 use gobby_daemon::nodes::remote_reconcile::{ExitSettlement, ExitTransition, SWEEP_CLEANUP_REASON};
-use gobby_daemon::nodes::remote_reconcile_effects::{apply_sweep_cleanup, apply_unlaunched_exit};
+use gobby_daemon::nodes::remote_reconcile_effects::{
+    SpawnIdentity, SpawnIdentityError, apply_spawn_identity, apply_sweep_cleanup,
+    apply_unlaunched_exit,
+};
 use gobby_sessions::mutate::StatusSink;
 use gobby_test_support::database::RunDatabase;
 use uuid::{Uuid, uuid};
@@ -26,6 +29,10 @@ const OTHER_RUN: Uuid = uuid!("26769000-0000-4000-8000-00000000000a");
 const UNKNOWN: Uuid = uuid!("26769000-0000-4000-8000-00000000000b");
 const DEPLOYMENT: &str = "node-remote-reconcile-effects-fixture";
 const LOCATOR_KEY: &str = "native:reconcile-effects-host:fixture-slot";
+const SPAWN_KEY: &str = "native:reconcile-effects-host:spawn-slot";
+const SPAWN_LOCATOR: &str = r#"{"host_terminal_id": "spawn-slot"}"#;
+const HOST_EPOCH: u64 = 7;
+const PID: i32 = 4242;
 
 /// One run of `NODE` with child session `CHILD` and terminal `TERM`, plus an active
 /// sibling run `OTHER_RUN` that no effect may touch.
@@ -121,6 +128,92 @@ impl Fixture {
             other_session_status: row.get(7),
         })
     }
+
+    /// Leave the run with no runtime recorded, as a run is before its spawn identity.
+    async fn clear_runtime(&self) -> Result<()> {
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE agent_runs SET pid = NULL, terminal_id = NULL WHERE id = $1",
+                &[&RUN],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn spawn_rows(&self) -> Result<SpawnRows> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_one(
+                "SELECT ar.status, ar.pid, ar.terminal_id, t.state, t.locator::text,
+                        t.locator_key, t.host_epoch, other.pid, other.terminal_id
+                 FROM agent_runs ar
+                 JOIN terminals t ON t.id = $2
+                 JOIN agent_runs other ON other.id = $3
+                 WHERE ar.id = $1",
+                &[&RUN, &TERM, &OTHER_RUN],
+            )
+            .await?;
+        Ok(SpawnRows {
+            run_status: row.get(0),
+            pid: row.get(1),
+            run_terminal: row.get(2),
+            terminal_state: row.get(3),
+            locator: row.get(4),
+            locator_key: row.get(5),
+            host_epoch: row.get(6),
+            other_pid: row.get(7),
+            other_terminal: row.get(8),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpawnRows {
+    run_status: String,
+    pid: Option<i32>,
+    run_terminal: Option<Uuid>,
+    terminal_state: String,
+    locator: Option<String>,
+    locator_key: Option<String>,
+    host_epoch: Option<String>,
+    other_pid: Option<i32>,
+    other_terminal: Option<Uuid>,
+}
+
+fn agent(run_id: &str, terminal_id: &str, pid: u64) -> ReportAgent {
+    ReportAgent {
+        run_id: run_id.into(),
+        terminal_id: terminal_id.into(),
+        pid,
+        locator: "spawn-slot".into(),
+        locator_key: SPAWN_KEY.into(),
+        workspace: None,
+        pane: None,
+        sandbox: None,
+    }
+}
+
+fn reported() -> ReportAgent {
+    agent(
+        &RUN.to_string(),
+        &TERM.to_string(),
+        u64::from(PID.unsigned_abs()),
+    )
+}
+
+/// A spawn fixture: the run in `run_status`, its terminal in `terminal_state`, no runtime yet.
+async fn spawn_fixture(
+    run_status: &str,
+    metadata: &str,
+    terminal_state: &str,
+) -> Result<Option<Fixture>> {
+    let Some(fixture) = Fixture::new(run_status, metadata, terminal_state).await? else {
+        return Ok(None);
+    };
+    fixture.clear_runtime().await?;
+    Ok(Some(fixture))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,5 +468,184 @@ async fn sweep_cleanup_leaves_inactive_missing_and_foreign_runs() -> Result<()> 
             "{run_status} {machine} {run}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn spawn_identity_promotes_pending_terminal_and_records_runtime() -> Result<()> {
+    for run_status in ["queued", "pending", "running"] {
+        let Some(fixture) = spawn_fixture(run_status, "{}", "pending").await? else {
+            return Ok(());
+        };
+        let applied = apply_spawn_identity(&fixture.pool, NODE, &reported(), HOST_EPOCH).await?;
+        assert_eq!(
+            applied,
+            Some(SpawnIdentity::RecordedRuntime),
+            "{run_status}"
+        );
+        assert_eq!(
+            fixture.spawn_rows().await?,
+            SpawnRows {
+                run_status: run_status.into(),
+                pid: Some(PID),
+                run_terminal: Some(TERM),
+                terminal_state: "live".into(),
+                locator: Some(SPAWN_LOCATOR.into()),
+                locator_key: Some(SPAWN_KEY.into()),
+                host_epoch: Some(HOST_EPOCH.to_string()),
+                other_pid: None,
+                other_terminal: None,
+            },
+            "{run_status}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn spawn_identity_marks_terminal_exited_for_a_finished_run() -> Result<()> {
+    let fixture_identity = (
+        Some(r#"{"host_terminal_id": "fixture-slot"}"#.to_owned()),
+        Some(LOCATOR_KEY.to_owned()),
+        Some("reconcile-effects-host".to_owned()),
+    );
+    let spawn_identity = (
+        Some(SPAWN_LOCATOR.to_owned()),
+        Some(SPAWN_KEY.to_owned()),
+        Some(HOST_EPOCH.to_string()),
+    );
+    let cases = [
+        ("success", "pending", spawn_identity.clone()),
+        ("error", "pending", spawn_identity.clone()),
+        ("timeout", "pending", spawn_identity.clone()),
+        ("cancelled", "pending", spawn_identity),
+        ("success", "live", fixture_identity),
+    ];
+    for (run_status, terminal_state, (locator, locator_key, host_epoch)) in cases {
+        let Some(fixture) = spawn_fixture(run_status, "{}", terminal_state).await? else {
+            return Ok(());
+        };
+        let applied = apply_spawn_identity(&fixture.pool, NODE, &reported(), HOST_EPOCH).await?;
+        assert_eq!(
+            applied,
+            Some(SpawnIdentity::MarkedExited),
+            "{run_status} {terminal_state}"
+        );
+        assert_eq!(
+            fixture.spawn_rows().await?,
+            SpawnRows {
+                run_status: run_status.into(),
+                pid: None,
+                run_terminal: None,
+                terminal_state: "exited".into(),
+                locator,
+                locator_key,
+                host_epoch,
+                other_pid: None,
+                other_terminal: None,
+            },
+            "{run_status} {terminal_state}"
+        );
+    }
+    Ok(())
+}
+
+/// Ruling 97124cde: an unfinished run records its runtime whatever the promotion returned,
+/// as `_record_spawn_identity` ignores the result of `promote_to_live`.
+#[tokio::test]
+async fn spawn_identity_records_runtime_when_the_terminal_is_no_longer_pending() -> Result<()> {
+    for terminal_state in ["live", "orphaned", "exited"] {
+        let Some(fixture) = spawn_fixture("running", "{}", terminal_state).await? else {
+            return Ok(());
+        };
+        let before = fixture.spawn_rows().await?;
+        let applied = apply_spawn_identity(&fixture.pool, NODE, &reported(), HOST_EPOCH).await?;
+        assert_eq!(
+            applied,
+            Some(SpawnIdentity::RecordedRuntime),
+            "{terminal_state}"
+        );
+        assert_eq!(
+            fixture.spawn_rows().await?,
+            SpawnRows {
+                pid: Some(PID),
+                run_terminal: Some(TERM),
+                ..before
+            },
+            "{terminal_state}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_spawn_identities_change_nothing() -> Result<()> {
+    let (run, term) = (RUN.to_string(), TERM.to_string());
+    let pid = u64::from(PID.unsigned_abs());
+    let cases = [
+        ("foreign machine", "{}", HUB, reported()),
+        (
+            "other run",
+            "{}",
+            NODE,
+            agent(&OTHER_RUN.to_string(), &term, pid),
+        ),
+        (
+            "unknown terminal",
+            "{}",
+            NODE,
+            agent(&run, &UNKNOWN.to_string(), pid),
+        ),
+        ("malformed run", "{}", NODE, agent("not-a-run", &term, pid)),
+        (
+            "malformed terminal",
+            "{}",
+            NODE,
+            agent(&run, "not-a-terminal", pid),
+        ),
+        (
+            "reconciliation pending",
+            r#"{"reconciliation_pending": true}"#,
+            NODE,
+            reported(),
+        ),
+        (
+            "encoded provisional resume",
+            r#""{\"daemon_stop_resume_phase\": \"runtime_persisted\"}""#,
+            NODE,
+            reported(),
+        ),
+    ];
+    for (case, metadata, machine, agent) in cases {
+        let Some(fixture) = spawn_fixture("running", metadata, "pending").await? else {
+            return Ok(());
+        };
+        let before = fixture.spawn_rows().await?;
+        let applied = apply_spawn_identity(&fixture.pool, machine, &agent, HOST_EPOCH).await?;
+        assert_eq!(applied, None, "{case}");
+        assert_eq!(fixture.spawn_rows().await?, before, "{case}");
+    }
+    Ok(())
+}
+
+/// Ruling ee5b6b34: a pid the run's column cannot hold fails the report, as the runtime write
+/// raises in Python, and nothing is written, so the terminal stays pending.
+#[tokio::test]
+async fn oversized_pid_fails_the_report_without_writing() -> Result<()> {
+    let Some(fixture) = spawn_fixture("running", "{}", "pending").await? else {
+        return Ok(());
+    };
+    let before = fixture.spawn_rows().await?;
+    let oversized = agent(
+        &RUN.to_string(),
+        &TERM.to_string(),
+        u64::from(i32::MAX.unsigned_abs()) + 1,
+    );
+    let applied = apply_spawn_identity(&fixture.pool, NODE, &oversized, HOST_EPOCH).await;
+    assert!(
+        matches!(applied, Err(SpawnIdentityError::PidOutOfRange)),
+        "{applied:?}"
+    );
+    assert_eq!(fixture.spawn_rows().await?, before);
     Ok(())
 }

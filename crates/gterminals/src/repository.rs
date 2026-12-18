@@ -148,6 +148,20 @@ pub async fn mark_exited_in(
         == 1)
 }
 
+/// Promote a pending terminal to live with its native identity in the caller's transaction,
+/// as `promote_to_live` does in `src/gobby/storage/terminal_settlement.py`. The locator holds
+/// only `host_terminal_id`. Returns `true` if the terminal row changed.
+pub async fn promote_live_in(
+    tx: &Transaction<'_>,
+    terminal_id: Uuid,
+    host_terminal_id: &str,
+    locator_key: &str,
+    host_epoch: &str,
+) -> Result<bool, RepositoryError> {
+    let _ = (tx, terminal_id, host_terminal_id, locator_key, host_epoch);
+    Ok(false)
+}
+
 pub async fn get_for_update(
     tx: &Transaction<'_>,
     id: Uuid,

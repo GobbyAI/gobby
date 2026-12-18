@@ -1,9 +1,12 @@
-//! Dormant guarded effects for an unlaunched node exit and the settled-terminal sweep,
-//! as `_settle_exit` and `_sweep_runs` apply them in `src/gobby/hub/remote_reconcile.py`.
+//! Dormant guarded effects for a node's spawn identity, an unlaunched node exit and the
+//! settled-terminal sweep, as `_record_spawn_identity`, `_settle_exit` and `_sweep_runs`
+//! apply them in `src/gobby/hub/remote_reconcile.py`.
 //!
 //! Each effect rechecks its rows under lock in one fenced transaction, run before terminal,
 //! then applies the decision `remote_reconcile` selects. A failed run ends with the given
 //! error; nothing is stopped and nothing is sent. Nothing calls these yet.
+
+use std::fmt;
 
 use gobby_agents::runs::RunReadError;
 use gobby_agents::termination::fail_run_in;
@@ -16,7 +19,63 @@ use super::remote_reconcile::{
     DeadRunState, ExitRunState, ExitSettlement, ExitTerminal, ExitTerminalState, ExitTransition,
     SWEEP_CLEANUP_REASON, select_dead_cleanup, select_unlaunched_exit,
 };
-use crate::node_commands::{ExitReason, ReportExit};
+use crate::node_commands::{ExitReason, ReportAgent, ReportExit};
+
+/// What a spawn identity changed on the reported run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnIdentity {
+    /// The unfinished run now carries the reported pid and the terminal.
+    RecordedRuntime,
+    /// The run is finished or gone, so its terminal was marked exited.
+    MarkedExited,
+}
+
+/// Why a spawn identity failed. Every failure leaves the rows as they were.
+#[derive(Debug)]
+pub enum SpawnIdentityError {
+    /// The reported pid does not fit the run's pid column, so the report fails, as the
+    /// runtime write raises for it in `_record_spawn_identity`.
+    PidOutOfRange,
+    /// The transaction failed.
+    Run(RunReadError),
+}
+
+impl fmt::Display for SpawnIdentityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PidOutOfRange => f.write_str("reported pid does not fit agent_runs.pid"),
+            Self::Run(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SpawnIdentityError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::PidOutOfRange => None,
+            Self::Run(error) => Some(error),
+        }
+    }
+}
+
+impl From<RunReadError> for SpawnIdentityError {
+    fn from(error: RunReadError) -> Self {
+        Self::Run(error)
+    }
+}
+
+/// Apply the spawn identity of `agent`, which `machine_id`, the authenticated node, reported
+/// for a terminal that was pending, with the report's `host_epoch`. Returns what changed on
+/// the run, or `None` when the report changes nothing.
+pub async fn apply_spawn_identity(
+    pool: &Pool,
+    machine_id: Uuid,
+    agent: &ReportAgent,
+    host_epoch: u64,
+) -> Result<Option<SpawnIdentity>, SpawnIdentityError> {
+    let _ = (pool, machine_id, agent, host_epoch);
+    Ok(None)
+}
 
 /// Apply an unlaunched exit that `machine_id`, the authenticated node, reported.
 /// Returns the settlement applied, or `None` when the report changes nothing.
