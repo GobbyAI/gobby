@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::{VerifiedSession, Witness};
 use crate::sessions::LIVE_SESSION_STATUSES;
-use crate::sessions::cli_claim::{ProvenCli, StartupPin, same_process};
+use crate::sessions::cli_claim::{ProcessLiveness, ProvenCli, StartupPin, same_process};
 
 /// The thread's newest live terminal row on the hub, by the claim store's live-terminal
 /// filter. The context is read as text: a context stored as JSON text then reads as the
@@ -37,6 +37,21 @@ impl VerifiedSession {
             Ok(confirm(txn, &identity, proof).await?.then_some(identity))
         })
         .await
+    }
+
+    /// Verify, for a resume-mode start, the hub's newest non-deleted terminal row for the
+    /// thread in `project_id` when `proof`'s CLI owns it or its stored owner is provably
+    /// dead by `liveness`.
+    pub async fn from_cli_resume(
+        _pool: &Pool,
+        _hub_machine: Uuid,
+        _project_id: Uuid,
+        _source: SessionSource,
+        _external_id: &str,
+        _proof: ProvenCli,
+        _liveness: &dyn ProcessLiveness,
+    ) -> anyhow::Result<Option<Self>> {
+        Ok(None)
     }
 }
 

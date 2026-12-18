@@ -298,3 +298,265 @@ fn a_newer_live_row_after_the_read_refuses_the_older_one() -> anyhow::Result<()>
         Ok(())
     })
 }
+
+/// The new process that resumes a thread after its old CLI exited.
+const RESUMING_PID: u32 = 5151;
+const RESUMING_STARTED: f64 = 1_700_000_500.5;
+
+/// Processes a test declares alive, by pid and start time; every other one is dead, as
+/// a gone pid or a pid reused by a process started at another time is.
+struct Alive(Vec<(u32, f64)>);
+
+impl ProcessLiveness for Alive {
+    fn is_dead(&self, pid: u32, create_time: Option<f64>) -> bool {
+        !self.0.iter().any(|&(alive, started)| {
+            alive == pid && create_time.is_some_and(|time| (time - started).abs() < 1.0)
+        })
+    }
+}
+
+async fn verify_resume(
+    pool: &Pool,
+    project: Uuid,
+    proof: ProvenCli,
+    alive: &Alive,
+) -> anyhow::Result<Option<VerifiedSession>> {
+    VerifiedSession::from_cli_resume(
+        pool,
+        Uuid::parse_str(HUB)?,
+        project,
+        SessionSource::Claude,
+        THREAD,
+        proof,
+        alive,
+    )
+    .await
+}
+
+/// The row's status and stored context, to show a refused resume wrote nothing.
+async fn stored(pool: &Pool, session: Uuid) -> anyhow::Result<(String, String)> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT status, terminal_context::text FROM sessions WHERE id = $1",
+            &[&session],
+        )
+        .await?;
+    Ok((row.get(0), row.get(1)))
+}
+
+fn expired(pid: u32, started: f64) -> Seed<'static> {
+    Seed {
+        status: "expired",
+        ..Seed::owned(pid, json!(started))
+    }
+}
+
+#[test]
+fn resume_verifies_an_expired_row_its_cli_owns() -> anyhow::Result<()> {
+    with_pool(async |pool| {
+        let (session, project) = expired(PID, STARTED).insert(pool).await?;
+        let alive = Alive(vec![(PID, STARTED)]);
+        let verified = verify_resume(pool, project, proof(PID, STARTED), &alive)
+            .await?
+            .expect("the owning CLI resumes its ended row");
+        assert_eq!(verified.session_id(), session);
+        assert_eq!(verified.project_id(), project);
+        assert_eq!(verified.hub_machine(), Uuid::parse_str(HUB)?);
+        assert_eq!(verified.source(), SessionSource::Claude);
+        assert_eq!(verified.external_id(), THREAD);
+        assert_eq!(verified.witness(), Witness::CliClaim);
+        Ok(())
+    })
+}
+
+#[test]
+fn resume_verifies_a_live_row_its_cli_owns() -> anyhow::Result<()> {
+    with_pool(async |pool| {
+        let (session, project) = Seed::owned(PID, json!(STARTED)).insert(pool).await?;
+        let alive = Alive(vec![(PID, STARTED)]);
+        let verified = verify_resume(pool, project, proof(PID, STARTED), &alive).await?;
+        assert_eq!(verified.map(|v| v.session_id()), Some(session));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_new_cli_resumes_a_row_whose_stored_owner_is_gone() -> anyhow::Result<()> {
+    with_pool(async |pool| {
+        let (session, project) = expired(PID, STARTED).insert(pool).await?;
+        let alive = Alive(vec![(RESUMING_PID, RESUMING_STARTED)]);
+        let verified =
+            verify_resume(pool, project, proof(RESUMING_PID, RESUMING_STARTED), &alive).await?;
+        assert_eq!(verified.map(|v| v.session_id()), Some(session));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_new_cli_resumes_a_row_whose_stored_pid_was_reused() -> anyhow::Result<()> {
+    with_pool(async |pool| {
+        let (session, project) = expired(PID, STARTED).insert(pool).await?;
+        let alive = Alive(vec![
+            (PID, STARTED + 3_600.0),
+            (RESUMING_PID, RESUMING_STARTED),
+        ]);
+        let verified =
+            verify_resume(pool, project, proof(RESUMING_PID, RESUMING_STARTED), &alive).await?;
+        assert_eq!(verified.map(|v| v.session_id()), Some(session));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_live_stored_owner_refuses_another_cli_resume() -> anyhow::Result<()> {
+    with_pool(async |pool| {
+        let (session, project) = expired(PID, STARTED).insert(pool).await?;
+        let before = stored(pool, session).await?;
+        let alive = Alive(vec![(PID, STARTED), (RESUMING_PID, RESUMING_STARTED)]);
+        for claimant in [
+            proof(RESUMING_PID, RESUMING_STARTED),
+            proof(PID, STARTED + 5.0),
+        ] {
+            assert!(
+                verify_resume(pool, project, claimant, &alive)
+                    .await?
+                    .is_none()
+            );
+        }
+        assert_eq!(stored(pool, session).await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_row_without_a_stored_owner_refuses_the_resume() -> anyhow::Result<()> {
+    with_pool(async |pool| {
+        let (session, project) = Seed {
+            terminal_context: json!({}),
+            ..expired(PID, STARTED)
+        }
+        .insert(pool)
+        .await?;
+        let before = stored(pool, session).await?;
+        let alive = Alive(vec![(RESUMING_PID, RESUMING_STARTED)]);
+        let verified =
+            verify_resume(pool, project, proof(RESUMING_PID, RESUMING_STARTED), &alive).await?;
+        assert!(verified.is_none());
+        assert_eq!(stored(pool, session).await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_deleted_row_refuses_the_resume() -> anyhow::Result<()> {
+    with_pool(async |pool| {
+        let (session, project) = Seed {
+            status: "deleted",
+            ..Seed::owned(PID, json!(STARTED))
+        }
+        .insert(pool)
+        .await?;
+        let before = stored(pool, session).await?;
+        let alive = Alive(vec![(PID, STARTED)]);
+        assert!(
+            verify_resume(pool, project, proof(PID, STARTED), &alive)
+                .await?
+                .is_none()
+        );
+        assert_eq!(stored(pool, session).await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn another_machine_source_or_thread_refuses_the_resume() -> anyhow::Result<()> {
+    with_pool(async |pool| {
+        let alive = Alive(vec![(PID, STARTED)]);
+        for seed in [
+            Seed {
+                machine: OTHER_MACHINE,
+                ..expired(PID, STARTED)
+            },
+            Seed {
+                source: "codex",
+                ..expired(PID, STARTED)
+            },
+            Seed {
+                external_id: "another-thread",
+                ..expired(PID, STARTED)
+            },
+        ] {
+            let (session, project) = seed.insert(pool).await?;
+            let before = stored(pool, session).await?;
+            assert!(
+                verify_resume(pool, project, proof(PID, STARTED), &alive)
+                    .await?
+                    .is_none()
+            );
+            assert_eq!(stored(pool, session).await?, before);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn another_project_refuses_the_resume() -> anyhow::Result<()> {
+    with_pool(async |pool| {
+        let (session, _) = expired(PID, STARTED).insert(pool).await?;
+        let (_, elsewhere) = Seed {
+            external_id: "another-thread",
+            ..expired(PID, STARTED)
+        }
+        .insert(pool)
+        .await?;
+        let before = stored(pool, session).await?;
+        let alive = Alive(vec![(PID, STARTED)]);
+        assert!(
+            verify_resume(pool, elsewhere, proof(PID, STARTED), &alive)
+                .await?
+                .is_none()
+        );
+        assert_eq!(stored(pool, session).await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_newest_non_deleted_row_decides_the_resume() -> anyhow::Result<()> {
+    with_pool(async |pool| {
+        let (older, project) = Seed {
+            age_secs: 60.0,
+            ..expired(PID, STARTED)
+        }
+        .insert(pool)
+        .await?;
+        Seed {
+            status: "deleted",
+            ..Seed::owned(RESUMING_PID, json!(RESUMING_STARTED))
+        }
+        .insert(pool)
+        .await?;
+        let alive = Alive(vec![(PID, STARTED), (RESUMING_PID, RESUMING_STARTED)]);
+        let verified = verify_resume(pool, project, proof(PID, STARTED), &alive).await?;
+        assert_eq!(verified.map(|v| v.session_id()), Some(older));
+        let (newer, newer_project) = expired(RESUMING_PID, RESUMING_STARTED).insert(pool).await?;
+        let before = stored(pool, older).await?;
+        assert!(
+            verify_resume(pool, project, proof(PID, STARTED), &alive)
+                .await?
+                .is_none()
+        );
+        assert_eq!(stored(pool, older).await?, before);
+        let verified = verify_resume(
+            pool,
+            newer_project,
+            proof(RESUMING_PID, RESUMING_STARTED),
+            &alive,
+        )
+        .await?;
+        assert_eq!(verified.map(|v| v.session_id()), Some(newer));
+        Ok(())
+    })
+}

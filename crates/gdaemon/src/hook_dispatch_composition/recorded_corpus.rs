@@ -23,6 +23,7 @@ use gobby_core::{
     project::GLOBAL_PROJECT_ID,
     route_family::BoxFut,
     schema::{SchemaRunner, schema_identity},
+    write_fence::WriteFence,
 };
 use gobby_ingress::{
     adapters::{
@@ -93,6 +94,7 @@ use super::{
 use crate::{hook_definition_reads::hook_definition_reads, lifecycle::worker_ops::WorkerOps};
 
 const HUB: Uuid = Uuid::from_u128(301);
+const REPLAY_DEPLOYMENT: &str = "recorded-hook-replay";
 const FOREIGN_MACHINE: Uuid = Uuid::from_u128(302);
 const PROJECT: Uuid = Uuid::from_u128(303);
 const LOCAL_SESSION: Uuid = Uuid::from_u128(304);
@@ -721,14 +723,27 @@ fn with_replay_lifecycle<T>(
         .enable_all()
         .build()?
         .block_on(async {
-            let pool = Arc::new(Pool::build(
-                database.url(),
-                PoolSettings {
-                    max_size: 2,
-                    application_name: "gobby-gdaemon-recorded-hook-test".into(),
-                    acquire_timeout: Duration::from_secs(5),
-                },
-            )?);
+            let pool = Arc::new(
+                Pool::build(
+                    database.url(),
+                    PoolSettings {
+                        max_size: 2,
+                        application_name: "gobby-gdaemon-recorded-hook-test".into(),
+                        acquire_timeout: Duration::from_secs(5),
+                    },
+                )?
+                // Startup-mark writes hold the write fence, as on the serve pool.
+                .with_fence(WriteFence::new(REPLAY_DEPLOYMENT, 1)),
+            );
+            pool.get()
+                .await?
+                .execute(
+                    "INSERT INTO deployment_runtime
+                        (deployment_token, fencing_epoch, grant_signing_secret)
+                     VALUES ($1, 1, 'synthetic')",
+                    &[&REPLAY_DEPLOYMENT],
+                )
+                .await?;
             seed(&pool, row).await?;
             let fixture = Arc::new(ReplayPorts::default());
             let driver = NativeRuleDriver::new(
