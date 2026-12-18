@@ -778,6 +778,7 @@ async fn absent_started_terminal_exits_and_its_dead_run_fails() -> Result<()> {
             &fixture.pool,
             sink(),
             absent(NODE, RUN, TERM),
+            fixture.attempt_generation().await?,
             died_inputs(),
         )
         .await?;
@@ -813,6 +814,7 @@ async fn absent_started_terminal_exits_but_an_inactive_run_is_kept() -> Result<(
             &fixture.pool,
             sink(),
             absent(NODE, RUN, TERM),
+            fixture.attempt_generation().await?,
             died_inputs(),
         )
         .await?;
@@ -842,6 +844,7 @@ async fn absent_started_still_fails_an_active_run_after_its_terminal_exited() ->
         &fixture.pool,
         sink(),
         absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
         died_inputs(),
     )
     .await?;
@@ -866,6 +869,7 @@ async fn a_repeated_absence_changes_nothing() -> Result<()> {
         &fixture.pool,
         sink(),
         absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
         died_inputs(),
     )
     .await?;
@@ -888,6 +892,7 @@ async fn absent_started_names_a_last_turn_that_ended_without_completing() -> Res
         &fixture.pool,
         sink(),
         absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
         fixture_provider_inputs(false),
     )
     .await?;
@@ -920,6 +925,7 @@ async fn absent_started_fails_a_completion_that_did_not_settle() -> Result<()> {
         &fixture.pool,
         sink(),
         absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
         fixture_provider_inputs(true),
     )
     .await?;
@@ -952,6 +958,7 @@ async fn absent_started_leaves_a_clean_exit_run_untouched() -> Result<()> {
         &fixture.pool,
         sink(),
         absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
         fixture_provider_inputs(false),
     )
     .await?;
@@ -969,8 +976,14 @@ async fn absent_started_leaves_a_clean_exit_run_untouched() -> Result<()> {
         hub_machine_id: NODE,
         ..fixture_provider_inputs(false)
     };
-    let again =
-        apply_absent_started(&fixture.pool, sink(), absent(NODE, RUN, TERM), on_hub).await?;
+    let again = apply_absent_started(
+        &fixture.pool,
+        sink(),
+        absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
+        on_hub,
+    )
+    .await?;
     assert_eq!(
         again,
         Some(settled(
@@ -990,6 +1003,7 @@ async fn absent_started_leaves_a_clean_exit_run_untouched() -> Result<()> {
         &fixture.pool,
         sink(),
         absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
         fixture_provider_inputs(true),
     )
     .await?;
@@ -1086,6 +1100,7 @@ async fn dead_reason_inputs_read_from_the_rows_fail_safe() -> Result<()> {
             &fixture.pool,
             sink(),
             absent(NODE, RUN, TERM),
+            fixture.attempt_generation().await?,
             fixture_provider_inputs(false),
         )
         .await?;
@@ -1118,7 +1133,14 @@ async fn refused_absent_settlements_change_nothing() -> Result<()> {
         ("unknown terminal", absent(NODE, RUN, UNKNOWN)),
         ("unknown run", absent(NODE, UNKNOWN, TERM)),
     ] {
-        let started = apply_absent_started(&fixture.pool, sink(), row, died_inputs()).await?;
+        let started = apply_absent_started(
+            &fixture.pool,
+            sink(),
+            row,
+            fixture.attempt_generation().await?,
+            died_inputs(),
+        )
+        .await?;
         assert_eq!(started, None, "{case}");
         let fenced = apply_fence_stopped(
             &fixture.pool,
@@ -1143,7 +1165,14 @@ async fn refused_absent_settlements_change_nothing() -> Result<()> {
             let before = fixture.rows().await?;
             let row = absent(NODE, RUN, TERM);
             let applied = if terminal_state == "live" {
-                apply_absent_started(&fixture.pool, sink(), row, died_inputs()).await?
+                apply_absent_started(
+                    &fixture.pool,
+                    sink(),
+                    row,
+                    fixture.attempt_generation().await?,
+                    died_inputs(),
+                )
+                .await?
             } else {
                 apply_fence_stopped(
                     &fixture.pool,
@@ -1249,6 +1278,32 @@ async fn a_fence_proof_from_before_a_respawn_changes_nothing() -> Result<()> {
         absent(NODE, RUN, TERM),
         snapshot_attempt,
         Ok(&stopped(true)),
+        died_inputs(),
+    )
+    .await?;
+    assert_eq!(applied, None);
+    assert_eq!(fixture.rows().await?, before);
+    Ok(())
+}
+
+/// Ruling 01cdae0d: an absence seen before a respawn must not settle the new attempt.
+#[tokio::test]
+async fn an_absence_from_before_a_respawn_changes_nothing() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
+        return Ok(());
+    };
+    let snapshot_attempt = fixture.attempt_generation().await?;
+    fixture
+        .setup(&format!(
+            "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{TERM}'"
+        ))
+        .await?;
+    let before = fixture.rows().await?;
+    let applied = apply_absent_started(
+        &fixture.pool,
+        sink(),
+        absent(NODE, RUN, TERM),
+        snapshot_attempt,
         died_inputs(),
     )
     .await?;

@@ -327,8 +327,12 @@ pub struct DeadTerminalRun {
 /// Python's `_exits_without_session_end` (`agent_health.py:45`) over a provider's hook
 /// event types: it ends turns through Stop and has no SessionEnd hook.
 pub fn exits_without_session_end<'a>(event_types: impl IntoIterator<Item = &'a str>) -> bool {
-    let _ = event_types.into_iter();
-    false
+    let (mut stop, mut session_end) = (false, false);
+    for event_type in event_types {
+        stop |= event_type == "stop";
+        session_end |= event_type == "session_end";
+    }
+    stop && !session_end
 }
 
 /// `exits_without_session_end` for a stored provider source. An unknown source is false,
