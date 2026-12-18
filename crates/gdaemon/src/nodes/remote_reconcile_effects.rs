@@ -1,22 +1,137 @@
-//! Dormant guarded effects for an unlaunched node exit and the settled-terminal sweep,
-//! as `_settle_exit` and `_sweep_runs` apply them in `src/gobby/hub/remote_reconcile.py`.
+//! Dormant guarded effects for a node's spawn identity, an unlaunched node exit and the
+//! settled-terminal sweep, as `_record_spawn_identity`, `_settle_exit` and `_sweep_runs`
+//! apply them in `src/gobby/hub/remote_reconcile.py`.
 //!
 //! Each effect rechecks its rows under lock in one fenced transaction, run before terminal,
 //! then applies the decision `remote_reconcile` selects. A failed run ends with the given
 //! error; nothing is stopped and nothing is sent. Nothing calls these yet.
 
+use std::fmt;
+
 use gobby_agents::runs::RunReadError;
+use gobby_agents::runs::store::record_runtime_in;
 use gobby_agents::termination::fail_run_in;
-use gobby_core::postgres_pool::{Pool, Transaction};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_sessions::mutate::StatusSink;
-use gobby_terminals::repository::{State, fail_pending_in, get_for_update, mark_exited_in};
+use gobby_terminals::repository::{
+    RepositoryError, State, fail_pending_in, get_for_update, mark_exited_in, promote_live_in,
+};
 use uuid::Uuid;
 
 use super::remote_reconcile::{
     DeadRunState, ExitRunState, ExitSettlement, ExitTerminal, ExitTerminalState, ExitTransition,
     SWEEP_CLEANUP_REASON, select_dead_cleanup, select_unlaunched_exit,
 };
-use crate::node_commands::{ExitReason, ReportExit};
+use crate::node_commands::{ExitReason, ReportAgent, ReportExit};
+
+/// What a spawn identity changed on the reported run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnIdentity {
+    /// The unfinished run now carries the reported pid and the terminal.
+    RecordedRuntime,
+    /// The run is finished, so its terminal was marked exited.
+    MarkedExited,
+}
+
+/// Why a spawn identity failed. Every failure leaves the rows as they were.
+#[derive(Debug)]
+pub enum SpawnIdentityError {
+    /// The reported pid does not fit the run's pid column, so the report fails, as the
+    /// runtime write raises for it in `_record_spawn_identity`.
+    PidOutOfRange,
+    /// The transaction failed.
+    Run(RunReadError),
+}
+
+impl fmt::Display for SpawnIdentityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PidOutOfRange => f.write_str("reported pid does not fit agent_runs.pid"),
+            Self::Run(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SpawnIdentityError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::PidOutOfRange => None,
+            Self::Run(error) => Some(error),
+        }
+    }
+}
+
+impl From<RunReadError> for SpawnIdentityError {
+    fn from(error: RunReadError) -> Self {
+        Self::Run(error)
+    }
+}
+
+impl From<TransactionError> for SpawnIdentityError {
+    fn from(error: TransactionError) -> Self {
+        Self::Run(error.into())
+    }
+}
+
+impl From<RepositoryError> for SpawnIdentityError {
+    fn from(error: RepositoryError) -> Self {
+        Self::Run(error.into())
+    }
+}
+
+/// Apply the spawn identity of `agent`, which `machine_id`, the authenticated node, reported
+/// for a terminal that was pending, with the report's `host_epoch`. Returns what changed on
+/// the run, or `None` when the report changes nothing. A failure changes nothing.
+pub async fn apply_spawn_identity(
+    pool: &Pool,
+    machine_id: Uuid,
+    agent: &ReportAgent,
+    host_epoch: u64,
+) -> Result<Option<SpawnIdentity>, SpawnIdentityError> {
+    let (Ok(run_id), Ok(terminal_id)) = (
+        Uuid::parse_str(&agent.run_id),
+        Uuid::parse_str(&agent.terminal_id),
+    ) else {
+        return Ok(None);
+    };
+    pool.fenced_transaction(None, async |tx| {
+        // A deleted run clears its terminals' run binding, so a missing run never matches the
+        // terminal below and changes nothing.
+        let Some(run) = lock_run(tx, run_id).await? else {
+            return Ok(None);
+        };
+        if run.recovery_protected {
+            return Ok(None);
+        }
+        let Some(terminal) = get_for_update(tx, terminal_id).await? else {
+            return Ok(None);
+        };
+        if terminal.machine_id != machine_id || terminal.agent_run_id != Some(run_id) {
+            return Ok(None);
+        }
+        let Ok(pid) = i32::try_from(agent.pid) else {
+            return Err(SpawnIdentityError::PidOutOfRange);
+        };
+        // Ruling 97124cde: as `_record_spawn_identity` does, the run is settled whatever the
+        // promotion returned; a terminal no longer pending keeps its identity.
+        promote_live_in(
+            tx,
+            terminal_id,
+            &agent.locator,
+            &agent.locator_key,
+            &host_epoch.to_string(),
+        )
+        .await?;
+        if !run.unfinished {
+            // A terminal already exited changes nothing.
+            let marked = mark_exited_in(tx, terminal_id).await?;
+            return Ok(marked.then_some(SpawnIdentity::MarkedExited));
+        }
+        record_runtime_in(tx, run_id, pid, terminal_id).await?;
+        Ok(Some(SpawnIdentity::RecordedRuntime))
+    })
+    .await
+}
 
 /// Apply an unlaunched exit that `machine_id`, the authenticated node, reported.
 /// Returns the settlement applied, or `None` when the report changes nothing.
@@ -107,14 +222,34 @@ pub async fn apply_sweep_cleanup(
 /// Lock the reported run and classify it as `_settle_exit` does: recovery protection first,
 /// then pending or running as active. A queued run is not active.
 async fn exit_run_state(tx: &Transaction<'_>, run_id: Uuid) -> Result<ExitRunState, RunReadError> {
-    let Some(row) = tx
+    Ok(match lock_run(tx, run_id).await? {
+        None => ExitRunState::Missing,
+        Some(run) if run.recovery_protected => ExitRunState::RecoveryProtected,
+        Some(run) if run.active => ExitRunState::Active,
+        Some(_) => ExitRunState::Terminal,
+    })
+}
+
+/// A run locked for an effect.
+struct LockedRun {
+    recovery_protected: bool,
+    /// Pending or running.
+    active: bool,
+    /// Queued, pending or running: not success, error, timeout or cancelled.
+    unfinished: bool,
+}
+
+/// Lock `run_id` and read what the effects decide on, or `None` when the run is missing.
+async fn lock_run(tx: &Transaction<'_>, run_id: Uuid) -> Result<Option<LockedRun>, RunReadError> {
+    let row = tx
         .query_opt(
             // Metadata stored as a string holding an encoded object reads as that object, as
             // `normalize_resume_metadata` reads it in `src/gobby/agents/resume_metadata.py`.
             "SELECT (metadata -> 'reconciliation_pending') IS NOT DISTINCT FROM 'true'::jsonb
                     OR COALESCE(metadata ->> 'daemon_stop_resume_phase', '')
                         IN ('prepared', 'launch_requested', 'runtime_persisted'),
-                    status IN ('pending', 'running')
+                    status IN ('pending', 'running'),
+                    status IN ('queued', 'pending', 'running')
              FROM agent_runs, LATERAL (SELECT CASE
                  WHEN jsonb_typeof(resume_metadata_json) = 'string'
                      AND pg_input_is_valid(resume_metadata_json #>> '{}', 'jsonb')
@@ -124,17 +259,12 @@ async fn exit_run_state(tx: &Transaction<'_>, run_id: Uuid) -> Result<ExitRunSta
              WHERE id = $1 FOR UPDATE OF agent_runs",
             &[&run_id],
         )
-        .await?
-    else {
-        return Ok(ExitRunState::Missing);
-    };
-    Ok(if row.get::<_, bool>(0) {
-        ExitRunState::RecoveryProtected
-    } else if row.get::<_, bool>(1) {
-        ExitRunState::Active
-    } else {
-        ExitRunState::Terminal
-    })
+        .await?;
+    Ok(row.map(|row| LockedRun {
+        recovery_protected: row.get(0),
+        active: row.get(1),
+        unfinished: row.get(2),
+    }))
 }
 
 /// The reason as the node wrote it on the wire.

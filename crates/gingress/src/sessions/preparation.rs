@@ -440,6 +440,9 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
         _deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async move {
+            // Activation skips its deferred check for a marked delivery, so only the
+            // registration below may mark one; an inbound marker proves nothing.
+            event.metadata.remove("_session_just_materialized");
             let explicit = self
                 .validate_platform_id(event, scope, BindingOrigin::Ordinary)
                 .await?;

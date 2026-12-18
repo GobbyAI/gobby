@@ -188,6 +188,9 @@ fn lookups_bind_machine_owned_rows_only() {
         event
             .metadata
             .insert("_native_subagent_binding".into(), json!(true));
+        event
+            .metadata
+            .insert("_platform_session_machine".into(), json!("unvalidated"));
         event.metadata.insert("untouched".into(), json!(42));
         let binding = bind_lookup_row(&mut event, scope, hub, candidate.clone(), origin);
         actual.push((
@@ -199,6 +202,8 @@ fn lookups_bind_machine_owned_rows_only() {
         expected_metadata.insert("untouched".into(), json!(42));
         if accepted {
             expected_metadata.insert("_platform_session_id".into(), json!(ID));
+            let machine = candidate.as_ref().and_then(|row| row.machine_id.clone());
+            expected_metadata.insert("_platform_session_machine".into(), json!(machine));
             if origin == native {
                 expected_metadata.insert("_native_subagent_binding".into(), json!(true));
             }
