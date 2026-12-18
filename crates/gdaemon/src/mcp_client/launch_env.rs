@@ -40,6 +40,9 @@ pub struct Host {
     pub home: PathBuf,
     /// The filesystem root the fixed browser paths sit under.
     pub root: PathBuf,
+    /// The trusted directory a `runtime_launch` config file is written to or read from:
+    /// `<gobby_home>/mcp`. Without one, a declared config refuses the launch.
+    pub launch_root: Option<PathBuf>,
 }
 
 impl Host {
@@ -54,6 +57,7 @@ impl Host {
             env,
             home: std::env::home_dir().unwrap_or_else(|| root.clone()),
             root,
+            launch_root: gobby_core::gobby_home().ok().map(|home| home.join("mcp")),
         }
     }
 

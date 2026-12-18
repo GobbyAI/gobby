@@ -50,6 +50,7 @@ fn spec(id: &str, command: &str, env: &[(&str, &str)]) -> ServerSpec {
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect(),
         runtime_hook: None,
+        runtime_launch: None,
         url: None,
         headers: BTreeMap::new(),
         connect_timeout_ms: 30_000,
@@ -187,19 +188,23 @@ struct Tree {
     _dir: TempDir,
     root: PathBuf,
     home: PathBuf,
+    /// `<gobby_home>/mcp`, left missing below an existing Gobby home.
+    launch_root: PathBuf,
 }
 
 fn new_tree() -> Tree {
     let dir = tempfile::tempdir().expect("a candidate tree");
     let root = dir.path().join("root");
     let home = dir.path().join("home");
-    for path in [&root, &home] {
+    let gobby_home = dir.path().join("gobby");
+    for path in [&root, &home, &gobby_home] {
         fs::create_dir_all(path).expect("a tree directory");
     }
     Tree {
         _dir: dir,
         root,
         home,
+        launch_root: gobby_home.join("mcp"),
     }
 }
 
@@ -211,6 +216,7 @@ fn host(tree: &Tree, env: &[(&str, &str)]) -> Host {
             .collect(),
         home: tree.home.clone(),
         root: tree.root.clone(),
+        launch_root: Some(tree.launch_root.clone()),
     }
 }
 
@@ -797,4 +803,286 @@ async fn an_untrusted_log_directory_starts_no_process() {
         );
         assert!(!log.exists(), "no log is created in a {kind} directory");
     }
+}
+
+// MUX-2: a stored `runtime_launch` declaration at launch. It is checked before any process
+// starts, its file lives in the trusted root `<gobby_home>/mcp`, and it reaches the child once,
+// through argv only. The flag and content are synthetic.
+
+const CONFIG_FLAG: &str = "--fixture-config";
+
+fn content_declaration() -> Value {
+    json!({"config_file": {"argument": CONFIG_FLAG, "content": {"label": "inert"}}})
+}
+
+fn path_declaration(path: &str) -> Value {
+    json!({"config_file": {"argument": CONFIG_FLAG, "path": path}})
+}
+
+fn declared(runtime_launch: Value, args: &[&str]) -> ServerSpec {
+    ServerSpec {
+        runtime_launch: Some(runtime_launch),
+        ..launch("fixture-server", args, &[])
+    }
+}
+
+/// The one file the config flag passes, after asserting the flag appears exactly once, joined.
+fn passed_file(args: &[String]) -> PathBuf {
+    let joined = format!("{CONFIG_FLAG}=");
+    let flags: Vec<&String> = args
+        .iter()
+        .filter(|arg| *arg == CONFIG_FLAG || arg.starts_with(&joined))
+        .collect();
+    assert_eq!(flags.len(), 1, "the config flag appears exactly once");
+    PathBuf::from(
+        flags[0]
+            .strip_prefix(&joined)
+            .expect("the flag carries its file joined"),
+    )
+}
+
+/// The trusted root made by hand, as a launch would leave it.
+#[cfg(unix)]
+fn private_root(tree: &Tree) {
+    fs::create_dir(&tree.launch_root).expect("the trusted root");
+    set_mode(&tree.launch_root, 0o700);
+}
+
+/// A content declaration becomes one owner-only file in the trusted root, passed once through
+/// argv: older split and joined copies of the flag are dropped, and the environment is unchanged.
+#[cfg(unix)]
+#[test]
+fn a_content_declaration_becomes_one_private_config_file() {
+    let tree = new_tree();
+    let env = host(&tree, &[("PATH", "/host/bin")]);
+    let args = [
+        "keep",
+        CONFIG_FLAG,
+        "old.json",
+        "--fixture-config=older.json",
+        "last",
+    ];
+    let plain = prepare(&launch("fixture-server", &args, &[]), &env).expect("an undeclared launch");
+    let prepared =
+        prepare(&declared(content_declaration(), &args), &env).expect("a declared launch");
+
+    let file = passed_file(&prepared.args);
+    let kept: Vec<String> = prepared
+        .args
+        .iter()
+        .filter(|arg| !arg.starts_with(CONFIG_FLAG))
+        .cloned()
+        .collect();
+    assert_eq!(
+        kept,
+        strings(&["keep", "last"]),
+        "the other arguments keep their order"
+    );
+    assert_eq!(
+        prepared.env, plain.env,
+        "the config never reaches the environment"
+    );
+    assert_eq!(
+        fs::canonicalize(file.parent().expect("a parent")).expect("the file's directory"),
+        fs::canonicalize(&tree.launch_root).expect("the trusted root"),
+        "the file sits in the trusted root"
+    );
+    let written: Value =
+        serde_json::from_slice(&fs::read(&file).expect("the config file")).expect("JSON");
+    assert_eq!(
+        written,
+        json!({"label": "inert"}),
+        "the file holds the declared content"
+    );
+    assert_eq!(mode_of(&file), 0o600, "the file is owner-only");
+    assert_eq!(
+        mode_of(&tree.launch_root),
+        0o700,
+        "the trusted root is private"
+    );
+}
+
+/// The flag is placed after `${VAR}` expansion, so an expanded argument cannot add a second
+/// copy, split or joined, and the declared file is not itself expanded.
+#[cfg(unix)]
+#[test]
+fn an_expanded_argument_cannot_add_a_second_config_flag() {
+    let tree = new_tree();
+    let env = host(
+        &tree,
+        &[
+            ("SPLIT", CONFIG_FLAG),
+            ("JOINED", "--fixture-config=/outside.json"),
+        ],
+    );
+    let prepared = prepare(
+        &declared(
+            content_declaration(),
+            &[
+                "${SPLIT}",
+                "smuggled.json",
+                "${JOINED}",
+                "${UNSET:---fixture-config=/default.json}",
+            ],
+        ),
+        &env,
+    )
+    .expect("a declared launch");
+    let file = passed_file(&prepared.args);
+    assert_eq!(
+        fs::canonicalize(file.parent().expect("a parent")).expect("the file's directory"),
+        fs::canonicalize(&tree.launch_root).expect("the trusted root"),
+        "the one flag passes the declared file"
+    );
+    assert!(
+        !prepared.args.iter().any(|arg| arg == "smuggled.json"),
+        "the value of an expanded split flag is dropped with it"
+    );
+}
+
+/// A path declaration inside the trusted root, relative to it or absolute, is passed as its
+/// resolved file.
+#[cfg(unix)]
+#[test]
+fn a_path_declaration_inside_the_root_is_passed_resolved() {
+    let tree = new_tree();
+    private_root(&tree);
+    let inside = tree.launch_root.join("inside.json");
+    fs::write(&inside, "{}").expect("a config file");
+    set_mode(&inside, 0o600);
+    let resolved = fs::canonicalize(&inside).expect("the config file");
+    let env = host(&tree, &[]);
+    for path in ["inside.json".to_owned(), inside.display().to_string()] {
+        let prepared =
+            prepare(&declared(path_declaration(&path), &["keep"]), &env).expect("a declared path");
+        assert_eq!(
+            passed_file(&prepared.args),
+            resolved,
+            "{path} is passed resolved"
+        );
+        assert!(
+            prepared.args.contains(&"keep".to_owned()),
+            "other arguments stay"
+        );
+    }
+}
+
+/// A path that resolves outside the trusted root, through `..`, an absolute path or a symlink,
+/// or that does not exist, refuses the launch.
+#[cfg(unix)]
+#[test]
+fn a_path_declaration_outside_the_root_is_refused() {
+    let tree = new_tree();
+    private_root(&tree);
+    let outside = tree
+        .launch_root
+        .parent()
+        .expect("the Gobby home")
+        .join("outside.json");
+    fs::write(&outside, "{}").expect("a file outside the root");
+    std::os::unix::fs::symlink(&outside, tree.launch_root.join("linked.json")).expect("a symlink");
+    let env = host(&tree, &[]);
+    for path in [
+        "../outside.json".to_owned(),
+        outside.display().to_string(),
+        "linked.json".to_owned(),
+        "missing.json".to_owned(),
+    ] {
+        assert!(
+            prepare(&declared(path_declaration(&path), &[]), &env).is_err(),
+            "{path} is refused"
+        );
+    }
+}
+
+/// A malformed declaration refuses the launch with an error that never repeats it, writes
+/// nothing, and the spec's `Debug` shows only that one is present.
+#[test]
+fn a_malformed_declaration_is_refused_without_echoing_it() {
+    let tree = new_tree();
+    let env = host(&tree, &[]);
+    let marker = "MARKER-value";
+    for declaration in [
+        json!(marker),
+        json!({"other": marker}),
+        json!({"config_file": {"argument": marker, "content": {}}}),
+        json!({"config_file": {"argument": CONFIG_FLAG, "content": {"k": marker}, "path": marker}}),
+        json!({"config_file": {"argument": CONFIG_FLAG, "path": format!("{marker}\n")}}),
+    ] {
+        let spec = declared(declaration, &[]);
+        let error = prepare(&spec, &env).expect_err("a malformed declaration is refused");
+        assert!(
+            !error.to_string().contains(marker) && !format!("{error:?}").contains(marker),
+            "the error does not repeat the declaration"
+        );
+        assert!(
+            !format!("{spec:?}").contains(marker),
+            "Debug shows only that a declaration is present"
+        );
+    }
+    assert!(
+        !tree.launch_root.exists(),
+        "a refused declaration writes nothing"
+    );
+}
+
+/// With no trusted root, a declared config refuses the launch.
+#[test]
+fn a_declaration_without_a_trusted_root_is_refused() {
+    let tree = new_tree();
+    let env = Host {
+        launch_root: None,
+        ..host(&tree, &[])
+    };
+    assert!(
+        prepare(&declared(content_declaration(), &[]), &env).is_err(),
+        "a declaration needs a trusted root"
+    );
+}
+
+/// The loopback hook still refuses without a declared config. With one it prepares, adding the
+/// Chrome path as Python's hook does, and the declared config flag.
+#[cfg(unix)]
+#[test]
+fn the_loopback_hook_prepares_only_with_a_declared_config() {
+    let tree = new_tree();
+    let chrome = executable(&tree.home.join("chrome"));
+    let env = host(&tree, &[("GOBBY_CHROME_EXECUTABLE_PATH", &chrome)]);
+    let loopback = |runtime_launch: Option<Value>| ServerSpec {
+        runtime_hook: Some("loopback_browser".to_owned()),
+        runtime_launch,
+        ..launch("fixture-server", &["keep"], &[])
+    };
+    assert!(
+        prepare(&loopback(None), &env).is_err(),
+        "the loopback hook without a declaration is refused"
+    );
+    let prepared =
+        prepare(&loopback(Some(content_declaration())), &env).expect("a declared loopback launch");
+    passed_file(&prepared.args);
+    assert!(
+        prepared
+            .args
+            .contains(&format!("--executable-path={chrome}")),
+        "the Chrome path is added"
+    );
+    assert!(
+        prepared.args.contains(&"keep".to_owned()),
+        "other arguments stay"
+    );
+}
+
+/// A spec without a declaration keeps its wire form, so its pool fingerprint is unchanged, and a
+/// declared one round-trips.
+#[test]
+fn the_declaration_is_optional_on_the_wire() {
+    let plain = serde_json::to_value(spec("wire", "fixture-server", &[])).expect("JSON");
+    assert!(
+        plain.get("runtime_launch").is_none(),
+        "an undeclared spec serializes without the field"
+    );
+    let declared = declared(content_declaration(), &[]);
+    let round: ServerSpec =
+        serde_json::from_value(serde_json::to_value(&declared).expect("JSON")).expect("a spec");
+    assert_eq!(round, declared, "a declared spec round-trips");
 }
