@@ -51,6 +51,52 @@ pub async fn cancel_coordination_wait(
     }
 }
 
+/// The `wait_for_coordination` arguments, with Python's defaults.
+#[derive(Clone, Debug)]
+pub struct WaitArguments {
+    pub owner_session: Option<String>,
+    pub coordination_key: Option<String>,
+    pub statuses: Option<Vec<String>>,
+    pub reply: bool,
+    pub background_task_id: Option<String>,
+    pub timeout: f64,
+    pub brief: bool,
+}
+
+impl Default for WaitArguments {
+    fn default() -> Self {
+        Self {
+            owner_session: None,
+            coordination_key: None,
+            statuses: None,
+            reply: false,
+            background_task_id: None,
+            timeout: 900.0,
+            brief: true,
+        }
+    }
+}
+
+/// The admitted caller of `wait_for_coordination`.
+#[derive(Clone, Copy, Debug)]
+pub struct WaitCaller<'a> {
+    pub session: Uuid,
+    /// The caller's project, which scopes `#N` owner references.
+    pub project: Option<Uuid>,
+    /// The provider of this session's agent run when that run is headless.
+    pub headless_provider: Option<&'a str>,
+}
+
+/// The `wait_for_coordination` tool body for the admitted caller session.
+pub async fn wait_for_coordination(
+    pool: &Pool,
+    caller: Option<WaitCaller<'_>>,
+    arguments: WaitArguments,
+) -> Result<Value, DomainError> {
+    let _ = (pool, caller, arguments);
+    Ok(Value::Null)
+}
+
 fn refusal(error: &str) -> Value {
     json!({"success": false, "error": error})
 }
