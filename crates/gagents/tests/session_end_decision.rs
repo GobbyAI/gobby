@@ -158,6 +158,23 @@ fn counters_take_the_largest_source_and_the_attested_turns() {
         decide_session_end(&saturated),
         complete("done", i32::MAX, 7)
     );
+
+    let negative = SessionEndFacts {
+        run_counters: [i64::MIN, i64::MIN],
+        session_counters: [i64::MIN, i64::MIN],
+        transcript_counters: Some([i64::MIN, i64::MIN]),
+        attested_turns: 0,
+        ..merged
+    };
+    assert_eq!(
+        decide_session_end(&negative),
+        fail(
+            &format!("{NO_ACTIVITY} - last pane output:\ndone"),
+            "done",
+            0,
+            0
+        )
+    );
 }
 
 /// `session_coordinator.py:612-617`: attested turns alone are activity.
@@ -368,6 +385,63 @@ fn no_activity_fails_the_run_with_the_pane_tail() {
         fail(
             &format!("{NO_ACTIVITY} - last pane output:\n{tail}"),
             &early,
+            0,
+            0
+        )
+    );
+}
+
+/// `str.isspace` counts `\x1c`-`\x1f` as whitespace and `str.splitlines` splits on
+/// `\x0b \x0c \x1c \x1d \x1e \x85 \u2028 \u2029`, `\r\n` and a lone `\r`.
+#[test]
+fn python_whitespace_and_line_separators_are_matched() {
+    let separators =
+        "a\u{b}b\u{c}c\u{1c}d\u{1d}e\u{1e}f\u{85}g\u{2028}h\u{2029}i\r\nj\rk\nl\u{1f}m";
+    let split = SessionEndFacts {
+        session: ResultSources {
+            summary_markdown: Some(separators),
+            last_assistant_content: None,
+        },
+        ..facts()
+    };
+    assert_eq!(
+        decide_session_end(&split),
+        fail(
+            &format!(
+                "{NO_ACTIVITY} - last pane output:\na\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\u{1f}m"
+            ),
+            separators,
+            0,
+            0
+        )
+    );
+
+    let separators_only = "\u{1c}\u{1f} \u{3000}";
+    let blank = SessionEndFacts {
+        session: ResultSources {
+            summary_markdown: Some(separators_only),
+            last_assistant_content: None,
+        },
+        ..facts()
+    };
+    assert_eq!(
+        decide_session_end(&blank),
+        fail(NO_ACTIVITY, separators_only, 0, 0)
+    );
+
+    let task = SessionEndFacts {
+        session: ResultSources {
+            summary_markdown: Some("base\u{1f}\u{1c}"),
+            last_assistant_content: None,
+        },
+        closed_task: Some(closed(Some(7), 0, None)),
+        ..facts()
+    };
+    assert_eq!(
+        decide_session_end(&task),
+        complete(
+            "base\n\nTask completion: task=#7; closed_at=2026-12-17T10:00:00+00:00; \
+             commit_sha=<none>",
             0,
             0
         )
