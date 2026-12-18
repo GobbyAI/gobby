@@ -31,6 +31,7 @@ use crate::{
     hook_deferred_activation::{
         HubDeferredMaterialization, MaterializedActivation, TranscriptRederive, UnboundStep,
     },
+    mcp::registry_hook::NativeToolsSlot,
     websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher},
 };
 
@@ -300,6 +301,7 @@ fn deferred_activation_error_prepares_staged_startup_effects() -> Result<()> {
                 status: Arc::clone(&status),
                 hub_machine: HUB,
                 rules: startup.clone(),
+                tools: Arc::new(NativeToolsSlot::default()),
                 webhooks: startup.clone(),
                 help: startup.clone(),
                 body: startup.clone(),
@@ -601,7 +603,7 @@ async fn execute_recorded_after_tool(
             hook_definition_reads(Arc::clone(pool)),
             lifecycle,
         )),
-        tool_classes: ToolClassPolicy::default(),
+        tools: Arc::new(NativeToolsSlot::default()),
         activation: Arc::new(UnboundActivation),
     });
     extensions.insert(ReceiptStore(Arc::new(HubReceiptPreparation::new(

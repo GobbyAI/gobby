@@ -27,6 +27,7 @@ use super::gateway::GatewayPolicy;
 use super::policy::{PendingToolContexts, UnboundActivation};
 use crate::front_door::hook_execution::{HookExecution, RulePass};
 use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome, PreDispatch};
+use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
 #[derive(Default)]
@@ -149,7 +150,7 @@ fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
     let mut extensions = Extensions::new();
     extensions.insert(RulePass {
         driver: driver.clone(),
-        tool_classes: Default::default(),
+        tools: Arc::new(NativeToolsSlot::default()),
         activation: Arc::new(UnboundActivation),
     });
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
@@ -168,7 +169,7 @@ fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
     }));
     let gateway = GatewayPolicy {
         driver: driver.clone(),
-        tool_classes: Default::default(),
+        tools: Arc::new(NativeToolsSlot::default()),
         pending: Arc::new(NoPending),
         provider_contexts: Arc::default(),
         activation: Arc::new(UnboundActivation),

@@ -14,6 +14,7 @@ pub mod model;
 pub mod polling;
 mod query;
 pub mod rate_limiter;
+pub mod retention;
 pub mod runtime;
 pub mod send;
 pub mod store;
