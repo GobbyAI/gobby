@@ -282,6 +282,7 @@ fn a_newer_live_row_after_the_read_refuses_the_older_one() -> anyhow::Result<()>
             source: SessionSource::Claude,
             external_id: THREAD.to_owned(),
             witness: Witness::CliClaim,
+            resume_owner: None,
         };
         let (newer, confirmed) = pool
             .transaction(None, async |txn: &Transaction<'_>| {
@@ -497,6 +498,32 @@ fn another_machine_source_or_thread_refuses_the_resume() -> anyhow::Result<()> {
             );
             assert_eq!(stored(pool, session).await?, before);
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn an_empty_thread_refuses_the_resume() -> anyhow::Result<()> {
+    with_pool(async |pool| {
+        let (session, project) = Seed {
+            external_id: "",
+            ..expired(PID, STARTED)
+        }
+        .insert(pool)
+        .await?;
+        let before = stored(pool, session).await?;
+        let verified = VerifiedSession::from_cli_resume(
+            pool,
+            Uuid::parse_str(HUB)?,
+            project,
+            SessionSource::Claude,
+            "",
+            proof(PID, STARTED),
+            &Alive(vec![(PID, STARTED)]),
+        )
+        .await?;
+        assert!(verified.is_none());
+        assert_eq!(stored(pool, session).await?, before);
         Ok(())
     })
 }

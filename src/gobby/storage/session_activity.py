@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import logging
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
 
 from gobby.sessions.handoff_identity import terminal_process_contexts_match
 from gobby.sessions.status_events import SessionStatusTransition
-from gobby.storage.hub.protocol import Cursor, HubDatabase, Transaction
+from gobby.storage.hub.protocol import (
+    Cursor,
+    HubDatabase,
+    SessionRegistration,
+    Transaction,
+)
 from gobby.storage.session_lifecycle import session_has_retained_references
 from gobby.storage.session_models import Session
 from gobby.storage.sessions._session_mapping_cache import invalidate_session_caches
@@ -36,6 +42,28 @@ class ProviderIdentityRebind:
 
     external_id: str
     transcript_path: str | None
+
+
+def _identity_transaction(
+    manager: SessionActivityManager,
+    current: Session,
+    rebind: ProviderIdentityRebind | None,
+) -> AbstractContextManager[Transaction]:
+    """Open the reconciliation transaction.
+
+    A rebind moves the row onto the provider's new thread, so the transaction first
+    takes that thread's registration lock, as every row creation and the Rust resume
+    rebind and launch rotation do: registration lock, then row locks.
+    """
+    if rebind is None:
+        return manager.db.transaction()
+    return manager.db.transaction_immediate(
+        SessionRegistration(
+            external_id=rebind.external_id,
+            source=current.source,
+            session_type=current.session_type,
+        )
+    )
 
 
 @dataclass(frozen=True)
@@ -88,7 +116,7 @@ def reconcile_compact_session_activity(
     now = utc_now()
     deleted_ids: list[str] = []
     conflicts: list[str] = []
-    with manager.db.transaction() as conn:
+    with _identity_transaction(manager, current, rebind) as conn:
         rows = conn.execute(
             """
             SELECT *
@@ -187,7 +215,7 @@ def _activate_without_competitors(
     rebind: ProviderIdentityRebind | None,
 ) -> SessionActivityResolution:
     now = utc_now()
-    with manager.db.transaction() as conn:
+    with _identity_transaction(manager, current, rebind) as conn:
         updated = conn.execute(
             """
             UPDATE sessions

@@ -1,20 +1,42 @@
 mod support;
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_sessions::events::StatusEffects;
-use gobby_sessions::hook_rows::resume::HookResumeRebind;
-use gobby_sessions::hook_rows::{HookExternalSession, HookMutationScope, HookRows};
+use gobby_sessions::hook_rows::resume::{HookResumeRebind, ResumeOwner};
+use gobby_sessions::hook_rows::{
+    HookExternalSession, HookLaunchBinding, HookLaunchRotation, HookLaunchRowKind,
+    HookMutationScope, HookRows,
+};
 use gobby_sessions::model::SessionRow;
-use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::mutate::{SessionLock, StatusSink};
 use serde_json::{Map, Value, json};
 use support::{MACHINE, PROJECT, SESSION, with_session};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 const EXTERNAL: &str = "fixture-session";
 const SOURCE: &str = "codex";
+/// The owner the resume proof saw on the fixture row.
+const OWNER: ResumeOwner = ResumeOwner {
+    parent_pid: 4300,
+    parent_create_time: Some(1_700_000_000.5),
+};
+const OWNED: &str = r#"UPDATE sessions
+    SET terminal_context = '{"parent_pid": 4300, "parent_create_time": 1700000000.5}'
+    WHERE id = $1"#;
+
+/// The fixture session, stored with the owner the resume proof saw.
+fn with_owned<T>(status: &str, test: impl AsyncFnOnce(Pool) -> Result<T>) -> Result<T> {
+    with_session(status, async |pool| {
+        execute(&pool, OWNED).await?;
+        test(pool).await
+    })
+}
 
 fn collect_effects() -> (StatusSink, Arc<Mutex<Vec<StatusEffects>>>) {
     let effects = Arc::new(Mutex::new(Vec::new()));
@@ -28,9 +50,10 @@ fn collect_effects() -> (StatusSink, Arc<Mutex<Vec<StatusEffects>>>) {
 async fn add_project(pool: &Pool) -> Result<Uuid> {
     let project_id = Uuid::new_v4();
     pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        // Active project names are unique, and some tests add two projects.
         tx.execute(
-            "INSERT INTO projects (id, name) VALUES ($1, 'resume-target')",
-            &[&project_id],
+            "INSERT INTO projects (id, name) VALUES ($1, $2)",
+            &[&project_id, &format!("resume-target-{project_id}")],
         )
         .await?;
         Ok(())
@@ -49,10 +72,15 @@ async fn execute(pool: &Pool, sql: &str) -> Result<()> {
 }
 
 fn context() -> Map<String, Value> {
-    json!({"parent_pid": 4300, "tty": "/dev/fixture", "gone": null})
-        .as_object()
-        .expect("context object")
-        .clone()
+    json!({
+        "parent_pid": 4300,
+        "parent_create_time": 1_700_000_000.5,
+        "tty": "/dev/fixture",
+        "gone": null
+    })
+    .as_object()
+    .expect("context object")
+    .clone()
 }
 
 fn resume<'a>(
@@ -61,6 +89,7 @@ fn resume<'a>(
 ) -> HookResumeRebind<'a> {
     HookResumeRebind {
         session_id: SESSION,
+        observed_owner: OWNER,
         scope: HookMutationScope {
             machine_id: MACHINE,
             project_id: PROJECT,
@@ -140,7 +169,7 @@ async fn assert_refused(pool: &Pool, target: Uuid, request: HookResumeRebind<'_>
 
 #[test]
 fn an_eligible_resume_rebinds_the_runtime_and_moves_the_project() -> Result<()> {
-    with_session("active", async |pool| {
+    with_owned("active", async |pool| {
         let target = add_project(&pool).await?;
         let (sink, effects) = collect_effects();
         let rows = HookRows::new(&pool, &sink, None, MACHINE);
@@ -173,7 +202,11 @@ fn an_eligible_resume_rebinds_the_runtime_and_moves_the_project() -> Result<()> 
         );
         assert_eq!(
             row.terminal_context,
-            Some(json!({"parent_pid": 4300, "tty": "/dev/fixture"}))
+            Some(json!({
+                "parent_pid": 4300,
+                "parent_create_time": 1_700_000_000.5,
+                "tty": "/dev/fixture"
+            }))
         );
         assert_eq!(row.workflow_name.as_deref(), Some("fixture-flow"));
         assert_eq!(row.agent_depth, Some(2));
@@ -225,7 +258,7 @@ fn an_eligible_resume_rebinds_the_runtime_and_moves_the_project() -> Result<()> 
 
 #[test]
 fn a_project_move_replaces_the_old_projects_mapping() -> Result<()> {
-    with_session("active", async |pool| {
+    with_owned("active", async |pool| {
         let target = add_project(&pool).await?;
         let (sink, _effects) = collect_effects();
         let rows = HookRows::new(&pool, &sink, None, MACHINE);
@@ -256,7 +289,7 @@ fn a_project_move_replaces_the_old_projects_mapping() -> Result<()> {
 
 #[test]
 fn a_resume_from_another_machine_is_refused() -> Result<()> {
-    with_session("active", async |pool| {
+    with_owned("active", async |pool| {
         let target = add_project(&pool).await?;
         let context = context();
         let request = HookResumeRebind {
@@ -272,7 +305,7 @@ fn a_resume_from_another_machine_is_refused() -> Result<()> {
 
 #[test]
 fn a_resume_from_another_source_is_refused() -> Result<()> {
-    with_session("active", async |pool| {
+    with_owned("active", async |pool| {
         let target = add_project(&pool).await?;
         let context = context();
         let request = HookResumeRebind {
@@ -285,7 +318,7 @@ fn a_resume_from_another_source_is_refused() -> Result<()> {
 
 #[test]
 fn a_resume_scoped_to_another_current_project_is_refused() -> Result<()> {
-    with_session("active", async |pool| {
+    with_owned("active", async |pool| {
         let target = add_project(&pool).await?;
         let context = context();
         let request = HookResumeRebind {
@@ -301,7 +334,7 @@ fn a_resume_scoped_to_another_current_project_is_refused() -> Result<()> {
 
 #[test]
 fn a_web_chat_row_is_not_resumed_as_a_terminal() -> Result<()> {
-    with_session("active", async |pool| {
+    with_owned("active", async |pool| {
         let target = add_project(&pool).await?;
         execute(
             &pool,
@@ -315,7 +348,7 @@ fn a_web_chat_row_is_not_resumed_as_a_terminal() -> Result<()> {
 
 #[test]
 fn a_deleted_row_is_not_resumed() -> Result<()> {
-    with_session("deleted", async |pool| {
+    with_owned("deleted", async |pool| {
         let target = add_project(&pool).await?;
         let context = context();
         assert_refused(&pool, target, resume(target, Some(&context))).await
@@ -324,7 +357,7 @@ fn a_deleted_row_is_not_resumed() -> Result<()> {
 
 #[test]
 fn an_unverified_candidate_external_id_is_refused() -> Result<()> {
-    with_session("active", async |pool| {
+    with_owned("active", async |pool| {
         let target = add_project(&pool).await?;
         let context = context();
         let request = HookResumeRebind {
@@ -338,7 +371,7 @@ fn an_unverified_candidate_external_id_is_refused() -> Result<()> {
 #[test]
 fn a_paused_or_expired_row_resumes_to_active() -> Result<()> {
     for status in ["paused", "expired"] {
-        with_session(status, async |pool| {
+        with_owned(status, async |pool| {
             let target = add_project(&pool).await?;
             let (sink, effects) = collect_effects();
             let rows = HookRows::new(&pool, &sink, None, MACHINE);
@@ -376,7 +409,7 @@ fn a_paused_or_expired_row_resumes_to_active() -> Result<()> {
 
 #[test]
 fn a_rebound_external_id_under_the_lock_leaves_row_and_cache_untouched() -> Result<()> {
-    with_session("active", async |pool| {
+    with_owned("active", async |pool| {
         let target = add_project(&pool).await?;
         let (sink, effects) = collect_effects();
         let rows = HookRows::new(&pool, &sink, None, MACHINE);
@@ -410,4 +443,177 @@ fn a_rebound_external_id_under_the_lock_leaves_row_and_cache_untouched() -> Resu
         );
         Ok(())
     })
+}
+
+/// A terminal row for this machine and source, created after the fixture row.
+async fn insert_newer(pool: &Pool, id: Uuid, external_id: &str, project_id: Uuid) -> Result<()> {
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO sessions
+                 (id, external_id, machine_id, source, project_id, seq_num, status, created_at)
+             VALUES ($1, $2, $3, $4, $5, 1, 'active', now() + INTERVAL '1 hour')",
+            &[&id, &external_id, &MACHINE, &SOURCE, &project_id],
+        )
+        .await?;
+    Ok(())
+}
+
+#[test]
+fn a_newer_row_for_the_thread_after_the_proof_leaves_row_and_cache_untouched() -> Result<()> {
+    with_owned("expired", async |pool| {
+        let target = add_project(&pool).await?;
+        // After the proof chose the fixture row, a newer row for the same thread was
+        // registered in a third project, so no unique index stops the rebind's write.
+        let elsewhere = add_project(&pool).await?;
+        insert_newer(&pool, Uuid::new_v4(), EXTERNAL, elsewhere).await?;
+        let context = context();
+        assert_refused(&pool, target, resume(target, Some(&context))).await
+    })
+}
+
+/// Holds the thread's registration lock while `change` runs, proves from `pg_locks` that
+/// `change` waits on an advisory lock, then releases it and returns what `change` did.
+async fn change_waits_for_the_thread_lock(
+    pool: &Pool,
+    change: impl AsyncFnOnce() -> Result<bool, DomainError>,
+) -> Result<bool> {
+    let (held, acquired) = oneshot::channel();
+    let holder = pool.transaction(None, async |tx| -> Result<bool, TransactionError> {
+        tx.acquire_lock(&SessionLock::Registration {
+            external_id: EXTERNAL,
+            source: SOURCE,
+            session_type: "terminal",
+        })
+        .await?;
+        let _ = held.send(());
+        // pg_locks is read live on every statement, so each poll's round trip paces the
+        // loop and lets `change` run. The deadline is a failsafe only.
+        let failsafe = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < failsafe {
+            let waiting: i64 = tx
+                .query_one(
+                    "SELECT count(*) FROM pg_locks
+                     WHERE locktype = 'advisory' AND NOT granted
+                       AND pid <> pg_backend_pid()
+                       AND database = (SELECT oid FROM pg_database
+                                       WHERE datname = current_database())",
+                    &[],
+                )
+                .await?
+                .try_get(0)?;
+            if waiting > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    });
+    let changed = async {
+        acquired.await.expect("lock holder started");
+        change().await
+    };
+    let (blocked, changed) = tokio::join!(holder, changed);
+    assert!(
+        blocked?,
+        "the change did not wait on the thread's registration lock"
+    );
+    Ok(changed?)
+}
+
+#[test]
+fn a_bind_onto_the_thread_waits_for_its_lock_and_then_stops_the_rebind() -> Result<()> {
+    with_owned("expired", async |pool| {
+        let target = add_project(&pool).await?;
+        let elsewhere = add_project(&pool).await?;
+        // A newer launch placeholder in a third project: unbound, its external ID is its
+        // own ID until the launched CLI reports one.
+        let placeholder = Uuid::new_v4();
+        let unbound = placeholder.to_string();
+        insert_newer(&pool, placeholder, &unbound, elsewhere).await?;
+        let (sink, _effects) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+
+        let bound = change_waits_for_the_thread_lock(&pool, async || {
+            rows.bind_launch(HookLaunchBinding {
+                session_id: placeholder,
+                scope: HookMutationScope {
+                    machine_id: MACHINE,
+                    project_id: elsewhere,
+                },
+                source: SOURCE,
+                kind: HookLaunchRowKind::Terminal,
+                expected_external_id: &unbound,
+                observed_external_id: EXTERNAL,
+            })
+            .await
+        })
+        .await?;
+
+        assert!(bound);
+        let placeholder_row = rows.get(placeholder).await?.expect("placeholder row");
+        assert_eq!(placeholder_row.external_id, EXTERNAL);
+        // The bound placeholder is now the thread's newest row, so the older row's
+        // resume is refused.
+        let context = context();
+        assert_refused(&pool, target, resume(target, Some(&context))).await
+    })
+}
+
+#[test]
+fn a_rotation_onto_the_thread_waits_for_its_lock_and_then_stops_the_rebind() -> Result<()> {
+    with_owned("expired", async |pool| {
+        let target = add_project(&pool).await?;
+        let elsewhere = add_project(&pool).await?;
+        let compacted = Uuid::new_v4();
+        insert_newer(&pool, compacted, "fixture-previous", elsewhere).await?;
+        let (sink, _effects) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+
+        let rotated = change_waits_for_the_thread_lock(&pool, async || {
+            rows.rotate_launch(HookLaunchRotation {
+                session_id: compacted,
+                scope: HookMutationScope {
+                    machine_id: MACHINE,
+                    project_id: elsewhere,
+                },
+                source: SOURCE,
+                kind: HookLaunchRowKind::Terminal,
+                previous_external_id: "fixture-previous",
+                observed_external_id: EXTERNAL,
+            })
+            .await
+        })
+        .await?;
+
+        assert!(rotated);
+        let compacted_row = rows.get(compacted).await?.expect("compacted row");
+        assert_eq!(compacted_row.external_id, EXTERNAL);
+        let context = context();
+        assert_refused(&pool, target, resume(target, Some(&context))).await
+    })
+}
+
+#[test]
+fn an_owner_changed_after_the_proof_leaves_row_and_cache_untouched() -> Result<()> {
+    // After the proof saw OWNER, another CLI took the row, the owner restarted, or the
+    // owner was cleared.
+    for changed in [
+        r#"{"parent_pid": 4301, "parent_create_time": 1700000000.5}"#,
+        r#"{"parent_pid": 4300, "parent_create_time": 1700000009.5}"#,
+        r#"{"tty": "/dev/fixture"}"#,
+    ] {
+        with_owned("expired", async |pool| {
+            let target = add_project(&pool).await?;
+            pool.get()
+                .await?
+                .execute(
+                    "UPDATE sessions SET terminal_context = $2::text::jsonb WHERE id = $1",
+                    &[&SESSION, &changed],
+                )
+                .await?;
+            let context = context();
+            assert_refused(&pool, target, resume(target, Some(&context))).await
+        })?;
+    }
+    Ok(())
 }

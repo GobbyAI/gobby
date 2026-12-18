@@ -94,6 +94,10 @@ use super::{
 use crate::{hook_definition_reads::hook_definition_reads, lifecycle::worker_ops::WorkerOps};
 
 const HUB: Uuid = Uuid::from_u128(301);
+/// The delivery deadline of a replay that asserts its outcome. A replay dispatches against
+/// the isolated hub on a shared host, so the bound tolerates host load; the deadline
+/// tests set their own.
+const REPLAY_DEADLINE: Duration = Duration::from_secs(60);
 const REPLAY_DEPLOYMENT: &str = "recorded-hook-replay";
 const FOREIGN_MACHINE: Uuid = Uuid::from_u128(302);
 const PROJECT: Uuid = Uuid::from_u128(303);
@@ -645,7 +649,7 @@ async fn dispatch(
         composition,
         manager,
         event,
-        Instant::now() + Duration::from_secs(5),
+        Instant::now() + REPLAY_DEADLINE,
     )
     .await
 }
@@ -1145,7 +1149,7 @@ fn dormant_dispatch_captures_native_first_turn_discovery() -> Result<()> {
                     composition,
                     &mut manager,
                     &mut foreign,
-                    Instant::now() + Duration::from_secs(5),
+                    Instant::now() + REPLAY_DEADLINE,
                     Some("recorded-claude-first-turn-foreign"),
                 )
                 .await,
@@ -1160,7 +1164,7 @@ fn dormant_dispatch_captures_native_first_turn_discovery() -> Result<()> {
                 composition,
                 &mut manager,
                 &mut local,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + REPLAY_DEADLINE,
                 Some("recorded-claude-first-turn-local"),
             )
             .await?;
@@ -1737,7 +1741,7 @@ fn dormant_grok_post_compact_queues_native_rule_context() -> Result<()> {
                 composition,
                 &mut manager,
                 &mut next,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + REPLAY_DEADLINE,
                 Some(envelope),
             )
             .await?;
@@ -1871,7 +1875,7 @@ fn dormant_dispatch_replays_recorded_agy_with_native_lifecycle() -> Result<()> {
                 composition,
                 &mut manager,
                 &mut admitted,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + REPLAY_DEADLINE,
                 Some("recorded-agy-post-invocation-local"),
             )
             .await?;
@@ -1921,7 +1925,7 @@ fn dormant_dispatch_replays_recorded_agy_with_native_lifecycle() -> Result<()> {
                     composition,
                     &mut manager,
                     &mut foreign,
-                    Instant::now() + Duration::from_secs(5),
+                    Instant::now() + REPLAY_DEADLINE,
                     Some("recorded-agy-post-invocation-foreign"),
                 )
                 .await,
@@ -2110,7 +2114,7 @@ async fn dispatch_grok_startup_replay(
         admitted_project: Some(PROJECT),
     });
     let scope = EpochScope::Local;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + REPLAY_DEADLINE;
     composition
         .check_explicit_session_scope(event, scope, caller)
         .await?;

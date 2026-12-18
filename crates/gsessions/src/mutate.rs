@@ -43,7 +43,7 @@ const ALLOWED_STATUSES: [&str; 13] = [
 ];
 
 /// Python's session advisory locks, with its keys and priorities.
-pub(crate) enum SessionLock<'a> {
+pub enum SessionLock<'a> {
     /// First registration of one external identity.
     Registration {
         external_id: &'a str,
