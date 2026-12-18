@@ -10,3 +10,4 @@ pub mod hub_guard;
 pub mod listeners;
 pub mod loopback;
 pub mod ports;
+pub mod signed_bash;

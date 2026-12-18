@@ -162,9 +162,10 @@ impl StartupRegistration for HookStartupRegistration<'_> {
         Box::pin(async move {
             let machine_id =
                 Uuid::parse_str(key.machine_id).map_err(|_| DispatchError::CallerScopeRefused)?;
-            // Keep a concurrently replaced pin until its identity is durable.
+            // Keep a concurrently replaced pin until its identity is durable. The write holds
+            // the write fence, so a pool that was never armed refuses it.
             self.pool
-                .transaction(None, async |txn| {
+                .fenced_transaction(None, async |txn| {
                     txn.execute(
                         "DELETE FROM session_startup_marks AS mark
                          WHERE mark.machine_id = $1 AND mark.source = $2 AND mark.external_id = $3
@@ -197,9 +198,10 @@ impl StartupRegistration for HookStartupRegistration<'_> {
 impl StartupMarkWriter for HookStartupRegistration<'_> {
     fn record_mark<'a>(&'a self, key: StartupKey<'a>) -> BoxFut<'a, Result<(), DispatchError>> {
         Box::pin(async move {
-            // The first write wins: a repeat keeps its creation time and any pin.
+            // The first write wins: a repeat keeps its creation time and any pin. The write
+            // holds the write fence, so a pool that was never armed refuses it.
             self.pool
-                .transaction(None, async |txn| {
+                .fenced_transaction(None, async |txn| {
                     txn.execute(
                         "INSERT INTO session_startup_marks (machine_id, source, external_id)
                          VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",

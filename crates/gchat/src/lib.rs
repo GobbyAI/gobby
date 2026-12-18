@@ -3,6 +3,7 @@
 pub mod acp_lifecycle;
 mod admission;
 mod attachment_view;
+pub mod caller_turn;
 mod cleanup;
 pub mod cli_attachments;
 pub mod family;
@@ -12,6 +13,7 @@ pub mod resume_read;
 mod routes;
 pub mod runtime_health;
 pub mod session_create;
+pub mod speech;
 pub mod store;
 pub mod sweep;
 pub mod wire;

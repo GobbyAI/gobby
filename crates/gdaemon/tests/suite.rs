@@ -17,9 +17,6 @@ mod agent_workspaces;
 mod fixture_database;
 mod hook_session_end_termination;
 
-#[path = "fixtures/host_process.rs"]
-mod host_process_fixture;
-
 #[path = "node_support/mod.rs"]
 mod node_support;
 
@@ -72,12 +69,17 @@ mod ag4_checkouts_admission;
 mod ag4_checkouts_cleanup;
 mod ag4_checkouts_delete;
 
+#[path = "ag4_cargo_target_link.rs"]
+#[cfg(unix)]
+mod ag4_cargo_target_link;
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;
 #[path = "ag4_checkouts_create.rs"]
 mod ag4_checkouts_create;
 #[path = "ag4_checkouts_mcp_callers.rs"]
 mod ag4_checkouts_mcp_callers;
+#[path = "ag4_checkouts_merge.rs"]
+mod ag4_checkouts_merge;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
 #[path = "ag4_checkouts_status.rs"]
@@ -139,6 +141,9 @@ mod cron_runtime;
 #[path = "cron_system_jobs.rs"]
 mod cron_system_jobs;
 
+#[path = "cwd_marker_checkouts.rs"]
+mod cwd_marker_checkouts;
+
 #[path = "decoded_path.rs"]
 mod decoded_path;
 
@@ -177,6 +182,9 @@ mod hook_execution;
 
 #[path = "hook_inbox_drain.rs"]
 mod hook_inbox_drain;
+
+#[path = "hook_receipt_retention.rs"]
+mod hook_receipt_retention;
 
 #[path = "hook_skill_metadata.rs"]
 mod hook_skill_metadata;
@@ -441,6 +449,9 @@ mod obs_observations;
 
 #[path = "obs_periodic.rs"]
 mod obs_periodic;
+
+#[path = "obs_status.rs"]
+mod obs_status;
 
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;

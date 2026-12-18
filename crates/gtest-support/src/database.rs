@@ -205,6 +205,10 @@ fn start_run_database_from(
     let name = hub_guard::harness_database_name(pid, run_suffix)?;
     let admin = hub_guard::maintenance_url(&guard.base);
     sweep_dead_pid(&admin)?;
+    if template.is_none() {
+        // A raw run database is migrated by its caller; a template clone already was.
+        ensure_migration_roles(&admin)?;
+    }
     let url = hub_guard::derive_run_url(guard, &name, None)?;
     hub_guard::check_derived_url(&url, &name, None)?;
     create_database_from(&admin, &name, template)?;
@@ -448,6 +452,68 @@ pub(crate) fn process_alive(pid: u32) -> bool {
     String::from_utf8_lossy(&output.stdout)
         .split_whitespace()
         .any(|field| field == wanted)
+}
+
+/// Serializes pre-creation of migration roles across every fixture on the hub. Advisory locks are
+/// database-local, so every fixture takes it on the one maintenance database.
+const MIGRATION_ROLES_LOCK: &str = "gobby-test-support:migration-roles:v1";
+
+/// Pre-create the cluster-wide roles that schema migrations create with a check-then-create, with
+/// the membership they grant, before any raw run database is migrated. Roles belong to the
+/// cluster, and the schema runner locks `pg_authid` only for the baseline, so parallel fixtures
+/// migrating fresh run databases on a fresh hub otherwise race: the loser fails with a unique
+/// violation on `pg_authid_rolname_index`. Production migrates one hub once and never races.
+///
+/// Keep in step with migration 482 (`gobby_query_readonly NOLOGIN NOINHERIT`, granted to
+/// `gobby_daemon_runtime`). The baseline creates `gobby_daemon_runtime` only when it is missing and
+/// then sets its attributes, so creating it bare here is safe.
+fn ensure_migration_roles(admin_url: &str) -> Result<(), DatabaseError> {
+    const READY: &str = "SELECT pg_has_role('gobby_daemon_runtime', 'gobby_query_readonly', 'MEMBER') \
+         FROM pg_roles WHERE rolname = 'gobby_query_readonly'";
+    block_on(async {
+        let mut client = connect(admin_url, "connect to pre-create migration roles").await?;
+        let ready = |rows: Vec<tokio_postgres::Row>| rows.first().is_some_and(|row| row.get(0));
+        let rows = client
+            .query(READY, &[])
+            .await
+            .map_err(|error| postgres("check migration roles", &error))?;
+        if ready(rows) {
+            return Ok(());
+        }
+        let transaction = client
+            .transaction()
+            .await
+            .map_err(|error| postgres("begin migration role setup", &error))?;
+        transaction
+            .query_one(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                &[&MIGRATION_ROLES_LOCK],
+            )
+            .await
+            .map_err(|error| postgres("lock migration role setup", &error))?;
+        transaction
+            .batch_execute(
+                "DO $roles$
+                 BEGIN
+                     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gobby_daemon_runtime') THEN
+                         CREATE ROLE gobby_daemon_runtime;
+                     END IF;
+                     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gobby_query_readonly') THEN
+                         CREATE ROLE gobby_query_readonly NOLOGIN NOINHERIT;
+                     END IF;
+                     IF NOT pg_has_role('gobby_daemon_runtime', 'gobby_query_readonly', 'MEMBER') THEN
+                         GRANT gobby_query_readonly TO gobby_daemon_runtime;
+                     END IF;
+                 END
+                 $roles$",
+            )
+            .await
+            .map_err(|error| postgres("pre-create migration roles", &error))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|error| postgres("commit migration role setup", &error))
+    })
 }
 
 fn install_search_extension(run_url: &str) -> Result<(), DatabaseError> {

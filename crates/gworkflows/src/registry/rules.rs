@@ -310,7 +310,7 @@ async fn definition_json_body(
     body: Body,
     kind: &str,
 ) -> Result<Value, Refused> {
-    const BODY_LIMIT: usize = 2 * 1024 * 1024;
+    const BODY_LIMIT: usize = crate::templates::DEFINITION_BODY_LIMIT;
 
     if !headers
         .get(CONTENT_TYPE)
@@ -409,14 +409,14 @@ pub(super) async fn create_row(
             format!("Rule effects cannot write reserved workflow variable '{variable}'"),
         ));
     }
-    let dry = validation::dry_run(name, &parsed).await;
+    let body = Value::Object(definition);
+    let dry = validation::dry_run(name, &body).await;
     if !dry.errors.is_empty() {
         return Err(detail(
             Status::BAD_REQUEST,
             format!("Rule '{name}': {}", dry.errors.join("; ")),
         ));
     }
-    let body = Value::Object(definition);
     let row = services
         .pool()
         .transaction(None, async |txn| {

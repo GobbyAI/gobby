@@ -53,6 +53,25 @@ pub fn run_git_in_c_locale(
     run_git_with_overlay(root, args, None, timeout, overlay)
 }
 
+/// Run Git that may reach a remote, allowing only the listed transports.
+///
+/// `GIT_ALLOW_PROTOCOL` is set on the child itself, after the inherited Git variables are
+/// removed, so it overrides any `protocol.*.allow` the repository configures.
+pub fn run_git_with_protocols(
+    root: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    protocols: &str,
+) -> Result<GitOutput, GitChildError> {
+    let overlay = [(
+        OsString::from("GIT_ALLOW_PROTOCOL"),
+        OsString::from(protocols),
+    )]
+    .into_iter()
+    .collect();
+    run_git_with_overlay(root, args, None, timeout, overlay)
+}
+
 fn run_git_with_overlay(
     root: &Path,
     args: &[OsString],

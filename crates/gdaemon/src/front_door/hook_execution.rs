@@ -53,7 +53,6 @@ use gobby_workflows::engine::driver::{
 use gobby_workflows::engine::lifecycle::tool_identity;
 use gobby_workflows::engine::native_driver::{BlockAuditRow, DriverStore, HubDriverStore};
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest};
 use serde_json::{Map, Value, json};
@@ -61,7 +60,9 @@ use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 use super::hook_runtime::helper_queries::HookRuleHelperQueries;
-use super::hook_runtime::policy::{SessionActivation, reconcile_ahead, status_sink};
+use super::hook_runtime::policy::{
+    RegisteredTools, SessionActivation, reconcile_ahead, status_sink,
+};
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_rule_queries::HookRuleSessionQueries;
 use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
@@ -76,7 +77,7 @@ use steps::{CodexReads, GrokOverflow, TranscriptRead, Translator, forces_continu
 /// variables, and derives whether it may rewrite tool input from the event's source.
 pub struct RulePass {
     pub driver: Arc<dyn RuleDriver>,
-    pub tool_classes: ToolClassPolicy,
+    pub tools: Arc<dyn RegisteredTools>,
     pub activation: Arc<dyn SessionActivation>,
 }
 
@@ -378,24 +379,24 @@ impl HookExecution {
             decision = merge_start(start, decision);
         }
         let tool_decision = is_tool_decision(&source, &adapter.envelope.hook_type);
-        let rendered = adapter.render_decision(decision).await?;
+        // hooks.py:261-263: `Envelope::delivery` names it `live-<id>`, else the stripped header.
+        let delivery_id = adapter.delivery().input_data["source_event_id"]
+            .as_str()
+            .map(str::to_owned);
+        let store = self.context.extension::<ReceiptStore>();
+        // A carried queue is read only when a receipt can carry its remainder.
+        let carrier = session_id.filter(|_| delivery_id.is_some() && store.is_some());
+        let rendered = adapter
+            .render_decision(decision, carrier.map(|id| (id, &*pool)))
+            .await?;
+        staged_effects = rendered.carried(staged_effects);
         let mut response = rendered.response;
-        if !rendered.context_shown {
-            // A receipt must not mark what the CLI never saw as delivered.
-            staged_effects = StagedEffects::default();
-        } else {
-            staged_effects.retain_rendered_step_notices(&rendered.step_notice_ids);
-        }
         // hooks.py:282-284: only a forced continuation spends its execution's budget.
         let execution_num = forces_continue(&response)
             .then(|| execution_num(&adapter.envelope.input_data))
             .flatten();
         // The store picks receipts by session id alone, so only a bound session asks it.
         let receipt_session = session_id.map(|id| id.to_string());
-        // hooks.py:261-263: `Envelope::delivery` names it `live-<id>`, else the stripped header.
-        let delivery_id = adapter.delivery().input_data["source_event_id"]
-            .as_str()
-            .map(str::to_owned);
         let request = receipt_session.as_deref().zip(delivery_id.as_deref()).map(
             |(session_id, envelope_id)| ReceiptRequest {
                 scope,
@@ -406,7 +407,6 @@ impl HookExecution {
                 skip_empty_receipt: tool_decision,
             },
         );
-        let store = self.context.extension::<ReceiptStore>();
         let port = store.as_ref().map_or(
             &UnboundReceiptPreparation as &dyn ReceiptPreparation,
             |store| store.0.as_ref(),
@@ -525,7 +525,7 @@ impl HookExecution {
                 session_binding: bound,
                 project: PassProject::Project(project),
                 checkout_origin: binding.scope,
-                tool_classes: &binding.pass.tool_classes,
+                tool_classes: &binding.pass.tools.tool_classes(),
                 deadline: binding.deadline,
                 admission,
                 ownership: None,

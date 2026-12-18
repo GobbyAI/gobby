@@ -12,7 +12,7 @@ use minijinja::{AutoEscape, Environment, Error, ErrorKind, State, UndefinedBehav
 use serde_json::{Map, Value as Json};
 
 use super::filters;
-use super::{HelperError, TemplateHelper, TemplateMode};
+use super::{DryHelper, HelperError, TemplateHelper, TemplateMode};
 use crate::condition::{Args, value::Value as ConditionValue};
 
 type Value = minijinja::Value;
@@ -199,6 +199,10 @@ fn sandboxed_method(
             pystr::repr(py_type_name(value))
         )));
     }
+    // Jinja's StrictUndefined raises its undefined error on any attribute, methods included.
+    if value.is_undefined() && state.undefined_behavior() == UndefinedBehavior::Strict {
+        return Err(Error::new(ErrorKind::UndefinedError, "undefined value"));
+    }
     minijinja_contrib::pycompat::unknown_method_callback(state, value, name, args)
 }
 
@@ -208,14 +212,15 @@ pub(super) enum Marker {
     Security(String),
     Deadline,
     ToolInputUnavailable(String),
+    HelperUnavailable(String),
 }
 
 impl fmt::Display for Marker {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Security(detail) | Self::ToolInputUnavailable(detail) => {
-                formatter.write_str(detail)
-            }
+            Self::Security(detail)
+            | Self::ToolInputUnavailable(detail)
+            | Self::HelperUnavailable(detail) => formatter.write_str(detail),
             Self::Deadline => formatter.write_str("database deadline exceeded"),
         }
     }
@@ -249,6 +254,17 @@ pub(super) fn context(data: &Map<String, Json>, helpers: &[(&str, TemplateHelper
     )
 }
 
+/// The render context of a bounded render: a snapshot of the caller's data with dry helpers
+/// merged over it.
+pub(super) fn dry_context(data: &Map<String, Json>, helpers: &[(&str, DryHelper)]) -> Value {
+    context_with_bindings(
+        data,
+        helpers
+            .iter()
+            .map(|(name, helper)| (*name, dry_helper_value(Arc::clone(helper)))),
+    )
+}
+
 pub(super) fn context_with_bindings<'a>(
     data: &Map<String, Json>,
     bindings: impl IntoIterator<Item = (&'a str, Value)>,
@@ -266,9 +282,24 @@ pub(super) fn context_with_bindings<'a>(
     Value::from_object(Mapping::new(entries))
 }
 
+/// Under StrictUndefined, Jinja raises its undefined error for an undefined helper argument.
+fn refuse_strict_undefined(state: &State, args: &[Value], kwargs: &Kwargs) -> Result<(), Error> {
+    let undefined = args.iter().any(Value::is_undefined)
+        || kwargs.args().any(|name| {
+            kwargs
+                .peek::<Value>(name)
+                .is_ok_and(|value| value.is_undefined())
+        });
+    if undefined && state.undefined_behavior() == UndefinedBehavior::Strict {
+        return Err(Error::new(ErrorKind::UndefinedError, "undefined value"));
+    }
+    Ok(())
+}
+
 fn helper_value(helper: TemplateHelper) -> Value {
     Value::from_function(
-        move |args: Rest<Value>, kwargs: Kwargs| -> Result<Value, Error> {
+        move |state: &State, args: Rest<Value>, kwargs: Kwargs| -> Result<Value, Error> {
+            refuse_strict_undefined(state, &args, &kwargs)?;
             kwargs.assert_all_used()?;
             let args = args.iter().map(to_json).collect::<Result<Vec<_>, _>>()?;
             helper_result(helper(&args))
@@ -276,10 +307,22 @@ fn helper_value(helper: TemplateHelper) -> Value {
     )
 }
 
+/// A dry helper reads no argument value, so neither an undefined argument nor a keyword stops
+/// the call before its shape is judged, as Python's dry wrapper binds before anything else.
+fn dry_helper_value(helper: DryHelper) -> Value {
+    Value::from_function(
+        move |args: Rest<Value>, kwargs: Kwargs| -> Result<Value, Error> {
+            let keywords: Vec<&str> = kwargs.args().collect();
+            helper_result(Err(helper(args.len(), &keywords)))
+        },
+    )
+}
+
 pub(super) fn scoped_helper(
     helper: impl Fn(Args) -> Result<Json, HelperError> + Send + Sync + 'static,
 ) -> Value {
-    Value::from_function(move |args: Rest<Value>, kwargs: Kwargs| {
+    Value::from_function(move |state: &State, args: Rest<Value>, kwargs: Kwargs| {
+        refuse_strict_undefined(state, &args, &kwargs)?;
         let positional = args.iter().map(condition_value).collect::<Result<_, _>>()?;
         let keywords = kwargs
             .args()
@@ -313,6 +356,10 @@ fn helper_result(result: Result<Json, HelperError>) -> Result<Value, Error> {
         Err(HelperError::ToolInputUnavailable(detail)) => {
             Err(Error::new(ErrorKind::InvalidOperation, detail.clone())
                 .with_source(Marker::ToolInputUnavailable(detail)))
+        }
+        Err(HelperError::Unavailable(detail)) => {
+            Err(Error::new(ErrorKind::InvalidOperation, detail.clone())
+                .with_source(Marker::HelperUnavailable(detail)))
         }
         Err(HelperError::Failed(detail)) => Err(Error::new(ErrorKind::InvalidOperation, detail)),
     }

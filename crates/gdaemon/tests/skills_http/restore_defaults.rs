@@ -41,7 +41,7 @@ const REFUSED: Asset = (
     b"---\nname: synthetic-refused\ndescription: Refused\n---\n\nBody.\n",
 );
 
-fn registry(url: &str) -> Result<(Arc<Registry>, Events)> {
+pub(super) fn registry(url: &str) -> Result<(Arc<Registry>, Events)> {
     let events = Events::default();
     let observed = Arc::clone(&events);
     let pool = Pool::build(
@@ -58,7 +58,7 @@ fn registry(url: &str) -> Result<(Arc<Registry>, Events)> {
     Ok((Arc::new(registry), events))
 }
 
-fn isolated() -> Result<Option<(RunDatabase, postgres::Client)>> {
+pub(super) fn isolated() -> Result<Option<(RunDatabase, postgres::Client)>> {
     let url = match database_url_for_tests() {
         Ok(url) => url,
         Err(DbUrlError::Unset) => return Ok(None),
@@ -80,7 +80,7 @@ async fn restore(family: &SkillsFamily, admission: Admission) -> Result<(StatusC
     send(family, Method::POST, PATH, admission, None).await
 }
 
-async fn send(
+pub(super) async fn send(
     family: &SkillsFamily,
     method: Method,
     uri: &str,
@@ -106,7 +106,7 @@ async fn send(
     Ok((status, body))
 }
 
-fn operator() -> Admission {
+pub(super) fn operator() -> Admission {
     Admission::Admitted(Caller::ApiKey {
         user_id: "fixture-user".into(),
         machine_id: "fixture-machine".into(),
