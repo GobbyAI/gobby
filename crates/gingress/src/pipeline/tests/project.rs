@@ -192,6 +192,9 @@ fn project_resolution_forwards_a_candidate_only_from_a_scoped_cache_hit() {
         row: BindingRow {
             id: "a31e5cf0-acbb-4272-9d2b-7bbbc6776698".into(),
             machine_id: Some(HUB.into()),
+            project_id: A.into(),
+            source: "claude".into(),
+            external_id: "fixture".into(),
             session_type: "terminal".into(),
             terminal_context: None,
         },

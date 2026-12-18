@@ -220,6 +220,20 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
             "session_ref": Optional(Str()),
         },
     ),
+    # Native adapter sends until COMMS-2 owns the connections (CP-WAVE5-CUT).
+    DomainOp(
+        name="communications.send",
+        func="gobby.worker.services:communications_send",
+        params={
+            "mode": Literal(values=("message", "proactive")),
+            "channel_name": Str(),
+            "content": Str(),
+            "session_id": Optional(Str()),
+            "metadata": Optional(JsonObject()),
+            "conversation_id": Optional(Str()),
+            "content_type": Optional(Str()),
+        },
+    ),
     DomainOp(
         name="communications.mirror_session_message",
         func="gobby.worker.session_transcript_mirror:mirror_session_message",

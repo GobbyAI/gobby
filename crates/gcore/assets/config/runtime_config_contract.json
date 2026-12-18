@@ -5636,6 +5636,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": false,
+      "description": "On macOS, start the gterm host as its own per-user launchd job.",
+      "key": "terminal_host.launchd_job",
+      "machineExport": false,
+      "namespace": "terminal_host",
+      "secrecy": "none",
+      "type": "boolean",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 32,
       "description": "Maximum user frame attachments on one terminal.",
       "key": "terminal_host.max_attachments_per_terminal",

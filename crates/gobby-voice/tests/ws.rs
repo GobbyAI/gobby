@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use gobby_core::family::websocket::{
 use gobby_core::route_family::BoxFut;
 use gobby_core::voice::AttachedVoice;
 use gobby_voice::VoiceService;
-use gobby_voice::attached::AttachedSpeech;
+use gobby_voice::attached::{AttachedSpeech, ReplySpeech};
 use gobby_voice::stt::{SttEngine, SttError, TranscribeRequest, Transcription};
 use gobby_voice::ws::{VoiceDestination, VoiceTarget, VoiceWs, VoiceWsHost};
 use serde_json::{Map, Value, json};
@@ -37,6 +38,7 @@ impl WsSender for Socket {
 struct Host {
     events: Mutex<Vec<&'static str>>,
     submissions: Mutex<Vec<(String, String, String)>>,
+    broadcasts: Mutex<Vec<(String, Value)>>,
     timeout: Duration,
 }
 
@@ -45,6 +47,7 @@ impl Default for Host {
         Self {
             events: Mutex::default(),
             submissions: Mutex::default(),
+            broadcasts: Mutex::default(),
             timeout: Duration::from_secs(1),
         }
     }
@@ -135,6 +138,19 @@ impl VoiceWsHost for Host {
     fn unload_if_idle(&self) {
         self.events.lock().unwrap().push("unload");
     }
+
+    fn broadcast_to_conversation<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        frame: Value,
+    ) -> BoxFut<'a, ()> {
+        self.events.lock().unwrap().push("broadcast");
+        self.broadcasts
+            .lock()
+            .unwrap()
+            .push((conversation_id.into(), frame));
+        Box::pin(async {})
+    }
 }
 
 fn connection(caller: Caller, sender: Arc<Socket>) -> WsConnection {
@@ -146,7 +162,7 @@ fn connection(caller: Caller, sender: Arc<Socket>) -> WsConnection {
 }
 
 fn fixture() -> (VoiceWs, Arc<AttachedSpeech>, Arc<Host>, Arc<Socket>) {
-    let attached = Arc::new(AttachedSpeech::new(|_| None));
+    let attached = Arc::new(AttachedSpeech::new(|_, _| None));
     let host = Arc::new(Host::default());
     let socket = Arc::new(Socket::default());
     (
@@ -208,8 +224,28 @@ async fn five_voice_claims_replay_python() {
     assert_eq!(
         *host.events.lock().unwrap(),
         [
-            "resolve", "status", "resolve", "prepare", "status", "resolve", "status", "resolve",
-            "resolve"
+            "resolve",
+            "status",
+            "resolve",
+            "prepare",
+            "status",
+            "resolve",
+            "broadcast",
+            "status",
+            "resolve",
+            "broadcast",
+            "resolve",
+            "broadcast",
+        ]
+    );
+    // Python cancels speech and tells the whole conversation it is idle first.
+    let idle = json!({"type": "tts_status", "conversation_id": "conversation", "status": "idle"});
+    assert_eq!(
+        *host.broadcasts.lock().unwrap(),
+        [
+            ("conversation".to_owned(), idle.clone()),
+            ("conversation".to_owned(), idle.clone()),
+            ("conversation".to_owned(), idle),
         ]
     );
 }
@@ -303,7 +339,7 @@ impl SttEngine for Transcriber {
 async fn attached_target_follows_admitted_chat_ingress() {
     let host = Arc::new(Host::default());
     let transcriber = Arc::new(Transcriber::default());
-    let attached = Arc::new(AttachedSpeech::new(|_| None));
+    let attached = Arc::new(AttachedSpeech::new(|_, _| None));
     let voice = VoiceWs::new(
         host.clone(),
         attached,
@@ -436,4 +472,66 @@ async fn voice_idle_checks_run_after_owner_events() {
     voice.drain();
     assert!(!attached.is_voice_mode("another"));
     assert_eq!(*host.events.lock().unwrap(), ["unload", "unload"]);
+}
+
+/// Speech whose flush never completes, so its reply stays in flight.
+struct HeldFlush {
+    flushing: Arc<AtomicBool>,
+    retired: Arc<AtomicBool>,
+}
+
+impl ReplySpeech for HeldFlush {
+    fn feed(&mut self, _text: &str) -> Result<(), gobby_core::voice::VoiceError> {
+        Ok(())
+    }
+
+    fn flush(&mut self) -> BoxFut<'_, Result<(), gobby_core::voice::VoiceError>> {
+        Box::pin(async {
+            self.flushing.store(true, Ordering::SeqCst);
+            std::future::pending().await
+        })
+    }
+}
+
+impl Drop for HeldFlush {
+    fn drop(&mut self) {
+        self.retired.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn released_session_speech_is_retired_before_release_returns() {
+    // An owner clear, delete or detach must not leave a reply speaking.
+    let flushing = Arc::new(AtomicBool::new(false));
+    let retired = Arc::new(AtomicBool::new(false));
+    let attached = Arc::new(AttachedSpeech::new({
+        let flushing = Arc::clone(&flushing);
+        let retired = Arc::clone(&retired);
+        move |_, _| {
+            Some(Box::new(HeldFlush {
+                flushing: Arc::clone(&flushing),
+                retired: Arc::clone(&retired),
+            }))
+        }
+    }));
+    let ws = VoiceWs::new(Arc::new(Host::default()), attached.clone(), None);
+    attached.set_mode("session", true);
+    let reply = json!({"id": "reply", "role": "assistant", "content": "Spoken."});
+    let speaking = tokio::spawn({
+        let attached = Arc::clone(&attached);
+        async move {
+            attached
+                .feed_attached_session("session", reply.as_object().unwrap(), true)
+                .await
+        }
+    });
+    while !flushing.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+    ws.release_session("session").await;
+    assert!(
+        retired.load(Ordering::SeqCst),
+        "release returned while speaking"
+    );
+    assert!(speaking.await.unwrap().is_ok());
 }

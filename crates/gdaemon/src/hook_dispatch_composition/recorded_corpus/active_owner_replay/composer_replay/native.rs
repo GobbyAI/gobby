@@ -122,6 +122,9 @@ impl ReplayNative<'_> {
             row.as_ref().map(|row| BindingRow {
                 id: row.id.to_string(),
                 machine_id: Some(machine.to_string()),
+                project_id: row.project_id.to_string(),
+                source: row.source.clone(),
+                external_id: row.external_id.clone(),
                 session_type: row.session_type.clone(),
                 terminal_context: row.terminal_context.clone(),
             }),
@@ -196,8 +199,10 @@ impl ReplayNative<'_> {
             ledger: &ledger,
             epoch_scope: self.scope,
             received_at: OffsetDateTime::UNIX_EPOCH,
+            deadline: self.deadline,
             claim_owner: ClaimOwner::New(self.receipt_id),
             active_task: None,
+            tdd_skill: None,
             observers: None,
         };
         let jobs = Arc::new(RecoveryJobs::new());

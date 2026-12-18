@@ -74,3 +74,7 @@ class TerminalHostConfig(BaseModel):
         le=32 * _MIB,
         description="Oldest-first native scrollback byte ceiling.",
     )
+    launchd_job: bool = Field(
+        default=False,
+        description="On macOS, start the gterm host as its own per-user launchd job.",
+    )
