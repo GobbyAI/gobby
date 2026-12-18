@@ -23,6 +23,11 @@ fn process_region_path_info_matches_the_darwin_sdk_layout() {
     assert_eq!(offset_of!(ProcessRegionWithPath, vnode), 96);
 }
 
+/// Serializes fixture signing: concurrent codesign runs under the default parallel test
+/// threads intermittently fail or time out, which fails a test before it checks anything.
+#[cfg(target_os = "macos")]
+static FIXTURE_SIGNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Copies the shell to `<dir>/gterm`, signed like the host_lifecycle fixture.
 async fn named_gterm(dir: &Path) -> PathBuf {
     let binary = dir.join("gterm");
@@ -30,6 +35,7 @@ async fn named_gterm(dir: &Path) -> PathBuf {
     std::fs::copy("/bin/bash", &binary).unwrap();
     #[cfg(target_os = "macos")]
     {
+        let _signing = FIXTURE_SIGNING.lock().await;
         let mut child = Command::new("/usr/bin/codesign")
             .args(["--force", "--sign", "-"])
             .arg(&binary)
