@@ -107,6 +107,14 @@ pub trait VoiceWsHost: Send + Sync {
 
     /// Check for idle Voice resources after an owner event releases speech state.
     fn unload_if_idle(&self);
+
+    /// Send a frame to every connection on the conversation, as Python's
+    /// `_broadcast_tts_status` does. A connection that refuses the frame is skipped.
+    fn broadcast_to_conversation<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        frame: Value,
+    ) -> BoxFut<'a, ()>;
 }
 
 /// The dormant claim and lifecycle port. Construction never registers it with the front door.

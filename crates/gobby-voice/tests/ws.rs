@@ -37,6 +37,7 @@ impl WsSender for Socket {
 struct Host {
     events: Mutex<Vec<&'static str>>,
     submissions: Mutex<Vec<(String, String, String)>>,
+    broadcasts: Mutex<Vec<(String, Value)>>,
     timeout: Duration,
 }
 
@@ -45,6 +46,7 @@ impl Default for Host {
         Self {
             events: Mutex::default(),
             submissions: Mutex::default(),
+            broadcasts: Mutex::default(),
             timeout: Duration::from_secs(1),
         }
     }
@@ -135,6 +137,19 @@ impl VoiceWsHost for Host {
     fn unload_if_idle(&self) {
         self.events.lock().unwrap().push("unload");
     }
+
+    fn broadcast_to_conversation<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        frame: Value,
+    ) -> BoxFut<'a, ()> {
+        self.events.lock().unwrap().push("broadcast");
+        self.broadcasts
+            .lock()
+            .unwrap()
+            .push((conversation_id.into(), frame));
+        Box::pin(async {})
+    }
 }
 
 fn connection(caller: Caller, sender: Arc<Socket>) -> WsConnection {
@@ -146,7 +161,7 @@ fn connection(caller: Caller, sender: Arc<Socket>) -> WsConnection {
 }
 
 fn fixture() -> (VoiceWs, Arc<AttachedSpeech>, Arc<Host>, Arc<Socket>) {
-    let attached = Arc::new(AttachedSpeech::new(|_| None));
+    let attached = Arc::new(AttachedSpeech::new(|_, _| None));
     let host = Arc::new(Host::default());
     let socket = Arc::new(Socket::default());
     (
@@ -208,8 +223,28 @@ async fn five_voice_claims_replay_python() {
     assert_eq!(
         *host.events.lock().unwrap(),
         [
-            "resolve", "status", "resolve", "prepare", "status", "resolve", "status", "resolve",
-            "resolve"
+            "resolve",
+            "status",
+            "resolve",
+            "prepare",
+            "status",
+            "resolve",
+            "broadcast",
+            "status",
+            "resolve",
+            "broadcast",
+            "resolve",
+            "broadcast",
+        ]
+    );
+    // Python cancels speech and tells the whole conversation it is idle first.
+    let idle = json!({"type": "tts_status", "conversation_id": "conversation", "status": "idle"});
+    assert_eq!(
+        *host.broadcasts.lock().unwrap(),
+        [
+            ("conversation".to_owned(), idle.clone()),
+            ("conversation".to_owned(), idle.clone()),
+            ("conversation".to_owned(), idle),
         ]
     );
 }
@@ -303,7 +338,7 @@ impl SttEngine for Transcriber {
 async fn attached_target_follows_admitted_chat_ingress() {
     let host = Arc::new(Host::default());
     let transcriber = Arc::new(Transcriber::default());
-    let attached = Arc::new(AttachedSpeech::new(|_| None));
+    let attached = Arc::new(AttachedSpeech::new(|_, _| None));
     let voice = VoiceWs::new(
         host.clone(),
         attached,

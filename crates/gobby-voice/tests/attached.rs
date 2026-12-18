@@ -59,7 +59,7 @@ fn observer() -> (AttachedSpeech, Effects) {
     let effects = Effects::default();
     let observer = AttachedSpeech::new({
         let effects = effects.clone();
-        move |session| {
+        move |session, _reply| {
             effects.lock().unwrap().push(Effect::Start(session.into()));
             Some(Box::new(Speech {
                 session: session.into(),
@@ -269,5 +269,28 @@ async fn release_and_stop_only_retire_the_resolved_session() {
             Effect::Flush("second".into()),
             Effect::Retire("second".into()),
         ]
+    );
+}
+
+#[tokio::test]
+async fn speech_factory_receives_session_and_reply_ids() {
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let voice = AttachedSpeech::new({
+        let started = started.clone();
+        move |session, reply| {
+            started
+                .lock()
+                .unwrap()
+                .push((session.to_owned(), reply.to_owned()));
+            None
+        }
+    });
+    voice.set_mode("session", true);
+    observe(&voice, "session", "reply-1", "spoken", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        *started.lock().unwrap(),
+        [("session".to_owned(), "reply-1".to_owned())]
     );
 }

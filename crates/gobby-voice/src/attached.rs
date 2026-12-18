@@ -18,7 +18,7 @@ pub trait ReplySpeech: Send {
     fn flush(&mut self) -> BoxFut<'_, Result<(), VoiceError>>;
 }
 
-type SpeechFactory = dyn Fn(&str) -> Option<Box<dyn ReplySpeech>> + Send + Sync;
+type SpeechFactory = dyn Fn(&str, &str) -> Option<Box<dyn ReplySpeech>> + Send + Sync;
 
 #[derive(Default)]
 struct Reply {
@@ -62,10 +62,10 @@ pub struct AttachedSpeech {
 }
 
 impl AttachedSpeech {
-    /// Create an observer with a lazy speech factory.
-    /// A default observer has no speech service and reports mode off.
+    /// Create an observer with a lazy speech factory, called with the session
+    /// and reply IDs. A default observer has no speech service and reports mode off.
     pub fn new(
-        speech: impl Fn(&str) -> Option<Box<dyn ReplySpeech>> + Send + Sync + 'static,
+        speech: impl Fn(&str, &str) -> Option<Box<dyn ReplySpeech>> + Send + Sync + 'static,
     ) -> Self {
         Self {
             speech: Some(Box::new(speech)),
@@ -166,7 +166,7 @@ impl AttachedVoice for AttachedSpeech {
                 .speech_lifetime
                 .get_or_insert_with(|| session.released.clone());
             let mut reply = replies.active.remove(id).unwrap_or_default();
-            let fed = feed_delta(&mut reply, content, || factory(session_id));
+            let fed = feed_delta(&mut reply, content, || factory(session_id, ""));
             if !complete {
                 replies.active.insert(id.to_owned(), reply);
                 return fed;
