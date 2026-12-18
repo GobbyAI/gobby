@@ -602,6 +602,14 @@ pub(crate) const MIGRATIONS: &[EmbeddedMigration] = &[
         checksum: "3d03d8d356309af7f503cfe382df31632955209cbc3b197425219ecfcb7bfa77",
         sql: include_str!("../../assets/schema/migrations/509_merge_resolution_git_operation.sql"),
     },
+    EmbeddedMigration {
+        version: 510,
+        filename: "510_pipeline_execution_failure_error.sql",
+        checksum: "b85d7f89dcaf6d2397376d922f4bbaeabe530aaed5d298e06b2206bad9f43355",
+        sql: include_str!(
+            "../../assets/schema/migrations/510_pipeline_execution_failure_error.sql"
+        ),
+    },
 ];
 // Numbered migrations after canonical baseline@420 land here.
 const _: &str = include_str!("../../assets/schema/migrations/.gitkeep");

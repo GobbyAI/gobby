@@ -6,6 +6,8 @@ mod mutations;
 
 pub use mutations::DefinitionPatch;
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
@@ -133,11 +135,16 @@ pub struct ListDefinitions<'a> {
 }
 
 pub struct PipelineStore {
-    pool: Pool,
+    pool: Arc<Pool>,
 }
 
 impl PipelineStore {
     pub fn new(pool: Pool) -> Self {
+        Self::from_shared_pool(Arc::new(pool))
+    }
+
+    /// Use the daemon's existing pool, including its active write fence.
+    pub fn from_shared_pool(pool: Arc<Pool>) -> Self {
         Self { pool }
     }
 

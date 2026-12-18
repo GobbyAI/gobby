@@ -127,7 +127,7 @@ fn admit_with_root(
 }
 
 #[cfg(target_os = "macos")]
-fn same_legacy_executable(candidate: &Path, installed: &Path) -> bool {
+pub(super) fn same_legacy_executable(candidate: &Path, installed: &Path) -> bool {
     same_legacy_executable_with(&std::env::temp_dir(), candidate, installed, |invocation| {
         let mut command = Command::new(invocation.get_program());
         command.args(invocation.get_args());
@@ -136,7 +136,7 @@ fn same_legacy_executable(candidate: &Path, installed: &Path) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn same_legacy_executable(_: &Path, _: &Path) -> bool {
+pub(super) fn same_legacy_executable(_: &Path, _: &Path) -> bool {
     false
 }
 

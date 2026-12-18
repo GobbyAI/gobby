@@ -39,6 +39,7 @@ fn spec(id: &str, dir: &Path) -> ServerSpec {
             dir.display().to_string(),
         )]),
         runtime_hook: None,
+        runtime_launch: None,
         url: None,
         headers: BTreeMap::new(),
         connect_timeout_ms: 30_000,

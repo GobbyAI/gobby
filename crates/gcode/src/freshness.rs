@@ -238,11 +238,12 @@ fn refresh_project(ctx: &Context, deadline: Option<Instant>) -> anyhow::Result<F
 /// file matches the version the checkout serves for it, so no other file's refresh
 /// can certify it.
 fn files_freshness(ctx: &Context, paths: &[PathBuf]) -> anyhow::Result<FreshnessStatus> {
-    if !files_need_refresh(ctx, paths)? {
+    let Some(conn) = changed_files_connection(ctx, paths)? else {
         return Ok(FreshnessStatus::Checked);
-    }
+    };
     let _guard = FreshnessGuard::enter();
-    let locks = index_lock::lock_project_files(ctx, paths, IndexLockPolicy::brief_freshness_try())?;
+    let policy = IndexLockPolicy::brief_freshness_try();
+    let locks = index_lock::lock_project_files_on(ctx, paths, policy, || Ok(conn))?;
     if locks.acquired_files.is_empty() {
         return Ok(FreshnessStatus::SkippedBusy(None));
     }
@@ -441,10 +442,14 @@ fn project_last_indexed_at(
 
 /// Read-only gate for explicit files. Each requested file is judged on its own
 /// content: the copy on disk must match the version the checkout serves for it, so
-/// no other file's refresh can certify it.
-fn files_need_refresh(ctx: &Context, paths: &[PathBuf]) -> anyhow::Result<bool> {
+/// no other file's refresh can certify it. When one does not match, returns the
+/// read-only connection it checked on, for the caller's locks.
+fn changed_files_connection(
+    ctx: &Context,
+    paths: &[PathBuf],
+) -> anyhow::Result<Option<postgres::Client>> {
     if paths.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let mut conn = db::connect_readonly(&ctx.database_url)?;
     for path in paths {
@@ -459,10 +464,10 @@ fn files_need_refresh(ctx: &Context, paths: &[PathBuf]) -> anyhow::Result<bool> 
                 respect_gitignore: ctx.indexing.respect_gitignore,
             },
         ) {
-            return Ok(true);
+            return Ok(Some(conn));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Content hash of the version the checkout serves for `file_path`: its own row,

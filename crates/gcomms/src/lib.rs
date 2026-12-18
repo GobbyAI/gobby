@@ -5,19 +5,24 @@
 //! until its route lands.
 
 pub mod adapter;
+pub mod commands;
 pub mod family;
 mod http;
+pub mod inbound_access;
 pub mod mcp;
 pub mod model;
 pub mod polling;
 mod query;
 pub mod rate_limiter;
-pub mod redaction;
 pub mod runtime;
 pub mod store;
 pub mod teams_webhook;
+pub mod telegram_adapter;
 pub mod telegram_callbacks;
 pub mod telegram_formatting;
+pub mod telegram_http;
 pub mod telegram_inbound;
+pub mod telegram_link_previews;
+pub mod telegram_proxy;
 mod telegram_stickers;
 pub mod webhook;

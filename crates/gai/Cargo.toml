@@ -20,7 +20,7 @@ test-seams = []
 workspace = true
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22"
 bytes = "1"
 chrono = "0.4"

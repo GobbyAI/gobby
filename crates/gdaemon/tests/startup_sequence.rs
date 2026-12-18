@@ -805,7 +805,7 @@ fn hub_without_the_runtime_role_writes_no_identity() -> Result<()> {
 }
 
 /// A front door over `FAMILIES` whose runtime reads `backend` and a standby lease.
-fn door_over(backend: tokio::sync::watch::Receiver<BackendStatus>) -> FrontDoor {
+pub(super) fn door_over(backend: tokio::sync::watch::Receiver<BackendStatus>) -> FrontDoor {
     let mut state = FrontDoorState::new(
         "127.0.0.1:1".parse().expect("an address"),
         BackendState::Down,

@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::panic::AssertUnwindSafe;
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use tokio_postgres::NoTls;
 
 use gobby_test_support::database::{
     DatabaseError, create_database, database_exists, drop_database, new_run_suffix,
-    start_run_database, sweep_dead_pid,
+    reap_orphaned_principal_roles, start_run_database, sweep_dead_pid,
 };
 use gobby_test_support::hub_guard::{
     DbUrlError, GuardMode, HARNESS_DATABASE_PREFIX, HubGuard, SHARED_PORTS, check_test_hub,
@@ -457,4 +457,76 @@ fn sweep_reaps_principal_roles_of_a_harness_database_that_is_gone() {
         "an unmarked role was dropped"
     );
     drop_database(&admin, &live_name).expect("clean up the live-pid database");
+}
+
+/// Another harness run's reap drops an orphan between this reap's listing and its own DROP
+/// ROLE: the competitor's uncommitted DROP ROLE holds the role while this reap waits on it,
+/// then commits. The reap must succeed and the role must be gone.
+#[test]
+fn reap_tolerates_an_orphan_another_session_dropped_first() {
+    let Some(url) = test_hub_url() else {
+        return;
+    };
+    let admin = maintenance_url(&url);
+    // The role's marker names a live database until the competitor holds its drop, so no
+    // reaper on the hub can take the role first.
+    let owner = harness_database_name(std::process::id(), &new_run_suffix()).expect("live name");
+    create_database(&admin, &owner).expect("plant the marker's database");
+    let mut roles = PlantedRoles::new(&admin);
+    let orphan = roles.plant(Some(&format!("{owner}:gobby_agent_auth")));
+
+    let (held_tx, held_rx) = mpsc::channel();
+    let (commit_tx, commit_rx) = mpsc::channel::<()>();
+    let competitor = {
+        let admin = admin.clone();
+        let orphan = orphan.clone();
+        thread::spawn(move || {
+            block_on(async move {
+                let (client, connection) = tokio_postgres::connect(&admin, NoTls)
+                    .await
+                    .expect("competitor connects");
+                tokio::spawn(connection);
+                client
+                    .batch_execute(&format!("BEGIN; DROP ROLE \"{orphan}\";"))
+                    .await
+                    .expect("competitor drops the orphan inside an open transaction");
+                held_tx.send(()).expect("signal the held drop");
+                let _ = commit_rx.recv();
+                client
+                    .batch_execute("COMMIT")
+                    .await
+                    .expect("competitor commits its drop");
+            });
+        })
+    };
+    held_rx.recv().expect("the competitor holds its drop");
+    // A plain drop, so the role is orphaned without the drop helper reaping it.
+    execute(&admin, &format!("DROP DATABASE \"{owner}\" WITH (FORCE)"));
+
+    // Other tests reap the same hub, so the gate names this reap's own session: only it can
+    // prove this reap listed the orphan and is waiting on the competitor's drop.
+    let reaper_name = format!("gtest_reap_{}", new_run_suffix());
+    let reaper = {
+        let separator = if admin.contains('?') { '&' } else { '?' };
+        let reaper_url = format!("{admin}{separator}application_name={reaper_name}");
+        thread::spawn(move || reap_orphaned_principal_roles(&reaper_url))
+    };
+    let waiting = format!(
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+         AND application_name = '{reaper_name}' \
+         AND query = 'DROP ROLE IF EXISTS \"{orphan}\"')"
+    );
+    wait_until(|| scalar_bool(&admin, &waiting), Duration::from_secs(30));
+    commit_tx.send(()).expect("release the competitor");
+    competitor.join().expect("the competitor finishes");
+
+    let reaped = reaper.join().expect("the reap thread finishes");
+    assert!(
+        reaped.is_ok(),
+        "the reap failed on an orphan another session dropped first: {reaped:?}"
+    );
+    assert!(
+        !role_exists(&admin, &orphan),
+        "the orphan survived both drops"
+    );
 }

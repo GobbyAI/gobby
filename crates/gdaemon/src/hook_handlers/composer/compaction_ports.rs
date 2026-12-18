@@ -1,0 +1,141 @@
+use gobby_core::postgres_pool::Pool;
+use gobby_ingress::seams::HandlerError;
+use gobby_sessions::{
+    hook_rows::{HookContextUsage, HookRows},
+    model::SessionRow,
+};
+
+use super::provider_recovery::WakeBinding;
+use crate::hook_handlers::{
+    compaction::{CompactionEffect, CompactionSession, CompactionSessions, CompactionTarget},
+    session_start::{
+        admission::native::start_row,
+        response::context_variables::{
+            clear_queued_context, prepare_context_loss, reset_agent_context,
+        },
+    },
+};
+
+pub trait CompactTaskContext: Sync {
+    fn current_context<'a>(&'a self, row: &'a SessionRow) -> CompactionEffect<'a, Option<String>>;
+}
+
+pub struct NativeCompactionSessions<'a> {
+    pub pool: &'a Pool,
+    pub rows: &'a HookRows<'a>,
+    pub binding: WakeBinding<'a>,
+    pub tasks: &'a dyn CompactTaskContext,
+}
+
+impl NativeCompactionSessions<'_> {
+    async fn get(&self, target: CompactionTarget) -> Result<Option<SessionRow>, HandlerError> {
+        let binding = self.binding;
+        if target.id != binding.session
+            || target.scope.machine_id != binding.scope.machine_id
+            || target.scope.project_id != binding.scope.project_id
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .rows
+            .get(target.id)
+            .await
+            .map_err(|_| unavailable())?
+            .filter(|row| {
+                row.machine_id == binding.scope.machine_id
+                    && row.project_id == binding.scope.project_id
+                    && row.source == binding.source
+                    && row.external_id == binding.external_id
+            }))
+    }
+}
+
+impl CompactionSessions for NativeCompactionSessions<'_> {
+    fn load(&self, target: CompactionTarget) -> CompactionEffect<'_, Option<CompactionSession>> {
+        Box::pin(async move {
+            Ok(self.get(target).await?.map(|row| CompactionSession {
+                id: row.id,
+                machine_id: Some(row.machine_id),
+                project_id: Some(row.project_id),
+                source: row.source,
+                external_id: row.external_id,
+                model: row.model,
+                context_window: row.context_window,
+                terminal_context: row.terminal_context,
+            }))
+        })
+    }
+
+    fn set_awaiting_handoff(&self, target: CompactionTarget) -> CompactionEffect<'_, bool> {
+        Box::pin(async move {
+            if self.get(target).await?.is_none() {
+                return Ok(false);
+            }
+            self.rows
+                .update_session_status(target.id, "awaiting_handoff", false)
+                .await
+                .map_err(|_| unavailable())
+        })
+    }
+
+    fn reset_context_usage<'a>(
+        &'a self,
+        target: CompactionTarget,
+        usage: HookContextUsage<'a>,
+    ) -> CompactionEffect<'a, bool> {
+        Box::pin(async move {
+            if self.get(target).await?.is_none() {
+                return Ok(false);
+            }
+            self.rows
+                .update_context_usage(target.id, usage)
+                .await
+                .map_err(|_| unavailable())
+        })
+    }
+
+    fn prepare_context_loss(&self, target: CompactionTarget) -> CompactionEffect<'_> {
+        Box::pin(async move {
+            if let Some(row) = self.get(target).await?.and_then(start_row) {
+                prepare_context_loss(self.pool, &row).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn reset_agent_context(&self, target: CompactionTarget) -> CompactionEffect<'_> {
+        Box::pin(async move {
+            if let Some(row) = self.get(target).await?.and_then(start_row) {
+                reset_agent_context(self.pool, &row).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn clear_queued_context(&self, target: CompactionTarget) -> CompactionEffect<'_> {
+        Box::pin(async move {
+            if let Some(row) = self.get(target).await?.and_then(start_row) {
+                clear_queued_context(self.pool, &row).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn restore_task_context(&self, target: CompactionTarget) -> CompactionEffect<'_> {
+        Box::pin(async move {
+            if let Some(row) = self.get(target).await?
+                && let Some(text) = self.tasks.current_context(&row).await?
+                && let Some(row) = start_row(row)
+            {
+                crate::hook_handlers::session_start::response::context_variables::persist_task_context(self.pool, &row, &text).await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn unavailable() -> HandlerError {
+    HandlerError::SeamUnavailable {
+        message: "Scoped compaction session state is unavailable".into(),
+    }
+}

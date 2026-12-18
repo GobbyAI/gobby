@@ -6,13 +6,13 @@ use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
-use gobby_core::admission::{self, Admission, Caller, Refusal};
+use gobby_core::admission::Refusal;
 use gobby_core::domain_error::DomainErrorClass;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Reply, decode, detail, domain, json_response};
+use super::{Reply, decode, detail, domain, json_response, refuse_unless_operator};
 use crate::install::{InstallFailure, InstallFixture, InstallSource};
 
 const IMPORT: &str = "/api/skills/import";
@@ -31,19 +31,8 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(install: Arc<InstallFixtu
 
 async fn serve(State(install): State<Arc<InstallFixture>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    match admission::of(&parts) {
-        Admission::Admitted(
-            Caller::ApiKey { .. } | Caller::Browser { .. } | Caller::BreakGlass,
-        ) => {}
-        Admission::Admitted(Caller::BrowserConfined(_)) => {
-            return Refusal::new(StatusCode::FORBIDDEN, Some("browser_route_forbidden"))
-                .into_response();
-        }
-        Admission::Admitted(_) => return Refusal::new(StatusCode::FORBIDDEN, None).into_response(),
-        Admission::Rejected(refusal) => return refusal.clone().into_response(),
-        Admission::Unauthenticated => {
-            return Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")).into_response();
-        }
+    if let Some(refusal) = refuse_unless_operator(&parts) {
+        return refusal;
     }
     let result = match parts.uri.path() {
         IMPORT => import(&install, body).await,

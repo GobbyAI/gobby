@@ -13,6 +13,8 @@
 
 #[path = "mcp/claim.rs"]
 mod claim;
+#[path = "mcp/claim_answers.rs"]
+mod claim_answers;
 #[path = "mcp/closure.rs"]
 mod closure;
 #[path = "mcp/create.rs"]
@@ -51,7 +53,7 @@ use gobby_tasks::mcp::{
     CompactRow, Fragment, Slot, attestation_fragment, backup_candidate_fragment, compact_page,
     compose, delete_candidate_fragment, read_fragments, write_fragments,
 };
-use gobby_tasks::write::claim_transfer::{CheckoutProbe, CheckoutState};
+use gobby_tasks::write::claim_transfer::{CheckoutProbe, CheckoutState, HolderEvidence};
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
@@ -2905,11 +2907,7 @@ impl ScriptedProbe {
 }
 
 impl CheckoutProbe for ScriptedProbe {
-    fn holder_checkout<'a>(
-        &'a self,
-        _holder: &'a str,
-        _task_id: &'a str,
-    ) -> BoxFut<'a, CheckoutState> {
+    fn holder_checkout<'a>(&'a self, _evidence: &'a HolderEvidence) -> BoxFut<'a, CheckoutState> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { self.state.clone() })
     }
@@ -3446,11 +3444,7 @@ impl MutatingProbe {
 }
 
 impl CheckoutProbe for MutatingProbe {
-    fn holder_checkout<'a>(
-        &'a self,
-        _holder: &'a str,
-        _task_id: &'a str,
-    ) -> BoxFut<'a, CheckoutState> {
+    fn holder_checkout<'a>(&'a self, _evidence: &'a HolderEvidence) -> BoxFut<'a, CheckoutState> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             let client = self.pool.get().await.expect("probe checkout");
@@ -3557,6 +3551,27 @@ fn claim_transfer_stays_bound_to_the_admitted_project() -> Result<()> {
     let not_found =
         json!({"error": "Task not found", "error_code": "task_not_found", "success": false});
     assert_eq!(outcomes, refused_unmoved([not_found.clone(), not_found]));
+    Ok(())
+}
+
+/// The holder's checkout evidence is read again under the lock: when the holder's workspace
+/// moves while the probe inspects it, the transfer answers `holder_checkout_changed` and moves
+/// nothing.
+#[test]
+fn claim_transfer_refuses_when_the_holders_checkout_changes() -> Result<()> {
+    let outcomes = locked_recheck_outcomes(|case| {
+        format!(
+            "UPDATE sessions SET workspace_path = '/synthetic/holder-moved-' || gen_random_uuid()
+             WHERE project_id = '{project}'",
+            project = case.project,
+        )
+    })?;
+    let changed = json!({
+        "error": "The holder's checkout changed while it was checked. No claim changes were saved.",
+        "error_code": "holder_checkout_changed",
+        "success": false,
+    });
+    assert_eq!(outcomes, refused_unmoved([changed.clone(), changed]));
     Ok(())
 }
 

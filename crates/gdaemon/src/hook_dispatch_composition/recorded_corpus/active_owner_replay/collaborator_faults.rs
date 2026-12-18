@@ -23,7 +23,7 @@ fn recorded_raised_failure(case: &Value, collaborator: &str, method: &str) -> Re
 }
 
 #[test]
-fn recorded_machine_identity_failure_refuses_before_admission() -> Result<()> {
+pub(super) fn recorded_machine_identity_failure_refuses_before_admission() -> Result<()> {
     let corpus = failures()?;
     let case = recorded_case(&corpus, "failing-get-machine-id")?;
     recorded_raised_failure(case, "get_machine_id", "__call__")?;

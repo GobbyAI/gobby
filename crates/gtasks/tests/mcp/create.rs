@@ -127,6 +127,7 @@ fn create_registry(url: &str, show_result: bool) -> Result<ToolRegistry> {
         MACHINE.parse()?,
         show_result,
         None,
+        None,
     )])?)
 }
 
@@ -137,6 +138,7 @@ fn claiming_registry(url: &str, activity: Option<Arc<Activity>>) -> Result<ToolR
         MACHINE.parse()?,
         false,
         activity.map(|activity| activity as _),
+        None,
     )])?)
 }
 

@@ -4,7 +4,9 @@
 //! by server id, and owns connect retry, the circuit, idle close and the `call_id` registry.
 //! Nothing activates it yet. `docs/contracts/mcp-multiplexer.md` states its contract.
 
+mod http;
 pub mod launch_env;
+mod sse;
 mod stdio;
 pub mod wire;
 
@@ -140,30 +142,59 @@ enum Circuit {
     HalfOpen,
 }
 
-/// A live MCP session with one server process.
+/// A connected server: its MCP session and, for stdio, the process tree that serves it.
+struct Launched {
+    service: RunningService<RoleClient, ()>,
+    child: Option<gobby_core::child::OwnedChild>,
+}
+
+/// Why a connect failed. It carries no detail, because the cause can name a spec value.
+enum ConnectError {
+    Failed,
+    /// The server refused the credentials, with its challenge when present.
+    Unauthorized(Option<String>),
+}
+
+async fn launch(spec: &ServerSpec, config: &PoolConfig) -> Result<Launched, ConnectError> {
+    match spec.transport {
+        Transport::Stdio => stdio::launch(spec, config)
+            .await
+            .map_err(|()| ConnectError::Failed),
+        Transport::Http | Transport::Sse => http::launch(spec).await,
+    }
+}
+
+/// How long an HTTP session gets to end. rmcp allows its DELETE five seconds.
+const SESSION_CLOSE: Duration = Duration::from_secs(6);
+
+/// A live MCP session with one server.
 struct Connection {
     fingerprint: [u8; 32],
     peer: Peer<RoleClient>,
     service: Mutex<Option<RunningService<RoleClient, ()>>>,
     child: tokio::sync::Mutex<Option<gobby_core::child::OwnedChild>>,
+    /// Set when a message could not be delivered: the connection takes no further request.
+    failed: AtomicBool,
 }
 
 impl Connection {
     fn is_closed(&self) -> bool {
-        self.peer.is_transport_closed()
+        self.failed.load(Ordering::Acquire) || self.peer.is_transport_closed()
     }
 
-    /// Ends the session, then stops the server's process tree.
+    /// Ends the session, then stops the server's process tree if it has one.
     async fn close(&self) {
         let service = self
             .service
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        drop(service);
         let child = self.child.lock().await.take();
         if let Some(mut child) = child {
+            drop(service);
             let _ = child.stop(stdio::stop_ladder()).await;
+        } else if let Some(mut service) = service {
+            let _ = service.close_with_timeout(SESSION_CLOSE).await;
         }
     }
 }
@@ -445,12 +476,6 @@ impl Pool {
     ) -> Result<McpReply, Box<McpError>> {
         let upstream = upstream(request)?;
         let spec = &request.server;
-        if spec.transport != Transport::Stdio {
-            return Err(error(
-                McpErrorCode::InvalidRequest,
-                "this transport is not available yet",
-            ));
-        }
         if request.timeout_ms == 0 {
             return Err(timed_out());
         }
@@ -475,7 +500,13 @@ impl Pool {
                 .peer
                 .send_cancellable_request(upstream.clone(), options);
             match unless_ended(submission, signal, deadline).await? {
-                Ok(handle) => return Ok(reply(handle, &connection, deadline, signal).await),
+                Ok(handle) => {
+                    let reply = reply(handle, &connection, deadline, signal).await;
+                    if connection.failed.load(Ordering::Acquire) {
+                        self.retire(&spec.id, connection);
+                    }
+                    return Ok(reply);
+                }
                 // Nothing was written: a connection found closed reconnects once.
                 Err(_) if retired.is_none() => retired = Some(connection),
                 Err(_) => {
@@ -579,13 +610,18 @@ impl Pool {
                 return Err(expired());
             }
             let launched = tokio::select! {
-                launched = stdio::launch(spec, &self.config) => Some(launched),
+                launched = launch(spec, &self.config) => Some(launched),
                 () = signal.fired() => return Err(cancelled()),
                 () = sleep_until(connect_deadline) => None,
             };
             match launched {
                 Some(Ok(launched)) => return Ok(self.connected(spec, fingerprint, launched)),
-                Some(Err(())) => self.record_failure(&spec.id),
+                // The same credentials would be refused again, and new ones must not find the
+                // circuit open, so a refusal is neither retried nor counted.
+                Some(Err(ConnectError::Unauthorized(challenge))) => {
+                    return Err(unauthorized(challenge));
+                }
+                Some(Err(ConnectError::Failed)) => self.record_failure(&spec.id),
                 None => {
                     self.record_failure(&spec.id);
                     return Err(expired());
@@ -617,18 +653,39 @@ impl Pool {
         }
     }
 
+    /// Closes a failed connection under the server's gate, from a task so its reply never waits.
+    fn retire(&self, server_id: &str, connection: Arc<Connection>) {
+        let state = Arc::clone(&self.state);
+        let server_id = server_id.to_owned();
+        tokio::spawn(async move {
+            let gate = lock(&state)
+                .servers
+                .get(&server_id)
+                .map(|server| Arc::clone(&server.gate));
+            let Some(gate) = gate else { return };
+            let _turn = gate.lock().await;
+            if let Some(server) = lock(&state).servers.get_mut(&server_id)
+                && pooled(server, &Arc::downgrade(&connection))
+            {
+                server.connection = None;
+            }
+            connection.close().await;
+        });
+    }
+
     /// Pools a fresh connection, closes the circuit and starts its idle watch.
     fn connected(
         &self,
         spec: &ServerSpec,
         fingerprint: [u8; 32],
-        launched: stdio::Launched,
+        launched: Launched,
     ) -> Arc<Connection> {
         let connection = Arc::new(Connection {
             fingerprint,
             peer: launched.service.peer().clone(),
             service: Mutex::new(Some(launched.service)),
-            child: tokio::sync::Mutex::new(Some(launched.child)),
+            child: tokio::sync::Mutex::new(launched.child),
+            failed: AtomicBool::new(false),
         });
         if let Some(server) = lock(&self.state).servers.get_mut(&spec.id) {
             server.connection = Some(Arc::clone(&connection));
@@ -701,11 +758,34 @@ fn answer(
             failure.data = upstream.data;
             McpReply::Err(failure)
         }
-        Ok(Err(_)) | Err(_) => McpReply::Err(*error(
-            McpErrorCode::TransportClosed,
-            "the server closed after the request was sent",
-        )),
+        Ok(Err(failure)) => {
+            let refusal = match &failure {
+                ServiceError::TransportSend(failure) => {
+                    connection.failed.store(true, Ordering::Release);
+                    http::refusal(failure)
+                }
+                _ => None,
+            };
+            McpReply::Err(*refusal.map_or_else(closed_after_sending, unauthorized))
+        }
+        Err(_) => McpReply::Err(*closed_after_sending()),
     }
+}
+
+fn closed_after_sending() -> Box<McpError> {
+    error(
+        McpErrorCode::TransportClosed,
+        "the server closed after the request was sent",
+    )
+}
+
+fn unauthorized(challenge: Option<String>) -> Box<McpError> {
+    let mut refusal = error(
+        McpErrorCode::Unauthorized,
+        "the server refused the credentials",
+    );
+    refusal.www_authenticate = challenge;
+    refusal
 }
 
 /// Closes `connection` once it has been idle for `idle`, unless it was replaced first.

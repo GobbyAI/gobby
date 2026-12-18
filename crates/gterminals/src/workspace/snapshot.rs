@@ -1,6 +1,7 @@
 use gobby_core::postgres_pool::Pool;
 use uuid::Uuid;
 
+use super::STATEMENT_LIMIT;
 use super::model::{Error, Pane, Tab, Workspace, python_repr};
 
 #[derive(Debug)]
@@ -17,7 +18,7 @@ pub(super) async fn read(
     local_machine: Uuid,
     workspace_id: Uuid,
 ) -> Result<Snapshot, Error> {
-    pool.transaction(None, async |tx| {
+    pool.transaction_with_local(Some(STATEMENT_LIMIT), None, async |tx| {
         let row = tx
             .query_opt(
                 "SELECT to_jsonb(w)::text,

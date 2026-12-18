@@ -297,7 +297,7 @@ async fn show(
     let reply = client
         .request(
             Method::GET,
-            &["api", "rules", &words.name],
+            &["api", "rules", &words.name, "detail"],
             &query,
             None,
             None,

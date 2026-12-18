@@ -85,6 +85,10 @@ async fn snapshot(
         Selection::Queue(queue, limit) => {
             let queue_filters = QueueFilters {
                 project: filters.project,
+                priority: filters.priority,
+                task_type: filters
+                    .task_types
+                    .and_then(|task_types| task_types.first().copied()),
                 ..QueueFilters::default()
             };
             queue_on_snapshot(&transaction, queue, &queue_filters, limit, 0).await?

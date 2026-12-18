@@ -54,3 +54,47 @@ GOBBY_TEST_PROTECT=1 uv run --no-sync pytest \
 ```
 
 Use `GOBBY_PIPELINE_WAIT_CORPUS` to select the scratch recording or replay path.
+
+## MCP steps
+
+`mcp.json` records full Python execution and resume with a synthetic tool proxy.
+It captures dict and SDK replies, the resulting execution and step state, and
+the repeated calls when a failed run resumes from a completed step.
+
+Replay with the protected test hub configured:
+
+```sh
+GOBBY_TEST_PROTECT=1 uv run --no-sync pytest \
+  tests/contracts/test_pipeline_execution_mcp.py -q
+```
+
+Use `GOBBY_PIPELINE_MCP_CORPUS` to select the scratch recording or replay path.
+
+## Completion delivery
+
+`completions.json` records how a finished execution reaches its durable
+subscribers. Each case starts through the `run_pipeline` tool from a seeded
+child session, so the parent and child lineage are registered in the completion
+registry and stored as durable subscriber rows. The registry's wake callback
+records each call's arguments and its return value around the real wake
+dispatcher, which stores the inter-session message. For each subscriber the
+corpus records the stored execution row, its steps, the subscriber's
+inter-session messages with content, type, priority and metadata, the wake
+calls, the durable subscriber rows left afterwards, and the registry state.
+
+The cases cover a completed run, a run failed by a step exception, a run failed
+by the failed-step check after its steps finish, a failed run resumed to
+completion through the `resume_pipeline` tool, a completed run with a
+continuation prompt, and a subscriber whose session does not exist next to one
+that does. Generated execution and message IDs become ordered placeholders, and
+timestamps become markers that preserve null values.
+
+Replay with the protected test hub configured:
+
+```sh
+GOBBY_TEST_PROTECT=1 uv run --no-sync pytest \
+  tests/contracts/test_pipeline_execution_completions.py -q
+```
+
+Use `GOBBY_PIPELINE_COMPLETIONS_CORPUS` to select the scratch recording or
+replay path.

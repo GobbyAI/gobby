@@ -401,3 +401,60 @@ async fn handler_faults_propagate_and_use_only_admitted_coordinates() {
         ]
     );
 }
+
+struct Described;
+
+impl SkillMetadataSource for Described {
+    fn installed(
+        &self,
+        _project: Option<Uuid>,
+        _require_complete: bool,
+    ) -> BoxFut<'_, Result<Vec<InstalledSkill>, SkillInterceptionError>> {
+        let described = |name: &str, description: String| InstalledSkill {
+            name: name.into(),
+            description,
+            internal: false,
+            metadata: None,
+        };
+        Box::pin(async move {
+            Ok(vec![
+                described(
+                    "synthetic-hyphen",
+                    format!("{}alpha-beta-gamma-delta-epsilon", "word ".repeat(22)),
+                ),
+                described(
+                    "synthetic-prefix",
+                    "Run $gobby plan, not $gobbyx or a/gobby.".into(),
+                ),
+            ])
+        })
+    }
+
+    fn exclusions(
+        &self,
+        _session: Uuid,
+        _project: Option<Uuid>,
+    ) -> BoxFut<'_, Result<Vec<String>, HandlerError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// The Skill-tool menu shares Python's description shortening with the prompt menu.
+#[tokio::test]
+async fn menu_descriptions_shorten_like_python() {
+    let input = Map::from_iter([("skill".into(), json!("gobby"))]);
+    let context = blocked(
+        resolve_skill(&input, None, None, Some(CATALOG), Some(&Described)).await,
+        ROUTER,
+    );
+    let lines: Vec<_> = context.lines().collect();
+    for expected in [
+        format!(
+            "- `/gobby synthetic-hyphen` — {}alpha-…",
+            "word ".repeat(22)
+        ),
+        "- `/gobby synthetic-prefix` — Run /gobby plan, not $gobbyx or a/gobby.".into(),
+    ] {
+        assert!(lines.contains(&expected.as_str()), "{expected}\n{context}");
+    }
+}

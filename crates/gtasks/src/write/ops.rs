@@ -2,6 +2,8 @@
 //! (`cli/tasks/main.py:193-233`, `utils/validation.py:18-79`,
 //! `cli/tasks/_crud_listing.py:251-331`, `cli/tasks/_crud_detail.py:61-102`).
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use serde_json::{Map, Value, json};
@@ -10,7 +12,9 @@ use uuid::Uuid;
 use super::WriteError;
 use crate::graph::dependency_cycles;
 use crate::model::{isoformat, optional, task_projections};
-use crate::query::{QueueFilters, TaskQueue, count_by_state, projected_state, queue_order};
+use crate::query::{
+    QueueFilters, TaskQueue, count_by_state, hierarchy_page, projected_state, queue_order,
+};
 
 /// The task states in sorted order (`TASK_STATES`, `state_semantics.py:15`).
 const STATES: [&str; 7] = [
@@ -96,11 +100,32 @@ pub async fn task_stats(pool: &Pool, project_id: Uuid) -> Result<Value, WriteErr
         "SELECT t.*, ({}) AS projected_state FROM tasks t WHERE t.project_id = $1",
         projected_state()
     );
+    let postgres: &tokio_postgres::Client = &client;
+    // Python counts over its task list, so `by_type` meets each type in
+    // hierarchy order (`_crud_listing.py:251-331`).
+    let order = hierarchy_page(
+        postgres,
+        "",
+        "SELECT t.id, t.parent_task_id, t.priority, t.created_at FROM tasks t \
+         WHERE t.project_id = $1",
+        &[&project_id],
+        usize::MAX,
+        0,
+    )
+    .await
+    .map_err(database)?;
+    let position: HashMap<Uuid, usize> = order.into_iter().zip(0..).collect();
+    let mut rows = Vec::new();
+    for row in client.query(&sql, &[&project_id]).await.map_err(database)? {
+        let id: Uuid = row.try_get("id").map_err(database)?;
+        rows.push((position.get(&id).copied().unwrap_or(usize::MAX), row));
+    }
+    rows.sort_by_key(|(rank, _)| *rank);
     let mut by_priority = [0_i64; 5];
     let mut other_priority = 0;
     let mut by_type = Map::new();
     let (mut claimed, mut unclaimed, mut closed, mut escalated) = (0, 0, 0, 0);
-    for row in client.query(&sql, &[&project_id]).await.map_err(database)? {
+    for (_, row) in rows {
         let (full, _) = task_projections(&row).map_err(database)?;
         let state = &full["state"];
         if state["is_closed"] == true {
@@ -129,7 +154,6 @@ pub async fn task_stats(pool: &Pool, project_id: Uuid) -> Result<Value, WriteErr
         project: Some(&project),
         ..QueueFilters::default()
     };
-    let postgres: &tokio_postgres::Client = &client;
     let ready = queue_order(postgres, TaskQueue::Ready, &filters)
         .await
         .map_err(database)?

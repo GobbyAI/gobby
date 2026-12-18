@@ -15,6 +15,31 @@ const RESOLVE_PATH: &[&str] = &["api", "operator", "tasks", "resolve"];
 #[path = "tasks_listing.rs"]
 mod listing;
 
+#[path = "tasks_blocked.rs"]
+mod blocked;
+
+#[path = "tasks_stats.rs"]
+mod stats;
+
+#[path = "tasks_search.rs"]
+mod search;
+
+#[cfg(test)]
+#[path = "../../tests/tasks_ready_verb.rs"]
+mod ready_tests;
+
+#[cfg(test)]
+#[path = "../../tests/tasks_blocked_verb.rs"]
+mod blocked_tests;
+
+#[cfg(test)]
+#[path = "../../tests/tasks_stats_verb.rs"]
+mod stats_tests;
+
+#[cfg(test)]
+#[path = "../../tests/tasks_search_verb.rs"]
+mod search_tests;
+
 /// Run the dormant tasks group using arguments after `tasks`.
 pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
     run_in_terminal(arguments, cwd, client, None).await
@@ -44,11 +69,24 @@ async fn run_in_terminal(
     client: &OperatorClient,
     terminal: Option<listing::Terminal>,
 ) -> OperatorOutput {
-    if let Some((_, rest)) = arguments
-        .split_first()
-        .filter(|(verb, _)| verb.as_str() == "list")
-    {
-        return listing::run(rest, cwd, client, terminal).await;
+    if let Some((verb, rest)) = arguments.split_first() {
+        let listing = match verb.as_str() {
+            "list" => Some(listing::Verb::List),
+            "ready" => Some(listing::Verb::Ready),
+            _ => None,
+        };
+        if let Some(verb) = listing {
+            return listing::run(verb, rest, cwd, client, terminal).await;
+        }
+        if verb == "blocked" {
+            return blocked::run(rest, cwd, client).await;
+        }
+        if verb == "stats" {
+            return stats::run(rest, cwd, client).await;
+        }
+        if verb == "search" {
+            return search::run(rest, cwd, client).await;
+        }
     }
     let reference = match arguments {
         [verb, reference] if verb == "show" && !reference.starts_with('-') => reference,

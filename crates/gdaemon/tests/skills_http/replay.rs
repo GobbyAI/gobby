@@ -113,7 +113,15 @@ const CASES: &[&str] = &[
     "http_file_write_none",
     "http_scan_none",
     "http_create_cookie_revoked",
+    "http_restore_defaults_ok",
+    "http_restore_defaults_browser",
+    "http_restore_defaults_none",
 ];
+
+const DEFAULTS: &[(&str, &[u8])] = &[(
+    "skills/synthetic-default/SKILL.md",
+    b"---\nname: synthetic-default\ndescription: Synthetic default\n---\n\nBody.\n",
+)];
 
 struct LiveBrowser(AgentClaims);
 
@@ -232,6 +240,8 @@ fn normalize_response(observed: &mut Value, expected: &Value) {
                 observed
                     .as_f64()
                     .is_some_and(|value| value.is_finite() && value >= 0.0)
+                    || observed.as_array().is_some_and(Vec::is_empty),
+                "expected a count or an empty list, got {observed}"
             );
             *observed = expected.clone();
         }
@@ -251,7 +261,7 @@ fn normalize_response(observed: &mut Value, expected: &Value) {
     }
 }
 
-fn snapshot(db: &mut postgres::Client) -> Result<String> {
+pub(super) fn snapshot(db: &mut postgres::Client) -> Result<String> {
     let row = db.query_one(
         "SELECT jsonb_build_array(
         (SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM skills s),
@@ -326,9 +336,13 @@ async fn receive(
     }
     let revoked = case["name"] == "catalog_skills_http_create_cookie_revoked";
     let browser = case["credential"] == "browser:caller" || revoked;
-    let family = Box::leak(Box::new(SkillsFamily::with_http_services(
-        registry, scanner, None,
-    )));
+    let family = Box::leak(Box::new(
+        SkillsFamily::with_http_services(registry.clone(), scanner, None).with_bundled_assets(
+            registry,
+            DEFAULTS.to_vec(),
+            || None,
+        ),
+    ));
     let auth = Arc::new(AuthState::new(
         "fixture-machine-credential".into(),
         Some(Arc::new(FixtureKey)),
@@ -423,6 +437,7 @@ fn expected_event(
         Some("POST") if path == "/api/skills" => Some(RegistryEvent::Created {
             skill_id: Uuid::parse_str(result["id"].as_str().context("created skill ID")?)?,
         }),
+        Some("POST") if path == "/api/skills/restore-defaults" => Some(RegistryEvent::BulkChanged),
         Some("DELETE") => Some(RegistryEvent::Deleted { skill_id: id()? }),
         Some("PUT" | "POST") if path != "/api/skills/scan" => {
             Some(RegistryEvent::Updated { skill_id: id()? })
@@ -605,6 +620,18 @@ fn verify_write(
         RegistryEvent::Created { skill_id }
         | RegistryEvent::Updated { skill_id }
         | RegistryEvent::Deleted { skill_id } => skill_id,
+        RegistryEvent::BulkChanged => {
+            let row = db.query_one(
+                "SELECT array_agg(name) FROM skills WHERE deleted_at IS NULL",
+                &[],
+            )?;
+            assert_eq!(
+                row.try_get::<_, Vec<String>>(0)?,
+                ["synthetic-default"],
+                "{name}"
+            );
+            return Ok(());
+        }
     };
     if let Some(path) = body["path"].as_str() {
         let row = db.query_one(

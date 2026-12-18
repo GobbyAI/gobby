@@ -1,0 +1,2539 @@
+{
+ "token": "123:fake-token",
+ "commands": [
+  {
+   "command": "new",
+   "description": "Start a new conversation"
+  },
+  {
+   "command": "reset",
+   "description": "Reset the current conversation"
+  },
+  {
+   "command": "stop",
+   "description": "Stop the active response"
+  },
+  {
+   "command": "status",
+   "description": "Show responder provider and model"
+  },
+  {
+   "command": "agent",
+   "description": "Choose the active agent"
+  },
+  {
+   "command": "help",
+   "description": "Show available commands"
+  }
+ ],
+ "cases": [
+  {
+   "name": "connect",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token"
+    }
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "connect with a secret token and a webhook",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "$secret:tg",
+     "webhook_base_url": "https://hooks.test/"
+    },
+    "webhook_secret": "hooksecret"
+   },
+   "secrets": {
+    "tg": "123:fake-token"
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "setWebhook",
+      {
+       "url": "https://hooks.test/api/comms/webhooks/tg",
+       "allowed_updates": [
+        "message",
+        "message_reaction",
+        "message_reaction_count",
+        "callback_query"
+       ],
+       "secret_token": "hooksecret"
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "webhook without a secret",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token",
+     "webhook_base_url": "https://hooks.test"
+    }
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "setWebhook",
+      {
+       "url": "https://hooks.test/api/comms/webhooks/tg",
+       "allowed_updates": [
+        "message",
+        "message_reaction",
+        "message_reaction_count",
+        "callback_query"
+       ]
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "no token",
+   "channel": {
+    "name": "tg",
+    "config_json": {}
+   },
+   "answers": [],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [],
+    "results": [
+     {
+      "error": "config"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "unresolved token",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "$secret:nope"
+    }
+   },
+   "answers": [],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [],
+    "results": [
+     {
+      "error": "config"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "poll_offset -1",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token",
+     "poll_offset": -1
+    }
+   },
+   "answers": [],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [],
+    "results": [
+     {
+      "error": "config"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "poll_offset True",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token",
+     "poll_offset": true
+    }
+   },
+   "answers": [],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [],
+    "results": [
+     {
+      "error": "config"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "poll_offset '3'",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token",
+     "poll_offset": "3"
+    }
+   },
+   "answers": [],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [],
+    "results": [
+     {
+      "error": "config"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "poll_offset 1.5",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token",
+     "poll_offset": 1.5
+    }
+   },
+   "answers": [],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [],
+    "results": [
+     {
+      "error": "config"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "bad link preview",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token",
+     "link_preview_options": {
+      "bogus": 1
+     }
+    }
+   },
+   "answers": [],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [],
+    "results": [
+     {
+      "error": "config"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "proxy not text",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token",
+     "proxy_url": 5
+    }
+   },
+   "answers": [],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [],
+    "results": [
+     {
+      "error": "config"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "getMe 401",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token"
+    }
+   },
+   "answers": [
+    [
+     401,
+     {
+      "ok": false,
+      "description": "no"
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "error": "platform"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "getMe 429",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token"
+    }
+   },
+   "answers": [
+    [
+     429,
+     {
+      "ok": false,
+      "description": "no"
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "error": "transient"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "getMe 503",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token"
+    }
+   },
+   "answers": [
+    [
+     503,
+     {
+      "ok": false,
+      "description": "no"
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "error": "transient"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "commands fail",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token"
+    }
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     500,
+     {
+      "ok": false
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "commands refused",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token"
+    }
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": false,
+      "description": "nope"
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "deleteWebhook fails",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token"
+    }
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     502,
+     {
+      "ok": false
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "error": "transient"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "poll and acknowledge",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token",
+     "poll_offset": 4
+    }
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": [
+       {
+        "update_id": 5,
+        "message": {
+         "message_id": 50,
+         "chat": {
+          "id": 1,
+          "type": "private"
+         },
+         "from": {
+          "id": 2,
+          "username": "user"
+         },
+         "text": "hi"
+        }
+       },
+       {
+        "update_id": 6,
+        "message": {
+         "message_id": 60,
+         "chat": {
+          "id": -5,
+          "type": "group"
+         },
+         "from": {
+          "id": 2,
+          "username": "user"
+         },
+         "text": "@gobbybot hello"
+        }
+       },
+       {
+        "update_id": 7,
+        "edited_message": {
+         "text": "x"
+        }
+       }
+      ]
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": []
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "poll"
+    },
+    {
+     "op": "ack",
+     "from_poll": [
+      0
+     ]
+    },
+    {
+     "op": "ack",
+     "from_poll": [
+      1
+     ]
+    },
+    {
+     "op": "poll"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "getUpdates",
+      {
+       "offset": 4,
+       "timeout": 30,
+       "allowed_updates": [
+        "message",
+        "message_reaction",
+        "message_reaction_count",
+        "callback_query"
+       ]
+      }
+     ],
+     [
+      "getUpdates",
+      {
+       "offset": 8,
+       "timeout": 30,
+       "allowed_updates": [
+        "message",
+        "message_reaction",
+        "message_reaction_count",
+        "callback_query"
+       ]
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": [
+       {
+        "content": "hi",
+        "platform_message_id": "50",
+        "telegram_update_id": 5,
+        "mentioned": false
+       },
+       {
+        "content": "@gobbybot hello",
+        "platform_message_id": "60",
+        "telegram_update_id": 6,
+        "mentioned": true
+       }
+      ]
+     },
+     {
+      "ok": null
+     },
+     {
+      "ok": null
+     },
+     {
+      "ok": []
+     }
+    ],
+    "writes": [
+     {
+      "poll_offset": 6
+     },
+     {
+      "poll_offset": 8
+     }
+    ]
+   }
+  },
+  {
+   "name": "poll refused and failing",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token"
+    }
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": false
+     }
+    ],
+    [
+     500,
+     {
+      "ok": false
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "poll"
+    },
+    {
+     "op": "poll"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "getUpdates",
+      {
+       "offset": 0,
+       "timeout": 30,
+       "allowed_updates": [
+        "message",
+        "message_reaction",
+        "message_reaction_count",
+        "callback_query"
+       ]
+      }
+     ],
+     [
+      "getUpdates",
+      {
+       "offset": 0,
+       "timeout": 30,
+       "allowed_updates": [
+        "message",
+        "message_reaction",
+        "message_reaction_count",
+        "callback_query"
+       ]
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": []
+     },
+     {
+      "error": "transient"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "callback answers",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token"
+    }
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     400,
+     {
+      "ok": false
+     }
+    ],
+    [
+     403,
+     {
+      "ok": false
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "ack",
+     "messages": [
+      {
+       "telegram_callback_query_id": "q0",
+       "callback_status": "ok"
+      },
+      {
+       "telegram_callback_query_id": "q1",
+       "callback_status": "reissued"
+      },
+      {
+       "telegram_callback_query_id": "q2",
+       "callback_status": "retrying"
+      },
+      {
+       "telegram_callback_query_id": "q3",
+       "callback_status": "answered"
+      },
+      {
+       "telegram_callback_query_id": "q4",
+       "callback_status": "superseded"
+      },
+      {
+       "telegram_callback_query_id": "q5",
+       "callback_status": "retry"
+      },
+      {
+       "telegram_callback_query_id": "q6",
+       "callback_status": "expired"
+      },
+      {
+       "telegram_callback_query_id": "q7",
+       "callback_status": null
+      },
+      {
+       "telegram_callback_query_id": "",
+       "callback_status": "ok"
+      }
+     ]
+    },
+    {
+     "op": "ack",
+     "messages": [
+      {
+       "telegram_callback_query_id": "q9"
+      }
+     ]
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "answerCallbackQuery",
+      {
+       "callback_query_id": "q0",
+       "text": "Selection received."
+      }
+     ],
+     [
+      "answerCallbackQuery",
+      {
+       "callback_query_id": "q1",
+       "text": "These buttons were out of date. Current buttons are attached; tap again.",
+       "show_alert": true
+      }
+     ],
+     [
+      "answerCallbackQuery",
+      {
+       "callback_query_id": "q2",
+       "text": "Retrying your answer.",
+       "show_alert": true
+      }
+     ],
+     [
+      "answerCallbackQuery",
+      {
+       "callback_query_id": "q3",
+       "text": "This decision was already answered.",
+       "show_alert": true
+      }
+     ],
+     [
+      "answerCallbackQuery",
+      {
+       "callback_query_id": "q4",
+       "text": "This decision was withdrawn.",
+       "show_alert": true
+      }
+     ],
+     [
+      "answerCallbackQuery",
+      {
+       "callback_query_id": "q5",
+       "text": "These buttons could not be refreshed. Tap again in a moment.",
+       "show_alert": true
+      }
+     ],
+     [
+      "answerCallbackQuery",
+      {
+       "callback_query_id": "q6",
+       "text": "This action has expired.",
+       "show_alert": true
+      }
+     ],
+     [
+      "answerCallbackQuery",
+      {
+       "callback_query_id": "q7",
+       "text": "This action is no longer available.",
+       "show_alert": true
+      }
+     ],
+     [
+      "answerCallbackQuery",
+      {
+       "callback_query_id": "q9",
+       "text": "This action is no longer available.",
+       "show_alert": true
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "send",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token"
+    }
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 77
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "**hi** <there>",
+      "id": "m1"
+     }
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": "123",
+       "text": "<b>hi</b> &lt;there&gt;",
+       "parse_mode": "HTML"
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "77"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "send to a topic with previews",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token",
+     "link_preview_options": {
+      "is_disabled": true
+     }
+    }
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 78
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 79
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi",
+      "thread": "42",
+      "metadata": {
+       "link_preview_options": {
+        "url": "https://x.test"
+       }
+      }
+     }
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi",
+      "thread": " +7 ",
+      "metadata": {
+       "link_preview_options": null
+      }
+     }
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": "123",
+       "text": "hi",
+       "parse_mode": "HTML",
+       "link_preview_options": {
+        "is_disabled": true,
+        "url": "https://x.test"
+       },
+       "message_thread_id": 42
+      }
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": "123",
+       "text": "hi",
+       "parse_mode": "HTML",
+       "message_thread_id": 7
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "78"
+     },
+     {
+      "ok": "79"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "send labeled chunks",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token"
+    }
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 80
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 81
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word ",
+      "metadata": {
+       "telegram_sender_label": "Gobby <bot>"
+      }
+     }
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": "123",
+       "text": "<b>Gobby &lt;bot&gt;:</b>\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word",
+       "parse_mode": "HTML"
+      }
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": "123",
+       "text": "<b>Gobby &lt;bot&gt;:</b>\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word ",
+       "parse_mode": "HTML"
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "80"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "send refusals",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token"
+    }
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": false,
+      "description": "chat not found"
+     }
+    ],
+    [
+     403,
+     {
+      "ok": false,
+      "description": "blocked"
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "
+     }
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi",
+      "thread": "abc"
+     }
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi",
+      "thread": "0"
+     }
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "",
+      "content": "hi"
+     }
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi"
+     }
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi"
+     }
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": "123",
+       "text": "hi",
+       "parse_mode": "HTML"
+      }
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": "123",
+       "text": "hi",
+       "parse_mode": "HTML"
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     },
+     {
+      "error": "platform"
+     },
+     {
+      "error": "platform"
+     },
+     {
+      "error": "platform"
+     },
+     {
+      "error": "platform"
+     },
+     {
+      "error": "platform"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "send a keyboard",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token"
+    }
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 82
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi",
+      "session_id": "s1",
+      "id": "m2",
+      "metadata": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "Yes",
+          "value": "y"
+         }
+        ]
+       ]
+      }
+     }
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": "123",
+       "text": "hi",
+       "parse_mode": "HTML",
+       "reply_markup": {
+        "inline_keyboard": [
+         [
+          {
+           "text": "Yes",
+           "callback_data": "<callback>"
+          }
+         ]
+        ]
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "82"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "push",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token"
+    },
+    "webhook_secret": "hooksecret"
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "push",
+     "body": {
+      "update_id": 9,
+      "message": {
+       "message_id": 90,
+       "chat": {
+        "id": 1,
+        "type": "private"
+       },
+       "from": {
+        "id": 2,
+        "username": "user"
+       },
+       "text": "pushed"
+      }
+     },
+     "headers": [
+      [
+       "X-Telegram-Bot-Api-Secret-Token",
+       "hooksecret"
+      ]
+     ]
+    },
+    {
+     "op": "push",
+     "body": {
+      "update_id": 9,
+      "message": {
+       "message_id": 90,
+       "chat": {
+        "id": 1,
+        "type": "private"
+       },
+       "from": {
+        "id": 2,
+        "username": "user"
+       },
+       "text": "pushed"
+      }
+     },
+     "headers": [
+      [
+       "X-Telegram-Bot-Api-Secret-Token",
+       "wrong"
+      ]
+     ]
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": [
+       {
+        "content": "pushed",
+        "platform_message_id": "90",
+        "telegram_update_id": 9,
+        "mentioned": false
+       }
+      ]
+     },
+     {
+      "error": "config"
+     }
+    ],
+    "writes": []
+   }
+  },
+  {
+   "name": "disconnect",
+   "channel": {
+    "name": "tg",
+    "config_json": {
+     "bot_token": "123:fake-token"
+    }
+   },
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "disconnect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi"
+     }
+    },
+    {
+     "op": "poll"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     },
+     {
+      "error": "platform"
+     }
+    ],
+    "writes": []
+   }
+  }
+ ]
+}

@@ -163,6 +163,9 @@ mod heartbeat;
 #[path = "hook_agent_instructions.rs"]
 mod hook_agent_instructions;
 
+#[path = "hook_agent_prompts.rs"]
+mod hook_agent_prompts;
+
 #[path = "hook_deferred_activation.rs"]
 mod hook_deferred_activation;
 
@@ -171,6 +174,9 @@ mod hook_execution;
 
 #[path = "hook_inbox_drain.rs"]
 mod hook_inbox_drain;
+
+#[path = "hook_skill_metadata.rs"]
+mod hook_skill_metadata;
 
 #[path = "hooks_activation_reconcile.rs"]
 mod hooks_activation_reconcile;
@@ -204,6 +210,9 @@ mod http_contracts;
 
 #[cfg(unix)]
 mod sandbox_reaper;
+
+#[cfg(unix)]
+mod secret_forward;
 
 #[cfg(unix)]
 mod session_terminal_expiry;
@@ -265,6 +274,10 @@ mod mcp_cancel;
 #[cfg(all(unix, feature = "mcp-fixture"))]
 #[path = "mcp_client.rs"]
 mod mcp_client;
+
+#[cfg(all(unix, feature = "mcp-fixture"))]
+#[path = "mcp_client_http.rs"]
+mod mcp_client_http;
 
 #[cfg(all(unix, feature = "mcp-fixture"))]
 #[path = "mcp_client_stdio.rs"]
@@ -394,6 +407,12 @@ mod node_internal_route;
 #[path = "node_prompt_delivery_failure.rs"]
 mod node_prompt_delivery_failure;
 
+#[path = "node_remote_reconcile.rs"]
+mod node_remote_reconcile;
+
+#[path = "node_remote_reconcile_effects.rs"]
+mod node_remote_reconcile_effects;
+
 #[path = "node_report_inbox.rs"]
 mod node_report_inbox;
 #[path = "node_reported_panes.rs"]
@@ -425,6 +444,12 @@ mod pane_detection_warnings;
 
 #[path = "pid_file_golden.rs"]
 mod pid_file_golden;
+
+#[path = "pipeline_completions.rs"]
+mod pipeline_completions;
+
+#[path = "pipeline_wait_host.rs"]
+mod pipeline_wait_host;
 
 #[path = "pool_budget.rs"]
 mod pool_budget;
@@ -516,6 +541,8 @@ mod startup_sequence;
 #[path = "tasks_read.rs"]
 mod tasks_read;
 
+#[cfg(unix)]
+mod task_checkout_probe;
 mod task_write_replay;
 #[path = "tasks_write.rs"]
 mod tasks_write;
@@ -558,6 +585,8 @@ mod webui_replay;
 mod waivers;
 
 mod workspace_family;
+
+mod workflow_reload_adapters;
 
 #[path = "ws_broker.rs"]
 mod ws_broker;

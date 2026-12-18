@@ -159,10 +159,29 @@ pub trait StartAdmissionPorts: Sync {
     ) -> BoxFut<'a, Result<(), HandlerError>>;
 }
 
+#[cfg(test)]
+pub async fn admit_session_start_with_compact_witness(
+    event: &mut HookEvent,
+    ports: &impl StartAdmissionPorts,
+) -> Result<(StartDisposition, bool), HandlerError> {
+    admit_session_start_verified(event, ports)
+        .await
+        .map(|(disposition, witness)| (disposition, witness.is_some()))
+}
+
 pub async fn admit_session_start(
     event: &mut HookEvent,
     ports: &impl StartAdmissionPorts,
 ) -> Result<StartDisposition, HandlerError> {
+    admit_session_start_verified(event, ports)
+        .await
+        .map(|(disposition, _)| disposition)
+}
+
+pub(super) async fn admit_session_start_verified(
+    event: &mut HookEvent,
+    ports: &impl StartAdmissionPorts,
+) -> Result<(StartDisposition, Option<super::materialize::CompactWitness>), HandlerError> {
     let scope = ports.scope();
     let machine = match scope {
         EpochScope::Local => ports.hub_machine(),
@@ -186,7 +205,7 @@ pub async fn admit_session_start(
             .is_some_and(python_truthy)
         || external.is_empty()
     {
-        return Ok(StartDisposition::Skip);
+        return Ok((StartDisposition::Skip, None));
     }
     let external = external.to_owned();
     let resolved = ports.resolved_project();
@@ -218,7 +237,7 @@ pub async fn admit_session_start(
         .data
         .insert("terminal_context".into(), Value::Object(context));
     if acp_child {
-        return Ok(StartDisposition::Skip);
+        return Ok((StartDisposition::Skip, None));
     }
 
     if !clear {
@@ -231,7 +250,7 @@ pub async fn admit_session_start(
             .filter(|row| verified_owner == Some(row.id) && is_current_or_unbound(row, &external))
         {
             if let Some(disposition) = precreated_disposition(row, &reported) {
-                return Ok(disposition);
+                return Ok((disposition, None));
             }
         } else if let Some(id) = verified_owner
             && let Some(row) =
@@ -239,14 +258,15 @@ pub async fn admit_session_start(
             && is_current_or_unbound(&row, &external)
             && let Some(disposition) = precreated_disposition(row, &reported)
         {
-            match &disposition {
-                StartDisposition::PreCreated(row) => {
-                    if ports.bind_launch(event, row).await.is_ok() {
-                        return Ok(disposition);
+            match disposition {
+                StartDisposition::PreCreated(mut row) => {
+                    if ports.bind_launch(event, &row).await.is_ok() {
+                        row.external_id.clone_from(&external);
+                        return Ok((StartDisposition::PreCreated(row), None));
                     }
                     tracing::debug!("SessionStart launch binding failed");
                 }
-                _ => return Ok(disposition),
+                other => return Ok((other, None)),
             }
         }
     }
@@ -255,7 +275,7 @@ pub async fn admit_session_start(
         Some(project) => project,
         None => match ports.resolve_project(event).await? {
             Some(project) => project,
-            None => return Ok(StartDisposition::Skip),
+            None => return Ok((StartDisposition::Skip, None)),
         },
     };
     let project_text = project.to_string();
@@ -279,7 +299,7 @@ pub async fn admit_session_start(
         .await
         && verified_owner == Some(row.id)
     {
-        return Ok(StartDisposition::PreCreated(row));
+        return Ok((StartDisposition::PreCreated(row), None));
     }
     let (mut row, lookup_failed) = if clear {
         (None, false)
@@ -313,17 +333,27 @@ pub async fn admit_session_start(
         }
     };
     let mut mode = reported.clone();
+    let mut compact = None;
     if !clear
         && !lookup_failed
         && !mode.is_startup()
         && (mode != StartMode::Resume || row.is_some())
     {
         match ports.match_compact(event, row.as_ref()).await {
-            Ok(CompactMatch::Refuse(reason)) => return Ok(StartDisposition::Refuse(reason)),
+            Ok(CompactMatch::Refuse(reason)) => {
+                return Ok((StartDisposition::Refuse(reason), None));
+            }
             Ok(CompactMatch::Canonical(candidate))
                 if owns_row(&candidate, machine, event.source, Some(project))
                     && candidate.kind == StartRowKind::Terminal =>
             {
+                compact = Some(super::materialize::CompactWitness {
+                    session_id: candidate.id,
+                    previous_external_id: candidate.external_id.clone(),
+                    rotated_external_id: (event.source == SessionSource::Droid
+                        && external != candidate.external_id)
+                        .then(|| external.clone()),
+                });
                 row = Some(candidate);
                 mode = StartMode::Compact;
                 event
@@ -353,8 +383,9 @@ pub async fn admit_session_start(
     if let Some(owner) = &clear_owner
         && ports.stop_spawned_clear(owner).await?
     {
-        return Ok(StartDisposition::Refuse(
-            "Clear ends this spawned agent run.".into(),
+        return Ok((
+            StartDisposition::Refuse("Clear ends this spawned agent run.".into()),
+            None,
         ));
     }
     if fresh {
@@ -367,14 +398,17 @@ pub async fn admit_session_start(
             {
                 tracing::warn!("Could not record the SessionStart startup mark");
             }
-            return Ok(StartDisposition::Defer);
+            return Ok((StartDisposition::Defer, None));
         }
     }
-    Ok(StartDisposition::Materialize {
-        mode,
-        row,
-        clear_owner,
-    })
+    Ok((
+        StartDisposition::Materialize {
+            mode,
+            row,
+            clear_owner,
+        },
+        compact,
+    ))
 }
 
 fn precreated_disposition(row: StartRow, reported: &StartMode) -> Option<StartDisposition> {

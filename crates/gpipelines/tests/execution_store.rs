@@ -29,6 +29,7 @@ const SESSION_B: Uuid = Uuid::from_u128(0x7720_0000_0000_4000_8000_0000_0000_002
 
 const RESTART_OUTPUT: &str = "Daemon restarted before or during pipeline execution";
 const STALL_TRANSITION: &str = "Stalled executions can only remain running or transition to failed";
+const STALL_MARKER: &str = "A stalled execution can only fail with a nonempty failure_error";
 
 struct Fixture {
     pool: Arc<Pool>,
@@ -546,6 +547,7 @@ fn update_stalled_pending_to_failed_completes_and_clears_dispatch_mutex() {
             ExecutionStatus::Pending,
             observed,
             Some("{\"error\": \"stalled\"}"),
+            Some("stalled"),
         ))
         .unwrap();
     assert!(
@@ -554,6 +556,7 @@ fn update_stalled_pending_to_failed_completes_and_clears_dispatch_mutex() {
     );
     let row = result.unwrap();
     assert_eq!(row.status, ExecutionStatus::Failed);
+    assert_eq!(row.failure_error.as_deref(), Some("stalled"));
     assert!(row.completed_at.is_some());
     assert!(row.updated_at > observed);
     assert_eq!(row.outputs_json, Some(json!({"error": "stalled"})));
@@ -579,6 +582,7 @@ fn update_stalled_status_is_a_compare_and_swap_on_observed_state() {
             ExecutionStatus::Running,
             stale,
             None,
+            Some("stalled"),
         ))
         .unwrap();
     assert_eq!(raced, None);
@@ -589,6 +593,7 @@ fn update_stalled_status_is_a_compare_and_swap_on_observed_state() {
             ExecutionStatus::Pending,
             observed,
             None,
+            Some("stalled"),
         ))
         .unwrap();
     assert_eq!(wrong_status, None);
@@ -601,6 +606,7 @@ fn update_stalled_status_is_a_compare_and_swap_on_observed_state() {
             ExecutionStatus::Running,
             ExecutionStatus::Running,
             observed,
+            None,
             None,
         ))
         .unwrap();
@@ -633,11 +639,31 @@ fn update_stalled_status_rejects_invalid_transitions_before_writing() {
             observed_status,
             observed,
             None,
+            None,
         ));
         assert_eq!(
             error_of(result),
             validation(STALL_TRANSITION),
             "{status:?} from {observed_status:?}"
+        );
+    }
+    for (observed_status, marker) in [
+        (ExecutionStatus::Running, None),
+        (ExecutionStatus::Running, Some("")),
+        (ExecutionStatus::Pending, None),
+    ] {
+        let result = fixture.run(store.update_stalled_execution_status(
+            id,
+            ExecutionStatus::Failed,
+            observed_status,
+            observed,
+            Some("{\"error\": \"stalled\"}"),
+            marker,
+        ));
+        assert_eq!(
+            error_of(result),
+            validation(STALL_MARKER),
+            "failed from {observed_status:?} with {marker:?}"
         );
     }
     assert_eq!(fixture.status(id), "running");

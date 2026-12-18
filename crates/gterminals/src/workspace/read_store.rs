@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::model::{Error, Node, Pane, Workspace, python_repr};
 use super::read_ws::WorkspaceReadSelection;
 use super::ws::WorkspaceOpError;
-use super::{read_selection, repository, snapshot};
+use super::{STATEMENT_LIMIT, read_selection, repository, snapshot};
 
 /// Local workspace row access shared by the WebSocket and MCP readers.
 pub struct WorkspaceReadStore {
@@ -86,7 +86,7 @@ impl WorkspaceReadStore {
     /// projects it.
     pub async fn pane(&self, pane: Uuid) -> Result<Option<(String, Value)>, WorkspaceOpError> {
         self.pool
-            .transaction(None, async |tx| {
+            .transaction_with_local(Some(STATEMENT_LIMIT), None, async |tx| {
                 let row = tx
                     .query_opt(
                         "SELECT w.id, to_jsonb(p)::text
@@ -121,7 +121,7 @@ impl WorkspaceReadStore {
 
     async fn list_rows(&self, machine: Uuid) -> Result<Value, WorkspaceOpError> {
         self.pool
-            .transaction(None, async |tx| {
+            .transaction_with_local(Some(STATEMENT_LIMIT), None, async |tx| {
                 let rows = tx
                     .query(
                         "SELECT to_jsonb(w)::text FROM workspaces w WHERE machine_id = $1 ORDER BY ref",
@@ -174,7 +174,7 @@ impl WorkspaceReadStore {
         let reference = node.parse::<i32>().ok();
         let name = (id.is_none() && reference.is_none()).then_some(node);
         self.pool
-            .transaction(None, async |tx| {
+            .transaction_with_local(Some(STATEMENT_LIMIT), None, async |tx| {
                 let nodes = tx
                     .query(
                         "SELECT m.id, m.ref, m.hostname FROM machines m

@@ -1,0 +1,1035 @@
+{
+ "token": "123:fake-token",
+ "cases": [
+  {
+   "name": "success",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [],
+   "backoffs": [],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "ok false is still an answer",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 200,
+     "body": "{\"ok\": false, \"description\": \"no\"}"
+    }
+   ],
+   "sleeps": [],
+   "backoffs": [],
+   "body": {
+    "ok": false,
+    "description": "no"
+   }
+  },
+  {
+   "name": "a list is not an object",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 200,
+     "body": "[]"
+    }
+   ],
+   "sleeps": [],
+   "backoffs": [],
+   "kind": "not_an_object",
+   "text": "Telegram sendMessage returned a non-object response"
+  },
+  {
+   "name": "not JSON",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 200,
+     "body": "<html>"
+    }
+   ],
+   "sleeps": [],
+   "backoffs": [],
+   "kind": "not_json"
+  },
+  {
+   "name": "an empty answer",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 204,
+     "body": ""
+    }
+   ],
+   "sleeps": [],
+   "backoffs": [],
+   "kind": "not_json"
+  },
+  {
+   "name": "a rejection is not retried",
+   "redeliver": true,
+   "replies": [
+    {
+     "status": 400,
+     "body": "{\"ok\": false, \"description\": \"Bad Request: message is not modified\"}"
+    }
+   ],
+   "sleeps": [],
+   "backoffs": [],
+   "kind": "status",
+   "status": 400,
+   "description": "Bad Request: message is not modified",
+   "retry_after": null
+  },
+  {
+   "name": "a rejection that repeats the token",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 401,
+     "body": "{\"description\": \"bad 123:fake-token\"}"
+    }
+   ],
+   "sleeps": [],
+   "backoffs": [],
+   "kind": "status",
+   "status": 401,
+   "description": "bad ***",
+   "retry_after": null
+  },
+  {
+   "name": "a rejection without JSON",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 404,
+     "body": "nothing here"
+    }
+   ],
+   "sleeps": [],
+   "backoffs": [],
+   "kind": "status",
+   "status": 404,
+   "description": "",
+   "retry_after": null
+  },
+  {
+   "name": "a rejection whose body is a list",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 403,
+     "body": "[1]"
+    }
+   ],
+   "sleeps": [],
+   "backoffs": [],
+   "kind": "status",
+   "status": 403,
+   "description": "",
+   "retry_after": null
+  },
+  {
+   "name": "a rejection without a description",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 403,
+     "body": "{\"ok\": false}"
+    }
+   ],
+   "sleeps": [],
+   "backoffs": [],
+   "kind": "status",
+   "status": 403,
+   "description": "",
+   "retry_after": null
+  },
+  {
+   "name": "a redirect is an error",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 302,
+     "body": ""
+    }
+   ],
+   "sleeps": [],
+   "backoffs": [],
+   "kind": "status",
+   "status": 302,
+   "description": "",
+   "retry_after": null
+  },
+  {
+   "name": "server errors back off",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 500,
+     "body": "{\"ok\": false}"
+    },
+    {
+     "status": 502,
+     "body": "{\"ok\": false}"
+    },
+    {
+     "status": 503,
+     "body": "{\"ok\": false}"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    1.0,
+    2.0,
+    4.0
+   ],
+   "backoffs": [],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "server errors run out",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 500,
+     "body": "{\"ok\": false}"
+    },
+    {
+     "status": 502,
+     "body": "{\"ok\": false}"
+    },
+    {
+     "status": 503,
+     "body": "{\"ok\": false}"
+    },
+    {
+     "status": 504,
+     "body": "{\"ok\": false}"
+    }
+   ],
+   "sleeps": [
+    1.0,
+    2.0,
+    4.0
+   ],
+   "backoffs": [],
+   "kind": "status",
+   "status": 504,
+   "description": "",
+   "retry_after": null
+  },
+  {
+   "name": "a server error ignores the wait it names",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 503,
+     "body": "{\"ok\": false}",
+     "retry_after": "9"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    1.0
+   ],
+   "backoffs": [],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "a limit without a wait",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false}"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    1.0
+   ],
+   "backoffs": [
+    1.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "limits without a wait run out",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false}"
+    },
+    {
+     "status": 429,
+     "body": "{\"ok\": false}"
+    },
+    {
+     "status": 429,
+     "body": "{\"ok\": false}"
+    },
+    {
+     "status": 429,
+     "body": "{\"ok\": false}"
+    }
+   ],
+   "sleeps": [
+    1.0,
+    2.0,
+    4.0
+   ],
+   "backoffs": [
+    1.0,
+    2.0,
+    4.0,
+    8.0
+   ],
+   "kind": "status",
+   "status": 429,
+   "description": "",
+   "retry_after": null
+  },
+  {
+   "name": "a limit in JSON",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false, \"parameters\": {\"retry_after\": 7}}"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    7.0
+   ],
+   "backoffs": [
+    7.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "a limit of zero",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false, \"parameters\": {\"retry_after\": 0}}"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    0.0
+   ],
+   "backoffs": [
+    0.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "JSON wins over the header",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false, \"parameters\": {\"retry_after\": 7}}",
+     "retry_after": "3"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    7.0
+   ],
+   "backoffs": [
+    7.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "the longest wait it sits out",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false, \"parameters\": {\"retry_after\": 120}}"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    120.0
+   ],
+   "backoffs": [
+    120.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "a longer wait is handed back",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false, \"parameters\": {\"retry_after\": 121}}"
+    }
+   ],
+   "sleeps": [],
+   "backoffs": [
+    121.0
+   ],
+   "kind": "status",
+   "status": 429,
+   "description": "",
+   "retry_after": 121.0
+  },
+  {
+   "name": "a longer wait on the last attempt",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 500,
+     "body": "{\"ok\": false}"
+    },
+    {
+     "status": 500,
+     "body": "{\"ok\": false}"
+    },
+    {
+     "status": 500,
+     "body": "{\"ok\": false}"
+    },
+    {
+     "status": 429,
+     "body": "{\"ok\": false, \"parameters\": {\"retry_after\": 500}}"
+    }
+   ],
+   "sleeps": [
+    1.0,
+    2.0,
+    4.0
+   ],
+   "backoffs": [
+    500.0
+   ],
+   "kind": "status",
+   "status": 429,
+   "description": "",
+   "retry_after": 500.0
+  },
+  {
+   "name": "true is not a wait",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false, \"parameters\": {\"retry_after\": true}}",
+     "retry_after": "3"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    3.0
+   ],
+   "backoffs": [
+    3.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "a negative wait",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false, \"parameters\": {\"retry_after\": -1}}",
+     "retry_after": "3"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    3.0
+   ],
+   "backoffs": [
+    3.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "a fraction in JSON",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false, \"parameters\": {\"retry_after\": 1.5}}",
+     "retry_after": "3"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    3.0
+   ],
+   "backoffs": [
+    3.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "text in JSON",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false, \"parameters\": {\"retry_after\": \"7\"}}",
+     "retry_after": "3"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    3.0
+   ],
+   "backoffs": [
+    3.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "the parameters are not an object",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"parameters\": [7]}",
+     "retry_after": "3"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    3.0
+   ],
+   "backoffs": [
+    3.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "a limit without JSON",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "slow down",
+     "retry_after": "3"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    3.0
+   ],
+   "backoffs": [
+    3.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "a header fraction",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false}",
+     "retry_after": "1.5"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    1.5
+   ],
+   "backoffs": [
+    1.5
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "a header over the limit is cut",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false}",
+     "retry_after": "500"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    120.0
+   ],
+   "backoffs": [
+    120.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "a header that is not finite",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false}",
+     "retry_after": "nan"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    120.0
+   ],
+   "backoffs": [
+    120.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "a negative header",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false}",
+     "retry_after": "-5"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    0.0
+   ],
+   "backoffs": [
+    0.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "a header date far ahead",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false}",
+     "retry_after": "Wed, 21 Oct 2099 07:28:00 GMT"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    120.0
+   ],
+   "backoffs": [
+    120.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "a header date gone by",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false}",
+     "retry_after": "Wed, 21 Oct 2015 07:28:00 GMT"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    0.0
+   ],
+   "backoffs": [
+    0.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "a header that says nothing",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false}",
+     "retry_after": "soon"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    1.0
+   ],
+   "backoffs": [
+    1.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "an empty header",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 429,
+     "body": "{\"ok\": false}",
+     "retry_after": ""
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    1.0
+   ],
+   "backoffs": [
+    1.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "mixed failures share one count",
+   "redeliver": false,
+   "replies": [
+    {
+     "status": 500,
+     "body": "{\"ok\": false}"
+    },
+    {
+     "status": 429,
+     "body": "{\"ok\": false, \"parameters\": {\"retry_after\": 2}}"
+    },
+    {
+     "error": "unsent"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    1.0,
+    2.0,
+    4.0
+   ],
+   "backoffs": [
+    2.0
+   ],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "unsent requests are retried",
+   "redeliver": false,
+   "replies": [
+    {
+     "error": "unsent"
+    },
+    {
+     "error": "unsent"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    1.0,
+    2.0
+   ],
+   "backoffs": [],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "unsent requests run out",
+   "redeliver": false,
+   "replies": [
+    {
+     "error": "unsent"
+    },
+    {
+     "error": "unsent"
+    },
+    {
+     "error": "unsent"
+    },
+    {
+     "error": "unsent"
+    }
+   ],
+   "sleeps": [
+    1.0,
+    2.0,
+    4.0
+   ],
+   "backoffs": [],
+   "kind": "unsent"
+  },
+  {
+   "name": "a lost answer is not retried",
+   "redeliver": false,
+   "replies": [
+    {
+     "error": "read_failed"
+    }
+   ],
+   "sleeps": [],
+   "backoffs": [],
+   "kind": "read_failed"
+  },
+  {
+   "name": "a lost answer is retried when asked",
+   "redeliver": true,
+   "replies": [
+    {
+     "error": "read_failed"
+    },
+    {
+     "status": 200,
+     "body": "{\"ok\": true, \"result\": {\"message_id\": 5}}"
+    }
+   ],
+   "sleeps": [
+    1.0
+   ],
+   "backoffs": [],
+   "body": {
+    "ok": true,
+    "result": {
+     "message_id": 5
+    }
+   }
+  },
+  {
+   "name": "lost answers run out",
+   "redeliver": true,
+   "replies": [
+    {
+     "error": "read_failed"
+    },
+    {
+     "error": "read_failed"
+    },
+    {
+     "error": "read_failed"
+    },
+    {
+     "error": "read_failed"
+    }
+   ],
+   "sleeps": [
+    1.0,
+    2.0,
+    4.0
+   ],
+   "backoffs": [],
+   "kind": "read_failed"
+  },
+  {
+   "name": "a timeout is not retried",
+   "redeliver": true,
+   "replies": [
+    {
+     "error": "timed_out"
+    }
+   ],
+   "sleeps": [],
+   "backoffs": [],
+   "kind": "timed_out"
+  },
+  {
+   "name": "a broken answer is not retried",
+   "redeliver": true,
+   "replies": [
+    {
+     "error": "failed"
+    }
+   ],
+   "sleeps": [],
+   "backoffs": [],
+   "kind": "failed"
+  }
+ ]
+}
