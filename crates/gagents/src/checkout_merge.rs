@@ -413,9 +413,19 @@ impl Names {
         };
         let (repo, source_ref) = (self.repo.clone(), self.source_ref());
         run_blocking(move || {
+            // The task's recorded fork is stored text: --end-of-options keeps a value that
+            // starts with '-' a revision, which Git then refuses (#26888).
             match git(
                 &repo,
-                &["diff", "--quiet", &fork, &source_ref, "--", SCHEMA_IDENTITY_PATH],
+                &[
+                    "diff",
+                    "--quiet",
+                    "--end-of-options",
+                    &fork,
+                    &source_ref,
+                    "--",
+                    SCHEMA_IDENTITY_PATH,
+                ],
                 PROBE_TIMEOUT,
             ) {
                 Ok(output) if output.status == GitExit::Code(1) => true,
