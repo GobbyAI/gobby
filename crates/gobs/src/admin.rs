@@ -1,17 +1,19 @@
 //! The native observability reads: `/api/admin/config`, `/api/admin/stats`,
 //! `/api/admin/tokens/timeseries`, `/api/admin/usage`, `/api/metrics/current`,
-//! `/api/metrics/snapshots`, `/api/traces`, `/api/traces/{trace_id}` and
-//! `/api/observations/unmodeled`.
+//! `/api/metrics/snapshots`, `/api/traces`, `/api/traces/{trace_id}`,
+//! `/api/observations/unmodeled` and `/api/admin/status`.
 //!
 //! Project-confined callers see their own rows and rows without a project. Metric reads
 //! return process-wide data for every admitted caller. Unmodeled observations carry no
 //! project, so a confined caller is refused there (coordinator ruling 3a6863d1), where
-//! Python serves every row.
+//! Python serves every row. The status reports the whole daemon, so a confined caller is
+//! refused there too (ruling 3067013c), where Python serves it.
 
 mod metrics;
 mod observations;
 mod query;
 mod stats;
+mod status_route;
 mod tokens;
 mod traces;
 
@@ -39,6 +41,7 @@ const SNAPSHOTS: &str = "/api/metrics/snapshots";
 const TRACES: &str = "/api/traces";
 const TRACE: &str = "/api/traces/{}";
 const UNMODELED: &str = "/api/observations/unmodeled";
+const STATUS: &str = "/api/admin/status";
 
 const fn get(path: PathMatch) -> RouteClaim {
     RouteClaim {
@@ -62,6 +65,7 @@ pub(crate) const CLAIMS: &[RouteClaim] = &[
     get(PathMatch::Exact(TRACES)),
     get(PathMatch::Template(TRACE)),
     get(PathMatch::Exact(UNMODELED)),
+    get(PathMatch::Exact(STATUS)),
 ];
 
 /// The trace id of a `/api/traces/{trace_id}` path: one non-empty segment.
@@ -71,8 +75,8 @@ fn trace_id(path: &str) -> Option<&str> {
 }
 
 /// A confined browser's claimed reads are scoped by the project selectors the request
-/// carries, except the unmodeled observations, which no project scopes and which it is
-/// refused.
+/// carries, except the unmodeled observations and the daemon status, which no project
+/// scopes and which it is refused.
 pub(crate) struct AdminScope;
 
 impl BrowserScope for AdminScope {
@@ -83,7 +87,7 @@ impl BrowserScope for AdminScope {
         {
             return None;
         }
-        Some(if path == UNMODELED {
+        Some(if path == UNMODELED || path == STATUS {
             ObjectScope::Refuse
         } else {
             ObjectScope::ProjectSelector
@@ -138,6 +142,7 @@ pub(crate) async fn serve(state: Option<&AdminState>, request: Request<Body>) ->
         SNAPSHOTS => metrics::snapshots(state.pool.as_deref(), &pairs).await,
         TRACES => traces::list(state.pool.as_deref(), reach, &pairs).await,
         UNMODELED => observations::unmodeled(state.pool.as_deref(), reach, &pairs).await,
+        STATUS => status_route::serve(state, &parts, reach).await,
         path => match trace_id(path) {
             Some(id) => traces::detail(state.pool.as_deref(), reach, id).await,
             None => Refusal::not_found().into_response(),
