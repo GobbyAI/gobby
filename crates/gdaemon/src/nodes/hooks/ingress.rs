@@ -78,8 +78,9 @@ pub async fn execute(
             }
             Err(error) => return failure(StatusCode::REQUEST_TIMEOUT, error).map(Body::from),
         };
-    // An unreadable body (not JSON, or nested past serde_json's 128-level limit) is
-    // refused here, before any relay, cwd observation or ledger effect.
+    // An unreadable body (not JSON, or nested past serde_json's recursion limit, which
+    // parses 127 nested containers and refuses the 128th) is refused here, before any
+    // relay, cwd observation or ledger effect.
     let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
         return json_response(
             StatusCode::UNPROCESSABLE_ENTITY,

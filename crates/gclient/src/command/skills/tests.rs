@@ -4,6 +4,8 @@ use super::run;
 use crate::command::operator::{cli_golden::CliGolden, OperatorClient, OperatorOutput};
 use crate::mock_daemon::MockDaemon;
 
+mod mutate;
+
 const LIST: &str = "/api/skills";
 
 async fn replay(case: &str, response: Option<Value>) -> (CliGolden, OperatorOutput, MockDaemon) {

@@ -379,24 +379,24 @@ impl HookExecution {
             decision = merge_start(start, decision);
         }
         let tool_decision = is_tool_decision(&source, &adapter.envelope.hook_type);
-        let rendered = adapter.render_decision(decision).await?;
+        // hooks.py:261-263: `Envelope::delivery` names it `live-<id>`, else the stripped header.
+        let delivery_id = adapter.delivery().input_data["source_event_id"]
+            .as_str()
+            .map(str::to_owned);
+        let store = self.context.extension::<ReceiptStore>();
+        // A carried queue is read only when a receipt can carry its remainder.
+        let carrier = session_id.filter(|_| delivery_id.is_some() && store.is_some());
+        let rendered = adapter
+            .render_decision(decision, carrier.map(|id| (id, &*pool)))
+            .await?;
+        staged_effects = rendered.carried(staged_effects);
         let mut response = rendered.response;
-        if !rendered.context_shown {
-            // A receipt must not mark what the CLI never saw as delivered.
-            staged_effects = StagedEffects::default();
-        } else {
-            staged_effects.retain_rendered_step_notices(&rendered.step_notice_ids);
-        }
         // hooks.py:282-284: only a forced continuation spends its execution's budget.
         let execution_num = forces_continue(&response)
             .then(|| execution_num(&adapter.envelope.input_data))
             .flatten();
         // The store picks receipts by session id alone, so only a bound session asks it.
         let receipt_session = session_id.map(|id| id.to_string());
-        // hooks.py:261-263: `Envelope::delivery` names it `live-<id>`, else the stripped header.
-        let delivery_id = adapter.delivery().input_data["source_event_id"]
-            .as_str()
-            .map(str::to_owned);
         let request = receipt_session.as_deref().zip(delivery_id.as_deref()).map(
             |(session_id, envelope_id)| ReceiptRequest {
                 scope,
@@ -407,7 +407,6 @@ impl HookExecution {
                 skip_empty_receipt: tool_decision,
             },
         );
-        let store = self.context.extension::<ReceiptStore>();
         let port = store.as_ref().map_or(
             &UnboundReceiptPreparation as &dyn ReceiptPreparation,
             |store| store.0.as_ref(),
