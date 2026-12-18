@@ -1,0 +1,350 @@
+//! The code-index job runner: one run per slot, a cooperative deadline under the job's
+//! Python timeout name, the driver's stop, and a panic that fails only its own run.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use gobby_codeindex::jobs::{
+    Interrupted, JobCtx, JobError, JobOutcome, JobSlot, JobSpec, run_async, run_blocking,
+};
+use gobby_core::periodic::{NativeOutcome, NativeStop};
+use tokio::sync::watch;
+
+const SPEC: JobSpec = JobSpec {
+    name: "code-index-test-job",
+    timeout_key: "code_index.test_timeout_seconds",
+};
+const LONG: Duration = Duration::from_secs(60);
+const SHORT: Duration = Duration::from_millis(50);
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("build the test runtime")
+}
+
+fn quiet_stop() -> (watch::Sender<bool>, NativeStop) {
+    let (sender, receiver) = watch::channel(false);
+    (sender, NativeStop(receiver))
+}
+
+/// Wait up to five seconds for a run that outlived its join to give its slot back.
+fn await_free(slot: &JobSlot) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    while slot.is_busy() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    !slot.is_busy()
+}
+
+fn overrun() -> JobOutcome<()> {
+    JobOutcome::DeadlineExceeded(SHORT)
+}
+
+#[test]
+fn slot_admits_one_run_at_a_time() {
+    let slot = JobSlot::default();
+
+    let first = slot.try_begin();
+
+    assert!(first.is_some());
+    assert!(slot.is_busy());
+    assert!(
+        slot.clone().try_begin().is_none(),
+        "a clone shares the slot"
+    );
+    drop(first);
+    assert!(!slot.is_busy());
+    assert!(slot.try_begin().is_some());
+}
+
+#[test]
+fn checkpoint_reports_a_passed_deadline_and_prefers_a_stop() {
+    let open = JobCtx::new(LONG);
+    let expired = JobCtx::new(Duration::ZERO);
+
+    assert_eq!(expired.checkpoint(), Err(Interrupted::Deadline));
+    assert_eq!(open.checkpoint(), Ok(()));
+    assert!(open.remaining() > LONG - Duration::from_secs(5));
+    expired.cancel();
+    assert_eq!(expired.checkpoint(), Err(Interrupted::Stopped));
+}
+
+#[test]
+fn step_takes_the_sooner_deadline_and_shares_the_stop() {
+    let parent = JobCtx::new(LONG);
+
+    let expired_step = parent.step(Duration::ZERO);
+    let long_step = parent.step(Duration::from_secs(3_600));
+
+    assert_eq!(expired_step.checkpoint(), Err(Interrupted::Deadline));
+    assert_eq!(parent.checkpoint(), Ok(()));
+    assert!(long_step.remaining() <= parent.remaining());
+    assert!(long_step.remaining() > LONG - Duration::from_secs(5));
+    parent.cancel();
+    assert_eq!(long_step.checkpoint(), Err(Interrupted::Stopped));
+}
+
+#[test]
+fn native_outcome_reports_counts_and_names_an_overrun() {
+    let failed = |error: &str| NativeOutcome {
+        ok: false,
+        error: Some(error.to_string()),
+        next_delay: None,
+        count: None,
+    };
+
+    assert_eq!(
+        JobOutcome::Completed(()).native(&SPEC, Some(3)),
+        NativeOutcome {
+            ok: true,
+            error: None,
+            next_delay: None,
+            count: Some(3),
+        }
+    );
+    assert_eq!(
+        JobOutcome::<()>::AlreadyRunning.native(&SPEC, Some(3)),
+        NativeOutcome {
+            ok: true,
+            error: None,
+            next_delay: None,
+            count: None,
+        }
+    );
+    assert_eq!(
+        JobOutcome::<()>::DeadlineExceeded(Duration::from_millis(1_500)).native(&SPEC, None),
+        failed("code-index-test-job exceeded its code_index.test_timeout_seconds deadline of 1.5s")
+    );
+    assert_eq!(
+        JobOutcome::<()>::Stopped.native(&SPEC, None),
+        failed("code-index-test-job stopped")
+    );
+    assert_eq!(
+        JobOutcome::<()>::Panicked.native(&SPEC, None),
+        failed("code-index-test-job panicked")
+    );
+    assert_eq!(
+        JobOutcome::<()>::Failed("boom".to_string()).native(&SPEC, None),
+        failed("boom")
+    );
+}
+
+#[test]
+fn run_blocking_returns_the_value_from_a_thread_named_for_the_job() {
+    let slot = JobSlot::default();
+    let (_stop, stop) = quiet_stop();
+
+    let outcome = runtime().block_on(run_blocking(&SPEC, &slot, LONG, stop, |_ctx| {
+        Ok(std::thread::current().name().map(str::to_string))
+    }));
+
+    assert_eq!(
+        outcome,
+        JobOutcome::Completed(Some("code-index-test-job".to_string()))
+    );
+    assert!(await_free(&slot));
+}
+
+#[test]
+fn run_blocking_does_not_start_while_the_slot_is_held() {
+    let slot = JobSlot::default();
+    let held = slot.try_begin().expect("the first run takes the slot");
+    let started = Arc::new(AtomicBool::new(false));
+    let ran = Arc::clone(&started);
+    let (_stop, stop) = quiet_stop();
+
+    let outcome = runtime().block_on(run_blocking(&SPEC, &slot, LONG, stop, move |_ctx| {
+        ran.store(true, Ordering::SeqCst);
+        Ok(())
+    }));
+
+    assert_eq!(outcome, JobOutcome::AlreadyRunning);
+    assert!(!started.load(Ordering::SeqCst));
+    drop(held);
+}
+
+#[test]
+fn run_blocking_passes_a_work_failure_through() {
+    let slot = JobSlot::default();
+    let (_stop, stop) = quiet_stop();
+
+    let outcome: JobOutcome<()> =
+        runtime().block_on(run_blocking(&SPEC, &slot, LONG, stop, |_| {
+            Err(JobError::Failed("boom".to_string()))
+        }));
+
+    assert_eq!(outcome, JobOutcome::Failed("boom".to_string()));
+    assert!(await_free(&slot));
+}
+
+#[test]
+fn run_blocking_fails_only_the_panicking_run_and_frees_the_slot() {
+    let slot = JobSlot::default();
+    let (_stop, stop) = quiet_stop();
+    let rt = runtime();
+
+    let outcome: JobOutcome<()> = rt.block_on(run_blocking(&SPEC, &slot, LONG, stop, |_| {
+        panic!("the job's own bug")
+    }));
+
+    assert_eq!(outcome, JobOutcome::Panicked);
+    assert!(await_free(&slot));
+    let (_stop, stop) = quiet_stop();
+    let next = rt.block_on(run_blocking(&SPEC, &slot, LONG, stop, |_| Ok(7)));
+    assert_eq!(next, JobOutcome::Completed(7));
+}
+
+#[test]
+fn run_blocking_reports_a_checkpoint_deadline_as_an_overrun() {
+    let slot = JobSlot::default();
+    let (_stop, stop) = quiet_stop();
+
+    let outcome = runtime().block_on(run_blocking(&SPEC, &slot, SHORT, stop, |ctx| {
+        loop {
+            ctx.checkpoint()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }));
+
+    assert_eq!(outcome, overrun());
+    assert!(await_free(&slot));
+}
+
+#[test]
+fn run_blocking_returns_at_the_deadline_and_holds_the_slot_until_the_work_ends() {
+    let slot = JobSlot::default();
+    let (_stop, stop) = quiet_stop();
+    let (release, released) = mpsc::channel::<()>();
+    let began = Instant::now();
+
+    let outcome = runtime().block_on(run_blocking(&SPEC, &slot, SHORT, stop, move |_ctx| {
+        released
+            .recv()
+            .map_err(|error| JobError::Failed(error.to_string()))
+    }));
+
+    assert_eq!(outcome, overrun());
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert!(slot.is_busy(), "the overrunning work still holds the slot");
+    assert!(slot.try_begin().is_none());
+    release.send(()).expect("release the overrunning work");
+    assert!(await_free(&slot));
+}
+
+#[test]
+fn run_blocking_stops_when_the_driver_stops() {
+    let slot = JobSlot::default();
+    let (stopper, stop) = quiet_stop();
+    let saw = Arc::new(AtomicBool::new(false));
+    let saw_stop = Arc::clone(&saw);
+    let rt = runtime();
+
+    let outcome: JobOutcome<()> = rt.block_on(async move {
+        tokio::spawn(async move {
+            tokio::time::sleep(SHORT).await;
+            let _ = stopper.send(true);
+        });
+        run_blocking(&SPEC, &slot, LONG, stop, move |ctx| {
+            loop {
+                if let Err(interrupted) = ctx.checkpoint() {
+                    saw_stop.store(interrupted == Interrupted::Stopped, Ordering::SeqCst);
+                    return Err(interrupted.into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+        .await
+    });
+
+    assert_eq!(outcome, JobOutcome::Stopped);
+    let until = Instant::now() + Duration::from_secs(5);
+    while !saw.load(Ordering::SeqCst) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw.load(Ordering::SeqCst), "the work saw the stop");
+}
+
+#[test]
+fn run_async_returns_the_value() {
+    let slot = JobSlot::default();
+    let (_stop, stop) = quiet_stop();
+
+    let outcome = runtime().block_on(run_async(&SPEC, &slot, LONG, stop, |ctx| async move {
+        ctx.checkpoint()?;
+        Ok(5)
+    }));
+
+    assert_eq!(outcome, JobOutcome::Completed(5));
+    assert!(!slot.is_busy());
+}
+
+#[test]
+fn run_async_does_not_start_while_the_slot_is_held() {
+    let slot = JobSlot::default();
+    let held = slot.try_begin().expect("the first run takes the slot");
+    let (_stop, stop) = quiet_stop();
+
+    let outcome = runtime().block_on(run_async(&SPEC, &slot, LONG, stop, |_ctx| async { Ok(()) }));
+
+    assert_eq!(outcome, JobOutcome::AlreadyRunning);
+    drop(held);
+}
+
+#[test]
+fn run_async_drops_the_work_at_the_deadline_and_frees_the_slot() {
+    let slot = JobSlot::default();
+    let (_stop, stop) = quiet_stop();
+    let rt = runtime();
+
+    let outcome = rt.block_on(run_async(&SPEC, &slot, SHORT, stop, |_ctx| {
+        std::future::pending::<Result<(), JobError>>()
+    }));
+
+    assert_eq!(outcome, overrun());
+    rt.block_on(async {
+        let until = Instant::now() + Duration::from_secs(5);
+        while slot.is_busy() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(!slot.is_busy());
+}
+
+#[test]
+fn run_async_stops_when_the_driver_stops() {
+    let slot = JobSlot::default();
+    let (stopper, stop) = quiet_stop();
+
+    let outcome = runtime().block_on(async {
+        tokio::spawn(async move {
+            tokio::time::sleep(SHORT).await;
+            let _ = stopper.send(true);
+        });
+        run_async(&SPEC, &slot, LONG, stop, |_ctx| {
+            std::future::pending::<Result<(), JobError>>()
+        })
+        .await
+    });
+
+    assert_eq!(outcome, JobOutcome::Stopped);
+}
+
+#[test]
+fn run_async_fails_only_the_panicking_run() {
+    let slot = JobSlot::default();
+    let (_stop, stop) = quiet_stop();
+    let rt = runtime();
+
+    let outcome: JobOutcome<()> = rt.block_on(run_async(&SPEC, &slot, LONG, stop, |_| async {
+        panic!("the job's own bug")
+    }));
+
+    assert_eq!(outcome, JobOutcome::Panicked);
+    let (_stop, stop) = quiet_stop();
+    let next = rt.block_on(run_async(&SPEC, &slot, LONG, stop, |_| async { Ok(7) }));
+    assert_eq!(next, JobOutcome::Completed(7));
+}
