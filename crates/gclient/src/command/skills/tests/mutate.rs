@@ -637,6 +637,21 @@ async fn skills_meta_set_refuses_values_python_cannot_store() {
     assert_requests(&daemon, None);
 }
 
+#[tokio::test]
+async fn skills_meta_set_refuses_nesting_past_128_containers() {
+    // Python stores deeper nesting up to its recursion limit (a named difference).
+    let value = format!("{}{}", "[".repeat(129), "]".repeat(129));
+    let (output, daemon) = set(seeded_metadata(), "category", &value).await;
+    assert_eq!(
+        output,
+        failed(
+            "",
+            "Error updating skill metadata: value nests too deeply\n"
+        )
+    );
+    assert_requests(&daemon, None);
+}
+
 // meta unset.
 
 async fn unset(metadata: Value, key: &str) -> (OperatorOutput, MockDaemon) {

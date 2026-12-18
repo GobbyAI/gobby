@@ -8184,6 +8184,8 @@ The exception covers the deletions and the rewrites they required, with no other
 
 - **Unused Web Skills callback removed (#26796, landing 1157).** `669c8b22897b0e8b61255dccb131bb1c38f61322` fast-forwarded on `0.9.0` (`e9f3dd9c`). The uncalled `restoreDefaults` hook callback and export were removed. Rendered controls are unaffected. Whole-Web TypeScript and scoped ESLint and Prettier passed. No runtime test or activation applies.
 
+- Activation condition, gclient skills writes (#26865, coordinator ruling `ba1e0c20`). The dormant `gobby skills enable`, `disable` and `meta set` and `unset` send `PUT /api/skills/{id}` with only `{"enabled": ...}` or `{"metadata": ...}`. They go live only against a daemon that has landed order 4924 (#26877), and they are never pointed at the Python route. Until 4924, the native route clears the `version`, `license`, `compatibility`, `allowed_tools` and `metadata` columns that a body omits, as Python's route does (`http_update`, crates/gskills/src/registry/http.rs:280-286). That contradicts the keep-on-omit difference recorded above. 4924 makes omission keep the column, and only an explicit null clears it.
+
 <!-- gport:end found:SKILLS -->
 
 ### CRON
