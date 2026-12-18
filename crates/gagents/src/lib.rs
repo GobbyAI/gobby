@@ -60,6 +60,7 @@ pub mod spawn_capability_facts;
 pub mod spawn_capability_recollect;
 pub mod spawn_eligibility;
 pub mod spawn_evaluation;
+pub mod spawn_execute;
 pub mod spawn_fact_sources;
 pub mod spawn_initial_variables;
 pub mod spawn_launch_model;
