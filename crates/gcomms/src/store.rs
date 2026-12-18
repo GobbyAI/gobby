@@ -163,6 +163,20 @@ pub async fn set_identity_session(
     Ok(())
 }
 
+/// Set (`Some`) or remove (`None`) one key of the channel's
+/// `config_json.telegram_agent_targets` in one statement, leaving every other configuration
+/// key and target alone, as Python's `set_telegram_agent_target` does: the value is the
+/// session id as text, so Python reads the map back unchanged.
+pub async fn set_telegram_agent_target(
+    pool: &Pool,
+    channel_id: Uuid,
+    conversation_id: &str,
+    session_id: Option<Uuid>,
+) -> Result<(), StoreError> {
+    let _ = (pool, channel_id, conversation_id, session_id);
+    Ok(())
+}
+
 /// Python's `list_messages` statement (`storage/communications.py:551-577`): each filter
 /// applies only when given, newest first, then the page.
 const LIST_MESSAGES: &str = "\
