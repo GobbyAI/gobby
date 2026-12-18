@@ -21,6 +21,7 @@ use gobby_terminals::write::{
     BatchOp, BatchTarget, BoxFuture, Coordinator, Delivery, Kind, Origin, Outcome, Refusal,
     Runtime, Runtimes, Stage, Step, WriteFailure, WriteRequest,
 };
+use gobby_test_support::signed_bash::{LaunchDir, launch_dir};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -168,7 +169,7 @@ struct Logged {
 /// A gterm control socket served in-process beside a live process named
 /// gterm, so the opener's pid identity check passes or fails for real.
 struct FakeHost {
-    dir: TempDir,
+    dir: LaunchDir,
     process: Child,
     epoch: Arc<Mutex<&'static str>>,
     log: Arc<Mutex<Vec<Logged>>>,
@@ -186,7 +187,7 @@ impl FakeHost {
     }
 
     fn start(script: Script, bad_pid: bool) -> Self {
-        let dir = TempDir::new().unwrap();
+        let dir = launch_dir().unwrap();
         let binary = dir.path().join("gterm");
         // A shell builtin keeps the named host alive without multicall dispatch.
         gobby_test_support::signed_bash::link_signed_bash(&binary)

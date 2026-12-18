@@ -473,21 +473,25 @@ pub(crate) mod tests {
         Ok(binary)
     }
 
-    /// A live host process under `home`, and the family that drains it with `grace`.
+    /// A live host process under `home`, the pipe that keeps it alive, and the family that
+    /// drains it with `grace`. The caller holds the pipe, because `Child::wait` closes a
+    /// stdin it still owns, so the host ends only by a signal.
     pub(crate) fn running_host(
         home: &Path,
         binary: &Path,
         grace: Duration,
     ) -> Result<(
         tokio::process::Child,
+        tokio::process::ChildStdin,
         gobby_terminals::family::TerminalFamily,
     )> {
-        // A shell builtin blocks without spawning another process; the held stdin keeps it.
-        let host = tokio::process::Command::new(binary)
+        // A shell builtin blocks on the held stdin without spawning another process.
+        let mut host = tokio::process::Command::new(binary)
             .args(["-c", "read -r line"])
             .stdin(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
+        let stdin = host.stdin.take().context("host stdin")?;
         std::fs::write(
             home.join("gterm.pid"),
             host.id().context("host pid")?.to_string(),
@@ -505,7 +509,7 @@ pub(crate) mod tests {
             },
             Arc::new(EmptyAuthority),
         );
-        Ok((host, family))
+        Ok((host, stdin, family))
     }
 
     /// Services that own only `terminals` and `retention`.
@@ -573,9 +577,10 @@ pub(crate) mod tests {
         );
 
         // A terminal drain whose host outlives its grace, with that retention task after it.
-        let home = tempfile::tempdir()?;
+        let home = gobby_test_support::signed_bash::launch_dir()?;
         let binary = host_binary(home.path())?;
-        let (mut host, family) = running_host(home.path(), &binary, Duration::from_secs(30))?;
+        let (mut host, _stdin, family) =
+            running_host(home.path(), &binary, Duration::from_secs(30))?;
         let (task, _abort) = hanging_retention();
         let (result, took) = stop_by_t4(services(Some(family), Some(task)), true)
             .await
@@ -592,9 +597,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_host_and_retention_run_until_the_sockets_have_ended() -> Result<()> {
-        let home = tempfile::tempdir()?;
+        let home = gobby_test_support::signed_bash::launch_dir()?;
         let binary = host_binary(home.path())?;
-        let (mut host, family) = running_host(home.path(), &binary, Duration::from_millis(100))?;
+        let (mut host, _stdin, family) =
+            running_host(home.path(), &binary, Duration::from_millis(100))?;
         let (retention_stop, mut stopped) = watch::channel(false);
         let mut observed = stopped.clone();
         let retention = tokio::spawn(async move {
@@ -650,9 +656,10 @@ pub(crate) mod tests {
             stop::control::{MarkerSpec, StopIntent, StopRequest},
             worker_handshake::RunnerMode,
         };
-        let home = tempfile::tempdir()?;
+        let home = gobby_test_support::signed_bash::launch_dir()?;
         let binary = host_binary(home.path())?;
-        let (mut host, family) = running_host(home.path(), &binary, Duration::from_millis(100))?;
+        let (mut host, _stdin, family) =
+            running_host(home.path(), &binary, Duration::from_millis(100))?;
         let services = services(Some(family), None);
         let claim =
             claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("test claim")?;
@@ -786,13 +793,13 @@ worker.main()
         );
         environment.insert("GOBBY_TEST_PROTECT".into(), "1".into());
         for drain in [false, true] {
-            let home = tempfile::tempdir_in(fixture_home.path())?;
+            let home = gobby_test_support::signed_bash::launch_dir()?;
             std::fs::write(
                 home.path().join("fixture.json"),
                 r#"{"exit_on_spawn_marker":true}"#,
             )?;
             let binary = host_binary(home.path())?;
-            let (mut host, family) =
+            let (mut host, _stdin, family) =
                 running_host(home.path(), &binary, Duration::from_millis(100))?;
             let services = services(Some(family), None);
             let script = format!(

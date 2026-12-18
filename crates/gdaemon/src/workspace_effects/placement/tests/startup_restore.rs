@@ -166,7 +166,7 @@ struct RecoveryHost {
     fence: WriteFence,
     server: JoinHandle<()>,
     _process: Child,
-    _dir: tempfile::TempDir,
+    _dir: gobby_test_support::signed_bash::LaunchDir,
 }
 
 impl RecoveryHost {
@@ -186,7 +186,7 @@ impl RecoveryHost {
             ).await?;
             anyhow::Ok(())
         }).await?;
-        let dir = tempfile::tempdir()?;
+        let dir = gobby_test_support::signed_bash::launch_dir()?;
         let binary = dir.path().join("gterm");
         gobby_test_support::signed_bash::link_signed_bash(&binary)?;
         let process = Command::new(&binary)

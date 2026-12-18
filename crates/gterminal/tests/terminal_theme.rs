@@ -66,7 +66,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> RgbColor {
 }
 
 struct Host {
-    _dir: tempfile::TempDir,
+    _dir: gobby_test_support::signed_bash::LaunchDir,
     proc: HostProc,
     ctrl: UnixStream,
     frames_path: std::path::PathBuf,
