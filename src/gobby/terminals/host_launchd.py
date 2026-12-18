@@ -35,7 +35,8 @@ LAUNCHD_DIR_NAME = "launchd"
 # launchctl answers `list` and `bootstrap` locally; a call slower than this is
 # treated as a failed call, so the spawn falls back instead of hanging.
 LAUNCHCTL_TIMEOUT_SECONDS = 10.0
-# launchctl stderr is surfaced only as a truncated, escaped excerpt.
+# launchctl stderr is never surfaced; an error's detail (an exit status) stays
+# well within this many characters.
 STDERR_EXCERPT_CHARS = 200
 # `launchctl list <label>` exits with this status when the label is not loaded.
 LAUNCHCTL_NOT_FOUND_EXIT = 113
@@ -45,8 +46,11 @@ _LABEL_PATTERN = re.compile(re.escape(LABEL_PREFIX) + rf"\.[0-9a-f]{{{LABEL_DIGE
 _LISTING_LABEL = re.compile(r'^\s*"Label" = "([^"]*)";$', re.MULTILINE)
 _LISTING_PID = re.compile(r'^\s*"PID" = (.*)$', re.MULTILINE)
 _LISTING_STATUS = re.compile(r'^\s*"LastExitStatus" = (.*)$', re.MULTILINE)
-_PID_VALUE = re.compile(r"(\d+);")
-_STATUS_VALUE = re.compile(r"(-?\d+);")
+# ASCII digits only: `\d` would also take other scripts' digits.
+_PID_VALUE = re.compile(r"([0-9]+);")
+_STATUS_VALUE = re.compile(r"(-?[0-9]+);")
+_PID_RANGE = range(0, 2**32)
+_STATUS_RANGE = range(-(2**31), 2**31)
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +181,9 @@ def write_plist(directory: Path, label: str, data: bytes) -> Path:
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
+        except OSError as exc:
+            os.unlink(name, dir_fd=dir_fd)
+            raise LaunchdRefusedError("plist_unwritable") from exc
         except BaseException:
             os.unlink(name, dir_fd=dir_fd)
             raise
@@ -192,13 +199,10 @@ def sweep_plist(directory: Path, label: str) -> None:
         os.unlink(_plist_name(label), dir_fd=dir_fd)
     except FileNotFoundError:
         pass
+    except OSError as exc:
+        raise LaunchdRefusedError("plist_unwritable") from exc
     finally:
         os.close(dir_fd)
-
-
-def _excerpt(text: str) -> str:
-    printable = "".join(ch if ch.isprintable() else " " for ch in text)
-    return printable.strip()[:STDERR_EXCERPT_CHARS]
 
 
 def _run(runner: Runner, argv: list[str]) -> subprocess.CompletedProcess[str]:
@@ -226,19 +230,21 @@ def job_state(label: str, *, runner: Runner) -> JobState:
         raise LaunchdBootstrapError("unreadable_listing")
     return JobState(
         loaded=True,
-        pid=_listing_int(out, _LISTING_PID, _PID_VALUE),
-        last_exit_status=_listing_int(out, _LISTING_STATUS, _STATUS_VALUE),
+        pid=_listing_int(out, _LISTING_PID, _PID_VALUE, _PID_RANGE),
+        last_exit_status=_listing_int(out, _LISTING_STATUS, _STATUS_VALUE, _STATUS_RANGE),
     )
 
 
-def _listing_int(listing: str, line: re.Pattern[str], value: re.Pattern[str]) -> int | None:
-    # An absent key is None. A present key whose value is unreadable is an
-    # error, never read as "no PID" (fail closed).
+def _listing_int(
+    listing: str, line: re.Pattern[str], value: re.Pattern[str], bounds: range
+) -> int | None:
+    # An absent key is None. A present key whose value is unreadable or out of
+    # the u32/i32 range launchd uses is an error, never "no PID" (fail closed).
     found = line.search(listing)
     if found is None:
         return None
     parsed = value.fullmatch(found.group(1).strip())
-    if parsed is None:
+    if parsed is None or int(parsed.group(1)) not in bounds:
         raise LaunchdBootstrapError("unreadable_listing")
     return int(parsed.group(1))
 
@@ -301,10 +307,8 @@ def launch_host_job(
     finally:
         sweep_plist(directory, label)
     if completed.returncode != 0:
-        raise LaunchdBootstrapError(
-            "bootstrap_failed",
-            f"exit {completed.returncode}: {_excerpt(completed.stderr or '')}",
-        )
+        # The exit status only: launchctl stderr may echo the plist's env or argv.
+        raise LaunchdBootstrapError("bootstrap_failed", f"exit {completed.returncode}")
     return LaunchdHostJob(label, runner=runner)
 
 
@@ -389,7 +393,7 @@ def platform_runner() -> Runner | None:
 
 def runner_for(config: TerminalHostConfig) -> Runner | None:
     """The launchctl runner for this config: None unless the key enables the job."""
-    raise NotImplementedError
+    return platform_runner() if config.launchd_job else None
 
 
 __all__ = [

@@ -9,12 +9,15 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{AtFlags, Mode, OFlags};
+use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 
 use super::HostOptions;
@@ -30,7 +33,8 @@ pub const LAUNCHD_DIR_NAME: &str = "launchd";
 /// launchctl answers `list` and `bootstrap` locally; a slower call is a failed
 /// call, so the spawn falls back instead of hanging.
 pub const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(10);
-/// launchctl stderr is surfaced only as a truncated, escaped excerpt.
+/// launchctl stderr is never surfaced; an error's detail (an exit status)
+/// stays well within this many characters.
 pub const STDERR_EXCERPT_CHARS: usize = 200;
 /// `launchctl list <label>` exits with this status when the label is not loaded.
 pub const NOT_FOUND_EXIT: i32 = 113;
@@ -116,8 +120,11 @@ pub fn platform_launchctl() -> Option<Arc<dyn Launchctl>> {
 pub fn launchctl_from_config(
     value: Option<&serde_json::Value>,
 ) -> anyhow::Result<Option<Arc<dyn Launchctl>>> {
-    let _ = value;
-    todo!("supplemental RED")
+    match value {
+        None | Some(serde_json::Value::Bool(false)) => Ok(None),
+        Some(serde_json::Value::Bool(true)) => Ok(platform_launchctl()),
+        Some(_) => anyhow::bail!("terminal_host.launchd_job must be a boolean"),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,9 +159,10 @@ pub enum LaunchdError {
     /// A launchctl call before bootstrap failed or timed out.
     #[error("launchctl_failed")]
     LaunchctlFailed,
-    /// `launchctl bootstrap` failed; carries the escaped stderr excerpt.
-    #[error("bootstrap_failed: {0}")]
-    BootstrapFailed(String),
+    /// `launchctl bootstrap` failed; carries its exit status only, since its
+    /// stderr may echo the plist's environment or argv.
+    #[error("bootstrap_failed: exit {0}")]
+    BootstrapFailed(i32),
 }
 
 impl LaunchdError {
@@ -359,50 +367,88 @@ pub fn prepare_dir(socket_dir: &Path, uid: u32) -> Result<PathBuf, LaunchdError>
     Ok(dir)
 }
 
-fn plist_path(dir: &Path, label: &str) -> Result<PathBuf, LaunchdError> {
+/// The plist's file name: the digest label only, never caller text.
+fn plist_name(label: &str) -> Result<String, LaunchdError> {
     if !is_job_label(label) {
         return Err(LaunchdError::Refused(Refusal::InvalidLabel));
     }
-    Ok(dir.join(format!("{label}.plist")))
+    Ok(format!("{label}.plist"))
+}
+
+/// The checked launchd directory, opened once without following a symlink.
+/// Every create and unlink of the plist goes through this descriptor, so a
+/// directory swapped for a symlink after the check is never written through.
+struct PlistDir {
+    fd: OwnedFd,
+    path: PathBuf,
+}
+
+impl PlistDir {
+    fn open(dir: &Path) -> Result<Self, LaunchdError> {
+        let fd = rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| LaunchdError::Refused(Refusal::UnsafeDirectory))?;
+        Ok(Self {
+            fd,
+            path: dir.to_owned(),
+        })
+    }
+
+    fn write(&self, label: &str, data: &[u8]) -> Result<PathBuf, LaunchdError> {
+        let name = plist_name(label)?;
+        let fd = rustix::fs::openat(
+            &self.fd,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|errno| {
+            LaunchdError::Refused(if errno == Errno::EXIST {
+                Refusal::PlistExists
+            } else {
+                Refusal::PlistUnwritable
+            })
+        })?;
+        let mut file = std::fs::File::from(fd);
+        if file.write_all(data).is_err() {
+            drop(file);
+            let _ = rustix::fs::unlinkat(&self.fd, name.as_str(), AtFlags::empty());
+            return Err(LaunchdError::Refused(Refusal::PlistUnwritable));
+        }
+        Ok(self.path.join(name))
+    }
+
+    /// `unlinkat` removes a symlink itself and never follows it.
+    fn sweep(&self, label: &str) -> Result<(), LaunchdError> {
+        match rustix::fs::unlinkat(&self.fd, plist_name(label)?.as_str(), AtFlags::empty()) {
+            Ok(()) => Ok(()),
+            Err(errno) if errno == Errno::NOENT => Ok(()),
+            Err(_) => Err(LaunchdError::Refused(Refusal::PlistUnwritable)),
+        }
+    }
 }
 
 pub fn write_plist(dir: &Path, label: &str, data: &[u8]) -> Result<PathBuf, LaunchdError> {
-    let path = plist_path(dir, label)?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&path)
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::AlreadyExists => LaunchdError::Refused(Refusal::PlistExists),
-            _ => LaunchdError::Refused(Refusal::UnsafeDirectory),
-        })?;
-    if file.write_all(data).is_err() {
-        drop(file);
-        remove_plist(&path);
-        return Err(LaunchdError::Refused(Refusal::UnsafeDirectory));
-    }
-    Ok(path)
+    PlistDir::open(dir)?.write(label, data)
 }
 
 /// Remove `<label>.plist` from the checked directory `dir`; a missing file is fine.
 pub fn sweep_plist(dir: &Path, label: &str) -> Result<(), LaunchdError> {
-    let _ = (dir, label);
-    todo!("supplemental RED")
-}
-
-/// `unlink` removes a symlink itself and never follows it.
-fn remove_plist(path: &Path) {
-    let _ = std::fs::remove_file(path);
+    PlistDir::open(dir)?.sweep(label)
 }
 
 /// Deletes the written plist on every exit path, unwinding included.
-struct PlistGuard(PathBuf);
+struct PlistGuard<'a> {
+    dir: &'a PlistDir,
+    label: &'a str,
+}
 
-impl Drop for PlistGuard {
+impl Drop for PlistGuard<'_> {
     fn drop(&mut self) {
-        remove_plist(&self.0);
+        let _ = self.dir.sweep(self.label);
     }
 }
 
@@ -413,14 +459,43 @@ fn run(launchctl: &dyn Launchctl, argv: &[&OsStr]) -> Result<LaunchctlOutput, La
         .map_err(|_| LaunchdError::LaunchctlFailed)
 }
 
-fn field<T: std::str::FromStr>(listing: &str, key: &str) -> Option<Option<T>> {
+/// `None` when the key is absent; `Some(None)` when its line has no `;` end.
+fn field<'a>(listing: &'a str, key: &str) -> Option<Option<&'a str>> {
     let prefix = format!("\"{key}\" = ");
-    for line in listing.lines() {
-        if let Some(value) = line.trim().strip_prefix(&prefix) {
-            return Some(value.strip_suffix(';').and_then(|value| value.parse().ok()));
-        }
+    listing
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(&prefix))
+        .map(|value| value.strip_suffix(';'))
+}
+
+fn ascii_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// ASCII digits only, inside the u32 range: no sign, no other script's digits.
+fn parse_pid(text: &str) -> Option<u32> {
+    ascii_digits(text).then(|| text.parse().ok()).flatten()
+}
+
+/// An optional '-' then ASCII digits, inside the i32 range.
+fn parse_status(text: &str) -> Option<i32> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    ascii_digits(digits).then(|| text.parse().ok()).flatten()
+}
+
+/// Absent is `None`; present but unreadable is an error, never "no value".
+fn listing_int<T>(
+    listing: &str,
+    key: &str,
+    parse: fn(&str) -> Option<T>,
+) -> Result<Option<T>, LaunchdError> {
+    match field(listing, key) {
+        None => Ok(None),
+        Some(value) => value
+            .and_then(parse)
+            .map(Some)
+            .ok_or(LaunchdError::LaunchctlFailed),
     }
-    None
 }
 
 pub fn job_state(launchctl: &dyn Launchctl, label: &str) -> Result<JobState, LaunchdError> {
@@ -441,23 +516,13 @@ pub fn job_state(launchctl: &dyn Launchctl, label: &str) -> Result<JobState, Lau
     // Fail closed: a listing that does not name this label, or whose PID or
     // status is unreadable, is never read as "not loaded" or "no host".
     let quoted = format!("\"{label}\"");
-    if field::<String>(&output.stdout, "Label") != Some(Some(quoted)) {
+    if field(&output.stdout, "Label") != Some(Some(quoted.as_str())) {
         return Err(LaunchdError::LaunchctlFailed);
     }
-    let pid = match field::<u32>(&output.stdout, "PID") {
-        None => None,
-        Some(Some(pid)) => Some(pid),
-        Some(None) => return Err(LaunchdError::LaunchctlFailed),
-    };
-    let last_exit_status = match field::<i32>(&output.stdout, "LastExitStatus") {
-        None => None,
-        Some(Some(status)) => Some(status),
-        Some(None) => return Err(LaunchdError::LaunchctlFailed),
-    };
     Ok(JobState {
         loaded: true,
-        pid,
-        last_exit_status,
+        pid: listing_int(&output.stdout, "PID", parse_pid)?,
+        last_exit_status: listing_int(&output.stdout, "LastExitStatus", parse_status)?,
     })
 }
 
@@ -474,18 +539,6 @@ fn bootout(launchctl: &dyn Launchctl, uid: u32, label: &str) -> Result<bool, Lau
     Ok(output.status == 0)
 }
 
-fn excerpt(stderr: &str) -> String {
-    let printable: String = stderr
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .collect();
-    printable
-        .trim()
-        .chars()
-        .take(STDERR_EXCERPT_CHARS)
-        .collect()
-}
-
 /// Bootstrap the host job and return its label.
 pub fn launch(
     launchctl: &dyn Launchctl,
@@ -495,7 +548,7 @@ pub fn launch(
     let label =
         job_label(spec.socket_dir).map_err(|_| LaunchdError::Refused(Refusal::UnsafeDirectory))?;
     let data = plist_xml(&label, spec)?;
-    let dir = prepare_dir(spec.socket_dir, uid)?;
+    let dir = PlistDir::open(&prepare_dir(spec.socket_dir, uid)?)?;
     let state = job_state(launchctl, &label)?;
     if state.pid.is_some() {
         return Err(LaunchdError::HostRunning);
@@ -506,25 +559,26 @@ pub fn launch(
         bootout(launchctl, uid, &label)?;
     }
     // Sweep a plist a crashed launch left behind; only inside the checked dir.
-    remove_plist(&plist_path(&dir, &label)?);
-    let path = write_plist(&dir, &label, &data)?;
-    let _guard = PlistGuard(path.clone());
-    let domain = format!("gui/{uid}");
-    let output = run(
-        launchctl,
-        &[
-            OsStr::new(LAUNCHCTL),
-            OsStr::new("bootstrap"),
-            OsStr::new(&domain),
-            path.as_os_str(),
-        ],
-    )?;
+    dir.sweep(&label)?;
+    let path = dir.write(&label, &data)?;
+    let output = {
+        let _guard = PlistGuard {
+            dir: &dir,
+            label: &label,
+        };
+        let domain = format!("gui/{uid}");
+        run(
+            launchctl,
+            &[
+                OsStr::new(LAUNCHCTL),
+                OsStr::new("bootstrap"),
+                OsStr::new(&domain),
+                path.as_os_str(),
+            ],
+        )?
+    };
     if output.status != 0 {
-        return Err(LaunchdError::BootstrapFailed(format!(
-            "exit {}: {}",
-            output.status,
-            excerpt(&output.stderr)
-        )));
+        return Err(LaunchdError::BootstrapFailed(output.status));
     }
     Ok(label)
 }

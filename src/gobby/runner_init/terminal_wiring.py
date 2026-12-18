@@ -95,7 +95,7 @@ def init_terminal_wiring(runner: GobbyRunner, config: DaemonConfig) -> None:
         terminal_manager=runner.terminal_manager,
         run_manager=LocalAgentRunManager(runner.database),
         attach_history_lines=config.terminals.attach_history_lines,
-        launchctl_runner=host_launchd.platform_runner(),
+        launchctl_runner=host_launchd.runner_for(host_config),
     )
     # One composer ledger: host input, daemon writes, and spawns all feed it.
     ledger_file = composer_ledger_path()

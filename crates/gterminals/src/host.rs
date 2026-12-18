@@ -133,7 +133,7 @@ impl HostOptions {
             retry_ceiling: seconds("terminal_host.restart_backoff_ceiling_seconds", 30.0, false)?,
             shutdown_grace: seconds("terminal_host.shutdown_grace_seconds", 10.0, true)?,
             spawn_args,
-            launchctl: launchd::platform_launchctl(),
+            launchctl: launchd::launchctl_from_config(values.get("terminal_host.launchd_job"))?,
         }))
     }
 }
