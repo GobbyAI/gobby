@@ -773,6 +773,29 @@ def test_sweep_plist_refuses_a_swapped_loose_directory(tmp_path: Path) -> None:
     assert planted.read_bytes() == b"planted"
 
 
+def test_unreadable_directory_descriptor_is_closed_and_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = prepare_launchd_dir(tmp_path, uid=UID)
+    closed: list[int] = []
+    real_close = os.close
+
+    def failing_fstat(fd: int) -> os.stat_result:
+        raise OSError("fstat failed")
+
+    def recording_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "fstat", failing_fstat)
+    monkeypatch.setattr(os, "close", recording_close)
+    with pytest.raises(LaunchdRefusedError) as refused:
+        write_plist(directory, VECTOR_LABEL, b"<plist/>")
+    assert refused.value.kind == "unsafe_directory"
+    assert len(closed) == 1
+    assert list(directory.iterdir()) == []
+
+
 def test_sweep_plist_removes_the_file_and_tolerates_its_absence(tmp_path: Path) -> None:
     directory = prepare_launchd_dir(tmp_path, uid=UID)
     write_plist(directory, VECTOR_LABEL, b"<plist/>")

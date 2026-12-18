@@ -168,7 +168,11 @@ def _open_directory(directory: Path) -> int:
     # The descriptor itself is checked: a directory swapped in after the path
     # check must not receive or lose a plist. Its owner must be us and no
     # group or other bit may be set.
-    info = os.fstat(fd)
+    try:
+        info = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise LaunchdRefusedError("unsafe_directory") from exc
     loose = info.st_mode & 0o077
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or loose:
         os.close(fd)
