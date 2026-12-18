@@ -1,0 +1,199 @@
+use gobby_agents::{
+    clear_identity::{OperatorIdentityResetScope, reset_operator_identity},
+    runs::completion::CompletionDelivery,
+    spawned_clear::{ClearedSession, schedule_spawned_clear},
+};
+use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
+use gobby_ingress::{
+    handlers::session_end::SessionEndStatus, seams::HandlerError,
+    sessions::managed::AdmittedSessionEndRun,
+};
+use gobby_sessions::{end_status::EndDisposition, mutate::StatusSink, processor::Processor};
+
+use super::provider_recovery::{WakeBinding, still_admitted};
+use crate::{
+    hook_handlers::{
+        session_end::{SessionEndBinding, SessionEndPorts, SessionEndStep, SessionEndTerminal},
+        shell_receipts::{ShellReceiptOwner, ShellWriteLedger},
+    },
+    hook_session_end::{
+        OwnerScopedSessionEndStatus, ScopedSessionEndStatus, SessionEndReleases, SessionEndScope,
+        SessionEndTermination, terminate_admitted_session_end, unregister_session_end_processor,
+    },
+};
+
+pub trait EndServices: Sync {
+    fn apply<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+        step: SessionEndStep<'a>,
+    ) -> BoxFut<'a, Result<(), HandlerError>>;
+    fn attested_turns<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+    ) -> BoxFut<'a, Result<u32, HandlerError>>;
+    fn workflow_cleanup_available(&self) -> Result<bool, HandlerError>;
+    fn live_terminal<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+    ) -> BoxFut<'a, Result<Option<SessionEndTerminal>, HandlerError>>;
+    fn admit_run<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+    ) -> BoxFut<'a, Result<Option<EndRun<'a>>, HandlerError>>;
+    fn termination(&self, attested_turns: Option<u32>) -> SessionEndTermination<'_>;
+}
+
+pub struct EndRun<'a> {
+    pub admission: AdmittedSessionEndRun,
+    pub delivery: &'a dyn CompletionDelivery,
+    pub releases: &'a dyn SessionEndReleases,
+}
+
+pub struct NativeEnd<'a, L> {
+    pub pool: &'a Pool,
+    pub status: &'a StatusSink,
+    pub processor: &'a Processor,
+    pub services: &'a dyn EndServices,
+    pub receipts: &'a ShellReceiptOwner<L>,
+    pub binding: Option<(WakeBinding<'a>, SessionEndBinding)>,
+}
+
+impl<L> NativeEnd<'_, L> {
+    async fn admitted(
+        &self,
+    ) -> Result<Option<(WakeBinding<'_>, &SessionEndBinding)>, HandlerError> {
+        let Some((owner, binding)) = &self.binding else {
+            return Ok(None);
+        };
+        let current = still_admitted(self.pool, *owner)
+            .await
+            .map_err(|_| unavailable())?;
+        Ok(current.then_some((*owner, binding)))
+    }
+}
+
+impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
+    fn binding(&self) -> Option<&SessionEndBinding> {
+        self.binding.as_ref().map(|(_, binding)| binding)
+    }
+
+    fn apply<'a>(&'a self, step: SessionEndStep<'a>) -> BoxFut<'a, Result<(), HandlerError>> {
+        Box::pin(async move {
+            let Some((owner, binding)) = self.admitted().await? else {
+                return Ok(());
+            };
+            let scope = SessionEndScope {
+                machine_id: owner.scope.machine_id,
+                project_id: owner.scope.project_id,
+            };
+            let session_id = owner.session;
+            match step {
+                SessionEndStep::MarkRecentlyHandled => {
+                    self.services.apply(owner, step).await?;
+                    unregister_session_end_processor(self.processor, session_id);
+                }
+                SessionEndStep::CancelSpawnedClear => {
+                    schedule_spawned_clear(
+                        self.pool,
+                        &ClearedSession {
+                            id: session_id,
+                            machine_id: scope.machine_id,
+                            project_id: scope.project_id,
+                            source: owner.source,
+                            external_id: owner.external_id,
+                            session_type: &binding.session_type,
+                            status: binding.previous_status.as_deref(),
+                        },
+                    )
+                    .await
+                    .map_err(|_| unavailable())?;
+                }
+                SessionEndStep::ResetOperatorIdentity => {
+                    reset_operator_identity(
+                        self.pool,
+                        OperatorIdentityResetScope {
+                            session_id,
+                            machine_id: scope.machine_id,
+                            project_id: scope.project_id,
+                        },
+                    )
+                    .await
+                    .map_err(|_| unavailable())?;
+                }
+                SessionEndStep::SettleGracefulOwner => {
+                    self.receipts
+                        .settle_graceful_owner(&session_id)
+                        .await
+                        .map_err(|_| unavailable())?;
+                }
+                SessionEndStep::CompleteAdmittedRun { attested_turns } => {
+                    let run = self
+                        .services
+                        .admit_run(owner)
+                        .await?
+                        .filter(|run| run.admission.session_id() == session_id)
+                        .ok_or_else(unavailable)?;
+                    terminate_admitted_session_end(
+                        self.pool,
+                        run.delivery,
+                        self.status.clone(),
+                        run.admission,
+                        self.services.termination(attested_turns),
+                        run.releases,
+                    )
+                    .await
+                    .map_err(|_| unavailable())?;
+                }
+                SessionEndStep::WriteStatus(status) => {
+                    let disposition = match status {
+                        SessionEndStatus::AwaitingHandoff => EndDisposition::Compact,
+                        SessionEndStatus::Idle
+                        | SessionEndStatus::Paused
+                        | SessionEndStatus::Interrupted => EndDisposition::Idle,
+                        SessionEndStatus::Expired
+                            if binding.spawned
+                                && binding.previous_status.as_deref()
+                                    == Some("awaiting_handoff") =>
+                        {
+                            EndDisposition::SpawnedClear
+                        }
+                        SessionEndStatus::Expired => EndDisposition::Ordinary,
+                    };
+                    OwnerScopedSessionEndStatus::new(self.pool, self.status.clone())
+                        .write(scope, session_id, disposition)
+                        .await
+                        .map_err(|_| unavailable())?;
+                }
+                _ => self.services.apply(owner, step).await?,
+            }
+            Ok(())
+        })
+    }
+
+    fn attested_turns(&self) -> BoxFut<'_, Result<u32, HandlerError>> {
+        Box::pin(async move {
+            let (owner, _) = self.admitted().await?.ok_or_else(unavailable)?;
+            self.services.attested_turns(owner).await
+        })
+    }
+
+    fn workflow_cleanup_available(&self) -> Result<bool, HandlerError> {
+        self.services.workflow_cleanup_available()
+    }
+
+    fn live_terminal(&self) -> BoxFut<'_, Result<Option<SessionEndTerminal>, HandlerError>> {
+        Box::pin(async move {
+            let Some((owner, _)) = self.admitted().await? else {
+                return Ok(None);
+            };
+            self.services.live_terminal(owner).await
+        })
+    }
+}
+
+fn unavailable() -> HandlerError {
+    HandlerError::SeamUnavailable {
+        message: "SessionEnd owner unavailable".into(),
+    }
+}

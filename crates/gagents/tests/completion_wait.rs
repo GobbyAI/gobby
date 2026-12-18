@@ -223,6 +223,19 @@ async fn a_dropped_wait_leaves_no_waiter() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_largest_timeout_does_not_overflow_the_clock() {
+    let waiter = CompletionWaiter::default();
+    let row = Row::pending();
+    let (result, released) =
+        tokio::join!(waiter.wait(COMPLETION, Some(Duration::MAX), &row), async {
+            sleep(secs(1)).await;
+            waiter.notify(COMPLETION, &delivered())
+        });
+    assert_eq!(result, Ok(delivered()));
+    assert_eq!(released, 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_read_is_retried_until_the_deadline() {
     let waiter = CompletionWaiter::default();
 

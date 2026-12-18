@@ -6,6 +6,11 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::admission::{StartRow, StartRowKind};
+use super::materialize::LifecycleRow;
+use super::materialize::native::{
+    StartTerminalEffects, TerminalBindAttempt as LifecycleAttempt,
+    TerminalBindOutcome as LifecycleOutcome,
+};
 
 pub mod native;
 
@@ -24,9 +29,91 @@ pub enum TerminalBindOutcome {
 
 /// The supplier must verify that this live local CLI process belongs to the
 /// admitted hook caller. These values must not come from the hook payload.
+#[derive(Clone)]
 pub struct LocalCliProof {
     pub pid: u32,
     pub birth: ProcessBirthIdentity,
+}
+
+impl LocalCliProof {
+    pub(crate) async fn from_verified_peer(
+        peer: &gobby_core::admission::VerifiedSocketPeer,
+    ) -> Option<Self> {
+        use crate::front_door::peer_identity::{ProcessTable, SystemTable};
+        use gobby_core::{admission::PeerClaimant, process_identity::process_birth_identity};
+
+        let PeerClaimant::Cli { cli_pid, start, .. } = *peer.claimant()? else {
+            return None;
+        };
+        tokio::task::spawn_blocking(move || {
+            if SystemTable.start(cli_pid)? != start {
+                return None;
+            }
+            let birth = process_birth_identity(cli_pid)?;
+            (SystemTable.start(cli_pid)? == start).then_some(Self {
+                pid: cli_pid,
+                birth,
+            })
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+impl From<TerminalBindOutcome> for LifecycleOutcome {
+    fn from(outcome: TerminalBindOutcome) -> Self {
+        match outcome {
+            TerminalBindOutcome::Bound => Self::Bound,
+            TerminalBindOutcome::HeldByAnother => Self::HeldByAnother,
+            TerminalBindOutcome::NoCandidate => Self::NoCandidate,
+        }
+    }
+}
+
+impl From<LifecycleOutcome> for TerminalBindOutcome {
+    fn from(outcome: LifecycleOutcome) -> Self {
+        match outcome {
+            LifecycleOutcome::Bound => Self::Bound,
+            LifecycleOutcome::HeldByAnother => Self::HeldByAnother,
+            LifecycleOutcome::NoCandidate => Self::NoCandidate,
+        }
+    }
+}
+
+impl<S: TerminalStore> StartTerminalEffects for TerminalOwner<S> {
+    fn bind<'a>(
+        &'a self,
+        row: &'a LifecycleRow,
+        current: Option<&'a Map<String, Value>>,
+        attempt: LifecycleAttempt,
+    ) -> BoxFut<'a, Result<LifecycleOutcome, HandlerError>> {
+        let attempt = match attempt {
+            LifecycleAttempt::Initial => TerminalBindAttempt::Initial,
+            LifecycleAttempt::RetryAfterExpiry => TerminalBindAttempt::RetryAfterExpiry,
+        };
+        Box::pin(async move {
+            self.bind(&row.identity, current, attempt)
+                .await
+                .map(Into::into)
+        })
+    }
+
+    fn expire_stale<'a>(
+        &'a self,
+        row: &'a LifecycleRow,
+        current: Option<&'a Map<String, Value>>,
+        initial: LifecycleOutcome,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        self.expire_stale(&row.identity, current, initial.into())
+    }
+
+    fn record_clear_submit<'a>(
+        &'a self,
+        row: &'a LifecycleRow,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        self.record_clear_submit(&row.identity)
+    }
 }
 
 pub struct ProcessObservation {

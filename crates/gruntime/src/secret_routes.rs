@@ -8,6 +8,13 @@
 //! repeats the body. A value, category or description that holds a lone surrogate is a 400
 //! with a fixed text.
 //!
+//! A save also takes an optional `project_id`, a native extension Python's route ignores. It
+//! names the project whose own secret is saved. Without one, or with the global project's,
+//! the save is Python's global one. Python would write the global secret for a project's
+//! save, so before any forward to Python the front door runs [`screen_forward`]: only a
+//! readable JSON object whose `project_id` names the global scope is forwarded, and any other
+//! save gets a fixed 400.
+//!
 //! The save body is bounded by axum's default extractor limit of 2 MiB: a larger body
 //! answers 413, where Python has no bound.
 
@@ -19,14 +26,16 @@ use axum::extract::State;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, Response, StatusCode, Uri};
 use gobby_core::postgres_pool::{Transaction, TransactionError};
+use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::ProxiedCheck;
 use serde_json::{Value, json};
 use tokio_postgres::Row;
+use uuid::Uuid;
 
 use crate::RuntimeState;
 use crate::config::json_response;
 use crate::config_write::{self, ConfigWrite, ConfigWriteError};
-use crate::prompt_variables::{BodyRefusal, Member, loads_body};
+use crate::prompt_variables::{BodyRefusal, Member, PyJson, loads_body};
 use crate::prompts::{declares_json, detail, internal, percent_decode};
 use crate::secret_write::{self, CATEGORIES, SecretWriteError, normalize_secret_name};
 use crate::secrets::SecretStore;
@@ -36,19 +45,27 @@ use crate::validation::carrier;
 const SECRETS: &str = "/api/config/secrets";
 const NAME_PREFIX: &str = "/api/config/secrets/";
 
-/// The metadata of global secrets, as [`metadata`] reads it. Never the encrypted value.
-const SELECT_GLOBAL: &str = "SELECT id::text, name, category, description, \
+/// The metadata of one project's own secrets, as [`metadata`] reads it, and of the global
+/// ones for a null `$1`. Never the encrypted value.
+const SELECT_SCOPE: &str = "SELECT id::text, name, category, description, \
             to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), \
             to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), \
             project_id::text \
-     FROM secrets WHERE project_id = '00000000-0000-0000-0000-000000000002'::uuid";
+     FROM secrets \
+     WHERE project_id = COALESCE($1::uuid, '00000000-0000-0000-0000-000000000002'::uuid)";
 
-/// `SecretInfo.to_dict` of a global secret's row.
+/// `SecretInfo.to_dict` of a secret's row.
 fn metadata(row: &Row) -> Result<Value, TransactionError> {
     // `isoformat` writes no fraction for a whole second.
     let time = |index: usize| -> Result<String, TransactionError> {
         let text: String = row.try_get(index)?;
         Ok(text.replacen(".000000+", "+", 1))
+    };
+    let project_id: String = row.try_get(6)?;
+    let scope = if project_id == GLOBAL_PROJECT_ID {
+        "global"
+    } else {
+        "project"
     };
     Ok(json!({
         "id": row.try_get::<_, String>(0)?,
@@ -57,9 +74,22 @@ fn metadata(row: &Row) -> Result<Value, TransactionError> {
         "description": row.try_get::<_, Option<String>>(3)?,
         "created_at": time(4)?,
         "updated_at": time(5)?,
-        "project_id": row.try_get::<_, String>(6)?,
-        "scope": "global",
+        "project_id": project_id,
+        "scope": scope,
     }))
+}
+
+/// The [`SELECT_SCOPE`] row of the secret `name`, which is normalized.
+async fn stored_row(
+    tx: &Transaction<'_>,
+    name: &str,
+    project_id: Option<Uuid>,
+) -> Result<Option<Row>, TransactionError> {
+    tx.query_opt(
+        &format!("{SELECT_SCOPE} AND name = $2"),
+        &[&project_id, &name],
+    )
+    .await
 }
 
 pub(crate) async fn list(State(state): State<Arc<RuntimeState>>) -> Response<Body> {
@@ -69,7 +99,7 @@ pub(crate) async fn list(State(state): State<Arc<RuntimeState>>) -> Response<Bod
     };
     let listed = pool
         .transaction(None, async |tx| {
-            tx.query(&format!("{SELECT_GLOBAL} ORDER BY name"), &[])
+            tx.query(&format!("{SELECT_SCOPE} ORDER BY name"), &[&None::<Uuid>])
                 .await?
                 .iter()
                 .map(metadata)
@@ -91,6 +121,8 @@ struct SaveRequest {
     value: String,
     category: String,
     description: Option<String>,
+    /// The project whose own secret is saved. `None` is the global scope.
+    project_id: Option<Uuid>,
 }
 
 /// Why a save body is refused before anything is read or stored.
@@ -128,6 +160,39 @@ fn parse_save(body: &[u8]) -> Result<SaveRequest, BodyError> {
             Member::Absent | Member::Null => None,
             description => Some(text(description)?),
         },
+        project_id: save_scope(&body)?,
+    })
+}
+
+/// The scope a save body's `project_id` names: `None` the global scope, `Some` a project's.
+fn save_scope(body: &PyJson) -> Result<Option<Uuid>, BodyError> {
+    match body.member("project_id") {
+        Member::Absent | Member::Null => Ok(None),
+        Member::Text(id) => {
+            let id = Uuid::parse_str(&id).map_err(|_| BodyError::Invalid)?;
+            Ok((id.to_string() != GLOBAL_PROJECT_ID).then_some(id))
+        }
+        _ => Err(BodyError::Invalid),
+    }
+}
+
+/// Whether `method` on the decoded `path` is a save.
+pub(crate) fn is_save_route(method: &Method, path: &str) -> bool {
+    method == Method::POST && path == SECRETS
+}
+
+/// Checks a save before any forward to Python. Only a JSON object, read as `json.loads`
+/// reads it, whose `project_id` names the global scope is forwarded. Any other body is
+/// refused with a fixed answer that repeats nothing of it, whatever its content type: a
+/// body this read cannot follow might still name a project to Python.
+pub(crate) fn screen_forward(body: &[u8]) -> Option<Response<Body>> {
+    let global = loads_body(body)
+        .is_ok_and(|body| body.is_object() && matches!(save_scope(&body), Ok(None)));
+    (!global).then(|| {
+        detail(
+            StatusCode::BAD_REQUEST,
+            "A project-scoped secret save is served natively only",
+        )
     })
 }
 
@@ -201,7 +266,59 @@ async fn set_named(
     request: &SaveRequest,
 ) -> Result<Value, ConfigWriteError> {
     let name = normalize_secret_name(&request.name);
-    config_write::admit_secret(tx, &name).await?;
+    match request.project_id {
+        Some(project_id) => set_in_project(tx, store, &name, request, project_id).await?,
+        None => set_global(tx, store, &name, request).await?,
+    }
+    let row = stored_row(tx, &name, request.project_id)
+        .await?
+        .ok_or_else(|| {
+            ConfigWriteError::Internal("the secret mutation did not persist".to_string())
+        })?;
+    Ok(metadata(&row)?)
+}
+
+/// Saves one project's own secret. The config references global secrets only, so this takes
+/// no config lock, moves no revision and heeds no embedding switch.
+async fn set_in_project(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    name: &str,
+    request: &SaveRequest,
+    project_id: Uuid,
+) -> Result<(), ConfigWriteError> {
+    // The lock keeps the project from being deleted, which only sets `deleted_at`, before
+    // this save commits.
+    tx.query_opt(
+        "SELECT 1 FROM projects WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+        &[&project_id],
+    )
+    .await?
+    .ok_or_else(|| ConfigWriteError::Invalid {
+        message: "Unknown project".to_string(),
+        key: None,
+    })?;
+    secret_write::set_scoped(
+        tx,
+        store,
+        name,
+        &request.value,
+        &request.category,
+        request.description.as_deref(),
+        Some(project_id),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Saves a global secret, through the config keys that reference it if any do.
+async fn set_global(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    name: &str,
+    request: &SaveRequest,
+) -> Result<(), ConfigWriteError> {
+    config_write::admit_secret(tx, name).await?;
     let snapshot = config_write::locked_snapshot(tx, store).await?;
     let secrets: Vec<(String, SecretUpdate)> = snapshot
         .stored
@@ -213,7 +330,7 @@ async fn set_named(
         .map(|(key, _)| {
             let update = SecretUpdate {
                 plaintext: request.value.clone(),
-                name: Some(name.clone()),
+                name: Some(name.to_string()),
                 category: request.category.clone(),
                 description: request.description.clone(),
             };
@@ -221,7 +338,7 @@ async fn set_named(
         })
         .collect();
     if secrets.is_empty() {
-        if let Some(key) = canonical_key(&name) {
+        if let Some(key) = canonical_key(name) {
             let update = SecretUpdate {
                 plaintext: request.value.clone(),
                 name: None,
@@ -234,7 +351,7 @@ async fn set_named(
         secret_write::set(
             tx,
             store,
-            &name,
+            name,
             &request.value,
             &request.category,
             request.description.as_deref(),
@@ -250,13 +367,7 @@ async fn set_named(
         };
         config_write::commit_in(tx, store, &write).await?;
     }
-    let row = tx
-        .query_opt(&format!("{SELECT_GLOBAL} AND name = $1"), &[&name])
-        .await?
-        .ok_or_else(|| {
-            ConfigWriteError::Internal("the secret mutation did not persist".to_string())
-        })?;
-    Ok(metadata(&row)?)
+    Ok(())
 }
 
 fn secrets_patch(secrets: Vec<(String, SecretUpdate)>) -> ConfigPatch {
@@ -316,10 +427,7 @@ pub(crate) async fn check_deleted(
     };
     let observed = pool
         .transaction(None, async |tx| {
-            let stored = tx
-                .query_opt(&format!("{SELECT_GLOBAL} AND name = $1"), &[&name])
-                .await?
-                .is_some();
+            let stored = stored_row(tx, &name, None).await?.is_some();
             let referenced = stored
                 && status == StatusCode::CONFLICT
                 && secret_write::find_persisted_secret_references(tx)
@@ -343,7 +451,7 @@ pub(crate) async fn check_deleted(
 }
 
 pub(crate) fn is_save(parts: &Parts) -> bool {
-    parts.method == Method::POST && parts.uri.path() == SECRETS
+    is_save_route(&parts.method, parts.uri.path())
 }
 
 fn mismatch(pointer: &str) -> ProxiedCheck {
@@ -359,6 +467,10 @@ pub(crate) async fn check_saved(
     status: StatusCode,
     response: &[u8],
 ) -> ProxiedCheck {
+    // Python saves the global secret whatever the project, so its answer is no measure.
+    if read_save(&parts.headers, request).is_ok_and(|save| save.project_id.is_some()) {
+        return ProxiedCheck::Skipped;
+    }
     match status {
         StatusCode::OK => check_stored(state, parts, request, response).await,
         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
@@ -400,10 +512,7 @@ async fn check_stored(
     let name = normalize_secret_name(&request.name);
     let observed = pool
         .read_snapshot(async |tx| {
-            let Some(row) = tx
-                .query_opt(&format!("{SELECT_GLOBAL} AND name = $1"), &[&name])
-                .await?
-            else {
+            let Some(row) = stored_row(tx, &name, None).await? else {
                 return Ok(None);
             };
             let stored_id: String = row.try_get(0).map_err(TransactionError::from)?;
@@ -521,9 +630,7 @@ async fn delete_named(tx: &Transaction<'_>, name: &str) -> Result<Deletion, Conf
             Deletion::Missing
         });
     }
-    let stored = tx
-        .query_opt(&format!("{SELECT_GLOBAL} AND name = $1"), &[&name])
-        .await?;
+    let stored = stored_row(tx, &name, None).await?;
     Ok(if stored.is_some() {
         Deletion::Referenced
     } else {

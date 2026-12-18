@@ -68,6 +68,7 @@ pub mod progress;
 pub mod project_metadata;
 pub mod pydantic_int;
 pub mod pyyaml;
+pub mod redaction;
 pub mod session_credential;
 pub mod startup_step;
 pub mod tailscale;
@@ -103,6 +104,8 @@ pub mod break_glass;
 
 mod constant_time;
 pub use constant_time::constant_time_eq;
+
+mod random_token;
 
 #[cfg(feature = "hook-ledger")]
 pub mod hook_ledger;

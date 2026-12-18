@@ -1,5 +1,6 @@
 //! Dormant bridge to the native SessionStart read and startup-mark owners.
 
+use gobby_agents::spawned_clear::{ClearedSession, SpawnedClear, schedule_spawned_clear};
 use gobby_core::{domain_error::DomainError, postgres_pool::Pool};
 use gobby_ingress::{
     pipeline::project::{ProjectReads, resolve_project},
@@ -235,9 +236,23 @@ impl StartAdmissionPorts for NativeStartAdmission<'_> {
                     .as_deref()
                     .is_some_and(|id| !id.is_empty())
             {
-                return Err(unavailable(
-                    "SessionStart spawned-clear cancellation is unavailable",
-                ));
+                let clear = ClearedSession {
+                    id: owner.id,
+                    machine_id: owner.machine_id,
+                    project_id: owner.project_id,
+                    source: &owner.source,
+                    external_id: &owner.external_id,
+                    session_type: &owner.session_type,
+                    status: owner.status.as_deref(),
+                };
+                return match schedule_spawned_clear(self.pool, &clear).await {
+                    Ok(SpawnedClear::Scheduled { .. } | SpawnedClear::RunNotActive { .. }) => {
+                        Ok(true)
+                    }
+                    _ => Err(unavailable(
+                        "SessionStart spawned-clear cancellation is unavailable",
+                    )),
+                };
             }
             Ok(false)
         })
@@ -322,7 +337,7 @@ impl NativeStartAdmission<'_> {
     }
 }
 
-pub(in crate::hook_handlers::session_start) fn start_row(row: SessionRow) -> Option<StartRow> {
+pub(in crate::hook_handlers) fn start_row(row: SessionRow) -> Option<StartRow> {
     Some(StartRow {
         id: row.id,
         external_id: row.external_id,

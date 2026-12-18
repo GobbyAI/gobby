@@ -151,11 +151,10 @@ impl PreparedEmbedding {
         &self.native_model
     }
 
-    /// The binding a recovery pass checks: the native model and the configured key, as
-    /// Python's `_try_recover_local_lm_studio_service` receives them.
+    /// Preserve the selected model and key so recovery can perform normal model resolution.
     pub(crate) fn recovery_binding(&self) -> EmbeddingBinding {
         EmbeddingBinding {
-            model: self.native_model.clone(),
+            model: self.model.clone(),
             api_base: Some(self.endpoint.0.clone()),
             api_key: self.key.clone(),
             dim: self.dim,
@@ -362,7 +361,8 @@ fn strip_openai_prefix(model: &str) -> &str {
     }
 }
 
-fn strip_local_prefix(model: &str) -> &str {
+/// Resolve a configured local embedding alias to the provider's model ID.
+pub fn strip_local_prefix(model: &str) -> &str {
     ["local:lm-studio/", "local:ollama/"]
         .iter()
         .find_map(|prefix| model.strip_prefix(prefix))

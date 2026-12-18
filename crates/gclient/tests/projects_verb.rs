@@ -8,6 +8,9 @@ use super::cli_golden::CliGolden;
 use super::{projects, OperatorClient, OperatorOutput};
 use crate::mock_daemon::MockDaemon;
 
+#[path = "projects_repair_verb.rs"]
+mod repair;
+
 const PROJECT: &str = "c5b00000-0000-4000-8000-000000000001";
 const CREATED: &str = "2026-01-01T00:00:00+00:00";
 const ROOT: &str = "/synthetic/checkout";
@@ -497,7 +500,10 @@ async fn a_refused_purge_reports_the_daemon_and_no_success() {
     let protected = json!({"detail": {
         "project_id": PROJECT, "status": "protected", "message": "Project 'gobby' is protected"
     }});
-    let unavailable = json!({"detail": "Project purge service is unavailable"});
+    // A 502 or 503 can quote backend output, so its text is never shown, whatever its shape.
+    let unavailable = json!({"detail": "synthetic backend text"});
+    let gateway = json!({"error": "synthetic backend text", "backend": {}});
+    let oversized = json!({"detail": "x".repeat(16 * 1024)});
     for (status, reply, stderr) in [
         (
             403,
@@ -507,7 +513,17 @@ async fn a_refused_purge_reports_the_daemon_and_no_success() {
         (
             503,
             unavailable,
-            "Purge failed: Project purge service is unavailable\n",
+            "Purge failed: daemon backend unavailable (HTTP 503)\n",
+        ),
+        (
+            502,
+            gateway,
+            "Purge failed: daemon backend unavailable (HTTP 502)\n",
+        ),
+        (
+            500,
+            oversized,
+            "Purge failed: daemon returned non-JSON HTTP 500\n",
         ),
     ] {
         let output = run_retained(
@@ -696,4 +712,239 @@ async fn purge_and_rebind_usage_errors_match_python_without_a_request() {
     ] {
         assert_usage_error(arguments, usage, message).await;
     }
+}
+
+/// Text holding a C0 control, a C1 control and a bidirectional override, and how it prints.
+const RAW: &str = "é\u{1b}\u{9b}\u{202e}";
+const SHOWN: &str = r"é\u{1b}\u{9b}\u{202e}";
+
+#[tokio::test]
+async fn list_escapes_text_before_padding() {
+    let rows = json!([
+        row(PROJECT, "é\u{1b}b", Some(&format!("/synthetic/{RAW}"))),
+        row("id\u{7}", "plain", None),
+    ]);
+    let output = run_words(&["list"], rows).await;
+    assert_eq!(output.exit, 0);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "Found 2 project(s):\n\n  {}{} c5b00000-000  /synthetic/{SHOWN}\n  {}{} {}\n",
+            r"é\u{1b}b",
+            " ".repeat(12),
+            "plain",
+            " ".repeat(15),
+            r"id\u{7}"
+        )
+    );
+}
+
+#[tokio::test]
+async fn show_escapes_every_field() {
+    let mut hostile = row("id\u{7}", RAW, Some(&format!("/synthetic/{RAW}")));
+    hostile["created_at"] = json!("created\n");
+    hostile["updated_at"] = json!("updated\r");
+    let output = run_words(&["show", RAW], json!([hostile])).await;
+    assert_eq!(output.exit, 0);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "Project: {SHOWN}\n  ID: {}\n  Checkout: /synthetic/{SHOWN}\n  Created: {}\n  \
+             Updated: {}\n",
+            r"id\u{7}", r"created\n", r"updated\r"
+        )
+    );
+}
+
+#[tokio::test]
+async fn show_escapes_an_unknown_reference() {
+    let output = run_words(&["show", RAW], json!([])).await;
+    assert_eq!(output.exit, 1);
+    assert_eq!(output.stderr, format!("Project not found: {SHOWN}\n"));
+}
+
+#[tokio::test]
+async fn rename_escapes_both_names_and_sends_the_new_one_unchanged() {
+    let new_name = format!("new-{RAW}");
+    let write = Write {
+        method: "PATCH",
+        body: Some(json!({"name": new_name})),
+        status: 200,
+        reply: json!({}),
+    };
+    let output = run_write(&words(&["rename", RAW, &new_name]), RAW, Some(write)).await;
+    assert_eq!(output.exit, 0);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "Renamed '{SHOWN}' -> 'new-{SHOWN}'\n\
+             Note: Existing commits with [{SHOWN}-#N] won't auto-link to the new name.\n"
+        )
+    );
+}
+
+#[tokio::test]
+async fn rename_escapes_a_taken_name() {
+    let output = run_write(&words(&["rename", PROJECT, RAW]), RAW, None).await;
+    assert_eq!(output.exit, 1);
+    assert_eq!(
+        output.stderr,
+        format!("A project named '{SHOWN}' already exists.\n")
+    );
+}
+
+#[tokio::test]
+async fn delete_escapes_the_project_name() {
+    let arguments = words(&["delete", PROJECT, "--confirm", RAW]);
+    let output = run_write(&arguments, RAW, deletion(200, json!({}))).await;
+    assert_eq!(output.exit, 0);
+    assert_eq!(output.stdout, format!("Deleted project: {SHOWN}\n"));
+}
+
+#[tokio::test]
+async fn delete_escapes_a_confirmation_mismatch() {
+    let arguments = words(&["delete", PROJECT, "--confirm", "other\t"]);
+    let output = run_write(&arguments, RAW, None).await;
+    assert_eq!(output.exit, 1);
+    assert_eq!(
+        output.stderr,
+        format!(
+            "Confirmation mismatch: expected '{SHOWN}', got '{}'\n",
+            r"other\t"
+        )
+    );
+}
+
+#[tokio::test]
+async fn purge_refusals_escape_names() {
+    let one = json!([deleted_row(PROJECT, RAW)]);
+    let twins = json!([deleted_row(PROJECT, RAW), deleted_row(OTHER, RAW)]);
+    for (reference, rows, stderr) in [
+        (
+            PROJECT,
+            one,
+            format!("Confirmation mismatch. Enter the exact project name: {SHOWN}\n"),
+        ),
+        (
+            RAW,
+            twins,
+            format!("ambiguous project name '{SHOWN}'; use a UUID\n"),
+        ),
+        (RAW, json!([]), format!("Project not found: {SHOWN}\n")),
+    ] {
+        let arguments = words(&["purge", reference, "--confirm", "other"]);
+        let output = run_retained(&arguments, &Place::new(), rows, None).await;
+        assert_eq!(output.exit, 1);
+        assert_eq!(output.stderr, stderr);
+    }
+}
+
+#[tokio::test]
+async fn rebind_escapes_the_project_and_the_returned_root() {
+    let place = Place::new();
+    let output = run_retained(
+        &words(&["rebind", RAW]),
+        &place,
+        json!([row(PROJECT, RAW, None)]),
+        post(
+            Some(json!({"root_path": place.root()})),
+            200,
+            rebound(&format!("/synthetic/{RAW}")),
+        ),
+    )
+    .await;
+    assert_eq!(output.exit, 0);
+    assert_eq!(
+        output.stdout.lines().next(),
+        Some(format!("Rebound {SHOWN} ({PROJECT}) to /synthetic/{SHOWN}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn rebind_refusals_escape_names() {
+    let twins = json!([deleted_row(PROJECT, RAW), deleted_row(OTHER, RAW)]);
+    for (rows, stderr) in [
+        (
+            twins,
+            format!(
+                "ambiguous project name '{SHOWN}'; use a UUID or a PATH whose marker selects one\n"
+            ),
+        ),
+        (json!([]), format!("Project not found: {SHOWN}\n")),
+    ] {
+        let arguments = words(&["rebind", RAW, UNUSED]);
+        let output = run_retained(&arguments, &Place::new(), rows, None).await;
+        assert_eq!(output.exit, 1);
+        assert_eq!(output.stderr, stderr);
+    }
+}
+
+#[tokio::test]
+async fn usage_errors_escape_arguments() {
+    let option = format!("--{RAW}");
+    for (arguments, message) in [
+        (vec![RAW], format!("No such command '{SHOWN}'.")),
+        (
+            vec![option.as_str()],
+            format!("No such option '--{SHOWN}'."),
+        ),
+        (
+            vec!["list", option.as_str()],
+            format!("No such option '--{SHOWN}'."),
+        ),
+        (
+            vec!["list", RAW, "b"],
+            format!("Got unexpected extra arguments ({SHOWN} b)"),
+        ),
+    ] {
+        let output = run(&words(&arguments), None).await;
+        assert_eq!(output.exit, 2);
+        assert_eq!(
+            output.stderr.lines().last(),
+            Some(format!("Error: {message}").as_str())
+        );
+    }
+}
+
+#[tokio::test]
+async fn json_output_keeps_control_characters_as_json_escapes() {
+    let rows = json!([row(PROJECT, RAW, Some(&format!("/synthetic/{RAW}")))]);
+    let list = run_words(&["list", "--json"], rows.clone()).await;
+    let show = run_words(&["show", PROJECT, "--json"], rows).await;
+    let purge = run_retained(
+        &words(&["purge", PROJECT, "--confirm", RAW]),
+        &Place::new(),
+        json!([deleted_row(PROJECT, RAW)]),
+        post(None, 200, json!({"name": RAW})),
+    )
+    .await;
+    for (output, name) in [(list, "/0/name"), (show, "/name"), (purge, "/name")] {
+        assert_eq!(output.exit, 0);
+        assert!(output
+            .stdout
+            .chars()
+            .all(|character| matches!(character, '\n' | ' '..='~')));
+        let printed: Value = serde_json::from_str(&output.stdout).expect("JSON output");
+        assert_eq!(printed.pointer(name), Some(&json!(RAW)));
+    }
+}
+
+#[tokio::test]
+async fn daemon_refusals_are_escaped_once() {
+    let refusal = json!({"detail": RAW});
+    let delete = run_write(
+        &words(&["delete", PROJECT, "--confirm", "plain"]),
+        "plain",
+        deletion(403, refusal.clone()),
+    )
+    .await;
+    assert_eq!(delete.stderr, format!("{SHOWN}\n"));
+    let purge = run_retained(
+        &words(&["purge", PROJECT, "--confirm", "plain"]),
+        &Place::new(),
+        json!([deleted_row(PROJECT, "plain")]),
+        post(None, 403, refusal),
+    )
+    .await;
+    assert_eq!(purge.stderr, format!("Purge failed: {SHOWN}\n"));
 }

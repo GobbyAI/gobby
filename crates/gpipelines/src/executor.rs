@@ -6,24 +6,26 @@
 //! 264-345`: the entry refusals (disabled, nesting depth, call-stack cycle, missing or
 //! terminal resume, concurrent failed resume), execution create or resume, child-session
 //! setup, the execution context, the three cancellation checkpoints, step-row replay,
-//! conditions, rendering, the `wait`, `exec`, `prompt` and `invoke_pipeline` handlers, step
-//! output classification, the failed-steps safety net, pipeline outputs, the failure handler
-//! and pipeline events.
+//! conditions, rendering, the `wait`, `exec`, `prompt`, `invoke_pipeline` and `mcp` handlers,
+//! step output classification, the failed-steps safety net, pipeline outputs, the failure
+//! handler and pipeline events.
 //!
 //! The approval gate, the approve and reject decisions and the expiry pass are in
 //! [`approvals`]; resuming an approved run is in [`decisions`].
 //!
-//! `mcp` steps, completion delivery and detached runs belong to later pairs. The collaborator
-//! seams are in [`host`], except the LLM and completion seams beside their handlers in
-//! [`prompt`] and [`wait`]. Without a wait host a `wait` step fails with Python's
-//! missing-registry text; an `mcp` step always fails with its missing-tool-proxy text.
-//! Nothing here is wired into the daemon yet. The executor never logs a rendered command.
+//! Completion delivery and detached runs belong to later pairs. The collaborator seams are in
+//! [`host`], except the LLM, completion and tool seams beside their handlers in [`prompt`],
+//! [`wait`] and [`mcp`]. Without a wait host a `wait` step fails with Python's missing-registry
+//! text; without a tool host an `mcp` step fails with its missing-tool-proxy text. Nothing here
+//! is wired into the daemon yet. The executor never logs a rendered command, a tool call or its
+//! reply.
 
 mod approvals;
 mod context;
 mod decisions;
 mod exec;
 mod host;
+mod mcp;
 mod nested;
 mod prompt;
 mod steps;
@@ -54,6 +56,7 @@ pub use host::{
     ApprovalGate, ApprovalRequired, BoxFuture, CompletionDelivery, ExecError, PipelineEvents,
     PipelineLoader, PipelineSessions, ProjectContext, RegisterSession, SessionRecord,
 };
+pub use mcp::{SdkReply, ToolCall, ToolCallFailure, ToolHost, ToolReply};
 pub use prompt::{PROMPT_STEP_CALLER, PromptFailure, PromptRunner, run_prompt_step};
 pub use wait::{WaitFailure, WaitHost, WaitRequest};
 
@@ -151,6 +154,7 @@ pub struct Executor {
     project: Option<Arc<dyn ProjectContext>>,
     delivery: Option<Arc<dyn CompletionDelivery>>,
     wait_host: Option<Arc<dyn WaitHost>>,
+    tool_host: Option<Arc<dyn ToolHost>>,
 }
 
 /// Names which collaborators are set; never prints a value.
@@ -167,6 +171,7 @@ impl fmt::Debug for Executor {
             .field("project", &self.project.is_some())
             .field("delivery", &self.delivery.is_some())
             .field("wait_host", &self.wait_host.is_some())
+            .field("tool_host", &self.tool_host.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -192,8 +197,8 @@ struct Run<'a> {
 impl Executor {
     /// An executor over `store` with the default [`PipelineConfig`], no LLM service, no
     /// loader, no event callback, no session manager, no project context, no completion
-    /// delivery and no wait host. `system_session_id` stands in for a missing caller session
-    /// (`gobby_core::hub_identity::system_session_id`).
+    /// delivery, no wait host and no tool host. `system_session_id` stands in for a missing
+    /// caller session (`gobby_core::hub_identity::system_session_id`).
     pub fn new(
         store: ExecutionStore,
         renderer: StepRenderer,
@@ -215,6 +220,7 @@ impl Executor {
             project: None,
             delivery: None,
             wait_host: None,
+            tool_host: None,
         }
     }
 
@@ -256,6 +262,12 @@ impl Executor {
     /// The completion registry that `wait` steps block on.
     pub fn with_wait_host(mut self, host: Arc<dyn WaitHost>) -> Self {
         self.wait_host = Some(host);
+        self
+    }
+
+    /// The tool proxy that `mcp` steps call.
+    pub fn with_tool_host(mut self, host: Arc<dyn ToolHost>) -> Self {
+        self.tool_host = Some(host);
         self
     }
 
@@ -420,8 +432,10 @@ impl Executor {
 
     /// The failure handler (`pipeline_executor.py:819-892`): mark the running step and the
     /// execution failed, then deliver, emit `pipeline_failed`, notify and close the session.
-    /// Storage failures inside the handler are ignored; the original error is returned.
-    async fn fail(&self, run: &mut Run<'_>, error: ExecError) -> ExecError {
+    /// The failed status write stores the error as the run's failure marker. When that write
+    /// errors, the effects still run and the caller receives the store error; any other
+    /// storage failure inside the handler is ignored and the original error is returned.
+    async fn fail(&self, run: &mut Run<'_>, mut error: ExecError) -> ExecError {
         let text = error.to_string();
         if let Some(step) = run.running_step {
             let update = crate::executions::StepUpdate {
@@ -432,17 +446,14 @@ impl Executor {
             let _ = self.store.update_step_execution(step, update).await;
         }
         let outputs = python_json(&json!({"error": text}));
-        if let Ok(Some(failed)) = self
+        match self
             .store
-            .update_execution_status(
-                run.execution.id,
-                ExecutionStatus::Failed,
-                None,
-                Some(&outputs),
-            )
+            .fail_execution(run.execution.id, Some(&outputs), &text)
             .await
         {
-            run.execution = failed;
+            Ok(Some(failed)) => run.execution = failed,
+            Ok(None) => {}
+            Err(store) => error = ExecError::Store(store),
         }
         if let Some(delivery) = &self.delivery {
             delivery

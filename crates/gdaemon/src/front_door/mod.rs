@@ -371,13 +371,18 @@ async fn serve_backend(
     request: Request<Body>,
 ) -> Response<Body> {
     let mut state = backend_state.clone();
-    let request = match claims::run_claims(table, &mut state, peer, request).await {
+    let mut request = match claims::run_claims(table, &mut state, peer, request).await {
         claims::Flow::Answer(response) => return response,
         claims::Flow::Continue(request) => request,
     };
     // An upgrade no claim answered splices to the worker; with no worker it answers 404.
+    // A worker may serve an upgrade request it does not upgrade as a plain one, so the
+    // forward screen holds here too.
     if ws::is_upgrade(request.headers()) {
-        if state.client.forwards() {
+        table.mark_screen(&mut request);
+        if let Some(refusal) = routes::screen_refusal(&mut request).await {
+            refusal
+        } else if state.client.forwards() {
             ws::splice(&state, request).await
         } else {
             health::not_found(&request)

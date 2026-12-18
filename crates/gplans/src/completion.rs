@@ -1,9 +1,9 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(unix)]
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 #[cfg(unix)]
-use gobby_core::git_checkout::Checkout;
+use gobby_core::git_checkout::{Checkout, Unavailable};
 
 use crate::document::PlanSectionDetails;
 
@@ -23,6 +23,9 @@ pub struct CoverageOwner<'a> {
 pub struct SectionCompletion<'a> {
     pub completed: BTreeSet<&'a str>,
     pub executed: BTreeSet<&'a str>,
+    /// Sections not yet completed whose sole, undelivered owner would complete them with a
+    /// landed commit, mapped to that owner's task ID.
+    pub awaiting_proof: BTreeMap<&'a str, String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -82,7 +85,6 @@ pub fn classify_section_completion<'a>(
         if let Some([owner]) = coverage.first().map(|(_, tasks)| tasks.as_slice())
             && owner.project_id == project_id
             && !matches!(owner.closed_reason, Some("superseded" | "wont_do" | "moot"))
-            && ((owner.is_closed && owner.closed_reason == Some("done")) || owner.has_landed_commit)
             && coverage.iter().all(
                 |(_, tasks)| matches!(tasks.as_slice(), [task] if task.task_id == owner.task_id),
             )
@@ -92,7 +94,15 @@ pub fn classify_section_completion<'a>(
                 .iter()
                 .all(|(label, _)| owner_labels.contains(label.as_str()))
             {
-                result.completed.insert(section_id);
+                if (owner.is_closed && owner.closed_reason == Some("done"))
+                    || owner.has_landed_commit
+                {
+                    result.completed.insert(section_id);
+                } else {
+                    result
+                        .awaiting_proof
+                        .insert(section_id, owner.task_id.to_owned());
+                }
             }
         }
     }
@@ -106,7 +116,68 @@ pub async fn has_landed_task_commit(
     validated_checkout: &Path,
     commit_ids: &[&str],
 ) -> bool {
-    if commit_ids.is_empty() {
+    prove_landed_task_commit(
+        shared_checkout,
+        validated_checkout,
+        commit_ids,
+        CommitIds::Exact,
+    )
+    .await
+}
+
+/// Prove landing using commit IDs recorded on a task, including legacy short IDs.
+#[cfg(unix)]
+pub async fn has_landed_recorded_task_commit(
+    shared_checkout: &Path,
+    validated_checkout: &Path,
+    commit_ids: &[&str],
+) -> bool {
+    prove_landed_task_commit(
+        shared_checkout,
+        validated_checkout,
+        commit_ids,
+        CommitIds::Recorded,
+    )
+    .await
+}
+
+/// Prove landing using a task's recorded commit IDs and its marked commits in shared history.
+#[cfg(unix)]
+pub async fn has_landed_marked_task_commit(
+    shared_checkout: &Path,
+    validated_checkout: &Path,
+    commit_ids: &[&str],
+    task_seq: Option<i64>,
+) -> bool {
+    prove_landed_task_commit(
+        shared_checkout,
+        validated_checkout,
+        commit_ids,
+        CommitIds::Marked(task_seq),
+    )
+    .await
+}
+
+#[cfg(unix)]
+enum CommitIds {
+    Exact,
+    Recorded,
+    /// Recorded IDs, then the commits the shared history marks with this task sequence.
+    Marked(Option<i64>),
+}
+
+#[cfg(unix)]
+async fn prove_landed_task_commit(
+    shared_checkout: &Path,
+    validated_checkout: &Path,
+    commit_ids: &[&str],
+    kind: CommitIds,
+) -> bool {
+    let task_seq = match kind {
+        CommitIds::Marked(task_seq) => task_seq,
+        CommitIds::Exact | CommitIds::Recorded => None,
+    };
+    if commit_ids.is_empty() && task_seq.is_none() {
         return false;
     }
     let Ok(shared) = Checkout::open(shared_checkout).await else {
@@ -115,18 +186,53 @@ pub async fn has_landed_task_commit(
     let Ok(validated) = Checkout::open(validated_checkout).await else {
         return false;
     };
+    // As in Python, the history is read before any candidate, and a failed read proves nothing.
+    let marked = match task_seq {
+        Some(seq) => match shared.task_marked_commits(seq).await {
+            Ok(marked) => marked,
+            Err(_) => return false,
+        },
+        None => Vec::new(),
+    };
 
-    for &oid in commit_ids {
-        match shared.is_exact_commit_ancestor_of_head(oid).await {
+    let recorded = commit_ids.iter().map(|&oid| (oid, true));
+    let found = marked.iter().map(|oid| (oid.as_str(), false));
+    for (oid, is_recorded) in recorded.chain(found) {
+        let full = if is_recorded && !matches!(kind, CommitIds::Exact) {
+            match expand_in_both(&shared, &validated, oid).await {
+                Ok(Some(full)) => full,
+                Ok(None) => continue,
+                Err(_) => return false,
+            }
+        } else {
+            Cow::Borrowed(oid)
+        };
+        match shared.is_exact_commit_ancestor_of_head(&full).await {
             Ok(true) => {}
             Ok(false) => continue,
             Err(_) => return false,
         }
-        match validated.is_exact_commit_ancestor_of_head(oid).await {
+        match validated.is_exact_commit_ancestor_of_head(&full).await {
             Ok(true) => return true,
             Ok(false) => {}
             Err(_) => return false,
         }
     }
     false
+}
+
+#[cfg(unix)]
+async fn expand_in_both<'a>(
+    shared: &Checkout,
+    validated: &Checkout,
+    oid: &'a str,
+) -> Result<Option<Cow<'a, str>>, Unavailable> {
+    let Some(full) = shared.expand_object_id(oid).await? else {
+        return Ok(None);
+    };
+    if validated.expand_object_id(oid).await?.as_deref() == Some(full.as_ref()) {
+        Ok(Some(full))
+    } else {
+        Ok(None)
+    }
 }

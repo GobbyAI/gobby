@@ -11,9 +11,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use base64::Engine as _;
-use rand::RngCore as _;
-
 pub use crate::constant_time_eq;
 
 /// The credential's file name under the Gobby home.
@@ -27,8 +24,6 @@ pub const STAGING_DIRNAME: &str = ".break_glass-staging";
 pub const MAX_BYTES: u64 = 4096;
 /// The credential's length: base64url without padding of 32 bytes (`token_urlsafe(32)`).
 const CREDENTIAL_LEN: usize = 43;
-/// The OS-random bytes one credential encodes.
-const RANDOM_BYTES: usize = 32;
 
 /// `home/break_glass`.
 pub fn path(home: &Path) -> PathBuf {
@@ -128,17 +123,10 @@ fn publish(temp: &Path, target: &Path) -> io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(temp)?;
-    file.write_all(new_credential().as_bytes())?;
+    file.write_all(crate::random_token::token_urlsafe().as_bytes())?;
     file.sync_all()?;
     drop(file);
     fs::hard_link(temp, target)
-}
-
-/// 43 characters: base64url without padding of 32 OS-random bytes (Python's `token_urlsafe(32)`).
-fn new_credential() -> String {
-    let mut bytes = [0_u8; RANDOM_BYTES];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// Syncs the home directory so the new link survives a crash, as Python fsyncs it.

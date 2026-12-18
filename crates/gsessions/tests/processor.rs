@@ -1249,6 +1249,9 @@ fn check_lifecycle_events(host: &FakeHost, expected: &Value, label: &str) {
                 ProcessorEvent::Usage(frame) => {
                     panic!("{label}: a frame without a ledger: {frame}")
                 }
+                ProcessorEvent::SessionUpdated(_) | ProcessorEvent::ActivityLineChanged(_) => {
+                    panic!("{label}: a session change without a ledger: {event:?}")
+                }
                 ProcessorEvent::Speech { .. } | ProcessorEvent::SessionMessage { .. } => {
                     return None;
                 }
@@ -1709,7 +1712,7 @@ fn interrupt_observation_refusal_reaches_handoff() -> anyhow::Result<()> {
 }
 
 /// Python's processor over the same steps. It leaves one entry per step: the usage frames it
-/// sent and the stored rows.
+/// sent, every notice about the session in the order sent and the stored rows.
 const PYTHON_LIVE: &str = r#"
 import asyncio
 import json
@@ -1746,9 +1749,15 @@ class Windows:
 class Socket:
     def __init__(self):
         self.frames = []
+        self.notices = []
 
     async def broadcast_token_event(self, payload):
-        self.frames.append(json.loads(json.dumps(payload, default=lambda v: v.isoformat())))
+        frame = json.loads(json.dumps(payload, default=lambda v: v.isoformat()))
+        self.frames.append(frame)
+        self.notices.append([frame["type"], frame.get("session_id")])
+
+    def session_changed(self, event, session_id):
+        self.notices.append([event, session_id])
 
     broadcast_session_usage_updated = broadcast_token_event
 
@@ -1761,9 +1770,9 @@ db = PostgresHubDatabase(os.environ["DATABASE_URL"])
 
 
 def start(socket):
-    return SessionMessageProcessor(
-        db, websocket_server=socket, session_manager=SessionManager(db)
-    )
+    manager = SessionManager(db)
+    manager.register_session_change_listener(socket.session_changed)
+    return SessionMessageProcessor(db, websocket_server=socket, session_manager=manager)
 
 
 def read(query):
@@ -1795,8 +1804,9 @@ async def main():
             with db.transaction() as conn:
                 conn.execute(values[0])
         stored = {**read(job["state"]), **read(job["extra"])}
-        trace.append({"frames": socket.frames, "stored": stored})
+        trace.append({"frames": socket.frames, "notices": socket.notices, "stored": stored})
         socket.frames = []
+        socket.notices = []
     return trace
 
 
@@ -1914,14 +1924,30 @@ impl Live {
                 "write" => fs::write(file(), string(&step[2]))?,
                 _ => as_owner(url, string(&step[1])).await?,
             }
-            trace.push(json!({"frames": frames(&host), "stored": stored(pool).await?}));
+            let events = host.take_events();
+            let stored = stored(pool).await?;
+            let (frames, notices) = (frames(&events), notices(&events));
+            trace.push(json!({"frames": frames, "notices": notices, "stored": stored}));
         }
         Ok(trace)
     }
 
+    /// [`Self::noticed`] without the notices.
+    fn traces(&self) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
+        let (python, ours) = self.noticed()?;
+        let quiet = |trace: Vec<Value>| {
+            let quiet = |mut entry: Value| {
+                entry.as_object_mut().map(|entry| entry.remove("notices"));
+                entry
+            };
+            trace.into_iter().map(quiet).collect()
+        };
+        Ok((quiet(python), quiet(ours)))
+    }
+
     /// Both traces, Python's first. In between, a first start of our processor reads the
     /// transcript again over the rows that Python left.
-    fn traces(&self) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
+    fn noticed(&self) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
         support::with_fixture("active", async |pool, url| {
             let pool = Arc::new(pool);
             let folder = TempDir::new()?;
@@ -1988,14 +2014,43 @@ async fn stored(pool: &Pool) -> anyhow::Result<Value> {
     Ok(state)
 }
 
-fn frames(host: &FakeHost) -> Vec<Value> {
-    host.take_events()
-        .into_iter()
+fn frames(events: &[ProcessorEvent]) -> Vec<Value> {
+    events
+        .iter()
         .filter_map(|event| match event {
-            ProcessorEvent::Usage(frame) => Some(frame),
+            ProcessorEvent::Usage(frame) => Some(frame.clone()),
             _ => None,
         })
         .collect()
+}
+
+/// The frames and session changes, named as Python sends them, in the order sent.
+fn notices(events: &[ProcessorEvent]) -> Vec<Value> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ProcessorEvent::Usage(frame) => Some(json!([frame["type"], frame["session_id"]])),
+            ProcessorEvent::SessionUpdated(id) => Some(json!(["session_updated", id])),
+            ProcessorEvent::ActivityLineChanged(id) => {
+                Some(json!(["session_activity_line_changed", id]))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// How many notices of `kind` each step sent.
+fn noticed(trace: &[Value], kind: &str) -> Vec<usize> {
+    let count = |entry: &Value| {
+        let notices = array(&entry["notices"]).iter();
+        notices.filter(|notice| notice[0] == kind).count()
+    };
+    trace.iter().map(count).collect()
+}
+
+fn notice_kinds(entry: &Value) -> Vec<&str> {
+    let notices = array(&entry["notices"]).iter();
+    notices.map(|notice| string(&notice[0])).collect()
 }
 
 fn frame_kinds(entry: &Value) -> Vec<&str> {
@@ -2289,11 +2344,134 @@ fn a_catch_up_shows_the_occupancy_at_the_tail() -> anyhow::Result<()> {
         &records,
         vec![json!(["register"]), json!(["pass"]), json!(["pass"])],
     );
-    let (python, ours) = live.traces()?;
+    let (python, ours) = live.noticed()?;
     assert_eq!(event_ids(&python[1]["stored"]), ["msg-1"]);
     assert_eq!(python[1]["stored"]["effort"], "high");
+    // The tail's effort is a change of its own, before the pass stores its text.
+    assert_eq!(noticed(&python, "session_updated"), [0, 1, 0]);
     assert_eq!(occupancies(&python), [None, Some(83), Some(83)]);
     assert_eq!(event_ids(&python[2]["stored"]), ["msg-1", "msg-2"]);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+/// A reply whose text is that of msg-1.
+fn same_text(id: &str) -> Value {
+    let tokens = json!({"input_tokens": 30, "output_tokens": 2,
+        "cache_read_input_tokens": 60, "cache_creation_input_tokens": 3});
+    usage::claude_call(id, yesterday(), OPUS, "Text of msg-1.", tokens)
+}
+
+#[test]
+fn a_pass_reports_only_an_activity_line_it_changed() -> anyhow::Result<()> {
+    let status = format!(
+        "UPDATE sessions SET status_line = 'Synthetic status' WHERE id = '{}'",
+        support::SESSION
+    );
+    let live = Live::claude(
+        &[call("msg-1", 10, 5)],
+        vec![
+            json!(["register"]),
+            json!(["pass"]),
+            append(&same_text("msg-2")),
+            json!(["pass"]),
+            json!(["sql", status]),
+            append(&same_text("msg-3")),
+            json!(["pass"]),
+        ],
+    );
+    let (python, ours) = live.noticed()?;
+    // The same text again changes nothing, unless a status line covers it.
+    assert_eq!(
+        noticed(&python, "session_activity_line_changed"),
+        [0, 1, 0, 0, 0, 0, 1]
+    );
+    assert_eq!(noticed(&python, "session_updated"), [0; 7]);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn a_restart_reports_the_activity_line_it_seeds() -> anyhow::Result<()> {
+    let cleared = format!(
+        "UPDATE sessions SET last_assistant_content = NULL WHERE id = '{}'",
+        support::SESSION
+    );
+    let live = Live::claude(
+        &[call("msg-1", 10, 5)],
+        vec![
+            json!(["register"]),
+            json!(["pass"]),
+            json!(["sql", cleared]),
+            json!(["restart"]),
+            json!(["register"]),
+            json!(["pass"]),
+        ],
+    );
+    let (python, ours) = live.noticed()?;
+    assert_eq!(
+        noticed(&python, "session_activity_line_changed"),
+        [0, 1, 0, 0, 1, 0]
+    );
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn a_pass_reports_only_an_effort_it_changed() -> anyhow::Result<()> {
+    let effort = |mut record: Value, effort: &str| {
+        record["effort"] = json!(effort);
+        record
+    };
+    let live = Live::claude(
+        &[effort(call("msg-1", 10, 5), "low")],
+        vec![
+            json!(["register"]),
+            json!(["pass"]),
+            append(&effort(call("msg-2", 20, 60), "low")),
+            json!(["pass"]),
+            append(&effort(call("msg-3", 30, 80), "high")),
+            json!(["pass"]),
+        ],
+    );
+    let (python, ours) = live.noticed()?;
+    assert_eq!(noticed(&python, "session_updated"), [0, 1, 0, 0, 0, 1]);
+    // The effort is stored with the usage, and the text after the frames.
+    assert_eq!(
+        notice_kinds(&python[1]),
+        [
+            "session_updated",
+            "token_event",
+            "session_usage_updated",
+            "session_activity_line_changed"
+        ]
+    );
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn a_pass_reports_only_a_model_it_changed() -> anyhow::Result<()> {
+    let unmetered = |id: &str| {
+        let mut reply = call(id, 0, 0);
+        reply["message"]["usage"] = Value::Null;
+        reply
+    };
+    let live = Live {
+        model: None,
+        ..Live::claude(
+            &[unmetered("msg-1")],
+            vec![
+                json!(["register"]),
+                json!(["pass"]),
+                append(&unmetered("msg-2")),
+                json!(["pass"]),
+            ],
+        )
+    };
+    let (python, ours) = live.noticed()?;
+    assert_eq!(python[1]["stored"]["session"]["model"], OPUS);
+    assert_eq!(noticed(&python, "session_updated"), [0, 1, 0, 0]);
     assert_eq!(ours, python);
     Ok(())
 }

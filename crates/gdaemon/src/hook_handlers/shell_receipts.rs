@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -27,6 +28,8 @@ mod tests;
 
 pub use job_tree::JobTree;
 pub use store::OwnedPath;
+#[cfg(unix)]
+pub(crate) use store::held_fingerprint;
 
 #[derive(Clone, Copy)]
 pub struct ShellCheckout<'a> {
@@ -66,14 +69,14 @@ pub trait ShellWriteLedger: Send + Sync {
 
 /// Dormant owner bound to the admitted project and the actual host.
 pub struct ShellReceiptOwner<L> {
-    pool: Pool,
+    pool: Arc<Pool>,
     ledger: L,
     scope: HookMutationScope,
     local_machine: Uuid,
 }
 
 impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
-    pub fn new(pool: Pool, ledger: L, scope: HookMutationScope, local_machine: Uuid) -> Self {
+    pub fn new(pool: Arc<Pool>, ledger: L, scope: HookMutationScope, local_machine: Uuid) -> Self {
         Self {
             pool,
             ledger,

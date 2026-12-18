@@ -11,6 +11,7 @@
 
 mod snapshot;
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -20,12 +21,15 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use crate::files_home::Identity;
-use crate::git_child::run_git_in_held_directory;
+use crate::git_child::{run_git_in_held_directory, run_git_in_held_directory_capped};
 
 /// The status family's deadline, as Python's worktree status gives each command.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
 /// The ref and ancestry family's deadline, as Python's merge-state reads give each command.
 const REF_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most bytes the task-marker history read keeps from each pipe. Its subjects are repository
+/// content, so one read must not hold an unbounded amount of it in the daemon. Python has no cap.
+const HISTORY_CAP: u64 = 16 * 1024 * 1024;
 
 /// The read cannot answer: the checkout failed verification, holds metadata the snapshot does
 /// not carry, or Git failed or ran out of time.
@@ -175,7 +179,7 @@ impl Checkout {
 
     /// Check a full commit object ID against this snapshot's HEAD.
     pub async fn is_exact_commit_ancestor_of_head(&self, oid: &str) -> Result<bool, Unavailable> {
-        if oid.len() != self.oid_hex_len || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if !self.is_full_oid(oid) {
             return Ok(false);
         }
         // A quiet exit 1 from the existence check means this candidate is absent.
@@ -203,6 +207,100 @@ impl Checkout {
         self.is_ancestor(oid, "HEAD").await
     }
 
+    /// Expand a unique hexadecimal object prefix. Full IDs pass through without a lookup.
+    pub async fn expand_object_id<'a>(
+        &self,
+        oid: &'a str,
+    ) -> Result<Option<Cow<'a, str>>, Unavailable> {
+        // Git requires four hexadecimal digits to disambiguate an object prefix.
+        if !(4..=self.oid_hex_len).contains(&oid.len())
+            || !oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Ok(None);
+        }
+        if oid.len() == self.oid_hex_len {
+            return Ok(Some(Cow::Borrowed(oid)));
+        }
+
+        let disambiguate = format!("--disambiguate={oid}");
+        let output = self.run(&["rev-parse", &disambiguate], REF_TIMEOUT).await?;
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Err(Unavailable);
+        }
+        if output.stdout.is_empty() {
+            return Ok(None);
+        }
+        let matches = std::str::from_utf8(&output.stdout)
+            .map_err(|_| Unavailable)?
+            .strip_suffix('\n')
+            .ok_or(Unavailable)?;
+        let mut full_id = None;
+        for full in matches.split('\n') {
+            if !self.is_full_oid(full) || !full[..oid.len()].eq_ignore_ascii_case(oid) {
+                return Err(Unavailable);
+            }
+            if full_id.replace(full).is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(full_id.map(|full| Cow::Owned(full.to_owned())))
+    }
+
+    fn is_full_oid(&self, oid: &str) -> bool {
+        oid.len() == self.oid_hex_len && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+
+    /// Full IDs of the commits reachable from `HEAD` whose subject starts with a task marker,
+    /// `[<name>-#<seq>]` followed by whitespace. Subjects never leave this read. Lines are cut
+    /// and whitespace is judged as Python's `str.splitlines` and `\s` do, which the plan
+    /// validator this ports applies to the same `git log` output. Output past
+    /// [`HISTORY_CAP`] on either pipe makes the read unavailable.
+    pub async fn task_marked_commits(&self, seq: i64) -> Result<Vec<String>, Unavailable> {
+        let marker = format!("-#{seq}]");
+        let grep = format!("--grep={marker}");
+        let output = self
+            .run_capped(
+                &[
+                    "log",
+                    "HEAD",
+                    "--format=%H%x00%s",
+                    "--fixed-strings",
+                    &grep,
+                    "--",
+                ],
+                REF_TIMEOUT,
+                HISTORY_CAP,
+            )
+            .await?;
+        let stdout = String::from_utf8(success(output)?).map_err(|_| Unavailable)?;
+        let name_end = &marker[..marker.len() - 1];
+        let mut commits = Vec::new();
+        for record in stdout.split('\n').filter(|record| !record.is_empty()) {
+            let line = record
+                .split(is_python_line_break)
+                .next()
+                .unwrap_or_default();
+            let Some((oid, subject)) = line.split_once('\0') else {
+                continue;
+            };
+            if !self.is_full_oid(oid) {
+                return Err(Unavailable);
+            }
+            let marked = subject
+                .strip_prefix('[')
+                .and_then(|rest| rest.split_once(']'))
+                .is_some_and(|(name, tail)| {
+                    name.len() > name_end.len()
+                        && name.ends_with(name_end)
+                        && tail.chars().next().is_some_and(is_python_space)
+                });
+            if marked {
+                commits.push(oid.to_owned());
+            }
+        }
+        Ok(commits)
+    }
+
     /// `git for-each-ref --format=%(refname:short)`, one name per ref.
     pub async fn short_ref_names(&self) -> Result<Vec<String>, Unavailable> {
         let output = self
@@ -223,6 +321,22 @@ impl Checkout {
         self.confirm()?;
         let root = OwnedFd::from(self.root.try_clone().map_err(|_| Unavailable)?);
         let output = run_git_in_held_directory(&root, self.command(args), timeout)
+            .await
+            .map_err(|_| Unavailable)?;
+        self.confirm()?;
+        Ok(output)
+    }
+
+    /// [`Checkout::run`] keeping at most `cap` bytes from each pipe; more is unavailable.
+    async fn run_capped(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        cap: u64,
+    ) -> Result<Output, Unavailable> {
+        self.confirm()?;
+        let root = OwnedFd::from(self.root.try_clone().map_err(|_| Unavailable)?);
+        let output = run_git_in_held_directory_capped(&root, self.command(args), timeout, cap)
             .await
             .map_err(|_| Unavailable)?;
         self.confirm()?;
@@ -269,6 +383,19 @@ impl Checkout {
             && snapshot::path_identity(&self.objects).ok() == Some(self.objects_identity);
         same.then_some(()).ok_or(Unavailable)
     }
+}
+
+/// The characters Python's `str.splitlines` breaks a line at, besides `\n`.
+fn is_python_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// Python's `\s` on text: Unicode whitespace plus the separators `\x1c` to `\x1f`.
+fn is_python_space(c: char) -> bool {
+    c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
 }
 
 fn success(output: Output) -> Result<Vec<u8>, Unavailable> {

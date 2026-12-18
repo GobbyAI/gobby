@@ -371,6 +371,30 @@ async fn operator_resolves_local_explicit_and_named_projects() {
 }
 
 #[tokio::test]
+async fn operator_escapes_the_project_argument_it_compares_unescaped() {
+    const RAW: &str = "é\n\u{1b}\u{202e}";
+    const SHOWN: &str = r"é\n\u{1b}\u{202e}";
+    let daemon = MockDaemon::start("operator").await;
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let row = json!({"id": PROJECT, "name": RAW});
+
+    daemon.enqueue("GET", "/api/projects", 200, json!([row]));
+    let found = client.resolve_project(cwd.path(), Some(RAW)).await;
+    assert_eq!(found.expect("named project").as_deref(), Some(PROJECT));
+
+    for (rows, problem) in [(json!([]), "unknown"), (json!([row, row]), "ambiguous")] {
+        daemon.enqueue("GET", "/api/projects", 200, rows);
+        let error = client
+            .resolve_project(cwd.path(), Some(RAW))
+            .await
+            .expect_err("unresolved project");
+        assert_eq!(error.code, 2);
+        assert_eq!(error.message, format!("{problem} project: {SHOWN}"));
+    }
+}
+
+#[tokio::test]
 async fn operator_preserves_project_header_and_does_not_follow_redirect() {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await

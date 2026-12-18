@@ -39,6 +39,8 @@ use uuid::Uuid;
 
 #[path = "termination/blocked_run.rs"]
 mod blocked_run;
+#[path = "termination/execution.rs"]
+mod execution;
 #[path = "termination/host_binding.rs"]
 mod host_binding;
 #[path = "termination/release.rs"]

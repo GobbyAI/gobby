@@ -61,11 +61,7 @@ assert os.read(int(os.environ['GOBBY_SUPERVISOR_FD']),4096).endswith(b'\n')
     let mut backend = BackendChild::spawn(&config, None).await?;
     let status = timeout(Duration::from_secs(10), backend.child.wait()).await??;
     backend.finish_stderr().await;
-    assert!(
-        status.success(),
-        "backend stderr: {}",
-        backend.last_line.borrow().as_str()
-    );
+    assert!(status.success(), "the backend exited with {status}");
     drop(inherited);
     Ok(())
 }
@@ -1514,11 +1510,7 @@ async fn run_probe(
     let mut child = BackendChild::spawn_fenced(config, source, Some(PROBE_EPOCH)).await?;
     let status = timeout(Duration::from_secs(10), child.child.wait()).await??;
     child.finish_stderr().await;
-    assert!(
-        status.success(),
-        "the probe exited with {status}: {}",
-        child.last_line.borrow().as_str()
-    );
+    assert!(status.success(), "the probe exited with {status}");
     let recorded = std::fs::read_to_string(config.home.join("probe.txt"))?;
     Ok((child, recorded))
 }

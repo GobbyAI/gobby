@@ -202,6 +202,7 @@ fn dormant_dispatch_composes_all_opted_in_owners() -> anyhow::Result<()> {
                         activity_pulse: &pulse,
                         native_bindings: &reads,
                         activation: &activation,
+                        test_discovery: None,
                     },
                 ).await;
                 let client = pool.get().await?;
@@ -298,6 +299,7 @@ fn dormant_dispatch_composes_all_opted_in_owners() -> anyhow::Result<()> {
                         activity_pulse: &pulse,
                         native_bindings: &reads,
                         activation: &activation,
+                        test_discovery: None,
                     },
                 ).await?;
                 assert_eq!(response.decision, HookDecision::Allow);

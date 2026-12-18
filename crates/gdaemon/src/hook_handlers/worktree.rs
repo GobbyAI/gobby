@@ -70,9 +70,9 @@ impl fmt::Display for WorktreeFailure {
 
 impl std::error::Error for WorktreeFailure {}
 
-type Effect<T> = Result<T, WorktreeFailure>;
+pub(crate) type Effect<T> = Result<T, WorktreeFailure>;
 
-pub trait WorktreePorts {
+pub trait WorktreePorts: Sync {
     fn scope(&self) -> HookScope;
     fn registry_enabled(&self) -> bool;
     fn resolve_create_project(
@@ -117,6 +117,19 @@ pub trait WorktreePorts {
         request: &CreateCheckout<'_>,
         project_id: Uuid,
     ) -> impl Future<Output = Effect<Uuid>> + Send;
+    fn replace_record(
+        &self,
+        request: &CreateCheckout<'_>,
+        existing: Option<&Record>,
+        project_id: Uuid,
+    ) -> impl Future<Output = Effect<Uuid>> + Send {
+        async move {
+            if let Some(record) = existing {
+                self.delete_record(record.id).await?;
+            }
+            self.create_record(request, project_id).await
+        }
+    }
     fn copy_project_metadata(
         &self,
         request: &CreateCheckout<'_>,
@@ -369,10 +382,7 @@ async fn register_checkout(
     existing: Option<&Record>,
     project_id: Uuid,
 ) -> Effect<Uuid> {
-    if let Some(record) = existing {
-        ports.delete_record(record.id).await?;
-    }
-    ports.create_record(request, project_id).await
+    ports.replace_record(request, existing, project_id).await
 }
 
 async fn remove_checkout(

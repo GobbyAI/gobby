@@ -389,3 +389,403 @@ fn settlement_unwind_records_installed_members() {
         "fixture-commit"
     );
 }
+
+#[cfg(unix)]
+fn stage_companion(install: &Install, name: &str) -> (StagedCandidate, ReleaseIdentity) {
+    use super::super::stage::{ComponentStageRequest, stage_component_with};
+
+    let source = install.root.path().join(name);
+    fs::write(&source, b"unsigned").unwrap();
+    fs::write(install.binary(name), b"outgoing").unwrap();
+    let identity = ReleaseIdentity {
+        version: VERSION.into(),
+        source_identity: "fixture-source".into(),
+        artifact_sha256: super::super::release::file_digest(&source).unwrap(),
+    };
+    let staged = stage_component_with(
+        ComponentStageRequest {
+            member: name,
+            source: &source,
+            bin_dir: &install.bin,
+            identity: &identity,
+        },
+        |path| fs::write(path, b"signed").map_err(|error| error.to_string()),
+        |_| Some(VERSION.into()),
+    )
+    .unwrap();
+    (staged, identity)
+}
+
+#[cfg(unix)]
+fn companion_request<'a>(
+    install: &'a Install,
+    staged: &'a StagedCandidate,
+) -> ComponentSwapRequest<'a> {
+    ComponentSwapRequest {
+        bin_dir: &install.bin,
+        staged,
+        hold_token: None,
+        source_commit: Some("fixture-commit"),
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_swap_uses_signed_inode_and_records_unsigned_receipt() {
+    use std::os::unix::fs::MetadataExt;
+
+    for name in ["gclient", "gmcp", "gterm"] {
+        let install = Install::new();
+        let (staged, identity) = stage_companion(&install, name);
+        let staged_inode = fs::metadata(staged.path()).unwrap().ino();
+        let outgoing = fs::File::open(install.binary(name)).unwrap();
+        let report = swap_component_with(companion_request(&install, &staged), |_| {
+            Some("1.2.2".into())
+        });
+
+        assert_eq!(report.promoted, [name], "{report:?}");
+        assert!(report.failure.is_none(), "{report:?}");
+        assert_eq!(fs::read(install.binary(name)).unwrap(), b"signed");
+        assert_eq!(
+            fs::metadata(install.binary(name)).unwrap().ino(),
+            staged_inode
+        );
+        assert_ne!(outgoing.metadata().unwrap().ino(), staged_inode);
+        let current: Value =
+            serde_json::from_slice(&fs::read(install.receipt(name)).unwrap()).unwrap();
+        assert_eq!(current, serde_json::to_value(identity).unwrap());
+        let state = install.state();
+        assert_eq!(state["installed"][name]["source_commit"], "fixture-commit");
+        assert_eq!(
+            state["installed"][name]["sha256"],
+            super::super::release::file_digest(&install.binary(name)).unwrap()
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_swap_refuses_coherent_member_before_probing() {
+    let install = Install::new();
+    let staged = install.stage("gcode");
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        panic!("coherent stage must not be probed")
+    });
+
+    assert_companion_refusal(&install, "gcode", &report, "provide a staged companion");
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_swap_refuses_changed_signed_bytes_before_probing() {
+    let install = Install::new();
+    let (staged, _) = stage_companion(&install, "gmcp");
+    fs::write(staged.path(), b"changed after signing").unwrap();
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        panic!("changed stage must not be probed")
+    });
+
+    assert_companion_refusal(&install, "gmcp", &report, "signed executable differs");
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_swap_refuses_symlink_replacing_stage_before_probing() {
+    let install = Install::new();
+    let (staged, _) = stage_companion(&install, "gmcp");
+    let target = install.root.path().join("same-signed-bytes");
+    fs::write(&target, b"signed").unwrap();
+    fs::remove_file(staged.path()).unwrap();
+    std::os::unix::fs::symlink(&target, staged.path()).unwrap();
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        panic!("symlink stage must not be probed")
+    });
+
+    assert_companion_refusal(&install, "gmcp", &report, "symbolic links");
+    assert_eq!(fs::read(target).unwrap(), b"signed");
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_swap_rechecks_hold_and_burn_before_retention() {
+    let install = Install::new();
+    let (staged, _) = stage_companion(&install, "gterm");
+    fs::create_dir(install.bin.join("generations")).unwrap();
+    for (state, message, hold_token) in [
+        (
+            json!({"hold": {"token": "required", "expires_at": "2999-01-01T00:00:00Z", "first_seq": 1}}),
+            "held",
+            None,
+        ),
+        (
+            json!({"hold": {"token": "required", "expires_at": "2999-01-01T00:00:00Z", "first_seq": 1}}),
+            "held",
+            Some("wrong-secret"),
+        ),
+        (json!({"burned": {"gterm": {VERSION: {}}}}), "burned", None),
+    ] {
+        let bytes = serde_json::to_vec(&state).unwrap();
+        fs::write(install.state_path(), &bytes).unwrap();
+        let request = ComponentSwapRequest {
+            hold_token,
+            ..companion_request(&install, &staged)
+        };
+        let report = swap_component_with(request, |_| {
+            panic!("hold and burn must refuse before probing")
+        });
+
+        assert_companion_refusal(&install, "gterm", &report, message);
+        assert!(!format!("{report:?}").contains("wrong-secret"));
+        assert_eq!(fs::read(install.state_path()).unwrap(), bytes);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_swap_rechecks_same_version_source_before_retention() {
+    let install = Install::new();
+    let (staged, _) = stage_companion(&install, "gclient");
+    let previous = json!({"version": VERSION, "source_identity": "other-source"});
+    let previous = serde_json::to_vec(&previous).unwrap();
+    fs::write(install.receipt("gclient"), &previous).unwrap();
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        Some(VERSION.into())
+    });
+
+    assert_companion_refusal(&install, "gclient", &report, "changed or unverified source");
+    assert_eq!(fs::read(install.receipt("gclient")).unwrap(), previous);
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_swap_matches_legacy_stamp_to_unsigned_bytes() {
+    let install = Install::new();
+    let (staged, identity) = stage_companion(&install, "gmcp");
+    fs::write(
+        install.bin.join(".gmcp-source-sha256"),
+        &identity.artifact_sha256,
+    )
+    .unwrap();
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        Some(VERSION.into())
+    });
+
+    assert_eq!(report.promoted, ["gmcp"], "{report:?}");
+    let current: Value =
+        serde_json::from_slice(&fs::read(install.receipt("gmcp")).unwrap()).unwrap();
+    assert_eq!(current["artifact_sha256"], identity.artifact_sha256);
+    assert_eq!(
+        current["source_identity"],
+        format!("artifact:{}", identity.artifact_sha256)
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_swap_settles_version_and_unsigned_source_stamps_by_new_inode() {
+    use std::os::unix::fs::MetadataExt;
+
+    for name in ["gclient", "gmcp", "gterm"] {
+        let install = Install::new();
+        let (staged, identity) = stage_companion(&install, name);
+        let version_stamp = install.bin.join(format!(".{name}-version"));
+        fs::write(&version_stamp, b"1.2.2\n").unwrap();
+        let outgoing_stamp = fs::File::open(&version_stamp).unwrap();
+        let report = swap_component_with(companion_request(&install, &staged), |_| {
+            Some("1.2.2".into())
+        });
+
+        assert_eq!(report.promoted, [name], "{report:?}");
+        assert!(report.failure.is_none(), "{report:?}");
+        assert_eq!(
+            fs::read(&version_stamp).unwrap(),
+            format!("{VERSION}\n").as_bytes()
+        );
+        assert_eq!(
+            fs::read(install.bin.join(format!(".{name}-source-sha256"))).unwrap(),
+            format!("{}\n", identity.artifact_sha256).as_bytes()
+        );
+        assert_ne!(
+            fs::metadata(&version_stamp).unwrap().ino(),
+            outgoing_stamp.metadata().unwrap().ino()
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_settlement_failure_keeps_promoted_member_and_still_records() {
+    let install = Install::new();
+    let (staged, identity) = stage_companion(&install, "gterm");
+    let blocked = install.bin.join(".gterm-version");
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("occupied"), b"").unwrap();
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        Some("1.2.2".into())
+    });
+
+    assert_eq!(report.promoted, ["gterm"], "{report:?}");
+    assert!(
+        matches!(
+            &report.failure,
+            Some(SwapFailure::Settlement { unsettled, earlier_swap: None, .. })
+                if unsettled == &["gterm"]
+        ),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.to_string().contains("stamps unsettled for gterm")),
+        "{report:?}"
+    );
+    assert_eq!(fs::read(install.binary("gterm")).unwrap(), b"signed");
+    assert_eq!(
+        fs::read(install.bin.join(".gterm-source-sha256")).unwrap(),
+        format!("{}\n", identity.artifact_sha256).as_bytes()
+    );
+    let current: Value =
+        serde_json::from_slice(&fs::read(install.receipt("gterm")).unwrap()).unwrap();
+    assert_eq!(current, serde_json::to_value(identity).unwrap());
+    let state = install.state();
+    assert_eq!(
+        state["installed"]["gterm"]["source_commit"],
+        "fixture-commit"
+    );
+    assert_eq!(
+        state["installed"]["gterm"]["sha256"],
+        super::super::release::file_digest(&install.binary("gterm")).unwrap()
+    );
+}
+
+#[cfg(unix)]
+fn entries(directory: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_stage_refuses_missing_bin_dir_before_writing() {
+    let install = Install::new();
+    let bin_dir = install.root.path().join("absent");
+
+    let error = refused_stage(&install, &bin_dir);
+
+    assert!(error.contains("bin directory does not exist"), "{error}");
+    assert!(!bin_dir.exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_stage_refuses_untrusted_ancestor_before_writing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let install = Install::new();
+    fs::set_permissions(install.root.path(), fs::Permissions::from_mode(0o777)).unwrap();
+
+    let error = refused_stage(&install, &install.bin);
+
+    assert!(error.contains("writable only by its owner"), "{error}");
+    assert!(
+        entries(&install.bin).is_empty(),
+        "{:?}",
+        entries(&install.bin)
+    );
+}
+
+#[cfg(unix)]
+fn refused_stage(install: &Install, bin_dir: &Path) -> String {
+    use super::super::stage::{ComponentStageRequest, stage_component_with};
+
+    let source = install.root.path().join("gterm");
+    fs::write(&source, b"unsigned").unwrap();
+    let identity = ReleaseIdentity {
+        version: VERSION.into(),
+        source_identity: "fixture-source".into(),
+        artifact_sha256: super::super::release::file_digest(&source).unwrap(),
+    };
+    stage_component_with(
+        ComponentStageRequest {
+            member: "gterm",
+            source: &source,
+            bin_dir,
+            identity: &identity,
+        },
+        |path| fs::write(path, b"signed").map_err(|error| error.to_string()),
+        |_| Some(VERSION.into()),
+    )
+    .expect_err("an untrusted bin dir must refuse staging")
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_swap_refuses_untrusted_ancestor_before_lock_or_generation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let install = Install::new();
+    let (staged, _) = stage_companion(&install, "gmcp");
+    let before = entries(&install.bin);
+    fs::set_permissions(install.root.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        Some("1.2.2".into())
+    });
+
+    assert_companion_refusal(&install, "gmcp", &report, "writable only by its owner");
+    assert_eq!(entries(&install.bin), before);
+}
+
+#[test]
+#[cfg(unix)]
+fn workspace_swap_refuses_untrusted_ancestor_before_lock_or_generation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let install = Install::new();
+    let stage = install.stage("gcode");
+    let receipt = receipt();
+    let before = entries(&install.bin);
+    fs::set_permissions(install.root.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    let report = swap_staged(install.request(&[member(&stage, &receipt)]), |_, _| Ok(()));
+
+    assert!(report.promoted.is_empty(), "{report:?}");
+    assert!(
+        report
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.to_string().contains("writable only by its owner")),
+        "{report:?}"
+    );
+    assert_eq!(fs::read(install.binary("gcode")).unwrap(), b"outgoing");
+    assert_eq!(
+        fs::read(install.receipt("gcode")).unwrap(),
+        OUTGOING_RECEIPT
+    );
+    assert_eq!(entries(&install.bin), before);
+}
+
+#[cfg(unix)]
+fn assert_companion_refusal(install: &Install, name: &str, report: &SwapReport, reason: &str) {
+    assert!(report.promoted.is_empty(), "{report:?}");
+    assert!(
+        report
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.to_string().contains(reason)),
+        "{report:?}"
+    );
+    assert_eq!(fs::read(install.binary(name)).unwrap(), b"outgoing");
+    for stamp in [format!(".{name}-version"), format!(".{name}-source-sha256")] {
+        assert!(
+            !install.bin.join(&stamp).exists(),
+            "{stamp} written before admission"
+        );
+    }
+    if let Ok(mut entries) = fs::read_dir(install.bin.join("generations")) {
+        assert!(entries.all(|entry| !entry.unwrap().file_type().unwrap().is_dir()));
+    }
+}

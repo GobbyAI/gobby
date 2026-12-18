@@ -1,11 +1,15 @@
 //! One-shot workspace commands. Parsing is kept separate from the TUI startup parser.
 
+pub mod comms;
+pub mod cron;
 mod help;
+pub mod mcp_proxy;
 pub mod memory;
 pub mod operator;
 mod refs;
 pub mod rules;
 pub mod sessions;
+pub mod skills;
 mod verbs;
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -88,10 +88,7 @@ def report_managed_health(ctx: click.Context) -> None:
         ctx.exit(1)
     if payload["status"] == "degraded":
         click.echo("Gobby daemon: degraded")
-        services = payload.get("degraded_services")
-        if isinstance(services, list) and all(isinstance(service, str) for service in services):
-            if services:
-                click.echo(f"  Degraded services: {', '.join(services)}")
+        _echo_degraded_services(payload)
         hook_runtime = payload.get("hook_runtime")
         if isinstance(hook_runtime, dict):
             for key in ("state", "detail"):
@@ -100,6 +97,13 @@ def report_managed_health(ctx: click.Context) -> None:
         ctx.exit(1)
     click.echo("Gobby daemon: healthy (daemon API)")
     ctx.exit(0)
+
+
+def _echo_degraded_services(payload: dict[str, object]) -> None:
+    services = payload.get("degraded_services")
+    if isinstance(services, list) and all(isinstance(service, str) for service in services):
+        if services:
+            click.echo(f"  Degraded services: {', '.join(services)}")
 
 
 @click.command()
@@ -152,6 +156,7 @@ def health(ctx: click.Context) -> None:
                 click.echo(f"Gobby daemon: degraded (PID: {pid}, hook runtime: {runtime_state})")
                 if isinstance(hook_runtime, dict) and isinstance(hook_runtime.get("detail"), str):
                     click.echo(f"  {hook_runtime['detail']}")
+                _echo_degraded_services(health_payload)
                 sys.exit(1)
             try:
                 proc = psutil.Process(pid)

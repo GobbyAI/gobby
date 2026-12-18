@@ -296,7 +296,7 @@ async fn start_refusal_is_not_respawned() -> Result<()> {
         let (_shutdown, rx) = watch::channel(false);
         assert_eq!(timeout(Duration::from_secs(10), supervisor.run(rx.clone())).await??,
             SupervisorExit::Refused);
-        assert_eq!(*supervisor.subscribe().borrow(), BackendStatus::Refused { reason: "schema mismatch".into() });
+        assert_eq!(*supervisor.subscribe().borrow(), BackendStatus::Refused { reason: EXIT_78_REASON.into() });
         assert_eq!(fs::read_to_string(home.path().join("starts"))?, "x");
         assert_eq!(supervisor.run(rx).await?, SupervisorExit::Refused);
         assert_eq!(fs::read_to_string(home.path().join("starts"))?, "x");
@@ -304,6 +304,70 @@ async fn start_refusal_is_not_respawned() -> Result<()> {
             "refused supervisor keeps machine-local PID claim");
         Ok(())
     }).await
+}
+
+/// The public reason of a backend that exited with status 78, whatever it printed.
+const EXIT_78_REASON: &str = "backend exited with status 78; see the daemon log";
+
+#[tokio::test]
+async fn exit_78_refusal_serves_no_child_output_before_authentication() -> Result<()> {
+    const CHILD_LINE: &str = "refused: /fixture/private/marker.yaml";
+    database_case(async |db| {
+        let home = TempDir::new()?;
+        let script = format!("import sys; print('{CHILD_LINE}', file=sys.stderr); sys.exit(78)");
+        let mut supervisor = db
+            .supervisor_for_mode(home.path(), &script, RunnerMode::Rust, |_| {})
+            .await?;
+        let (_shutdown, rx) = watch::channel(false);
+        assert_eq!(
+            timeout(Duration::from_secs(10), supervisor.run(rx)).await??,
+            SupervisorExit::Refused
+        );
+
+        let door = super::startup_sequence::door_over(supervisor.subscribe());
+        let path = "/api/refusal-fixture";
+        let get = Request::get(path).body(Body::empty())?;
+        let preflight = Request::options(path)
+            .header("origin", "http://localhost:5173")
+            .header("access-control-request-method", "GET")
+            .body(Body::empty())?;
+        for (name, request) in [("request", get), ("preflight", preflight)] {
+            let (status, _headers, body) = super::front_door::door_answer(&door, request).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{name}");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body)?,
+                json!({"error": "backend_refused", "status": "unavailable", "backend": {
+                    "state": "refused", "refusal": EXIT_78_REASON, "target": "127.0.0.1:1"
+                }}),
+                "{name}"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// The refusal points to the daemon log, so the child's own line must still be there. The daemon
+/// writes it to its stderr, which only a separate process can show.
+#[test]
+fn exit_78_child_line_still_reaches_the_daemon_stderr() -> Result<()> {
+    if std::env::var_os("DATABASE_URL").is_none() {
+        eprintln!("DATABASE_URL unset; skipping isolated PostgreSQL lifecycle test");
+        return Ok(());
+    }
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "lifecycle::start_refusal_is_not_respawned",
+            "--nocapture",
+        ])
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.lines().any(|line| line == "schema mismatch"),
+        "{stderr}"
+    );
+    Ok(())
 }
 
 #[tokio::test]

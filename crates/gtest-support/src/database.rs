@@ -329,13 +329,32 @@ async fn reap_roles(client: &Client) -> Result<Vec<String>, DatabaseError> {
     let mut dropped = Vec::new();
     for row in rows {
         let name: String = row.get(0);
-        client
+        let Err(error) = client
             .batch_execute(&format!("DROP ROLE IF EXISTS \"{name}\""))
             .await
-            .map_err(|error| postgres("DROP ROLE of a dropped test database", &error))?;
-        dropped.push(name);
+        else {
+            dropped.push(name);
+            continue;
+        };
+        // Concurrent harness runs reap the same hub, and a drop that races another session's
+        // drop of the same role fails even with IF EXISTS. Only a role that is gone now was
+        // taken by the other session; any other failure stands.
+        if role_exists(client, &name).await? {
+            return Err(postgres("DROP ROLE of a dropped test database", &error));
+        }
     }
     Ok(dropped)
+}
+
+async fn role_exists(client: &Client, name: &str) -> Result<bool, DatabaseError> {
+    client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)",
+            &[&name],
+        )
+        .await
+        .map(|row| row.get(0))
+        .map_err(|error| postgres("check a principal role after a failed drop", &error))
 }
 
 /// Whether a database named `name` exists on the hub.
@@ -476,9 +495,15 @@ async fn connect(url: &str, context: &str) -> Result<Client, DatabaseError> {
     Ok(client)
 }
 
+/// The server's SQLSTATE and message when Postgres refused the statement; the client error's
+/// own text otherwise (its display of a server error is only "db error").
 fn postgres(context: &str, error: &tokio_postgres::Error) -> DatabaseError {
+    let message = match error.as_db_error() {
+        Some(db) => format!("{db} (SQLSTATE {})", db.code().code()),
+        None => error.to_string(),
+    };
     DatabaseError::Postgres {
         context: context.to_owned(),
-        message: error.to_string(),
+        message,
     }
 }

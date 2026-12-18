@@ -20,6 +20,16 @@ pub struct SkillDetails {
     pub metadata: Option<Value>,
 }
 
+/// One visible skill without its body, for routing and exclusion selectors.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SkillMetadata {
+    pub name: String,
+    pub description: String,
+    pub internal: bool,
+    pub source_type: Option<String>,
+    pub metadata: Option<Value>,
+}
+
 /// The HTTP update body, Python's `SkillUpdateRequest` fields. A null or absent
 /// non-nullable field keeps its column, as in Python. A nullable field keeps its column
 /// when absent and clears it when null; Python clears it in both cases.
@@ -51,7 +61,25 @@ pub struct SkillUpdate {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RegistryEvent {
-    Created { skill_id: Uuid },
-    Updated { skill_id: Uuid },
-    Deleted { skill_id: Uuid },
+    Created {
+        skill_id: Uuid,
+    },
+    Updated {
+        skill_id: Uuid,
+    },
+    Deleted {
+        skill_id: Uuid,
+    },
+    /// One bundled synchronization committed. It names no single skill.
+    BulkChanged,
+}
+
+/// What one committed bundled synchronization did to the registry.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BundledSyncReport {
+    pub synced: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub orphaned: usize,
+    pub warnings: Vec<String>,
 }
