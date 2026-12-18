@@ -87,7 +87,7 @@ pub(crate) async fn invoke(
     arguments: Value,
     policy: MemoryWritePolicy,
 ) -> Value {
-    let scope = match ToolScope::of(context) {
+    let scope = match ToolScope::of_write(context) {
         Ok(scope) => scope,
         Err(refusal) => return refusal,
     };
@@ -284,6 +284,7 @@ fn restricted_delete_selects_the_callers_project_for_the_transaction() {
         confined: true,
         current_project: Some(project),
         session_id: Some(Uuid::from_u128(2)),
+        session_exact: false,
     };
     assert!(matches!(
         delete_reach(&scope, MemoryWritePolicy::Restrict),
@@ -454,6 +455,8 @@ async fn calling_session(
     };
     let named = match Uuid::parse_str(reference) {
         Ok(id) if scope.confined && Some(id) == scope.session_id => Some(id),
+        // A pipeline step names only its run session; nothing else is resolved for it.
+        _ if scope.session_exact => return Err(Failure::Message(FOREIGN_SESSION.to_owned())),
         _ => resolve_session(store, reference, project).await?,
     };
     if scope.confined && named != scope.session_id {
