@@ -6,7 +6,10 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{escape_terminal_multiline, escape_terminal_text, OperatorClient, OperatorOutput};
+use super::{
+    escape_terminal_multiline, escape_terminal_text, status_error, OperatorClient, OperatorOutput,
+    OperatorReply,
+};
 use crate::command::CommandError;
 
 const TASK_TOOL: &[&str] = &["api", "mcp", "gobby-tasks", "tools", "get_task"];
@@ -26,6 +29,9 @@ mod search;
 
 #[path = "tasks_suggest.rs"]
 mod suggest;
+
+#[path = "tasks_validation_history.rs"]
+mod validation_history;
 
 #[cfg(test)]
 #[path = "../../tests/tasks_ready_verb.rs"]
@@ -98,6 +104,9 @@ async fn run_in_terminal(
         if verb == "search" {
             return search::run(rest, cwd, client).await;
         }
+        if verb == "validation-history" {
+            return validation_history::run(rest, cwd, client).await;
+        }
         if verb == "suggest" {
             return suggest::run(rest, cwd, client).await;
         }
@@ -121,10 +130,46 @@ async fn show(
     cwd: &Path,
     client: &OperatorClient,
 ) -> Result<OperatorOutput, CommandError> {
+    let (task, project) = match resolve_task(reference, cwd, client).await? {
+        Resolution::Found { task, project } => (task, project),
+        Resolution::Unresolved(output) => return Ok(output),
+    };
+
+    // The discovery card resolves blocker refs. Read full lifecycle fields only
+    // for a card that shows a closed or escalated task.
+    let state = &task["state"];
+    let lifecycle = if flag(state, "is_closed") || flag(state, "is_escalated") {
+        let id = required_text(&task, "id")?;
+        match get_task(client, project.as_deref(), id, false).await? {
+            TaskLookup::Found(details) => Some(details),
+            TaskLookup::Missing(_) => None,
+        }
+    } else {
+        None
+    };
+    render_show(&task, lifecycle.as_ref())
+}
+
+/// A task reference resolved as Python's `resolve_task_id` resolves it.
+enum Resolution {
+    /// The brief task and the project the lookup ran in.
+    Found {
+        task: Value,
+        project: Option<String>,
+    },
+    /// Python's message on stderr, exit 0.
+    Unresolved(OperatorOutput),
+}
+
+async fn resolve_task(
+    reference: &str,
+    cwd: &Path,
+    client: &OperatorClient,
+) -> Result<Resolution, CommandError> {
     if reference.is_empty() {
-        return Ok(not_found(
+        return Ok(Resolution::Unresolved(not_found(
             "Error: Task reference cannot be empty".to_owned(),
-        ));
+        )));
     }
     let project = client.resolve_project(cwd, None).await?;
     let numeric = reference.bytes().all(|byte| byte.is_ascii_digit());
@@ -140,7 +185,7 @@ async fn show(
     } else if !scoped && Uuid::parse_str(reference).is_err() {
         match resolve_prefix(client, reference).await? {
             PrefixOutcome::Found(id) => Some(id),
-            PrefixOutcome::Unresolved(output) => return Ok(output),
+            PrefixOutcome::Unresolved(output) => return Ok(Resolution::Unresolved(output)),
         }
     } else {
         None
@@ -158,23 +203,10 @@ async fn show(
             } else {
                 format!("Task '{reference}' not found")
             };
-            return Ok(not_found(message));
+            return Ok(Resolution::Unresolved(not_found(message)));
         }
     };
-
-    // The discovery card resolves blocker refs. Read full lifecycle fields only
-    // for a card that shows a closed or escalated task.
-    let state = &task["state"];
-    let lifecycle = if flag(state, "is_closed") || flag(state, "is_escalated") {
-        let id = required_text(&task, "id")?;
-        match get_task(client, project.as_deref(), id, false).await? {
-            TaskLookup::Found(details) => Some(details),
-            TaskLookup::Missing(_) => None,
-        }
-    } else {
-        None
-    };
-    render_show(&task, lifecycle.as_ref())
+    Ok(Resolution::Found { task, project })
 }
 
 enum PrefixOutcome {
@@ -194,8 +226,9 @@ async fn resolve_prefix(
             None,
             Some(&json!({"prefix": prefix})),
         )
-        .await?
-        .into_json()?;
+        .await?;
+    server_error(&reply)?;
+    let reply = reply.into_json()?;
     let invalid = || CommandError::connection("invalid task prefix response");
     let count = reply["count"].as_u64().ok_or_else(invalid)?;
     let matches = reply["matches"].as_array().ok_or_else(invalid)?;
@@ -241,10 +274,11 @@ async fn get_task(
     brief: bool,
 ) -> Result<TaskLookup, CommandError> {
     let arguments = json!({"task_id": reference, "brief": brief});
-    let mut body = client
+    let reply = client
         .request(Method::POST, TASK_TOOL, &[], project, Some(&arguments))
-        .await?
-        .into_json()?;
+        .await?;
+    server_error(&reply)?;
+    let mut body = reply.into_json()?;
     let result = body.get("result").unwrap_or(&body);
     if result.get("found") == Some(&Value::Bool(false)) {
         let error = text(result, "error").unwrap_or("task not found");
@@ -353,6 +387,17 @@ fn required_text<'a>(value: &'a Value, key: &str) -> Result<&'a str, CommandErro
     value[key]
         .as_str()
         .ok_or_else(|| CommandError::connection(format!("invalid task {key} in daemon response")))
+}
+
+/// Any 5xx is described by its status alone, because its body can quote backend output.
+fn server_error(reply: &OperatorReply) -> Result<(), CommandError> {
+    if reply.status.is_server_error() {
+        return Err(CommandError {
+            code: 1,
+            message: status_error(reply.status),
+        });
+    }
+    Ok(())
 }
 
 fn not_found(message: String) -> OperatorOutput {

@@ -414,6 +414,25 @@ async fn validation_history_reports_a_server_error_by_status_alone() {
     assert_eq!(bodies(&daemon, HISTORY_TOOL).len(), 1);
 }
 
+/// The prefix resolver is a read too, so its 5xx is reported by status alone.
+#[tokio::test]
+async fn validation_history_reports_a_prefix_resolver_error_by_status_alone() {
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue(
+        "POST",
+        "/api/operator/tasks/resolve",
+        500,
+        json!({"detail": "backend said s3cret"}),
+    );
+    let cwd = project_dir();
+    let output = run(&daemon, &["validation-history", "c2000000"], &cwd).await;
+    assert_eq!((output.exit, output.stdout.as_str()), (1, ""));
+    assert!(output.stderr.contains("HTTP 500"), "{}", output.stderr);
+    assert!(!output.stderr.contains("s3cret"), "{}", output.stderr);
+    assert!(bodies(&daemon, TASK_TOOL).is_empty());
+    assert!(bodies(&daemon, HISTORY_TOOL).is_empty());
+}
+
 #[tokio::test]
 async fn validation_history_help_matches_click() {
     let daemon = MockDaemon::start("operator").await;
