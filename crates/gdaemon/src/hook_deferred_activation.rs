@@ -26,7 +26,6 @@ use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverInput, PassProject, RuleDriver, SessionBinding,
 };
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{ContextPart, HookDecision, HookEvent, HookEventType, HookResponse};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -303,7 +302,7 @@ impl DeferredMaterialization for HubDeferredMaterialization {
             } else {
                 EpochScope::Remote(session.machine_id)
             };
-            let tool_classes = ToolClassPolicy::default();
+            let tool_classes = self.tools.tool_classes();
             let pass = self
                 .rules
                 .evaluate(DriverInput {

@@ -168,7 +168,7 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     let enforcement = HubToolEnforcement::new(
         Arc::clone(&pool),
         helpers,
-        registrations,
+        registrations.clone(),
         Arc::clone(&definitions),
         runs,
     )
@@ -214,12 +214,11 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         },
         audit: allow_audit.clone(),
     });
-    let tool_classes = ToolClassPolicy::default();
     RulePasses {
         allow_audit,
         gateway: Arc::new(GatewayPolicy {
             driver: Arc::clone(&driver),
-            tool_classes: tool_classes.clone(),
+            tools: Arc::clone(&registrations),
             pending: pending_tool_contexts,
             provider_contexts: pending,
             activation: Arc::clone(&activation),
@@ -228,7 +227,7 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         }),
         hook: RulePass {
             driver,
-            tool_classes,
+            tools: registrations,
             activation,
         },
     }

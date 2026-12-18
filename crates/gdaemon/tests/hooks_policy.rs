@@ -1228,11 +1228,6 @@ fn context_with_config(
     (config_publisher, config): (Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>),
 ) -> Result<FamilyContext> {
     let mut extensions = ContextExtensions::new();
-    assert_eq!(
-        pass.tool_classes,
-        ToolClassPolicy::default(),
-        "no tool class source is bound yet"
-    );
     extensions.insert(pass);
     extensions.insert(session_codex_observations(None));
     extensions.insert(hub.transcripts.clone());

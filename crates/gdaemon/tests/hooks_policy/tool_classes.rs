@@ -1,7 +1,8 @@
 //! The composed rule pass classifies tools as their registrations declare them. A tool registered
 //! `terminal_control` is an operator tool, which a step's MCP allow-list does not bind
-//! (`is_operator_tool`, enforcement/blocking.py:261-276; enforcement_checks.py:733). A tool
-//! registered `read_only` is admitted by the same handle (enforcement_checks.py:802, :951-956).
+//! (`is_operator_tool`, src/gobby/workflows/enforcement/blocking.py:261-276;
+//! src/gobby/workflows/engine/enforcement_checks.py:733). A tool registered `read_only` is
+//! admitted by the same handle (engine/enforcement_checks.py:802, :951-956).
 
 use std::sync::Arc;
 
@@ -101,6 +102,13 @@ impl Registered {
 /// A hub whose session is on a step that lists one MCP tool, and the passes over the
 /// registrations.
 fn stepped() -> Result<(Hub, Registered, RulePasses)> {
+    let hub = step_hub()?;
+    let (registered, passes) = passes(&hub)?;
+    Ok((hub, registered, passes))
+}
+
+/// A hub whose session is on a step that lists one MCP tool.
+fn step_hub() -> Result<Hub> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let snapshot = json!({"steps": [
@@ -112,21 +120,24 @@ fn stepped() -> Result<(Hub, Registered, RulePasses)> {
          VALUES (gen_random_uuid(), $1::text::uuid, 'fixture-seat', 'work', $2::text::jsonb)",
         &[&SESSION, &snapshot.to_string()],
     )?;
-    let (registered, passes) = passes(&hub)?;
-    Ok((hub, registered, passes))
+    Ok(hub)
 }
 
 fn passes(hub: &Hub) -> Result<(Registered, RulePasses)> {
     let registered = Registered::new()?;
-    let passes = rule_pass(
+    let passes = passes_over(hub, registered.handle())?;
+    Ok((registered, passes))
+}
+
+fn passes_over(hub: &Hub, registrations: Arc<dyn RegisteredTools>) -> Result<RulePasses> {
+    Ok(rule_pass(
         Arc::clone(&hub.pool),
         uuid(HUB)?,
         PolicySeams {
-            registrations: registered.handle(),
+            registrations,
             ..seams(hub)
         },
-    );
-    Ok((registered, passes))
+    ))
 }
 
 /// The gateway's decision on a call to `tool` on the fixture server.
@@ -232,6 +243,34 @@ fn is_operator_tool_reads_the_registered_terminal_class() -> Result<()> {
     assert!(
         response.contains(TERMINAL_REASON) && !response.contains(PLAIN_REASON),
         "only the terminal rule blocks: {response}"
+    );
+    Ok(())
+}
+
+/// Fail closed: before serve fills the slot, no tool is an operator tool, so the terminal-control
+/// tool stays held to the step's list.
+#[test]
+fn gateway_holds_a_terminal_tool_while_the_slot_is_unfilled() -> Result<()> {
+    let hub = step_hub()?;
+    let passes = passes_over(&hub, Arc::new(NativeToolsSlot::default()))?;
+    let decided = gateway(&passes, TERMINAL_TOOL)?;
+    assert!(
+        unlisted(&decided),
+        "an unfilled slot grants no exemption: {decided:?}"
+    );
+    Ok(())
+}
+
+/// Fail closed: once serve drops the tools the slot pointed at, no tool is an operator tool.
+#[test]
+fn gateway_holds_a_terminal_tool_after_the_tools_drop() -> Result<()> {
+    let hub = step_hub()?;
+    let (registered, passes) = passes(&hub)?;
+    drop(registered);
+    let decided = gateway(&passes, TERMINAL_TOOL)?;
+    assert!(
+        unlisted(&decided),
+        "dropped tools grant no exemption: {decided:?}"
     );
     Ok(())
 }

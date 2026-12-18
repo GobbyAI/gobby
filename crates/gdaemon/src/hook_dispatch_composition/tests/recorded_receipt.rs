@@ -603,7 +603,7 @@ async fn execute_recorded_after_tool(
             hook_definition_reads(Arc::clone(pool)),
             lifecycle,
         )),
-        tool_classes: ToolClassPolicy::default(),
+        tools: Arc::new(NativeToolsSlot::default()),
         activation: Arc::new(UnboundActivation),
     });
     extensions.insert(ReceiptStore(Arc::new(HubReceiptPreparation::new(
