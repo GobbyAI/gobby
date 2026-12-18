@@ -1110,7 +1110,7 @@ async fn deliver(
         HUB,
         platform_id.into_iter().collect(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + REPLAY_DEADLINE;
     let scope = EpochScope::Local;
     let caller = HookCallerScope::Project {
         caller_project: PROJECT,

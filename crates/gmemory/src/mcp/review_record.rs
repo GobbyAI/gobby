@@ -22,11 +22,12 @@ use super::{
 };
 use crate::{
     graph::prompts::python_repr,
+    mark_due::Scheduled,
     store::{MemoryStore, MemoryType, StoreError},
     write::{
         policy::over_content_cap,
         projection,
-        store::{Created, MergeReach, NewMemory},
+        store::{MergeReach, NewMemory},
     },
 };
 
@@ -329,13 +330,13 @@ async fn record(
         .await?;
     match written {
         Err(reply) => Ok(reply),
-        Ok(Created {
-            mut record,
-            deduped,
-        }) => {
-            if !deduped {
+        Ok(created) => {
+            let wake = store.mark_due_wake(&created.record, created.wake_outcome());
+            let mut record = created.record;
+            if !created.deduped {
                 projection::reconcile(store, &mut record, None, false).await;
             }
+            wake.and_then(Scheduled::start);
             let id = record["id"].as_str().map(str::to_owned);
             Ok(outcome.reply(id.as_deref(), None))
         }

@@ -136,92 +136,210 @@ pub(super) async fn attach(
     if scope == DreamScope::All {
         return Ok(());
     }
-    let ids: Vec<Uuid> = candidates.iter().map(|row| row.id).collect();
-    let limit = positive(config.evidence_fetch_limit, FETCH_FALLBACK);
-    let queries: Vec<_> = candidates
+    let subjects: Vec<_> = candidates
         .iter()
         .map(|candidate| {
             (
                 candidate.id,
-                distinctive_terms(candidate.prompt["content"].as_str().unwrap_or_default()),
+                candidate.prompt["content"].as_str().unwrap_or_default(),
             )
         })
-        .filter(|(_, query)| !query.is_empty())
         .collect();
-    timeout(config.evidence_phase_timeout, async {
-        let keyword = retry(config, "keyword", || {
-            keyword_with_fallback(
-                store,
-                &queries,
-                scope,
-                limit,
-                config.evidence_channel_timeout,
-            )
-        });
-        let vector = async {
-            let Some(vectors) = vectors else {
-                return Ok::<_, DreamSweepError>(Hits::new());
-            };
-            let results = retry(config, "vector", || vectors.search(&ids, scope, limit)).await?;
-            Ok(results
-                .into_iter()
-                .map(|result| {
-                    let mut seen = BTreeSet::new();
-                    let hits = result
-                        .matches
-                        .into_iter()
-                        .take(limit)
-                        .filter(|(id, score)| {
-                            score.is_finite() && *score >= VECTOR_MIN_SCORE && seen.insert(*id)
-                        })
-                        .map(|(id, _)| id)
-                        .collect();
-                    (result.candidate, hits)
-                })
-                .collect::<Hits>())
-        };
-        let (keyword, vector) = tokio::try_join!(keyword, vector)?;
-        let unique: Vec<_> = keyword
-            .values()
-            .chain(vector.values())
-            .flatten()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let records = retry(config, "hydration", || hydrate(store, &unique, scope)).await?;
-        for candidate in candidates {
-            let lexical = keyword.get(&candidate.id).map_or(&[][..], Vec::as_slice);
-            let semantic = vector.get(&candidate.id).map_or(&[][..], Vec::as_slice);
-            let evidence = rank(candidate.id, lexical, semantic)
-                .into_iter()
-                .filter_map(|id| {
-                    let record = records.get(&id)?;
-                    let delta = record.created.duration_since(candidate.created).ok()?;
-                    if delta.is_zero() {
-                        return None;
-                    }
-                    let matched = match (lexical.contains(&id), semantic.contains(&id)) {
-                        (true, true) => "keyword+vector",
-                        (true, false) => "keyword",
-                        _ => "vector",
-                    };
-                    Some(json!({
-                        "id": id, "content": record.content, "memory_type": record.memory_type,
-                        "created_at": iso_stamp(record.created), "matched_via": matched,
-                        "newer_by_days": delta.as_secs_f64() / 86400.0,
-                    }))
-                })
-                .take(positive(config.evidence_top_k, TOP_K_FALLBACK))
-                .collect::<Vec<Value>>();
-            if !evidence.is_empty() {
-                candidate.prompt["related_newer_memories"] = json!(evidence);
-            }
-        }
-        Ok(())
-    })
+    let evidence = timeout(
+        config.evidence_phase_timeout,
+        gather(store, &subjects, scope, config, vectors),
+    )
     .await
     .map_err(|_| DreamSweepError::Evidence("phase timed out"))?
+    .map_err(|failure| DreamSweepError::Evidence(failure.channel))?;
+    for candidate in candidates {
+        let related = evidence
+            .ranked(candidate.id)
+            .into_iter()
+            .filter_map(|(id, matched)| {
+                let record = evidence.records.get(&id)?;
+                let delta = record.created.duration_since(candidate.created).ok()?;
+                if delta.is_zero() {
+                    return None;
+                }
+                Some(json!({
+                    "id": id, "content": record.content, "memory_type": record.memory_type,
+                    "created_at": iso_stamp(record.created), "matched_via": matched,
+                    "newer_by_days": delta.as_secs_f64() / 86400.0,
+                }))
+            })
+            .take(positive(config.evidence_top_k, TOP_K_FALLBACK))
+            .collect::<Vec<Value>>();
+        if !related.is_empty() {
+            candidate.prompt["related_newer_memories"] = json!(related);
+        }
+    }
+    Ok(())
+}
+
+/// Why related evidence for one memory could not be gathered, in the terms of Python's
+/// `RelatedEvidenceChannelError` and `RelatedEvidencePhaseTimeoutError`.
+#[derive(Debug, PartialEq)]
+pub(crate) enum RelatedFailure {
+    /// A required channel failed every attempt. Python's detail carries the exception text;
+    /// this one never does: it names a timeout or a failed attempt.
+    Channel {
+        channel: &'static str,
+        attempts: usize,
+        detail: String,
+    },
+    /// The one work unit outran the evidence-phase budget.
+    PhaseTimeout { seconds: f64 },
+}
+
+/// Port of `gather_related_evidence(..., temporal_direction="older", anchor_at=...)` for one
+/// memory: the IDs of related memories in `scope` created before `anchor`, ranked, cut to
+/// top-k. Unlike the sweep, the vector channel is required, as Python requires it.
+pub(crate) async fn older(
+    store: &DreamStore,
+    subject: (Uuid, &str),
+    anchor: SystemTime,
+    scope: DreamScope,
+    config: &DreamSweepConfig,
+    vectors: Option<&dyn DreamVectors>,
+) -> Result<Vec<Uuid>, RelatedFailure> {
+    let Some(vectors) = vectors else {
+        return Err(RelatedFailure::Channel {
+            channel: "vector",
+            attempts: 0,
+            detail: "no vector store configured".into(),
+        });
+    };
+    let evidence = timeout(
+        config.evidence_phase_timeout,
+        gather(store, &[subject], scope, config, Some(vectors)),
+    )
+    .await
+    .map_err(|_| RelatedFailure::PhaseTimeout {
+        seconds: config.evidence_phase_timeout.as_secs_f64(),
+    })?
+    .map_err(|failure| RelatedFailure::Channel {
+        channel: failure.channel,
+        attempts: failure.attempts,
+        detail: if failure.timed_out {
+            format!(
+                "attempt exceeded {:.0}s",
+                config.evidence_channel_timeout.as_secs_f64()
+            )
+        } else {
+            "attempt failed".into()
+        },
+    })?;
+    Ok(evidence
+        .ranked(subject.0)
+        .into_iter()
+        .filter(|(id, _)| {
+            evidence
+                .records
+                .get(id)
+                .is_some_and(|record| record.created < anchor)
+        })
+        .map(|(id, _)| id)
+        .take(positive(config.evidence_top_k, TOP_K_FALLBACK))
+        .collect())
+}
+
+/// One channel's last failure after every attempt.
+struct ChannelFailure {
+    channel: &'static str,
+    attempts: usize,
+    timed_out: bool,
+}
+
+/// Keyword and vector hits per subject, and the visible rows they name.
+struct Evidence {
+    keyword: Hits,
+    vector: Hits,
+    records: BTreeMap<Uuid, RelatedRow>,
+}
+
+impl Evidence {
+    /// The subject's related IDs in rank order, each with how it matched. Ranking never
+    /// includes the subject itself.
+    fn ranked(&self, subject: Uuid) -> Vec<(Uuid, &'static str)> {
+        let lexical = self.keyword.get(&subject).map_or(&[][..], Vec::as_slice);
+        let semantic = self.vector.get(&subject).map_or(&[][..], Vec::as_slice);
+        rank(subject, lexical, semantic)
+            .into_iter()
+            .map(|id| {
+                let matched = match (lexical.contains(&id), semantic.contains(&id)) {
+                    (true, true) => "keyword+vector",
+                    (true, false) => "keyword",
+                    _ => "vector",
+                };
+                (id, matched)
+            })
+            .collect()
+    }
+}
+
+/// Run the keyword and vector channels for each subject, then hydrate their hits in `scope`.
+/// With no vectors, only the keyword channel runs.
+async fn gather(
+    store: &DreamStore,
+    subjects: &[(Uuid, &str)],
+    scope: DreamScope,
+    config: &DreamSweepConfig,
+    vectors: Option<&dyn DreamVectors>,
+) -> Result<Evidence, ChannelFailure> {
+    let ids: Vec<Uuid> = subjects.iter().map(|(id, _)| *id).collect();
+    let limit = positive(config.evidence_fetch_limit, FETCH_FALLBACK);
+    let queries: Vec<_> = subjects
+        .iter()
+        .map(|(id, content)| (*id, distinctive_terms(content)))
+        .filter(|(_, query)| !query.is_empty())
+        .collect();
+    let keyword = retry(config, "keyword", || {
+        keyword_with_fallback(
+            store,
+            &queries,
+            scope,
+            limit,
+            config.evidence_channel_timeout,
+        )
+    });
+    let vector = async {
+        let Some(vectors) = vectors else {
+            return Ok::<_, ChannelFailure>(Hits::new());
+        };
+        let results = retry(config, "vector", || vectors.search(&ids, scope, limit)).await?;
+        Ok(results
+            .into_iter()
+            .map(|result| {
+                let mut seen = BTreeSet::new();
+                let hits = result
+                    .matches
+                    .into_iter()
+                    .take(limit)
+                    .filter(|(id, score)| {
+                        score.is_finite() && *score >= VECTOR_MIN_SCORE && seen.insert(*id)
+                    })
+                    .map(|(id, _)| id)
+                    .collect();
+                (result.candidate, hits)
+            })
+            .collect::<Hits>())
+    };
+    let (keyword, vector) = tokio::try_join!(keyword, vector)?;
+    let unique: Vec<_> = keyword
+        .values()
+        .chain(vector.values())
+        .flatten()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let records = retry(config, "hydration", || hydrate(store, &unique, scope)).await?;
+    Ok(Evidence {
+        keyword,
+        vector,
+        records,
+    })
 }
 
 fn positive(value: usize, fallback: usize) -> usize {
@@ -232,21 +350,28 @@ async fn retry<T, E, F, Fut>(
     config: &DreamSweepConfig,
     channel: &'static str,
     mut operation: F,
-) -> Result<T, DreamSweepError>
+) -> Result<T, ChannelFailure>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
     let attempts = positive(config.evidence_retry_attempts, 3);
+    let mut timed_out = false;
     for attempt in 0..attempts {
-        if let Ok(Ok(result)) = timeout(config.evidence_channel_timeout, operation()).await {
-            return Ok(result);
+        match timeout(config.evidence_channel_timeout, operation()).await {
+            Ok(Ok(result)) => return Ok(result),
+            Ok(Err(_)) => timed_out = false,
+            Err(_) => timed_out = true,
         }
         if attempt < attempts - 1 {
             sleep(Duration::from_secs(if attempt == 0 { 1 } else { 4 })).await;
         }
     }
-    Err(DreamSweepError::Evidence(channel))
+    Err(ChannelFailure {
+        channel,
+        attempts,
+        timed_out,
+    })
 }
 
 async fn keyword_with_fallback(
@@ -273,6 +398,32 @@ async fn keyword_with_fallback(
         }
         outcome => outcome,
     }
+}
+
+/// The keyword query related evidence builds for one memory's content, and the ranked IDs it
+/// finds in a scope. A test fixture: it lets a recording prove its keyword hits against
+/// pg_search.
+#[doc(hidden)]
+pub async fn related_keyword_fixture(
+    store: &DreamStore,
+    content: &str,
+    scope: DreamScope,
+    limit: usize,
+) -> Result<(String, Vec<Uuid>), DreamStoreError> {
+    let query = distinctive_terms(content);
+    if query.is_empty() {
+        return Ok((query, Vec::new()));
+    }
+    let candidate = Uuid::nil();
+    let mut hits = keyword_with_fallback(
+        store,
+        &[(candidate, query.clone())],
+        scope,
+        limit,
+        DreamSweepConfig::default().evidence_channel_timeout,
+    )
+    .await?;
+    Ok((query, hits.remove(&candidate).unwrap_or_default()))
 }
 
 fn parse_error(error: &DreamStoreError) -> bool {

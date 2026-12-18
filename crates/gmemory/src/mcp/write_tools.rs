@@ -20,6 +20,7 @@ use super::{
 };
 use crate::{
     MemoryWritePolicy,
+    mark_due::Scheduled,
     search::{Search, search_candidates},
     store::{MemoryStore, Result, StoreError},
     write::{
@@ -200,10 +201,12 @@ async fn create(
     for id in &new.supersedes {
         projection::purge_hidden(store, *id).await;
     }
+    let wake = store.mark_due_wake(&created.record, created.wake_outcome());
     let mut record = created.record;
     if !created.deduped {
         projection::reconcile(store, &mut record, None, false).await;
     }
+    wake.and_then(Scheduled::start);
     let mut reply = json!({
         "success": true,
         "memory": {

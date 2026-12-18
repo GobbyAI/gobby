@@ -46,6 +46,39 @@ pub(crate) struct Created {
     pub record: Value,
     /// The content already had a live row, whose projections stay as they are.
     pub deduped: bool,
+    /// The content's row was hidden and this write brought it back.
+    pub reactivated: bool,
+}
+
+/// What a winning restore did to its row, as Python's `MemoryWriteOutcome` names it
+/// (memories_crud.py:433-442).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Restored {
+    Created,
+    Reactivated,
+    Updated,
+}
+
+impl Restored {
+    /// Only a created or reactivated row wakes older related memories.
+    pub(crate) fn wake_outcome(self) -> Option<crate::mark_due::Outcome> {
+        match self {
+            Self::Created => Some(crate::mark_due::Outcome::Created),
+            Self::Reactivated => Some(crate::mark_due::Outcome::Reactivated),
+            Self::Updated => None,
+        }
+    }
+}
+
+impl Created {
+    /// Python's write outcome when it is one that wakes older related memories.
+    pub(crate) fn wake_outcome(&self) -> Option<crate::mark_due::Outcome> {
+        match (self.deduped, self.reactivated) {
+            (true, _) => None,
+            (false, true) => Some(crate::mark_due::Outcome::Reactivated),
+            (false, false) => Some(crate::mark_due::Outcome::Created),
+        }
+    }
 }
 
 pub(crate) enum Change {
@@ -278,12 +311,12 @@ impl MemoryStore {
         Ok(count)
     }
 
-    /// Return the pre-read count and only the IDs whose upsert actually won.
-    /// Both are returned after the transaction commits; no projection runs inside it.
+    /// Return the pre-read count and only the IDs whose upsert actually won, each with what it
+    /// did. Both are returned after the transaction commits; no projection runs inside it.
     pub(crate) async fn restore_records_with_outcomes(
         &self,
         records: &[Value],
-    ) -> Result<(usize, Vec<Uuid>)> {
+    ) -> Result<(usize, Vec<(Uuid, Restored)>)> {
         let state = EmbeddingGenerationState::new(self.shared_pool());
         self.pool()
             .transaction(None, async |tx| restore_in(tx, &state, records).await)
@@ -400,6 +433,7 @@ async fn create_in(
     .await?;
 
     let deduped = existing.is_some_and(|row| !row.get::<_, bool>("hidden"));
+    let reactivated = existing.is_some_and(|row| row.get::<_, bool>("hidden"));
     if !deduped || existing_tags != tags || !hide.is_empty() {
         append(tx, state, final_id, false).await?;
         for id in hide {
@@ -409,6 +443,7 @@ async fn create_in(
     Ok(Created {
         record: record(&row)?,
         deduped,
+        reactivated,
     })
 }
 
@@ -600,7 +635,7 @@ async fn restore_in(
     tx: &Transaction<'_>,
     state: &EmbeddingGenerationState,
     records: &[Value],
-) -> Result<(usize, Vec<Uuid>)> {
+) -> Result<(usize, Vec<(Uuid, Restored)>)> {
     let incoming = records
         .iter()
         .map(Incoming::new)
@@ -636,22 +671,31 @@ async fn restore_in(
 
     let ids: Vec<Uuid> = counted.iter().map(|memory| memory.id).collect();
     lock_memories(tx, ids.iter().copied()).await?;
-    let mut existing_tags = HashMap::new();
+    // Each row's tags and whether it is hidden, read under the lock before any write.
+    let mut existing = HashMap::new();
     for row in tx
         .query(
-            "SELECT id, COALESCE(tags, '[]'::jsonb)::text AS tags
+            "SELECT id, COALESCE(tags, '[]'::jsonb)::text AS tags,
+                    deleted_at IS NOT NULL AS hidden
              FROM memories WHERE id = ANY($1) ORDER BY id FOR UPDATE",
             &[&ids],
         )
         .await?
     {
         let tags: Vec<String> = serde_json::from_str(row.try_get("tags")?)?;
-        existing_tags.insert(row.try_get::<_, Uuid>("id")?, tags);
+        let hidden: bool = row.try_get("hidden")?;
+        existing.insert(row.try_get::<_, Uuid>("id")?, (tags, hidden));
     }
     let mut winners = Vec::with_capacity(counted.len());
     for memory in &counted {
-        if restore_one(tx, state, memory, existing_tags.get(&memory.id)).await? {
-            winners.push(memory.id);
+        let prior = existing.get(&memory.id);
+        if restore_one(tx, state, memory, prior.map(|(tags, _)| tags)).await? {
+            let outcome = match prior {
+                None => Restored::Created,
+                Some((_, true)) => Restored::Reactivated,
+                Some((_, false)) => Restored::Updated,
+            };
+            winners.push((memory.id, outcome));
         }
     }
     Ok((counted.len(), winners))
