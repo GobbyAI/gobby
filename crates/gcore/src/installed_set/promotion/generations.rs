@@ -11,8 +11,13 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::constant_time_eq;
 use crate::version_pins::MANAGED_BIN_VERSION_PINS;
 
+mod state;
 mod store;
 
+pub use state::{
+    burn_version, clear_hold, extend_hold, extend_pin, find_generation, hold_status, list_pins,
+    pin_generation, set_hold, unpin_generation,
+};
 pub use store::{GenerationLock, retain_outgoing, retention_refusal};
 
 #[cfg(test)]

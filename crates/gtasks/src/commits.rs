@@ -15,6 +15,7 @@ mod service;
 #[path = "../tests/support/mod.rs"]
 pub(crate) mod test_support;
 
+pub(crate) use authority::normalize_checkout_root;
 pub use authority::{auto_link_commits, auto_link_session_commits};
 pub use service::{link_task_commit, unlink_task_commit};
 

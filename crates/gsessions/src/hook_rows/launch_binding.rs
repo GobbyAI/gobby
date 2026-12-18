@@ -4,6 +4,7 @@ use gobby_core::postgres_pool::{Transaction, TransactionError};
 use uuid::Uuid;
 
 use super::{HookMutationScope, HookRows, MappingKey, cacheable, locked_row};
+use crate::mutate::SessionLock;
 
 #[derive(Clone, Copy)]
 pub enum HookLaunchRowKind {
@@ -154,6 +155,15 @@ async fn change_launch_in(
     request: HookLaunchBinding<'_>,
     change: LaunchChange,
 ) -> Result<Option<HookCacheRefresh>, TransactionError> {
+    // A bind or rotation can move a row onto a thread, so it holds the target thread's
+    // registration lock, as every row creation and the resume rebind do: registration
+    // lock first, then the row lock, the rebind's order. A held lock is not re-taken.
+    tx.acquire_lock(&SessionLock::Registration {
+        external_id: request.observed_external_id,
+        source: request.source,
+        session_type: request.kind.as_str(),
+    })
+    .await?;
     let Some(row) = locked_row(tx, request.session_id).await? else {
         return Ok(None);
     };

@@ -1,10 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use futures_util::{StreamExt, stream};
-use gobby_core::{
-    embedding_generation::{EmbeddingServingSlot, ServingGeneration},
-    project_fence::ProjectWriteFence,
-};
+use gobby_core::{embedding_generation::ServingGeneration, project_fence::ProjectWriteFence};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
@@ -661,7 +658,7 @@ impl GraphRun {
 }
 
 pub(super) fn serving_generation(store: &MemoryStore) -> Result<Option<Arc<ServingGeneration>>> {
-    let Some(slot) = store.extension::<Arc<EmbeddingServingSlot>>() else {
+    let Some(slot) = store.serving_slot() else {
         return Ok(None);
     };
     let generation = slot.current().ok_or(StoreError::Projection(

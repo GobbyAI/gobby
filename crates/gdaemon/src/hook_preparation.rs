@@ -107,20 +107,24 @@ pub struct SessionStartTranscriptActivation {
     status: StatusSink,
     coordinator: Arc<SessionCoordinator>,
     hub_machine: Uuid,
+    folders: Option<TranscriptFolders>,
 }
 
 impl SessionStartTranscriptActivation {
+    /// `folders` are the configured transcript folders; without them no transcript is discovered.
     pub fn new(
         pool: Arc<Pool>,
         status: StatusSink,
         coordinator: Arc<SessionCoordinator>,
         hub_machine: Uuid,
+        folders: Option<TranscriptFolders>,
     ) -> Self {
         Self {
             pool,
             status,
             coordinator,
             hub_machine,
+            folders,
         }
     }
 }
@@ -140,13 +144,16 @@ impl SessionActivation for SessionStartTranscriptActivation {
                 return Ok(());
             };
             let rows = HookRows::new(&self.pool, &self.status, None, self.hub_machine);
-            let owner = HookPreparationOwner::new(
+            let mut owner = HookPreparationOwner::new(
                 &self.pool,
                 &rows,
                 &self.coordinator,
                 self.hub_machine,
                 PassProject::Project(project_id),
             );
+            if let Some(folders) = &self.folders {
+                owner.attach_transcript_folders(folders);
+            }
             owner
                 .recheck_transcript(
                     event,
@@ -171,6 +178,7 @@ pub struct HookPreparationOwner<'a> {
     hub_machine: Uuid,
     project: PassProject,
     processor: Option<&'a Processor>,
+    transcript_folders: Option<&'a TranscriptFolders>,
 }
 
 impl<'a> HookPreparationOwner<'a> {
@@ -189,7 +197,13 @@ impl<'a> HookPreparationOwner<'a> {
             hub_machine,
             project,
             processor: None,
+            transcript_folders: None,
         }
+    }
+
+    /// The configured transcript folders the transcript recheck discovers in.
+    pub(crate) fn attach_transcript_folders(&mut self, folders: &'a TranscriptFolders) {
+        self.transcript_folders = Some(folders);
     }
 
     pub(crate) fn attach_processor(&mut self, processor: &'a Processor) {
@@ -458,8 +472,8 @@ impl<'a> HookPreparationOwner<'a> {
             .get("transcript_path")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let folders = self.transcript_folders.cloned();
         let discovered = tokio::task::spawn_blocking(move || {
-            let folders = std::env::home_dir().map(|home| TranscriptFolders::new(&home, None));
             find_hook_transcript_replacement(
                 folders.as_ref(),
                 &source,

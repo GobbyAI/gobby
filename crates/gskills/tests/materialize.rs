@@ -16,8 +16,8 @@ use gobby_skills::materialize::{
     MaterializeError, PublishedScripts, ScriptSnapshot, publish_literal_generation, publish_scripts,
 };
 use gobby_skills::runtime::{
-    ChildCommand, ChildEnd, ChildRun, ChildRunner, NodeState, ensure_browser, ensure_dependencies,
-    node_state,
+    ChildCommand, ChildEnd, ChildRun, ChildRunner, NodeState, StderrHead, ensure_browser,
+    ensure_dependencies, node_state,
 };
 use gobby_skills::scanner::ScanFile;
 use gobby_skills::script_cache::{
@@ -545,6 +545,7 @@ impl FakeRunner {
             run: ChildRun {
                 end,
                 teardown_confirmed,
+                stderr: StderrHead::default(),
             },
             writes: Vec::new(),
             record: None,
@@ -760,7 +761,7 @@ async fn runtime_attaches_dependencies_only_after_confirmed_success() -> Result<
     let published = publish_scripts(&fixture.0, &snapshot("skill-1", "example", &files))?;
     let modules = published.scripts_dir().join("node_modules");
     let lockfile = published.scripts_dir().join("package-lock.json");
-    // Child output is never captured: the public warning is fixed.
+    // A failed install that wrote no stderr keeps Python's fallback text.
     let failed = FakeRunner::new(ChildEnd::Exited { code: 1 }, true);
     let result = ensure_dependencies(&failed, &published, false, &node(), &cache).await?;
     assert_eq!(
@@ -909,6 +910,136 @@ async fn runtime_browser_fetch_requires_artifact_and_confirmed_teardown() -> Res
     );
     assert_eq!(gated.calls(), 0);
     assert_eq!(owner_state(&record).as_deref(), Some("launch_pending"));
+    Ok(())
+}
+
+/// A confirmed failed exit whose stderr head is `kept`, out of `total` bytes written.
+fn failed_with(kept: &[u8], total: usize) -> ChildRun {
+    ChildRun {
+        end: ChildEnd::Exited { code: 1 },
+        teardown_confirmed: true,
+        stderr: StderrHead {
+            kept: kept.to_vec(),
+            total: u64::try_from(total).unwrap_or(u64::MAX),
+        },
+    }
+}
+
+/// Python's failure warnings carry the child's trimmed stderr. Rust carries the bounded head
+/// and marks a cut, so a truncated message is never taken for the whole.
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_failure_warnings_carry_bounded_child_stderr() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let files = dependency_files();
+    let published = publish_scripts(&fixture.0, &snapshot("skill-1", "example", &files))?;
+    let cache = fixture.0.join("cache/puppeteer");
+    let failing = |run: ChildRun| FakeRunner {
+        run,
+        ..FakeRunner::new(ChildEnd::NotLaunched, true)
+    };
+
+    let stderr = b"\n  npm ERR! synthetic install failure\n";
+    let install = failing(failed_with(stderr, stderr.len()));
+    let result = ensure_dependencies(&install, &published, false, &node(), &cache).await?;
+    assert_eq!(
+        result.warning.as_deref(),
+        Some("Parser dependency install failed: npm ERR! synthetic install failure")
+    );
+    assert!(!published.scripts_dir().join("node_modules").exists());
+    assert_eq!(native_stages(published.root())?, Vec::<PathBuf>::new());
+
+    // A cut head shows only its complete lines: the credential cut before its `@` never shows.
+    let cut = failing(failed_with(
+        b"npm ERR! head\nnpm ERR! https://user:synthetic-pa",
+        100,
+    ));
+    let result = ensure_dependencies(&cut, &published, false, &node(), &cache).await?;
+    assert_eq!(
+        result.warning.as_deref(),
+        Some("Parser dependency install failed: npm ERR! head [stderr cut: first 48 of 100 bytes]")
+    );
+
+    let fixture = Fixture::new()?;
+    let published = browser_published(&fixture.0)?;
+    let record = fixture
+        .0
+        .join("cache/puppeteer")
+        .join(BROWSER_FETCH_OWNER_FILE);
+    let fetching = |run: ChildRun| FakeRunner {
+        record: Some(record.clone()),
+        ..failing(run)
+    };
+    let stderr = b"synthetic browser fetch failure\n";
+    let fetch = fetching(failed_with(stderr, stderr.len()));
+    let result = ensure_browser(&fetch, &fixture.0, &published, true, false).await?;
+    assert_eq!(
+        result.warning.as_deref(),
+        Some("synthetic browser fetch failure")
+    );
+    assert!(!record.exists());
+
+    let cut = fetching(failed_with(
+        b"synthetic head\nsynthetic tail",
+        64 * 1024 + 1,
+    ));
+    let result = ensure_browser(&cut, &fixture.0, &published, true, false).await?;
+    assert_eq!(
+        result.warning.as_deref(),
+        Some("synthetic head [stderr cut: first 29 of 65537 bytes]")
+    );
+
+    // Stderr that trims to nothing keeps Python's fallback text.
+    let blank = fetching(failed_with(b" \n\t", 3));
+    let result = ensure_browser(&blank, &fixture.0, &published, true, false).await?;
+    assert_eq!(
+        result.warning.as_deref(),
+        Some("Puppeteer browser fetch failed")
+    );
+    Ok(())
+}
+
+/// Child stderr is redacted before it is trimmed, unlike Python's raw text, and the trim strips
+/// Python's whitespace set. A cut head that trims to nothing keeps the fallback and the marker.
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_failure_warnings_redact_secrets_and_mark_a_blank_cut() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let files = dependency_files();
+    let published = publish_scripts(&fixture.0, &snapshot("skill-1", "example", &files))?;
+    let cache = fixture.0.join("cache/puppeteer");
+    let stderr =
+        b"\x1c npm ERR! fetch https://user:synthetic-pass@registry.example.invalid/pkg\n\x1f";
+    let install = FakeRunner {
+        run: failed_with(stderr, stderr.len()),
+        ..FakeRunner::new(ChildEnd::NotLaunched, true)
+    };
+    let result = ensure_dependencies(&install, &published, false, &node(), &cache).await?;
+    assert_eq!(
+        result.warning.as_deref(),
+        Some(
+            "Parser dependency install failed: npm ERR! fetch \
+             https://user:<redacted>@registry.example.invalid/pkg"
+        )
+    );
+
+    let fixture = Fixture::new()?;
+    let published = browser_published(&fixture.0)?;
+    let blank = FakeRunner {
+        run: failed_with(b" \n\t", 70_000),
+        record: Some(
+            fixture
+                .0
+                .join("cache/puppeteer")
+                .join(BROWSER_FETCH_OWNER_FILE),
+        ),
+        ..FakeRunner::new(ChildEnd::NotLaunched, true)
+    };
+    let result = ensure_browser(&blank, &fixture.0, &published, true, false).await?;
+    assert_eq!(
+        result.warning.as_deref(),
+        Some("Puppeteer browser fetch failed [stderr cut: first 3 of 70000 bytes]")
+    );
     Ok(())
 }
 

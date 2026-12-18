@@ -222,6 +222,9 @@ fn session_candidate(row: SessionRow) -> SessionCandidate {
         row: BindingRow {
             id: row.id.to_string(),
             machine_id: Some(row.machine_id.to_string()),
+            project_id: row.project_id.to_string(),
+            source: row.source,
+            external_id: row.external_id,
             session_type: row.session_type,
             terminal_context: row.terminal_context,
         },

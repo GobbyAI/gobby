@@ -281,14 +281,6 @@ pub trait SkillsRead: Send + Sync {
     fn skills_used(&self, session_id: Uuid, scope: ProjectScope) -> Read<'_, i64>;
 }
 
-pub trait WorkflowAuditRead: Send + Sync {
-    fn audit_events(&self, session_id: Uuid) -> Read<'_, Vec<Value>>;
-}
-
-pub trait StepInstancesRead: Send + Sync {
-    fn active_step_instances(&self, session_id: Uuid) -> Read<'_, Vec<Value>>;
-}
-
 pub struct WebChatResume {
     pub active: bool,
     pub resumable: bool,

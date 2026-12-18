@@ -5093,6 +5093,16 @@
           "default": 5.0,
           "description": "Seconds between control ping health checks."
         },
+        "terminal_host.launchd_job": {
+          "type": "boolean",
+          "namespace": "terminal_host",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": false,
+          "description": "On macOS, start the gterm host as its own per-user launchd job."
+        },
         "terminal_host.max_attachments_per_terminal": {
           "type": "integer",
           "namespace": "terminal_host",

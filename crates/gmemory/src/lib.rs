@@ -8,11 +8,13 @@ pub mod dream;
 mod dream_http;
 pub mod graph;
 mod http;
+pub mod mark_due;
 pub mod mcp;
 mod model;
 mod projection_repair;
 pub mod rebuild_seam;
 pub mod search;
+pub mod serve_handles;
 pub mod session_reads;
 mod store;
 mod write;
@@ -280,6 +282,10 @@ impl MemoryFamily {
         context: &gobby_core::mcp::ToolContext,
         arguments: serde_json::Value,
     ) -> Option<serde_json::Value> {
+        if tool == mcp::review_record::RECORD_LESSON {
+            let store = self.state().get().filter(|_| self.records_bound)?;
+            return Some(mcp::review_record::record_lesson(store, context, &arguments).await);
+        }
         if self.records_bound
             && let Some(tool) = mcp::backup_tools::BackupTool::from_name(tool)
         {

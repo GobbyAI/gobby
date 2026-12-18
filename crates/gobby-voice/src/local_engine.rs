@@ -64,6 +64,7 @@ pub struct LocalEngine {
     worker: JoinHandle<Result<(), LocalEngineError>>,
     limits: EngineLimits,
     sample_rate: u32,
+    last_id: u64,
 }
 
 /// The active reply. Dropping an unfinished reply cancels the child exchange.
@@ -136,12 +137,19 @@ impl LocalEngine {
             worker,
             limits,
             sample_rate,
+            last_id: 0,
         })
     }
 
     /// The sample rate advertised at readiness.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    /// A request ID this child has not been sent, for callers sharing it.
+    pub fn next_id(&mut self) -> u64 {
+        self.last_id += 1;
+        self.last_id
     }
 
     /// Submit one admitted request. Use a fresh ID for each request to this child.

@@ -140,6 +140,7 @@ async fn prepare(rows: &HookRows<'_>, pool: &Pool, external: &str) -> HookEvent 
             EpochScope::Local,
             None,
             Instant::now() + Duration::from_secs(5),
+            &mut None,
         )
         .await;
     assert_eq!(result, Ok(None));

@@ -18,10 +18,14 @@ const RESTORE_ORDER: [&str; 6] = ["gcode", "gdaemon", "ghook", "gclient", "gmcp"
 const MAX_JSON_BYTES: u64 = 1024 * 1024;
 
 mod cut;
+mod execute;
 mod release;
+mod run;
 mod stage;
 
+pub use execute::{RestoreExecution, RestoreOutcome, execute_restore};
 pub use release::{RestoreReleaseRequest, preflight_restore_release};
+pub use run::{RestoreRun, run_restore};
 pub use stage::RestoreStage;
 
 #[cfg(test)]

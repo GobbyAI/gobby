@@ -91,7 +91,7 @@ async fn post_activation_in_scope(
         managed: &GateChecks,
         refs: None,
     };
-    let verdict = preparation.post_activation(hook, scope).await?;
+    let verdict = preparation.post_activation(hook, scope, &mut None).await?;
     assert!(verdict.is_none(), "fixture hook was blocked: {verdict:?}");
     Ok(())
 }

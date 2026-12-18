@@ -6,7 +6,7 @@ use std::{
 
 use gobby_core::{
     config::QdrantConfig,
-    embedding_generation::{EmbeddingServingSlot, ProjectionSourceKind, ServingGeneration},
+    embedding_generation::{ProjectionSourceKind, ServingGeneration},
     project_fence::ProjectWriteFence,
     qdrant,
 };
@@ -32,12 +32,13 @@ impl Vectors {
         let Some(config) = store.settings().qdrant() else {
             return Ok(None);
         };
-        let generation = store
-            .extension::<Arc<EmbeddingServingSlot>>()
-            .and_then(|slot| slot.current())
-            .ok_or(StoreError::Projection(
-                "Memory vector serving generation unavailable",
-            ))?;
+        let generation =
+            store
+                .serving_slot()
+                .and_then(|slot| slot.current())
+                .ok_or(StoreError::Projection(
+                    "Memory vector serving generation unavailable",
+                ))?;
         generation.lease.assert_serving()?;
         let collection = generation
             .binding

@@ -13,7 +13,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_tasks::write::claim_transfer::{
     ActingAuthority, CheckoutProbe, CheckoutState, ClaimHandOff, ClaimRelease, ClaimScope,
-    TransferError, TransferRefusal, Transferred, hand_off_claim, release_claim,
+    HolderEvidence, TransferError, TransferRefusal, Transferred, hand_off_claim, release_claim,
 };
 use gobby_tasks::write::claims::{Claim, ClaimMode, ClaimPath, claim_task};
 use serde_json::{Value, json};
@@ -92,11 +92,7 @@ fn scripted(state: CheckoutState) -> Scripted {
 }
 
 impl CheckoutProbe for Scripted {
-    fn holder_checkout<'a>(
-        &'a self,
-        _holder: &'a str,
-        _task_id: &'a str,
-    ) -> BoxFut<'a, CheckoutState> {
+    fn holder_checkout<'a>(&'a self, _evidence: &'a HolderEvidence) -> BoxFut<'a, CheckoutState> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let state = self.state.clone();
         Box::pin(async move { state })
@@ -109,17 +105,13 @@ struct Contended {
 }
 
 impl CheckoutProbe for Contended {
-    fn holder_checkout<'a>(
-        &'a self,
-        _holder: &'a str,
-        task_id: &'a str,
-    ) -> BoxFut<'a, CheckoutState> {
+    fn holder_checkout<'a>(&'a self, evidence: &'a HolderEvidence) -> BoxFut<'a, CheckoutState> {
         Box::pin(async move {
             let moved = self
                 .client
                 .execute(
                     "UPDATE tasks SET claimed_by_session_id=$1::text::uuid WHERE id=$2::text::uuid",
-                    &[&PIPELINE, &task_id],
+                    &[&PIPELINE, &evidence.task_id()],
                 )
                 .await;
             assert!(

@@ -12,6 +12,7 @@ use uuid::Uuid;
 pub mod import;
 pub mod lifecycle;
 pub mod output_repair;
+pub mod spec;
 pub mod templates;
 pub mod write;
 

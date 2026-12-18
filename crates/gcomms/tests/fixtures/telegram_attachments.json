@@ -1,0 +1,5793 @@
+{
+ "token": "123:fake-token",
+ "cases": [
+  {
+   "name": "send a photo with a caption",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "look **here** <now>",
+      "id": "m1"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "look <b>here</b> &lt;now&gt;",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "90"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send a document without a caption",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": ""
+     },
+     "attachment": {
+      "filename": "report.pdf",
+      "content_type": "application/pdf"
+     },
+     "file_hex": "255044462d31"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendDocument",
+      {
+       "fields": {
+        "chat_id": "123"
+       },
+       "files": {
+        "document": {
+         "filename": "report.pdf",
+         "content_type": "application/pdf",
+         "hex": "255044462d31"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "90"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send a document with only a sender label",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "",
+      "metadata": {
+       "telegram_sender_label": "Gobby <bot>"
+      }
+     },
+     "attachment": {
+      "filename": "report.pdf",
+      "content_type": "application/pdf"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendDocument",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "<b>Gobby &lt;bot&gt;:</b>\n",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "document": {
+         "filename": "report.pdf",
+         "content_type": "application/pdf",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "90"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send a voice note",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "spoken",
+      "metadata": {
+       "voice_note": true
+      }
+     },
+     "attachment": {
+      "filename": "note.ogg",
+      "content_type": "audio/ogg"
+     },
+     "file_hex": "4f676753"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendVoice",
+      {
+       "fields": {
+        "chat_id": "123"
+       },
+       "files": {
+        "voice": {
+         "filename": "note.ogg",
+         "content_type": "audio/ogg",
+         "hex": "4f676753"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "90"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send a labeled voice note",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "spoken",
+      "metadata": {
+       "voice_note": true,
+       "telegram_sender_label": "Gobby <bot>"
+      }
+     },
+     "attachment": {
+      "filename": "note.ogg",
+      "content_type": "audio/ogg"
+     },
+     "file_hex": "4f676753"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendVoice",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "<b>Gobby &lt;bot&gt;:</b>\n",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "voice": {
+         "filename": "note.ogg",
+         "content_type": "audio/ogg",
+         "hex": "4f676753"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "90"
+     }
+    ]
+   }
+  },
+  {
+   "name": "ogg audio that is not a voice note",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "listen"
+     },
+     "attachment": {
+      "filename": "song.ogg",
+      "content_type": "audio/ogg"
+     },
+     "file_hex": "4f676753"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendDocument",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "listen",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "document": {
+         "filename": "song.ogg",
+         "content_type": "audio/ogg",
+         "hex": "4f676753"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "90"
+     }
+    ]
+   }
+  },
+  {
+   "name": "voice_note on audio that is not ogg",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "listen",
+      "metadata": {
+       "voice_note": true
+      }
+     },
+     "attachment": {
+      "filename": "song.mp3",
+      "content_type": "audio/mpeg"
+     },
+     "file_hex": "494433"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendDocument",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "listen",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "document": {
+         "filename": "song.mp3",
+         "content_type": "audio/mpeg",
+         "hex": "494433"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "90"
+     }
+    ]
+   }
+  },
+  {
+   "name": "voice_note that is not true",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "x",
+      "metadata": {
+       "voice_note": "yes"
+      }
+     },
+     "attachment": {
+      "filename": "note.ogg",
+      "content_type": "audio/ogg"
+     },
+     "file_hex": "4f676753"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendDocument",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "x",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "document": {
+         "filename": "note.ogg",
+         "content_type": "audio/ogg",
+         "hex": "4f676753"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "90"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send a photo to a topic",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi",
+      "thread": "42"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi",
+      "thread": " +7 "
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML",
+        "message_thread_id": "42"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML",
+        "message_thread_id": "7"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "90"
+     },
+     {
+      "ok": "90"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a long labeled caption continues in messages",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 91
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 92
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word ",
+      "thread": "42",
+      "id": "m2",
+      "metadata": {
+       "telegram_sender_label": "Gobby <bot>"
+      }
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "<b>Gobby &lt;bot&gt;:</b>\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word",
+        "parse_mode": "HTML",
+        "message_thread_id": "42"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": "123",
+       "text": "<b>Gobby &lt;bot&gt;:</b>\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word",
+       "parse_mode": "HTML",
+       "message_thread_id": 42
+      }
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": "123",
+       "text": "<b>Gobby &lt;bot&gt;:</b>\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word ",
+       "parse_mode": "HTML",
+       "message_thread_id": 42
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "90"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a long caption without a label",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a binary file with an unusual name",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi"
+     },
+     "attachment": {
+      "filename": "my pic \u00e9.jpg",
+      "content_type": "image/jpeg"
+     },
+     "file_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "my pic \u00e9.jpg",
+         "content_type": "image/jpeg",
+         "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "90"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send refused",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": false,
+      "description": "chat not found"
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send HTTP 400",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     400,
+     {
+      "ok": false,
+      "description": "Bad Request: x"
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send rate limited then sent",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     429,
+     {
+      "ok": false,
+      "description": "Too Many Requests",
+      "parameters": {
+       "retry_after": 0
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "90"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send rate limited every time",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     429,
+     {
+      "ok": false,
+      "description": "Too Many Requests",
+      "parameters": {
+       "retry_after": 0
+      }
+     }
+    ],
+    [
+     429,
+     {
+      "ok": false,
+      "description": "Too Many Requests",
+      "parameters": {
+       "retry_after": 0
+      }
+     }
+    ],
+    [
+     429,
+     {
+      "ok": false,
+      "description": "Too Many Requests",
+      "parameters": {
+       "retry_after": 0
+      }
+     }
+    ],
+    [
+     429,
+     {
+      "ok": false,
+      "description": "Too Many Requests",
+      "parameters": {
+       "retry_after": 0
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "transient"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send rate limited for too long",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     429,
+     {
+      "ok": false,
+      "parameters": {
+       "retry_after": 500
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "transient"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send server error then sent",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     502,
+     {
+      "ok": false
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": "90"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send server error every time",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     503,
+     {
+      "ok": false
+     }
+    ],
+    [
+     503,
+     {
+      "ok": false
+     }
+    ],
+    [
+     503,
+     {
+      "ok": false
+     }
+    ],
+    [
+     503,
+     {
+      "ok": false
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "transient"
+     }
+    ]
+   }
+  },
+  {
+   "name": "continuation refused after the media message",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": false,
+      "description": "no"
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word ",
+      "metadata": {
+       "telegram_sender_label": "Gobby <bot>"
+      }
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "<b>Gobby &lt;bot&gt;:</b>\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": "123",
+       "text": "<b>Gobby &lt;bot&gt;:</b>\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word",
+       "parse_mode": "HTML"
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "continuation HTTP 400 after the media message",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ],
+    [
+     400,
+     {
+      "ok": false,
+      "description": "no"
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word ",
+      "metadata": {
+       "telegram_sender_label": "Gobby <bot>"
+      }
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "<b>Gobby &lt;bot&gt;:</b>\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": "123",
+       "text": "<b>Gobby &lt;bot&gt;:</b>\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word",
+       "parse_mode": "HTML"
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "continuation rate limited for too long after the media message",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "message_id": 90
+      }
+     }
+    ],
+    [
+     429,
+     {
+      "ok": false,
+      "parameters": {
+       "retry_after": 500
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word ",
+      "metadata": {
+       "telegram_sender_label": "Gobby <bot>"
+      }
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "<b>Gobby &lt;bot&gt;:</b>\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": "123",
+       "text": "<b>Gobby &lt;bot&gt;:</b>\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word",
+       "parse_mode": "HTML"
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send answer without a message_id",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {}
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "sendPhoto",
+      {
+       "fields": {
+        "chat_id": "123",
+        "caption": "hi",
+        "parse_mode": "HTML"
+       },
+       "files": {
+        "photo": {
+         "filename": "pic.png",
+         "content_type": "image/png",
+         "hex": "504e4744415441"
+        }
+       }
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send to a bad topic",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi",
+      "thread": "abc"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi",
+      "thread": "0"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send without a destination",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "",
+      "content": "hi"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send a missing file",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": null
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send before connecting",
+   "answers": [],
+   "steps": [
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [],
+    "results": [
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "send after disconnecting",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "disconnect"
+    },
+    {
+     "op": "send",
+     "message": {
+      "destination": "123",
+      "content": "hi"
+     },
+     "attachment": {
+      "filename": "pic.png",
+      "content_type": "image/png"
+     },
+     "file_hex": "504e4744415441"
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "fetch a photo",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "file_id": "f1",
+       "file_unique_id": "u1",
+       "file_size": 4,
+       "file_path": "photos/file_1.jpg"
+      }
+     }
+    ],
+    [
+     200,
+     null,
+     "4a504547"
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "f1"
+      }
+     ],
+     [
+      "download",
+      "photos/file_1.jpg"
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": {
+       "filename": "photo_1.jpg",
+       "content_type": "image/jpeg",
+       "size_bytes": 4,
+       "platform_path": "photos/file_1.jpg",
+       "hex": "4a504547"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "fetch a document in a nested path",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "file_id": "f1",
+       "file_unique_id": "u1",
+       "file_size": 4,
+       "file_path": "documents/sub/file_9.pdf"
+      }
+     }
+    ],
+    [
+     200,
+     null,
+     "25504446"
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f9",
+      "filename": "report.pdf",
+      "content_type": "application/pdf",
+      "media_type": "document"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "f9"
+      }
+     ],
+     [
+      "download",
+      "documents/sub/file_9.pdf"
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": {
+       "filename": "report.pdf",
+       "content_type": "application/pdf",
+       "size_bytes": 4,
+       "platform_path": "documents/sub/file_9.pdf",
+       "hex": "25504446"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "fetch a binary file",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "file_id": "f1",
+       "file_unique_id": "u1",
+       "file_size": 4,
+       "file_path": "photos/file_2.jpg"
+      }
+     }
+    ],
+    [
+     200,
+     null,
+     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 256
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "f1"
+      }
+     ],
+     [
+      "download",
+      "photos/file_2.jpg"
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": {
+       "filename": "photo_1.jpg",
+       "content_type": "image/jpeg",
+       "size_bytes": 256,
+       "platform_path": "photos/file_2.jpg",
+       "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "fetch exactly at the cap",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "file_id": "f1",
+       "file_unique_id": "u1",
+       "file_size": 4,
+       "file_path": "photos/file_1.jpg"
+      }
+     }
+    ],
+    [
+     200,
+     null,
+     "7878787878787878"
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "f1"
+      }
+     ],
+     [
+      "download",
+      "photos/file_1.jpg"
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": {
+       "filename": "photo_1.jpg",
+       "content_type": "image/jpeg",
+       "size_bytes": 8,
+       "platform_path": "photos/file_1.jpg",
+       "hex": "7878787878787878"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "fetch one byte over the cap",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "file_id": "f1",
+       "file_unique_id": "u1",
+       "file_size": 4,
+       "file_path": "photos/file_1.jpg"
+      }
+     }
+    ],
+    [
+     200,
+     null,
+     "787878787878787878"
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "f1"
+      }
+     ],
+     [
+      "download",
+      "photos/file_1.jpg"
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "fetch without a file_id",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": null,
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "",
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "fetch without a filename",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": null,
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "fetch without a content_type",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": null,
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": "",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "getFile refused",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": false,
+      "description": "file is too big"
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "f1"
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "getFile result is not an object",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": "photos/file_1.jpg"
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "f1"
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "getFile without a file_path",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "file_id": "f1"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "file_id": "f1",
+       "file_unique_id": "u1",
+       "file_size": 4,
+       "file_path": ""
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "file_id": "f1",
+       "file_unique_id": "u1",
+       "file_size": 4,
+       "file_path": 5
+      }
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "f1"
+      }
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "f1"
+      }
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "f1"
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     },
+     {
+      "error": "platform"
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "getFile HTTP 400",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     400,
+     {
+      "ok": false,
+      "description": "Bad Request: wrong file_id"
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "f1"
+      }
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "getFile rate limited then answered",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     429,
+     {
+      "ok": false,
+      "description": "Too Many Requests",
+      "parameters": {
+       "retry_after": 0
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "file_id": "f1",
+       "file_unique_id": "u1",
+       "file_size": 4,
+       "file_path": "photos/file_1.jpg"
+      }
+     }
+    ],
+    [
+     200,
+     null,
+     "4a504547"
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "f1"
+      }
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "f1"
+      }
+     ],
+     [
+      "download",
+      "photos/file_1.jpg"
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": {
+       "filename": "photo_1.jpg",
+       "content_type": "image/jpeg",
+       "size_bytes": 4,
+       "platform_path": "photos/file_1.jpg",
+       "hex": "4a504547"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "download HTTP 404",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "file_id": "f1",
+       "file_unique_id": "u1",
+       "file_size": 4,
+       "file_path": "photos/file_1.jpg"
+      }
+     }
+    ],
+    [
+     404,
+     null,
+     "4e6f7420466f756e64"
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "f1"
+      }
+     ],
+     [
+      "download",
+      "photos/file_1.jpg"
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "sticker thumbnails take the file's suffix",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "file_id": "f1",
+       "file_unique_id": "u1",
+       "file_size": 4,
+       "file_path": "thumbnails/file_3.jpg"
+      }
+     }
+    ],
+    [
+     200,
+     null,
+     "4a5047"
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "file_id": "f1",
+       "file_unique_id": "u1",
+       "file_size": 4,
+       "file_path": "thumbnails/file_4.JPEG"
+      }
+     }
+    ],
+    [
+     200,
+     null,
+     "4a504547"
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "file_id": "f1",
+       "file_unique_id": "u1",
+       "file_size": 4,
+       "file_path": "thumbnails/file_5.webp"
+      }
+     }
+    ],
+    [
+     200,
+     null,
+     "57454250"
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "file_id": "f1",
+       "file_unique_id": "u1",
+       "file_size": 4,
+       "file_path": "thumbnails/file_6.png"
+      }
+     }
+    ],
+    [
+     200,
+     null,
+     "504e47"
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "file_id": "f1",
+       "file_unique_id": "u1",
+       "file_size": 4,
+       "file_path": "stickers/file_7.webp"
+      }
+     }
+    ],
+    [
+     200,
+     null,
+     "57454250"
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "s3",
+      "filename": "sticker_a.webm",
+      "content_type": "video/webm",
+      "media_type": "sticker_thumbnail"
+     },
+     "max_bytes": 8
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "s4",
+      "filename": "sticker_b.tgs",
+      "content_type": "application/x-tgsticker",
+      "media_type": "sticker_thumbnail"
+     },
+     "max_bytes": 8
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "s5",
+      "filename": "sticker.c.webm",
+      "content_type": "video/webm",
+      "media_type": "sticker_thumbnail"
+     },
+     "max_bytes": 8
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "s6",
+      "filename": "sticker_d.webm",
+      "content_type": "video/webm",
+      "media_type": "sticker_thumbnail"
+     },
+     "max_bytes": 8
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "s7",
+      "filename": "sticker_e.webm",
+      "content_type": "video/webm",
+      "media_type": "sticker"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "s3"
+      }
+     ],
+     [
+      "download",
+      "thumbnails/file_3.jpg"
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "s4"
+      }
+     ],
+     [
+      "download",
+      "thumbnails/file_4.JPEG"
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "s5"
+      }
+     ],
+     [
+      "download",
+      "thumbnails/file_5.webp"
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "s6"
+      }
+     ],
+     [
+      "download",
+      "thumbnails/file_6.png"
+     ],
+     [
+      "getFile",
+      {
+       "file_id": "s7"
+      }
+     ],
+     [
+      "download",
+      "stickers/file_7.webp"
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": {
+       "filename": "sticker_a.jpg",
+       "content_type": "image/jpeg",
+       "size_bytes": 3,
+       "platform_path": "thumbnails/file_3.jpg",
+       "hex": "4a5047"
+      }
+     },
+     {
+      "ok": {
+       "filename": "sticker_b.jpeg",
+       "content_type": "image/jpeg",
+       "size_bytes": 4,
+       "platform_path": "thumbnails/file_4.JPEG",
+       "hex": "4a504547"
+      }
+     },
+     {
+      "ok": {
+       "filename": "sticker.c.webp",
+       "content_type": "image/webp",
+       "size_bytes": 4,
+       "platform_path": "thumbnails/file_5.webp",
+       "hex": "57454250"
+      }
+     },
+     {
+      "ok": {
+       "filename": "sticker_d.webm",
+       "content_type": "video/webm",
+       "size_bytes": 3,
+       "platform_path": "thumbnails/file_6.png",
+       "hex": "504e47"
+      }
+     },
+     {
+      "ok": {
+       "filename": "sticker_e.webm",
+       "content_type": "video/webm",
+       "size_bytes": 4,
+       "platform_path": "stickers/file_7.webp",
+       "hex": "57454250"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "fetch before connecting",
+   "answers": [],
+   "steps": [
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [],
+    "results": [
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  },
+  {
+   "name": "fetch after disconnecting",
+   "answers": [
+    [
+     200,
+     {
+      "ok": true,
+      "result": {
+       "id": 99,
+       "is_bot": true,
+       "username": "gobbybot"
+      }
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ],
+    [
+     200,
+     {
+      "ok": true,
+      "result": true
+     }
+    ]
+   ],
+   "steps": [
+    {
+     "op": "connect"
+    },
+    {
+     "op": "disconnect"
+    },
+    {
+     "op": "fetch",
+     "attachment": {
+      "file_id": "f1",
+      "filename": "photo_1.jpg",
+      "content_type": "image/jpeg",
+      "media_type": "photo"
+     },
+     "max_bytes": 8
+    }
+   ],
+   "expected": {
+    "requests": [
+     [
+      "getMe",
+      null
+     ],
+     [
+      "setMyCommands",
+      {
+       "commands": [
+        {
+         "command": "new",
+         "description": "Start a new conversation"
+        },
+        {
+         "command": "reset",
+         "description": "Reset the current conversation"
+        },
+        {
+         "command": "stop",
+         "description": "Stop the active response"
+        },
+        {
+         "command": "status",
+         "description": "Show responder provider and model"
+        },
+        {
+         "command": "agent",
+         "description": "Choose the active agent"
+        },
+        {
+         "command": "help",
+         "description": "Show available commands"
+        }
+       ]
+      }
+     ],
+     [
+      "deleteWebhook",
+      null
+     ]
+    ],
+    "results": [
+     {
+      "ok": null
+     },
+     {
+      "ok": null
+     },
+     {
+      "error": "platform"
+     }
+    ]
+   }
+  }
+ ]
+}

@@ -4,7 +4,8 @@
 //! They are the session's project, machine, workspace and workspace generation; the primary
 //! checkout of that project on that machine; and, when the workspace is another directory, the
 //! one worktree or clone registered for it. This is the selection [`crate::targets::checkout`]
-//! makes, except that a row being deleted binds nothing and two matching rows bind nothing.
+//! makes, except that a worktree being deleted, a clone in cleanup and two matching rows bind
+//! nothing.
 //!
 //! [`CheckoutBinding::read`] resolves path spellings on disk, outside any transaction.
 //! [`CheckoutBinding::holds`] rereads the same rows by their keys and never touches the disk. A
@@ -26,7 +27,7 @@ const WORKTREE: &str = "SELECT worktree_path FROM worktrees
        AND status IS DISTINCT FROM 'deleting' FOR SHARE SKIP LOCKED";
 const CLONE: &str = "SELECT clone_path FROM clones
      WHERE id = $1 AND machine_id = $2 AND project_id = $3
-       AND status IS DISTINCT FROM 'deleting' FOR SHARE SKIP LOCKED";
+       AND status IS DISTINCT FROM 'cleanup' FOR SHARE SKIP LOCKED";
 
 #[derive(PartialEq)]
 struct Seat {
@@ -190,7 +191,7 @@ async fn registered(
              UNION ALL
              SELECT false, id, clone_path FROM clones
              WHERE machine_id = $1 AND project_id = $2 AND clone_path = ANY($3)
-               AND status IS DISTINCT FROM 'deleting'",
+               AND status IS DISTINCT FROM 'cleanup'",
             &[&seat.machine, &seat.project, &spellings],
         )
         .await?;

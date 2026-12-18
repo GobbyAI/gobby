@@ -5,14 +5,12 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use gobby_comms::adapter::{
-    AdapterError, ChannelAdapter, InboundAttachment, InboundDelivery, InboundMessage,
-    OutboundMessage, SecretLookup,
+    AdapterError, ChannelAdapter, InboundDelivery, InboundMessage, OutboundMessage, SecretLookup,
 };
 use gobby_comms::commands::telegram_bot_commands;
 use gobby_comms::model::ChannelConfig;
@@ -539,25 +537,6 @@ async fn a_refused_offset_store_fails_the_poll() {
         failed,
         Err(AdapterError::Transient("store unavailable".to_owned()))
     );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn files_are_left_to_a_later_port() {
-    let adapter = TelegramAdapter::new(Arc::new(Writer::default()));
-    let message = outbound(&json!({"destination": "123", "content": "hi"}));
-    let sent = adapter
-        .send_attachment(&message, Path::new("/nonexistent"))
-        .await;
-    assert_eq!(sent, Err(AdapterError::Unsupported));
-    let attachment = InboundAttachment {
-        platform_file_id: "f".to_owned(),
-        filename: None,
-        content_type: None,
-    };
-    let fetched = adapter
-        .fetch_attachment(&attachment, Path::new("/nonexistent"))
-        .await;
-    assert_eq!(fetched, Err(AdapterError::Unsupported));
 }
 
 /// A long poll is given its own time limit in place of the thirty seconds of an ordinary

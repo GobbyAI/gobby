@@ -1,0 +1,182 @@
+{
+  "_comment": "Shared Codex functions.exec cell cases. tests/adapters/test_codex_cell_template_cases.py and crates/gsessions/src/execution_chain/cell_template_cases.rs both read this file, so Python and Rust must agree on every case. calls: the cmd of each literal_exec_calls member, or null. command: extract_functions_exec_command, or null. reach: may_reach_shell, when given. typed: sole_typed_session for session, expecting sole.",
+  "cases": [
+    {
+      "id": "plain_string_dollar_brace_in_cmd",
+      "source": "text(await tools.exec_command({cmd:\"echo ${HOME}\",workdir:\"/repo\"}));",
+      "calls": ["echo ${HOME}"],
+      "command": "echo ${HOME}"
+    },
+    {
+      "id": "dollar_brace_in_comment",
+      "source": "// reads ${x}\ntext(await tools.exec_command({cmd:\"pwd\",workdir:\"/repo\"}));",
+      "calls": ["pwd"],
+      "command": "pwd"
+    },
+    {
+      "id": "dollar_brace_in_single_quoted_string",
+      "source": "const note = '${x}'; text(await tools.exec_command({cmd:\"pwd\",workdir:\"/repo\"}));",
+      "calls": ["pwd"],
+      "command": "pwd"
+    },
+    {
+      "id": "dollar_brace_in_plain_string_beside_poll",
+      "source": "const note = \"${x}\"; text(await tools.write_stdin({session_id:5,chars:\"\"}));",
+      "calls": null,
+      "command": null,
+      "reach": false
+    },
+    {
+      "id": "dollar_brace_in_plain_string_beside_sole_write",
+      "source": "const note = \"${x}\"; text(await tools.write_stdin({session_id:5,chars:\"ls\"}));",
+      "calls": null,
+      "command": null,
+      "typed": {"session": "5", "sole": "5"}
+    },
+    {
+      "id": "line_comment_ends_at_carriage_return",
+      "source": "// x\rtools.exec_command({cmd:y});",
+      "calls": null,
+      "command": null,
+      "reach": true
+    },
+    {
+      "id": "line_comment_ends_at_line_separator",
+      "source": "// x tools.exec_command({cmd:y});",
+      "calls": null,
+      "command": null,
+      "reach": true
+    },
+    {
+      "id": "line_comment_ends_at_paragraph_separator",
+      "source": "// x tools.exec_command({cmd:y});",
+      "calls": null,
+      "command": null,
+      "reach": true
+    },
+    {
+      "id": "line_comment_ends_at_carriage_return_before_template",
+      "source": "// x\rconst t = `${tools.exec_command({cmd:y})}`;",
+      "calls": null,
+      "command": null,
+      "reach": true
+    },
+    {
+      "id": "literal_exec_after_carriage_return_comment",
+      "source": "// note\rtext(await tools.exec_command({cmd:\"pwd\",workdir:\"/repo\"}));",
+      "calls": ["pwd"],
+      "command": "pwd"
+    },
+    {
+      "id": "template_substitution_in_cmd",
+      "source": "text(await tools.exec_command({cmd:`echo ${x}`,workdir:\"/repo\"}));",
+      "calls": null,
+      "command": null
+    },
+    {
+      "id": "template_substitution_elsewhere",
+      "source": "const x = `a${b}`; text(await tools.exec_command({cmd:\"pwd\",workdir:\"/repo\"}));",
+      "calls": null,
+      "command": null
+    },
+    {
+      "id": "nested_template_substitution",
+      "source": "const x = `a${`b${c}`}`; text(await tools.exec_command({cmd:\"pwd\",workdir:\"/repo\"}));",
+      "calls": null,
+      "command": null
+    },
+    {
+      "id": "template_substitution_in_workdir",
+      "source": "text(await tools.exec_command({cmd:\"pwd\",workdir:`/repo/${d}`}));",
+      "calls": null,
+      "command": null
+    },
+    {
+      "id": "template_hides_exec_inside_poll_text",
+      "source": "const c = `tools.write_stdin({x:\"${tools.exec_command({cmd:y})}\"})`;",
+      "calls": null,
+      "command": null,
+      "reach": true
+    },
+    {
+      "id": "string_concat_hides_exec_inside_poll_text",
+      "source": "const x = \"tools.write_stdin({\" + tools.exec_command({cmd:y}) + \":1})\";",
+      "calls": null,
+      "command": null,
+      "reach": true
+    },
+    {
+      "id": "string_concat_hides_write_inside_sole_write_text",
+      "source": "const x = \"tools.write_stdin({session_id:5,a:\" + tools.write_stdin({session_id:s,chars:y}) + \"})\";",
+      "calls": null,
+      "command": null,
+      "typed": {"session": "5", "sole": null}
+    },
+    {
+      "id": "for_of_iterable_literal_exec",
+      "source": "for (const line of String(await tools.exec_command({cmd:\"ls\",workdir:\"/repo\"})).split(\",\")) text(line);",
+      "calls": ["ls"],
+      "command": "ls"
+    },
+    {
+      "id": "for_await_of_iterable_literal_exec",
+      "source": "for await (const chunk of [await tools.exec_command({cmd:\"pwd\",workdir:\"/repo\"})]) text(chunk);",
+      "calls": ["pwd"],
+      "command": "pwd"
+    },
+    {
+      "id": "for_of_iterable_exec_before_body_exec",
+      "source": "for (const d of String(await tools.exec_command({cmd:\"ls\",workdir:\"/repo\"})).split(\",\")) { text(await tools.exec_command({cmd:\"pwd\",workdir:\"/repo\"})); }",
+      "calls": null,
+      "command": null
+    },
+    {
+      "id": "for_of_body_exec",
+      "source": "for (const d of [\"a\", \"b\"]) text(await tools.exec_command({cmd:\"pwd\",workdir:\"/repo\"}));",
+      "calls": null,
+      "command": null
+    },
+    {
+      "id": "for_of_binding_default_exec",
+      "source": "for (const [a = await tools.exec_command({cmd:\"pwd\",workdir:\"/repo\"})] of [[1], [2]]) text(a);",
+      "calls": null,
+      "command": null
+    },
+    {
+      "id": "for_of_binding_named_of",
+      "source": "for (of [tools.exec_command({cmd:\"pwd\",workdir:\"/repo\"})] of [[1]]) {}",
+      "calls": null,
+      "command": null
+    },
+    {
+      "id": "for_in_binding_named_of",
+      "source": "for (of [tools.exec_command({cmd:\"pwd\",workdir:\"/repo\"})] in {a: 1}) {}",
+      "calls": null,
+      "command": null
+    },
+    {
+      "id": "for_of_separator_before_brace",
+      "source": "for (of [tools.exec_command({cmd:\"pwd\",workdir:\"/repo\"})] of{a: 1}) {}",
+      "calls": null,
+      "command": null
+    },
+    {
+      "id": "classic_for_with_variable_named_of",
+      "source": "let of = [1]; for (let i = 0; i < of.length + String(await tools.exec_command({cmd:\"pwd\",workdir:\"/repo\"})).length; i++) {}",
+      "calls": null,
+      "command": null
+    },
+    {
+      "id": "map_callback_exec",
+      "source": "[\"a\"].map(() => tools.exec_command({cmd:\"pwd\",workdir:\"/repo\"}));",
+      "calls": null,
+      "command": null
+    },
+    {
+      "id": "variable_cmd",
+      "source": "const c = \"pwd\"; text(await tools.exec_command({cmd:c,workdir:\"/repo\"}));",
+      "calls": null,
+      "command": null
+    }
+  ]
+}

@@ -5,6 +5,9 @@
 //! stat, open or write. A session another machine owns, or any session while this
 //! machine's identity is unknown, gets 500 from status and 403 from the raw download and
 //! restore. Error replies carry no path or database text.
+//!
+//! The raw download also takes `source=archive`, which Python's route lacks: it serves only
+//! the gunzipped archive, marked as such, for `gobby sessions restore --path`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -127,15 +130,20 @@ enum Source {
     Neither,
 }
 
+/// Marks an answer to `source=archive`, so a route that ignores the selector cannot pass a
+/// live file off as the archive.
+const ARCHIVE_SOURCE: &str = "x-gobby-transcript-source";
+
 async fn raw_answer<S: SessionsHost>(
     host: &S,
     reference: &str,
     parts: &Parts,
 ) -> Result<Response<Body>, Refused> {
     let (transcripts, config) = transcript_host(host, parts)?;
+    let archive_only = archive_only(parts)?;
     let owned = owned_row(&transcripts, &config, reference).await?;
     let source = transcripts
-        .blocking(move || find_source(&owned))
+        .blocking(move || find_source(&owned, archive_only))
         .await
         .and_then(|found| found)
         .map_err(|_| internal_error())?;
@@ -146,20 +154,45 @@ async fn raw_answer<S: SessionsHost>(
         Source::Live(file, metadata) => {
             transcript_bodies::live(file, &metadata, &parts.headers, disposition, permits)
         }
-        Source::Archive(file) => transcript_bodies::archive(file, disposition, permits),
+        Source::Archive(file) => {
+            let mut response = transcript_bodies::archive(file, disposition, permits);
+            if archive_only {
+                response
+                    .headers_mut()
+                    .insert(ARCHIVE_SOURCE, HeaderValue::from_static("archive"));
+            }
+            response
+        }
+        Source::Neither if archive_only => {
+            detail(StatusCode::NOT_FOUND, "No transcript archive found")
+        }
         Source::Neither => detail(StatusCode::NOT_FOUND, "No transcript found"),
     })
 }
 
+/// Whether the query selects the archive alone: no `source` serves either file, and any
+/// value but `archive` is refused.
+fn archive_only(parts: &Parts) -> Result<bool, Refused> {
+    let pairs = admission::query_pairs(parts.uri.query().unwrap_or_default());
+    match pairs.iter().find(|(name, _)| name == "source") {
+        None => Ok(false),
+        Some((_, value)) if value == "archive" => Ok(true),
+        Some(_) => Err(Box::new(detail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid transcript source",
+        ))),
+    }
+}
+
 /// Python's `os.path.isfile` on the live path, then on the archive: a missing or
 /// non-regular file falls through, and any other failure is an error. A live path outside
-/// the transcript folders falls through too.
-fn find_source(owned: &Owned) -> std::io::Result<Source> {
+/// the transcript folders falls through too. `archive_only` skips the live path.
+fn find_source(owned: &Owned, archive_only: bool) -> std::io::Result<Source> {
     let live = owned
         .row
         .transcript_path
         .as_deref()
-        .filter(|path| !path.is_empty());
+        .filter(|path| !path.is_empty() && !archive_only);
     if let Some(path) = live
         && let Some(file) = regular(
             owned

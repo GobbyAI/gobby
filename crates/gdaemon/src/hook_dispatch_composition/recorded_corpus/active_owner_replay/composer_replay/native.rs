@@ -122,6 +122,9 @@ impl ReplayNative<'_> {
             row.as_ref().map(|row| BindingRow {
                 id: row.id.to_string(),
                 machine_id: Some(machine.to_string()),
+                project_id: row.project_id.to_string(),
+                source: row.source.clone(),
+                external_id: row.external_id.clone(),
                 session_type: row.session_type.clone(),
                 terminal_context: row.terminal_context.clone(),
             }),
@@ -155,7 +158,7 @@ impl ReplayNative<'_> {
             && event.data["source"] == "resume"
         {
             if let Some(row) = &row {
-                Some(replay_resume(pool, row, source).await?)
+                replay_resume(pool, row, source).await?
             } else {
                 None
             }
@@ -196,8 +199,10 @@ impl ReplayNative<'_> {
             ledger: &ledger,
             epoch_scope: self.scope,
             received_at: OffsetDateTime::UNIX_EPOCH,
+            deadline: self.deadline,
             claim_owner: ClaimOwner::New(self.receipt_id),
             active_task: None,
+            tdd_skill: None,
             observers: None,
         };
         let jobs = Arc::new(RecoveryJobs::new());
@@ -424,11 +429,13 @@ async fn replay_resume(
     pool: &Pool,
     row: &SessionRow,
     source: SessionSource,
-) -> Result<VerifiedSession, HandlerError> {
+) -> Result<Option<VerifiedSession>, HandlerError> {
     // The isolated recording has no provider process. Bind the fixture row to the
-    // live test process and obtain the same claim and stored-row proof as the host.
+    // live test process and obtain the same claim and stored-row resume proof as the
+    // host, which carries no verified session forward when either proof is absent.
     let pid = std::process::id();
-    let birth = process_birth_identity(pid).ok_or_else(unavailable)?;
+    let birth =
+        process_birth_identity(pid).ok_or_else(|| resume_unavailable("process birth", &"none"))?;
     let mut terminal = row
         .terminal_context
         .as_ref()
@@ -437,12 +444,12 @@ async fn replay_resume(
         .unwrap_or_default();
     terminal.insert("parent_pid".into(), json!(pid));
     terminal.insert("parent_create_time".into(), json!(birth.created_at));
-    let updated = pool.get().await.map_err(|_| unavailable())?.execute(
+    let updated = pool.get().await.map_err(|error| resume_unavailable("terminal checkout", &error))?.execute(
         "UPDATE sessions SET terminal_context = $2 WHERE id = $1 AND machine_id = $3 AND project_id = $4 AND source = $5 AND external_id = $6",
         &[&row.id, &Value::Object(terminal), &row.machine_id, &row.project_id, &row.source, &row.external_id],
-    ).await.map_err(|_| unavailable())?;
+    ).await.map_err(|error| resume_unavailable("terminal update", &error))?;
     if updated != 1 {
-        return Err(unavailable());
+        return Err(resume_unavailable("terminal update rows", &updated));
     }
     let machine_id = row.machine_id.to_string();
     let key = StartupKey {
@@ -463,15 +470,27 @@ async fn replay_resume(
         true,
     )
     .await
-    .map_err(|_| unavailable())?;
+    .map_err(|error| resume_unavailable("claim decision", &error))?;
     let ClaimDecision::Proven(claim) = decision else {
-        return Err(unavailable());
+        return Ok(None);
     };
-    VerifiedSession::from_cli_claim(pool, row.machine_id, source, &row.external_id, claim)
-        .await
-        .map_err(|_| unavailable())?
-        .filter(|session| session.session_id() == row.id && session.project_id() == row.project_id)
-        .ok_or_else(unavailable)
+    VerifiedSession::from_cli_resume(
+        pool,
+        row.machine_id,
+        row.project_id,
+        source,
+        &row.external_id,
+        claim,
+        &SystemLiveness,
+    )
+    .await
+    .map_err(|error| resume_unavailable("verified session", &error))
+}
+
+fn resume_unavailable(stage: &str, detail: &dyn std::fmt::Debug) -> HandlerError {
+    HandlerError::SeamUnavailable {
+        message: format!("replay resume {stage}: {detail:?}"),
+    }
 }
 
 impl HookHandlers for ReplayNative<'_> {

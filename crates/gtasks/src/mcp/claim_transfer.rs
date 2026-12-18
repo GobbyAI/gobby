@@ -249,6 +249,10 @@ fn refusal(transfer: Transfer, refused: &TransferRefusal) -> Value {
             "The recipient's pending edits changed during the hand-off",
             "recipient_edits_changed",
         ),
+        (HolderCheckoutChanged, _) => (
+            "The holder's checkout changed while it was checked. No claim changes were saved.",
+            "holder_checkout_changed",
+        ),
     };
     let mut answer = Map::new();
     answer.insert("error".into(), json!(error));
