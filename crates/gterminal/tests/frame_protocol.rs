@@ -17,6 +17,8 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+use gobby_test_support::signed_bash::LaunchDir;
+
 const LOCAL: &str = "local-token";
 
 #[test]
@@ -68,7 +70,7 @@ fn read_msg(stream: &mut UnixStream) -> ServerMessage {
     read_message(stream, MAX_FRAME_SIZE).expect("frame message")
 }
 
-fn start_host(token: &str) -> (tempfile::TempDir, host_support::HostProc) {
+fn start_host(token: &str) -> (LaunchDir, host_support::HostProc) {
     let dir = temp_socket_dir();
     write_token(dir.path(), token);
     std::fs::write(

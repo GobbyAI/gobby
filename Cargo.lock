@@ -3500,6 +3500,7 @@ dependencies = [
  "gobby-core",
  "serde_json",
  "sha2 0.11.0",
+ "tokio",
  "tokio-postgres",
  "uuid",
 ]
@@ -3771,6 +3772,7 @@ dependencies = [
  "bincode",
  "bytes",
  "crossterm",
+ "gobby-test-support",
  "interprocess",
  "libc",
  "png",

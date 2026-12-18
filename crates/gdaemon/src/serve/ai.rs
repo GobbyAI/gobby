@@ -33,6 +33,7 @@ use gobby_core::route_family::RouteFamily;
 
 mod generation_host;
 mod native_host;
+mod providers;
 mod tool_chat;
 
 pub(super) fn bind_routes(
@@ -89,6 +90,7 @@ pub(super) fn bind_routes(
             .ok_or_else(|| anyhow::anyhow!("AI route installation requires the AI family slot"))?;
         *ai_slot = Box::leak(Box::new(ai));
     }
+    providers::select(&mut families, extensions, &config.routes);
     let families = mount.families(&families);
     for name in crate::front_door::routes::unimplemented_families(&families, &config.routes) {
         tracing::warn!(
