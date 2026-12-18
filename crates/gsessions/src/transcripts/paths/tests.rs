@@ -33,17 +33,99 @@ fn hook_recheck_falls_back_to_the_bound_direct_path() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Writes a Codex rollout whose header names `thread` at `path`, creating its folders.
+fn codex_rollout(path: &Path, thread: &str) -> std::io::Result<()> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(
+        path,
+        json!({"type": "session_meta", "payload": {"id": thread, "originator": "fixture"}})
+            .to_string(),
+    )
+}
+
+/// A temporary home, its folders, and a rollout path under its Codex root.
+fn codex_home() -> std::io::Result<(tempfile::TempDir, TranscriptFolders, std::path::PathBuf)> {
+    let home = tempfile::tempdir()?;
+    let folders = TranscriptFolders::new(home.path(), None);
+    let inside = home
+        .path()
+        .join(".codex/sessions/2026/12/17/rollout-thread.jsonl");
+    Ok((home, folders, inside))
+}
+
 #[test]
 fn hook_recheck_rejects_reported_codex_paths_for_another_thread() -> std::io::Result<()> {
-    let directory = tempfile::tempdir()?;
-    let reported = directory.path().join("rollout.jsonl");
-    fs::write(
-        &reported,
-        json!({"type": "session_meta", "payload": {"id": "other", "originator": "fixture"}})
-            .to_string(),
-    )?;
+    let (_home, folders, reported) = codex_home()?;
+    codex_rollout(&reported, "other")?;
+    assert_eq!(
+        find_hook_transcript_replacement(Some(&folders), "codex", "thread", None, Some(&reported))?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn hook_recheck_accepts_a_reported_codex_path_under_the_codex_root() -> std::io::Result<()> {
+    let (_home, folders, reported) = codex_home()?;
+    codex_rollout(&reported, "thread")?;
+    assert_eq!(
+        find_hook_transcript_replacement(Some(&folders), "codex", "thread", None, Some(&reported))?,
+        Some(reported)
+    );
+    Ok(())
+}
+
+#[test]
+fn hook_recheck_rejects_reported_codex_paths_outside_the_codex_root() -> std::io::Result<()> {
+    let (home, folders, _) = codex_home()?;
+    let reported = home.path().join("elsewhere/rollout-thread.jsonl");
+    codex_rollout(&reported, "thread")?;
+    assert_eq!(
+        find_hook_transcript_replacement(Some(&folders), "codex", "thread", None, Some(&reported))?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn hook_recheck_rejects_reported_codex_paths_without_folders() -> std::io::Result<()> {
+    let (_home, _, reported) = codex_home()?;
+    codex_rollout(&reported, "thread")?;
     assert_eq!(
         find_hook_transcript_replacement(None, "codex", "thread", None, Some(&reported))?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn hook_recheck_rejects_reported_codex_paths_that_climb_out_of_the_root() -> std::io::Result<()> {
+    let (home, folders, _) = codex_home()?;
+    codex_rollout(
+        &home.path().join("elsewhere/rollout-thread.jsonl"),
+        "thread",
+    )?;
+    fs::create_dir_all(home.path().join(".codex/sessions"))?;
+    let reported = home
+        .path()
+        .join(".codex/sessions/../../elsewhere/rollout-thread.jsonl");
+    assert_eq!(
+        find_hook_transcript_replacement(Some(&folders), "codex", "thread", None, Some(&reported))?,
+        None
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_recheck_rejects_reported_codex_links_that_leave_the_root() -> std::io::Result<()> {
+    let (home, folders, reported) = codex_home()?;
+    let outside = home.path().join("elsewhere/rollout-thread.jsonl");
+    codex_rollout(&outside, "thread")?;
+    fs::create_dir_all(reported.parent().unwrap())?;
+    std::os::unix::fs::symlink(&outside, &reported)?;
+    assert_eq!(
+        find_hook_transcript_replacement(Some(&folders), "codex", "thread", None, Some(&reported))?,
         None
     );
     Ok(())
