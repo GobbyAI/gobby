@@ -19,13 +19,26 @@ fn valid_draft_reports_phases_and_deliverable_count() {
          ## P2 Verify output\nkind: framing\n"
     );
     let structure = validate(draft.as_bytes()).expect("draft has two phases and one deliverable");
+    let PlanStructure {
+        plan_id,
+        phases,
+        deliverable_count,
+        details,
+    } = structure;
+    assert_eq!(plan_id, "7");
     assert_eq!(
-        structure,
-        PlanStructure {
-            plan_id: "7",
-            phases: BTreeMap::from([("1", "Parse inputs".into()), ("2", "Verify output".into())]),
-            deliverable_count: 1,
-        }
+        phases,
+        BTreeMap::from([("1", "Parse inputs".into()), ("2", "Verify output".into())])
+    );
+    assert_eq!(deliverable_count, 1);
+    assert_eq!(
+        details
+            .sections
+            .iter()
+            .map(|section| section.section_id)
+            .collect::<Vec<_>>(),
+        ["A1"],
+        "accepted deliverable details are returned"
     );
 }
 
