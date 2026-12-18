@@ -197,8 +197,11 @@ fn failure(error: impl Into<String>) -> Value {
     json!({"result": {"success": false, "error": error.into()}})
 }
 
-/// Replay one recorded variant: starting Git, the answer, Git after and the rows after.
-async fn replay(shard: &str, variant: &str) -> Result<()> {
+/// Replay one recorded variant: the answer, Git after and the rows after. With
+/// `recorded_start` the fixture must also start where the recording did and end where it
+/// ended; without it (a variant recorded on another topology whose answer names no commit),
+/// Git must end as the fixture built it.
+async fn replay(shard: &str, variant: &str, recorded_start: bool) -> Result<()> {
     let shard: Value = serde_json::from_str(shard)?;
     let case = shard["cases"]
         .as_array()
@@ -208,11 +211,16 @@ async fn replay(shard: &str, variant: &str) -> Result<()> {
         .context("recorded variant")?;
     let fixture = Fixture::open(Base::WorktreeAhead).await?;
     let before = tokio::task::block_in_place(|| fixture.git_state())?;
-    assert_eq!(
-        before,
-        recorded_git(&case["git"]["before"]),
-        "{variant}: fixture Git does not match the recorded starting state"
-    );
+    let after = if recorded_start {
+        assert_eq!(
+            before,
+            recorded_git(&case["git"]["before"]),
+            "{variant}: fixture Git does not match the recorded starting state"
+        );
+        recorded_git(&case["git"]["after"])
+    } else {
+        before
+    };
     let (rows_before, _) = fixture.rows().await?;
     let arguments = fixture.materialize(&case["arguments"])?;
     let identity = shard["identity"].as_str().context("identity")?;
@@ -223,7 +231,7 @@ async fn replay(shard: &str, variant: &str) -> Result<()> {
     assert_eq!(answer, fixture.materialize(&case["envelope"])?, "{variant}");
     assert_eq!(
         tokio::task::block_in_place(|| fixture.git_state())?,
-        recorded_git(&case["git"]["after"]),
+        after,
         "{variant}: Git after"
     );
     let (rows_after, _) = fixture.rows().await?;
@@ -234,15 +242,17 @@ async fn replay(shard: &str, variant: &str) -> Result<()> {
 /// The recorded push of the worktree branch to `origin` under its own name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recorded_push_branch() -> Result<()> {
-    replay(PUSH, "default").await
+    replay(PUSH, "default", true).await
 }
 
 /// A target branch the checkout does not have is refused with the resolved paths and names.
-/// The recorded `null` variant is the schema check's answer, pinned by
-/// `ag4_checkouts_descriptors`; the merge variants are part B.
+/// The variant was recorded on another Git topology; its answer names no commit, so it
+/// replays on the shared fixture with Git left as built. The recorded `null` variant is the
+/// schema check's answer, pinned by `ag4_checkouts_descriptors`; the merge variants are
+/// part B.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recorded_merge_missing_target() -> Result<()> {
-    replay(MERGE, "missing-target").await
+    replay(MERGE, "missing-target", false).await
 }
 
 /// Each refusal before any merge, in Python's order, leaves Git and the row alone.
