@@ -3772,6 +3772,7 @@ dependencies = [
  "bincode",
  "bytes",
  "crossterm",
+ "gobby-test-support",
  "interprocess",
  "libc",
  "png",

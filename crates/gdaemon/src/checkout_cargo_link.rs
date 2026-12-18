@@ -10,7 +10,8 @@
 //! differences from Python: the link names the canonical build root; an owner file that
 //! names another checkout skips the link; a linked `.git` or `commondir`, or an
 //! `info/exclude` that is linked, not a regular file or over 1 MiB, gets no exclude line;
-//! a `.git` pointer that is not UTF-8 gets no exclude line where Python raises.
+//! a `.git` pointer that is not UTF-8 gets no exclude line where Python raises; a failed
+//! link or exclude warns with the error kind, without the path and traceback Python logs.
 
 use std::ffi::OsStr;
 use std::io;
@@ -31,15 +32,29 @@ pub fn link_checkout_cargo_target(build_root: &Path, checkout: &Path, project_id
     if !checkout.join("Cargo.toml").is_file() {
         return false;
     }
-    let Ok(held) = hold(checkout) else {
-        return false;
-    };
-    if !matches!(link(build_root, &held, project_id), Ok(true)) {
-        return false;
+    // A foreign link or a folder at `target` is Ok(false) and stays silent, as Python
+    // only debug-logs it; a failure warns with its step and error kind, never a path.
+    match hold(checkout).and_then(|held| Ok((link(build_root, &held, project_id)?, held))) {
+        Ok((true, held)) => {
+            // Python reports the link whether or not the exclude line was written.
+            if let Err(error) = exclude_target(&held) {
+                tracing::warn!(kind = ?error_kind(&error), "checkout target exclude failed");
+            }
+            true
+        }
+        Ok((false, _)) => false,
+        Err(error) => {
+            tracing::warn!(kind = ?error_kind(&error), "checkout Cargo target link failed");
+            false
+        }
     }
-    // Python reports the link whether or not the exclude line was written.
-    let _ = exclude_target(&held);
-    true
+}
+
+fn error_kind(error: &anyhow::Error) -> Option<io::ErrorKind> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<io::Error>())
+        .map(io::Error::kind)
 }
 
 fn hold(root: &Path) -> Result<Directory> {
@@ -144,7 +159,8 @@ impl RegistrationEffects for CheckoutRegistrationEffects {
         link_checkout_cargo_target(&self.build_root, root, project_id);
     }
 
-    // Python logs this warning; daemon logging on the hook path awaits the operator's
-    // word (#26838), so the native adapter stays silent until then.
-    fn warn(&self, _message: &str) {}
+    /// Operator text from the registration writer, logged as Python logs it.
+    fn warn(&self, message: &str) {
+        tracing::warn!("{message}");
+    }
 }
