@@ -4,21 +4,35 @@
 
 use std::error::Error;
 use std::io;
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use http_body::{Body as HttpBody, Frame, SizeHint};
 use reqwest::header::RETRY_AFTER;
 use reqwest::multipart::Form;
 use reqwest::redirect::Policy;
 use reqwest::{Client, Proxy, RequestBuilder, Response, Url};
 use serde_json::{Map, Value};
+use tokio::time::Instant;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 /// The only API root a channel may use; tests pass a loopback one.
 pub const TELEGRAM_API_ROOT: &str = "https://api.telegram.org";
 
-/// The limit on one whole request. Python gives each phase (connect, write, read) as long.
+/// The limit on each phase of a request: connecting, and each silence while sending or
+/// reading, as Python's client gives with `httpx` `timeout=30.0`. A request has no total
+/// limit, so a long upload or download that keeps moving is never cut off.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The most bytes of a request body handed on at once, so sending marks progress as the
+/// connection takes the body rather than once for a whole file.
+const SEND_PIECE_BYTES: usize = 64 * 1024;
+
+/// A piece of a request or response body.
+type Chunk = <reqwest::Body as HttpBody>::Data;
 
 /// The longest wait a retry sits out. A longer one goes back to the caller.
 pub const MAX_RETRY_WAIT: Duration = Duration::from_secs(120);
@@ -107,8 +121,9 @@ impl TelegramHttp {
         token: &str,
         proxy_url: Option<&str>,
     ) -> Result<Self, TelegramHttpError> {
+        // No total timeout: each call bounds its own silences (see [`Self::answer`]).
         let mut builder = Client::builder()
-            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(REQUEST_TIMEOUT)
             .redirect(Policy::none());
         if let Some(address) = proxy_url {
             let proxy = Proxy::all(proxy_target(address)?).map_err(|_| TelegramHttpError::Proxy)?;
@@ -122,15 +137,16 @@ impl TelegramHttp {
         })
     }
 
-    /// Calls `method` once, allowing it `timeout` in place of [`REQUEST_TIMEOUT`]: a long
-    /// poll holds the request open for longer than an ordinary call may take.
+    /// Calls `method` once within `timeout` in all, which is also the limit on each silence:
+    /// a long poll's answer is silent until Telegram has an update or its own wait ends, so
+    /// [`REQUEST_TIMEOUT`] cannot bound it. The long poll passes 35 s, Python's `getUpdates`
+    /// `timeout=35.0`, for both.
     pub async fn call_within(
         &self,
         method: &str,
         payload: Option<&Value>,
         timeout: Duration,
     ) -> Result<Map<String, Value>, TelegramHttpError> {
-        // A request's own timeout replaces the client's for that request.
         let mut request = self
             .client
             .post(format!("{}/{method}", self.base))
@@ -138,10 +154,11 @@ impl TelegramHttp {
         if let Some(payload) = payload {
             request = request.json(payload);
         }
-        self.answer(method, request).await
+        self.answer(method, request, timeout).await
     }
 
-    /// Calls `method` once with a `multipart/form-data` body, within [`REQUEST_TIMEOUT`].
+    /// Calls `method` once with a `multipart/form-data` body; each silence while sending or
+    /// reading gets [`REQUEST_TIMEOUT`], and the call has no total limit.
     pub async fn call_form_once(
         &self,
         method: &str,
@@ -151,7 +168,7 @@ impl TelegramHttp {
             .client
             .post(format!("{}/{method}", self.base))
             .multipart(form);
-        self.answer(method, request).await
+        self.answer(method, request, REQUEST_TIMEOUT).await
     }
 
     /// The download URL of the bot's file at `file_path`, on the client's own API root.
@@ -178,38 +195,41 @@ impl TelegramHttp {
         exact.then_some(url)
     }
 
-    /// Starts one download of `url` (from [`Self::file_url`]) and returns the response with
-    /// its body unread once the status is 2xx. Any other answer fails as a
+    /// Starts one download of `url` (from [`Self::file_url`]) and returns it with its body
+    /// unread once the status is 2xx. Any other answer fails as a
     /// [`TelegramHttpError::Status`] of `file download`, its reason cleaned of the token; no
-    /// error carries the URL.
-    pub(crate) async fn download_once(&self, url: &Url) -> Result<Response, TelegramHttpError> {
-        let response = self.client.get(url.clone()).send().await?;
+    /// error carries the URL. Each silence gets [`REQUEST_TIMEOUT`]; the download has no
+    /// total limit.
+    pub(crate) async fn download_once(&self, url: &Url) -> Result<Download, TelegramHttpError> {
+        let response = send(self.client.get(url.clone()), REQUEST_TIMEOUT).await?;
         if response.status().is_success() {
-            return Ok(response);
+            return Ok(Download { response });
         }
         // A non-2xx answer always reads as an error.
         Err(self
-            .read_answer("file download", response)
+            .read_answer("file download", response, REQUEST_TIMEOUT)
             .await
             .err()
             .unwrap_or(TelegramHttpError::Failed))
     }
 
-    /// Sends `request` and reads its answer.
+    /// Sends `request` and reads its answer, allowing `idle` for each silence.
     async fn answer(
         &self,
         method: &str,
         request: RequestBuilder,
+        idle: Duration,
     ) -> Result<Map<String, Value>, TelegramHttpError> {
-        let response = request.send().await?;
-        self.read_answer(method, response).await
+        let response = send(request, idle).await?;
+        self.read_answer(method, response, idle).await
     }
 
-    /// Reads an answer of at most [`MAX_ANSWER_BYTES`].
+    /// Reads an answer of at most [`MAX_ANSWER_BYTES`], allowing `idle` for each part.
     async fn read_answer(
         &self,
         method: &str,
         mut response: Response,
+        idle: Duration,
     ) -> Result<Map<String, Value>, TelegramHttpError> {
         let status = response.status().as_u16();
         let retry_after = response
@@ -218,7 +238,7 @@ impl TelegramHttp {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let mut body = Vec::new();
-        while let Some(part) = response.chunk().await? {
+        while let Some(part) = next_chunk(&mut response, idle).await? {
             if body.len() + part.len() > MAX_ANSWER_BYTES {
                 return Err(TelegramHttpError::Failed);
             }
@@ -227,13 +247,18 @@ impl TelegramHttp {
         read_reply(method, &self.token, status, retry_after.as_deref(), &body)
     }
 
-    /// Calls `method` once, within [`REQUEST_TIMEOUT`].
+    /// Calls `method` once; each silence while sending or reading gets [`REQUEST_TIMEOUT`],
+    /// and the call has no total limit.
     pub async fn call_once(
         &self,
         method: &str,
         payload: Option<&Value>,
     ) -> Result<Map<String, Value>, TelegramHttpError> {
-        self.call_within(method, payload, REQUEST_TIMEOUT).await
+        let mut request = self.client.post(format!("{}/{method}", self.base));
+        if let Some(payload) = payload {
+            request = request.json(payload);
+        }
+        self.answer(method, request, REQUEST_TIMEOUT).await
     }
 
     /// Telegram's reason from an answer, cleaned as every error's description is.
@@ -253,6 +278,141 @@ impl TelegramHttp {
             self.call_once(method, Some(payload))
         })
         .await
+    }
+}
+
+/// A started download, its body read one part at a time, each within [`REQUEST_TIMEOUT`].
+pub(crate) struct Download {
+    response: Response,
+}
+
+impl Download {
+    /// The length the answer states, if any.
+    pub(crate) fn content_length(&self) -> Option<u64> {
+        self.response.content_length()
+    }
+
+    /// The next part of the file, or `None` once it is whole.
+    pub(crate) async fn chunk(&mut self) -> Result<Option<Chunk>, TelegramHttpError> {
+        next_chunk(&mut self.response, REQUEST_TIMEOUT).await
+    }
+}
+
+/// The next part of `response`'s body, failing as timed out after `idle` without one.
+async fn next_chunk(
+    response: &mut Response,
+    idle: Duration,
+) -> Result<Option<Chunk>, TelegramHttpError> {
+    match tokio::time::timeout(idle, response.chunk()).await {
+        Ok(part) => Ok(part?),
+        Err(_) => Err(TelegramHttpError::TimedOut),
+    }
+}
+
+/// When a request last made progress, on the tokio clock.
+type Progress = Arc<Mutex<Instant>>;
+
+fn mark(progress: &Progress) {
+    *progress.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+}
+
+fn last(progress: &Progress) -> Instant {
+    *progress.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sends `request` and waits for the answer's head, failing as timed out once `idle` passes
+/// with no progress: each part of the body the connection takes is progress, and once the
+/// body is all taken the head gets `idle` of its own. A total limit set on the request
+/// still applies.
+async fn send(request: RequestBuilder, idle: Duration) -> Result<Response, TelegramHttpError> {
+    let (client, request) = request.build_split();
+    let mut request = request?;
+    let progress: Progress = Arc::new(Mutex::new(Instant::now()));
+    if let Some(inner) = request.body_mut().take() {
+        *request.body_mut() = Some(reqwest::Body::wrap(Marked {
+            inner,
+            rest: None,
+            progress: Arc::clone(&progress),
+        }));
+    }
+    let mut sending = pin!(client.execute(request));
+    loop {
+        let since = last(&progress);
+        let mut quiet = pin!(tokio::time::sleep_until(since + idle));
+        // The limit is checked first, as reqwest checks its own timeouts before the request:
+        // a connection still pending when it passes fails as timed out, not as unsent.
+        let sent = std::future::poll_fn(|cx| {
+            if quiet.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            sending.as_mut().poll(cx).map(Some)
+        })
+        .await;
+        match sent {
+            Some(response) => return Ok(response?),
+            None if last(&progress) == since => return Err(TelegramHttpError::TimedOut),
+            None => {}
+        }
+    }
+}
+
+/// A request body handed on in pieces of at most [`SEND_PIECE_BYTES`], marking progress as
+/// the connection takes each one.
+struct Marked {
+    inner: reqwest::Body,
+    /// What is left of the part being handed on.
+    rest: Option<Chunk>,
+    progress: Progress,
+}
+
+impl HttpBody for Marked {
+    type Data = Chunk;
+    type Error = reqwest::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Chunk>, reqwest::Error>>> {
+        let this = &mut *self;
+        let mut rest = match this.rest.take() {
+            Some(rest) => rest,
+            None => {
+                let polled = ready!(Pin::new(&mut this.inner).poll_frame(cx));
+                mark(&this.progress);
+                match polled {
+                    Some(Ok(frame)) => match frame.into_data() {
+                        Ok(data) => data,
+                        Err(frame) => return Poll::Ready(Some(Ok(frame))),
+                    },
+                    other => return Poll::Ready(other),
+                }
+            }
+        };
+        mark(&this.progress);
+        if rest.len() > SEND_PIECE_BYTES {
+            let piece = rest.split_to(SEND_PIECE_BYTES);
+            this.rest = Some(rest);
+            return Poll::Ready(Some(Ok(Frame::data(piece))));
+        }
+        Poll::Ready(Some(Ok(Frame::data(rest))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.rest.is_none() && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let rest = self
+            .rest
+            .as_ref()
+            .map_or(0, |rest| u64::try_from(rest.len()).unwrap_or(u64::MAX));
+        let inner = self.inner.size_hint();
+        let mut hint = SizeHint::new();
+        hint.set_lower(inner.lower().saturating_add(rest));
+        if let Some(upper) = inner.upper() {
+            hint.set_upper(upper.saturating_add(rest));
+        }
+        hint
     }
 }
 
