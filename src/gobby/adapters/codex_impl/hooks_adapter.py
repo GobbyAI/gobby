@@ -35,7 +35,11 @@ from gobby.adapters.codex_impl.execution_chain import (
 from gobby.adapters.codex_impl.lifecycle_events import annotate_codex_hook_event
 from gobby.adapters.codex_impl.literal_shell_calls import literal_exec_calls, literal_shell_calls
 from gobby.adapters.codex_impl.native_exec_failures import is_simple_native_exec_cell
-from gobby.adapters.codex_impl.rollout_prefix import TRANSCRIPT_READ_CHUNK_BYTES, RolloutPrefix
+from gobby.adapters.codex_impl.rollout_prefix import (
+    ROLLOUT_READER_MAX_ENTRIES,
+    TRANSCRIPT_READ_CHUNK_BYTES,
+    RolloutPrefix,
+)
 from gobby.adapters.codex_impl.shared import (
     TOOL_MAP as SHARED_TOOL_MAP,
 )
@@ -51,7 +55,6 @@ from gobby.hooks.checkout_reads import node_origin
 from gobby.hooks.events import HookEvent, HookEventType, HookResponse, SessionSource
 from gobby.hooks.shell_execution import literal_shell_workdir
 from gobby.sessions.reasoning_effort import observed_reasoning_effort
-from gobby.sessions.transcript_index_sidecar import INDEX_CACHE_MAX_ENTRIES
 from gobby.sessions.transcripts.base import ParsedMessage
 from gobby.sessions.transcripts.codex import CodexTranscriptParser
 from gobby.sessions.transcripts.codex_items import normalize_command_execution
@@ -118,7 +121,7 @@ class _ShellProofReader:
     prefix: _ShellProofPrefix | None = None
 
 
-@lru_cache(maxsize=INDEX_CACHE_MAX_ENTRIES)
+@lru_cache(maxsize=ROLLOUT_READER_MAX_ENTRIES)
 def _shell_proof_reader(transcript_path: str) -> _ShellProofReader:
     return _ShellProofReader()
 
