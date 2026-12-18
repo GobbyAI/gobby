@@ -188,17 +188,7 @@ impl RecoveryHost {
         }).await?;
         let dir = tempfile::tempdir()?;
         let binary = dir.path().join("gterm");
-        tokio::fs::copy("/bin/bash", &binary).await?;
-        #[cfg(target_os = "macos")]
-        anyhow::ensure!(
-            Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-"])
-                .arg(&binary)
-                .status()
-                .await?
-                .success(),
-            "fixture host executable could not be signed"
-        );
+        gobby_test_support::signed_bash::link_signed_bash(&binary)?;
         let process = Command::new(&binary)
             .args(["-c", "read -r line"])
             .stdin(Stdio::piped())

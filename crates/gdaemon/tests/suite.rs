@@ -17,9 +17,6 @@ mod agent_workspaces;
 mod fixture_database;
 mod hook_session_end_termination;
 
-#[path = "fixtures/host_process.rs"]
-mod host_process_fixture;
-
 #[path = "node_support/mod.rs"]
 mod node_support;
 

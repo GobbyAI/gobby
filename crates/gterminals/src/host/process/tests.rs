@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use gobby_test_support::signed_bash::link_signed_bash;
 use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -87,35 +88,11 @@ fn text_identity_adopts_nothing_after_three_disagreeing_rounds() {
     assert_eq!(reads, 6, "three rounds of two reads, then refusal");
 }
 
-/// Serializes fixture signing: concurrent codesign runs under the default parallel test
-/// threads intermittently fail or time out, which fails a test before it checks anything.
-#[cfg(target_os = "macos")]
-static FIXTURE_SIGNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Copies the shell to `<dir>/gterm`, signed like the host_lifecycle fixture.
-async fn named_gterm(dir: &Path) -> PathBuf {
+/// Places a launchable shell with its own inode at `<dir>/gterm`.
+fn named_gterm(dir: &Path) -> PathBuf {
     let binary = dir.join("gterm");
     // macOS /bin/sh launches another executable, changing the process name.
-    std::fs::copy("/bin/bash", &binary).unwrap();
-    #[cfg(target_os = "macos")]
-    {
-        let _signing = FIXTURE_SIGNING.lock().await;
-        let mut child = Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&binary)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn gterm fixture signing");
-        let status = wait_for_fixture_exit(&mut child, FIXTURE_EXIT_TIMEOUT)
-            .await
-            .expect("wait for gterm fixture signing");
-        assert!(
-            status.success(),
-            "gterm fixture executable must be signed before launch"
-        );
-    }
+    link_signed_bash(&binary).expect("place gterm fixture");
     binary
 }
 
@@ -124,7 +101,7 @@ async fn live_gterm_is_the_host() {
     let dir = TempDir::new().unwrap();
     // A copied multicall coreutils binary can dispatch by its new name.
     // A shell builtin blocks without spawning another process.
-    let mut child = Command::new(named_gterm(dir.path()).await)
+    let mut child = Command::new(named_gterm(dir.path()))
         .args(["-c", "read -r line"])
         .stdin(Stdio::piped())
         .kill_on_drop(true)
@@ -142,7 +119,7 @@ async fn live_pinned_gterm_requires_matching_directory_name_and_digest() {
     let socket_dir = TempDir::new().unwrap();
     let images = socket_dir.path().join("gterm-images");
     std::fs::create_dir(&images).unwrap();
-    let source = named_gterm(socket_dir.path()).await;
+    let source = named_gterm(socket_dir.path());
     let digest = digest_hex(&Sha256::digest(std::fs::read(&source).unwrap()));
     let foreign_dir = TempDir::new().unwrap();
     let foreign_images = foreign_dir.path().join("gterm-images");
@@ -157,8 +134,8 @@ async fn live_pinned_gterm_requires_matching_directory_name_and_digest() {
         (images.join(format!("gterm-{}", "0".repeat(64))), false),
         (foreign_images.join(format!("gterm-{digest}")), false),
     ] {
-        // Give each exact launch path its own executable inode.
-        std::fs::copy(&source, &binary).unwrap();
+        // Give each exact launch path its own executable inode, with the source's bytes.
+        link_signed_bash(&binary).expect("place pinned gterm fixture");
         let mut child = Command::new(&binary)
             .args(["-c", "read -r line"])
             .stdin(Stdio::piped())
@@ -234,7 +211,7 @@ async fn procfs_pin_refuses_replacement_after_executable_path_lookup() {
     let socket_dir = TempDir::new().unwrap();
     let images = socket_dir.path().join("gterm-images");
     std::fs::create_dir(&images).unwrap();
-    let source = named_gterm(socket_dir.path()).await;
+    let source = named_gterm(socket_dir.path());
     let digest = digest_hex(&Sha256::digest(std::fs::read(&source).unwrap()));
     let pin = images.join(format!("gterm-{digest}"));
     std::fs::hard_link(&source, &pin).unwrap();
@@ -272,7 +249,7 @@ async fn observe_changed_pin(change: impl FnOnce(&Path, &Path)) -> Result<bool, 
     let socket_dir = TempDir::new().unwrap();
     let images = socket_dir.path().join("gterm-images");
     std::fs::create_dir(&images).unwrap();
-    let source = named_gterm(socket_dir.path()).await;
+    let source = named_gterm(socket_dir.path());
     let digest = digest_hex(&Sha256::digest(std::fs::read(&source).unwrap()));
     let pin = images.join(format!("gterm-{digest}"));
     std::fs::hard_link(&source, &pin).unwrap();
@@ -339,7 +316,7 @@ async fn fixture_stderr(child: &mut tokio::process::Child) -> String {
 #[tokio::test]
 async fn gterm_stays_the_host_after_its_binary_is_replaced_and_unlinked() {
     let dir = TempDir::new().unwrap();
-    let binary = named_gterm(dir.path()).await;
+    let binary = named_gterm(dir.path());
     let mut child = Command::new(&binary)
         .args(["-c", "read -r line"])
         .stdin(Stdio::piped())
@@ -364,7 +341,7 @@ async fn gterm_stays_the_host_after_its_binary_is_replaced_and_unlinked() {
 #[tokio::test]
 async fn reaped_gterm_is_not_the_host() {
     let dir = TempDir::new().unwrap();
-    let mut child = Command::new(named_gterm(dir.path()).await)
+    let mut child = Command::new(named_gterm(dir.path()))
         .args(["-c", "exit 0"])
         .kill_on_drop(true)
         .spawn()
@@ -382,7 +359,7 @@ async fn reaped_gterm_is_not_the_host() {
 #[tokio::test]
 async fn zombie_gterm_is_not_the_host() {
     let dir = TempDir::new().unwrap();
-    let mut child = Command::new(named_gterm(dir.path()).await)
+    let mut child = Command::new(named_gterm(dir.path()))
         .args(["-c", "exit 0"])
         .kill_on_drop(true)
         .spawn()

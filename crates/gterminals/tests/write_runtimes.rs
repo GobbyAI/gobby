@@ -189,18 +189,8 @@ impl FakeHost {
         let dir = TempDir::new().unwrap();
         let binary = dir.path().join("gterm");
         // A shell builtin keeps the named host alive without multicall dispatch.
-        std::fs::copy("/bin/bash", &binary).unwrap();
-        #[cfg(target_os = "macos")]
-        assert!(
-            Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-"])
-                .arg(&binary)
-                .output()
-                .unwrap()
-                .status
-                .success(),
-            "identity fixture executable must be signed before launch"
-        );
+        gobby_test_support::signed_bash::link_signed_bash(&binary)
+            .expect("place identity fixture executable");
         let process = Command::new(&binary)
             .args(["-c", "read -r line"])
             .stdin(Stdio::piped())

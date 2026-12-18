@@ -2,9 +2,6 @@
 
 #[cfg(test)]
 mod after_admission_tests;
-#[cfg(test)]
-#[path = "../tests/fixtures/host_process.rs"]
-mod host_process_fixture;
 pub(crate) mod terminal_effects;
 mod terminal_ws;
 
@@ -472,17 +469,7 @@ pub(crate) mod tests {
     /// basename gterm.
     pub(crate) fn host_binary(home: &Path) -> Result<std::path::PathBuf> {
         let binary = home.join("gterm");
-        super::host_process_fixture::install(&binary)?;
-        #[cfg(target_os = "macos")]
-        anyhow::ensure!(
-            std::process::Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-"])
-                .arg(&binary)
-                .output()?
-                .status
-                .success(),
-            "identity fixture executable must be signed before launch"
-        );
+        gobby_test_support::signed_bash::link_signed_bash(&binary)?;
         Ok(binary)
     }
 
@@ -495,8 +482,10 @@ pub(crate) mod tests {
         tokio::process::Child,
         gobby_terminals::family::TerminalFamily,
     )> {
+        // A shell builtin blocks without spawning another process; the held stdin keeps it.
         let host = tokio::process::Command::new(binary)
-            .arg("600")
+            .args(["-c", "read -r line"])
+            .stdin(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
         std::fs::write(
