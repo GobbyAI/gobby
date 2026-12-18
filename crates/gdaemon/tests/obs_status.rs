@@ -343,8 +343,15 @@ fn ghook_pin() -> &'static str {
 
 /// Python's postgres block over the test database: `_postgres_status_from_database`
 /// with `bm25_index_presence`, then the verification `_get_postgres_dashboard_status`
-/// attaches.
-async fn native_postgres(db: &TestDb, dsn_host: &Value, verification: &Value) -> Result<Value> {
+/// attaches. `preload_libraries` is given: native takes it from Python's reply, a named
+/// difference (coordinator ruling db3cb7cc), because the serve pool's runtime role
+/// cannot read `shared_preload_libraries`.
+async fn native_postgres(
+    db: &TestDb,
+    dsn_host: &Value,
+    preload: &Value,
+    verification: &Value,
+) -> Result<Value> {
     let schema: String = db
         .client
         .query_one("SELECT current_schema()", &[])
@@ -367,21 +374,6 @@ async fn native_postgres(db: &TestDb, dsn_host: &Value, verification: &Value) ->
             .is_some();
         extensions.insert(extension.to_owned(), json!(present));
     }
-    let setting: Option<String> = db
-        .client
-        .query_opt(
-            "SELECT setting FROM pg_settings WHERE name = 'shared_preload_libraries'",
-            &[],
-        )
-        .await?
-        .and_then(|row| row.get(0));
-    let preload: Vec<String> = setting
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(str::to_owned)
-        .collect();
     let mut indexes = Vec::new();
     let mut all_present = true;
     for index in BM25_INDEXES {
@@ -562,7 +554,9 @@ async fn status_computes_its_own_blocks_over_the_python_reply() -> Result<()> {
 
     let body = door.status().await?;
     let reply_verification = reply["postgres"]["code_index"]["verification"].clone();
-    let postgres = native_postgres(&db, &json!("fixture-host"), &reply_verification).await?;
+    // The reply carries no preload list, so native reports none.
+    let postgres =
+        native_postgres(&db, &json!("fixture-host"), &json!([]), &reply_verification).await?;
     let healthy = postgres["code_index"]["healthy"] == json!(true);
     let mut expected = reply.clone();
     let fields = object_mut(&mut expected);
@@ -608,6 +602,17 @@ async fn status_computes_its_own_blocks_over_the_python_reply() -> Result<()> {
         body["status"],
         json!("degraded"),
         "an incomplete collection degrades"
+    );
+
+    // The preload list is the reply's, as given (named difference, ruling db3cb7cc).
+    let mut preloaded = reply.clone();
+    preloaded["postgres"]["preload_libraries"] = json!(["fixture-preload-a", "fixture-preload-b"]);
+    door.python.answer(&preloaded);
+    let body = door.status().await?;
+    assert_eq!(
+        body["postgres"]["preload_libraries"],
+        json!(["fixture-preload-a", "fixture-preload-b"]),
+        "the reply's preload list"
     );
 
     // Python's degraded services degrade the rollup.
@@ -670,7 +675,7 @@ async fn status_answers_python_defaults_when_the_backend_fails() -> Result<()> {
             "tool_count": tools,
         })
     };
-    let postgres = native_postgres(&db, &Value::Null, &Value::Null).await?;
+    let postgres = native_postgres(&db, &Value::Null, &json!([]), &Value::Null).await?;
 
     for (script, timed_out, failed) in [
         (
@@ -792,7 +797,7 @@ async fn status_takes_bound_ports_as_given() -> Result<()> {
     // A bound port's None is null, with no fallback to the reply.
     *verification.0.lock().expect("verification") = None;
     let body = door.status().await?;
-    let expected = native_postgres(&db, &json!("fixture-host"), &Value::Null).await?;
+    let expected = native_postgres(&db, &json!("fixture-host"), &json!([]), &Value::Null).await?;
     assert_eq!(body["postgres"], expected, "bound None is null");
 
     // With the backend down the bound ports still answer.

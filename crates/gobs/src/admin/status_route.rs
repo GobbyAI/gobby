@@ -22,6 +22,10 @@
 //!   as Python's name-keyed dict does), `mcp_tools_cached` sums their tools, and Python's
 //!   in-process internal registries are absent. If that hub read fails the map is empty
 //!   and the count zero.
+//! - `postgres.preload_libraries` is the reply's (`[]` when absent, not a list, or with no
+//!   reply): the serve pool's runtime role cannot read the superuser-only
+//!   `shared_preload_libraries` setting, and native gains its own read of it before
+//!   CP-WAVE5-CUT (coordinator ruling db3cb7cc).
 //! - `postgres.dsn_host` is the reply's (null with none). A failed postgres read reports
 //!   `DatabaseError`, where Python names the exception class.
 //! - The hub reads and the Python call run concurrently under one 2.25 s deadline, each
@@ -74,7 +78,6 @@ type McpRow = (String, bool, String, i64);
 struct Hub {
     dsn_db: String,
     extensions: Map<String, Value>,
-    preload: Vec<String>,
     indexes: Vec<(String, bool)>,
     /// The backend-down MCP rows, or `None` when that read failed.
     mcp: Option<Vec<McpRow>>,
@@ -127,14 +130,20 @@ pub(crate) async fn serve(state: &AdminState, parts: &Parts, reach: Reach) -> Re
     } else {
         Value::Null
     };
-    let dsn_host = body
-        .get("postgres")
-        .and_then(Value::as_object)
+    let reply_postgres = body.get("postgres").and_then(Value::as_object);
+    let dsn_host = reply_postgres
         .and_then(|postgres| postgres.get("dsn_host"))
         .cloned()
         .unwrap_or(Value::Null);
+    // The serve pool's runtime role cannot read `shared_preload_libraries`, so the list
+    // is the reply's until native reads that one setting (ruling db3cb7cc).
+    let preload = reply_postgres
+        .and_then(|postgres| postgres.get("preload_libraries"))
+        .filter(|preload| preload.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     let postgres = match hub {
-        Ok(hub) => postgres_block(hub, dsn_host, verification),
+        Ok(hub) => postgres_block(hub, dsn_host, preload, verification),
         Err(Miss::TimedOut) => {
             timed_out.push(json!("postgres"));
             json!({"status": "unknown", "available": null, "healthy": null,
@@ -301,19 +310,6 @@ async fn read_hub(pool: Option<&Pool>) -> Result<Hub, Miss> {
             ((*name).to_owned(), json!(installed))
         })
         .collect();
-    let setting: Option<String> = bounded(client.query_opt(
-        "SELECT setting FROM pg_settings WHERE name = 'shared_preload_libraries'",
-        &[],
-    ))
-    .await?
-    .and_then(|row| row.get(0));
-    let preload = setting
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(str::to_owned)
-        .collect();
     let [symbols, content] = BM25_INDEXES.map(|index| format!("{schema}.{index}"));
     let row = bounded(client.query_one(
         "SELECT to_regclass($1)::text, to_regclass($2)::text",
@@ -338,7 +334,6 @@ async fn read_hub(pool: Option<&Pool>) -> Result<Hub, Miss> {
     Ok(Hub {
         dsn_db,
         extensions,
-        preload,
         indexes: vec![(symbols, symbols_present), (content, content_present)],
         mcp,
     })
@@ -346,7 +341,7 @@ async fn read_hub(pool: Option<&Pool>) -> Result<Hub, Miss> {
 
 /// `_postgres_status_from_database` with `bm25_index_presence`, then the verification
 /// `_get_postgres_dashboard_status` attaches.
-fn postgres_block(hub: Hub, dsn_host: Value, verification: Value) -> Value {
+fn postgres_block(hub: Hub, dsn_host: Value, preload: Value, verification: Value) -> Value {
     let all_present = hub.indexes.iter().all(|(_, present)| *present);
     // A recorded verification whose `healthy` is falsy marks the code index unhealthy.
     let verified_unhealthy = verification
@@ -365,7 +360,7 @@ fn postgres_block(hub: Hub, dsn_host: Value, verification: Value) -> Value {
         "dsn_db": hub.dsn_db,
         "healthy": true,
         "extensions": hub.extensions,
-        "preload_libraries": hub.preload,
+        "preload_libraries": preload,
         "code_index": {
             "healthy": all_present && !verified_unhealthy,
             "repair_command": "gobby postgres repair-code-index",
