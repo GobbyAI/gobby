@@ -36,6 +36,8 @@ use super::pipeline_wait_host::{FIRST, Fixture, PROJECT};
 const SERVER: &str = "fixture-step-tools";
 /// The server whose two tools spawn an agent.
 const SPAWNING: &str = "gobby-agents";
+/// The argument naming a spawned agent's parent session.
+const PARENT: &str = "parent_session_id";
 /// A project no run of the fixture's session belongs to.
 const ELSEWHERE: Uuid = Uuid::from_u128(0x7b01);
 /// The user of the launching API key.
@@ -100,12 +102,22 @@ fn tool(
     )
 }
 
-fn open() -> Value {
-    json!({"type": "object"})
+/// An object schema with untyped `properties`; the gateway refuses any other key.
+fn taking(properties: &[&str]) -> Value {
+    let properties: Map<String, Value> = properties
+        .iter()
+        .map(|name| ((*name).to_owned(), json!({})))
+        .collect();
+    json!({"type": "object", "properties": properties})
 }
 
 fn succeeds(_: &Value) -> Value {
     json!({"success": true, "answer": "fixture-answer"})
+}
+
+/// The reply of a call that [`succeeds`]: the gateway drops a true `success`.
+fn answered() -> Value {
+    json!({"answer": "fixture-answer"})
 }
 
 /// `echo` answers success, `needs_ids` requires a session and a project argument, and
@@ -114,21 +126,18 @@ struct StepTools(Arc<Shared>);
 
 impl ToolFamily for StepTools {
     fn server(&self) -> ToolServer {
+        let mut needs_ids = taking(&["session_id", "project_id"]);
+        needs_ids["required"] = json!(["session_id", "project_id"]);
         ToolServer::new(
             SERVER,
             "Fixture step tools",
             vec![
-                tool(&self.0, "echo", open(), succeeds),
-                tool(
-                    &self.0,
-                    "needs_ids",
-                    json!({"type": "object", "required": ["session_id", "project_id"]}),
-                    succeeds,
-                ),
+                tool(&self.0, "echo", taking(&["k"]), succeeds),
+                tool(&self.0, "needs_ids", needs_ids, succeeds),
                 tool(
                     &self.0,
                     "refusing",
-                    open(),
+                    taking(&["k"]),
                     |_| json!({"success": false, "error": "fixture refusal", "code": "forbidden"}),
                 ),
             ],
@@ -145,8 +154,8 @@ impl ToolFamily for SpawningTools {
             SPAWNING,
             "Fixture spawning tools",
             vec![
-                tool(&self.0, "spawn_agent", open(), succeeds),
-                tool(&self.0, "evaluate_spawn", open(), succeeds),
+                tool(&self.0, "spawn_agent", taking(&[PARENT]), succeeds),
+                tool(&self.0, "evaluate_spawn", taking(&[PARENT]), succeeds),
             ],
         )
     }
@@ -249,9 +258,8 @@ impl Gateway {
         .map(|(server, tool)| (ToolKey::new(server, tool), Backend::Native));
         let policy = Arc::new(CountingPolicy(Arc::clone(&shared))) as Arc<dyn PreDispatch>;
         let table = BackendTable::new(entries, Some(policy)).expect("Native entries with a policy");
-        let tools = Arc::new(NativeTools::new(registry, table, Arc::new(NoSessions)));
         let entry = Arc::new(CallEntry::new(
-            Arc::clone(&tools),
+            Arc::new(NativeTools::new(registry, table, Arc::new(NoSessions))),
             Arc::new(Registry::new()),
             Arc::new(NoUpstream),
         ));
@@ -261,7 +269,6 @@ impl Gateway {
         });
         let host = PipelineToolHost::new(
             entry,
-            tools,
             Arc::clone(&fx.pool),
             Arc::clone(&launchers) as Arc<dyn RunLaunchers>,
             None,
@@ -348,7 +355,7 @@ fn a_running_step_calls_once_under_the_launchers_scope_and_run_fact() {
         &fx,
         call(SERVER, "echo", json!({"k": "v"}), step, Some(FIRST)),
     );
-    assert_eq!(reply, value(succeeds(&Value::Null)));
+    assert_eq!(reply, value(answered()));
     let seen = gateway.shared.seen();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].tool, "echo");
@@ -511,7 +518,7 @@ fn an_unknown_session_is_unresolved_only_for_agent_spawns() {
     }
     assert_eq!(gateway.dispatches(), 0);
     let reply = gateway.call(&fx, call(SERVER, "echo", json!({}), running(&fx), unknown));
-    assert_eq!(reply, value(succeeds(&Value::Null)));
+    assert_eq!(reply, value(answered()));
     let seen = gateway.shared.seen();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].session_id, None);
@@ -573,7 +580,7 @@ fn seen_arguments(
 ) -> Value {
     let before = gateway.dispatches();
     let reply = gateway.call(fx, call(server, tool, arguments, running(fx), session));
-    assert_eq!(reply, value(succeeds(&Value::Null)), "{tool}");
+    assert_eq!(reply, value(answered()), "{tool}");
     let seen = gateway.shared.seen();
     assert_eq!(seen.len(), before + 1, "{tool}");
     seen[before].arguments.clone()
@@ -691,7 +698,7 @@ fn logs_never_contain_arguments_or_replies() {
                 call(
                     SERVER,
                     "echo",
-                    json!({"secret-key": "secret-argument"}),
+                    json!({"k": "secret-argument"}),
                     steps[0],
                     Some(FIRST),
                 ),
@@ -701,7 +708,7 @@ fn logs_never_contain_arguments_or_replies() {
                 call(
                     SERVER,
                     "refusing",
-                    json!({"secret-key": "secret-refused"}),
+                    json!({"k": "secret-refused"}),
                     steps[1],
                     Some(FIRST),
                 ),
