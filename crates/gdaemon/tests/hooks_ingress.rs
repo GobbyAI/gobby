@@ -645,6 +645,7 @@ fn scrub_session_text(text: &str) -> String {
 #[test]
 #[ignore = "owed: HOOK-3's production adapter binding (docs/port/record.md, found:HOOK-3)"]
 fn five_cli_decisions_and_git_exit_codes() {
+    // test-quality: allow UNCONDITIONAL_SKIP -- an owed red: no production context binds the adapter execution port until hook activation, whose first step removes this ignore (docs/port/record.md, found:HOOK-3)
     let Some(run) = crate::fixture_database::ready_database() else {
         return;
     };
@@ -1370,11 +1371,25 @@ async fn late_worker_keeps_then_finalizes_lease() {
         "the request departs at its deadline"
     );
     completes.wait_started().await;
-    // Past the lease TTL the live worker still owns the envelope, so nothing reclaims it.
-    tokio::time::sleep(Duration::from_secs_f64(
-        ENVELOPE_PROCESSING_LEASE_TTL_SECONDS + 1.0,
-    ))
-    .await;
+    // Past the lease TTL the live worker still owns the envelope, so nothing reclaims it:
+    // the reclaim check a redelivery makes is run with its clock a second past the TTL.
+    let past_ttl = time::OffsetDateTime::now_utc()
+        + Duration::from_secs_f64(ENVELOPE_PROCESSING_LEASE_TTL_SECONDS + 1.0);
+    let ledger = home.ledger();
+    assert!(
+        ledger
+            .is_active(kept, Some(past_ttl))
+            .await
+            .expect("the marker read"),
+        "past the lease TTL the live worker's claim is still active"
+    );
+    assert!(
+        !ledger
+            .clear_stale(kept, Some(past_ttl))
+            .await
+            .expect("the reclaim check"),
+        "past the lease TTL nothing reclaims the live worker's envelope"
+    );
     let response = door
         .handle(session_post(kept, &body, kept_session), peer, false)
         .await;
@@ -1446,6 +1461,7 @@ async fn queued_claim_renews_and_lost_claim_never_dispatches() {
                     tokio::time::Instant::now() < deadline,
                     "the queued claim never renewed while it waited for admission"
                 );
+                // test-quality: allow SLEEP_IN_TEST -- a poll for the marker file the renewal writes on a blocking thread; there is no change wait on it
                 tokio::time::sleep(Duration::from_millis(50)).await;
             };
             assert_eq!(
