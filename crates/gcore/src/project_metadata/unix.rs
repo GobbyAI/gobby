@@ -568,24 +568,9 @@ fn require_private_writer(dir: &Dir) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn require_no_acl(dir: BorrowedFd<'_>) -> io::Result<()> {
-    unsafe extern "C" {
-        fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
-        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+    if !crate::files_home::sys::has_extended_acl(dir)? {
+        return Ok(());
     }
-
-    // SAFETY: the borrowed descriptor stays open for the duration of the call.
-    let acl = unsafe { acl_get_fd(dir.as_raw_fd()) };
-    if acl.is_null() {
-        let error = io::Error::last_os_error();
-        // Darwin reports ENOENT when the open object has no extended ACL.
-        return if error.raw_os_error() == Some(libc::ENOENT) {
-            Ok(())
-        } else {
-            Err(error)
-        };
-    }
-    // SAFETY: acl_get_fd returned an owned ACL, which this call releases exactly once.
-    unsafe { acl_free(acl) };
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
         "project metadata writes require a directory without an extended ACL",

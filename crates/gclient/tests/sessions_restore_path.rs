@@ -41,6 +41,10 @@ enum Reply {
     Broken(Vec<u8>),
     /// A marked 200 archive, sent only after another writer creates this file.
     Raced(Vec<u8>, PathBuf),
+    /// A marked archive body under a chosen status.
+    Status(u16, Vec<u8>),
+    /// A marked 200 that sends half its body and then never finishes.
+    Stalled(Vec<u8>),
 }
 
 impl Reply {
@@ -51,7 +55,7 @@ impl Reply {
                 let length = body.len();
                 (*status, "application/json", "", body, length)
             }
-            Self::Raced(bytes, _) => (
+            Self::Raced(bytes, _) | Self::Stalled(bytes) => (
                 200,
                 "application/x-ndjson",
                 "x-gobby-transcript-source: archive\r\n",
@@ -78,6 +82,13 @@ impl Reply {
                 "x-gobby-transcript-source: archive\r\n",
                 bytes.clone(),
                 bytes.len() + 64,
+            ),
+            Self::Status(status, bytes) => (
+                *status,
+                "application/x-ndjson",
+                "x-gobby-transcript-source: archive\r\n",
+                bytes.clone(),
+                bytes.len(),
             ),
         };
         let mut wire = format!(
@@ -122,6 +133,12 @@ impl RawDaemon {
                     std::fs::write(path, "theirs\n").expect("racing writer");
                 }
                 let wire = reply.wire();
+                if let Reply::Stalled(bytes) = &reply {
+                    let sent = wire.len() - bytes.len() / 2;
+                    let _ = stream.write_all(&wire[..sent]).await;
+                    let _ = stream.flush().await;
+                    std::future::pending::<()>().await;
+                }
                 let _ = stream.write_all(&wire).await;
                 let _ = stream.shutdown().await;
             }
@@ -480,6 +497,188 @@ async fn restore_path_never_replaces_a_file_that_appears_mid_download() {
     lookup_then_archive(&daemon, SESSION, SESSION);
     assert_eq!(std::fs::read(&target).expect("theirs"), b"theirs\n");
     assert_eq!(entries(out.path()), vec![target]);
+}
+
+/// As with Python's `Path`, a trailing separator or `.` names the file itself. The output
+/// keeps the path as typed.
+#[tokio::test]
+async fn restore_path_reads_a_trailing_separator_or_dot_as_the_file_itself() {
+    for suffix in ["/", "/."] {
+        let out = tempfile::tempdir().expect("out root");
+        let target = out.path().join("out.jsonl");
+        let typed = format!("{}{suffix}", target.to_str().expect("utf-8 temp path"));
+        let daemon = RawDaemon::start(vec![row(Value::Null), archived(b"a\n")]).await;
+        let cwd = project_dir();
+        let output = run(&[SESSION, "--path", &typed], cwd.path(), &daemon).await;
+        assert_eq!(
+            (output.exit, output.stdout, output.stderr),
+            (
+                0,
+                format!("Restored a3110000-000 -> {typed}\n\nRestored 1 transcript(s)\n"),
+                String::new()
+            ),
+            "{typed}"
+        );
+        assert_eq!(std::fs::read(&target).expect("restored"), b"a\n");
+        assert_eq!(entries(out.path()), vec![target]);
+    }
+}
+
+/// A name near the file system's limit restores, because the stage name never grows with it.
+#[tokio::test]
+async fn restore_path_accepts_a_long_name_the_stage_never_lengthens() {
+    let out = tempfile::tempdir().expect("out root");
+    let target = out.path().join(format!("{}.jsonl", "n".repeat(224)));
+    let daemon = RawDaemon::start(vec![row(Value::Null), archived(b"long\n")]).await;
+    let cwd = project_dir();
+    let shown = target.to_str().expect("utf-8 temp path");
+    let output = run(&[SESSION, "--path", shown], cwd.path(), &daemon).await;
+    assert_eq!(
+        (output.exit, output.stderr.as_str()),
+        (0, ""),
+        "a 230-byte name restores"
+    );
+    assert_eq!(std::fs::read(&target).expect("restored"), b"long\n");
+    assert_eq!(entries(out.path()), vec![target]);
+}
+
+/// Only a marked 200 is an archive. Any other success status is refused before a folder or
+/// file is made.
+#[tokio::test]
+async fn restore_path_refuses_a_marked_answer_other_than_200_before_any_folder() {
+    let out = tempfile::tempdir().expect("out root");
+    let target = out.path().join("new-folder/restored.jsonl");
+    let daemon = RawDaemon::start(vec![
+        row(Value::Null),
+        Reply::Status(206, b"partial\n".to_vec()),
+    ])
+    .await;
+    let cwd = project_dir();
+    let shown = target.to_str().expect("utf-8 temp path");
+    let output = run(&[SESSION, "--path", shown], cwd.path(), &daemon).await;
+    assert_eq!(
+        (output.exit, output.stdout.as_str(), output.stderr.as_str()),
+        (1, "", INVALID)
+    );
+    lookup_then_archive(&daemon, SESSION, SESSION);
+    assert!(entries(out.path()).is_empty(), "no folder or file created");
+}
+
+/// Waits until something in `dir`, or in a folder directly inside it, holds bytes, and
+/// returns `dir`'s entries with their metadata at that moment, while the download is still
+/// live: dropping it afterwards removes the stage.
+#[cfg(unix)]
+async fn staged_entries(dir: &Path) -> Vec<(PathBuf, std::fs::Metadata)> {
+    let holds_bytes = |path: &Path| path.metadata().is_ok_and(|meta| meta.len() > 0);
+    for _ in 0..1000 {
+        let found = entries(dir);
+        let written = found.iter().any(|entry| {
+            if entry.is_dir() {
+                entries(entry).iter().any(|inner| holds_bytes(inner))
+            } else {
+                holds_bytes(entry)
+            }
+        });
+        if written {
+            return found
+                .into_iter()
+                .map(|entry| {
+                    let meta = std::fs::symlink_metadata(&entry).expect("stage metadata");
+                    (entry, meta)
+                })
+                .collect();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no staged bytes appeared in {}", dir.display());
+}
+
+/// The download stages in a fresh owner-only folder beside the target, never a file in the
+/// target's folder, and dropping the command mid-download removes the stage.
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_path_stages_in_a_private_folder_that_a_dropped_download_removes() {
+    use std::os::unix::fs::PermissionsExt;
+    let out = tempfile::tempdir().expect("out root");
+    let target = out.path().join("restored-transcript.jsonl");
+    let daemon =
+        RawDaemon::start(vec![row(Value::Null), Reply::Stalled(binary_transcript())]).await;
+    let cwd = project_dir();
+    let shown = target.to_str().expect("utf-8 temp path");
+    let args = [SESSION, "--path", shown];
+    let staged = tokio::select! {
+        output = run(&args, cwd.path(), &daemon) => {
+            panic!("a stalled download finished: {} {}", output.exit, output.stderr)
+        }
+        staged = staged_entries(out.path()) => staged,
+    };
+    assert_eq!(staged.len(), 1, "one stage: {staged:?}");
+    let (stage, meta) = &staged[0];
+    assert!(meta.is_dir(), "the stage is a folder: {}", stage.display());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+    let name = stage.file_name().expect("stage name").to_string_lossy();
+    assert!(
+        name.len() <= 40 && !name.contains("restored"),
+        "short stage name independent of the target: {name}"
+    );
+    assert!(
+        entries(out.path()).is_empty(),
+        "the dropped download removed its stage"
+    );
+}
+
+/// Named difference: where others could rename entries in the target's folder, the empty stage
+/// can't be removed safely by name, so it stays beside the restored file.
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_path_keeps_the_empty_stage_where_others_could_swap_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let out = tempfile::tempdir().expect("out root");
+    let shared = out.path().join("shared");
+    std::fs::create_dir(&shared).expect("shared folder");
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).expect("mode");
+    let target = shared.join("restored.jsonl");
+    let daemon = RawDaemon::start(vec![row(Value::Null), archived(b"kept\n")]).await;
+    let cwd = project_dir();
+    let shown = target.to_str().expect("utf-8 temp path");
+    let output = run(&[SESSION, "--path", shown], cwd.path(), &daemon).await;
+    assert_eq!((output.exit, output.stderr.as_str()), (0, ""));
+    assert_eq!(std::fs::read(&target).expect("restored"), b"kept\n");
+    let found = entries(&shared);
+    assert_eq!(found.len(), 2, "{found:?}");
+    let stage = found
+        .iter()
+        .find(|entry| **entry != target)
+        .expect("the stage");
+    assert!(stage.is_dir(), "{}", stage.display());
+    assert!(entries(stage).is_empty(), "the stage is empty");
+}
+
+/// Named difference: on macOS a folder whose ACL passes to new folders could open the stage to
+/// others, so the restore is refused with Python's text and nothing is written.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn restore_path_refuses_a_folder_whose_acl_new_folders_inherit() {
+    let out = tempfile::tempdir().expect("out root");
+    let shared = out.path().join("shared");
+    std::fs::create_dir(&shared).expect("shared folder");
+    let status = std::process::Command::new("/bin/chmod")
+        .arg("+a")
+        .arg("everyone allow list,search,add_file,add_subdirectory,delete_child,file_inherit,directory_inherit")
+        .arg(&shared)
+        .status()
+        .expect("run chmod");
+    assert!(status.success(), "add an inheritable ACL");
+    let target = shared.join("restored.jsonl");
+    let daemon = RawDaemon::start(vec![row(Value::Null), archived(b"new\n")]).await;
+    let cwd = project_dir();
+    let shown = target.to_str().expect("utf-8 temp path");
+    let output = run(&[SESSION, "--path", shown], cwd.path(), &daemon).await;
+    assert_eq!(
+        (output.exit, output.stdout.as_str(), output.stderr.as_str()),
+        (1, "", MISSING)
+    );
+    assert!(!target.exists(), "nothing restored");
 }
 
 #[tokio::test]
