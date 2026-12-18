@@ -38,7 +38,7 @@ use crate::nodes::agents::sandbox::{checkout_component, safe_component};
 use crate::provider_project_hooks::files::{Directory, Kind, ProjectFiles};
 
 /// The most bytes read of a file an agent may have written.
-const READ_LIMIT: u64 = 1024 * 1024;
+pub(crate) const READ_LIMIT: u64 = 1024 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const INDEXING_KEY: &str = "code_index.enabled";
 
@@ -46,7 +46,7 @@ const PROJECT_JSON: &str = "project.json";
 const MARKER_JSON: &str = "isolation.json";
 const TARGET: &str = "target";
 /// Inside each Cargo target folder, naming the checkout it belongs to.
-const OWNER_FILE: &str = ".gobby-checkout";
+pub(crate) const OWNER_FILE: &str = ".gobby-checkout";
 
 pub struct CheckoutCreateEffects {
     home: PathBuf,
@@ -219,7 +219,7 @@ fn link_target(
 }
 
 /// Name `checkout` in the folder's owner file, or require that the file already does.
-fn claim_folder(folder: &Directory, checkout: &Path) -> Result<()> {
+pub(crate) fn claim_folder(folder: &Directory, checkout: &Path) -> Result<()> {
     let name = OsStr::new(OWNER_FILE);
     let owner = checkout.as_os_str().as_encoded_bytes();
     match folder.read(name, READ_LIMIT) {

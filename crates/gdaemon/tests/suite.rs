@@ -72,6 +72,9 @@ mod ag4_checkouts_admission;
 mod ag4_checkouts_cleanup;
 mod ag4_checkouts_delete;
 
+#[path = "ag4_cargo_target_link.rs"]
+#[cfg(unix)]
+mod ag4_cargo_target_link;
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;
 #[path = "ag4_checkouts_create.rs"]
@@ -441,6 +444,9 @@ mod obs_observations;
 
 #[path = "obs_periodic.rs"]
 mod obs_periodic;
+
+#[path = "obs_status.rs"]
+mod obs_status;
 
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;

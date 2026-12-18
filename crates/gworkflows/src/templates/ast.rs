@@ -205,6 +205,60 @@ pub(super) fn check_names(source: &str, mode: TemplateMode) -> Result<(), Compil
     unknown.map_or(Ok(()), |detail| Err(CompileError::UnknownName(detail)))
 }
 
+/// The bare names a template calls, and the names its macros define.
+pub(super) struct CallNames {
+    pub calls: Vec<String>,
+    pub macros: Vec<String>,
+}
+
+fn push_callee(expr: &Expr<'_>, calls: &mut Vec<String>) {
+    if let Expr::Var(var) = expr {
+        calls.push(var.id.to_owned());
+    }
+}
+
+/// Every call whose callee is a bare name, as Jinja2's `find_all(nodes.Call)` with a `Name`
+/// node: call expressions, `{% do %}` and `{% call %}` targets. Macro names are collected
+/// beside them, since Python admits a call to a macro the template defines.
+pub(super) fn call_names(source: &str) -> Result<CallNames, CompileError> {
+    let root = parse_source(source)?;
+    let mut calls = Vec::new();
+    let mut macros = Vec::new();
+    walk_stmt(&root, &mut |expr| {
+        if let Expr::Call(call) = expr {
+            push_callee(&call.expr, &mut calls);
+        }
+    });
+    let mut stack = vec![&root];
+    while let Some(stmt) = stack.pop() {
+        let bodies: [&[Stmt<'_>]; 2] = match stmt {
+            Stmt::Template(node) => [&node.children, &[]],
+            Stmt::ForLoop(node) => [&node.body, &node.else_body],
+            Stmt::IfCond(node) => [&node.true_body, &node.false_body],
+            Stmt::WithBlock(node) => [&node.body, &[]],
+            Stmt::SetBlock(node) => [&node.body, &[]],
+            Stmt::AutoEscape(node) => [&node.body, &[]],
+            Stmt::FilterBlock(node) => [&node.body, &[]],
+            Stmt::Block(node) => [&node.body, &[]],
+            Stmt::Macro(node) => {
+                macros.push(node.name.to_owned());
+                [&node.body, &[]]
+            }
+            Stmt::CallBlock(node) => {
+                push_callee(&node.call.expr, &mut calls);
+                [&node.macro_decl.body, &[]]
+            }
+            Stmt::Do(node) => {
+                push_callee(&node.call.expr, &mut calls);
+                [&[], &[]]
+            }
+            _ => [&[], &[]],
+        };
+        stack.extend(bodies.into_iter().flatten());
+    }
+    Ok(CallNames { calls, macros })
+}
+
 /// String-literal patterns of the workflow regex filters, ordered by position.
 pub(super) fn literal_patterns(source: &str) -> Result<Vec<LiteralPattern>, CompileError> {
     let root = parse_source(source)?;
@@ -359,11 +413,24 @@ fn python_unescape(body: &str) -> Result<String, String> {
     Ok(output)
 }
 
+/// Which sub-expressions [`undefined_message`] may evaluate to name an undefined value's owner.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Evaluate {
+    /// Any base expression.
+    Any,
+    /// Only a name followed by attribute or constant-subscript lookups, which costs a lookup
+    /// per step. A bounded render uses this: evaluation starts a fresh VM with its own fuel, so
+    /// an arbitrary base would run outside the render's budget. A message that would need any
+    /// other base is not produced, and the caller's generic undefined message stands.
+    PathsOnly,
+}
+
 /// Jinja2's message for the undefined value an error at `range` produced.
 /// `evaluate` renders a sub-expression of `source` in the same context.
 pub(super) fn undefined_message(
     source: &str,
     range: Range<usize>,
+    bases: Evaluate,
     evaluate: impl Fn(&str) -> Option<minijinja::Value>,
 ) -> Option<String> {
     let root = parse_source(source).ok()?;
@@ -373,12 +440,23 @@ pub(super) fn undefined_message(
             found = Some(expr);
         }
     });
-    describe(source, found?, &evaluate)
+    describe(source, found?, bases, &evaluate)
+}
+
+/// Whether `expr` is a name followed only by attribute or constant-subscript lookups.
+fn is_path(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Var(_) => true,
+        Expr::GetAttr(node) => is_path(&node.expr),
+        Expr::GetItem(node) => matches!(node.subscript_expr, Expr::Const(_)) && is_path(&node.expr),
+        _ => false,
+    }
 }
 
 fn describe(
     source: &str,
     expr: &Expr<'_>,
+    bases: Evaluate,
     evaluate: &impl Fn(&str) -> Option<minijinja::Value>,
 ) -> Option<String> {
     let (base, key) = match expr {
@@ -393,9 +471,12 @@ fn describe(
         },
         _ => return None,
     };
+    if bases == Evaluate::PathsOnly && !is_path(base) {
+        return None;
+    }
     let value = evaluate(&source[offsets(expr_span(base)?)]);
     let Some(value) = value.filter(|value| !value.is_undefined()) else {
-        return describe(source, base, evaluate);
+        return describe(source, base, bases, evaluate);
     };
     let owner = if value.is_none() {
         "None".to_owned()

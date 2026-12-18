@@ -69,11 +69,28 @@ impl Directory {
         self.held.symlink(target, name)
     }
 
+    /// The text of the link `name`, read without following it.
+    pub(crate) fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
+        self.held.read_link(name)
+    }
+
+    /// Make `name` a link to `target` in one rename, replacing a link already there.
+    /// The temporary link is removed when the rename fails.
+    pub(crate) fn replace_link(&self, target: &Path, name: &OsStr) -> io::Result<()> {
+        let mut temp = OsString::from(".");
+        temp.push(name);
+        temp.push(format!(".gobby-{}", Uuid::new_v4().simple()));
+        self.held.symlink(target, &temp)?;
+        self.rename_reserved(&temp, name)
+    }
+
     /// Append `line` to the file `name`, made if absent, unless it already holds that line.
-    /// The file must be regular, at most `max` bytes, and not a link.
+    /// The file must be regular, UTF-8, at most `max` bytes, and not a link.
     pub(crate) fn append_line(&self, name: &OsStr, line: &str, max: u64) -> io::Result<()> {
         let mut file = self.held.open_append(name)?;
         let data = read_regular(&mut file, max)?;
+        std::str::from_utf8(&data)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if data
             .split(|byte| *byte == b'\n')
             .any(|held| held.trim_ascii() == line.as_bytes())

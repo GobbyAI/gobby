@@ -393,20 +393,17 @@ async fn check_edit(
         Some(body) => Value::Object(body.clone()),
         None => row.body().map_or(Value::Null, Value::Object),
     };
-    let parsed = RuleDefinitionBody::parse(&body);
     if fields.disable_only() {
-        return match parsed {
-            Ok(definition) => Ok(validation::dry_run(name, &definition).await.warnings),
-            Err(_) => Ok(Vec::new()),
-        };
+        return Ok(validation::cheap_warnings(name, &body).await);
     }
+    let parsed = RuleDefinitionBody::parse(&body);
     let parsed = parsed.map_err(|error| Failure::Invalid(format!("Validation failed: {error}")))?;
     if fields.definition.is_some() {
         validation::check_cap(txn, name, &body, Some(&row.id)).await?;
         admit_regexes(&body).map_err(Failure::Invalid)?;
         validation::check_attestation_applicability(&parsed).map_err(Failure::Invalid)?;
     }
-    let report = validation::dry_run(name, &parsed).await;
+    let report = validation::dry_run(name, &body).await;
     if !report.errors.is_empty() {
         return Err(Failure::Invalid(format!(
             "Rule '{name}': {}",

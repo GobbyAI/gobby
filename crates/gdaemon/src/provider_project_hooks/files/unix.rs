@@ -1,7 +1,8 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::path::{Component, Path};
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 
@@ -81,6 +82,11 @@ impl Held {
 
     pub(super) fn symlink(&self, target: &Path, name: &OsStr) -> io::Result<()> {
         fs::symlinkat(target, &self.0, name).map_err(Into::into)
+    }
+
+    pub(super) fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
+        let text = fs::readlinkat(&self.0, name, Vec::new())?;
+        Ok(PathBuf::from(OsString::from_vec(text.into_bytes())))
     }
 
     pub(super) fn create_file(&self, name: &OsStr) -> io::Result<File> {
