@@ -112,7 +112,7 @@ fn saved_tab_title_reuses_existing_tab_or_plans_reopen() {
     let runs = HashMap::from([("latest", run(&metadata))]);
     let tabs = [ResumePlacementTab {
         id: "tab",
-        title: "Saved",
+        title: Some("Saved"),
     }];
     let panes = [pane("neighbor", "tab", None)];
     assert_eq!(
@@ -133,6 +133,35 @@ fn saved_tab_title_reuses_existing_tab_or_plans_reopen() {
             })
         );
     }
+}
+
+#[test]
+fn untitled_tab_never_matches_a_recorded_title_but_stays_listed() {
+    let metadata = json!({"placement": {"kind": "tab", "title": "", "workspace_id": "workspace"}});
+    let runs = HashMap::from([("latest", run(&metadata))]);
+    let tabs = [ResumePlacementTab {
+        id: "untitled",
+        title: None,
+    }];
+    let panes = [pane("inside", "untitled", None)];
+    assert_eq!(
+        plan_resume_placement(Some("latest"), &runs, None, &[workspace(&tabs, &panes)]),
+        Ok(ResumePlacementPlan {
+            placement: Some(json!({"tab": {"workspace": "workspace", "title": ""}})),
+            empty_tab_id: None,
+        })
+    );
+    let metadata = json!({"placement": {
+        "title": "Saved", "workspace_id": "workspace", "tab_id": "untitled",
+    }});
+    let runs = HashMap::from([("latest", run(&metadata))]);
+    assert_eq!(
+        plan_resume_placement(Some("latest"), &runs, None, &[workspace(&tabs, &[])]),
+        Ok(ResumePlacementPlan {
+            placement: Some(json!({"tab": {"workspace": "workspace", "title": "Saved"}})),
+            empty_tab_id: Some("untitled"),
+        })
+    );
 }
 
 #[test]
