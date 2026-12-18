@@ -13,11 +13,13 @@ use gobby_sessions::mutate::StatusSink;
 use uuid::Uuid;
 
 use crate::capture::{
-    EndedRun, RunTerminal, RunTermination, StopEffect, StopFailure, StoppedTerminal,
+    EndedRun, RunTerminal, RunTermination, StopEffect, StopFailure, StoppedTerminal, StoredEnding,
     capture_then_stop, end_stopped_run,
 };
 use crate::effects::EffectFailure;
-use crate::runs::completion::{CompletionDelivery, CompletionHandoff, ExitFacts, compose_exit};
+use crate::runs::completion::{
+    CompletionDelivery, CompletionHandoff, ComposedResult, ExitFacts, compose_exit,
+};
 use crate::runs::{RunStatus, TerminalAction};
 use crate::termination::{SandboxViolations, TerminationIntent, stored_text};
 
@@ -52,7 +54,7 @@ pub async fn end_structured_run(
     request: &StructuredEnd<'_>,
 ) -> Result<EndedRun, StopFailure> {
     let run_id = request.run_id;
-    let (mut result, message) = compose_exit(run_id, &request.exit);
+    let (result, message) = compose_exit(run_id, &request.exit);
     let termination = RunTermination {
         intent: TerminationIntent {
             run_id,
@@ -80,6 +82,21 @@ pub async fn end_structured_run(
             status: ended.status,
         });
     }
+    settle(claims, delivery, run_id, ended, stored, result, message).await;
+    Ok(ended)
+}
+
+/// Releases the ended run's task claim after a clean success, then hands its completion off
+/// once, with the stored status and error when it did not end in success.
+pub(crate) async fn settle(
+    claims: &dyn ClaimRelease,
+    delivery: &dyn CompletionDelivery,
+    run_id: Uuid,
+    ended: EndedRun,
+    stored: StoredEnding,
+    mut result: ComposedResult,
+    message: String,
+) {
     if ended.status != RunStatus::Success {
         stored_text(ended.status).clone_into(&mut result.status);
         result.error = stored.error;
@@ -99,5 +116,4 @@ pub async fn end_structured_run(
             message,
         })
         .await;
-    Ok(ended)
 }
