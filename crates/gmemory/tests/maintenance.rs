@@ -189,7 +189,7 @@ async fn fixture_with_graph(
             .expect("prepare fixture retarget");
         slot.publish_retarget(capture, binding, lease)
             .expect("publish fixture generation");
-        extensions.insert(slot);
+        extensions.insert_shared(slot);
     }
     if let Some(port) = graph_port {
         Arc::make_mut(&mut epoch.active_values).extend([

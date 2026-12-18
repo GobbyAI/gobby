@@ -27,6 +27,14 @@ fn executable(root: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
+#[test]
+fn the_production_version_probe_bound_is_five_seconds() {
+    assert_eq!(
+        super::VERSION_PROBE_TIMEOUT,
+        std::time::Duration::from_secs(5)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn parses_the_first_numeric_version_and_strips_the_suffix() {

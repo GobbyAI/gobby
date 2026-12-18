@@ -1,6 +1,7 @@
 //! Authenticated, single-owner lifecycle for the persistent gterm host.
 mod connect;
 mod epochs;
+pub mod launchd;
 mod process;
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -37,6 +38,8 @@ pub struct HostOptions {
     pub retry_ceiling: Duration,
     pub shutdown_grace: Duration,
     pub spawn_args: Vec<String>,
+    /// `Some` starts the host as a launchd job (macOS); `None` is the plain spawn.
+    pub launchctl: Option<Arc<dyn launchd::Launchctl>>,
 }
 
 impl HostOptions {
@@ -130,6 +133,7 @@ impl HostOptions {
             retry_ceiling: seconds("terminal_host.restart_backoff_ceiling_seconds", 30.0, false)?,
             shutdown_grace: seconds("terminal_host.shutdown_grace_seconds", 10.0, true)?,
             spawn_args,
+            launchctl: launchd::launchctl_from_config(values.get("terminal_host.launchd_job"))?,
         }))
     }
 }
@@ -145,6 +149,7 @@ impl Default for HostOptions {
             retry_ceiling: Duration::from_secs(30),
             shutdown_grace: Duration::from_secs(10),
             spawn_args: Vec::new(),
+            launchctl: None,
         }
     }
 }
@@ -424,14 +429,21 @@ impl HostSupervisor {
             .shutdown_grace
             .saturating_mul(3)
             .saturating_add(Duration::from_secs(4));
-        timeout(budget, async {
+        let drained = timeout(budget, async {
             if let Some(pid) = self.drain_host().await? {
                 epochs::record_confirmed_exit(&self.inner, pid).await?;
             }
             Ok(())
         })
         .await
-        .map_err(|_| HostFailure::PostAdoptionIo("drain deadline exceeded".into()))?
+        .map_err(|_| HostFailure::PostAdoptionIo("drain deadline exceeded".into()))?;
+        if drained.is_ok()
+            && let Some(launchctl) = &self.inner.options.launchctl
+        {
+            // launchd keeps a finished job's record; a running one is never touched.
+            launchd::bootout_after_drain(launchctl.as_ref(), &self.inner.options.socket_dir);
+        }
+        drained
     }
 
     async fn drain_host(&self) -> Result<Option<u32>, HostFailure> {
@@ -562,7 +574,7 @@ impl Drop for HostSupervisor {
 async fn supervise(inner: Arc<Inner>) {
     let mut client = None;
     let mut adopted = true;
-    let mut child: Option<Child> = None;
+    let mut child: Option<SpawnedHost> = None;
     let mut known: Option<epochs::ObservedHost> = None;
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -689,7 +701,7 @@ fn check_socket_paths(socket_dir: &std::path::Path) -> Result<(), HostFailure> {
     Ok(())
 }
 
-async fn spawn(inner: &Inner) -> Result<Child, HostFailure> {
+async fn spawn(inner: &Inner) -> Result<SpawnedHost, HostFailure> {
     let options = &inner.options;
     if !tokio::fs::try_exists(&options.binary_path)
         .await
@@ -730,7 +742,17 @@ async fn spawn(inner: &Inner) -> Result<Child, HostFailure> {
     if inner.stopped.load(Ordering::Acquire) {
         return Err(HostFailure::Stopped);
     }
-    command.spawn().map_err(|error| {
+    if let Some(launchctl) = &options.launchctl {
+        // launchctl answers locally and is bounded by LAUNCHCTL_TIMEOUT, so it
+        // runs under the same guard as the plain spawn.
+        if let Some(label) = launchd::spawn_job(options, launchctl.as_ref())? {
+            return Ok(SpawnedHost::Job {
+                label,
+                launchctl: Arc::clone(launchctl),
+            });
+        }
+    }
+    command.spawn().map(SpawnedHost::Process).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             HostFailure::GtermMissing
         } else {
@@ -739,13 +761,69 @@ async fn spawn(inner: &Inner) -> Result<Child, HostFailure> {
     })
 }
 
+/// A host this lifecycle started: a plain child, or a launchd job whose
+/// parent is launchd. A job's host writes its own pidfile, so it has no pid here.
+pub(super) enum SpawnedHost {
+    Process(Child),
+    Job {
+        label: String,
+        launchctl: Arc<dyn launchd::Launchctl>,
+    },
+}
+
+/// What exit observation needs from an owned host.
+pub(super) trait OwnedHost {
+    /// The pid the handshake must match, when this process knows it.
+    fn pid(&self) -> Option<u32>;
+    /// Whether the host is still this lifecycle's to wait on.
+    fn is_owned(&self) -> bool;
+    fn try_exited(&mut self) -> Result<bool, HostFailure>;
+}
+
+impl OwnedHost for Child {
+    fn pid(&self) -> Option<u32> {
+        self.id()
+    }
+
+    fn is_owned(&self) -> bool {
+        self.id().is_some()
+    }
+
+    fn try_exited(&mut self) -> Result<bool, HostFailure> {
+        Ok(self.try_wait().map_err(pre_io)?.is_some())
+    }
+}
+
+impl OwnedHost for SpawnedHost {
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Process(child) => child.id(),
+            Self::Job { .. } => None,
+        }
+    }
+
+    fn is_owned(&self) -> bool {
+        match self {
+            Self::Process(child) => child.is_owned(),
+            Self::Job { .. } => true,
+        }
+    }
+
+    fn try_exited(&mut self) -> Result<bool, HostFailure> {
+        match self {
+            Self::Process(child) => child.try_exited(),
+            // An unreadable launchd record keeps the job counted as running.
+            Self::Job { label, launchctl } => Ok(launchd::job_state(launchctl.as_ref(), label)
+                .is_ok_and(|state| state.pid.is_none())),
+        }
+    }
+}
+
 fn host_command(options: &HostOptions, log: std::fs::File, stderr: std::fs::File) -> Command {
-    let mut command = Command::new(&options.binary_path);
+    let argv = launchd::host_argv(options);
+    let mut command = Command::new(&argv[0]);
     command
-        .arg("host")
-        .arg("--socket-dir")
-        .arg(&options.socket_dir)
-        .args(&options.spawn_args)
+        .args(&argv[1..])
         .env_remove("GOBBY_PANE_ID")
         .env_remove("GOBBY_PANE_REF")
         .env(

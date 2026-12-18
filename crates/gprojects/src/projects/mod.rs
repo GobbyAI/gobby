@@ -16,6 +16,8 @@ mod update;
 pub(crate) use update::{check_proxied as check_update_proxied, check_soft_delete_proxied};
 #[cfg(unix)]
 pub mod update_recovery;
+#[cfg(unix)]
+pub(crate) mod verification_route;
 
 pub use checkouts::{CheckoutMutationError, register_admitted_checkout};
 pub use mcp::hub_tools;
@@ -180,6 +182,14 @@ async fn serve_mutation(
         let project = project.to_owned();
         let (parts, _) = request.into_parts();
         return Err(Box::new(purge::serve(services, &parts, project).await));
+    }
+    #[cfg(unix)]
+    if let Some(project) = verification_route::project_in_path(request.uri().path()) {
+        let project = project.to_owned();
+        let (parts, body) = request.into_parts();
+        return Err(Box::new(
+            verification_route::serve(services, &parts, body, project).await,
+        ));
     }
     let Some(route) = checkout_mutation(request.uri().path()) else {
         return Ok(request);

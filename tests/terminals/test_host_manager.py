@@ -1856,6 +1856,7 @@ def test_host_spawn_forwards_attachment_and_scrollback_limits(short_socket_dir: 
             native_scrollback_max_bytes=890123,
         ),
         terminal_config=TerminalConfig(),
+        launchctl_runner=None,
     )
     with patch("subprocess.Popen", _BoomPopen):
         with pytest.raises(OSError, match="boom"):
@@ -1891,6 +1892,7 @@ def test_host_spawn_preserves_environment_and_attachment_limits(
     host = TerminalHostManager(
         config=TerminalHostConfig(socket_dir=str(short_socket_dir), binary_path="/bin/echo"),
         terminal_config=TerminalConfig(),
+        launchctl_runner=None,
     )
     with patch("subprocess.Popen", _BoomPopen):
         with pytest.raises(OSError, match="boom"):
@@ -1935,6 +1937,7 @@ def test_host_spawn_drops_daemon_internal_supervisor_fd(
     host = TerminalHostManager(
         config=TerminalHostConfig(socket_dir=str(short_socket_dir), binary_path="/bin/echo"),
         terminal_config=TerminalConfig(),
+        launchctl_runner=None,
     )
     with patch("subprocess.Popen", _BoomPopen):
         with pytest.raises(OSError, match="boom"):

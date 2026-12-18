@@ -555,11 +555,12 @@ mod tests {
                 EpochScope::Local,
                 None,
                 Instant::now() + Duration::from_secs(5),
+                &mut None,
             )
             .await;
         if processor.is_some() && matches!(result, Ok(None)) {
             result = preparation
-                .post_activation(&mut event, EpochScope::Local)
+                .post_activation(&mut event, EpochScope::Local, &mut None)
                 .await;
         }
         let session = rows.get(id).await?.expect("fixture session exists");
@@ -853,7 +854,8 @@ mod tests {
                                 &mut control,
                                 scope,
                                 None,
-                                Instant::now() + Duration::from_secs(5)
+                                Instant::now() + Duration::from_secs(5),
+                                &mut None
                             )
                             .await?
                             .is_none()
@@ -870,7 +872,8 @@ mod tests {
                             &mut recovered,
                             EpochScope::Local,
                             None,
-                            Instant::now() + Duration::from_secs(5)
+                            Instant::now() + Duration::from_secs(5),
+                            &mut None
                         )
                         .await?
                         .is_none()

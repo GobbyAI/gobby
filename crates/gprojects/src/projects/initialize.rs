@@ -479,7 +479,7 @@ fn io_error(error: io::Error) -> CheckoutMutationError {
 
 fn refresh_error(root: &Path, error: RefreshError) -> CheckoutMutationError {
     match error {
-        RefreshError::ProjectChanged => stale(root),
+        RefreshError::ProjectChanged | RefreshError::MarkerMissing => stale(root),
         RefreshError::Metadata(refusal) => metadata_error(root, refusal),
         RefreshError::Io(error) => io_error(error),
         RefreshError::NoAcceptedSynthesis => {

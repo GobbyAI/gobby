@@ -13,6 +13,7 @@ mod model;
 mod projection_repair;
 pub mod rebuild_seam;
 pub mod search;
+pub mod serve_handles;
 pub mod session_reads;
 mod store;
 mod write;
