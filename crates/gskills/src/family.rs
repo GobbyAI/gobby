@@ -8,7 +8,6 @@ use axum::http::request::Parts;
 use gobby_core::admission::{BrowserScope, ObjectScope};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::RouteFamily;
-use uuid::Uuid;
 
 use crate::http::restore_defaults::{self as defaults_http, BundledDefaults};
 use crate::http::{HttpServices, claims, hubs as hub_http, install as install_http, router};
@@ -62,18 +61,11 @@ impl SkillsFamily {
         self
     }
 
-    /// Bind the services supplied by a trusted HTTP composition.
-    pub fn with_http_services(
-        registry: Arc<Registry>,
-        scanner: Arc<Scanner>,
-        default_project: Option<Uuid>,
-    ) -> Self {
+    /// Bind the services supplied by a trusted HTTP composition. A request without a
+    /// project id reads and creates global skills, as Python's routes do.
+    pub fn with_http_services(registry: Arc<Registry>, scanner: Arc<Scanner>) -> Self {
         Self {
-            http: Some(HttpServices {
-                registry,
-                scanner,
-                default_project,
-            }),
+            http: Some(HttpServices { registry, scanner }),
             hubs: None,
             install: None,
             defaults: None,
