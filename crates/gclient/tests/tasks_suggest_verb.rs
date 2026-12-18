@@ -650,6 +650,47 @@ async fn suggest_refuses_a_malformed_reply_without_stdout() {
     assert!(bodies(&daemon, TASK_TOOL).is_empty(), "no record read");
 }
 
+/// Only an explicit `success: false` is a refusal (exit 1); any other envelope exits 3.
+#[tokio::test]
+async fn suggest_refuses_a_malformed_envelope_without_stdout() {
+    let id = "c2000000-0000-4000-8000-000000000001";
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue("POST", READY_TOOL, 200, json!([]));
+    daemon.enqueue(
+        "POST",
+        READY_TOOL,
+        200,
+        json!({"result": {"tasks": [], "count": 0}}),
+    );
+    daemon.enqueue(
+        "POST",
+        READY_TOOL,
+        200,
+        json!({"success": "yes", "result": {"tasks": [], "count": 0}}),
+    );
+    daemon.enqueue(
+        "POST",
+        READY_TOOL,
+        200,
+        listed(vec![row(id, "T", json!(2), Value::Null)]),
+    );
+    daemon.enqueue(
+        "POST",
+        LIST_TOOL,
+        200,
+        json!({"result": {"tasks": [], "count": 0}}),
+    );
+    let cwd = project_dir();
+    for case in 0..4 {
+        let output = run(&daemon, &["suggest"], &cwd).await;
+        assert_eq!(output.exit, 3, "case {case}: {}", output.stderr);
+        assert_eq!(output.stdout, "", "case {case}");
+        assert!(!output.stderr.is_empty(), "case {case}");
+    }
+    assert_eq!(bodies(&daemon, LIST_TOOL), [child_lookup(id)]);
+    assert!(bodies(&daemon, TASK_TOOL).is_empty(), "no record read");
+}
+
 /// Every read names a UUID from the ready queue; the queue holds at most 50 rows; the
 /// record must be the task asked for.
 #[tokio::test]
