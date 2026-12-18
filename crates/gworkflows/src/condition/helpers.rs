@@ -22,6 +22,7 @@ mod remote_fetch;
 pub mod seats;
 pub(crate) mod selection_fence;
 pub mod sessions;
+pub(crate) mod signatures;
 pub mod spawn;
 mod tasks;
 pub(crate) mod time_windows;

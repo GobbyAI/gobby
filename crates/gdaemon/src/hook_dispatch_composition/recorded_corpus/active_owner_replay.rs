@@ -33,6 +33,7 @@ use crate::{
     hook_dispatch_composition::DormantHookOwners,
     hook_preparation_composition::test_processor,
     hook_startup_registration::HookStartupRegistration,
+    mcp::registry_hook::NativeToolsSlot,
     nodes::hooks::codex_observations::SessionCodexObservations,
 };
 
@@ -396,6 +397,7 @@ fn replay_inner(
                 status: Arc::new(|_| {}),
                 hub_machine: HUB,
                 rules: Arc::clone(&driver),
+                tools: Arc::new(NativeToolsSlot::default()),
                 webhooks: deferred_webhooks.clone(),
                 help: activation_ports.clone(),
                 body: Arc::new(HubMaterializedActivation::new(
@@ -586,6 +588,13 @@ fn replay_inner(
                 );
             }
             let trace = std::mem::take(&mut *fixture.steps.lock().unwrap());
+            // A start of an already bound session completes its rule pass; a refused binding does not.
+            anyhow::ensure!(
+                observed.event_type != HookEventType::SessionStart
+                    || observed.before.session.is_none()
+                    || trace.contains(&ReplayStep::Pass(HookEventType::SessionStart)),
+                "the bound start must complete its rule pass: {trace:?}"
+            );
             let native_webhook_requests = native_webhook
                 .as_ref()
                 .map_or(0, |webhook| webhook.inner.blocking_requests());
@@ -1103,7 +1112,7 @@ async fn deliver(
         HUB,
         platform_id.into_iter().collect(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + REPLAY_DEADLINE;
     let scope = EpochScope::Local;
     let caller = HookCallerScope::Project {
         caller_project: PROJECT,

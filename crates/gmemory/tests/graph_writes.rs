@@ -358,11 +358,15 @@ impl Fixture {
         });
         let mut values = generation_config();
         let mut extensions = Extensions::new();
-        extensions.insert_shared(ai_state(&values, Arc::clone(&generator)));
+        let state = ai_state(&values, Arc::clone(&generator));
+        extensions.insert_shared(Arc::new(gobby_ai::llm::TextGenerationService::new(
+            Arc::clone(&state),
+        )));
+        extensions.insert(state);
         extensions.insert(MaintenanceCoordination::default());
         let revision = if let Some(vectors) = &vectors {
             let (slot, revision) = vectors.configure(&pool, &mut values).await;
-            extensions.insert(slot);
+            extensions.insert_shared(slot);
             revision
         } else {
             0

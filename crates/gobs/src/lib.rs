@@ -16,9 +16,11 @@ use gobby_core::family::lifecycle::HookError;
 use gobby_core::route_family::{BoxFut, RouteClaim, RouteFamily};
 
 mod admin;
+pub mod hook_runtime;
 pub mod maintenance;
 pub mod observations;
 pub mod resources;
+pub mod status;
 
 /// The observability family and the state its start hook takes from the context.
 pub struct ObsFamily {

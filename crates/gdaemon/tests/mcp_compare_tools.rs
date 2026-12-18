@@ -39,6 +39,7 @@ use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PostDispatch};
 use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
 use gobby_daemon::mcp::preflight::{Served, WorkerHandle};
+use gobby_daemon::mcp::resolve::AliasTable;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::serve_proxy;
@@ -58,6 +59,8 @@ use crate::mcp_rest_cancel::Park;
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 const SERVER: &str = "fixture-compare";
+/// An alias of [`SERVER`].
+const ALIAS: &str = "fixture-compare-alias";
 const KEY: &str = "fixture-compare-key";
 const READ: &str = "read_sample";
 const WRITE: &str = "write_sample";
@@ -465,11 +468,17 @@ impl Fixture {
                 post(|| async { json_response(200, &listed()) }),
             )
             .route(
-                "/api/mcp/fixture-compare/tools",
-                get(move || async move {
-                    let (status, answer) = server_list.lock().unwrap().clone();
-                    json_response(status, &answer)
-                }),
+                // Python resolves an alias, so the alias lists its target.
+                "/api/mcp/{server}/tools",
+                get(
+                    move |axum::extract::Path(server): axum::extract::Path<String>| async move {
+                        if server != SERVER && server != ALIAS {
+                            return json_response(200, &json!({}));
+                        }
+                        let (status, answer) = server_list.lock().unwrap().clone();
+                        json_response(status, &answer)
+                    },
+                ),
             )
             .route(
                 "/api/mcp/tools",
@@ -532,7 +541,8 @@ impl Fixture {
             compared.map(|tool| (ToolKey::new(SERVER, tool), Backend::Compare)),
             None,
         )
-        .unwrap();
+        .unwrap()
+        .with_aliases(AliasTable::new([(ALIAS.into(), SERVER.into())]).unwrap());
         // API-key resolution only checks the verified request. It never checks out this pool.
         // As the serve pool, a REST call's reads of it fall back to their defaults.
         let url = gobby_test_support::hub_guard::database_url_for_tests().unwrap();
@@ -601,7 +611,9 @@ impl Fixture {
 
     async fn mcp(&self, method: &str, mut arguments: Value) -> Value {
         arguments["session_id"] = json!(CALLER_REF);
-        arguments["server_name"] = json!(SERVER);
+        if arguments.get("server_name").is_none() {
+            arguments["server_name"] = json!(SERVER);
+        }
         let response = send(
             &self.door,
             &Probe::post(&json!({
@@ -615,7 +627,9 @@ impl Fixture {
             .body
             .lines()
             .find_map(|line| line.strip_prefix("data: "))
-            .unwrap();
+            .expect(
+                "the gateway answers with an event; the stand-in Python a call proxies to has none",
+            );
         serde_json::from_str::<Value>(event).unwrap()["result"].clone()
     }
 
@@ -967,6 +981,29 @@ async fn schema_and_list_serve_python_and_compare_by_tool_name() {
     );
 }
 
+/// A list naming an alias compares as the same list naming its target.
+#[tokio::test]
+async fn an_aliased_list_compares_as_its_target() {
+    let mut compared = Vec::new();
+    for server in [SERVER, ALIAS] {
+        let fixture = Fixture::new().await;
+        let list = fixture
+            .mcp("list_tools", json!({"server_name": server}))
+            .await;
+        assert_eq!(list["structuredContent"], listed(), "{server}");
+        let mut rows: Vec<_> = fixture
+            .wait_for_records(3)
+            .await
+            .into_iter()
+            .map(|row| (row.ledger_key, row.outcome, row.detail))
+            .collect();
+        rows.sort_by_key(|row| format!("{row:?}"));
+        compared.push(rows);
+    }
+    assert_eq!(compared[0].len(), 3);
+    assert_eq!(compared[1], compared[0]);
+}
+
 #[tokio::test]
 async fn whole_family_comparison_has_no_per_tool_ledger_key() {
     let fixture = Fixture::new().await;
@@ -1066,6 +1103,7 @@ async fn rest_read(hangs: bool) -> Outcome {
             tool: READ.into(),
             arguments: arguments.as_object().unwrap().clone(),
         },
+        caller_server: SERVER.into(),
     };
     // The route passes false for an unmarked API-key request.
     let context = fixture

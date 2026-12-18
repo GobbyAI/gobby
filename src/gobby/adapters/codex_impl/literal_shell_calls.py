@@ -100,33 +100,64 @@ _CLOSERS = frozenset(_PAIRS.values())
 def repeated_spans(code: str) -> list[tuple[int, int]] | None:
     """Return spans that may run zero or many times: loop, callback and function bodies.
 
-    None means a span could not be bounded, so the caller fails closed.
+    A for-of iterable runs once, so it is left out. None means a span could not be bounded,
+    so the caller fails closed.
     """
     spans = []
     for match in _REPEATED.finditer(code):
-        end = _scope_end(code, match)
-        if end is None:
+        scope = _scope_spans(code, match)
+        if scope is None:
             return None
-        spans.append((match.start(), end))
+        spans.extend(scope)
     return spans
 
 
-def _scope_end(code: str, match: re.Match[str]) -> int | None:
+def _scope_spans(code: str, match: re.Match[str]) -> list[tuple[int, int]] | None:
     keyword = match.group(0)
     if keyword in ("=>", "do"):
-        return _body_end(code, match.end())
-    if keyword == "function":
-        return _function_end(code, match.end())
-    if keyword.startswith("."):
-        return _close(code, match.end() - 1)
-    # for and while: an optional await, a parenthesized header, then the body.
-    header = _skip_space(code, match.end())
-    if code.startswith("await", header):
-        header = _skip_space(code, header + len("await"))
-    if code[header : header + 1] != "(":
-        return None
-    header_end = _close(code, header)
-    return None if header_end is None else _body_end(code, header_end)
+        end = _body_end(code, match.end())
+    elif keyword == "function":
+        end = _function_end(code, match.end())
+    elif keyword.startswith("."):
+        end = _close(code, match.end() - 1)
+    else:
+        # for and while: an optional await, a parenthesized header, then the body.
+        header = _skip_space(code, match.end())
+        if code.startswith("await", header):
+            header = _skip_space(code, header + len("await"))
+        if code[header : header + 1] != "(":
+            return None
+        header_end = _close(code, header)
+        end = None if header_end is None else _body_end(code, header_end)
+        if end is not None and header_end is not None and keyword == "for":
+            separator = _for_of_separator(code[header + 1 : header_end - 1])
+            if separator is not None:
+                return [(match.start(), header + 1 + separator), (header_end, end)]
+    return None if end is None else [(match.start(), end)]
+
+
+_HEADER_TOKEN = re.compile(r"[$\w]+|[^\s$\w]")
+
+
+def _for_of_separator(header: str) -> int | None:
+    """Return the offset of a for-of header's last top-level `of`, or None to keep it whole.
+
+    A top-level `;` (a classic for) or `in` keeps the header whole. The real separator is
+    at or before the last top-level `of`, so the run-once iterable after it can only shrink.
+    """
+    depth = 0
+    separator = None
+    for token in _HEADER_TOKEN.finditer(header):
+        text = token.group()
+        if text in _PAIRS:
+            depth += 1
+        elif text in _CLOSERS:
+            depth -= 1
+        elif depth == 0 and text in (";", "in"):
+            return None
+        elif depth == 0 and text == "of":
+            separator = token.start()
+    return separator
 
 
 def _function_end(code: str, start: int) -> int | None:

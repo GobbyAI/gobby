@@ -1,0 +1,40 @@
+//! Dormant speech port for web chat replies. The host binds a voice adapter.
+
+use std::sync::Arc;
+
+use gobby_core::family::websocket::WsConnectionId;
+use gobby_core::route_family::BoxFut;
+
+use crate::ws_heartbeat::ChatRuntime;
+
+/// Best-effort speech for web chat sessions. Every call receives an identity the
+/// caller is already admitted to. `final_reply` runs inside the cancellable turn
+/// just before its done frame, so implementations enqueue the work and return
+/// promptly.
+pub trait ChatSpeech: Send + Sync {
+    /// Records the client's speech choice for the session, from `tts_enabled`.
+    fn set_speech<'a>(
+        &'a self,
+        connection: WsConnectionId,
+        session_id: &'a str,
+        enabled: bool,
+    ) -> BoxFut<'a, ()>;
+
+    /// Hands over the whole non-blank reply of a completed turn, once.
+    fn final_reply<'a>(
+        &'a self,
+        session_id: &'a str,
+        reply_id: &'a str,
+        text: &'a str,
+    ) -> BoxFut<'a, ()>;
+
+    /// Stops any speech for the session; called wherever its chat is cancelled.
+    fn stop<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, ()>;
+}
+
+impl ChatRuntime {
+    pub fn with_speech(mut self, speech: Arc<dyn ChatSpeech>) -> Self {
+        self.speech = Some(speech);
+        self
+    }
+}

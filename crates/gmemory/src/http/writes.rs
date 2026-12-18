@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::{PREFIX, StoreState, error, internal_error, unavailable};
 use crate::{
+    mark_due::Scheduled,
     store::{MemoryStore, MemoryType, StoreError},
     write::{
         policy::{MAX_SUPERSEDES, ScopeError, WriteScope, over_content_cap},
@@ -109,10 +110,12 @@ async fn create(State(state): State<StoreState>, parts: Parts, body: Bytes) -> W
         for id in &new.supersedes {
             projection::purge_hidden(store, *id).await;
         }
+        let wake = store.mark_due_wake(&created.record, created.wake_outcome());
         let mut record = created.record;
         if !created.deduped {
             projection::reconcile(store, &mut record, None, false).await;
         }
+        wake.and_then(Scheduled::start);
         Ok((StatusCode::CREATED, Json(record)).into_response())
     })
     .await

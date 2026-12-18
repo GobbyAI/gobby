@@ -17,9 +17,6 @@ mod agent_workspaces;
 mod fixture_database;
 mod hook_session_end_termination;
 
-#[path = "fixtures/host_process.rs"]
-mod host_process_fixture;
-
 #[path = "node_support/mod.rs"]
 mod node_support;
 
@@ -72,12 +69,17 @@ mod ag4_checkouts_admission;
 mod ag4_checkouts_cleanup;
 mod ag4_checkouts_delete;
 
+#[path = "ag4_cargo_target_link.rs"]
+#[cfg(unix)]
+mod ag4_cargo_target_link;
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;
 #[path = "ag4_checkouts_create.rs"]
 mod ag4_checkouts_create;
 #[path = "ag4_checkouts_mcp_callers.rs"]
 mod ag4_checkouts_mcp_callers;
+#[path = "ag4_checkouts_merge.rs"]
+mod ag4_checkouts_merge;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
 #[path = "ag4_checkouts_status.rs"]
@@ -112,6 +114,9 @@ mod child_watchdog;
 
 #[path = "cli_contract.rs"]
 mod cli_contract;
+
+#[cfg(unix)]
+mod comms_send_ops;
 
 #[path = "compare.rs"]
 mod compare;
@@ -352,6 +357,9 @@ mod mcp_proxy_compat;
 #[path = "mcp_registry_hook.rs"]
 mod mcp_registry_hook;
 
+#[path = "mcp_resolve.rs"]
+mod mcp_resolve;
+
 #[cfg(unix)]
 #[path = "native_daemon_notices.rs"]
 mod native_daemon_notices;
@@ -436,6 +444,9 @@ mod obs_observations;
 #[path = "obs_periodic.rs"]
 mod obs_periodic;
 
+#[path = "obs_status.rs"]
+mod obs_status;
+
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;
 
@@ -447,6 +458,9 @@ mod pid_file_golden;
 
 #[path = "pipeline_completions.rs"]
 mod pipeline_completions;
+
+#[path = "pipeline_tool_host.rs"]
+mod pipeline_tool_host;
 
 #[path = "pipeline_wait_host.rs"]
 mod pipeline_wait_host;
@@ -577,6 +591,9 @@ mod voice_registration;
 
 #[cfg(unix)]
 mod voice_vocab;
+
+#[path = "web_chat_health.rs"]
+mod web_chat_health;
 
 #[cfg(unix)]
 mod webui_replay;

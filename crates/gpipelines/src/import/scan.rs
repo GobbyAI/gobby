@@ -3,7 +3,7 @@ use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
-use gobby_core::checkout_paths::{PathError, Target, children};
+use gobby_core::checkout_paths::{Child, PathError, Target, children};
 use gobby_templates::decode_definition_yaml;
 use serde_json::Value;
 use uuid::Uuid;
@@ -23,8 +23,12 @@ pub(super) fn scan(root: &Path, project_id: Option<Uuid>) -> ImportPlan {
     match directory(root, checkout_config) {
         Ok(Some(_)) => plan.state = ScanState::Complete,
         Ok(None) => return plan,
-        Err(message) => {
-            issue(&mut plan, PathBuf::from(checkout_config), message);
+        Err(error) => {
+            issue(
+                &mut plan,
+                PathBuf::from(checkout_config),
+                path_message(&error),
+            );
             return plan;
         }
     }
@@ -35,8 +39,8 @@ pub(super) fn scan(root: &Path, project_id: Option<Uuid>) -> ImportPlan {
     };
     let workflows_present = match directory(root, workflows) {
         Ok(selected) => selected.is_some(),
-        Err(message) => {
-            issue(&mut plan, PathBuf::from(workflows), message);
+        Err(error) => {
+            issue(&mut plan, PathBuf::from(workflows), path_message(&error));
             return plan;
         }
     };
@@ -68,7 +72,7 @@ pub(super) fn scan(root: &Path, project_id: Option<Uuid>) -> ImportPlan {
     plan
 }
 
-fn directory(root: &Path, path: &str) -> Result<Option<OwnedFd>, &'static str> {
+fn directory(root: &Path, path: &str) -> Result<Option<OwnedFd>, PathError> {
     match Target::resolve(root, path).and_then(Target::directory) {
         Ok(directory) => Ok(Some(directory)),
         // Target maps several filesystem errors to Missing. Only a confirmed absent
@@ -79,13 +83,26 @@ fn directory(root: &Path, path: &str) -> Result<Option<OwnedFd>, &'static str> {
         {
             Ok(None)
         }
-        Err(error) => Err(path_message(&error)),
+        Err(error) => Err(error),
     }
 }
 
 fn scan_directory(root: &Path, path: &Path, plan: &mut ImportPlan) -> Result<(), &'static str> {
-    let Some(directory) = directory(root, path.to_str().ok_or("Invalid workflow path")?)? else {
-        return Ok(());
+    let requested = path.to_str().ok_or("Invalid workflow path")?;
+    let directory = match directory(root, requested) {
+        Ok(Some(directory)) => directory,
+        Ok(None) => return Ok(()),
+        // Python skips a kind path that is not a directory. Only an ambiguous Missing is
+        // classified, and only a confined regular file found through the held descriptors is
+        // skipped; Outside, Denied and every other refusal keep the scan incomplete.
+        Err(PathError::Missing)
+            if Target::resolve(root, requested)
+                .and_then(Target::file)
+                .is_ok() =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(path_message(&error)),
     };
     let mut entries = children(&directory).map_err(|_| "Could not list workflow directory")?;
     entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
@@ -97,7 +114,7 @@ fn scan_directory(root: &Path, path: &Path, plan: &mut ImportPlan) -> Result<(),
         ) {
             continue;
         }
-        match read_file(root, &relative, entry.is_dir()) {
+        match read_file(root, &relative, &entry) {
             Ok(Some(file)) => plan.files.push(file),
             Ok(None) => {}
             Err(message) => issue(plan, relative, message),
@@ -106,13 +123,24 @@ fn scan_directory(root: &Path, path: &Path, plan: &mut ImportPlan) -> Result<(),
     Ok(())
 }
 
-fn read_file(root: &Path, path: &Path, is_dir: bool) -> Result<Option<ImportFile>, &'static str> {
-    let target = Target::resolve(root, path.to_str().ok_or("Invalid workflow path")?)
-        .map_err(|error| path_message(&error))?;
-    if is_dir {
+fn read_file(root: &Path, path: &Path, entry: &Child) -> Result<Option<ImportFile>, &'static str> {
+    let requested = path.to_str().ok_or("Invalid workflow path")?;
+    let target = Target::resolve(root, requested).map_err(|error| path_message(&error))?;
+    if entry.is_dir() {
         return Ok(None);
     }
-    let mut file = target.open_file().map_err(|error| path_message(&error))?;
+    let mut file = match target.open_file() {
+        Ok(file) => file,
+        // Python skips a dangling YAML link. Native skips one only when the listed name is itself
+        // a link and a confined resolution of it proves its leaf absent below a held parent.
+        // Every other refusal keeps the scan incomplete and retirement blocked.
+        Err(PathError::Missing)
+            if entry.is_link() && Target::resolve(root, requested).is_ok_and(Target::is_absent) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(path_message(&error)),
+    };
     let mut text = String::new();
     file.read_to_string(&mut text)
         .map_err(|_| "Could not read workflow YAML")?;

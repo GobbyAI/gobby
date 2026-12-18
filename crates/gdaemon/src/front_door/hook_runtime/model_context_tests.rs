@@ -16,6 +16,7 @@ use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
+    SessionBinding,
 };
 use gobby_workflows::engine::pass::Outcome;
 use gobby_workflows::event::SessionSource;
@@ -26,20 +27,29 @@ use super::gateway::GatewayPolicy;
 use super::policy::{PendingToolContexts, UnboundActivation};
 use crate::front_door::hook_execution::{HookExecution, RulePass};
 use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome, PreDispatch};
+use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
 #[derive(Default)]
-struct CapabilityRecorder(Mutex<Vec<(SessionSource, bool)>>);
+struct PassRecorder(Mutex<Vec<Pass>>);
 
-impl RuleDriver for CapabilityRecorder {
+#[derive(Clone)]
+struct Pass {
+    source: SessionSource,
+    supports_model_context: bool,
+    binding: Option<SessionBinding>,
+}
+
+impl RuleDriver for PassRecorder {
     fn evaluate<'a>(
         &'a self,
         input: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        self.0
-            .lock()
-            .unwrap()
-            .push((input.event.source, input.supports_model_context));
+        self.0.lock().unwrap().push(Pass {
+            source: input.event.source,
+            supports_model_context: input.supports_model_context,
+            binding: input.session_binding,
+        });
         Box::pin(async {
             Ok(DriverOutcome {
                 response: Default::default(),
@@ -76,11 +86,30 @@ impl AdmissionRelease for NoAdmission {
     fn release(&mut self) {}
 }
 
-#[test]
-fn model_context_capability_reaches_the_shared_driver() -> Result<()> {
+const HUB: Uuid = Uuid::from_u128(7101);
+const SESSION: Uuid = Uuid::from_u128(7102);
+const PROJECT: Uuid = Uuid::from_u128(7104);
+const OTHER_PROJECT: Uuid = Uuid::from_u128(7105);
+const EXTERNAL: &str = "fixture-model-context-session";
+
+/// The stored session row, in its own project.
+fn row_binding() -> SessionBinding {
+    SessionBinding {
+        session_id: SESSION,
+        machine_id: HUB,
+        project_id: PROJECT,
+        source: "claude".into(),
+        external_id: EXTERNAL.into(),
+    }
+}
+
+/// Run one pre-tool-use delivery and one gateway call for the stored session within `project`,
+/// with `extra` added to the delivery's payload, and return the hook pass and the gateway pass.
+/// None without a test database.
+fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
     let url = match database_url_for_tests() {
         Ok(url) => url,
-        Err(DbUrlError::Unset) => return Ok(()),
+        Err(DbUrlError::Unset) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
@@ -96,19 +125,17 @@ fn model_context_capability_reaches_the_shared_driver() -> Result<()> {
         },
     )?;
     let home = tempfile::tempdir()?;
-    let hub = Uuid::from_u128(7101);
-    let session = Uuid::from_u128(7102);
+    let (hub, session, external) = (HUB, SESSION, EXTERNAL);
     let owner = Uuid::from_u128(7103);
-    let project = Uuid::from_u128(7104);
-    let external = "fixture-model-context-session";
     std::fs::write(home.path().join("machine_id"), hub.to_string())?;
     connect_readwrite_without_grant(db.url())?.batch_execute(&format!(
         "INSERT INTO users (id, email, name, password_hash)
          VALUES ('{owner}', 'fixture@example.test', 'Fixture', 'unused');
          INSERT INTO machines (id, owner_user_id) VALUES ('{hub}', '{owner}');
-         INSERT INTO projects (id, name) VALUES ('{project}', 'fixture');
+         INSERT INTO projects (id, name)
+         VALUES ('{PROJECT}', 'fixture'), ('{OTHER_PROJECT}', 'fixture-other');
          INSERT INTO sessions (id, external_id, machine_id, source, project_id)
-         VALUES ('{session}', '{external}', '{hub}', 'claude', '{project}');"
+         VALUES ('{session}', '{external}', '{hub}', 'claude', '{PROJECT}');"
     ))?;
 
     let pool = Arc::new(Pool::build(
@@ -119,11 +146,11 @@ fn model_context_capability_reaches_the_shared_driver() -> Result<()> {
             acquire_timeout: Duration::from_secs(5),
         },
     )?);
-    let driver = Arc::new(CapabilityRecorder::default());
+    let driver = Arc::new(PassRecorder::default());
     let mut extensions = Extensions::new();
     extensions.insert(RulePass {
         driver: driver.clone(),
-        tool_classes: Default::default(),
+        tools: Arc::new(NativeToolsSlot::default()),
         activation: Arc::new(UnboundActivation),
     });
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
@@ -142,7 +169,7 @@ fn model_context_capability_reaches_the_shared_driver() -> Result<()> {
     }));
     let gateway = GatewayPolicy {
         driver: driver.clone(),
-        tool_classes: Default::default(),
+        tools: Arc::new(NativeToolsSlot::default()),
         pending: Arc::new(NoPending),
         provider_contexts: Arc::default(),
         activation: Arc::new(UnboundActivation),
@@ -152,19 +179,23 @@ fn model_context_capability_reaches_the_shared_driver() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let mut input_data = json!({
+        "session_id": external,
+        "project_id": project.to_string(),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Read",
+        "tool_input": {"file_path": "README.md"},
+        "metadata": {"_native_hook_type": "Stop"},
+    });
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        input_data[key] = value.clone();
+    }
     runtime
         .block_on(door.execute(AdmittedDelivery {
             envelope: Envelope {
                 hook_type: "pre-tool-use".into(),
                 source: "claude".into(),
-                input_data: json!({
-                    "session_id": external,
-                    "project_id": project.to_string(),
-                    "hook_event_name": "PreToolUse",
-                    "tool_name": "Read",
-                    "tool_input": {"file_path": "README.md"},
-                    "metadata": {"_native_hook_type": "Stop"},
-                }),
+                input_data,
                 critical: false,
                 enqueued_at: None,
                 response_capability: json!(1),
@@ -187,15 +218,70 @@ fn model_context_capability_reaches_the_shared_driver() -> Result<()> {
     };
     let result = runtime.block_on(gateway.before(&caller, &call));
     assert!(matches!(result, Ok(PolicyOutcome::Allow)), "{result:?}");
+    let passes = driver.0.lock().unwrap().clone();
+    drop(gateway);
+    drop(door);
+    db.teardown()?;
+    let passes = passes.try_into();
+    Ok(Some(passes.map_err(|seen: Vec<Pass>| {
+        anyhow!(
+            "expected one hook pass and one gateway pass, saw {}",
+            seen.len()
+        )
+    })?))
+}
+
+#[test]
+fn model_context_capability_reaches_the_shared_driver() -> Result<()> {
+    let Some(passes) = recorded_passes(PROJECT, json!({}))? else {
+        return Ok(());
+    };
     assert_eq!(
-        *driver.0.lock().unwrap(),
+        passes.map(|pass| (pass.source, pass.supports_model_context)),
         [
             (SessionSource::Claude, true),
             (SessionSource::Claude, false)
         ]
     );
-    drop(gateway);
-    drop(door);
-    db.teardown()?;
+    Ok(())
+}
+
+// The delivery resolves to another project; the binding keeps the session row's own.
+#[test]
+fn hook_pass_carries_the_verified_session_binding() -> Result<()> {
+    let Some([hook, _]) = recorded_passes(OTHER_PROJECT, json!({}))? else {
+        return Ok(());
+    };
+    assert_eq!(hook.binding, Some(row_binding()));
+    Ok(())
+}
+
+#[test]
+fn gateway_pass_carries_the_callers_session_binding() -> Result<()> {
+    let Some([_, gateway]) = recorded_passes(OTHER_PROJECT, json!({}))? else {
+        return Ok(());
+    };
+    assert_eq!(gateway.binding, Some(row_binding()));
+    Ok(())
+}
+
+#[test]
+fn a_payload_cannot_supply_the_session_binding() -> Result<()> {
+    let forged = json!({
+        "session_id": SESSION,
+        "machine_id": Uuid::from_u128(7199),
+        "project_id": OTHER_PROJECT,
+        "source": "codex",
+        "external_id": "forged-external",
+    });
+    let extra = json!({
+        "external_id": "forged-external",
+        "session_binding": forged,
+        "metadata": {"_native_hook_type": "Stop", "session_binding": forged},
+    });
+    let Some([hook, _]) = recorded_passes(PROJECT, extra)? else {
+        return Ok(());
+    };
+    assert_eq!(hook.binding, Some(row_binding()));
     Ok(())
 }

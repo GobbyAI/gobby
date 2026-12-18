@@ -6,6 +6,8 @@ use crate::import::{
 };
 use crate::model;
 
+const PROJECT_IMPORT_TAG: &str = "project-workflow-import";
+
 use super::mutations::{UpdateOrigin, is_bundled};
 use super::{
     CreateDefinition, DefinitionPatch, DefinitionSource, DomainError, DomainErrorClass,
@@ -128,6 +130,11 @@ pub(crate) async fn upsert(
                 if is_bundled(&row) {
                     tags.push(PipelineStore::OWNERSHIP_TAG.to_owned());
                 }
+                mark_project_import(
+                    &mut tags,
+                    project_id,
+                    row.source == DefinitionSource::Installed,
+                );
                 let patch = DefinitionPatch {
                     description: Some(description),
                     enabled: Some(enabled),
@@ -138,6 +145,8 @@ pub(crate) async fn upsert(
                 };
                 PipelineStore::update_locked(txn, row, patch, UpdateOrigin::Sync).await?;
             } else {
+                let mut tags = tags;
+                mark_project_import(&mut tags, project_id, true);
                 insert_definition(
                     txn,
                     CreateDefinition {
@@ -158,6 +167,22 @@ pub(crate) async fn upsert(
         })
         .await
         .map_err(|error: WriteError| error.0)
+}
+
+/// Python's `_mark_project_import`: a project's installed, unbundled row records that the checkout
+/// owns it, after the YAML tags.
+fn mark_project_import(tags: &mut Vec<String>, project_id: Option<Uuid>, installed: bool) {
+    if project_id.is_some()
+        && installed
+        && !tags.iter().any(|tag| {
+            matches!(
+                tag.as_str(),
+                PipelineStore::OWNERSHIP_TAG | PROJECT_IMPORT_TAG
+            )
+        })
+    {
+        tags.push(PROJECT_IMPORT_TAG.to_owned());
+    }
 }
 
 async fn check_name(

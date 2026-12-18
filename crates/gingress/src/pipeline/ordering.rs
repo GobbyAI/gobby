@@ -8,7 +8,9 @@ use std::{
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::{
     engine::{
-        driver::{AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver},
+        driver::{
+            AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver, SessionBinding,
+        },
         receipt_effects::StagedEffects,
         tool_class::ToolClassPolicy,
     },
@@ -41,22 +43,29 @@ use crate::{
 
 /// The later session-binding pair supplies this ordered preparation port.
 pub trait SessionPreparation: Send + Sync {
+    /// Each admission step sets its own `binding` to the session row it verified, and leaves it
+    /// `None` when it binds none.
     fn prepare<'a>(
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
         cached_session: Option<&'a CachedProjectSession>,
         deadline: Instant,
+        binding: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>>;
     fn post_activation<'a>(
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
+        binding: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>>;
+    /// For a SessionStart, also sets `binding` to the row its handler settled, once verified,
+    /// and leaves it `None` when that row does not verify. Other events never set it.
     fn reconcile<'a>(
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
+        binding: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<(), DispatchError>>;
     fn record_post_compact<'a>(
         &'a self,
@@ -441,7 +450,12 @@ async fn route_unsettled(
         return Ok((HookResponse::default(), None));
     }
     let start = event.event_type == HookEventType::SessionStart;
-    if start && let Some(response) = ports.sessions.prepare(event, scope, None, deadline).await? {
+    if start
+        && let Some(response) = ports
+            .sessions
+            .prepare(event, scope, None, deadline, &mut None)
+            .await?
+    {
         return Ok((response, None));
     }
     let project = match admitted_project {
@@ -456,16 +470,28 @@ async fn route_unsettled(
         return Ok((HookResponse::default(), None));
     }
     if !start {
+        let mut prepared = None;
         if let Some(response) = ports
             .sessions
-            .prepare(event, scope, project.cached_session.as_ref(), deadline)
+            .prepare(
+                event,
+                scope,
+                project.cached_session.as_ref(),
+                deadline,
+                &mut prepared,
+            )
             .await?
         {
             return Ok((response, None));
         }
-        let activated =
-            flush_deferred_session_materialization(ports.deferred, event, deadline, ports.grok)
-                .await;
+        let activated = flush_deferred_session_materialization(
+            ports.deferred,
+            event,
+            prepared.as_ref(),
+            deadline,
+            ports.grok,
+        )
+        .await;
         // Take what the pass staged before any activation failure propagates.
         *startup = startup.merge(&take_startup_staged_effects(event)?);
         if let Some(response) = activated.map_err(DispatchError::Handler)? {
@@ -473,7 +499,12 @@ async fn route_unsettled(
             return Ok((response, None));
         }
     }
-    if let Some(response) = ports.sessions.post_activation(event, scope).await? {
+    let mut admitted = None;
+    if let Some(response) = ports
+        .sessions
+        .post_activation(event, scope, &mut admitted)
+        .await?
+    {
         return Ok((response, None));
     }
     if !ports.handlers.has_handler(event.event_type) {
@@ -484,6 +515,10 @@ async fn route_unsettled(
     }
     let handler_first = start
         || (event.event_type == HookEventType::PostCompact && event.source == SessionSource::Grok);
+    // The provider session the delivery was admitted for, read before the handler can rewrite
+    // the event; an empty id names no session.
+    let admitted_identity =
+        (start && !event.session_id.is_empty()).then(|| (event.source, event.session_id.clone()));
     let handled = if handler_first {
         let response = match invoke_handler(ports.handlers, event).await {
             Ok(response) => response,
@@ -500,20 +535,42 @@ async fn route_unsettled(
     } else {
         None
     };
+    let mut reconciled = None;
     if start
         || matches!(
             event.event_type,
             HookEventType::BeforeAgent | HookEventType::BeforeTool
         )
     {
-        ports.sessions.reconcile(event, scope).await?;
+        ports
+            .sessions
+            .reconcile(event, scope, &mut reconciled)
+            .await?;
     }
+    // A start's row is settled by its handler, after the admission steps, so only the reconcile
+    // after the handler vouches for it, and only for the row the handler's own response settled
+    // for the identity admitted before it ran.
+    let binding = if start {
+        reconciled
+            .filter(|row| settled_by_handler(row, handled.as_ref(), admitted_identity.as_ref()))
+    } else {
+        admitted
+    };
     let RuleEvaluation {
         response: rule,
         session_id,
         mut staged_effects,
         has_eager_changes,
-    } = evaluate_rules(ports, event, project.project, scope, deadline, admission).await?;
+    } = evaluate_rules(
+        ports,
+        event,
+        binding,
+        project.project,
+        scope,
+        deadline,
+        admission,
+    )
+    .await?;
     let receipt = match effect {
         RoutedEffect::Receipt(owner, id) => session_id.map(|session| ((owner, id), session)),
         _ => None,
@@ -672,6 +729,7 @@ struct RuleEvaluation {
 async fn evaluate_rules(
     ports: &DispatchPorts<'_>,
     event: &mut HookEvent,
+    session_binding: Option<SessionBinding>,
     project: PassProject,
     checkout_origin: EpochScope,
     deadline: Instant,
@@ -689,6 +747,7 @@ async fn evaluate_rules(
             event,
             supports_model_context: false,
             session_id,
+            session_binding,
             project,
             checkout_origin,
             tool_classes: &tool_classes,
@@ -714,6 +773,24 @@ async fn evaluate_rules(
         // The bound native driver already persists eager changes.
         has_eager_changes: !outcome.eager_changes.is_empty(),
     })
+}
+
+/// Whether a start's re-read `row` is the one its handler settled: the handler's own response
+/// names the row (`metadata.session_id`, set only on a settled start), and the row belongs to
+/// the provider session admitted before the handler ran.
+fn settled_by_handler(
+    row: &SessionBinding,
+    response: Option<&HookResponse>,
+    admitted: Option<&(SessionSource, String)>,
+) -> bool {
+    let settled = response
+        .and_then(|response| response.metadata.get("session_id"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok());
+    settled == Some(row.session_id)
+        && admitted.is_some_and(|(source, external)| {
+            row.source == source.as_str() && row.external_id == *external
+        })
 }
 
 async fn invoke_handler(

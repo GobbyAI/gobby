@@ -51,9 +51,21 @@ pub fn admit_workspace_binary_release(
     )
 }
 
+/// [`probe_native_version`]'s bound.
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// [`probe_native_version`]'s bound in unit tests. Their fixtures are freshly written scripts, and
+/// macOS can stall a new executable's first exec for minutes while syspolicyd assesses it. The
+/// tests that prove the bound itself call [`probe_native_version_within`] with their own.
+#[cfg(test)]
+const TEST_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// Read the reported numeric version with a bounded native process probe.
 pub fn probe_native_version(binary: &Path) -> Option<String> {
-    probe_native_version_within(binary, Duration::from_secs(5))
+    #[cfg(not(test))]
+    let timeout = VERSION_PROBE_TIMEOUT;
+    #[cfg(test)]
+    let timeout = TEST_VERSION_PROBE_TIMEOUT;
+    probe_native_version_within(binary, timeout)
 }
 
 fn probe_native_version_within(binary: &Path, timeout: Duration) -> Option<String> {

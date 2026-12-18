@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path};
 
 use super::super::sys::{self, DIRECTORY_FLAGS, TEMP_FLAGS};
-use super::super::{FilesHomeError, Hooks};
+use super::super::{FilesHomeError, Hooks, Untrusted};
 use super::{refuse_component, refuse_leaf};
 
 #[derive(Debug)]
@@ -74,6 +74,32 @@ impl Folder {
         }
     }
 
+    /// Makes the folder with mode 0700, then proves on the opened descriptor that it is owned by
+    /// the effective uid with no group or other bits, so a swap after the mkdir is refused. On
+    /// macOS an inherited extended ACL, which could grant others access, is refused too.
+    pub(in crate::files_home) fn create_private_folder(
+        &self,
+        name: &OsStr,
+    ) -> Result<Self, FilesHomeError> {
+        let name = entry_name(name)?;
+        sys::mkdir_at_mode(self.0.as_raw_fd(), &name, 0o700)?;
+        let folder = self.directory(&name)?;
+        let status = sys::fstat(folder.as_fd())?;
+        if status.st_uid != super::effective_uid() {
+            return Err(FilesHomeError::Untrusted(Untrusted::RootOwner));
+        }
+        if status.st_mode & 0o077 != 0 {
+            return Err(FilesHomeError::Untrusted(Untrusted::RootMode));
+        }
+        #[cfg(target_os = "macos")]
+        if sys::has_extended_acl(folder.as_fd())? {
+            // The folder is ours and empty; it goes only through the identity-checked cleanup.
+            let _ = self.remove_if_held(&name, &folder);
+            return Err(FilesHomeError::Untrusted(Untrusted::RootMode));
+        }
+        Ok(Self(folder))
+    }
+
     pub(in crate::files_home) fn create(&self, name: &OsStr) -> Result<File, FilesHomeError> {
         let name = entry_name(name)?;
         let created = sys::open_at(self.0.as_raw_fd(), &name, TEMP_FLAGS, 0o600)?;
@@ -85,13 +111,68 @@ impl Folder {
         from: &OsStr,
         to: &OsStr,
     ) -> Result<(), FilesHomeError> {
+        self.rename_new_into(from, self, to)
+    }
+
+    pub(in crate::files_home) fn rename_new_into(
+        &self,
+        from: &OsStr,
+        folder: &Self,
+        to: &OsStr,
+    ) -> Result<(), FilesHomeError> {
         let (from, to) = (entry_name(from)?, entry_name(to)?);
-        let directory = self.0.as_raw_fd();
-        Ok(sys::rename_no_replace(directory, &from, directory, &to)?)
+        Ok(sys::rename_no_replace(
+            self.0.as_raw_fd(),
+            &from,
+            folder.0.as_raw_fd(),
+            &to,
+        )?)
     }
 
     pub(in crate::files_home) fn remove(&self, name: &OsStr) -> Result<(), FilesHomeError> {
         Ok(sys::unlink_at(self.0.as_raw_fd(), &entry_name(name)?, 0)?)
+    }
+
+    /// Unix has no descriptor-bound rmdir, so `name` is removed only where no other principal
+    /// can rename entries now and the entry at `name` is still `folder` itself; otherwise it
+    /// stays.
+    pub(in crate::files_home) fn remove_private_folder(
+        &self,
+        name: &OsStr,
+        folder: &Self,
+    ) -> Result<bool, FilesHomeError> {
+        self.remove_if_held(&entry_name(name)?, &folder.0)
+    }
+
+    /// Removes the empty folder `name` when this folder is swap-proof and the entry at `name`,
+    /// read without following links, has `held`'s device and inode. A miss leaves it.
+    fn remove_if_held(&self, name: &CStr, held: &OwnedFd) -> Result<bool, FilesHomeError> {
+        if !self.swap_proof()? {
+            return Ok(false);
+        }
+        let held = sys::identity(&sys::fstat(held.as_fd())?);
+        match sys::stat_at(self.0.as_raw_fd(), name) {
+            Ok(entry) if sys::identity(&entry) == held => {}
+            _ => return Ok(false),
+        }
+        sys::unlink_at(self.0.as_raw_fd(), name, libc::AT_REMOVEDIR)?;
+        Ok(true)
+    }
+
+    /// Whether only the effective uid (or root) can rename entries here: the folder is the
+    /// effective uid's with no group or other write, or it is sticky and owned by the effective
+    /// uid or root. On macOS an extended ACL, which can grant renames, rules it out.
+    fn swap_proof(&self) -> Result<bool, FilesHomeError> {
+        let status = sys::fstat(self.0.as_fd())?;
+        let euid = super::effective_uid();
+        let private = status.st_uid == euid && status.st_mode & 0o022 == 0;
+        let sticky =
+            status.st_mode & libc::S_ISVTX != 0 && (status.st_uid == euid || status.st_uid == 0);
+        #[cfg(target_os = "macos")]
+        if sys::has_extended_acl(self.0.as_fd())? {
+            return Ok(false);
+        }
+        Ok(private || sticky)
     }
 
     fn directory(&self, name: &CStr) -> Result<OwnedFd, FilesHomeError> {

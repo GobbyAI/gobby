@@ -11,7 +11,7 @@ use std::time::Duration;
 use reqwest::Method;
 use serde_json::{json, Value};
 
-use super::{missing_value, option_parts, stdout, usage};
+use super::{missing_value, no_value, option_parts, stdout, usage};
 use crate::command::operator::{
     escape_terminal_text, OperatorClient, OperatorOutput, OperatorReply,
 };
@@ -109,9 +109,7 @@ fn parse<'a>(arguments: &'a [String], cwd: &Path) -> Result<Request<'a>, Operato
                 help = true;
                 continue;
             }
-            "--help" => {
-                return Err(invalid(&format!("Option '{flag}' does not take a value.")));
-            }
+            "--help" => return Err(no_value(flag)),
             "--checkout" => (Param::Checkout, &mut checkout),
             "--reason" => (Param::Reason, &mut reason),
             _ => return Err(invalid(&format!("No such option '{flag}'."))),

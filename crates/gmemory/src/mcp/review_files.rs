@@ -119,6 +119,33 @@ pub(crate) async fn recall_for_files(
     })
 }
 
+/// The paths Python's `build_tags` tags a new lesson with: those of the finding and the
+/// evidence, deduplicated, each normalized once more as `path_tag` does. `None` when the
+/// blocking pool could not run the work.
+pub(super) async fn lesson_paths(
+    finding: Map<String, Value>,
+    evidence: Map<String, Value>,
+) -> Option<Result<Vec<String>, String>> {
+    off_executor(move || {
+        let mut resolver = Resolver::new(PROBE_BUDGET);
+        let mut paths = Vec::new();
+        for payload in [&finding, &evidence] {
+            if !payload.is_empty() {
+                paths.extend(mapping_paths(payload, &mut resolver)?);
+            }
+        }
+        let mut tagged = Vec::new();
+        for path in dedupe(paths, &mut resolver)? {
+            let path = normalize(&path, &mut resolver)?;
+            if !path.is_empty() {
+                tagged.push(path);
+            }
+        }
+        Ok(tagged)
+    })
+    .await
+}
+
 /// The first `limit` lessons the candidates yield, in candidate order.
 fn lessons(
     candidates: &[(Value, Option<String>)],

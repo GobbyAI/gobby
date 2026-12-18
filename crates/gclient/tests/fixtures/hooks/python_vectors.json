@@ -1,0 +1,1619 @@
+{
+ "generator": "gen_hooks_vectors.py",
+ "cases": [
+  {
+   "argv": [
+    "--help"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Usage: gobby hooks [OPTIONS] COMMAND [ARGS]...\n\n  Manage hook system configuration and testing.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  disable  Disable hooks for the current project.\n  enable   Re-enable hooks for the current project.\n  list     List supported hook event types.\n  run      Run verification commands for a git hook stage.\n  status   Show current hooks configuration from project.json.\n  test     Test a hook by sending a test event to the daemon.\n",
+   "stderr": "",
+   "sent": []
+  },
+  {
+   "argv": [
+    "list",
+    "--help"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Usage: gobby hooks list [OPTIONS]\n\n  List supported hook event types.\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n",
+   "stderr": "",
+   "sent": []
+  },
+  {
+   "argv": [
+    "test",
+    "--help"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Usage: gobby hooks test [OPTIONS] HOOK_TYPE\n\n  Test a hook by sending a test event to the daemon.\n\n  HOOK_TYPE is the event type to test (e.g., session-start, before-tool).\n\nOptions:\n  -s, --source [claude|grok|agy|codex|droid]\n                                  Source CLI to simulate\n  --json                          Output as JSON\n  --help                          Show this message and exit.\n",
+   "stderr": "",
+   "sent": []
+  },
+  {
+   "argv": [],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 2,
+   "stdout": "",
+   "stderr": "Usage: gobby hooks [OPTIONS] COMMAND [ARGS]...\n\n  Manage hook system configuration and testing.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  disable  Disable hooks for the current project.\n  enable   Re-enable hooks for the current project.\n  list     List supported hook event types.\n  run      Run verification commands for a git hook stage.\n  status   Show current hooks configuration from project.json.\n  test     Test a hook by sending a test event to the daemon.\n",
+   "sent": []
+  },
+  {
+   "argv": [
+    "list"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Supported Hook Event Types:\n\n  session_start\n    Fired when a new session starts\n  session_end\n    Fired when a session ends\n  setup\n  before_agent\n    Fired before agent turn starts\n  after_agent\n    Fired after agent turn completes\n  stop\n    Fired when agent attempts to stop (can block)\n  interrupt\n  user_prompt_expansion\n  before_tool\n    Fired before a tool is executed (can block)\n  after_tool\n    Fired after a tool completes\n  before_tool_selection\n    Fired before tool selection\n  post_tool_batch\n  before_model\n    Fired before model call\n  after_model\n    Fired after model call\n  pre_model_switch\n  post_model_switch\n  pre_compact\n    Fired before session context is compacted\n  post_compact\n  subagent_start\n  subagent_stop\n  permission_request\n  permission_denied\n  notification\n    Notification event from CLI\n  message_display\n  directory_added\n  stop_failure\n  task_created\n  task_completed\n  teammate_idle\n  instructions_loaded\n  config_change\n  cwd_changed\n  file_changed\n  worktree_create\n  worktree_remove\n  elicitation\n  elicitation_result\n",
+   "stderr": "",
+   "sent": []
+  },
+  {
+   "argv": [
+    "list",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "[\n  {\n    \"name\": \"session_start\",\n    \"description\": \"Fired when a new session starts\"\n  },\n  {\n    \"name\": \"session_end\",\n    \"description\": \"Fired when a session ends\"\n  },\n  {\n    \"name\": \"setup\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"before_agent\",\n    \"description\": \"Fired before agent turn starts\"\n  },\n  {\n    \"name\": \"after_agent\",\n    \"description\": \"Fired after agent turn completes\"\n  },\n  {\n    \"name\": \"stop\",\n    \"description\": \"Fired when agent attempts to stop (can block)\"\n  },\n  {\n    \"name\": \"interrupt\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"user_prompt_expansion\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"before_tool\",\n    \"description\": \"Fired before a tool is executed (can block)\"\n  },\n  {\n    \"name\": \"after_tool\",\n    \"description\": \"Fired after a tool completes\"\n  },\n  {\n    \"name\": \"before_tool_selection\",\n    \"description\": \"Fired before tool selection\"\n  },\n  {\n    \"name\": \"post_tool_batch\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"before_model\",\n    \"description\": \"Fired before model call\"\n  },\n  {\n    \"name\": \"after_model\",\n    \"description\": \"Fired after model call\"\n  },\n  {\n    \"name\": \"pre_model_switch\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"post_model_switch\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"pre_compact\",\n    \"description\": \"Fired before session context is compacted\"\n  },\n  {\n    \"name\": \"post_compact\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"subagent_start\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"subagent_stop\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"permission_request\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"permission_denied\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"notification\",\n    \"description\": \"Notification event from CLI\"\n  },\n  {\n    \"name\": \"message_display\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"directory_added\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"stop_failure\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"task_created\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"task_completed\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"teammate_idle\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"instructions_loaded\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"config_change\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"cwd_changed\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"file_changed\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"worktree_create\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"worktree_remove\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"elicitation\",\n    \"description\": \"\"\n  },\n  {\n    \"name\": \"elicitation_result\",\n    \"description\": \"\"\n  }\n]\n",
+   "stderr": "",
+   "sent": []
+  },
+  {
+   "argv": [
+    "list",
+    "--no-such-option"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 2,
+   "stdout": "",
+   "stderr": "Usage: gobby hooks list [OPTIONS]\nTry 'gobby hooks list --help' for help.\n\nError: No such option '--no-such-option'.\n",
+   "sent": []
+  },
+  {
+   "argv": [
+    "list",
+    "extra"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 2,
+   "stdout": "",
+   "stderr": "Usage: gobby hooks list [OPTIONS]\nTry 'gobby hooks list --help' for help.\n\nError: Got unexpected extra argument (extra)\n",
+   "sent": []
+  },
+  {
+   "argv": [
+    "test"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 2,
+   "stdout": "",
+   "stderr": "Usage: gobby hooks test [OPTIONS] HOOK_TYPE\nTry 'gobby hooks test --help' for help.\n\nError: Missing argument 'HOOK_TYPE'.\n",
+   "sent": []
+  },
+  {
+   "argv": [
+    "test",
+    "x",
+    "--source",
+    "bad"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 2,
+   "stdout": "",
+   "stderr": "Usage: gobby hooks test [OPTIONS] HOOK_TYPE\nTry 'gobby hooks test --help' for help.\n\nError: Invalid value for '--source' / '-s': 'bad' is not one of 'claude', 'grok', 'agy', 'codex', 'droid'.\n",
+   "sent": []
+  },
+  {
+   "argv": [
+    "test",
+    "x",
+    "-s"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 2,
+   "stdout": "",
+   "stderr": "Error: Option '-s' requires an argument.\n",
+   "sent": []
+  },
+  {
+   "argv": [
+    "test",
+    "x",
+    "--bogus"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 2,
+   "stdout": "",
+   "stderr": "Usage: gobby hooks test [OPTIONS] HOOK_TYPE\nTry 'gobby hooks test --help' for help.\n\nError: No such option '--bogus'.\n",
+   "sent": []
+  },
+  {
+   "argv": [
+    "bogus"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 2,
+   "stdout": "",
+   "stderr": "Usage: gobby hooks [OPTIONS] COMMAND [ARGS]...\nTry 'gobby hooks --help' for help.\n\nError: No such command 'bogus'.\n",
+   "sent": []
+  },
+  {
+   "argv": [
+    "--bogus"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 2,
+   "stdout": "",
+   "stderr": "Usage: gobby hooks [OPTIONS] COMMAND [ARGS]...\nTry 'gobby hooks --help' for help.\n\nError: No such option '--bogus'.\n",
+   "sent": []
+  },
+  {
+   "argv": [
+    "test",
+    "a",
+    "b"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 2,
+   "stdout": "",
+   "stderr": "Usage: gobby hooks test [OPTIONS] HOOK_TYPE\nTry 'gobby hooks test --help' for help.\n\nError: Got unexpected extra argument (b)\n",
+   "sent": []
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"allow\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: success\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"allow\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"decision\": \"allow\"\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"accept\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: success\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"accept\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"decision\": \"accept\"\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"deny\", \"reason\": \"synthetic reason\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: deny\n  Reason: synthetic reason\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"deny\", \"reason\": \"synthetic reason\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"decision\": \"deny\",\n  \"reason\": \"synthetic reason\"\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"block\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: deny\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"block\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"decision\": \"block\"\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"cancel\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: deny\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"cancel\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"decision\": \"cancel\"\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"ask\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: ask\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"ask\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"decision\": \"ask\"\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": 5, \"continue\": true}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: success\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": 5, \"continue\": true}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"decision\": 5,\n  \"continue\": true\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{\"continue\": true}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: success\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{\"continue\": true}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"continue\": true\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{\"continue\": false, \"reason\": \"\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: deny\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{\"continue\": false, \"reason\": \"\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"continue\": false,\n  \"reason\": \"\"\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{\"continue\": \"maybe\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: maybe\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{\"continue\": \"maybe\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"continue\": \"maybe\"\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{\"continue\": 1}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: 1\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{\"continue\": 1}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"continue\": 1\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{\"continue\": null}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: unknown\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{\"continue\": null}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"continue\": null\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: unknown\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"allow\", \"inject_context\": \"\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: success\n  Context: ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"allow\", \"inject_context\": \"\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"decision\": \"allow\",\n  \"inject_context\": \"\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"allow\", \"inject_context\": \"short\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: success\n  Context: short...\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"allow\", \"inject_context\": \"short\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"decision\": \"allow\",\n  \"inject_context\": \"short\"\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "before-tool"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"allow\", \"inject_context\": \"\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: before-tool\n  Source: claude\n  Decision: success\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "before-tool",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "session-start",
+    "--json"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"allow\", \"inject_context\": \"\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"decision\": \"allow\",\n  \"inject_context\": \"\"\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "session-start",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "PreToolUse",
+    "-s",
+    "codex"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"allow\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: PreToolUse\n  Source: codex\n  Decision: success\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "PreToolUse",
+      "source": "codex",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "notification",
+    "--source=droid"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"allow\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: notification\n  Source: droid\n  Decision: success\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "notification",
+      "source": "droid",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "stop",
+    "-sgrok"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"allow\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: stop\n  Source: grok\n  Decision: success\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "stop",
+      "source": "grok",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "--json",
+    "stop",
+    "--source",
+    "agy"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"allow\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "{\n  \"decision\": \"allow\"\n}\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "stop",
+      "source": "agy",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "Before-TOOL-x"
+   ],
+   "status": 200,
+   "reply": "{\"decision\": \"allow\"}",
+   "healthy": true,
+   "exit": 0,
+   "stdout": "Hook test: Before-TOOL-x\n  Source: claude\n  Decision: success\n",
+   "stderr": "",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "Before-TOOL-x",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": "test_tool"
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "notification"
+   ],
+   "status": 403,
+   "reply": "{\"code\":\"hook_machine_mismatch\"}",
+   "healthy": true,
+   "exit": 1,
+   "stdout": "",
+   "stderr": "Error: {\"code\":\"hook_machine_mismatch\"}\nFailed to execute test hook\n",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "notification",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "notification"
+   ],
+   "status": 500,
+   "reply": "",
+   "healthy": true,
+   "exit": 1,
+   "stdout": "",
+   "stderr": "Error: HTTP 500\nFailed to execute test hook\n",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "notification",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "notification"
+   ],
+   "status": 201,
+   "reply": "{}",
+   "healthy": true,
+   "exit": 1,
+   "stdout": "",
+   "stderr": "Error: {}\nFailed to execute test hook\n",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "notification",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "notification"
+   ],
+   "status": 404,
+   "reply": "not here",
+   "healthy": true,
+   "exit": 1,
+   "stdout": "",
+   "stderr": "Error: not here\nFailed to execute test hook\n",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "notification",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "notification"
+   ],
+   "status": 401,
+   "reply": "{\"detail\":\"unauthorized\"}",
+   "healthy": true,
+   "exit": 1,
+   "stdout": "",
+   "stderr": "Error: {\"detail\":\"unauthorized\"}\nFailed to execute test hook\n",
+   "sent": [
+    {
+     "endpoint": "/api/hooks/execute",
+     "method": "POST",
+     "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "critical": false,
+      "hook_type": "notification",
+      "source": "claude",
+      "input_data": {
+       "session_id": "test-session-cli",
+       "tool_name": null
+      }
+     },
+     "headers": {
+      "X-Gobby-CLI-Internal": "1"
+     },
+     "timeout": 30.0
+    }
+   ]
+  },
+  {
+   "argv": [
+    "test",
+    "notification"
+   ],
+   "status": 200,
+   "reply": "{}",
+   "healthy": false,
+   "exit": 1,
+   "stdout": "",
+   "stderr": "Error: Gobby daemon is not running. Start it with: gobby start\n",
+   "sent": []
+  }
+ ]
+}

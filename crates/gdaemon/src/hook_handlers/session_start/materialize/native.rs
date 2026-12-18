@@ -539,12 +539,16 @@ impl NativeStartRows<'_> {
                 .await
             }
             SessionStartWrite::Resume(row) => {
-                if scope.verified_resume != Some(row.id) || row.source != event.source {
+                let Some(resume) = scope
+                    .verified_resume
+                    .filter(|resume| resume.session_id == row.id && row.source == event.source)
+                else {
                     return Ok(None);
-                }
+                };
                 self.rows
                     .rebind_resumed_terminal(HookResumeRebind {
                         session_id: row.id,
+                        observed_owner: resume.owner,
                         scope: mutation_scope(scope.machine, row.project_id),
                         target_project_id: scope.project,
                         source,

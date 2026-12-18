@@ -45,8 +45,9 @@ const TOKEN: &str = "obs-admin-session-fixture";
 const NOW: f64 = 1_700_000_000.0;
 const PEER: &str = "127.0.0.1:4000";
 
-/// The first four admin reads OBS claims natively.
+/// The admin reads OBS claims natively.
 const CLAIMED_GETS: &[&str] = &[
+    "/api/admin/status",
     "/api/admin/config",
     "/api/admin/stats",
     "/api/admin/tokens/timeseries",
@@ -128,7 +129,7 @@ async fn answer(door: &FrontDoor, uri: &str) -> (StatusCode, HeaderMap, Bytes) {
 }
 
 #[tokio::test]
-async fn obs_claims_only_the_nine_reads_with_their_browser_scope() {
+async fn obs_claims_only_the_ten_reads_with_their_browser_scope() {
     let obs = FAMILIES
         .iter()
         .find(|family| family.name() == "obs")
@@ -153,8 +154,9 @@ async fn obs_claims_only_the_nine_reads_with_their_browser_scope() {
         );
         if claimed {
             // Unmodeled observations carry no project, so a confined browser is refused
-            // there (coordinator ruling 3a6863d1); every other read is project-scoped.
-            let expected = if path == UNMODELED {
+            // there (coordinator ruling 3a6863d1); the status serves the whole daemon,
+            // so it is refused too (ruling 3067013c). Every other read is project-scoped.
+            let expected = if path == UNMODELED || path == "/api/admin/status" {
                 ObjectScope::Refuse
             } else {
                 ObjectScope::ProjectSelector

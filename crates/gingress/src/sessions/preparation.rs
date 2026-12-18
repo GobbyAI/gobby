@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::{
-    engine::tool_class::ToolClassPolicy,
+    engine::{driver::SessionBinding, tool_class::ToolClassPolicy},
     event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource},
 };
 use serde_json::Value;
@@ -438,8 +438,12 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
         scope: EpochScope,
         cached_session: Option<&'a CachedProjectSession>,
         _deadline: Instant,
+        admitted: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async move {
+            // Activation skips its deferred check for a marked delivery, so only the
+            // registration below may mark one; an inbound marker proves nothing.
+            event.metadata.remove("_session_just_materialized");
             let explicit = self
                 .validate_platform_id(event, scope, BindingOrigin::Ordinary)
                 .await?;
@@ -447,6 +451,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                 return Ok(None);
             }
             if let Some((binding, expected_run_id)) = explicit {
+                *admitted = binding.session_binding();
                 return self
                     .prepare_bound(event, scope, &binding, expected_run_id.as_deref())
                     .await;
@@ -478,6 +483,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                     .metadata
                     .insert("_session_just_materialized".into(), Value::Bool(true));
             }
+            *admitted = binding.session_binding();
             self.prepare_bound(event, scope, &binding, expected_run_id.as_deref())
                 .await
         })
@@ -487,6 +493,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
+        admitted: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async move {
             use PreparationEffect::*;
@@ -505,6 +512,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                 .await?
                 .map(|(binding, _)| binding);
             let session = binding.as_ref();
+            *admitted = session.and_then(BoundSession::session_binding);
             if matches!(scope, EpochScope::Local)
                 && event.event_type == HookEventType::SessionEnd
                 && let Some(session) = session
@@ -565,16 +573,31 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
         &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
+        binding: &'a mut Option<SessionBinding>,
     ) -> BoxFut<'a, Result<(), DispatchError>> {
         Box::pin(async move {
-            if matches!(scope, EpochScope::Local)
-                && event.event_type == HookEventType::SessionStart
-                && let Some((session, _)) = self
-                    .validate_platform_id(event, scope, BindingOrigin::Ordinary)
+            if event.event_type == HookEventType::SessionStart {
+                let local = matches!(scope, EpochScope::Local);
+                // Only a local start's event takes the check's metadata, as before; any other
+                // start is checked on a copy, so its event is left as it was.
+                let mut copy;
+                let checked = if local {
+                    &mut *event
+                } else {
+                    copy = event.clone();
+                    &mut copy
+                };
+                if let Some((session, _)) = self
+                    .validate_platform_id(checked, scope, BindingOrigin::Ordinary)
                     .await?
-                && let Ok(id) = Uuid::parse_str(&session.row().id)
-            {
-                self.coordinator.clear_transcript_rechecks(id);
+                {
+                    // The row verified for this scope; the caller checks it against the
+                    // handler's response and the identity admitted before the handler ran.
+                    *binding = session.session_binding();
+                    if local && let Ok(id) = Uuid::parse_str(&session.row().id) {
+                        self.coordinator.clear_transcript_rechecks(id);
+                    }
+                }
             }
             self.owner.reconcile(event).await
         })

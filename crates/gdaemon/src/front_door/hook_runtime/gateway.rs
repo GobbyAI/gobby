@@ -21,14 +21,14 @@ use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver,
 };
 use gobby_workflows::engine::native_driver::{BlockAuditRow, DriverStore, HubDriverStore};
-use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, SessionSource};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::helper_queries::HookRuleHelperQueries;
-use super::policy::{PendingToolContexts, SessionActivation, reconcile_ahead};
+use super::policy::{PendingToolContexts, RegisteredTools, SessionActivation, reconcile_ahead};
+use crate::front_door::hook_execution::row_binding;
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_rule_queries::HookRuleSessionQueries;
 use crate::mcp::authority::AuthorizedScope;
@@ -43,7 +43,7 @@ const TOOL_BLOCKED: &str = "TOOL_BLOCKED";
 /// The gateway's pre-dispatch policy over the shared rule driver.
 pub(super) struct GatewayPolicy {
     pub(super) driver: Arc<dyn RuleDriver>,
-    pub(super) tool_classes: ToolClassPolicy,
+    pub(super) tools: Arc<dyn RegisteredTools>,
     pub(super) pending: Arc<dyn PendingToolContexts>,
     pub(super) provider_contexts: Arc<IngressPendingContexts>,
     pub(super) activation: Arc<dyn SessionActivation>,
@@ -165,9 +165,10 @@ impl GatewayPolicy {
                 event: &mut event,
                 supports_model_context: false,
                 session_id: Some(session_id),
+                session_binding: row.as_ref().map(row_binding),
                 project: pass_project,
                 checkout_origin: EpochScope::Local,
-                tool_classes: &self.tool_classes,
+                tool_classes: &self.tools.tool_classes(),
                 deadline,
                 admission: &mut NoAdmission,
                 ownership: None,

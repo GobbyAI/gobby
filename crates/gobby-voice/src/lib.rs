@@ -25,6 +25,7 @@ pub mod crane;
 pub mod engine;
 mod http;
 pub mod local_engine;
+pub mod reply_speech;
 pub mod stream;
 pub mod stt;
 pub mod text;

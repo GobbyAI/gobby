@@ -31,6 +31,13 @@ from gobby.terminals.host_control import HostControlError
 from gobby.terminals.host_event_reader import InputActivitySink, arm_events
 from gobby.terminals.host_events import HostEventStream
 from gobby.terminals.host_identity import PidIdentity, is_live_gterm, pid_matches_ping
+from gobby.terminals.host_launchd import Runner as LaunchctlRunner
+from gobby.terminals.host_launchd import (
+    bootout_exited_job,
+    host_job_running,
+    job_label,
+    launch_or_none,
+)
 from gobby.terminals.host_protocol import (
     CONTROL_PROTOCOL_VERSION,
     CONTROL_TOKEN_FILE_NAME,
@@ -99,6 +106,7 @@ class TerminalHostManager(HostShutdown):
         spawner: Spawner | None = None,
         pid_identity: PidIdentity | None = None,
         attach_history_lines: int = ATTACH_HISTORY_LINES,
+        launchctl_runner: LaunchctlRunner | None = None,
     ) -> None:
         self.config = config
         self.terminal_config = terminal_config
@@ -109,6 +117,8 @@ class TerminalHostManager(HostShutdown):
         self._connector = connector
         self._event_connector = event_connector
         self._spawner = spawner
+        # None keeps the plain spawn; the daemon passes the launchd runner on macOS.
+        self._launchctl_runner = launchctl_runner
         self._pid_identity = pid_identity or is_live_gterm
         self._client: Any | None = None
         self._frame_client: Any | None = None
@@ -340,6 +350,14 @@ class TerminalHostManager(HostShutdown):
             return
         self.host_drained = True
         await self._drain_host()
+        if self._launchctl_runner is not None:
+            # launchd keeps a finished job's record; a running one is never touched.
+            await asyncio.to_thread(
+                bootout_exited_job,
+                job_label(self.socket_dir),
+                runner=self._launchctl_runner,
+                uid=os.getuid(),
+            )
         await self.close_clients()
         self.running = False
         self.host_pid = None
@@ -709,7 +727,8 @@ class TerminalHostManager(HostShutdown):
         # A host spawned earlier that is still running may be starting. It reads
         # the token file once at startup and binds with that token, so rotating
         # now would lock the daemon out of it: wait on its socket instead.
-        if not (self._process is not None and self._process.poll() is None):
+        spawned_running = self._process is not None and self._process.poll() is None
+        if not spawned_running and not host_job_running(self.socket_dir, self._launchctl_runner):
             # Nothing spawned earlier is running, so a fresh token cannot lock
             # out a live host.
             if control_token_path(self.socket_dir).exists():
@@ -766,21 +785,33 @@ class TerminalHostManager(HostShutdown):
         env["GTERM_LOG_FILE"] = str(log_path)
         total = self.config.max_attachments_total
         total_args = [] if total is None else ["--max-attachments-total", str(total)]
+        argv = [
+            binary,
+            "host",
+            "--socket-dir",
+            str(self.socket_dir),
+            *total_args,
+            "--max-attachments-per-terminal",
+            str(self.config.max_attachments_per_terminal),
+            "--native-scrollback-max-lines",
+            str(self.config.native_scrollback_max_lines),
+            "--native-scrollback-max-bytes",
+            str(self.config.native_scrollback_max_bytes),
+        ]
+        if self._launchctl_runner is not None:
+            job = launch_or_none(
+                socket_dir=self.socket_dir,
+                argv=argv,
+                env=env,
+                log_path=log_path,
+                cwd=Path.cwd(),
+                runner=self._launchctl_runner,
+            )
+            if job is not None:
+                return job
         with log_path.open("a", encoding="utf-8") as log_file:
             return __import__("subprocess").Popen(  # nosec B603
-                [
-                    binary,
-                    "host",
-                    "--socket-dir",
-                    str(self.socket_dir),
-                    *total_args,
-                    "--max-attachments-per-terminal",
-                    str(self.config.max_attachments_per_terminal),
-                    "--native-scrollback-max-lines",
-                    str(self.config.native_scrollback_max_lines),
-                    "--native-scrollback-max-bytes",
-                    str(self.config.native_scrollback_max_bytes),
-                ],
+                argv,
                 stdin=__import__("subprocess").DEVNULL,
                 stdout=log_file,
                 stderr=log_file,

@@ -170,6 +170,25 @@ pub(crate) fn create_private_at(
     )
 }
 
+/// Creates the owner-only folder `name` in `directory`. A taken name is refused. The handle
+/// shares deletion, as every held folder's does.
+pub(crate) fn create_private_folder_at(
+    directory: &impl AsRawHandle,
+    name: &[u16],
+    access: u32,
+) -> io::Result<OwnedHandle> {
+    let security = crate::windows_security::OwnerOnlySecurity::new()?;
+    open_at_with_security(
+        directory,
+        name,
+        access,
+        SHARE_ALL,
+        FILE_CREATE,
+        FILE_DIRECTORY_FILE,
+        Some(&security),
+    )
+}
+
 fn open_at_with_security(
     directory: &impl AsRawHandle,
     name: &[u16],

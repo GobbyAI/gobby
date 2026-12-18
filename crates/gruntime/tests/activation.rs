@@ -898,21 +898,25 @@ async fn path_segments_route_like_python() -> Result<()> {
     }
     let corpus = corpus()?;
     let python = python()?;
-    let delays = Arc::new(Mutex::new(Vec::new()));
-    let home = tempfile::tempdir()?;
-    let family = RuntimeFamily::with_host(
-        super::common::pool(&std::env::var("DATABASE_URL")?)?,
-        home.path().to_owned(),
-        host(Vec::new(), home.path().join("codex-home"), &delays),
-    );
-    assert!(
-        !claims(&family, &parts("a%2Fb")?),
-        "a segment decoding to a/b is Python's 404"
-    );
-    assert!(
-        claims(&family, &parts("%63orpus")?),
-        "a percent-encoded name is the native route's"
-    );
+    database_case(async |db| {
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let home = tempfile::tempdir()?;
+        let family = RuntimeFamily::with_host(
+            super::common::pool(&db.url)?,
+            home.path().to_owned(),
+            host(Vec::new(), home.path().join("codex-home"), &delays),
+        );
+        assert!(
+            !claims(&family, &parts("a%2Fb")?),
+            "a segment decoding to a/b is Python's 404"
+        );
+        assert!(
+            claims(&family, &parts("%63orpus")?),
+            "a percent-encoded name is the native route's"
+        );
+        Ok(())
+    })
+    .await?;
     // `%63orpus` decodes to `corpus`, so Python's answer to it is the corpus row's.
     let case = row(&corpus, "tool_chat_false")?;
     let differences = case_differences(&corpus, case, "%63orpus", &python).await?;

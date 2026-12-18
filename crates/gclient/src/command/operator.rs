@@ -7,7 +7,7 @@ use std::time::Duration;
 use gobby_core::json::{indent::dumps2, Json};
 use gobby_core::project::{find_project_root, read_project_id};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
-use reqwest::{Client, Method, StatusCode, Url};
+use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde_json::Value;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use uuid::Uuid;
@@ -109,6 +109,12 @@ pub struct OperatorReply {
     pub text: String,
 }
 
+/// A fetched response: success stays unread, anything else is read and bounded.
+pub(crate) enum Fetched {
+    Streaming(Response),
+    Refused(OperatorReply),
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct OperatorOutput {
     pub exit: i32,
@@ -176,6 +182,37 @@ impl OperatorClient {
         body: Option<&Value>,
         deadline: Duration,
     ) -> Result<OperatorReply, CommandError> {
+        let response = self
+            .send(method, path, query, project, body, deadline)
+            .await?;
+        Self::read_reply(response).await
+    }
+
+    /// Send one request and hand back a successful response unread, so its body can stream.
+    /// Any other status is read like `request`.
+    pub(crate) async fn fetch(
+        &self,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, &str)],
+        deadline: Duration,
+    ) -> Result<Fetched, CommandError> {
+        let response = self.send(method, path, query, None, None, deadline).await?;
+        if response.status().is_success() {
+            return Ok(Fetched::Streaming(response));
+        }
+        Self::read_reply(response).await.map(Fetched::Refused)
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, &str)],
+        project: Option<&str>,
+        body: Option<&Value>,
+        deadline: Duration,
+    ) -> Result<Response, CommandError> {
         // URL parsing can normalize dot segments and discard tabs and newlines.
         if path
             .iter()
@@ -203,13 +240,16 @@ impl OperatorClient {
         if let Some(body) = body {
             request = request.json(body);
         }
-        let mut response = request.send().await.map_err(|error| {
+        request.send().await.map_err(|error| {
             CommandError::connection(if error.is_timeout() {
                 "daemon request timed out"
             } else {
                 "daemon request failed"
             })
-        })?;
+        })
+    }
+
+    async fn read_reply(mut response: Response) -> Result<OperatorReply, CommandError> {
         let status = response.status();
         let mut bytes = Vec::new();
         if !is_gateway_failure(status) {
