@@ -124,13 +124,17 @@ fn prepare_named_rule(
 }
 
 /// Import a single rule or one grouped file atomically.
+/// Imports a landed rule file. `admit` is the engine's per-rule check: a refused rule is not
+/// written, a grouped file still writes its admitted siblings, and the file then fails as a
+/// validation error, as Python's `sync_rule_file` reports it.
 pub async fn upsert_landed_rule_file(
     pool: &Pool,
     project_id: Option<&str>,
     body: Value,
     extract: RegexExtractor,
+    admit: fn(&Value) -> bool,
 ) -> Result<(), DomainError> {
-    import_rules(pool, project_id, body, extract)
+    import_rules(pool, project_id, body, extract, admit)
         .await
         .map_err(|error| error.0)
 }
@@ -140,6 +144,7 @@ async fn import_rules(
     project_id: Option<&str>,
     body: Value,
     extract: RegexExtractor,
+    admit: fn(&Value) -> bool,
 ) -> Result<(), ImportError> {
     let entry = document(&body)?;
     let grouped = !entry.contains_key("name") && entry.contains_key("rules");
@@ -156,8 +161,14 @@ async fn import_rules(
             false,
         )?]
     };
+    let prepared = rules.len();
+    rules.retain(|rule| admit(&rule.definition.body));
+    let refused = rules.len() != prepared;
+    if refused && !grouped {
+        return Err(ImportError::validation("Invalid rule definition"));
+    }
     rules.sort_unstable_by_key(|rule| rule.name);
-    pool.transaction(None, async |txn| {
+    pool.transaction::<_, ImportError, _>(None, async |txn| {
         lock_landed_definition_names(txn, rules.iter().map(|rule| rule.name)).await?;
         let mut writes = Vec::with_capacity(rules.len());
         for mut rule in rules {
@@ -210,7 +221,11 @@ async fn import_rules(
         }
         Ok(())
     })
-    .await
+    .await?;
+    if refused {
+        return Err(ImportError::validation("Invalid rule definition"));
+    }
+    Ok(())
 }
 
 async fn write_rule(

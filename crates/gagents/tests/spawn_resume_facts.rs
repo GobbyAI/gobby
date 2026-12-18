@@ -174,6 +174,9 @@ fn facts(status: &str, live_pane: bool) -> ResumeTargetFacts {
         live_pane,
         agent_run_id: None,
         linked_run_status: None,
+        workspace_path: None,
+        model: None,
+        reasoning_effort: None,
     }
 }
 
@@ -247,11 +250,37 @@ fn target_reads_the_stored_session_and_its_linked_run() -> Result<()> {
         link_session_run(&pool).await?;
         assert_eq!(
             target(&pool, &SESSION.to_string(), None).await??,
-            ResumeTargetLookup::Found(ResumeTargetFacts {
+            ResumeTargetLookup::Found(Box::new(ResumeTargetFacts {
                 agent_run_id: Some(RUN),
                 linked_run_status: Some("failed".into()),
                 ..facts("paused", false)
-            })
+            }))
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn target_returns_the_stored_workspace_and_launch_settings() -> Result<()> {
+    with_db(async |pool| {
+        stored_session(&pool, "paused").await?;
+        batch(
+            &pool,
+            &format!(
+                "UPDATE sessions SET workspace_path = '/synthetic/seat',
+                    model = 'synthetic-model', reasoning_effort = 'high'
+                 WHERE id = '{SESSION}';"
+            ),
+        )
+        .await?;
+        assert_eq!(
+            target(&pool, &SESSION.to_string(), None).await??,
+            ResumeTargetLookup::Found(Box::new(ResumeTargetFacts {
+                workspace_path: Some("/synthetic/seat".into()),
+                model: Some("synthetic-model".into()),
+                reasoning_effort: Some("high".into()),
+                ..facts("paused", false)
+            }))
         );
         Ok(())
     })
@@ -264,7 +293,7 @@ fn target_with_unknown_epoch_counts_any_pending_or_live_pane() -> Result<()> {
         seed_panes(&pool).await?;
         assert_eq!(
             target(&pool, &SESSION.to_string(), None).await??,
-            ResumeTargetLookup::Found(facts("idle", true))
+            ResumeTargetLookup::Found(Box::new(facts("idle", true)))
         );
         Ok(())
     })
@@ -277,7 +306,7 @@ fn target_with_known_epoch_counts_its_live_pane() -> Result<()> {
         seed_panes(&pool).await?;
         assert_eq!(
             target(&pool, &SESSION.to_string(), Some("activation-1")).await??,
-            ResumeTargetLookup::Found(facts("waiting", true))
+            ResumeTargetLookup::Found(Box::new(facts("waiting", true)))
         );
         Ok(())
     })
@@ -290,7 +319,7 @@ fn target_with_another_epoch_ignores_pending_and_stale_panes() -> Result<()> {
         seed_panes(&pool).await?;
         assert_eq!(
             target(&pool, &SESSION.to_string(), Some("synthetic-stopped-host")).await??,
-            ResumeTargetLookup::Found(facts("paused", false))
+            ResumeTargetLookup::Found(Box::new(facts("paused", false)))
         );
         Ok(())
     })
@@ -303,7 +332,7 @@ fn target_with_a_running_status_does_not_read_panes() -> Result<()> {
         seed_panes(&pool).await?;
         assert_eq!(
             target(&pool, &SESSION.to_string(), None).await??,
-            ResumeTargetLookup::Found(facts("active", false))
+            ResumeTargetLookup::Found(Box::new(facts("active", false)))
         );
         Ok(())
     })
@@ -323,7 +352,7 @@ fn target_in_another_project_is_returned_for_admission_to_refuse() -> Result<()>
         .await?;
         assert_eq!(
             target(&pool, &FOREIGN.to_string(), None).await??,
-            ResumeTargetLookup::Found(ResumeTargetFacts {
+            ResumeTargetLookup::Found(Box::new(ResumeTargetFacts {
                 session_id: FOREIGN,
                 project_id: OTHER_PROJECT,
                 provider: "claude".into(),
@@ -333,7 +362,10 @@ fn target_in_another_project_is_returned_for_admission_to_refuse() -> Result<()>
                 live_pane: false,
                 agent_run_id: None,
                 linked_run_status: None,
-            })
+                workspace_path: None,
+                model: None,
+                reasoning_effort: None,
+            }))
         );
         Ok(())
     })
