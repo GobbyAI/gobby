@@ -404,6 +404,9 @@ mod node_prompt_delivery_failure;
 #[path = "node_remote_reconcile.rs"]
 mod node_remote_reconcile;
 
+#[path = "node_remote_reconcile_effects.rs"]
+mod node_remote_reconcile_effects;
+
 #[path = "node_report_inbox.rs"]
 mod node_report_inbox;
 #[path = "node_reported_panes.rs"]

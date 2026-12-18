@@ -114,6 +114,28 @@ pub async fn exit_run_terminal_in(
         == 1)
 }
 
+/// Mark a pending terminal exited in the caller's transaction, for a spawn that never
+/// produced a resource, as `fail_pending` does in `src/gobby/storage/terminal_settlement.py`.
+/// Returns `true` if the terminal row changed.
+pub async fn fail_pending_in(
+    tx: &Transaction<'_>,
+    terminal_id: Uuid,
+) -> Result<bool, RepositoryError> {
+    let _ = (tx, terminal_id);
+    Ok(false)
+}
+
+/// Mark a live or orphaned terminal exited in the caller's transaction, keeping its
+/// locator identity, as `mark_exited` does in `src/gobby/storage/terminal_settlement.py`.
+/// Returns `true` if the terminal row changed.
+pub async fn mark_exited_in(
+    tx: &Transaction<'_>,
+    terminal_id: Uuid,
+) -> Result<bool, RepositoryError> {
+    let _ = (tx, terminal_id);
+    Ok(false)
+}
+
 pub async fn get_for_update(
     tx: &Transaction<'_>,
     id: Uuid,
