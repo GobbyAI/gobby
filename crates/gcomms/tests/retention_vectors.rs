@@ -346,3 +346,79 @@ fn a_missing_storage_directory_is_not_created() -> Result<()> {
     );
     Ok(())
 }
+
+/// A `..` escape under a storage directory that does not exist resolves through the missing
+/// prefix as Python's non-strict `resolve()` does, lands outside, and is skipped.
+#[test]
+fn a_dotdot_escape_under_a_missing_storage_directory_is_skipped() -> Result<()> {
+    let scratch = Scratch::new("absent-escape")?;
+    std::fs::remove_dir(scratch.storage())?;
+    let outside = scratch.write("outside/secret.txt")?;
+    let removed = retention::delete_paths(
+        &scratch.storage(),
+        &[scratch.arg("storage/../outside/secret.txt")],
+    );
+    assert_eq!(removed, 0);
+    assert!(outside.exists(), "the file outside survives");
+    Ok(())
+}
+
+/// A symlinked directory inside storage that points outside is followed, so a file reached
+/// through it is skipped, including after a missing component and a `..`, where every
+/// later component is still resolved.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_directory_that_leaves_storage_is_skipped() -> Result<()> {
+    let scratch = Scratch::new("dirlink")?;
+    let outside = scratch.write("outside/secret.txt")?;
+    std::os::unix::fs::symlink(scratch.0.join("outside"), scratch.storage().join("dirlink"))?;
+    let removed = retention::delete_paths(
+        &scratch.storage(),
+        &[
+            scratch.arg("storage/dirlink/secret.txt"),
+            scratch.arg("storage/missing/../dirlink/secret.txt"),
+        ],
+    );
+    assert_eq!(removed, 0);
+    assert!(outside.exists(), "the file outside survives");
+    Ok(())
+}
+
+/// A dangling symlink inside storage whose target lies outside resolves to that target, as
+/// Python's does, and is skipped; the link itself stays.
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_that_points_outside_is_skipped() -> Result<()> {
+    let scratch = Scratch::new("dangling")?;
+    let link = scratch.storage().join("dangling.txt");
+    std::os::unix::fs::symlink(scratch.0.join("outside/absent.txt"), &link)?;
+    let removed =
+        retention::delete_paths(&scratch.storage(), &[link.to_string_lossy().into_owned()]);
+    assert_eq!(removed, 0);
+    assert!(link.symlink_metadata().is_ok(), "the link itself survives");
+    Ok(())
+}
+
+/// A sibling whose name extends the storage directory's is outside it: containment is by
+/// path components, never by string prefix.
+#[test]
+fn a_sibling_sharing_the_storage_prefix_is_skipped() -> Result<()> {
+    let scratch = Scratch::new("sibling")?;
+    let sibling = scratch.write("storage-evil/x.txt")?;
+    let removed = retention::delete_paths(&scratch.storage(), &[scratch.arg("storage-evil/x.txt")]);
+    assert_eq!(removed, 0);
+    assert!(sibling.exists(), "the sibling's file survives");
+    Ok(())
+}
+
+/// Only files are unlinked: a directory inside storage fails its unlink, as Python's
+/// `Path.unlink` does, is not counted and stays with its contents.
+#[test]
+fn a_directory_inside_storage_is_not_removed() -> Result<()> {
+    let scratch = Scratch::new("directory")?;
+    let kept = scratch.write("storage/sub/kept.txt")?;
+    let removed = retention::delete_paths(&scratch.storage(), &[scratch.arg("storage/sub")]);
+    assert_eq!(removed, 0);
+    assert!(kept.exists(), "the directory and its file stay");
+    Ok(())
+}

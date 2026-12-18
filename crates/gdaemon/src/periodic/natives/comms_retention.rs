@@ -1,5 +1,170 @@
 //! Lease-owned replacement for the two COMMS-1 steps of the `comms-message-cleanup` worker
 //! row (`src/gobby/worker/periodic/messaging.py`, `_comms_group`).
+//!
+//! The worker hands the deleted messages' attachment paths from `comms-messages` to
+//! `comms-message-attachment-files` through its per-attempt pass, and a native attempt has
+//! no shared slot. So the `comms-messages` step runs both: it deletes the rows, then
+//! unlinks their files. `comms-message-attachment-files` binds in the same cohort as a step
+//! that does nothing, so both bind or the worker keeps both. `delete_paths` cannot fail, so
+//! the row's skip rule reads the same. The row's AG-3 and COMMS-2 steps stay with the
+//! worker.
+//!
+//! Named difference (coordinator ruling on order 4868): Python's `AttachmentManager()`
+//! creates the storage directory; this step never creates it. Python's two info lines and
+//! its path warnings are kept (Josh, 1:51 PM Central Dec 18).
+
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use gobby_comms::retention::{self, BATCH_LIMIT, RETENTION_DAYS};
+use gobby_comms::store::StoreError;
+use gobby_core::machine::read_machine_id_from_home;
+use gobby_core::periodic::{
+    AttemptContext, NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop,
+};
+use gobby_core::postgres_pool::{FenceCapture, Pool};
+use uuid::Uuid;
+
+pub(super) const GROUP: &str = "comms-message-cleanup";
+pub(super) const MESSAGES: &str = "comms-messages";
+pub(super) const ATTACHMENT_FILES: &str = "comms-message-attachment-files";
+/// The gobby-comms route family.
+pub(super) const FAMILY: &str = "communications";
+/// The cut the loop list gives both steps.
+pub(super) const CUT: &str = "CP-WAVE3-CUT";
+/// Both COMMS-1 steps bind together, or the worker keeps both.
+pub(super) const COHORT: &[(&str, &str)] = &[(GROUP, MESSAGES), (GROUP, ATTACHMENT_FILES)];
+
+/// Python's attachment directory under the daemon home (`AttachmentManager.__init__`).
+const STORAGE_DIR: &str = "comms_attachments";
+
+/// Accepts only [`CUT`]; the communications family's Native backend activates it.
+pub(super) fn cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
+    id == CUT
+}
+
+pub(super) fn messages(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    let fence = context
+        .fence
+        .ok_or_else(|| io::Error::other("Comms message retention requires a lease fence"))?;
+    let family = context
+        .family
+        .ok_or_else(|| io::Error::other("Comms message retention requires a family context"))?;
+    let pool = family.serve_pool().ok_or_else(|| {
+        io::Error::other("Comms message retention requires the shared serve pool")
+    })?;
+    let capture = pool.capture_fence_for(fence).ok_or_else(|| {
+        io::Error::other("Comms message retention requires the matching serve pool fence")
+    })?;
+    Ok(Arc::new(Messages {
+        pool,
+        capture,
+        home: context.home.to_owned(),
+        clock: context.clock.unwrap_or(SystemTime::now),
+    }))
+}
+
+pub(super) fn attachment_files(_context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    Ok(Arc::new(AttachmentFiles))
+}
+
+struct Messages {
+    pool: Arc<Pool>,
+    capture: FenceCapture,
+    home: PathBuf,
+    clock: fn() -> SystemTime,
+}
+
+impl NativeStep for Messages {
+    fn run(&self, stop: NativeStop) -> NativeFuture {
+        self.run_attempt(stop, None)
+    }
+
+    fn run_attempt(&self, stop: NativeStop, context: Option<&AttemptContext>) -> NativeFuture {
+        let anchor = context.map_or_else(|| (self.clock)(), |context| context.utc_anchor);
+        let pool = Arc::clone(&self.pool);
+        let capture = self.capture.clone();
+        let home = self.home.clone();
+        Box::pin(async move {
+            if *stop.0.borrow() {
+                return outcome(Ok(None));
+            }
+            // Python's `comms_messages` reports no count.
+            outcome(sweep(&pool, capture, home, anchor).await.map(|()| None))
+        })
+    }
+}
+
+/// The worker's `comms_messages` then `comms_message_attachment_files`, under one cutoff.
+async fn sweep(
+    pool: &Pool,
+    capture: FenceCapture,
+    home: PathBuf,
+    anchor: SystemTime,
+) -> Result<(), String> {
+    let machine_id = read_machine_id_from_home(&home).map_err(|error| error.to_string())?;
+    let machine_id = Uuid::parse_str(&machine_id).map_err(|error| error.to_string())?;
+    let cutoff = DateTime::<Utc>::from(anchor) - TimeDelta::days(RETENTION_DAYS);
+    let (messages, paths) = capture
+        .scope(retention::delete_messages_before(
+            pool,
+            cutoff,
+            BATCH_LIMIT,
+            machine_id,
+        ))
+        .await
+        .map_err(|error| store_error(&error))?;
+    if messages > 0 {
+        tracing::info!(target: "gobby.communications", "Comms message cleanup: removed {messages} old messages");
+    }
+    let storage = home.join(STORAGE_DIR);
+    let files = tokio::task::spawn_blocking(move || retention::delete_paths(&storage, &paths))
+        .await
+        .map_err(|error| error.to_string())?;
+    if files > 0 {
+        tracing::info!(target: "gobby.communications", "Comms attachment cleanup: removed {files} files for retained messages");
+    }
+    Ok(())
+}
+
+/// A store failure as Python's `str(e)` reads the driver error: the server's message.
+fn store_error(error: &StoreError) -> String {
+    match error {
+        StoreError::Read(error) => error
+            .as_db_error()
+            .map_or_else(|| error.to_string(), |db| db.message().to_owned()),
+        other => other.to_string(),
+    }
+}
+
+fn outcome(result: Result<Option<u64>, String>) -> NativeOutcome {
+    match result {
+        Ok(count) => NativeOutcome {
+            ok: true,
+            error: None,
+            next_delay: None,
+            count,
+        },
+        Err(error) => NativeOutcome {
+            ok: false,
+            error: Some(error),
+            next_delay: None,
+            count: None,
+        },
+    }
+}
+
+/// The cohort's second member: `comms-messages` already removed the files.
+struct AttachmentFiles;
+
+impl NativeStep for AttachmentFiles {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        Box::pin(async { outcome(Ok(None)) })
+    }
+}
 
 #[cfg(test)]
 mod tests {

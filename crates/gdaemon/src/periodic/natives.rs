@@ -490,6 +490,24 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cadence(chat_attachment_cadence)
     .cut(CHAT_ATTACHMENT_CUT, chat_attachment_cut_active),
+    NativeEntry::existing(
+        comms_retention::GROUP,
+        comms_retention::MESSAGES,
+        Some(comms_retention::FAMILY),
+        true,
+        comms_retention::messages,
+    )
+    .cohort(comms_retention::COHORT)
+    .cut(comms_retention::CUT, comms_retention::cut_active),
+    NativeEntry::existing(
+        comms_retention::GROUP,
+        comms_retention::ATTACHMENT_FILES,
+        Some(comms_retention::FAMILY),
+        true,
+        comms_retention::attachment_files,
+    )
+    .cohort(comms_retention::COHORT)
+    .cut(comms_retention::CUT, comms_retention::cut_active),
 ];
 
 #[cfg(test)]
