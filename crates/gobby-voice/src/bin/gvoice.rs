@@ -18,7 +18,7 @@ mod trace;
 #[path = "gvoice/wire.rs"]
 mod wire;
 
-use engine::{Engine, Progress, Request};
+use engine::{Engine, LoadStage, Progress, Request};
 use files::{SAMPLE_RATE, private_output, read_reference_text};
 use trace::{Trace, TraceEvent};
 
@@ -73,7 +73,7 @@ impl Arguments {
             Some(device) => device,
             None => std::env::var("GVOICE_DEVICE").unwrap_or_else(|_| "cpu".into()),
         };
-        let device = engine::device(&device_name)?;
+        let device = engine::device(&device_name).context(LoadStage::Device)?;
         if self.wire {
             ensure!(
                 self.say.is_none()
@@ -162,12 +162,13 @@ fn utf8(value: OsString) -> Result<String> {
 }
 
 fn main() -> ExitCode {
-    if Arguments::parse(std::env::args_os().skip(1))
-        .and_then(Arguments::run)
-        .is_err()
-    {
-        eprintln!("local speech engine failed");
-        return ExitCode::FAILURE;
+    let Err(error) = Arguments::parse(std::env::args_os().skip(1)).and_then(Arguments::run) else {
+        return ExitCode::SUCCESS;
+    };
+    // Only the stage reaches stderr; the underlying error can carry paths or input text.
+    match error.downcast_ref::<LoadStage>() {
+        Some(stage) => eprintln!("local speech engine initialization failed: {stage}"),
+        None => eprintln!("local speech engine failed"),
     }
-    ExitCode::SUCCESS
+    ExitCode::FAILURE
 }
