@@ -239,7 +239,8 @@ def test_open_session_from_unreadable_cell_names_why_it_blocks(
     (codex_observations running_session_from_unreadable_cell_names_why_it_blocks_the_proof).
     """
     records = _open_session(_computed_launch("pytest", Path("/repo")), 0, waited=True)
-    _, response = _hook(event_handlers, tmp_path, records, command="printf hello")
+    # Not read-only, so the hook needs a cwd proof before it can run.
+    _, response = _hook(event_handlers, tmp_path, records, command=RUFF)
     assert response.decision == "block"
     assert (
         "unattributed pending call blocks every proof: a pending functions.exec cell's "
