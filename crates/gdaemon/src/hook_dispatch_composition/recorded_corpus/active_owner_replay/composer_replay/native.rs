@@ -63,6 +63,7 @@ pub(in super::super) struct ReplayNative<'a> {
     pub scope: EpochScope,
     pub caller: &'a HookCallerScope,
     pub receipt_id: &'a str,
+    pub fault: Option<&'a ReplayFault>,
 }
 
 impl ReplayNative<'_> {
@@ -133,6 +134,7 @@ impl ReplayNative<'_> {
         let host = ReplayHost {
             checkout: self.checkout,
             project,
+            fault: self.fault,
         };
         let status: StatusSink = Arc::new(|_| {});
         let continuation = CompactContinuation {
@@ -146,7 +148,7 @@ impl ReplayNative<'_> {
         let folders = TranscriptFolders::new(self.checkout, None);
         let marks = HookStartupRegistration::new(pool, rows);
         let workspace = AgentWorkspaceBinding::new(self.checkout.join("agent-workspaces"));
-        let owner_context = Map::new();
+        let owner_context = Map::from_iter([("cwd".into(), json!(self.checkout))]);
         let authority = NativeStartAuthority::project(machine, project, &owner_context);
         let resume = if event.event_type == HookEventType::SessionStart
             && event.data["source"] == "resume"

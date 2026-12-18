@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use gobby_agents::{
     host::{AttentionHost, NodeComposer, WakeEffect, WakeState, WakeTerminal},
     messaging::wake::{LiveWake, WebChatWake},
+    turn::provider_failure::current_provider_failure,
 };
 use gobby_core::{
     domain_error::DomainError,
@@ -414,7 +415,8 @@ async fn seed_terminal_failure(pool: &Pool, generation: i64) -> anyhow::Result<(
     let entry = format!("session:{SESSION}");
     let payload = json!({"turn_lifecycle": {
         "generation": generation, "turn_state": "terminal", "provider_error": {
-            "generation": generation, "attempts": RECOVERY.attempts, "error_type": "server_error"
+            "generation": generation, "attempts": RECOVERY.attempts, "error_type": "server_error",
+            "message": "Synthetic provider failure", "retryable": true
         }
     }});
     pool.get()
@@ -426,6 +428,20 @@ async fn seed_terminal_failure(pool: &Pool, generation: i64) -> anyhow::Result<(
         )
         .await?;
     Ok(())
+}
+
+async fn recovery_generation(pool: &Pool, binding: WakeBinding<'_>) -> anyhow::Result<Option<i64>> {
+    let failure = current_provider_failure(
+        pool,
+        binding.session,
+        binding.scope,
+        binding.source,
+        binding.external_id,
+    )
+    .await?;
+    Ok(failure
+        .filter(|failure| failure.terminal && failure.attempts == RECOVERY.attempts)
+        .map(|failure| failure.generation))
 }
 
 #[test]
@@ -441,6 +457,10 @@ fn delayed_provider_recovery_uses_shared_wake_gate_and_rechecks_binding() -> any
             source: "claude",
             external_id: EXTERNAL,
         };
+        assert_eq!(
+            recovery_generation(&pool, binding()).await?,
+            Some(RECOVERY.generation)
+        );
         let held = gate.lock.lock().await;
         let jobs = RecoveryJobs::new();
         let (send, mut result) = oneshot::channel();
@@ -481,6 +501,15 @@ fn delayed_provider_recovery_uses_shared_wake_gate_and_rechecks_binding() -> any
             external_id: "rebound",
             ..binding()
         };
+        assert!(
+            current_provider_failure(&pool, SESSION, SCOPE, "claude", EXTERNAL)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            recovery_generation(&pool, rebound).await?,
+            Some(RECOVERY.generation)
+        );
         let matched = wake_after_binding_check(
             &pool,
             rebound,
@@ -516,6 +545,10 @@ fn delayed_provider_recovery_refuses_superseded_failure() -> anyhow::Result<()> 
             source: "claude",
             external_id: EXTERNAL,
         };
+        assert_eq!(
+            recovery_generation(&pool, binding).await?,
+            Some(RECOVERY.generation)
+        );
         let wake =
             wake_after_binding_check(&pool, binding, &gate, &host, &host, "Continue.", RECOVERY);
         tokio::pin!(wake);
@@ -524,6 +557,10 @@ fn delayed_provider_recovery_refuses_superseded_failure() -> anyhow::Result<()> 
             _ = &mut wake => anyhow::bail!("recovery completed without taking the shared wake gate"),
         }
         seed_terminal_failure(&pool, RECOVERY.generation + 1).await?;
+        assert_eq!(
+            recovery_generation(&pool, binding).await?,
+            Some(RECOVERY.generation + 1)
+        );
         drop(held);
 
         assert!(

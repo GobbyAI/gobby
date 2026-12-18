@@ -7,6 +7,7 @@ use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_ingress::adapters::codex::CodexAdapter;
 use gobby_ingress::handlers::enrichment::ResponseEnricher;
 use gobby_ingress::pipeline::project::resolve_project;
+use gobby_ingress::pipeline::rules::HookDiscovery;
 use gobby_ingress::sessions::startup_deferral::{
     record_deferred_startup, session_start_should_defer,
 };
@@ -317,6 +318,11 @@ fn replay_inner(
     let target_key = identity(row)?;
     let (_, external) = target_key;
     let setup = row["setup"].as_array().context("recorded setup")?;
+    let fault = if composer.is_some_and(composer_replay::ObservedComposer::replays_faults) {
+        composer_replay::ReplayFault::from_row(row)?
+    } else {
+        None
+    };
     let mut seed_row = row.clone();
     // Reuse the isolated project, machine and rule seed. Startup owns the local session.
     seed_row["source"] = json!("claude");
@@ -354,6 +360,7 @@ fn replay_inner(
                 pulse: ActivityPulse::default(),
                 seed_fixture_startup_mark,
                 composer,
+                fault: fault.as_ref(),
                 pool: Arc::clone(pool),
             };
             let ports = Arc::new(UnboundRulePorts);
@@ -433,6 +440,8 @@ fn replay_inner(
                 handlers: &handlers,
                 rules: &rules,
                 deferred: &deferred,
+                // The Python corpus manager has no tool proxy getter.
+                mcp_registry: composition.mcp_registry.filter(|_| composer.is_none()),
                 observers: if composer.is_some() {
                     &response_enricher
                 } else if capture_trace {
@@ -520,11 +529,20 @@ fn replay_inner(
             } else {
                 fixture
             };
-            let broadcaster = crate::hook_response_observers::NativeResponseObservers::new(
-                enricher,
-                &publisher,
-                Some(&broadcast_settings),
-            );
+            use crate::hook_response_observers::NativeResponseObservers;
+            let broadcaster = match fault
+                .as_ref()
+                .and_then(composer_replay::ReplayFault::publisher)
+            {
+                Some(failing_publisher) => NativeResponseObservers::with_test_publisher(
+                    enricher,
+                    failing_publisher,
+                    &broadcast_settings,
+                ),
+                None => {
+                    NativeResponseObservers::new(enricher, &publisher, Some(&broadcast_settings))
+                }
+            };
             let lifecycle_observers = collaborator_trace::ObservedFixture {
                 inner: fixture,
                 trace: &recorder,
@@ -550,6 +568,9 @@ fn replay_inner(
                 "active-corpus-target",
             )
             .await?;
+            if let Some(fault) = &fault {
+                fault.verify()?;
+            }
             if let Some(composer) = composer {
                 composer.compare_target(row, &observed)?;
             }
@@ -917,6 +938,7 @@ struct ReplayOwners<'a> {
     pulse: ActivityPulse,
     seed_fixture_startup_mark: bool,
     composer: Option<&'a composer_replay::ObservedComposer>,
+    fault: Option<&'a composer_replay::ReplayFault>,
     pool: Arc<Pool>,
 }
 
@@ -1096,6 +1118,9 @@ async fn deliver(
         scope,
         caller: &caller,
         receipt_id,
+        fault: owners
+            .fault
+            .filter(|_| receipt_id == "active-corpus-target"),
     };
     let delivery = owners
         .composer
@@ -1130,6 +1155,9 @@ async fn deliver(
                 activity_pulse: &owners.pulse,
                 native_bindings: owners.bindings.as_ref(),
                 activation: &UnboundActivation,
+                test_discovery: owners
+                    .composer
+                    .map(|_| &composer_replay::NoProxyDiscovery as &dyn HookDiscovery),
             },
         )
         .await;
@@ -1188,7 +1216,7 @@ async fn deliver(
         }
     };
     let projected = project_response(&response);
-    let output = if direct.is_some() {
+    let mut output = if direct.is_some() {
         Value::Null
     } else {
         Value::Object(match source {
@@ -1204,6 +1232,9 @@ async fn deliver(
             other => anyhow::bail!("no native output renderer for {other}"),
         })
     };
+    if owners.composer.is_some() {
+        composer_replay::canonicalize_output(&mut output);
+    }
     Ok(Observation {
         event_type,
         response: projected,
@@ -1228,10 +1259,6 @@ fn project_response(response: &HookResponse) -> Value {
         fields.insert("decision".into(), json!(response.decision.as_str()));
     }
     // The corpus masks UUIDs embedded in text, such as the session banner's `(<uuid>)`.
-    let embedded = regex::Regex::new(
-        "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
-    )
-    .unwrap();
     for (key, value) in [
         ("reason", &response.reason),
         ("system_message", &response.system_message),
@@ -1239,7 +1266,7 @@ fn project_response(response: &HookResponse) -> Value {
     ] {
         if let Some(value) = value {
             let value = if key == "system_message" {
-                embedded.replace_all(value, "<uuid>").into_owned()
+                composer_replay::redact_uuids(value)
             } else {
                 value.clone()
             };

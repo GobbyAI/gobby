@@ -3,11 +3,14 @@ use std::{future::Future, sync::Mutex, time::Duration};
 use gobby_agents::{
     host::AttentionHost,
     messaging::wake::{LiveWake, WakeRequest, WebChatWake, dispatch_live_wake},
+    turn::provider_failure::current_provider_failure,
 };
 use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use gobby_sessions::hook_rows::HookMutationScope;
 use tokio::{sync::OwnedMutexGuard, task::JoinSet};
 use uuid::Uuid;
+
+use crate::hook_handlers::stop::RecoveryAttempt;
 
 /// Shares the live wake admission lock with the other session wake callers.
 pub trait WakeSerializer: Send + Sync {
@@ -29,10 +32,26 @@ pub async fn wake_after_binding_check(
     host: &dyn AttentionHost,
     web_chat: &dyn WebChatWake,
     prompt: &str,
-    _attempt: crate::hook_handlers::stop::RecoveryAttempt,
+    attempt: RecoveryAttempt,
 ) -> anyhow::Result<Option<LiveWake>> {
     let _guard = gate.lock(binding.session).await?;
-    if !still_admitted(pool, binding).await? {
+    if attempt.session != binding.session || !still_admitted(pool, binding).await? {
+        return Ok(None);
+    }
+    // The failure can be superseded while recovery is waiting for the shared wake gate.
+    let failure = current_provider_failure(
+        pool,
+        binding.session,
+        binding.scope,
+        binding.source,
+        binding.external_id,
+    )
+    .await?;
+    if !failure.is_some_and(|failure| {
+        failure.terminal
+            && failure.generation == attempt.generation
+            && failure.attempts == attempt.attempts
+    }) {
         return Ok(None);
     }
     let request = WakeRequest {

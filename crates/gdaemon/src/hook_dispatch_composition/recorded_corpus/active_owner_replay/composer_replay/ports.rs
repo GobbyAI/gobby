@@ -58,6 +58,7 @@ pub(super) fn unavailable() -> HandlerError {
 pub(super) struct ReplayHost<'a> {
     pub checkout: &'a Path,
     pub project: Uuid,
+    pub fault: Option<&'a ReplayFault>,
 }
 
 impl UserProfileReader for ReplayHost<'_> {
@@ -159,7 +160,11 @@ impl CompactTaskContext for ReplayHost<'_> {
 
 impl CompactionAttention for ReplayHost<'_> {
     fn publish<'a>(&'a self, _: CompactionTarget, _: &'a BoundSession) -> CompactionEffect<'a> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.fault
+                .and_then(|fault| fault.handler_error(FaultPort::CompactionAttention))
+                .map_or(Ok(()), Err)
+        })
     }
 }
 
@@ -214,7 +219,11 @@ impl ToolServices for ReplayHost<'_> {
         _: WakeBinding<'a>,
         _: &'a HookEvent,
     ) -> BoxFut<'a, Result<(), HandlerError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.fault
+                .and_then(|fault| fault.handler_error(FaultPort::ScheduleHandoff))
+                .map_or(Ok(()), Err)
+        })
     }
 
     fn normalize<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), HandlerError>> {
@@ -277,7 +286,9 @@ impl EndServices for ReplayHost<'_> {
         Box::pin(async { Ok(0) })
     }
     fn workflow_cleanup_available(&self) -> Result<bool, HandlerError> {
-        Ok(false)
+        self.fault
+            .and_then(|fault| fault.handler_error(FaultPort::Cleanup))
+            .map_or(Ok(false), Err)
     }
     fn live_terminal<'a>(
         &'a self,
