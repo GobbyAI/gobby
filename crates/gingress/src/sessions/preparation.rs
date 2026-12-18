@@ -591,12 +591,10 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                     .validate_platform_id(checked, scope, BindingOrigin::Ordinary)
                     .await?
                 {
-                    // The handler settled this row for the delivery's own provider session.
-                    let row = session.row();
-                    if row.source == event.source.as_str() && row.external_id == event.session_id {
-                        *binding = session.session_binding();
-                    }
-                    if local && let Ok(id) = Uuid::parse_str(&row.id) {
+                    // The row verified for this scope; the caller checks it against the
+                    // handler's response and the identity admitted before the handler ran.
+                    *binding = session.session_binding();
+                    if local && let Ok(id) = Uuid::parse_str(&session.row().id) {
                         self.coordinator.clear_transcript_rechecks(id);
                     }
                 }

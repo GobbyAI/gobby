@@ -780,10 +780,10 @@ fn preparation_hands_back_the_verified_session_binding() {
     assert_eq!((prepared, activated), (verified.clone(), verified));
 }
 
-// A start's reconcile hands back the settled row only when it verifies for the delivery's own
-// machine and provider session. A non-local start's event is left as it was.
+// A start's reconcile hands back the settled row only when it verifies for the delivery's
+// scope; the caller checks its identity. A non-local start's event is left as it was.
 #[test]
-fn start_reconcile_binds_only_the_verified_settled_row() {
+fn start_reconcile_hands_back_the_scope_verified_row() {
     let remote = EpochScope::Remote(OTHER.parse().unwrap());
     let verified = |machine: &str| SessionBinding {
         session_id: SESSION.parse().unwrap(),
@@ -794,10 +794,8 @@ fn start_reconcile_binds_only_the_verified_settled_row() {
     };
     for (scope, machine, external, expected) in [
         (EpochScope::Local, HUB, EXTERNAL, Some(verified(HUB))),
-        (EpochScope::Local, HUB, "another-thread", None),
         (EpochScope::Local, OTHER, EXTERNAL, None),
         (remote, OTHER, EXTERNAL, Some(verified(OTHER))),
-        (remote, OTHER, "another-thread", None),
     ] {
         let script = Script {
             calls: Mutex::default(),

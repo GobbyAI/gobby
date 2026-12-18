@@ -515,6 +515,10 @@ async fn route_unsettled(
     }
     let handler_first = start
         || (event.event_type == HookEventType::PostCompact && event.source == SessionSource::Grok);
+    // The provider session the delivery was admitted for, read before the handler can rewrite
+    // the event; an empty id names no session.
+    let admitted_identity =
+        (start && !event.session_id.is_empty()).then(|| (event.source, event.session_id.clone()));
     let handled = if handler_first {
         let response = match invoke_handler(ports.handlers, event).await {
             Ok(response) => response,
@@ -544,8 +548,14 @@ async fn route_unsettled(
             .await?;
     }
     // A start's row is settled by its handler, after the admission steps, so only the reconcile
-    // after the handler vouches for it.
-    let binding = if start { reconciled } else { admitted };
+    // after the handler vouches for it, and only for the row the handler's own response settled
+    // for the identity admitted before it ran.
+    let binding = if start {
+        reconciled
+            .filter(|row| settled_by_handler(row, handled.as_ref(), admitted_identity.as_ref()))
+    } else {
+        admitted
+    };
     let RuleEvaluation {
         response: rule,
         session_id,
@@ -763,6 +773,24 @@ async fn evaluate_rules(
         // The bound native driver already persists eager changes.
         has_eager_changes: !outcome.eager_changes.is_empty(),
     })
+}
+
+/// Whether a start's re-read `row` is the one its handler settled: the handler's own response
+/// names the row (`metadata.session_id`, set only on a settled start), and the row belongs to
+/// the provider session admitted before the handler ran.
+fn settled_by_handler(
+    row: &SessionBinding,
+    response: Option<&HookResponse>,
+    admitted: Option<&(SessionSource, String)>,
+) -> bool {
+    let settled = response
+        .and_then(|response| response.metadata.get("session_id"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok());
+    settled == Some(row.session_id)
+        && admitted.is_some_and(|(source, external)| {
+            row.source == source.as_str() && row.external_id == *external
+        })
 }
 
 async fn invoke_handler(
