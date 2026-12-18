@@ -19,8 +19,14 @@ pub async fn record_runtime_in(
     pid: i32,
     terminal_id: Uuid,
 ) -> Result<bool, TransactionError> {
-    let _ = (tx, run_id, pid, terminal_id);
-    Ok(false)
+    Ok(tx
+        .execute(
+            "UPDATE agent_runs SET pid = $2, terminal_id = $3, updated_at = now()
+             WHERE id = $1 AND status IN ('queued', 'pending', 'running')",
+            &[&run_id, &pid, &terminal_id],
+        )
+        .await?
+        == 1)
 }
 
 /// Reads run rows through the caller's transaction.

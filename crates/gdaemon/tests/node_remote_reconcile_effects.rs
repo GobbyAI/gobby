@@ -628,6 +628,21 @@ async fn refused_spawn_identities_change_nothing() -> Result<()> {
     Ok(())
 }
 
+/// A finished run whose terminal already exited changes nothing and reports nothing.
+#[tokio::test]
+async fn spawn_identity_for_a_finished_run_and_exited_terminal_changes_nothing() -> Result<()> {
+    for run_status in ["success", "cancelled"] {
+        let Some(fixture) = spawn_fixture(run_status, "{}", "exited").await? else {
+            return Ok(());
+        };
+        let before = fixture.spawn_rows().await?;
+        let applied = apply_spawn_identity(&fixture.pool, NODE, &reported(), HOST_EPOCH).await?;
+        assert_eq!(applied, None, "{run_status}");
+        assert_eq!(fixture.spawn_rows().await?, before, "{run_status}");
+    }
+    Ok(())
+}
+
 /// Ruling ee5b6b34: a pid the run's column cannot hold fails the report, as the runtime write
 /// raises in Python, and nothing is written, so the terminal stays pending.
 #[tokio::test]

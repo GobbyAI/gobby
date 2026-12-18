@@ -158,8 +158,21 @@ pub async fn promote_live_in(
     locator_key: &str,
     host_epoch: &str,
 ) -> Result<bool, RepositoryError> {
-    let _ = (tx, terminal_id, host_terminal_id, locator_key, host_epoch);
-    Ok(false)
+    let locator = serde_json::json!({ "host_terminal_id": host_terminal_id }).to_string();
+    Ok(tx
+        .execute(
+            "UPDATE terminals SET state='live', updated_at=now(), locator=$2::text::jsonb,
+             locator_key=$3, host_epoch=$4
+             WHERE id=$1::text::uuid AND state='pending'",
+            &[
+                &terminal_id.to_string(),
+                &locator,
+                &locator_key,
+                &host_epoch,
+            ],
+        )
+        .await?
+        == 1)
 }
 
 pub async fn get_for_update(
