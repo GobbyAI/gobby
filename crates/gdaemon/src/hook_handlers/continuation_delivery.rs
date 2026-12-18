@@ -12,6 +12,7 @@ use gobby_terminals::write::verified_submit::{
     VerifiedSubmitRequest, VerifiedWrite, VerifiedWriteGuard,
 };
 use gobby_terminals::write::{Coordinator, Delivery as WriteDelivery, Refusal, Stage};
+use gobby_terminals::write_api::ActionHold;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
@@ -117,6 +118,7 @@ pub trait PromptReceipts: Send + Sync {
 pub struct NativeContinuationHost<'a> {
     pub pool: &'a Pool,
     pub writer: &'a Coordinator,
+    pub action_hold: Option<&'a ActionHold>,
     pub ledger: &'a Mutex<ComposerLedger>,
     pub probe: &'a dyn ComposerProbe,
     pub pane: &'a dyn VerifiedLocalPane,
@@ -186,10 +188,19 @@ impl ContinuationHost for NativeContinuationHost<'_> {
         baseline: Option<i64>,
     ) -> BoxFut<'a, Effect<Option<Box<dyn ComposerAttempt + 'a>>>> {
         Box::pin(async move {
-            let lease = self
-                .writer
-                .lock_verified_submit(self.pane.terminal_id())
-                .await;
+            let terminal_id = self.pane.terminal_id();
+            let lease = if let Some(hold) = self.action_hold {
+                let Ok(lease) = self
+                    .writer
+                    .lock_verified_submit_under_hold(terminal_id, hold)
+                    .await
+                else {
+                    return Ok(None);
+                };
+                lease
+            } else {
+                self.writer.lock_verified_submit(terminal_id).await
+            };
             let Some(terminal) = self.terminal().await? else {
                 return Ok(None);
             };
