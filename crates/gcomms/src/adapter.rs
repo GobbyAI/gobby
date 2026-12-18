@@ -70,6 +70,25 @@ pub struct InboundAttachment {
     pub platform_file_id: String,
     pub filename: Option<String>,
     pub content_type: Option<String>,
+    /// What kind of media the platform called it, such as Telegram's `sticker_thumbnail`.
+    pub media_type: Option<String>,
+}
+
+/// What an outbound file is: its name and MIME type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundAttachment {
+    pub filename: String,
+    pub content_type: String,
+}
+
+/// A downloaded inbound file: the name and type it was stored under (Telegram can rename a
+/// sticker thumbnail), its size and the platform's own path for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedAttachment {
+    pub filename: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+    pub platform_path: String,
 }
 
 /// One inbound message as the platform delivered it.
@@ -137,17 +156,24 @@ pub trait ChannelAdapter: Send + Sync {
     /// Sends a message; the platform's message id when it returns one.
     fn outbound<'a>(&'a self, message: &'a OutboundMessage) -> AdapterCall<'a, Option<String>>;
 
-    /// Sends a stored file with a message; the platform's message id when it returns one.
+    /// Sends the stored file at `file`, described by `attachment`, with a message; the
+    /// platform's message id when it returns one.
     fn send_attachment<'a>(
         &'a self,
         message: &'a OutboundMessage,
+        attachment: &'a OutboundAttachment,
         file: &'a Path,
     ) -> AdapterCall<'a, Option<String>>;
 
-    /// Downloads an inbound message's file into `into`.
+    /// Downloads an inbound message's file into `into` and says what it stored.
+    ///
+    /// `max_bytes` is the largest file the caller accepts. The caller supplies it (the
+    /// attachment manager's per-platform limit); no adapter carries a size limit of its own.
+    /// A larger file fails with [`AdapterError::Platform`] and leaves nothing at `into`.
     fn fetch_attachment<'a>(
         &'a self,
         attachment: &'a InboundAttachment,
         into: &'a Path,
-    ) -> AdapterCall<'a, ()>;
+        max_bytes: u64,
+    ) -> AdapterCall<'a, FetchedAttachment>;
 }

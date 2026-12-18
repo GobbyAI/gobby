@@ -15,7 +15,7 @@ use crate::version_pins::MANAGED_BIN_VERSION_PINS;
 use super::{parse_expiry, read_state, section};
 use crate::installed_set::promotion::stage::StagingDirectory;
 
-const STORE: &str = "generations";
+pub(super) const STORE: &str = "generations";
 const STATE: &str = "state.json";
 const MANIFEST: &str = "manifest.json";
 const FORMAT: u64 = 1;
@@ -27,7 +27,7 @@ const ALIAS: &str = "gobby";
 
 /// Exclusive ownership of the generation store across a promotion.
 pub struct GenerationLock {
-    bin_dir: PathBuf,
+    pub(super) bin_dir: PathBuf,
     _lock: FileLock,
 }
 
@@ -212,7 +212,7 @@ fn invalid_sequence() -> io::Error {
     invalid_data("generation state next_seq is invalid")
 }
 
-fn load_state(store: &Path) -> io::Result<Map<String, Value>> {
+pub(super) fn load_state(store: &Path) -> io::Result<Map<String, Value>> {
     if !is_directory(store)? {
         return Ok(Map::new());
     }
@@ -221,7 +221,7 @@ fn load_state(store: &Path) -> io::Result<Map<String, Value>> {
         .unwrap_or_default())
 }
 
-fn write_state(store: &Path, mut state: Map<String, Value>) -> io::Result<()> {
+pub(super) fn write_state(store: &Path, mut state: Map<String, Value>) -> io::Result<()> {
     create_directory(store)?;
     state.insert("format".into(), FORMAT.into());
     durable_replace(&store.join(STATE), &json_bytes(&state)?, 0o600)
@@ -233,7 +233,7 @@ fn managed_members<'a>(names: impl Iterator<Item = &'a str>) -> BTreeSet<&'a str
         .collect()
 }
 
-fn installed_members<'a>(
+pub(super) fn installed_members<'a>(
     bin_dir: &Path,
     names: impl Iterator<Item = &'a str>,
 ) -> BTreeSet<&'a str> {
@@ -243,7 +243,7 @@ fn installed_members<'a>(
         .collect()
 }
 
-fn installed_digest(bin_dir: &Path, name: &str) -> io::Result<Option<String>> {
+pub(super) fn installed_digest(bin_dir: &Path, name: &str) -> io::Result<Option<String>> {
     let path = bin_dir.join(native_bin_name(name));
     path.is_file()
         .then(|| release::file_digest(&path))
@@ -276,19 +276,19 @@ fn member_files(bin_dir: &Path, name: &str) -> Vec<String> {
     files
 }
 
-struct Generation {
-    id: String,
-    seq: u64,
+pub(super) struct Generation {
+    pub(super) id: String,
+    pub(super) seq: u64,
     members: Map<String, Value>,
 }
 
 impl Generation {
-    fn digest(&self, name: &str) -> Option<&str> {
+    pub(super) fn digest(&self, name: &str) -> Option<&str> {
         self.members.get(name)?.get("sha256")?.as_str()
     }
 }
 
-fn list_generations(store: &Path) -> io::Result<Vec<Generation>> {
+pub(super) fn list_generations(store: &Path) -> io::Result<Vec<Generation>> {
     if !is_directory(store)? {
         return Ok(Vec::new());
     }
@@ -336,7 +336,10 @@ fn read_manifest(path: &Path) -> Option<(u64, Map<String, Value>)> {
     Some((seq, members))
 }
 
-fn next_sequence(state: &Map<String, Value>, generations: &[Generation]) -> io::Result<u64> {
+pub(super) fn next_sequence(
+    state: &Map<String, Value>,
+    generations: &[Generation],
+) -> io::Result<u64> {
     let next = match state.get("next_seq") {
         Some(value) => value
             .as_u64()
@@ -488,7 +491,7 @@ fn json_bytes(value: &impl serde::Serialize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn timestamp(now: OffsetDateTime) -> String {
+pub(super) fn timestamp(now: OffsetDateTime) -> String {
     let mut value = format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
         now.year(),
@@ -513,7 +516,7 @@ fn active_hold(state: &Map<String, Value>, now: OffsetDateTime) -> Option<&Map<S
         .filter(|hold| !is_expired(hold.get("expires_at"), now))
 }
 
-fn is_expired(value: Option<&Value>, now: OffsetDateTime) -> bool {
+pub(super) fn is_expired(value: Option<&Value>, now: OffsetDateTime) -> bool {
     value
         .and_then(Value::as_str)
         .and_then(parse_expiry)

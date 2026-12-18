@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_agents::effects::EffectFailure;
 use gobby_terminals::repository::State as TerminalRowState;
+use gobby_workflows::event::TurnDisposition;
 
 use crate::node_commands::{
     CancelPayload, CancelSignal, ReplyResult, ReportAgent, ReportBody, ReportExit, StoppedResult,
@@ -295,4 +296,100 @@ fn settled(terminals: &[TerminalRowState]) -> bool {
                 false
             }
         })
+}
+
+/// The bound child session's turn lifecycle, parsed as Python's
+/// `TurnLifecycleState.from_payload` parses it: an unrecognized `turn_state` is
+/// terminal, an unrecognized disposition is `None`, and no attention row is generation 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildLifecycle {
+    pub generation: u32,
+    pub turn_terminal: bool,
+    pub disposition: Option<TurnDisposition>,
+}
+
+/// A run whose terminal died, as the shared remote idle owner sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeadTerminalRun {
+    pub interactive: bool,
+    /// The provider ends turns through Stop and has no SessionEnd hook.
+    pub exits_without_session_end: bool,
+    /// `None` when the run has no child session, its session row is missing, or
+    /// that row is bound to another run.
+    pub bound_child: Option<ChildLifecycle>,
+    /// An earlier pass completed this run and its completion had not settled.
+    pub completion_unsettled: bool,
+    pub pending_terminal_action: bool,
+    pub on_this_machine: bool,
+}
+
+/// Why a run's terminal died. The caller discards the unsettled-completion mark
+/// on both `CompletionUnsettled` and `AwaitTerminationOwner`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeadTerminalReason {
+    Died,
+    EndedWithoutCompleting(TurnDisposition),
+    CompletionUnsettled,
+    AwaitTerminationOwner,
+    /// Complete the run from its session; a node run attests the turns it began.
+    CompleteRun {
+        attested_turns: Option<u32>,
+    },
+}
+
+impl DeadTerminalReason {
+    /// The dead reason handed to `select_dead_cleanup`; `None` for a clean exit.
+    pub fn dead_reason(&self) -> Option<String> {
+        match self {
+            Self::Died => Some("terminal session died unexpectedly".to_owned()),
+            Self::EndedWithoutCompleting(disposition) => Some(format!(
+                "agent exited after its last turn ended without completing ({})",
+                disposition_token(*disposition)
+            )),
+            Self::CompletionUnsettled => Some(
+                "agent exited after its last turn completed, but its completion did not settle"
+                    .to_owned(),
+            ),
+            Self::AwaitTerminationOwner | Self::CompleteRun { .. } => None,
+        }
+    }
+}
+
+/// Python's `_dead_terminal_reason` (`agent_health.py:250`) as a pure decision.
+pub fn select_dead_terminal_reason(run: &DeadTerminalRun) -> DeadTerminalReason {
+    if run.interactive || !run.exits_without_session_end {
+        return DeadTerminalReason::Died;
+    }
+    let Some(child) = run.bound_child else {
+        return DeadTerminalReason::Died;
+    };
+    let Some(disposition) = child.disposition else {
+        return DeadTerminalReason::Died;
+    };
+    if child.generation == 0 || !child.turn_terminal {
+        return DeadTerminalReason::Died;
+    }
+    if disposition != TurnDisposition::Completed {
+        return DeadTerminalReason::EndedWithoutCompleting(disposition);
+    }
+    if run.completion_unsettled {
+        return if run.pending_terminal_action {
+            DeadTerminalReason::AwaitTerminationOwner
+        } else {
+            DeadTerminalReason::CompletionUnsettled
+        };
+    }
+    DeadTerminalReason::CompleteRun {
+        attested_turns: (!run.on_this_machine).then_some(child.generation),
+    }
+}
+
+/// The wire token Python stores for a disposition.
+fn disposition_token(disposition: TurnDisposition) -> &'static str {
+    match disposition {
+        TurnDisposition::Completed => "completed",
+        TurnDisposition::EndedNonUser => "ended_non_user",
+        TurnDisposition::UserInterrupted => "user_interrupted",
+        TurnDisposition::Unknown => "unknown",
+    }
 }
