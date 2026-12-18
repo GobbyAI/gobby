@@ -1511,3 +1511,108 @@ async fn stored_targets_keep_python_shape() -> anyhow::Result<()> {
     );
     Ok(())
 }
+// Witness tests for the GREEN carry-ins S1 and S2. Appended verbatim to the end of
+// crates/gcomms/tests/attachments.rs only if the coordinator grants it. They reuse that file's
+// fixtures (Harness, Fake via `fail_target_writes`, telegram_channel, session, registry,
+// caller, call, hub::Fixture, CHANNEL, CHANNEL_ID, HOLDER, PROJECT_ID) and its imports
+// (store, StoreError, Value, json). No helper changes are needed; new paths are written in
+// full so no `use` line has to move.
+
+/// S1 witness: on the test hub, setting and clearing a target leaves every other
+/// configuration key byte-equal, a secret-reference key included, and the conversation id
+/// reaches the server as data (a quote and a brace in it are stored as a literal key).
+/// Without a hub it returns early.
+#[tokio::test]
+async fn target_writes_leave_other_config_keys_byte_equal() -> anyhow::Result<()> {
+    let Some(db) = hub::Fixture::open().await? else {
+        return Ok(());
+    };
+    db.client
+        .execute(
+            "INSERT INTO comms_channels (id, channel_type, name, enabled, config_json) \
+             VALUES ($1, 'telegram', 'telegram-witness', true, \
+                     '{\"webhook_secret\": \"$secret:x\", \"allow_from\": [\"42\"]}'::jsonb)",
+            &[&CHANNEL_ID],
+        )
+        .await?;
+    let read = || async {
+        db.client
+            .query_one(
+                "SELECT (config_json - 'telegram_agent_targets')::text AS others, \
+                        config_json->'telegram_agent_targets' AS targets \
+                 FROM comms_channels WHERE id = $1",
+                &[&CHANNEL_ID],
+            )
+            .await
+            .map(|row| {
+                (
+                    row.get::<_, String>("others"),
+                    row.get::<_, Option<Value>>("targets"),
+                )
+            })
+    };
+    let (before, targets) = read().await?;
+    assert_eq!(targets, None);
+
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:42", Some(HOLDER)).await?;
+    let (after_set, targets) = read().await?;
+    assert_eq!(after_set, before, "set leaves the other keys byte-equal");
+    assert_eq!(targets, Some(json!({"dm:42": HOLDER.to_string()})));
+
+    let hostile = "dm:1'}, \"webhook_secret\": \"x";
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, hostile, Some(HOLDER)).await?;
+    let (after_hostile, targets) = read().await?;
+    assert_eq!(after_hostile, before, "a quoted key is data, not SQL");
+    assert_eq!(
+        targets,
+        Some(json!({"dm:42": HOLDER.to_string(), hostile: HOLDER.to_string()}))
+    );
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, hostile, None).await?;
+
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:42", None).await?;
+    let (after_clear, targets) = read().await?;
+    assert_eq!(
+        after_clear, before,
+        "clear leaves the other keys byte-equal"
+    );
+    assert_eq!(
+        targets,
+        Some(json!({})),
+        "the last removal keeps an empty map"
+    );
+    Ok(())
+}
+
+/// S2 witness: a store failure under a tool answers the fixed text, never the store error's
+/// own text, and leaves no holder.
+#[tokio::test]
+async fn tool_store_failure_answers_fixed_text() {
+    let harness = Harness::new(telegram_channel());
+    harness.add_session(session(HOLDER, PROJECT_ID));
+    harness.world().fail_target_writes = true;
+    let registry = registry(&harness);
+    let holder = HOLDER.to_string();
+
+    let answer = call(
+        &registry,
+        "attach_conversation",
+        caller(Some(&holder)),
+        json!({"channel": CHANNEL, "conversation_id": "dm:42"}),
+    )
+    .await;
+
+    assert_eq!(
+        answer,
+        json!({"success": false, "error": "Conversation binding storage is unavailable"})
+    );
+    assert_eq!(
+        answer["error"],
+        json!(gobby_comms::attachments::tools::STORE_UNAVAILABLE)
+    );
+    let store_text = StoreError::Direction.to_string();
+    assert!(
+        !answer.to_string().contains(&store_text),
+        "the store error's text never reaches the caller"
+    );
+    assert_eq!(harness.bindings.raw_holder(CHANNEL_ID, "dm:42"), None);
+}

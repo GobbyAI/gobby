@@ -12,7 +12,9 @@
 //! a UUID is read as a session no row has (a native decision: native session ids are UUIDs,
 //! so no lookup can find one). A success is the
 //! payload without `success`, which the gateway adds, as for the other native tools of the
-//! server; a refusal is `{"success": false, "error": <Python's ValueError text>}`.
+//! server; a refusal is `{"success": false, "error": <Python's ValueError text>}`. A store
+//! failure answers the fixed [`STORE_UNAVAILABLE`] text: no driver or error text reaches the
+//! caller or the log, which names only the tool and the failure's kind.
 
 use std::sync::Arc;
 
@@ -20,9 +22,11 @@ use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolSe
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
-use super::{BindingError, ConversationBindings};
+use super::{BindingError, ConversationBindings, Refusal};
 use crate::mcp::{CommsTools, SERVER_DESCRIPTION};
+use crate::store::StoreError;
 
 /// Python's `list_conversation_attachments` description.
 pub const LIST_DESCRIPTION: &str = "List live attached sessions and their \
@@ -37,6 +41,14 @@ pub const DETACH_DESCRIPTION: &str = "Detach the calling session from a Telegram
 
 /// The refusal of a call with no calling session in its context.
 pub const SESSION_CONTEXT_REQUIRED: &str = "Calling session context is required";
+
+/// The answer to a call whose channel, session or target store request failed. Fixed text:
+/// a store error's own text can carry driver detail, so it is never answered.
+pub const STORE_UNAVAILABLE: &str = "Conversation binding storage is unavailable";
+
+const LIST_TOOL: &str = "list_conversation_attachments";
+const ATTACH_TOOL: &str = "attach_conversation";
+const DETACH_TOOL: &str = "detach_conversation";
 
 /// `list_conversation_attachments` takes no parameters.
 #[derive(Deserialize, JsonSchema)]
@@ -65,7 +77,7 @@ impl ToolFamily for AttachmentTools {
     fn server(&self) -> ToolServer {
         let list_bindings = Arc::clone(&self.bindings);
         let list = ToolDefinition::new(
-            "list_conversation_attachments",
+            LIST_TOOL,
             LIST_DESCRIPTION,
             move |_context: ToolContext, _args: ListArgs| {
                 let bindings = Arc::clone(&list_bindings);
@@ -77,7 +89,7 @@ impl ToolFamily for AttachmentTools {
         .read_only(true);
         let attach_bindings = Arc::clone(&self.bindings);
         let attach = ToolDefinition::new(
-            "attach_conversation",
+            ATTACH_TOOL,
             ATTACH_DESCRIPTION,
             move |context: ToolContext, args: ConversationArgs| {
                 let bindings = Arc::clone(&attach_bindings);
@@ -88,7 +100,7 @@ impl ToolFamily for AttachmentTools {
         );
         let detach_bindings = Arc::clone(&self.bindings);
         let detach = ToolDefinition::new(
-            "detach_conversation",
+            DETACH_TOOL,
             DETACH_DESCRIPTION,
             move |context: ToolContext, args: ConversationArgs| {
                 let bindings = Arc::clone(&detach_bindings);
@@ -107,18 +119,35 @@ impl ToolFamily for AttachmentTools {
 
 /// Python's `list_conversation_attachments`: `{"attachments": [...]}`.
 async fn list_conversation_attachments(bindings: &ConversationBindings) -> Value {
-    let _ = bindings;
-    unavailable()
+    match bindings.list_conversation_attachments().await {
+        Ok(attachments) => json!({"attachments": attachments}),
+        Err(error) => binding_failure(LIST_TOOL, &error),
+    }
 }
 
-/// Python's `attach_conversation`: `{"session_id", "conversation_id"}` on success.
+/// Python's `attach_conversation`: `{"session_id", "conversation_id"}` on success, the
+/// session id as the context gave it.
 async fn attach_conversation(
     bindings: &ConversationBindings,
     context: &ToolContext,
     args: ConversationArgs,
 ) -> Value {
-    let _ = (bindings, context, &args.channel, &args.conversation_id);
-    unavailable()
+    let Some(raw_session_id) = context.session_id.as_deref() else {
+        return failure(SESSION_CONTEXT_REQUIRED.to_owned());
+    };
+    let Ok(session_id) = Uuid::parse_str(raw_session_id) else {
+        return refused(Refusal::LiveSessionRequired);
+    };
+    match bindings
+        .attach_conversation(&args.channel, &args.conversation_id, session_id)
+        .await
+    {
+        Ok(()) => json!({
+            "session_id": raw_session_id,
+            "conversation_id": args.conversation_id,
+        }),
+        Err(error) => binding_failure(ATTACH_TOOL, &error),
+    }
 }
 
 /// Python's `detach_conversation`: `{}` on success.
@@ -127,12 +156,49 @@ async fn detach_conversation(
     context: &ToolContext,
     args: ConversationArgs,
 ) -> Value {
-    let _ = (bindings, context, &args.channel, &args.conversation_id);
-    unavailable()
+    let Some(raw_session_id) = context.session_id.as_deref() else {
+        return failure(SESSION_CONTEXT_REQUIRED.to_owned());
+    };
+    let Ok(session_id) = Uuid::parse_str(raw_session_id) else {
+        return refused(Refusal::NotAttachedToSession);
+    };
+    match bindings
+        .detach_conversation(&args.channel, &args.conversation_id, session_id)
+        .await
+    {
+        Ok(()) => json!({}),
+        Err(error) => binding_failure(DETACH_TOOL, &error),
+    }
 }
 
-fn unavailable() -> Value {
-    failure(BindingError::Unsupported.to_string())
+/// A refusal answers Python's text; a store failure answers [`STORE_UNAVAILABLE`] and logs
+/// only the tool and the failure's kind.
+fn binding_failure(tool: &'static str, error: &BindingError) -> Value {
+    match error {
+        BindingError::Refused(refusal) => refused(*refusal),
+        BindingError::Store(store) => {
+            tracing::warn!(
+                tool,
+                kind = store_failure_kind(store),
+                "conversation binding store request failed"
+            );
+            failure(STORE_UNAVAILABLE.to_owned())
+        }
+        BindingError::Unsupported => failure(BindingError::Unsupported.to_string()),
+    }
+}
+
+/// A fixed name for the store failure, never its text.
+fn store_failure_kind(error: &StoreError) -> &'static str {
+    match error {
+        StoreError::Pool(_) => "pool",
+        StoreError::Read(_) => "query",
+        StoreError::Direction => "row",
+    }
+}
+
+fn refused(refusal: Refusal) -> Value {
+    failure(refusal.to_string())
 }
 
 fn failure(error: String) -> Value {
