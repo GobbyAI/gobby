@@ -150,10 +150,17 @@ pub(crate) struct Changed {
 impl MemoryStore {
     /// Port of `create_memory_with_outcome` without restore metadata.
     pub(crate) async fn create(&self, new: &NewMemory) -> Result<Created> {
+        self.create_reaching(new, MergeReach::Visible).await
+    }
+
+    /// [`create`](Self::create), merging only into the rows `reach` allows.
+    pub(crate) async fn create_reaching(
+        &self,
+        new: &NewMemory,
+        reach: MergeReach,
+    ) -> Result<Created> {
         match self
-            .create_guarded(new, MergeReach::Visible, None, async |_| {
-                Ok(None::<Infallible>)
-            })
+            .create_guarded(new, reach, None, async |_| Ok(None::<Infallible>))
             .await?
         {
             Ok(created) => Ok(created),

@@ -51,20 +51,20 @@ fn local_cases() -> Vec<Value> {
 
 /// What the one-shot responder saw.
 #[derive(Debug, Default)]
-struct Seen {
-    request_line: String,
+pub(super) struct Seen {
+    pub(super) request_line: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
 /// A daemon that answers one request with `status` and the raw `body`, recording the request.
-struct OneShot {
-    url: String,
+pub(super) struct OneShot {
+    pub(super) url: String,
     seen: Arc<Mutex<Option<Seen>>>,
 }
 
 impl OneShot {
-    async fn start(status: u16, body: String) -> Self {
+    pub(super) async fn start(status: u16, body: String) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         let seen = Arc::new(Mutex::new(None));
@@ -121,7 +121,7 @@ impl OneShot {
         Self { url, seen }
     }
 
-    fn take(&self) -> Option<Seen> {
+    pub(super) fn take(&self) -> Option<Seen> {
         self.seen.lock().expect("seen").take()
     }
 }
@@ -133,34 +133,47 @@ async fn run_against(url: &str, arguments: &[String]) -> OperatorOutput {
 }
 
 /// A loopback address with nothing listening.
-async fn closed_url() -> String {
+pub(super) async fn closed_url() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("address"));
     drop(listener);
     url
 }
 
+/// Exit, stdout and stderr, in the order a recorded golden lists them.
+pub(super) fn outcome(output: &OperatorOutput) -> (i32, &str, &str) {
+    (output.exit, &output.stdout, &output.stderr)
+}
+
+pub(super) fn recorded(golden: &CliGolden) -> (i32, &str, &str) {
+    (
+        golden.response.exit,
+        &golden.response.stdout,
+        &golden.response.stderr,
+    )
+}
+
+fn expected(case: &Value) -> (i32, &str, &str) {
+    let exit = i32::try_from(case["exit"].as_i64().expect("exit")).expect("exit fits i32");
+    (
+        exit,
+        case["stdout"].as_str().expect("stdout"),
+        case["stderr"].as_str().expect("stderr"),
+    )
+}
+
 #[track_caller]
 fn assert_matches(case: &Value, output: &OperatorOutput) {
-    let label = format!("argv {:?} reply {}", case["argv"], case["reply"]);
     assert_eq!(
-        output.stdout,
-        case["stdout"].as_str().expect("stdout"),
-        "stdout: {label}"
-    );
-    assert_eq!(
-        output.stderr,
-        case["stderr"].as_str().expect("stderr"),
-        "stderr: {label}"
-    );
-    assert_eq!(
-        i64::from(output.exit),
-        case["exit"].as_i64().expect("exit"),
-        "exit: {label}"
+        outcome(output),
+        expected(case),
+        "argv {:?} reply {}",
+        case["argv"],
+        case["reply"]
     );
 }
 
-async fn replay_golden(name: &str, reply: Option<(u16, &str)>) {
+async fn replay_golden(name: &str, reply: Option<(u16, &str)>) -> (CliGolden, OperatorOutput) {
     let golden = CliGolden::load(name).expect("recorded hooks case");
     let arguments = golden.invocation.argv[1..].to_vec();
     let url = match reply {
@@ -168,12 +181,13 @@ async fn replay_golden(name: &str, reply: Option<(u16, &str)>) {
         None => closed_url().await,
     };
     let output = run_against(&url, &arguments).await;
-    golden.assert_output(output.exit, &output.stdout, &output.stderr);
+    (golden, output)
 }
 
 #[tokio::test]
 async fn list_text_matches_the_golden() {
-    replay_golden("cli_v5a_hooks_list", None).await;
+    let (golden, output) = replay_golden("cli_v5a_hooks_list", None).await;
+    assert_eq!(outcome(&output), recorded(&golden));
 }
 
 #[tokio::test]
@@ -183,12 +197,13 @@ async fn list_json_matches_python() {
         .find(|case| argv(case) == ["list", "--json"])
         .expect("list --json vector");
     let output = run_against(&closed_url().await, &argv(&case)).await;
-    assert_matches(&case, &output);
+    assert_eq!(outcome(&output), expected(&case));
 }
 
 #[tokio::test]
 async fn usage_errors_match_python() {
-    replay_golden("cli_v5a_hooks_list_unknown_option", None).await;
+    let (golden, output) = replay_golden("cli_v5a_hooks_list_unknown_option", None).await;
+    assert_eq!(outcome(&output), recorded(&golden));
     let url = closed_url().await;
     let failures: Vec<Value> = local_cases()
         .into_iter()
@@ -270,16 +285,11 @@ async fn test_renders_replies_like_python() {
 
 #[tokio::test]
 async fn test_refusals_match_python() {
-    replay_golden(
-        "cli_v5a_hooks_test",
-        Some((403, r#"{"code":"hook_machine_mismatch"}"#)),
-    )
-    .await;
-    replay_golden(
-        "cli_v5a_hooks_test_unknown_event",
-        Some((403, r#"{"code":"hook_machine_mismatch"}"#)),
-    )
-    .await;
+    for name in ["cli_v5a_hooks_test", "cli_v5a_hooks_test_unknown_event"] {
+        let (golden, output) =
+            replay_golden(name, Some((403, r#"{"code":"hook_machine_mismatch"}"#))).await;
+        assert_eq!(outcome(&output), recorded(&golden), "{name}");
+    }
     let refusals: Vec<Value> = sent_cases()
         .into_iter()
         .filter(|case| case["status"] != 200)
@@ -312,5 +322,36 @@ async fn daemon_down_prints_pythons_not_running_text() {
         .find(|case| case["healthy"] == false)
         .expect("daemon-down vector");
     let output = run_against(&closed_url().await, &argv(&case)).await;
-    assert_matches(&case, &output);
+    assert_eq!(outcome(&output), expected(&case));
+}
+
+/// Every 5xx shows its status alone, even with a body. Python prints the body; this is a
+/// deliberate difference. A 4xx body still prints as Python prints it.
+#[tokio::test]
+async fn test_5xx_with_body_shows_status_only() {
+    const DETAIL: &str = "synthetic-5xx-detail-must-not-appear";
+    let arguments: Vec<String> = vec!["test".into(), "notification".into()];
+    for status in [500_u16, 503] {
+        let daemon = OneShot::start(status, DETAIL.into()).await;
+        let output = run_against(&daemon.url, &arguments).await;
+        assert_eq!(
+            output,
+            OperatorOutput {
+                exit: 1,
+                stdout: String::new(),
+                stderr: format!("Error: HTTP {status}\nFailed to execute test hook\n"),
+            },
+            "status {status}"
+        );
+        assert!(
+            !output.stderr.contains(DETAIL),
+            "status {status} leaks its body"
+        );
+    }
+    let daemon = OneShot::start(404, "synthetic-4xx-detail".into()).await;
+    let output = run_against(&daemon.url, &arguments).await;
+    assert_eq!(
+        output.stderr,
+        "Error: synthetic-4xx-detail\nFailed to execute test hook\n"
+    );
 }

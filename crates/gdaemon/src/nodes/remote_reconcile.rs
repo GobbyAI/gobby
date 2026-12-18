@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_agents::effects::EffectFailure;
+use gobby_ingress::adapters::capabilities::provider_capabilities;
 use gobby_terminals::repository::State as TerminalRowState;
 use gobby_workflows::event::TurnDisposition;
 
@@ -321,6 +322,25 @@ pub struct DeadTerminalRun {
     pub completion_unsettled: bool,
     pub pending_terminal_action: bool,
     pub on_this_machine: bool,
+}
+
+/// Python's `_exits_without_session_end` (`agent_health.py:45`) over a provider's hook
+/// event types: it ends turns through Stop and has no SessionEnd hook.
+pub fn exits_without_session_end<'a>(event_types: impl IntoIterator<Item = &'a str>) -> bool {
+    let (mut stop, mut session_end) = (false, false);
+    for event_type in event_types {
+        stop |= event_type == "stop";
+        session_end |= event_type == "session_end";
+    }
+    stop && !session_end
+}
+
+/// `exits_without_session_end` for a stored provider source. An unknown source is false,
+/// as Python's capability lookup raising `ValueError` is.
+pub fn provider_exits_without_session_end(source: &str) -> bool {
+    provider_capabilities(source).is_some_and(|capabilities| {
+        exits_without_session_end(capabilities.hook_events.iter().map(|hook| hook.event_type))
+    })
 }
 
 /// Why a run's terminal died. The caller discards the unsettled-completion mark
