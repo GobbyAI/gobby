@@ -12,8 +12,13 @@ use gobby_sessions::refs::SessionReference;
 
 use crate::spawn_resume_admission::{ResumeLaunchDefaults, ResumeRefusal, resume_launch_defaults};
 use crate::spawn_resume_context::ResumeRequest;
-use crate::spawn_resume_facts::{ResumeFactReadError, ResumeSeatFacts, ResumeTargetFacts};
-use crate::spawn_resume_plan::{ResumeAdmissionRequest, ResumeSeatContext, resume_seat_context};
+use crate::spawn_resume_facts::{
+    ResumeFactReadError, ResumeSeatFacts, ResumeTargetFacts, ResumeTargetLookup, read_resume_seat,
+    read_resume_target,
+};
+use crate::spawn_resume_plan::{
+    ResumeAdmissionRequest, ResumeSeatContext, admit_resume, resume_seat_context,
+};
 
 /// An admitted resume's stored facts.
 #[derive(Debug, PartialEq, Eq)]
@@ -74,12 +79,44 @@ impl Error for ResumeResolveError {
 /// Resolve `reference` in the request's project, admit it, then read its seat.
 /// `host_epoch` is the running host's epoch, when known.
 pub async fn resolve_resume(
-    _tx: &Transaction<'_>,
-    _reference: &str,
-    _host_epoch: Option<&str>,
-    _request: &ResumeAdmissionRequest<'_>,
+    tx: &Transaction<'_>,
+    reference: &str,
+    host_epoch: Option<&str>,
+    request: &ResumeAdmissionRequest<'_>,
 ) -> Result<ResolvedResume, ResumeResolveError> {
-    Err(ResumeResolveError::Read(ResumeFactReadError::MalformedId(
-        "resolve_resume",
-    )))
+    // Python refuses a missing project before it resolves the reference.
+    let Some(project_id) = request.project_id else {
+        return Err(no_target(request, None));
+    };
+    let target = match read_resume_target(tx, reference, project_id, host_epoch)
+        .await
+        .map_err(ResumeResolveError::Read)?
+    {
+        ResumeTargetLookup::Found(target) => target,
+        ResumeTargetLookup::Unresolved(reference) => {
+            return Err(no_target(request, Some(reference)));
+        }
+        ResumeTargetLookup::Missing => return Err(no_target(request, None)),
+    };
+    admit_resume(Some(&target), request).map_err(|refusal| ResumeResolveError::Refused {
+        refusal,
+        reference: None,
+    })?;
+    let seat = read_resume_seat(tx, target.agent_run_id)
+        .await
+        .map_err(ResumeResolveError::Read)?;
+    Ok(ResolvedResume { target, seat })
+}
+
+/// Admission's refusal for a request with no stored target.
+fn no_target(
+    request: &ResumeAdmissionRequest<'_>,
+    reference: Option<SessionReference>,
+) -> ResumeResolveError {
+    ResumeResolveError::Refused {
+        refusal: admit_resume(None, request)
+            .err()
+            .unwrap_or(ResumeRefusal::MissingTarget),
+        reference,
+    }
 }
