@@ -105,8 +105,33 @@ impl Fixture {
         pool: Option<Arc<Pool>>,
         publisher: Arc<dyn FramePublisher>,
     ) -> ProjectsFamily {
-        self.start_family(ProjectsFamily::new(), owner, epoch, pool, publisher)
-            .await
+        self.start_family(
+            ProjectsFamily::new(),
+            owner,
+            epoch,
+            pool,
+            publisher,
+            Extensions::new(),
+        )
+        .await
+    }
+
+    /// Starts a local family whose context carries `extensions`, such as a shared service.
+    pub(super) async fn start_with_extensions(
+        &self,
+        epoch: ConfigEpoch,
+        pool: Arc<Pool>,
+        extensions: Extensions,
+    ) -> ProjectsFamily {
+        self.start_family(
+            ProjectsFamily::new(),
+            None,
+            epoch,
+            Some(pool),
+            Arc::new(NoFrames),
+            extensions,
+        )
+        .await
     }
 
     pub(super) async fn start_in_namespace(
@@ -121,6 +146,7 @@ impl Fixture {
             epoch,
             Some(pool),
             Arc::new(NoFrames),
+            Extensions::new(),
         )
         .await
     }
@@ -132,6 +158,7 @@ impl Fixture {
         epoch: ConfigEpoch,
         pool: Option<Arc<Pool>>,
         publisher: Arc<dyn FramePublisher>,
+        mut extensions: Extensions,
     ) -> ProjectsFamily {
         let path = serde_json::to_string(self.files.to_str().unwrap()).unwrap();
         // A remote bootstrap with a files_home is refused.
@@ -140,7 +167,6 @@ impl Fixture {
             None => format!("datastore_mode: local\nfiles_home: {path}\n"),
         };
         fs::write(self.home.join("bootstrap.yaml"), bootstrap).unwrap();
-        let mut extensions = Extensions::new();
         if let Some(address) = owner {
             let client = Client::builder(TokioExecutor::new()).build_http();
             let owner: Arc<dyn FilesOwner> = Arc::new(SocketOwner { address, client });

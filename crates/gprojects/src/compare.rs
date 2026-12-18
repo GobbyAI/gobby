@@ -42,6 +42,13 @@ pub(crate) async fn check_proxied(
             )
             .await;
         }
+        #[cfg(unix)]
+        if let Some(project) = projects::verification_route::project_in_path(path) {
+            return projects::verification_route::check_proxied(
+                services, parts, project, status, response,
+            )
+            .await;
+        }
         if let Some(project) = projects::purge::project_in_path(path) {
             return projects::purge::check_proxied(services, parts, project, status, response)
                 .await;

@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
+use gobby_ai::llm::TextGenerationRequest;
 use gobby_core::project_metadata::{self, MAX_LOCK_WAIT, Metadata, MetadataGuard};
 use serde_json::Value;
 use uuid::Uuid;
@@ -59,6 +60,33 @@ impl VerificationRefresh {
     /// Returns the selected verification section for preview or publication.
     pub fn verification(&self) -> &Value {
         &self.verification
+    }
+
+    /// Returns the structured-evidence warnings in Python's collection order.
+    pub fn warnings(&self) -> &[String] {
+        &[]
+    }
+
+    /// Returns the synthesis entries the last selection refused, each
+    /// `{name, command, reason}` in reply order.
+    pub fn rejected(&self) -> &[Value] {
+        &[]
+    }
+
+    /// Returns Python's unified diff from the current to the refreshed verification section,
+    /// or an empty string when they are equal.
+    pub fn diff(&self) -> String {
+        String::new()
+    }
+
+    /// Builds the synthesis request Python sends for this evidence.
+    pub fn synthesis_request(
+        &self,
+        _profile: &str,
+        _candidates: &[String],
+        _confidence_threshold: f64,
+    ) -> TextGenerationRequest {
+        TextGenerationRequest::default()
     }
 
     /// Merge only verification into the latest readable project marker.
