@@ -6,7 +6,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use gobby_agents::{
     host::AttentionHost,
-    messaging::wake::{LiveWake, WebChatWake},
+    messaging::wake::{LiveWake, LiveWakeDispatcher, WebChatWake},
     turn::{
         QueuedPromptObservation, TurnEvidence,
         end_turn::end_turn,
@@ -22,7 +22,7 @@ use gobby_workflows::event::{
 use uuid::Uuid;
 
 use super::provider_recovery::{
-    RecoveryJobs, WakeBinding, WakeSerializer, still_admitted, wake_after_binding_check,
+    RecoveryJobs, WakeBinding, still_admitted, wake_after_binding_check,
 };
 use crate::hook_handlers::stop::{
     EndTurn, FailureState, FailureTransition, MirrorTargets, RecoveryAttempt, StopPorts,
@@ -57,7 +57,7 @@ pub struct StopRuntime {
     pub status: StatusSink,
     pub processor: Arc<Processor>,
     pub terminal: Arc<dyn StopTerminal>,
-    pub wake_gate: Arc<dyn WakeSerializer>,
+    pub wake_dispatcher: Arc<LiveWakeDispatcher>,
     pub attention: Arc<dyn AttentionHost>,
     pub web_chat: Arc<dyn WebChatWake>,
 }
@@ -355,7 +355,7 @@ impl StopPorts for NativeStop {
             let wake = wake_after_binding_check(
                 &self.runtime.pool,
                 binding,
-                self.runtime.wake_gate.as_ref(),
+                self.runtime.wake_dispatcher.as_ref(),
                 self.runtime.attention.as_ref(),
                 self.runtime.web_chat.as_ref(),
                 prompt,

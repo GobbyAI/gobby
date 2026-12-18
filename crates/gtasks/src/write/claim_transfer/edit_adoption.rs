@@ -153,6 +153,15 @@ fn confined(path: &str) -> bool {
             .all(|segment| !matches!(segment, "" | "." | ".."))
 }
 
+/// Under the transfer lock, writing nothing: whether the rows binding the recipient to the
+/// checkout the probe read still say what [`observe`] read. True when the probe read none.
+pub(crate) async fn bound(tx: &Transaction<'_>, observed: &Observed) -> Result<bool, WriteError> {
+    match &observed.binding {
+        Some(binding) => binding.holds(tx).await,
+        None => Ok(true),
+    }
+}
+
 /// Under the transfer lock: keep everything when a candidate went unobserved, else adopt the
 /// unchanged candidates and settle the pending ledger. False, with nothing written, when the
 /// ledger or the observed checkout's binding has changed since [`observe`], or the binding
@@ -163,9 +172,7 @@ pub(crate) async fn adopt(
     task_id: &str,
     observed: &Observed,
 ) -> Result<bool, WriteError> {
-    if let Some(binding) = &observed.binding
-        && !binding.holds(tx).await?
-    {
+    if !bound(tx, observed).await? {
         return Ok(false);
     }
     let now = SystemTime::now()

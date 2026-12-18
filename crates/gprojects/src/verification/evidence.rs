@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::candidates;
 
 // Python's existing evidence byte and command budgets.
-pub(super) const MAX_FILE_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_CI_COMMANDS: usize = 120;
 const MAX_DOC_COMMANDS: usize = 80;
 const MAX_DOC_FILES: usize = 40;

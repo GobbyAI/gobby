@@ -662,7 +662,7 @@ pub(super) fn checkout_fingerprint(root: &Path, path: &str) -> Option<Option<Str
 }
 
 #[cfg(unix)]
-pub(super) fn held_fingerprint(held: &std::os::fd::OwnedFd, path: &str) -> Option<Option<String>> {
+pub(crate) fn held_fingerprint(held: &std::os::fd::OwnedFd, path: &str) -> Option<Option<String>> {
     use std::{fs::File, io::Read, path::Component};
 
     use gobby_core::checkout_paths::{PathError, Target};

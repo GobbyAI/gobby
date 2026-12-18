@@ -12,6 +12,9 @@ use std::time::Duration;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gobby_terminals::leases::{self, Registry, Viewer};
 use gobby_terminals::repository::{Backend, Terminal};
+use gobby_terminals::write::verified_submit::{
+    ComposerProbe, ComposerState, VerifiedSubmitOutcome, VerifiedSubmitRequest,
+};
 use gobby_terminals::write::{
     BatchResult, BatchRuntime, BatchTarget, BoxFuture, Coordinator, Delivery, Runtime, Runtimes,
     Stage, Step, WriteFailure,
@@ -126,6 +129,7 @@ struct Fixture {
     native: Arc<FakeRuntime>,
     token: TokenSlot,
     _token_lease: TokenLease,
+    coordinator: Arc<Coordinator>,
     route: Arc<Route>,
 }
 
@@ -158,7 +162,7 @@ async fn fixture() -> anyhow::Result<Fixture> {
     ));
     let token = TokenSlot::default();
     let token_lease = token.install("token-1".into());
-    let route = Arc::new(Route::new(coordinator, token.clone()));
+    let route = Arc::new(Route::new(Arc::clone(&coordinator), token.clone()));
     Ok(Fixture {
         hub,
         terminal: id,
@@ -166,8 +170,185 @@ async fn fixture() -> anyhow::Result<Fixture> {
         native,
         token,
         _token_lease: token_lease,
+        coordinator,
         route,
     })
+}
+
+struct EmptyComposer;
+
+impl ComposerProbe for EmptyComposer {
+    fn read<'a>(&'a self, _terminal: &'a Terminal) -> BoxFuture<'a, ComposerState> {
+        Box::pin(async { ComposerState::Empty })
+    }
+}
+
+fn verified_request(terminal_id: Uuid) -> VerifiedSubmitRequest {
+    VerifiedSubmitRequest {
+        terminal_id,
+        action_key: "verified-fixture".into(),
+        idempotency_key: "verified-fixture-attempt".into(),
+        text: "fixture prompt".into(),
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_hold_off_runtime_dispatches_the_queued_write() -> anyhow::Result<()> {
+    let fx = fixture().await?;
+    let (_attachment, _requester, lease) = claim(&fx.leases, fx.terminal).await?;
+    let authority = fx.authority();
+    let hold = fx
+        .route
+        .acquire_action_hold(fx.terminal, None, &authority)
+        .await?;
+    let call = write_call(
+        fx.terminal,
+        "operator",
+        "after-drop",
+        step("input", b"after"),
+        &lease,
+    );
+    let route = fx.route.clone();
+    let waiter = tokio::spawn(async move { route.handle(&authority, call).await });
+    wait_for_route("queued writer", || fx.route.queued(fx.terminal) == 1).await;
+
+    std::thread::spawn(move || drop(hold))
+        .join()
+        .expect("hold drops off runtime");
+
+    let reply = tokio::time::timeout(Duration::from_secs(3), waiter).await??;
+    assert_eq!(reply, json!({"status": "delivered"}));
+    assert_eq!(fx.native.payloads(), ["after"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn verified_submit_refuses_after_the_route_hold_lapses() -> anyhow::Result<()> {
+    use gobby_terminals::hold::HOLD_TTL;
+    use tokio::time::timeout;
+
+    let fx = fixture().await?;
+    let (_attachment, _requester, lease) = claim(&fx.leases, fx.terminal).await?;
+    let authority = fx.authority();
+    let hold = fx
+        .route
+        .acquire_action_hold(fx.terminal, None, &authority)
+        .await?;
+    let queued = write_call(
+        fx.terminal,
+        "operator",
+        "after-lapse",
+        step("input", b"after"),
+        &lease,
+    );
+    let answer = timeout(HOLD_TTL * 3, fx.route.handle(&authority, queued)).await?;
+    assert_eq!(answer["status"], "delivered", "{answer}");
+    assert!(
+        fx.coordinator
+            .lock_verified_submit_under_hold(fx.terminal, &hold)
+            .await
+            .is_err()
+    );
+    assert_eq!(fx.native.payloads(), ["after"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_verified_submit_keeps_competing_route_write_waiting_until_dispatch_finishes()
+-> anyhow::Result<()> {
+    use gobby_terminals::hold::HoldError;
+    use gobby_terminals::write_api::ActionHoldError;
+    use tokio::time::timeout;
+
+    let fx = fixture().await?;
+    let (_attachment, _requester, wire_lease) = claim(&fx.leases, fx.terminal).await?;
+    let authority = fx.authority();
+    let hold = fx
+        .route
+        .acquire_action_hold(fx.terminal, None, &authority)
+        .await?;
+    let coordinator = Arc::clone(&fx.coordinator);
+    let terminal_id = fx.terminal;
+    let (entered, complete_write) = fx.native.hold_next();
+    let (admitted, admission_result) = oneshot::channel();
+    let (renew_now, renewal_requested) = oneshot::channel();
+    let (renewed, renewal_result) = oneshot::channel();
+    let submit = tokio::spawn(async move {
+        let lease = coordinator
+            .lock_verified_submit_under_hold(terminal_id, &hold)
+            .await;
+        let _ = admitted.send(lease.is_ok());
+        let lease = lease?;
+        let request = verified_request(terminal_id);
+        let pending = lease.submit(request, &EmptyComposer, None);
+        let renewal = async {
+            renewal_requested
+                .await
+                .expect("the fixture requests renewal during dispatch");
+            let result = hold.renew().await;
+            let _ = renewed.send(result);
+            std::future::pending::<()>().await;
+        };
+        tokio::pin!(pending);
+        let result = tokio::select! {
+            biased;
+            result = &mut pending => result,
+            () = renewal => unreachable!("renewal waits for submit cancellation"),
+        };
+        assert_eq!(result?, VerifiedSubmitOutcome::Verified);
+        Ok::<(), anyhow::Error>(())
+    });
+    assert!(
+        timeout(Duration::from_secs(3), admission_result).await??,
+        "a valid route hold must admit the verified submit"
+    );
+    let entered = timeout(Duration::from_secs(3), entered).await;
+    assert!(
+        matches!(entered, Ok(Ok(()))),
+        "verified paste never entered the runtime: {entered:?}"
+    );
+    renew_now.send(()).expect("the submit still owns its hold");
+    assert!(matches!(
+        renewal_result.await?,
+        Err(ActionHoldError::Gate(HoldError::EffectInFlight))
+    ));
+
+    let competitor = {
+        let route = Arc::clone(&fx.route);
+        let call = write_call(
+            fx.terminal,
+            "operator",
+            "competitor",
+            step("input", b"after"),
+            &wire_lease,
+        );
+        tokio::spawn(async move { route.handle(&authority, call).await })
+    };
+    wait_for_route("competing route write queued", || {
+        fx.route.queued(fx.terminal) == 1
+    })
+    .await;
+    submit.abort();
+    assert!(submit.await.unwrap_err().is_cancelled());
+    assert!(
+        timeout(Duration::ZERO, fx.leases.lock(fx.terminal))
+            .await
+            .is_err()
+    );
+    assert_eq!(fx.native.payloads().len(), 1);
+    assert_eq!(fx.route.queued(fx.terminal), 1);
+    assert_eq!(
+        fx.route.active(),
+        1,
+        "the cancelled submit must leave its admitted write running"
+    );
+    complete_write
+        .send(())
+        .expect("the admitted runtime still owns its effect");
+    let answer = timeout(Duration::from_secs(3), competitor).await??;
+    assert_eq!(answer["status"], "delivered", "{answer}");
+    assert_eq!(fx.native.payloads(), ["fixture prompt\n", "after"]);
+    Ok(())
 }
 
 /// Attaches a viewer and takes control, returning the attachment and the

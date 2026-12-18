@@ -23,6 +23,7 @@ use crate::scanner::Scanner;
 
 pub(crate) mod hubs;
 pub(crate) mod install;
+pub(crate) mod restore_defaults;
 
 const ROOT: &str = "/api/skills";
 const SEARCH: &str = "/api/skills/search";
@@ -501,6 +502,22 @@ fn domain(error: DomainError) -> (StatusCode, Value) {
     } else {
         errors::parts(&error)
     }
+}
+
+/// The refusal for any caller other than an unconfined operator, or `None` to proceed.
+fn refuse_unless_operator(parts: &axum::http::request::Parts) -> Option<Response> {
+    let refusal = match admission::of(parts) {
+        Admission::Admitted(
+            Caller::ApiKey { .. } | Caller::Browser { .. } | Caller::BreakGlass,
+        ) => return None,
+        Admission::Admitted(Caller::BrowserConfined(_)) => {
+            Refusal::new(StatusCode::FORBIDDEN, Some("browser_route_forbidden"))
+        }
+        Admission::Admitted(_) => Refusal::new(StatusCode::FORBIDDEN, None),
+        Admission::Rejected(refusal) => refusal.clone(),
+        Admission::Unauthenticated => Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")),
+    };
+    Some(refusal.into_response())
 }
 
 fn detail(status: StatusCode, message: impl Into<String>) -> (StatusCode, Value) {

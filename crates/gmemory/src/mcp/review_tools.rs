@@ -104,7 +104,7 @@ pub(super) fn python_space(character: char) -> bool {
     character.is_whitespace() || matches!(character, '\u{1c}'..='\u{1f}')
 }
 
-fn slug(value: &str) -> String {
+pub(super) fn slug(value: &str) -> String {
     let slug = value
         .to_lowercase()
         .split(|character: char| !character.is_ascii_lowercase() && !character.is_ascii_digit())

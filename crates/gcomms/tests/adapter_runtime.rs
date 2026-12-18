@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use gobby_comms::adapter::{
-    AdapterCall, AdapterError, ChannelAdapter, InboundAttachment, InboundDelivery, InboundMessage,
-    OutboundMessage, SecretLookup,
+    AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
+    InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, SecretLookup,
 };
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::polling::{DEFAULT_POLL_INTERVAL, InboundSink, PollingManager, SinkError};
@@ -70,7 +70,7 @@ impl ChannelAdapter for FakeAdapter {
 
     fn connect<'a>(
         &'a self,
-        _config: &'a Map<String, Value>,
+        _channel: &'a ChannelConfig,
         _secrets: &'a dyn SecretLookup,
     ) -> AdapterCall<'a, ()> {
         Box::pin(async move {
@@ -114,6 +114,7 @@ impl ChannelAdapter for FakeAdapter {
     fn send_attachment<'a>(
         &'a self,
         _message: &'a OutboundMessage,
+        _attachment: &'a OutboundAttachment,
         _file: &'a Path,
     ) -> AdapterCall<'a, Option<String>> {
         Box::pin(async { Err(AdapterError::Unsupported) })
@@ -123,7 +124,8 @@ impl ChannelAdapter for FakeAdapter {
         &'a self,
         _attachment: &'a InboundAttachment,
         _into: &'a Path,
-    ) -> AdapterCall<'a, ()> {
+        _max_bytes: u64,
+    ) -> AdapterCall<'a, FetchedAttachment> {
         Box::pin(async { Err(AdapterError::Unsupported) })
     }
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import cast
 
 import pytest
 import yaml
@@ -117,6 +118,26 @@ def test_postgres_service_preloads_extensions_without_audit_logging(
     images carry `pgaudit.log = 'write'` in postgresql.conf.
     """
     assert compose_data["services"]["postgres"]["command"] == _POSTGRES_COMMAND
+
+
+def test_postgres_service_reaps_orphans_outside_the_postmaster(
+    compose_data: dict[str, object],
+) -> None:
+    """Docker's init must be PID 1, not Postgres (#26715).
+
+    A health probe that times out orphans its `psql`. As PID 1, Postgres adopts it,
+    sees it die of SIGPIPE and restarts every backend.
+    """
+    services = cast(dict[str, dict[str, object]], compose_data["services"])
+    assert services["postgres"]["init"] is True
+
+
+def test_postgres_service_has_shared_memory_for_parallel_workers(
+    compose_data: dict[str, object],
+) -> None:
+    """Docker's 64 MB default ran out under parallel code-index queries (#26715)."""
+    services = cast(dict[str, dict[str, object]], compose_data["services"])
+    assert services["postgres"]["shm_size"] == "256mb"
 
 
 def test_postgres_service_healthcheck_checks_readiness_and_extension_only(

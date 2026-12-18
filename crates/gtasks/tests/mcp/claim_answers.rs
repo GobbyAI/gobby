@@ -74,11 +74,7 @@ impl Probe {
 }
 
 impl CheckoutProbe for Probe {
-    fn holder_checkout<'a>(
-        &'a self,
-        _holder: &'a str,
-        _task_id: &'a str,
-    ) -> BoxFut<'a, CheckoutState> {
+    fn holder_checkout<'a>(&'a self, _evidence: &'a HolderEvidence) -> BoxFut<'a, CheckoutState> {
         Box::pin(async { CheckoutState::Unresolved })
     }
 

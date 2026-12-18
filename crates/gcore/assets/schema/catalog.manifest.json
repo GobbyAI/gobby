@@ -2869,6 +2869,10 @@
       "definition": "jsonb|jsonb|YES||NEVER"
     },
     {
+      "name": "pipeline_executions.failure_error",
+      "definition": "text|text|YES||NEVER"
+    },
+    {
       "name": "pipeline_executions.id",
       "definition": "uuid|uuid|NO||NEVER"
     },

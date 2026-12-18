@@ -9,6 +9,7 @@ use super::{
     executions,
 };
 
+const RESTART_ERROR: &str = "Daemon restarted before or during pipeline execution";
 const RESTART_OUTPUTS: &str =
     r#"{"error": "Daemon restarted before or during pipeline execution"}"#;
 
@@ -95,6 +96,7 @@ impl ExecutionStore {
         let step_running = StepStatus::Running.as_str();
         let running = ExecutionStatus::Running.as_str();
         let pending = ExecutionStatus::Pending.as_str();
+        let marker = (status == ExecutionStatus::Failed).then_some(RESTART_ERROR);
         self.pool
             .transaction(None, async |txn| {
                 txn.execute(
@@ -123,6 +125,7 @@ impl ExecutionStore {
                     .query(
                         "UPDATE pipeline_executions
                          SET status = $1, outputs_json = $2::text::jsonb,
+                             failure_error = $9::text,
                              updated_at = transaction_timestamp()
                          WHERE (
                              status = $3
@@ -142,6 +145,7 @@ impl ExecutionStore {
                             &self.project_id,
                             &created_before,
                             &exclude_ids,
+                            &marker,
                         ],
                     )
                     .await?;

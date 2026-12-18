@@ -258,6 +258,10 @@ impl MemoryFamily {
             let store = self.state().get().filter(|_| self.records_bound)?;
             return Some(mcp::review_files::recall_for_files(store, project_id?, &arguments).await);
         }
+        if tool == mcp::review_context::RECALL_CONTEXT {
+            let store = self.state().get().filter(|_| self.records_bound)?;
+            return Some(mcp::review_context::recall_context(store, project_id?, &arguments).await);
+        }
         let tool = match tool {
             "list_memories" => ReadTool::List,
             "search_memories" => ReadTool::Search,

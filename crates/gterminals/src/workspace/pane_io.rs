@@ -2,8 +2,11 @@
 
 use std::borrow::Cow;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
+use fancy_regex::RuntimeError;
+use fancy_regex::{Error as FancyError, Expr, Regex as FancyRegex, RegexBuilder as FancyBuilder};
 use gobby_core::postgres_pool::Pool;
 use regex::{Regex, RegexBuilder};
 use regex_syntax::ast::{self, AssertionKind, Ast, ErrorKind, Visitor, parse::Parser};
@@ -20,6 +23,8 @@ const READ_LINES: i64 = 50;
 const WAIT_LINES: i64 = 200;
 const WAIT_FAILURE_LIMIT: usize = 3;
 const MAX_PATTERN_SIZE: usize = 2048;
+// TERM-2 R3 uses the locked fallback engine's default budget.
+const FALLBACK_BACKTRACK_LIMIT: usize = 1_000_000;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneSnapshot {
@@ -308,7 +313,7 @@ impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
         elapsed: impl Fn() -> Duration,
         sleep: impl AsyncFnMut(Duration),
     ) -> Result<PaneWaitResult, PaneIoError> {
-        let matcher = wait_matcher(&options)?;
+        let matcher = wait_matcher(&options).await?;
         let PaneTarget { terminal, .. } = self.terminal(pane, admits).await?;
         self.poll_wait(terminal.id, options, matcher, elapsed, sleep, || {
             std::future::ready(Ok(None))
@@ -325,7 +330,7 @@ impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
     where
         F: Future<Output = Result<Option<bool>, PaneIoError>>,
     {
-        let matcher = wait_matcher(&options)?;
+        let matcher = wait_matcher(&options).await?;
         let start = tokio::time::Instant::now();
         self.poll_wait(
             terminal_id,
@@ -338,7 +343,7 @@ impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
         .await
     }
 
-    async fn poll_wait<F>(
+    pub(super) async fn poll_wait<F>(
         &self,
         terminal_id: Uuid,
         options: PaneWaitOptions<'_>,
@@ -359,17 +364,25 @@ impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
             if still_admitted().await? == Some(false) {
                 return Ok(PaneWaitResult::new(PaneWaitState::PaneLost, None));
             }
-            let snapshot = self.capture.capture(terminal_id, WAIT_LINES).await.ok();
+            // One match runs at a time: each poll awaits its match before the next capture.
+            let checked = match self.capture.capture(terminal_id, WAIT_LINES).await {
+                Ok(capture) => Some(matcher.check(capture).await),
+                Err(_) => None,
+            };
             let admitted = still_admitted().await?;
             if admitted == Some(false) {
                 return Ok(PaneWaitResult::new(PaneWaitState::PaneLost, None));
             }
-            if let Some(capture) = &snapshot {
-                failures = 0;
-                if matcher.is_match(&capture.text) {
-                    return Ok(PaneWaitResult::new(PaneWaitState::Matched, snapshot));
+            let snapshot = match checked.transpose()? {
+                Some((capture, true)) => {
+                    return Ok(PaneWaitResult::new(PaneWaitState::Matched, Some(capture)));
                 }
-            }
+                Some((capture, false)) => {
+                    failures = 0;
+                    Some(capture)
+                }
+                None => None,
+            };
             if admitted.is_none()
                 && !fetch_terminal(self.pool, terminal_id)
                     .await?
@@ -425,14 +438,14 @@ fn write_error(error: Refusal) -> PaneIoError {
     }
 }
 
-fn wait_matcher(options: &PaneWaitOptions<'_>) -> Result<Matcher, PaneIoError> {
+async fn wait_matcher(options: &PaneWaitOptions<'_>) -> Result<Matcher, PaneIoError> {
     if !(options.timeout_seconds.is_finite() && options.poll_interval_seconds.is_finite()) {
         return Err(PaneIoError::new(
             "invalid_op",
             "Wait durations must be finite numbers",
         ));
     }
-    Matcher::new(options.pattern)
+    Matcher::new(options.pattern).await
 }
 
 async fn fetch_terminal(pool: &Pool, id: Uuid) -> Result<Option<Terminal>, PaneIoError> {
@@ -441,10 +454,13 @@ async fn fetch_terminal(pool: &Pool, id: Uuid) -> Result<Option<Terminal>, PaneI
         .map_err(|_| PaneIoError::new("terminal_failed", "Pane terminal lookup failed"))
 }
 
-struct Matcher(Regex);
+pub(super) enum Matcher {
+    Linear(Regex),
+    Fallback(Arc<FancyRegex>),
+}
 
 impl Matcher {
-    fn new(pattern: &str) -> Result<Self, PaneIoError> {
+    async fn new(pattern: &str) -> Result<Self, PaneIoError> {
         if pattern.is_empty()
             || pattern.chars().take(MAX_PATTERN_SIZE + 1).count() > MAX_PATTERN_SIZE
         {
@@ -453,43 +469,151 @@ impl Matcher {
                 "Pattern must contain 1 to 2048 characters",
             ));
         }
-        let syntax = Parser::new().parse(pattern).map_err(|error| {
-            let reason = match error.kind() {
-                ErrorKind::UnsupportedLookAround => {
-                    "Invalid regular expression: lookaround is not supported"
+        match Parser::new().parse(pattern) {
+            Ok(syntax) => {
+                ast::visit(&syntax, RejectAbsoluteEnd)?;
+                RegexBuilder::new(pattern)
+                    .multi_line(true)
+                    .build()
+                    .map(Self::Linear)
+                    .map_err(|_| invalid_pattern())
+            }
+            Err(error) => {
+                let offset = error.span().start.offset;
+                match error.kind() {
+                    ErrorKind::UnsupportedLookAround | ErrorKind::UnsupportedBackreference => {}
+                    ErrorKind::FlagUnrecognized
+                        if pattern[..offset].ends_with("(?")
+                            && pattern[offset..].starts_with("P=") => {}
+                    _ => return Err(invalid_pattern()),
                 }
-                ErrorKind::UnsupportedBackreference => {
-                    "Invalid regular expression: backreferences are not supported"
-                }
-                ErrorKind::FlagUnrecognized
-                    if pattern[..error.span().start.offset].ends_with("(?")
-                        && pattern[error.span().start.offset..].starts_with("P=") =>
-                {
-                    "Invalid regular expression: backreferences are not supported"
-                }
-                ErrorKind::EscapeUnrecognized
-                    if pattern[error.span().start.offset..].starts_with(r"\g<") =>
-                {
-                    "Invalid regular expression: backreferences are not supported"
-                }
-                _ => "Invalid regular expression",
-            };
-            PaneIoError::new("invalid_op", reason)
-        })?;
-        ast::visit(&syntax, RejectAbsoluteEnd)?;
-        RegexBuilder::new(pattern)
-            .multi_line(true)
-            .build()
-            .map(Self)
-            .map_err(|_| PaneIoError::new("invalid_op", "Invalid regular expression"))
+                let pattern = format!("(?m){pattern}");
+                tokio::task::spawn_blocking(move || Self::compile_fallback(&pattern))
+                    .await
+                    .map_err(|_| pattern_worker_error())?
+            }
+        }
     }
 
-    fn is_match(&self, text: &str) -> bool {
-        // Python's terminal `$` can also match just before the final LF.
-        self.0.is_match(text)
-            || text
-                .strip_suffix('\n')
-                .is_some_and(|without_final_lf| self.0.is_match(without_final_lf))
+    fn compile_fallback(pattern: &str) -> Result<Self, PaneIoError> {
+        let syntax = Expr::parse_tree(pattern).map_err(|_| invalid_pattern())?;
+        if has_fallback_absolute_end(&syntax.expr) {
+            return Err(absolute_end_error());
+        }
+        admit_fallback_repeats(&syntax.expr, FALLBACK_BACKTRACK_LIMIT)?;
+        FancyBuilder::new(pattern)
+            .backtrack_limit(FALLBACK_BACKTRACK_LIMIT)
+            .build()
+            .map(|regex| Self::Fallback(Arc::new(regex)))
+            .map_err(|_| invalid_pattern())
+    }
+
+    async fn check(&self, capture: PaneSnapshot) -> Result<(PaneSnapshot, bool), PaneIoError> {
+        match self {
+            Self::Linear(regex) => {
+                // Python's terminal `$` can also match just before the final LF.
+                let matched = regex.is_match(&capture.text)
+                    || capture
+                        .text
+                        .strip_suffix('\n')
+                        .is_some_and(|without_final_lf| regex.is_match(without_final_lf));
+                Ok((capture, matched))
+            }
+            Self::Fallback(regex) => {
+                let regex = Arc::clone(regex);
+                // Lookaround must see the original input, including the terminal LF.
+                tokio::task::spawn_blocking(move || {
+                    let matched = regex.is_match(&capture.text).map_err(|error| match error {
+                        FancyError::RuntimeError(RuntimeError::BacktrackLimitExceeded) => {
+                            PaneIoError::new(
+                                "invalid_op",
+                                "pattern execution exceeded its time budget",
+                            )
+                        }
+                        _ => PaneIoError::new("invalid_op", "Regular expression execution failed"),
+                    })?;
+                    Ok((capture, matched))
+                })
+                .await
+                .map_err(|_| pattern_worker_error())?
+            }
+        }
+    }
+}
+
+/// Refuses a fallback pattern whose repeat counts exceed `budget` before it compiles.
+///
+/// The fallback engine runs mandatory repeat iterations without charging its backtrack
+/// budget, so a short pattern could otherwise loop far past it. This closes that path
+/// only; it does not bound total match work (TERM-2 ruling on the R3 budget).
+pub(super) fn admit_fallback_repeats(expr: &Expr, budget: usize) -> Result<(), PaneIoError> {
+    if repeat_weight(expr) > budget {
+        return Err(PaneIoError::new(
+            "invalid_op",
+            "Invalid regular expression: repeat counts exceed the fallback budget",
+        ));
+    }
+    Ok(())
+}
+
+/// Saturating count of node visits: a repeat multiplies its child by its finite upper
+/// bound, or by its minimum when open-ended, and by at least one so nested work counts.
+fn repeat_weight(expr: &Expr) -> usize {
+    match expr {
+        Expr::Repeat { child, lo, hi, .. } => {
+            let count = if *hi == usize::MAX { *lo } else { *hi };
+            count.max(1).saturating_mul(repeat_weight(child))
+        }
+        Expr::Concat(children) | Expr::Alt(children) => children
+            .iter()
+            .fold(0, |total, child| total.saturating_add(repeat_weight(child))),
+        Expr::Group(child) | Expr::LookAround(child, _) | Expr::AtomicGroup(child) => {
+            repeat_weight(child)
+        }
+        Expr::Conditional {
+            condition,
+            true_branch,
+            false_branch,
+        } => [condition, true_branch, false_branch]
+            .into_iter()
+            .fold(0, |total, child| total.saturating_add(repeat_weight(child))),
+        _ => 1,
+    }
+}
+
+fn invalid_pattern() -> PaneIoError {
+    PaneIoError::new("invalid_op", "Invalid regular expression")
+}
+
+fn absolute_end_error() -> PaneIoError {
+    PaneIoError::new(
+        "invalid_op",
+        "Invalid regular expression: absolute end anchor \\z is not supported",
+    )
+}
+
+fn pattern_worker_error() -> PaneIoError {
+    PaneIoError::new("terminal_failed", "Pane pattern processing failed")
+}
+
+fn has_fallback_absolute_end(expr: &Expr) -> bool {
+    match expr {
+        Expr::Delegate { inner, .. } => inner == r"\z",
+        Expr::Concat(children) | Expr::Alt(children) => {
+            children.iter().any(has_fallback_absolute_end)
+        }
+        Expr::Group(child)
+        | Expr::LookAround(child, _)
+        | Expr::AtomicGroup(child)
+        | Expr::Repeat { child, .. } => has_fallback_absolute_end(child),
+        Expr::Conditional {
+            condition,
+            true_branch,
+            false_branch,
+        } => [condition, true_branch, false_branch]
+            .into_iter()
+            .any(|child| has_fallback_absolute_end(child)),
+        _ => false,
     }
 }
 
@@ -505,10 +629,7 @@ impl Visitor for RejectAbsoluteEnd {
 
     fn visit_pre(&mut self, ast: &Ast) -> Result<(), PaneIoError> {
         if matches!(ast, Ast::Assertion(assertion) if assertion.kind == AssertionKind::EndText) {
-            return Err(PaneIoError::new(
-                "invalid_op",
-                "Invalid regular expression: absolute end anchor \\z is not supported",
-            ));
+            return Err(absolute_end_error());
         }
         Ok(())
     }

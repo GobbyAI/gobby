@@ -20,6 +20,7 @@ use super::release::file_digest as signed_stage_digest;
 #[cfg(unix)]
 use super::release::staged_file_digest as signed_stage_digest;
 use super::release::{ReleaseIdentity, file_digest, native::probe_native_version};
+use super::trust::trusted_bin_dir;
 
 #[cfg(test)]
 mod tests;
@@ -167,7 +168,8 @@ pub(super) fn stage_component_with(
         .find(|member| *member == request.member)
         .ok_or_else(|| format!("unknown companion component: {}", request.member))?;
     let identity = request.identity;
-    let mut staged = copy_candidate(member, request.source, request.bin_dir, &identity.version)?;
+    let bin_dir = trusted_bin_dir(request.bin_dir).map_err(|error| format!("{member}: {error}"))?;
+    let mut staged = copy_candidate(member, request.source, &bin_dir, &identity.version)?;
     if staged.artifact_sha256 != identity.artifact_sha256 {
         return Err(format!(
             "{member}: staged executable differs from its admitted sha256"
@@ -207,7 +209,8 @@ pub(super) fn stage_with(
         .into_iter()
         .find(|member| *member == request.member)
         .ok_or_else(|| format!("unknown workspace binary set member: {}", request.member))?;
-    let mut staged = copy_candidate(member, request.source, request.bin_dir, request.version)?;
+    let bin_dir = trusted_bin_dir(request.bin_dir).map_err(|error| format!("{member}: {error}"))?;
+    let mut staged = copy_candidate(member, request.source, &bin_dir, request.version)?;
     sign(staged.path())?;
     if member == "ghook" {
         let (code, payload) = probe_stamp(staged.path())?;
@@ -229,11 +232,9 @@ fn copy_candidate(
     version: &str,
 ) -> Result<StagedCandidate, String> {
     let staged_io = |error| format!("{member} binary staging failed: {error}");
-    let bin_dir = std::path::absolute(bin_dir).map_err(staged_io)?;
-    fs::create_dir_all(&bin_dir).map_err(staged_io)?;
     let name = native_bin_name(member);
     let directory =
-        StagingDirectory::create(&bin_dir, &format!("{name}-staging")).map_err(staged_io)?;
+        StagingDirectory::create(bin_dir, &format!("{name}-staging")).map_err(staged_io)?;
     let path = directory.path().join(name);
     copy_executable(source, &path).map_err(staged_io)?;
     let artifact_sha256 = file_digest(&path).map_err(staged_io)?;

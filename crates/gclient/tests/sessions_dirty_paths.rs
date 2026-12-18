@@ -279,7 +279,7 @@ async fn approve_help_matches_click_and_the_group_lists_it() {
     assert_eq!(group.exit, 0, "{}", group.stderr);
     assert_eq!(
         group.stdout,
-        "Usage: gobby sessions [OPTIONS] COMMAND [ARGS]...\n\n  Manage sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  approve-dirty-paths  Let SESSION_REF write exactly PATHS, dirty with no...\n  list                 List sessions with optional filtering.\n  show                 Show details for a session.\n  stats                Show session statistics.\n"
+        "Usage: gobby sessions [OPTIONS] COMMAND [ARGS]...\n\n  Manage sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  approve-dirty-paths  Let SESSION_REF write exactly PATHS, dirty with no...\n  list                 List sessions with optional filtering.\n  restore              Restore session transcript(s) from gzip archives...\n  show                 Show details for a session.\n  stats                Show session statistics.\n"
     );
     assert!(daemon.requests().is_empty(), "help sent no request");
 }

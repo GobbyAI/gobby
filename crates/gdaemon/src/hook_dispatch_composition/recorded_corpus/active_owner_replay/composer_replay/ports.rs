@@ -15,7 +15,7 @@ use crate::{
             compaction_ports::CompactTaskContext,
             end_ports::{EndRun, EndServices},
             observation_ports::UsageBroadcast,
-            provider_recovery::{WakeBinding, WakeSerializer},
+            provider_recovery::WakeBinding,
             stop_ports::StopTerminal,
             tool_ports::ToolServices,
             worktree_ports::WorktreeServices,
@@ -314,14 +314,7 @@ impl EndServices for ReplayHost<'_> {
     }
 }
 
-#[derive(Default)]
-pub(super) struct ReplayTerminal(Arc<tokio::sync::Mutex<()>>);
-
-impl WakeSerializer for ReplayTerminal {
-    fn lock(&self, _: Uuid) -> BoxFut<'_, anyhow::Result<tokio::sync::OwnedMutexGuard<()>>> {
-        Box::pin(async { Ok(Arc::clone(&self.0).lock_owned().await) })
-    }
-}
+pub(super) struct ReplayTerminal;
 
 impl StopTerminal for ReplayTerminal {
     fn queued_prompt<'a>(

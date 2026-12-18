@@ -212,6 +212,9 @@ mod http_contracts;
 mod sandbox_reaper;
 
 #[cfg(unix)]
+mod secret_forward;
+
+#[cfg(unix)]
 mod session_terminal_expiry;
 
 #[cfg(unix)]
@@ -407,6 +410,9 @@ mod node_prompt_delivery_failure;
 #[path = "node_remote_reconcile.rs"]
 mod node_remote_reconcile;
 
+#[path = "node_remote_reconcile_effects.rs"]
+mod node_remote_reconcile_effects;
+
 #[path = "node_report_inbox.rs"]
 mod node_report_inbox;
 #[path = "node_reported_panes.rs"]
@@ -535,6 +541,8 @@ mod startup_sequence;
 #[path = "tasks_read.rs"]
 mod tasks_read;
 
+#[cfg(unix)]
+mod task_checkout_probe;
 mod task_write_replay;
 #[path = "tasks_write.rs"]
 mod tasks_write;

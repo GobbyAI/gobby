@@ -12,6 +12,14 @@ if TYPE_CHECKING:
 
 TRANSCRIPT_READ_CHUNK_BYTES = 64 * 1024
 
+# Rollouts whose verified prefix each hook reader keeps. Every Codex session has its own
+# rollout, and an evicted one is parsed again from its first byte (seconds for a few hundred
+# MB). On 2026-12-17 one host had 35 rollouts active within ten minutes and 49 within a day.
+# The bound must cover that. Memory scales with tool calls, not file size: a 432 MB rollout
+# kept about 2 MB of failure receipts and 0.1 MB of shell-proof state, so 64 rollouts that
+# size would hold about 135 MB.
+ROLLOUT_READER_MAX_ENTRIES = 64
+
 
 @dataclass
 class RolloutPrefix:

@@ -10,8 +10,7 @@ from pathlib import Path
 from threading import Lock
 
 from gobby.adapters.codex_impl.cell_shell_reach import static_code
-from gobby.adapters.codex_impl.rollout_prefix import RolloutPrefix
-from gobby.sessions.transcript_index_sidecar import INDEX_CACHE_MAX_ENTRIES
+from gobby.adapters.codex_impl.rollout_prefix import ROLLOUT_READER_MAX_ENTRIES, RolloutPrefix
 
 _FAILED_HEADER = re.compile(r"Script failed\nWall time \d+(?:\.\d+)? seconds\nOutput:\n")
 _SIMPLE_CELL = re.compile(
@@ -70,7 +69,7 @@ class _FailureReader:
     prefix: _FailurePrefix | None = None
 
 
-@lru_cache(maxsize=INDEX_CACHE_MAX_ENTRIES)
+@lru_cache(maxsize=ROLLOUT_READER_MAX_ENTRIES)
 def _failure_reader(transcript_path: str) -> _FailureReader:
     return _FailureReader()
 
