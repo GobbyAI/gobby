@@ -43,7 +43,6 @@ const MAX_JSON_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) struct HttpServices {
     pub(crate) registry: Arc<Registry>,
     pub(crate) scanner: Arc<Scanner>,
-    pub(crate) default_project: Option<Uuid>,
 }
 
 pub(crate) fn claims(method: &Method, path: &str) -> bool {
@@ -193,7 +192,7 @@ async fn dispatch(
     match route {
         Route::List => {
             let list = ListSkills {
-                project: read_project(query, confinement, services.default_project)?,
+                project: read_project(query, confinement)?,
                 enabled: query_bool(query, "enabled")?,
                 category: query
                     .get("category")
@@ -207,13 +206,13 @@ async fn dispatch(
             Ok(json!({"skills": skills}))
         }
         Route::Stats => registry
-            .http_stats(read_project(query, confinement, services.default_project)?)
+            .http_stats(read_project(query, confinement)?)
             .await
             .map_err(domain),
         Route::Search => {
             let text = required_query(query, "q")?;
             let limit = query_int(query, "limit", 20)?;
-            let project = read_project(query, confinement, None)?;
+            let project = read_project(query, confinement)?;
             let results = registry
                 .http_search(text, project, limit)
                 .await
@@ -255,7 +254,7 @@ async fn dispatch(
         }
         Route::Create => {
             let request: CreateSkill = decode(body, &["name", "description", "content"]).await?;
-            let project = request.project_id.or(services.default_project);
+            let project = request.project_id;
             registry.http_create(request, project).await.map_err(domain)
         }
         Route::Update(id) => {
@@ -428,11 +427,7 @@ async fn decode<T: DeserializeOwned>(body: Body, required: &[&str]) -> Reply<T> 
     })
 }
 
-fn read_project(
-    query: &HashMap<String, String>,
-    confinement: Option<Uuid>,
-    fallback: Option<Uuid>,
-) -> Reply<Option<Uuid>> {
+fn read_project(query: &HashMap<String, String>, confinement: Option<Uuid>) -> Reply<Option<Uuid>> {
     if confinement.is_some() {
         return Ok(confinement);
     }
@@ -441,7 +436,6 @@ fn read_project(
         .filter(|project| !project.is_empty())
         .map(|raw| parse_project(raw))
         .transpose()
-        .map(|project| project.or(fallback))
 }
 
 fn parse_project(raw: &str) -> Reply<Uuid> {

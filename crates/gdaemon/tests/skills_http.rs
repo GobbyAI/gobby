@@ -17,6 +17,7 @@ use tokio::net::TcpListener;
 
 const PROXY_MARKER: &str = "x-skills-fixture-worker";
 
+mod global_scope;
 mod hub_reads;
 mod install_import;
 mod replay;

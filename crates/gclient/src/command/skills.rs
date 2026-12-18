@@ -80,6 +80,8 @@ async fn execute(
             Some(options) => list(client, options).await,
             None => Ok(stdout(LIST_HELP.into())),
         },
+        Some("show") => show::run(args, client).await,
+        Some("doc") => doc::run(args, client).await,
         Some(command) => Err(usage_error(
             GROUP_USAGE,
             "gobby skills",
@@ -304,6 +306,13 @@ async fn list(
 }
 
 fn list_json(skills: &[Skill]) -> Result<String, CommandError> {
+    let mut output = summaries_json(skills)?;
+    output.push('\n');
+    Ok(output)
+}
+
+/// Python's `json.dumps(..., indent=2)` of each skill's list projection, unterminated.
+fn summaries_json(skills: &[Skill]) -> Result<String, CommandError> {
     let summaries: Vec<_> = skills
         .iter()
         .map(|skill| SkillSummary {
@@ -315,11 +324,21 @@ fn list_json(skills: &[Skill]) -> Result<String, CommandError> {
             tags: skill.tags(),
         })
         .collect();
-    let pretty = serde_json::to_string_pretty(&summaries)
-        .map_err(|_| CommandError::connection("could not encode skills list as JSON"))?;
-    // Only JSON string content can contain DEL or non-ASCII characters.
-    let mut output = String::with_capacity(pretty.len() + 1);
-    for character in pretty.chars() {
+    pretty_json(&summaries)
+}
+
+/// Python's `json.dumps(value, indent=2)`: two-space indent with ASCII escapes.
+fn pretty_json(value: &impl Serialize) -> Result<String, CommandError> {
+    serde_json::to_string_pretty(value)
+        .map(|pretty| ascii_json(&pretty))
+        .map_err(|_| CommandError::connection("could not encode skills as JSON"))
+}
+
+/// Escape DEL and non-ASCII characters of encoded JSON as `\uXXXX`, as Python's
+/// `ensure_ascii` does. Only JSON string content can contain them.
+fn ascii_json(encoded: &str) -> String {
+    let mut output = String::with_capacity(encoded.len());
+    for character in encoded.chars() {
         if character < '\u{7f}' {
             output.push(character);
         } else {
@@ -328,8 +347,7 @@ fn list_json(skills: &[Skill]) -> Result<String, CommandError> {
             }
         }
     }
-    output.push('\n');
-    Ok(output)
+    output
 }
 
 fn list_text(skills: &[Skill]) -> String {
@@ -368,6 +386,9 @@ fn stdout(stdout: String) -> OperatorOutput {
         ..OperatorOutput::default()
     }
 }
+
+mod doc;
+mod show;
 
 #[cfg(test)]
 mod tests;
