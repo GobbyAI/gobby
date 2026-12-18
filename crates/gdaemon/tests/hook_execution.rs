@@ -35,10 +35,11 @@ use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
 };
 use gobby_ingress::adapters::Adapter;
+use gobby_ingress::adapters::capabilities::provider_capabilities;
 use gobby_ingress::adapters::claude::ClaudeAdapter;
 use gobby_ingress::adapters::codex::{CodexObservations, CommandExecutionResult, PendingShell};
 use gobby_ingress::adapters::context_delivery::ADDITIONAL_CONTEXT_LIMIT;
-use gobby_ingress::adapters::degradation::{ContextEffect, ContextPiece};
+use gobby_ingress::adapters::degradation::{ContextEffect, ContextPiece, carried_context_variable};
 use gobby_ingress::adapters::droid::DroidAdapter;
 use gobby_ingress::adapters::grok::GrokAdapter;
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
@@ -2101,20 +2102,9 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
         Ok(outcome)
     };
     let allowed: Reply = || carrying(staging(), two_pages());
-    let (droid_tool, droid_tool_effects) = paged(
-        "droid",
-        "PreToolUse",
-        denial,
-        Vec::new(),
-        "_carried_context_permissionDecisionReason",
-    )?;
-    let (droid_prompt, droid_prompt_effects) = paged(
-        "droid",
-        "UserPromptSubmit",
-        denial,
-        Vec::new(),
-        "_carried_context",
-    )?;
+    let (droid_tool, droid_tool_effects) = paged("droid", "PreToolUse", denial, Vec::new())?;
+    let (droid_prompt, droid_prompt_effects) =
+        paged("droid", "UserPromptSubmit", denial, Vec::new())?;
 
     let claude_prompt = claude_render_for(
         "user-prompt-submit",
@@ -2315,16 +2305,31 @@ fn queued_rows() -> Value {
     json!([["queued", "carried synthetic line"]])
 }
 
+/// The variable that holds the carried queue of `source`'s `hook_type`, named for the
+/// adapter's own context channel.
+fn queue_variable(source: &str, hook_type: &str) -> Result<String> {
+    let channel = if source == "grok" {
+        provider_capabilities(source)
+            .context("a known provider")?
+            .context_channel_for(hook_type)
+            .as_str()
+    } else {
+        DroidAdapter::context_channel(hook_type).context("a context channel")?
+    };
+    let variable = carried_context_variable(channel).context("a carried queue")?;
+    Ok(variable.into_owned())
+}
+
 /// The adapter's own paging of `reply`'s answer over the carried `pending` queue: the rendered
-/// response, and the pass's staged effects with the queue's remainder staged under `variable`
-/// (a drained queue as null).
+/// response, and the pass's staged effects with the queue's remainder staged under the hook's
+/// queue variable (a drained queue as null).
 fn paged(
     source: &str,
     hook_type: &str,
     reply: Reply,
     pending: Vec<ContextPiece>,
-    variable: &str,
 ) -> Result<(Map<String, Value>, Value)> {
+    let variable = queue_variable(source, hook_type)?;
     let outcome = reply().ok().context("the pass decides")?;
     let mut remainder = None;
     let mut effect = |effect: ContextEffect| {
@@ -2388,11 +2393,11 @@ fn bound(source: &'static str, hook_type: &'static str, session: &str, cwd: &str
 /// pages its context through the session's carried queue, named for the hook's channel. The
 /// queue ships first and page 1 renders; the remainder is staged with the pass's effects on
 /// the one receipt, and a drained queue stages null. A refused Grok tool call carries no
-/// context, so its queue stays untouched.
+/// context, so its queue stays untouched. Only the bound session's own queue is read: another
+/// session's, in another project, never ships.
 #[test]
 fn grok_and_droid_page_context_through_the_session_queue() -> Result<()> {
-    const DENIED: &str = "_carried_context_permissionDecisionReason";
-    const ADDITIONAL: &str = "_carried_context";
+    const OTHER_DROID: &str = "55555555-6666-4777-8888-999999999999";
     let denial: Reply = || carrying(staging_deny(), two_pages());
     let allowed: Reply = || carrying(staging(), two_pages());
     let fits: Reply = || carrying(staging(), "short synthetic context".to_owned());
@@ -2400,51 +2405,47 @@ fn grok_and_droid_page_context_through_the_session_queue() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "grok", PROJECT)?;
     hub.session(DROID_SESSION, EXTERNAL, HUB, "droid", PROJECT)?;
+    hub.session(
+        OTHER_DROID,
+        "droid-external-other",
+        HUB,
+        "droid",
+        NODE_PROJECT,
+    )?;
     let grok_tool = ("grok", "pre_tool_use", SESSION, true);
     let droid_tool = ("droid", "PreToolUse", DROID_SESSION, true);
     let droid_prompt = ("droid", "UserPromptSubmit", DROID_SESSION, false);
+    let (grok, droid, other) = (Some(SESSION), Some(DROID_SESSION), Some(OTHER_DROID));
 
     let mut wrong = Vec::new();
-    for (name, (source, hook_type, session, tool), seeded, reply, variable) in [
-        ("grok tool allow", grok_tool, false, allowed, ADDITIONAL),
-        (
-            "grok tool allow queued",
-            grok_tool,
-            true,
-            allowed,
-            ADDITIONAL,
-        ),
-        ("grok tool deny queued", grok_tool, true, denial, ADDITIONAL),
-        ("droid tool deny", droid_tool, false, denial, DENIED),
-        ("droid tool deny queued", droid_tool, true, denial, DENIED),
-        (
-            "droid prompt allow",
-            droid_prompt,
-            false,
-            allowed,
-            ADDITIONAL,
-        ),
-        (
-            "droid prompt deny queued",
-            droid_prompt,
-            true,
-            denial,
-            ADDITIONAL,
-        ),
-        ("droid prompt drained", droid_prompt, true, fits, ADDITIONAL),
+    // `holder` is the session whose stored queue holds the queued row.
+    for (name, (source, hook_type, session, tool), holder, reply) in [
+        ("grok tool allow", grok_tool, None, allowed),
+        ("grok tool allow queued", grok_tool, grok, allowed),
+        ("grok tool deny queued", grok_tool, grok, denial),
+        ("droid tool deny", droid_tool, None, denial),
+        ("droid tool deny queued", droid_tool, droid, denial),
+        ("droid tool deny other's queue", droid_tool, other, denial),
+        ("droid prompt allow", droid_prompt, None, allowed),
+        ("droid prompt deny queued", droid_prompt, droid, denial),
+        ("droid prompt drained", droid_prompt, droid, fits),
     ] {
-        let (stored, pending) = if seeded {
-            (json!({ variable: queued_rows() }), queued())
+        let variable = queue_variable(source, hook_type)?;
+        hub.variables(session, &json!({}))?;
+        if let Some(holder) = holder {
+            hub.variables(holder, &json!({ variable: queued_rows() }))?;
+        }
+        let pending = if holder == Some(session) {
+            queued()
         } else {
-            (json!({}), Vec::new())
+            Vec::new()
         };
-        hub.variables(session, &stored)?;
         let pass = Recorder::new(reply);
         let receipts = Receipts::new(prepared);
         let delivery = bound(source, hook_type, session, &hub.project_dir);
         let outcome = run(&binding(&hub, with_receipts(&pass, &receipts)), &delivery)?;
 
-        let (mut response, staged) = paged(source, hook_type, reply, pending, variable)?;
+        let (mut response, staged) = paged(source, hook_type, reply, pending)?;
         response.insert("_gobby_delivery_receipt".to_owned(), prepared_receipt());
         let observed = (outcome, receipts.seen());
         let expected = (
@@ -2473,17 +2474,12 @@ fn a_queue_without_a_carrier_or_a_read_ships_nothing_queued() -> Result<()> {
     let fits: Reply = || carrying(staging(), "short synthetic context".to_owned());
     let hub = Hub::new(Some(HUB))?;
     hub.session(DROID_SESSION, EXTERNAL, HUB, "droid", PROJECT)?;
-    hub.variables(DROID_SESSION, &json!({"_carried_context": queued_rows()}))?;
+    let variable = queue_variable("droid", "UserPromptSubmit")?;
+    hub.variables(DROID_SESSION, &json!({ variable: queued_rows() }))?;
     let delivery = bound("droid", "UserPromptSubmit", DROID_SESSION, &hub.project_dir);
 
     let uncarried = run(&binding(&hub, Parts::with(&Recorder::new(fits))), &delivery)?;
-    let (alone, _) = paged(
-        "droid",
-        "UserPromptSubmit",
-        fits,
-        Vec::new(),
-        "_carried_context",
-    )?;
+    let (alone, _) = paged("droid", "UserPromptSubmit", fits, Vec::new())?;
 
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     admin.batch_execute("ALTER TABLE session_variables RENAME TO session_variables_unreadable;")?;
