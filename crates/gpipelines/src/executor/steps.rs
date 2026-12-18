@@ -161,19 +161,16 @@ impl Executor {
         let failed = self.store.get_failed_steps(execution_id).await?;
         if !failed.is_empty() {
             let outputs = self.outputs(run, &context)?;
+            let ids: Vec<&str> = failed.iter().map(|step| step.step_id.as_str()).collect();
+            let error = format!("Pipeline has failed steps: {}", ids.join(", "));
             self.store
-                .update_execution_status(
+                .fail_execution(
                     execution_id,
-                    ExecutionStatus::Failed,
-                    None,
                     Some(&python_json(&Value::Object(outputs))),
+                    &error,
                 )
                 .await?;
-            let ids: Vec<&str> = failed.iter().map(|step| step.step_id.as_str()).collect();
-            return Err(ExecError::StepFailed(format!(
-                "Pipeline has failed steps: {}",
-                ids.join(", ")
-            )));
+            return Err(ExecError::StepFailed(error));
         }
         let outputs = self.outputs(run, &context)?;
         let outputs_json = python_json(&Value::Object(outputs.clone()));
