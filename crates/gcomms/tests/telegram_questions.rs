@@ -1155,3 +1155,357 @@ async fn test_reaction_is_not_an_other_answer() {
     assert_eq!(harness.pending.resolves(), vec![harness.terminal_resolve()]);
     assert_eq!(finished(task).await, None);
 }
+
+// ---- witnesses: prompt sealing, owned cleanup and detached refresh ------------------------
+//
+// Each witness holds the controller at a chosen point with a gate in a fake, so the order of
+// the race it pins is fixed under paused time.
+
+const CHANNEL_B_ID: Uuid = Uuid::from_u128(0x44444444_4444_4444_8444_444444444442);
+const CHANNEL_B: &str = "telegram-b";
+
+/// `FakePending` with gates: `wait` holds its result, and `expire` holds before expiring,
+/// each until `release` is notified.
+struct GatedPending {
+    inner: Arc<FakePending>,
+    hold_wait: bool,
+    hold_expire: bool,
+    release: tokio::sync::Notify,
+    expire_entered: std::sync::atomic::AtomicBool,
+}
+
+impl GatedPending {
+    fn new(inner: Arc<FakePending>, hold_wait: bool, hold_expire: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            hold_wait,
+            hold_expire,
+            release: tokio::sync::Notify::new(),
+            expire_entered: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn expire_entered(&self) -> bool {
+        self.expire_entered
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl PendingInteractions for GatedPending {
+    fn create<'a>(
+        &'a self,
+        request: NewInteraction<'a>,
+    ) -> BoxFut<'a, Result<Uuid, QuestionError>> {
+        self.inner.create(request)
+    }
+
+    fn wait(&self, interaction_id: Uuid) -> BoxFut<'_, InteractionResult> {
+        Box::pin(async move {
+            let result = self.inner.wait(interaction_id).await;
+            if self.hold_wait {
+                self.release.notified().await;
+            }
+            result
+        })
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        interaction_id: Uuid,
+        decision: &'a str,
+        response: Value,
+    ) -> BoxFut<'a, Result<bool, QuestionError>> {
+        self.inner.resolve(interaction_id, decision, response)
+    }
+
+    fn expire(&self, interaction_id: Uuid) -> BoxFut<'_, Result<(), QuestionError>> {
+        Box::pin(async move {
+            self.expire_entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if self.hold_expire {
+                self.release.notified().await;
+            }
+            self.inner.expire(interaction_id).await
+        })
+    }
+}
+
+/// `FakeComms` where a listed channel reports the session as no longer attached.
+struct DetachableComms {
+    inner: Arc<FakeComms>,
+    detached: Mutex<Vec<Uuid>>,
+}
+
+impl QuestionComms for DetachableComms {
+    fn list_channels(&self) -> BoxFut<'_, Result<Vec<ChannelConfig>, StoreError>> {
+        self.inner.list_channels()
+    }
+
+    fn channel_by_name<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFut<'a, Result<Option<ChannelConfig>, StoreError>> {
+        self.inner.channel_by_name(name)
+    }
+
+    fn attached_destination(
+        &self,
+        channel_id: Uuid,
+        session_id: Uuid,
+    ) -> BoxFut<'_, Result<Option<String>, StoreError>> {
+        if lock(&self.detached).contains(&channel_id) {
+            return Box::pin(async { Ok(None) });
+        }
+        self.inner.attached_destination(channel_id, session_id)
+    }
+
+    fn attached_session<'a>(
+        &'a self,
+        channel_id: Uuid,
+        destination: &'a str,
+    ) -> BoxFut<'a, Result<Option<Uuid>, StoreError>> {
+        self.inner.attached_session(channel_id, destination)
+    }
+
+    fn message_by_platform_id<'a>(
+        &'a self,
+        channel_name: &'a str,
+        platform_message_id: &'a str,
+        platform_destination: &'a str,
+    ) -> BoxFut<'a, Result<Option<CommsMessage>, StoreError>> {
+        self.inner
+            .message_by_platform_id(channel_name, platform_message_id, platform_destination)
+    }
+
+    fn send_message<'a>(
+        &'a self,
+        channel_name: &'a str,
+        content: &'a str,
+        session_id: Option<Uuid>,
+        metadata: Map<String, Value>,
+    ) -> BoxFut<'a, Result<CommsMessage, AdapterError>> {
+        self.inner
+            .send_message(channel_name, content, session_id, metadata)
+    }
+
+    fn edit_keyboard_message<'a>(
+        &'a self,
+        channel_name: &'a str,
+        message_id: Uuid,
+        content: &'a str,
+        conversation_id: &'a str,
+        inline_keyboard: Option<Value>,
+    ) -> BoxFut<'a, Result<(), AdapterError>> {
+        self.inner.edit_keyboard_message(
+            channel_name,
+            message_id,
+            content,
+            conversation_id,
+            inline_keyboard,
+        )
+    }
+}
+
+/// `Harness::start` with a chosen pending store, returning once `sends` prompts are sent.
+async fn start_with(
+    harness: &Harness,
+    pending: Arc<dyn PendingInteractions>,
+    tool_input: Value,
+    sends: usize,
+) -> JoinHandle<AskResult> {
+    let controller = harness.controller.clone();
+    let mut sent = harness.comms.sends.subscribe();
+    let mut task =
+        tokio::spawn(async move { controller.ask(pending, SESSION_ID, "", &tool_input).await });
+    while *sent.borrow_and_update() < sends {
+        tokio::select! {
+            ended = &mut task => {
+                panic!("Question ended before sending its prompts: {ended:?}");
+            }
+            changed = sent.changed() => changed.expect("send watch open"),
+        }
+    }
+    task
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_witness_late_tap_after_terminal_win_is_resolved() {
+    let harness = Harness::new();
+    let gated = GatedPending::new(harness.pending.clone(), true, false);
+    let input = two_question_input();
+    let task = start_with(&harness, gated.clone(), input.clone(), 1).await;
+    harness.terminal_answer("native-tool-id", &input).await;
+
+    // The ask is still held in its wait, so its cleanup has not run.
+    assert!(harness.handle(&callback(json!(0), 0)).await);
+    assert_feedback(&harness.comms.last_sent(), &feedback("already_resolved"));
+    assert!(
+        harness
+            .comms
+            .edits()
+            .iter()
+            .all(|edit| !edit.content.contains("Answer: React")),
+        "a tap after the terminal won changed the answers"
+    );
+    gated.release.notify_one();
+    assert_eq!(finished(task).await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_witness_terminal_answer_after_telegram_win_skips_resolve() {
+    let harness = Harness::new();
+    let gated = GatedPending::new(harness.pending.clone(), true, false);
+    let task = start_with(&harness, gated.clone(), tool_input(), 1).await;
+    assert!(harness.handle(&callback(json!(0), 0)).await);
+    assert_feedback(&harness.comms.last_sent(), &feedback("answered"));
+    let resolves = harness.pending.resolves();
+    assert_eq!(resolves.len(), 1);
+
+    harness
+        .terminal_answer("native-tool-id", &tool_input())
+        .await;
+    assert_eq!(
+        harness.pending.resolves(),
+        resolves,
+        "terminal completion resolved a prompt Telegram already settled"
+    );
+    gated.release.notify_one();
+    let output = answered(task).await;
+    assert_eq!(answers(&output), &json!({"Which framework?": "React"}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_witness_cancel_during_cleanup_still_retires() {
+    let harness = Harness::new();
+    let gated = GatedPending::new(harness.pending.clone(), false, true);
+    let task = start_with(&harness, gated.clone(), tool_input(), 1).await;
+    harness
+        .terminal_answer("native-tool-id", &tool_input())
+        .await;
+    let held = gated.clone();
+    eventually("cleanup to reach expire", || held.expire_entered()).await;
+
+    // Cancel the hook while its cleanup is held mid-expire, then let the cleanup go on.
+    task.abort();
+    let joined = task.await;
+    assert!(
+        joined.is_err(),
+        "the ask finished while its cleanup was held: {joined:?}"
+    );
+    gated.release.notify_one();
+
+    let comms = harness.comms.clone();
+    eventually("the keyboard to retire after cancellation", || {
+        comms
+            .edits()
+            .last()
+            .is_some_and(|edit| edit.inline_keyboard.is_none())
+    })
+    .await;
+    let (content, _) = render("single");
+    assert_eq!(
+        harness.comms.last_edit().content,
+        format!("{content}\n{}", resolution("terminal"))
+    );
+    assert_eq!(harness.controller.open_prompts(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_witness_refresh_after_detach_retires_without_content() {
+    let inner = Arc::new(FakeComms::new());
+    inner.state().channels.push(ChannelConfig {
+        id: CHANNEL_B_ID,
+        name: CHANNEL_B.to_owned(),
+        ..telegram_channel()
+    });
+    let comms = Arc::new(DetachableComms {
+        inner: inner.clone(),
+        detached: Mutex::new(Vec::new()),
+    });
+    let harness = Harness {
+        controller: Arc::new(TelegramQuestionController::new(comms.clone())),
+        pending: Arc::new(FakePending::default()),
+        comms: inner,
+    };
+    let task = start_with(&harness, harness.pending.clone(), two_question_input(), 2).await;
+    let sent = harness.comms.sent();
+    let (detached_id, attached_id) = (sent[0].id, sent[1].id);
+    lock(&comms.detached).push(CHANNEL_ID);
+
+    // Chat B, still attached, answers the first question by button and the second by Other.
+    let mut press = callback(json!(0), 0);
+    press.channel_id = CHANNEL_B_ID;
+    let handled = harness.controller.handle(CHANNEL_B, &press).await;
+    assert!(matches!(handled, Ok(true)), "{handled:?}");
+    let mut other = callback(json!("other"), 1);
+    other.channel_id = CHANNEL_B_ID;
+    let handled = harness.controller.handle(CHANNEL_B, &other).await;
+    assert!(matches!(handled, Ok(true)), "{handled:?}");
+    let mut text = typed("Svelte", json!({"chat_id": "42"}));
+    text.channel_id = CHANNEL_B_ID;
+    let handled = harness.controller.handle(CHANNEL_B, &text).await;
+    assert!(matches!(handled, Ok(true)), "{handled:?}");
+    let output = answered(task).await;
+    assert_eq!(
+        answers(&output),
+        &json!({"Which framework?": "React", "Which second framework?": "Svelte"})
+    );
+
+    let edits = harness.comms.edits();
+    let retired: Vec<&Edit> = edits
+        .iter()
+        .filter(|e| e.message_id == detached_id)
+        .collect();
+    assert!(
+        !retired.is_empty(),
+        "the detached message was never retired"
+    );
+    let retirements = [resolution("window_closed"), resolution("telegram")];
+    for edit in &retired {
+        assert_eq!(edit.inline_keyboard, None, "a detached message got buttons");
+        assert!(
+            retirements.contains(&edit.content),
+            "a detached message got prompt or answer text: {:?}",
+            edit.content
+        );
+    }
+    assert_eq!(
+        retired.last().map(|e| e.content.clone()),
+        Some(resolution("telegram"))
+    );
+    let last_attached = edits
+        .iter()
+        .rev()
+        .find(|e| e.message_id == attached_id)
+        .expect("the attached message was refreshed");
+    assert!(last_attached.content.contains("Answer: Svelte"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_witness_replacement_channel_cannot_answer_old_delivery() {
+    const REPLACEMENT_ID: Uuid = Uuid::from_u128(0x44444444_4444_4444_8444_444444444443);
+    let harness = Harness::new();
+    let task = harness.start(tool_input()).await;
+
+    // The channel is replaced: same name and same attached destination, new id.
+    harness.comms.state().channels = vec![ChannelConfig {
+        id: REPLACEMENT_ID,
+        ..telegram_channel()
+    }];
+    let mut press = callback(json!(0), 0);
+    press.channel_id = REPLACEMENT_ID;
+    assert!(harness.handle(&press).await, "the press must stay consumed");
+    assert_feedback(&harness.comms.last_sent(), &feedback("already_resolved"));
+    assert!(
+        harness.pending.resolves().is_empty(),
+        "a replacement channel answered the old delivery"
+    );
+    settle().await;
+    assert!(!task.is_finished());
+
+    harness
+        .terminal_answer("native-tool-id", &tool_input())
+        .await;
+    assert_eq!(harness.pending.resolves(), vec![harness.terminal_resolve()]);
+    assert_eq!(finished(task).await, None);
+}
