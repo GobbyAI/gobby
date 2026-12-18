@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::services::ProjectServices;
+use crate::verification::{RefreshError, Synthesis, VerificationRefresh};
 
 use super::checkouts::{CheckoutMutationError, context, local_machine, sentinel, write};
 use super::cwd_marker_checkout::{
@@ -111,6 +112,12 @@ pub(super) async fn initialize(
         let marker_id = marker_id.to_owned();
         filesystem(move || binding.refresh_marker(&marker_id, &name)).await?;
     }
+    filesystem(move || {
+        VerificationRefresh::prepare(&root, Synthesis::Off)
+            .and_then(|refresh| refresh.publish())
+            .map_err(|error| refresh_error(&root, error))
+    })
+    .await?;
     let response = filesystem(move || Ok(payload(&row, Times::Z, true))).await?;
     if created {
         services.checkout_event("checkout_registered", id, &response["checkout"]);
@@ -462,6 +469,17 @@ fn metadata_error(root: &Path, error: MetadataRefusal) -> CheckoutMutationError 
 
 fn io_error(error: io::Error) -> CheckoutMutationError {
     CheckoutMutationError::Internal(error.to_string())
+}
+
+fn refresh_error(root: &Path, error: RefreshError) -> CheckoutMutationError {
+    match error {
+        RefreshError::ProjectChanged => stale(root),
+        RefreshError::Metadata(refusal) => metadata_error(root, refusal),
+        RefreshError::Io(error) => io_error(error),
+        RefreshError::NoAcceptedSynthesis => {
+            CheckoutMutationError::Internal("verification synthesis was not accepted".to_owned())
+        }
+    }
 }
 
 async fn filesystem<T: Send + 'static>(
