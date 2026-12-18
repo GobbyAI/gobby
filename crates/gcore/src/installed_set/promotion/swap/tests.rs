@@ -740,6 +740,34 @@ fn companion_swap_refuses_untrusted_ancestor_before_lock_or_generation() {
     assert_eq!(entries(&install.bin), before);
 }
 
+#[test]
+#[cfg(unix)]
+fn workspace_swap_refuses_untrusted_ancestor_before_lock_or_generation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let install = Install::new();
+    let stage = install.stage("gcode");
+    let receipt = receipt();
+    let before = entries(&install.bin);
+    fs::set_permissions(install.root.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    let report = swap_staged(install.request(&[member(&stage, &receipt)]), |_, _| Ok(()));
+
+    assert!(report.promoted.is_empty(), "{report:?}");
+    assert!(
+        report
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.to_string().contains("writable only by its owner")),
+        "{report:?}"
+    );
+    assert_eq!(fs::read(install.binary("gcode")).unwrap(), b"outgoing");
+    assert_eq!(
+        fs::read(install.receipt("gcode")).unwrap(),
+        OUTGOING_RECEIPT
+    );
+    assert_eq!(entries(&install.bin), before);
+}
+
 #[cfg(unix)]
 fn assert_companion_refusal(install: &Install, name: &str, report: &SwapReport, reason: &str) {
     assert!(report.promoted.is_empty(), "{report:?}");
