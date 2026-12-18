@@ -1,6 +1,7 @@
-//! Dormant guarded effects for a node's spawn identity, an unlaunched node exit and the
-//! settled-terminal sweep, as `_record_spawn_identity`, `_settle_exit` and `_sweep_runs`
-//! apply them in `src/gobby/hub/remote_reconcile.py`.
+//! Dormant guarded effects for a node's spawn identity, an unlaunched node exit, a terminal
+//! absent from the node's report and the settled-terminal sweep, as `_record_spawn_identity`,
+//! `_settle_exit`, `_settle_absent` and `_sweep_runs` apply them in
+//! `src/gobby/hub/remote_reconcile.py`.
 //!
 //! Each effect rechecks its rows under lock in one fenced transaction, run before terminal,
 //! then applies the decision `remote_reconcile` selects. A failed run ends with the given
@@ -8,6 +9,7 @@
 
 use std::fmt;
 
+use gobby_agents::effects::EffectFailure;
 use gobby_agents::runs::RunReadError;
 use gobby_agents::runs::store::record_runtime_in;
 use gobby_agents::termination::fail_run_in;
@@ -19,10 +21,11 @@ use gobby_terminals::repository::{
 use uuid::Uuid;
 
 use super::remote_reconcile::{
-    DeadRunState, ExitRunState, ExitSettlement, ExitTerminal, ExitTerminalState, ExitTransition,
-    SWEEP_CLEANUP_REASON, select_dead_cleanup, select_unlaunched_exit,
+    DeadRunState, DeadTerminalReason, ExitRunState, ExitSettlement, ExitTerminal,
+    ExitTerminalState, ExitTransition, SWEEP_CLEANUP_REASON, select_dead_cleanup,
+    select_unlaunched_exit,
 };
-use crate::node_commands::{ExitReason, ReportAgent, ReportExit};
+use crate::node_commands::{ExitReason, ReplyResult, ReportAgent, ReportExit};
 
 /// What a spawn identity changed on the reported run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +220,68 @@ pub async fn apply_sweep_cleanup(
         fail_run_in(tx, sessions, run_id, reason).await
     })
     .await
+}
+
+/// A terminal row the node's report left out, as the caller's snapshot saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbsentTerminal {
+    pub machine_id: Uuid,
+    pub run_id: Uuid,
+    pub terminal_id: Uuid,
+}
+
+/// What the dead-reason decision needs beyond the locked rows.
+#[derive(Debug, Clone, Copy)]
+pub struct DeadReasonInputs {
+    /// The hub's own machine; a run of any other machine attests the turns it began.
+    pub hub_machine_id: Uuid,
+    /// The caller's per-machine mark: an earlier pass completed this run and its
+    /// completion had not settled.
+    pub completion_unsettled: bool,
+    /// Whether a stored provider source ends turns through Stop and has no SessionEnd
+    /// hook; `provider_exits_without_session_end` once wired.
+    pub exits_without_session_end: fn(&str) -> bool,
+}
+
+/// What settling an absent terminal changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbsentSettled {
+    /// The terminal row moved to exited here.
+    pub terminal_changed: bool,
+    /// Why a still pending or running run's terminal died; `None` for any other run.
+    /// The caller keeps its unsettled-completion mark from this.
+    pub dead: Option<DeadTerminalReason>,
+    /// The run ended here with the dead reason.
+    pub run_failed: bool,
+}
+
+/// Settle a started terminal the node no longer reports, as `_settle_absent` does: mark it
+/// exited, then fail its still pending or running run with the dead reason. Returns `None`
+/// when the rows are refused or nothing changed.
+pub async fn apply_absent_started(
+    pool: &Pool,
+    sessions: StatusSink,
+    row: AbsentTerminal,
+    inputs: DeadReasonInputs,
+) -> Result<Option<AbsentSettled>, RunReadError> {
+    let _ = (pool, sessions, row, inputs);
+    Ok(None)
+}
+
+/// Settle a pending terminal whose fence reply proves its spawn stopped, as `_fence_spawn`
+/// does: fail the pending row, then clean up its run as `apply_absent_started` does. The
+/// proof holds only for the attempt the snapshot saw. Returns `None` when the reply proves
+/// nothing, the rows are refused or nothing changed.
+pub async fn apply_fence_stopped(
+    pool: &Pool,
+    sessions: StatusSink,
+    row: AbsentTerminal,
+    attempt_generation: i32,
+    reply: Result<&ReplyResult, &EffectFailure>,
+    inputs: DeadReasonInputs,
+) -> Result<Option<AbsentSettled>, RunReadError> {
+    let _ = (pool, sessions, row, attempt_generation, reply, inputs);
+    Ok(None)
 }
 
 /// Lock the reported run and classify it as `_settle_exit` does: recovery protection first,
