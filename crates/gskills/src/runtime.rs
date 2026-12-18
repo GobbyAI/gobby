@@ -724,6 +724,7 @@ mod tests {
             scripts_dir: PathBuf::from(scripts_dir),
             files_written: 0,
             node_floor: None,
+            runtime_warning: None,
             warnings: Vec::new(),
         }
     }

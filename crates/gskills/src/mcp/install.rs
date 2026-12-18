@@ -80,7 +80,7 @@ async fn run(
     Ok(result)
 }
 
-fn caller_project(context: &ToolContext) -> Option<Uuid> {
+pub(super) fn caller_project(context: &ToolContext) -> Option<Uuid> {
     let project = match context.caller.as_ref()? {
         ToolCaller::Session { project_id, .. } | ToolCaller::Agent { project_id, .. } => project_id,
         ToolCaller::DaemonOwned { launcher } => launcher.run_fact()?.project_id(),

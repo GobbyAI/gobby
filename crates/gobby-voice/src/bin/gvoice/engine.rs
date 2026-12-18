@@ -48,6 +48,32 @@ pub(crate) struct Engine {
     reference: Option<Reference>,
 }
 
+/// Initialization stage attached as context to a start failure. Its `Display`
+/// is the only part of that failure that reaches stderr, so each stage names a
+/// static file basename and never the runtime path or the underlying error.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LoadStage {
+    Device,
+    Config,
+    Tokenizer,
+    Weights,
+    Model,
+    Codec,
+}
+
+impl std::fmt::Display for LoadStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Device => "stage=device",
+            Self::Config => "stage=config file=config.json",
+            Self::Tokenizer => "stage=tokenizer",
+            Self::Weights => "stage=weights file=model.safetensors",
+            Self::Model => "stage=model",
+            Self::Codec => "stage=codec file=speech_tokenizer",
+        })
+    }
+}
+
 pub(crate) fn device(name: &str) -> Result<Device> {
     match name {
         "cpu" => Ok(Device::Cpu),
@@ -62,20 +88,23 @@ impl Engine {
         let config = read_model_json(
             &dir.join("config.json"),
             "2e714c787c8edb98b05432685cddb634add2de4d4e645f653d68251ef72ba011",
-        )?;
-        let config: Qwen3TTSConfig = serde_json::from_slice(&config)?;
-        let tokenizer = tokenizer::load(dir)?;
+        )
+        .and_then(|config| Ok(serde_json::from_slice::<Qwen3TTSConfig>(&config)?))
+        .context(LoadStage::Config)?;
+        let tokenizer = tokenizer::load(dir).context(LoadStage::Tokenizer)?;
         let model = {
-            let weights = read_weights(&dir.join("model.safetensors"), 2 * 1024 * 1024 * 1024)?;
-            let builder = VarBuilder::from_slice_safetensors(&weights, DType::F32, device)?;
-            Qwen3TTSModel::new(&config, &builder)?
+            let weights = read_weights(&dir.join("model.safetensors"), 2 * 1024 * 1024 * 1024)
+                .context(LoadStage::Weights)?;
+            let builder = VarBuilder::from_slice_safetensors(&weights, DType::F32, device)
+                .context(LoadStage::Model)?;
+            Qwen3TTSModel::new(&config, &builder).context(LoadStage::Model)?
         };
-        let decoder = NativeSpeechTokenizerDecoder::new(&dir.join("speech_tokenizer"), device)?;
-        ensure!(
-            decoder.sample_rate() == SAMPLE_RATE,
-            "unexpected codec rate"
-        );
-        device.synchronize()?;
+        let decoder = NativeSpeechTokenizerDecoder::new(&dir.join("speech_tokenizer"), device)
+            .context(LoadStage::Codec)?;
+        if decoder.sample_rate() != SAMPLE_RATE {
+            return Err(anyhow::anyhow!("unexpected codec rate").context(LoadStage::Codec));
+        }
+        device.synchronize().context(LoadStage::Device)?;
         Ok(Self {
             model,
             decoder,

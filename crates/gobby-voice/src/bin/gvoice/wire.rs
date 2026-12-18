@@ -26,6 +26,8 @@ struct Job {
 
 enum Output {
     Ready,
+    /// The engine failed to load; `deliver` returns it without writing an event.
+    InitFailed(anyhow::Error),
     Pcm {
         id: u64,
         samples: Vec<u8>,
@@ -118,6 +120,7 @@ async fn deliver(mut output: mpsc::Receiver<Output>, active: &Active) -> Result<
     let mut writer = io::stdout();
     while let Some(output) = output.recv().await {
         let (event, finished) = match output {
+            Output::InitFailed(error) => return Err(error),
             Output::Ready => (
                 Event::Ready {
                     protocol: PROTOCOL_VERSION,
@@ -174,7 +177,14 @@ fn work(
     send: mpsc::Sender<Output>,
     runtime: &Handle,
 ) -> Result<()> {
-    let mut engine = Engine::load(model_dir, device)?;
+    let mut engine = match Engine::load(model_dir, device) {
+        Ok(engine) => engine,
+        Err(error) => {
+            return send
+                .blocking_send(Output::InitFailed(error))
+                .map_err(|_| anyhow::anyhow!("output closed"));
+        }
+    };
     send.blocking_send(Output::Ready)
         .map_err(|_| anyhow::anyhow!("output closed"))?;
     while let Some(Job { request, cancel }) = jobs.blocking_recv() {

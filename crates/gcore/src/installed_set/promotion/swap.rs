@@ -51,7 +51,18 @@ fn swap_component_with(
     request: ComponentSwapRequest<'_>,
     probe_version: impl Fn(&Path) -> Option<String>,
 ) -> SwapReport {
-    match swap_component_locked(request, probe_version) {
+    swap_component_settled(request, probe_version, || Ok(()))
+}
+
+/// Promote one companion like `swap_staged_component`, then run `settle` under the same lock
+/// once its stamps are written. A `settle` failure is a settlement failure: the new binary stays
+/// installed and the promotion is still recorded.
+pub(super) fn swap_component_settled(
+    request: ComponentSwapRequest<'_>,
+    probe_version: impl Fn(&Path) -> Option<String>,
+    settle: impl FnOnce() -> io::Result<()>,
+) -> SwapReport {
+    match swap_component_locked(request, probe_version, settle) {
         Ok(report) => report,
         Err(cause) => SwapReport::preparation_failed(cause),
     }
@@ -60,6 +71,7 @@ fn swap_component_with(
 fn swap_component_locked(
     request: ComponentSwapRequest<'_>,
     probe_version: impl Fn(&Path) -> Option<String>,
+    settle: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<SwapReport> {
     let bin_dir = trusted_bin_dir(request.bin_dir)?;
     let lock = GenerationLock::acquire(&bin_dir)?;
@@ -132,7 +144,8 @@ fn swap_component_locked(
             &format!(".{name}-version"),
             format!("{}\n", staged.version).as_bytes(),
         )
-    });
+    })
+    .and_then(|()| settle());
     if let Err(cause) = settled {
         report.failure = Some(SwapFailure::Settlement {
             unsettled: vec![name],

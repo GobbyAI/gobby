@@ -139,44 +139,49 @@ fn consumes_exactly_once_with_dispatch_and_turn_markers() -> Result<()> {
     })
 }
 
-#[test]
-fn agent_end_requires_stored_parent() -> Result<()> {
-    with_session("active", async |pool| {
-        let run = RUN.to_string();
-        let attempt = RUN.simple().to_string();
-        let client = pool.get().await?;
-        client
-            .execute(
-                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+/// A run of SESSION with child CHILD, and an agent_end receipt for it whose handoff `author`
+/// wrote.
+async fn run_with_receipt(pool: &Pool, author: Uuid) -> Result<()> {
+    let attempt = RUN.simple().to_string();
+    let client = pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
                  status, parent_session_id)
              VALUES ($1, 'child', $4, 'codex', $5, 10, 'active', $3),
                     ($2, 'successor', $4, 'codex', $5, 11, 'active', $3)",
-                &[&CHILD, &SUCCESSOR, &SESSION, &MACHINE, &PROJECT],
-            )
-            .await?;
-        client.execute(
-            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider, prompt)
+            &[&CHILD, &SUCCESSOR, &SESSION, &MACHINE, &PROJECT],
+        )
+        .await?;
+    client.execute(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider, prompt)
              VALUES ($1, $2, $3, $4, 'codex', 'Fixture child')",
-            &[&RUN, &MACHINE, &SESSION, &CHILD],
-        ).await?;
-        drop(client);
-        record(&pool, CHILD).await?;
-        pool.get().await?.execute(
-            "INSERT INTO session_handoff_deliveries (handoff_id, attempt_id, boundary_kind, continuation_session_id)
+        &[&RUN, &MACHINE, &SESSION, &CHILD],
+    ).await?;
+    drop(client);
+    record(pool, author).await?;
+    pool.get().await?.execute(
+        "INSERT INTO session_handoff_deliveries (handoff_id, attempt_id, boundary_kind, continuation_session_id)
              VALUES ($1, $2, 'agent_end', $3)",
-            &[&HANDOFF, &attempt, &SESSION],
-        ).await?;
-        let read = |caller| {
-            get_handoff(
-                &pool,
-                Some(caller),
-                HandoffRead {
-                    agent_run_id: Some(&run),
-                    ..HandoffRead::default()
-                },
-                None,
-            )
-        };
+        &[&HANDOFF, &attempt, &SESSION],
+    ).await?;
+    Ok(())
+}
+
+async fn read_run(pool: &Pool, caller: Uuid) -> Result<Value, DomainError> {
+    let run = RUN.to_string();
+    let read = HandoffRead {
+        agent_run_id: Some(&run),
+        ..HandoffRead::default()
+    };
+    get_handoff(pool, Some(caller), read, None).await
+}
+
+#[test]
+fn agent_end_requires_stored_parent() -> Result<()> {
+    with_session("active", async |pool| {
+        run_with_receipt(&pool, CHILD).await?;
+        let read = |caller| read_run(&pool, caller);
         let accepted = json!({
             "success": true, "found": true, "handoff_id": HANDOFF, "agent_run_id": RUN,
             "session_id": CHILD, "boundary_kind": "agent_end", "handoff": MARKDOWN
@@ -210,6 +215,32 @@ fn agent_end_requires_stored_parent() -> Result<()> {
                 "session_id": null, "boundary_kind": "agent_end", "handoff": ""})
         );
         assert_eq!(state(&pool).await?.1, 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn agent_end_reads_only_the_run_childs_handoff() -> Result<()> {
+    with_session("active", async |pool| {
+        // The receipt names the run, yet its handoff is another session's.
+        run_with_receipt(&pool, SUCCESSOR).await?;
+        assert_eq!(
+            read_run(&pool, SESSION).await?,
+            json!({"success": true, "found": false, "handoff_id": null, "agent_run_id": RUN,
+                "session_id": null, "boundary_kind": "agent_end", "handoff": ""})
+        );
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE agent_runs SET child_session_id = $2 WHERE id = $1",
+                &[&RUN, &SUCCESSOR],
+            )
+            .await?;
+        assert_eq!(
+            read_run(&pool, SESSION).await?,
+            json!({"success": true, "found": true, "handoff_id": HANDOFF, "agent_run_id": RUN,
+                "session_id": SUCCESSOR, "boundary_kind": "agent_end", "handoff": MARKDOWN})
+        );
         Ok(())
     })
 }

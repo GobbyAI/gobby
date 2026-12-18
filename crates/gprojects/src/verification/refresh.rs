@@ -76,16 +76,9 @@ impl VerificationRefresh {
         if project_id(&marker) != Some(self.project) {
             return Err(RefreshError::ProjectChanged);
         }
-        if marker.get("verification") == Some(&self.verification)
-            || (marker.get("verification").is_none()
-                && self
-                    .verification
-                    .as_object()
-                    .is_some_and(Metadata::is_empty))
-        {
+        if !merge(&mut marker, &self.verification) {
             return Ok(false);
         }
-        marker.insert("verification".to_owned(), self.verification.clone());
         self.require_current(&guard)?;
         guard
             .replace_preserving_mode(&marker, evidence::MAX_FILE_BYTES)
@@ -107,6 +100,26 @@ impl VerificationRefresh {
         }
         Ok(())
     }
+}
+
+/// Merge commands selected without synthesis into a marker read under a guard the
+/// caller already holds on `checkout`. Returns whether the marker changed; the
+/// caller rechecks its binding before writing.
+pub(crate) fn merge_held(checkout: &File, marker: &mut Metadata) -> Result<bool, RefreshError> {
+    let candidates = candidates::generate(evidence::collect(checkout), marker.get("verification"));
+    let verification = candidates::select(&candidates, Synthesis::Off)?;
+    Ok(merge(marker, &verification))
+}
+
+fn merge(marker: &mut Metadata, verification: &Value) -> bool {
+    let unchanged = match marker.get("verification") {
+        Some(current) => current == verification,
+        None => verification.as_object().is_some_and(Metadata::is_empty),
+    };
+    if !unchanged {
+        marker.insert("verification".to_owned(), verification.clone());
+    }
+    !unchanged
 }
 
 fn project_id(marker: &Metadata) -> Option<Uuid> {

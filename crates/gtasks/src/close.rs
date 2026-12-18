@@ -24,6 +24,8 @@ pub(crate) mod repair;
 mod rules;
 mod version_receipts;
 
+pub use envelope_git::dirty_paths;
+
 use std::fmt;
 
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};

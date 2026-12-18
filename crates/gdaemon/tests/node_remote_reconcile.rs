@@ -5,12 +5,14 @@ use gobby_daemon::node_commands::{
     ReportBody, ReportExit,
 };
 use gobby_daemon::nodes::remote_reconcile::{
-    AbsentSettlement, DeadRunState, ExitRunState, ExitSettlement, ExitTerminal, ExitTerminalState,
-    ExitTransition, ReconcilableTerminal, ReconcileDecision, RemoteReconcile, RemoteSweep,
-    SWEEP_CLEANUP_REASON, SweepRun, TerminalKey, TerminalState, fence_proves_stop,
-    select_absent_settlement, select_dead_cleanup, select_unlaunched_exit,
+    AbsentSettlement, ChildLifecycle, DeadRunState, DeadTerminalReason, DeadTerminalRun,
+    ExitRunState, ExitSettlement, ExitTerminal, ExitTerminalState, ExitTransition,
+    ReconcilableTerminal, ReconcileDecision, RemoteReconcile, RemoteSweep, SWEEP_CLEANUP_REASON,
+    SweepRun, TerminalKey, TerminalState, fence_proves_stop, select_absent_settlement,
+    select_dead_cleanup, select_dead_terminal_reason, select_unlaunched_exit,
 };
 use gobby_terminals::repository::State as RowState;
+use gobby_workflows::event::TurnDisposition;
 use serde_json::json;
 
 fn report(revision: u64, agents: &[(&str, &str)]) -> ReportBody {
@@ -590,4 +592,226 @@ fn sweep_reread_cleans_only_a_still_active_run_with_the_fixed_reason() {
             None
         );
     }
+}
+
+const DIED: &str = "terminal session died unexpectedly";
+
+/// A node run whose provider has no SessionEnd and whose bound child completed its
+/// third turn: every guard passes, so it completes.
+fn clean_exit() -> DeadTerminalRun {
+    DeadTerminalRun {
+        interactive: false,
+        exits_without_session_end: true,
+        bound_child: Some(ChildLifecycle {
+            generation: 3,
+            turn_terminal: true,
+            disposition: Some(TurnDisposition::Completed),
+        }),
+        completion_unsettled: false,
+        pending_terminal_action: false,
+        on_this_machine: false,
+    }
+}
+
+fn with_child(change: impl FnOnce(&mut ChildLifecycle)) -> DeadTerminalRun {
+    let mut run = clean_exit();
+    if let Some(child) = run.bound_child.as_mut() {
+        change(child);
+    }
+    run
+}
+
+#[test]
+fn clean_node_exit_completes_attesting_its_generation() {
+    let outcome = select_dead_terminal_reason(&clean_exit());
+
+    assert_eq!(
+        outcome,
+        DeadTerminalReason::CompleteRun {
+            attested_turns: Some(3)
+        }
+    );
+    assert_eq!(outcome.dead_reason(), None);
+}
+
+#[test]
+fn clean_local_exit_completes_without_attested_turns() {
+    let run = DeadTerminalRun {
+        on_this_machine: true,
+        ..clean_exit()
+    };
+
+    assert_eq!(
+        select_dead_terminal_reason(&run),
+        DeadTerminalReason::CompleteRun {
+            attested_turns: None
+        }
+    );
+}
+
+#[test]
+fn each_guard_alone_reports_the_terminal_died() {
+    let cases = [
+        (
+            "interactive",
+            DeadTerminalRun {
+                interactive: true,
+                ..clean_exit()
+            },
+        ),
+        (
+            "provider has SessionEnd",
+            DeadTerminalRun {
+                exits_without_session_end: false,
+                ..clean_exit()
+            },
+        ),
+        (
+            "no bound child",
+            DeadTerminalRun {
+                bound_child: None,
+                ..clean_exit()
+            },
+        ),
+        ("generation 0", with_child(|child| child.generation = 0)),
+        ("open turn", with_child(|child| child.turn_terminal = false)),
+        (
+            "no disposition",
+            with_child(|child| child.disposition = None),
+        ),
+    ];
+
+    for (case, run) in cases {
+        let outcome = select_dead_terminal_reason(&run);
+        assert_eq!(outcome, DeadTerminalReason::Died, "{case}");
+        assert_eq!(outcome.dead_reason().as_deref(), Some(DIED), "{case}");
+    }
+}
+
+#[test]
+fn a_guard_outranks_a_turn_that_ended_without_completing() {
+    let cases = [
+        DeadTerminalRun {
+            interactive: true,
+            ..with_child(|child| child.disposition = Some(TurnDisposition::EndedNonUser))
+        },
+        DeadTerminalRun {
+            exits_without_session_end: false,
+            ..with_child(|child| child.disposition = Some(TurnDisposition::Unknown))
+        },
+    ];
+
+    for run in cases {
+        assert_eq!(select_dead_terminal_reason(&run), DeadTerminalReason::Died);
+    }
+}
+
+#[test]
+fn a_turn_that_ended_without_completing_names_its_disposition() {
+    let cases = [
+        (TurnDisposition::EndedNonUser, "ended_non_user"),
+        (TurnDisposition::UserInterrupted, "user_interrupted"),
+        (TurnDisposition::Unknown, "unknown"),
+    ];
+
+    for (disposition, wire) in cases {
+        let outcome =
+            select_dead_terminal_reason(&with_child(|child| child.disposition = Some(disposition)));
+        assert_eq!(
+            outcome,
+            DeadTerminalReason::EndedWithoutCompleting(disposition)
+        );
+        assert_eq!(
+            outcome.dead_reason(),
+            Some(format!(
+                "agent exited after its last turn ended without completing ({wire})"
+            ))
+        );
+    }
+}
+
+#[test]
+fn an_unfinished_turn_outranks_an_unsettled_completion() {
+    let run = DeadTerminalRun {
+        completion_unsettled: true,
+        pending_terminal_action: true,
+        ..with_child(|child| child.disposition = Some(TurnDisposition::UserInterrupted))
+    };
+
+    assert_eq!(
+        select_dead_terminal_reason(&run),
+        DeadTerminalReason::EndedWithoutCompleting(TurnDisposition::UserInterrupted)
+    );
+}
+
+#[test]
+fn an_unsettled_completion_without_a_termination_owner_fails() {
+    let run = DeadTerminalRun {
+        completion_unsettled: true,
+        ..clean_exit()
+    };
+    let outcome = select_dead_terminal_reason(&run);
+
+    assert_eq!(outcome, DeadTerminalReason::CompletionUnsettled);
+    assert_eq!(
+        outcome.dead_reason().as_deref(),
+        Some("agent exited after its last turn completed, but its completion did not settle")
+    );
+}
+
+#[test]
+fn an_unsettled_completion_with_a_pending_action_awaits_its_owner() {
+    let run = DeadTerminalRun {
+        completion_unsettled: true,
+        pending_terminal_action: true,
+        ..clean_exit()
+    };
+    let outcome = select_dead_terminal_reason(&run);
+
+    assert_eq!(outcome, DeadTerminalReason::AwaitTerminationOwner);
+    assert_eq!(outcome.dead_reason(), None);
+}
+
+#[test]
+fn a_pending_action_alone_still_completes() {
+    let run = DeadTerminalRun {
+        pending_terminal_action: true,
+        ..clean_exit()
+    };
+
+    assert_eq!(
+        select_dead_terminal_reason(&run),
+        DeadTerminalReason::CompleteRun {
+            attested_turns: Some(3)
+        }
+    );
+}
+
+#[test]
+fn clean_exits_give_cleanup_no_reason() {
+    for outcome in [
+        DeadTerminalReason::AwaitTerminationOwner,
+        DeadTerminalReason::CompleteRun {
+            attested_turns: None,
+        },
+        DeadTerminalReason::CompleteRun {
+            attested_turns: Some(3),
+        },
+    ] {
+        let reason = outcome.dead_reason();
+        assert_eq!(
+            select_dead_cleanup(DeadRunState::Active, reason.as_deref()),
+            None
+        );
+    }
+}
+
+#[test]
+fn a_died_outcome_feeds_cleanup_for_an_active_run() {
+    let reason = DeadTerminalReason::Died.dead_reason();
+
+    assert_eq!(
+        select_dead_cleanup(DeadRunState::Active, reason.as_deref()),
+        Some(DIED)
+    );
 }
