@@ -3518,3 +3518,159 @@ async fn first_start_replay_mirrors_each_message_once() {
         "a restart without an index mirrors nothing again"
     );
 }
+
+/// Every file of the saved indexes below `dir`: each base and the journal and checkpoint
+/// beside it. A save that extends an index appends to its journal and rewrites its checkpoint,
+/// and rewrites the base only once the journal outgrows it.
+fn index_files(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for base in index_sidecars(dir) {
+        for suffix in ["", ".journal", ".checkpoint"] {
+            let mut name = base.clone().into_os_string();
+            name.push(suffix);
+            let path = PathBuf::from(name);
+            if path.is_file() {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// The files of the saved indexes below `dir` with their contents, in path order.
+fn index_snapshot(dir: &Path) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>> {
+    let mut saved = Vec::new();
+    for path in index_files(dir) {
+        let bytes = fs::read(&path)?;
+        saved.push((path, bytes));
+    }
+    saved.sort();
+    Ok(saved)
+}
+
+/// Puts back the index files of `saved`, as if every save after it was lost.
+fn rewind_index(dir: &Path, saved: &[(PathBuf, Vec<u8>)]) -> anyhow::Result<()> {
+    for path in index_files(dir) {
+        if !saved.iter().any(|(kept, _)| *kept == path) {
+            fs::remove_file(path)?;
+        }
+    }
+    for (path, bytes) in saved {
+        fs::write(path, bytes)?;
+    }
+    Ok(())
+}
+
+/// A pass whose effects committed but whose index save was lost, because the process stopped
+/// in between, restarts from the older saved index and reads the rest of the transcript again.
+/// It announces no stored token event again and leaves every stored usage row, total and count
+/// as the committed pass left them.
+#[test]
+fn stale_index_replay_repeats_no_token_event() -> anyhow::Result<()> {
+    let live = Live::claude(&[call("msg-1", 10, 5)], Vec::new());
+    support::with_fixture("active", async |pool, _url| {
+        let pool = Arc::new(pool);
+        let (folder, cache) = (TempDir::new()?, TempDir::new()?);
+        let path = live.write(&folder.path().canonicalize()?)?;
+        live.store(&pool).await?;
+        let host = live.host(&pool, &path);
+        // Two passes reach the end of every transcript here.
+        let passes = async |processor: &Processor, label: &str| {
+            for _ in 0..2 {
+                observed(processor.process(support::SESSION, false).await, label);
+            }
+        };
+
+        let first = Processor::new(host.clone(), cache.path().to_path_buf());
+        observed(
+            first.register(support::SESSION, &path, "claude").await,
+            "register",
+        );
+        passes(&first, "first pass").await;
+        let saved = index_snapshot(cache.path())?;
+        assert!(!saved.is_empty(), "the first pass saved an index");
+
+        let more = usage::lines(&[user("question-2", "Next"), call("msg-2", 20, 60)]);
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(more.as_bytes())?;
+        passes(&first, "committed pass").await;
+        drop(first);
+        host.take_events();
+        let committed = stored(&pool).await?;
+        assert_eq!(event_ids(&committed), ["msg-1", "msg-2"]);
+        assert_ne!(
+            index_snapshot(cache.path())?,
+            saved,
+            "the committed pass saved a newer index"
+        );
+
+        rewind_index(cache.path(), &saved)?;
+        let restarted = Processor::new(host.clone(), cache.path().to_path_buf());
+        let registered = restarted.register(support::SESSION, &path, "claude").await;
+        observed(registered, "register after the lost save");
+        passes(&restarted, "replay from the older index").await;
+        let events = host.take_events();
+        let announced = frames(&events);
+        assert!(
+            !announced.iter().any(|frame| frame["type"] == "token_event"),
+            "a replay from the older index announces no stored event again"
+        );
+        assert_eq!(
+            stored(&pool).await?,
+            committed,
+            "a replay from the older index changes no stored usage"
+        );
+        Ok(())
+    })
+}
+
+/// The same lost save over the transcript mirror: a restart from the older index mirrors
+/// nothing the committed pass already mirrored.
+#[tokio::test]
+async fn stale_index_replay_mirrors_nothing_again() {
+    let history = mirror_record("assistant", "history", &["Before the first start"])
+        + &mirror_record("user", "history-question", &["Question"]);
+    let fixture = MirrorFixture::new(&history, Some(FakeMirror::default()), false);
+    let cache = fixture.dir.path().join("cache");
+    let passes = async |processor: &Processor, label: &str| {
+        // Two passes reach the end of every transcript here.
+        for _ in 0..2 {
+            assert!(observed(processor.process(SESSION, false).await, label));
+        }
+        fixture.take_trace()
+    };
+
+    let first = fixture.register().await;
+    passes(&first, "first start").await;
+    let saved = index_snapshot(&cache).unwrap();
+    assert!(!saved.is_empty(), "the first start saved an index");
+
+    let id = assistant_id("live");
+    fixture.append(&mirror_record(
+        "assistant",
+        "live",
+        &["After the first start"],
+    ));
+    fixture.append(&mirror_record("user", "live-question", &["Next"]));
+    let trace = passes(&first, "committed pass").await;
+    assert_eq!(
+        mirror_block_calls(&trace),
+        [&block_call("mirror", &id, &id, 0, "After the first start")]
+    );
+    drop(first);
+    assert_ne!(
+        index_snapshot(&cache).unwrap(),
+        saved,
+        "the committed pass saved a newer index"
+    );
+
+    rewind_index(&cache, &saved).unwrap();
+    let restarted = fixture.register().await;
+    let trace = passes(&restarted, "replay from the older index").await;
+    assert!(
+        mirror_block_calls(&trace).is_empty(),
+        "a replay from the older index mirrors nothing again"
+    );
+}

@@ -163,6 +163,65 @@ pub async fn set_identity_session(
     Ok(())
 }
 
+/// Python's set statement (`storage/communications.py:139-151`): the server merges one
+/// `{conversation_id: session_id}` pair into the targets map, creating the map when it is
+/// missing. Both values are bound parameters.
+const SET_TELEGRAM_AGENT_TARGET: &str = "\
+UPDATE comms_channels \
+SET config_json = jsonb_set(\
+        config_json, '{telegram_agent_targets}', \
+        COALESCE(config_json->'telegram_agent_targets', '{}'::jsonb) \
+            || jsonb_build_object($2::text, $3::text), \
+        true\
+    ), updated_at = now() \
+WHERE id = $1";
+
+/// Python's clear statement (`storage/communications.py:125-137`): the server removes one
+/// key from the targets map, leaving `{}` after the last one. The key is a bound parameter.
+const CLEAR_TELEGRAM_AGENT_TARGET: &str = "\
+UPDATE comms_channels \
+SET config_json = jsonb_set(\
+        config_json, '{telegram_agent_targets}', \
+        COALESCE(config_json->'telegram_agent_targets', '{}'::jsonb) - $2::text, \
+        true\
+    ), updated_at = now() \
+WHERE id = $1";
+
+/// Set (`Some`) or remove (`None`) one key of the channel's
+/// `config_json.telegram_agent_targets` in one statement, leaving every other configuration
+/// key and target alone, as Python's `set_telegram_agent_target` does: the value is the
+/// session id as text, so Python reads the map back unchanged. The server applies the change
+/// to the row's current value, so the configuration is never read here, rewritten whole or
+/// returned.
+pub async fn set_telegram_agent_target(
+    pool: &Pool,
+    channel_id: Uuid,
+    conversation_id: &str,
+    session_id: Option<Uuid>,
+) -> Result<(), StoreError> {
+    let client = pool.get().await?;
+    match session_id {
+        Some(session_id) => {
+            let session_id = session_id.to_string();
+            client
+                .execute(
+                    SET_TELEGRAM_AGENT_TARGET,
+                    &[&channel_id, &conversation_id, &session_id],
+                )
+                .await?;
+        }
+        None => {
+            client
+                .execute(
+                    CLEAR_TELEGRAM_AGENT_TARGET,
+                    &[&channel_id, &conversation_id],
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Python's `list_messages` statement (`storage/communications.py:551-577`): each filter
 /// applies only when given, newest first, then the page.
 const LIST_MESSAGES: &str = "\
