@@ -1118,6 +1118,141 @@ fn find_file_paths_on_long_lines_matches_python() {
     }
 }
 
+/// Long body and acceptance lines through the complete target-coverage lint.
+#[test]
+fn target_coverage_on_long_lines_matches_python() {
+    const HEADER: &str = "> **Plan ID:** semantic-lint\n\n# Semantic Lint\n\n## P1: Work\n`kind: framing`\n\n### 1.1 Implement Work [category: code]\n`kind: deliverable`\n\n";
+    #[allow(clippy::type_complexity)]
+    let cases: &[(
+        &str,
+        &str,
+        usize,
+        &str,
+        &str,
+        &str,
+        usize,
+        &str,
+        &[(&str, &[&str])],
+    )] = &[
+        ("see ", "src/a.py ", 8000, "end", "", "ok ", 1, "", &[]),
+        (
+            "see ",
+            "src/a.py ",
+            8000,
+            "edit src/z.py",
+            "",
+            "ok ",
+            1,
+            "",
+            &[(
+                "target-coverage: section 1.1: line 8: concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: src/z.py. Inventory entries must directly follow the Target/Targets line with no blank line between them \u{2014} a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'.",
+                &["src/z.py"],
+            )],
+        ),
+        (
+            "edit ",
+            "src/a.py ",
+            8000,
+            "end",
+            "",
+            "ok ",
+            1,
+            "",
+            &[(
+                "target-coverage: section 1.1: line 8: concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: src/a.py. Inventory entries must directly follow the Target/Targets line with no blank line between them \u{2014} a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'.",
+                &["src/a.py"],
+            )],
+        ),
+        (
+            "see ",
+            "`src/b.py` ",
+            8000,
+            "then update `src/y.py`",
+            "",
+            "ok ",
+            1,
+            "",
+            &[(
+                "target-coverage: section 1.1: line 8: concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: src/y.py. Inventory entries must directly follow the Target/Targets line with no blank line between them \u{2014} a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'.",
+                &["src/y.py"],
+            )],
+        ),
+        (
+            "see",
+            "",
+            0,
+            "",
+            "",
+            "xfile:",
+            20000,
+            " file: src/late.py",
+            &[(
+                "target-coverage: section 1.1: line 8: concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: src/late.py. Inventory entries must directly follow the Target/Targets line with no blank line between them \u{2014} a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'.",
+                &["src/late.py"],
+            )],
+        ),
+        (
+            "see",
+            "",
+            0,
+            "",
+            "",
+            "xfile:",
+            19999,
+            " behavior: `src/late.py`",
+            &[(
+                "target-coverage: section 1.1: line 8: concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: src/late.py. Inventory entries must directly follow the Target/Targets line with no blank line between them \u{2014} a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'.",
+                &["src/late.py"],
+            )],
+        ),
+        (
+            "see",
+            "",
+            0,
+            "",
+            "Reads ",
+            "file: `x ",
+            10000,
+            " file: src/late.py",
+            &[],
+        ),
+        ("see", "", 0, "", "Reads file: `", "a", 100000, "", &[]),
+    ];
+    for &(prefix, unit, count, suffix, acc_prefix, acc_unit, acc_count, acc_suffix, expected) in
+        cases
+    {
+        let text = format!(
+            "{HEADER}Target: `src/app.py`\n\n{prefix}{}{suffix}\n\n**Acceptance:**\n- 1.1.1 - {acc_prefix}{}{acc_suffix} file: `src/app.py`.\n",
+            unit.repeat(count),
+            acc_unit.repeat(acc_count),
+        );
+        let case = Case {
+            name: "long",
+            text: Box::leak(text.into_boxed_str()),
+            inventory: &[],
+            strict: &[],
+            block: &[],
+            unchanged: &[],
+            body_all: &[],
+            body_default: &[],
+            issues: Vec::new(),
+        };
+        let found = lint(&case)
+            .issues
+            .iter()
+            .map(|issue| (issue.to_error(), issue.details.clone()))
+            .collect::<Vec<_>>();
+        let expected = expected
+            .iter()
+            .map(|&(error, missing)| (error.to_owned(), coverage(missing, &["src/app.py"])))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found, expected,
+            "{prefix:?} {unit:?} x {count} / {acc_prefix:?} {acc_unit:?} x {acc_count}"
+        );
+    }
+}
+
 #[test]
 fn description_targets_match_python() {
     let cases: &[(&str, &[&str], &[&str])] = &[
