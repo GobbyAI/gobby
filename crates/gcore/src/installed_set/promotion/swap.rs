@@ -414,7 +414,7 @@ pub(super) struct PreparedSwap<'a> {
 
 impl<'a> PreparedSwap<'a> {
     pub(super) fn new(request: SwapRequest<'a>) -> io::Result<Self> {
-        let bin_dir = request.bin_dir.canonicalize()?;
+        let bin_dir = trusted_bin_dir(request.bin_dir)?;
         let mut ordered = Vec::with_capacity(SET_MEMBERS.len());
         for name in SET_MEMBERS {
             let mut entries = request
