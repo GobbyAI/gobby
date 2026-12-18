@@ -78,6 +78,8 @@ pub enum TurnEnd {
     Superseded,
     Clear,
     Delete,
+    /// The live session is reset before the conversation's next turn.
+    Reset,
 }
 
 /// This slice uses fixture hosts. Identity lookup is read-only. All other methods
@@ -94,6 +96,11 @@ pub trait TurnHost: Send + Sync {
     ) -> BoxFut<'a, Result<TurnCompletion, String>>;
 
     fn end(&self, target: &TurnIdentity, reason: TurnEnd) -> Result<(), String>;
+
+    /// The model the live session runs, when the host knows it.
+    fn live_model(&self, _target: &TurnIdentity) -> Option<String> {
+        None
+    }
 }
 
 pub struct TurnOutput<'a> {
