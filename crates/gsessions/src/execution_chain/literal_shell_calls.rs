@@ -131,7 +131,8 @@ fn scope_spans(code: &str, matched: Match<'_>) -> Option<Vec<Range<usize>>> {
             end
         }
     };
-    Some(vec![start..end])
+    let span = start..end;
+    Some(vec![span])
 }
 
 /// The offset of a for-of header's last top-level `of`, or None to keep the header whole.
