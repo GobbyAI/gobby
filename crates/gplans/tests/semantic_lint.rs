@@ -836,6 +836,39 @@ fn cases() -> Vec<Case> {
                 coverage(&["src/mark.py", "src/tick.py"], &["src/app.py"]),
             )],
         },
+        Case {
+            name: "other_alphabetic_marks",
+            text: "> **Plan ID:** semantic-lint\n\n# Semantic Lint\n\n## P1: Work\n`kind: framing`\n\n### 1.1 Implement Work [category: code]\n`kind: deliverable`\n\nTarget: `src/app.py`\n\nEdit\u{93e} `src/deva.py` now.\n\u{345}edit `src/ypo.py` and update\u{345} src/after.rs too.\n\n**Acceptance:**\n- 1.1.1 - Reads \u{93e}file: `src/ref.py`. file: `src/app.py`.\n",
+            inventory: &["src/app.py"],
+            strict: &["src/app.py"],
+            block: &["`src/app.py`"],
+            unchanged: &[],
+            body_all: &[
+                "",
+                "Target: `src/app.py`",
+                "",
+                "Edit\u{93e} `src/deva.py` now.",
+                "\u{345}edit `src/ypo.py` and update\u{345} src/after.rs too.",
+                "",
+                "**Acceptance:**",
+                "- 1.1.1 - Reads \u{93e}file: `src/ref.py`. file: `src/app.py`.",
+            ],
+            body_default: &[
+                "",
+                "Target: `src/app.py`",
+                "",
+                "Edit\u{93e} `src/deva.py` now.",
+                "\u{345}edit `src/ypo.py` and update\u{345} src/after.rs too.",
+                "",
+            ],
+            issues: vec![(
+                "target-coverage: section 1.1: line 8: concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: src/after.rs, src/deva.py, src/ref.py, src/ypo.py. Inventory entries must directly follow the Target/Targets line with no blank line between them \u{2014} a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'.",
+                coverage(
+                    &["src/after.rs", "src/deva.py", "src/ref.py", "src/ypo.py"],
+                    &["src/app.py"],
+                ),
+            )],
+        },
     ]
 }
 
@@ -1060,6 +1093,28 @@ fn find_file_paths_in_text_matches_python() {
     ];
     for &(input, expected) in cases {
         assert_eq!(find_file_paths_in_text(input), set(expected), "{input:?}");
+    }
+}
+
+/// Long single lines: the scan stays linear per match and agrees with Python.
+#[test]
+fn find_file_paths_on_long_lines_matches_python() {
+    let cases: &[(&str, usize, &str, &[&str])] = &[
+        ("src/x.py ", 2000, "", &["src/x.py"]),
+        ("a/b.py+", 3000, "", &["b.py"]),
+        ("a+", 100000, " src/late.py", &["src/late.py"]),
+        ("a.+", 5000, " src/late.py", &["src/late.py"]),
+        ("+", 20000, " src/late.py", &["src/late.py"]),
+        ("a@", 10000, " src/late.py", &["src/late.py"]),
+        ("a/+", 3000, " src/late.py", &["src/late.py"]),
+    ];
+    for &(unit, count, suffix, expected) in cases {
+        let input = unit.repeat(count) + suffix;
+        assert_eq!(
+            find_file_paths_in_text(&input),
+            set(expected),
+            "{unit:?} x {count}"
+        );
     }
 }
 
