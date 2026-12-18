@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import subprocess  # nosec B404 # git proves a restored source descends from the runner cut
+import subprocess  # nosec B404 # its error types only; spawn runs git
 import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -38,6 +38,7 @@ from gobby.install.bin_release_identity import (
 )
 from gobby.install.bin_set_coherence import BinarySetCoherenceError, promote_workspace_binary_set
 from gobby.install.version_probe import probe_native_bin_version
+from gobby.utils import spawn
 from gobby.utils.native_bin import IDENTITY_STAMP_NAME, SET_MEMBERS, native_bin_name
 
 # Binaries built before this tag still launch the Python runner, which is retired.
@@ -245,7 +246,7 @@ def _git(checkout: Path, *args: str) -> str | None:
     """A git command's output in checkout, or None when it fails; ambient GIT_* is ignored."""
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     try:
-        result = subprocess.run(  # nosec B603 B607 # fixed git argv, validated operands
+        result = spawn.run(
             ["git", "-C", str(checkout), *args],
             capture_output=True,
             text=True,

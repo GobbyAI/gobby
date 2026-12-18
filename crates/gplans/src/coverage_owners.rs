@@ -13,6 +13,9 @@ pub struct OwnerRecord {
     pub is_epic: bool,
     pub is_closed: bool,
     pub closed_reason: Option<String>,
+    /// The task's recorded commit IDs; a NULL column reads as none.
+    pub commits: Vec<String>,
+    pub seq_num: Option<i64>,
 }
 
 impl FromRow for OwnerRecord {
@@ -24,6 +27,8 @@ impl FromRow for OwnerRecord {
             is_epic: row.try_get("is_epic")?,
             is_closed: row.try_get("is_closed")?,
             closed_reason: row.try_get("closed_reason")?,
+            commits: row.try_get("commits")?,
+            seq_num: row.try_get("seq_num")?,
         })
     }
 }
@@ -49,7 +54,9 @@ pub async fn coverage_owners(
                     ARRAY(SELECT jsonb_array_elements_text(labels)) AS labels,
                     COALESCE(task_type = 'epic', FALSE) AS is_epic,
                     closed_at IS NOT NULL AS is_closed,
-                    closed_reason
+                    closed_reason,
+                    ARRAY(SELECT jsonb_array_elements_text(commits)) AS commits,
+                    seq_num::bigint AS seq_num
                FROM tasks
               WHERE project_id = $1 AND labels ?| $2::text[]
               ORDER BY created_at ASC, priority ASC, created_at DESC, id ASC",

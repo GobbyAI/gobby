@@ -32,6 +32,9 @@ mod sessions_verbs;
 #[path = "sessions_dirty_paths.rs"]
 mod sessions_dirty_paths;
 
+#[path = "sessions_restore.rs"]
+mod sessions_restore;
+
 #[path = "copy_paste.rs"]
 mod copy_paste;
 

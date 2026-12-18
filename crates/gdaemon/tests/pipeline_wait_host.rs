@@ -383,6 +383,32 @@ fn a_failed_steps_execution_rebuilds_its_error() {
     }
 }
 
+/// A native writer's failure marker is the stored error. It wins over the outputs, even a
+/// single string output named `error`, and over the failed steps. A NULL marker keeps the
+/// reads above.
+#[test]
+fn a_stored_failure_marker_is_read_first() {
+    let Some(fx) = Fixture::new() else { return };
+    for (outputs, marker) in [
+        (
+            json!({"error": "an output"}),
+            "Pipeline has failed steps: broken",
+        ),
+        (json!({"partial": true}), "synthetic marker"),
+    ] {
+        let id = fx.execution("failed", Some(outputs), None);
+        fx.step(id, "broken", "failed");
+        fx.query(
+            "UPDATE pipeline_executions SET failure_error = $1 WHERE id = $2 RETURNING id",
+            &[&marker, &id],
+        );
+        assert_eq!(
+            fx.read(id),
+            settled(json!({"status": "failed", "pipeline_name": NAME, "error": marker}))
+        );
+    }
+}
+
 #[test]
 fn a_failed_execution_without_detail_reads_a_fixed_error() {
     let Some(fx) = Fixture::new() else { return };

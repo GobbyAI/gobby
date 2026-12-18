@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import gc
 import logging
 import re
+import threading
 import uuid
 from pathlib import Path
+from typing import Any
 
 import falkordb.asyncio
 import pytest
@@ -23,6 +28,7 @@ from tests.fixtures.falkor_store import isolated_falkor_or_skip
 pytestmark = pytest.mark.unit
 
 _CRATES = Path(__file__).resolve().parents[2] / "crates"
+_STALL_BOUND_SECONDS = 2.0
 
 
 def test_node_labels_match_the_rust_namespace_clear() -> None:
@@ -68,6 +74,89 @@ async def test_wired_lister_reads_the_code_graph_of_the_configured_store(
     assert store.closed
 
 
+@pytest.mark.asyncio
+async def test_listing_builds_the_store_client_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The store client's constructor sends a blocking INFO, so it never runs on the loop."""
+    store = _StubStore({"CodeModule": [[str(uuid.uuid4())]]})
+    monkeypatch.setattr(falkordb.asyncio, "FalkorDB", store.connect)
+
+    await list_graph_namespaces(host="127.0.0.1", port=26379, password="secret")
+
+    assert len(store.connect_threads) == 1
+    assert store.connect_threads[0] != threading.get_ident()
+
+
+@pytest.mark.asyncio
+async def test_a_listing_cancelled_while_its_store_client_builds_still_closes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _StubStore()
+    store.connect_release.clear()
+    monkeypatch.setattr(falkordb.asyncio, "FalkorDB", store.connect)
+
+    listing = asyncio.create_task(
+        list_graph_namespaces(host="127.0.0.1", port=26379, password="secret")
+    )
+    assert await asyncio.to_thread(store.connect_entered.wait, _STALL_BOUND_SECONDS)
+    listing.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await listing
+    store.connect_release.set()
+
+    async with asyncio.timeout(_STALL_BOUND_SECONDS * 2):
+        await store.closed_event.wait()
+    assert listing.cancelled()
+    assert store.queried_labels == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_store_build_raises_its_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _StubStore(connect_error=ConnectionError("graph store down"))
+    monkeypatch.setattr(falkordb.asyncio, "FalkorDB", store.connect)
+
+    with pytest.raises(ConnectionError, match="graph store down"):
+        await list_graph_namespaces(host="127.0.0.1", port=26379, password=None)
+    assert store.queried_labels == []
+    assert not store.closed
+
+
+@pytest.mark.asyncio
+async def test_a_listing_cancelled_while_its_store_build_fails_leaves_no_loop_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _StubStore(connect_error=ConnectionError("refused"))
+    store.connect_release.clear()
+    monkeypatch.setattr(falkordb.asyncio, "FalkorDB", store.connect)
+    loop = asyncio.get_running_loop()
+    reports: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: reports.append(context))
+    try:
+        listing = asyncio.create_task(
+            list_graph_namespaces(host="127.0.0.1", port=26379, password="secret")
+        )
+        assert await asyncio.to_thread(store.connect_entered.wait, _STALL_BOUND_SECONDS)
+        listing.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await listing
+        store.connect_release.set()
+        # The build outlives the listing. Its earlier done callbacks run before this wait returns.
+        building = asyncio.all_tasks() - {asyncio.current_task()}
+        assert building
+        done, _ = await asyncio.wait(building, timeout=_STALL_BOUND_SECONDS * 2)
+        assert done == building
+        del listing, building, done
+        # A task whose error nobody read reports it to the loop when it is collected.
+        gc.collect()
+    finally:
+        loop.set_exception_handler(previous)
+
+    assert reports == []
+    assert not store.closed
+
+
 class _StubResult:
     def __init__(self, rows: list[list[object]]) -> None:
         self.result_set = rows
@@ -94,17 +183,30 @@ class _StubStore:
         *,
         graphs: tuple[str, ...] = (CODE_GRAPH_NAME,),
         query_error: Exception | None = None,
+        connect_error: Exception | None = None,
     ) -> None:
         self.rows = rows or {}
         self.graphs = graphs
         self.query_error = query_error
+        self.connect_error = connect_error
         self.connect_kwargs: dict[str, object] = {}
+        self.connect_threads: list[int] = []
+        self.connect_entered = threading.Event()
+        # Set unless a test holds the constructor; a held one waits at most the bound.
+        self.connect_release = threading.Event()
+        self.connect_release.set()
+        self.closed_event = asyncio.Event()
         self.selected: list[str] = []
         self.queried_labels: list[str] = []
         self.closed = False
 
     def connect(self, **kwargs: object) -> _StubStore:
         self.connect_kwargs = kwargs
+        self.connect_threads.append(threading.get_ident())
+        self.connect_entered.set()
+        self.connect_release.wait(_STALL_BOUND_SECONDS)
+        if self.connect_error is not None:
+            raise self.connect_error
         return self
 
     async def list_graphs(self) -> list[str]:
@@ -116,6 +218,7 @@ class _StubStore:
 
     async def aclose(self) -> None:
         self.closed = True
+        self.closed_event.set()
 
 
 @pytest.mark.asyncio

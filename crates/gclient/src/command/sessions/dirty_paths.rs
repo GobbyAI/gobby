@@ -19,7 +19,8 @@ use crate::command::operator::{
 const SYNTAX: &str = "Usage: gobby sessions approve-dirty-paths [OPTIONS] SESSION_REF PATHS...";
 const COMMAND: &str = "sessions approve-dirty-paths";
 const HELP: &str = "\n\n  Let SESSION_REF write exactly PATHS, dirty with no live owner, in one\n  checkout.\n\n  Agent sessions are refused unless their installed definition exempts them from\n  the configured refusal rules. The daemon accepts the approval only from the\n  bootstrap operator API key, so run `gobby auth login` first. SESSION_REF is a\n  session UUID or <project>#N. Each path stays approved only while its content\n  matches what it is now. A new approval replaces the session's earlier one for\n  the checkout. The approval also clears the session's overlap records for PATHS\n  and retires in-flight calls that ended sessions left in the checkout; the\n  reason is recorded with it.\n\nOptions:\n  --checkout DIRECTORY  Checkout root the paths belong to.  [required]\n  --reason TEXT         Why these paths are released. Recorded with the\n                        approval.  [required]\n  --help                Show this message and exit.\n";
-const LOGIN_HINT: &str = "operator API key unavailable or unregistered; run: gobby auth login";
+pub(super) const LOGIN_HINT: &str =
+    "operator API key unavailable or unregistered; run: gobby auth login";
 const INVALID_ANSWER: &str = "daemon returned an invalid approval response";
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -181,7 +182,7 @@ fn checked_directory(value: &str, cwd: &Path) -> Result<PathBuf, String> {
 
 /// Python's refusal detail: a string `detail` as sent, any other JSON detail (or the whole
 /// object) as compact JSON, else the body text. A server error shows only its reason phrase.
-fn refusal_detail(reply: OperatorReply) -> String {
+pub(super) fn refusal_detail(reply: OperatorReply) -> String {
     if reply.status.is_server_error() {
         return reply
             .status
@@ -264,7 +265,7 @@ fn strings(value: &Value) -> Option<Vec<&str>> {
     value.as_array()?.iter().map(Value::as_str).collect()
 }
 
-fn failure(message: &str) -> OperatorOutput {
+pub(super) fn failure(message: &str) -> OperatorOutput {
     OperatorOutput {
         exit: 1,
         stderr: format!("Error: {}\n", escape_terminal_text(message)),

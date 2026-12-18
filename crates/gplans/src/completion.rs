@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(unix)]
 use std::{borrow::Cow, path::Path};
 
@@ -23,6 +23,9 @@ pub struct CoverageOwner<'a> {
 pub struct SectionCompletion<'a> {
     pub completed: BTreeSet<&'a str>,
     pub executed: BTreeSet<&'a str>,
+    /// Sections not yet completed whose sole, undelivered owner would complete them with a
+    /// landed commit, mapped to that owner's task ID.
+    pub awaiting_proof: BTreeMap<&'a str, String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -82,7 +85,6 @@ pub fn classify_section_completion<'a>(
         if let Some([owner]) = coverage.first().map(|(_, tasks)| tasks.as_slice())
             && owner.project_id == project_id
             && !matches!(owner.closed_reason, Some("superseded" | "wont_do" | "moot"))
-            && ((owner.is_closed && owner.closed_reason == Some("done")) || owner.has_landed_commit)
             && coverage.iter().all(
                 |(_, tasks)| matches!(tasks.as_slice(), [task] if task.task_id == owner.task_id),
             )
@@ -92,7 +94,15 @@ pub fn classify_section_completion<'a>(
                 .iter()
                 .all(|(label, _)| owner_labels.contains(label.as_str()))
             {
-                result.completed.insert(section_id);
+                if (owner.is_closed && owner.closed_reason == Some("done"))
+                    || owner.has_landed_commit
+                {
+                    result.completed.insert(section_id);
+                } else {
+                    result
+                        .awaiting_proof
+                        .insert(section_id, owner.task_id.to_owned());
+                }
             }
         }
     }

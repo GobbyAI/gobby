@@ -21,6 +21,10 @@ use crate::family::lifecycle::{Activation, HookError, SpawnKind, StopFailure, St
 
 pub mod multipart;
 
+/// A body check run before a forward to the proxy: `Some` is the answer that refuses the
+/// forward, `None` lets it go. The answer repeats nothing of the body.
+pub type ForwardScreen = fn(&[u8]) -> Option<Response<Body>>;
+
 /// A boxed future that may borrow from the family or the request state for `'a`.
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -228,6 +232,13 @@ pub trait RouteFamily<S>: Send + Sync {
     /// caller. False sends the preflight on its usual path.
     fn preflight_owned(&self, _method: &Method, _path: &str) -> bool {
         false
+    }
+    /// The check `method` on the decoded `path` must pass before any forward to the proxy.
+    /// The front door reads the body within its bound and answers with the check's refusal
+    /// instead of forwarding; a native handler of a claimed request reads the body unchanged.
+    /// `None`, the default, forwards the request unread.
+    fn forward_screen(&self, _method: &Method, _path: &str) -> Option<ForwardScreen> {
+        None
     }
     /// What the family's routes serve to a caller confined to one project by a class B
     /// cookie. `None` refuses that caller on every route of the family.

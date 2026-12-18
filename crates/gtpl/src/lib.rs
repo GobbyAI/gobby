@@ -34,8 +34,8 @@ pub use definition_store::fenced::{
 };
 pub use definition_store::{
     DefinitionUnread, EffectiveAgentDefinition, ReadFailed as AgentDefinitionReadError,
-    enabled_definition, read_effective_agent_definition, read_named_agent_definition,
-    read_named_agent_definition_in,
+    enabled_definition, enabled_definition_in, read_effective_agent_definition,
+    read_named_agent_definition, read_named_agent_definition_in,
 };
 
 /// Decode definition YAML into JSON, resolving YAML map merges.

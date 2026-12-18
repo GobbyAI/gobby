@@ -8,6 +8,9 @@ use super::cli_golden::CliGolden;
 use super::{projects, OperatorClient, OperatorOutput};
 use crate::mock_daemon::MockDaemon;
 
+#[path = "projects_repair_verb.rs"]
+mod repair;
+
 const PROJECT: &str = "c5b00000-0000-4000-8000-000000000001";
 const CREATED: &str = "2026-01-01T00:00:00+00:00";
 const ROOT: &str = "/synthetic/checkout";

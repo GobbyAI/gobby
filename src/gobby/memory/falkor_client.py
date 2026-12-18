@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import functools
 import hashlib
 import inspect
 import logging
@@ -187,8 +188,21 @@ async def _maybe_await(value: Any) -> Any:
     return value
 
 
+async def _close_handle(target: Any) -> bool:
+    """Close one client object; False when it has no close method."""
+    close = getattr(target, "aclose", None) or getattr(target, "close", None)
+    if close is None:
+        return False
+    await _maybe_await(close())
+    return True
+
+
 class FalkorClient:
     """Async FalkorDB client for graph operations."""
+
+    # Class defaults, so a client made without __init__ (test doubles) has them too.
+    _connecting: asyncio.Task[Exception | None] | None = None
+    _closing = False
 
     def __init__(
         self,
@@ -218,37 +232,83 @@ class FalkorClient:
             socket_timeout=timeout,
             decode_responses=True,
         )
-        self._db: Any = FalkorDB(
+        # FalkorDB's constructor sends a blocking INFO, so it runs on first use, in a thread.
+        self._build_db: Callable[[], Any] = functools.partial(
+            FalkorDB,
             host=host,
             port=port,
             password=password,
             socket_timeout=timeout,
             connection_pool=self._pool,
         )
-        self._graph: Any = self._db.select_graph(graph_name)
+        self._db: Any = None
+        self._graph: Any = None
+
+    async def _connected_graph(self) -> Any:
+        """The graph handle, built once; concurrent first uses share one build."""
+        if self._closing:
+            raise FalkorConnectionError("FalkorDB client is closed")
+        if self._graph is not None:
+            return self._graph
+        build = self._connecting
+        if build is None:
+            build = asyncio.create_task(self._build(), name="falkordb-build")
+            build.add_done_callback(self._build_ended)
+            self._connecting = build
+        try:
+            # A cancelled caller leaves the build running; it owns its result until it ends.
+            if (failure := await asyncio.shield(build)) is not None:
+                raise failure
+        except redis.exceptions.TimeoutError as exc:
+            raise FalkorTimeoutError(
+                f"FalkorDB connect timed out after {self._timeout:g}s: {exc}"
+            ) from exc
+        except redis.exceptions.ConnectionError as exc:
+            raise FalkorConnectionError(f"FalkorDB connection failed: {exc}") from exc
+        except redis.exceptions.ResponseError as exc:
+            _raise_mapped_response_error(exc)
+        if self._closing:
+            raise FalkorConnectionError("FalkorDB client is closed")
+        return self._graph
+
+    async def _build(self) -> Exception | None:
+        """Build the handle and return any failure: a shield whose caller left logs a raise."""
+        try:
+            db = await asyncio.to_thread(self._build_db)
+            if self._closing:
+                # close() began while this ran and may since have been cancelled: this owns db.
+                await _close_handle(db)
+                return FalkorConnectionError("FalkorDB client is closed")
+            self._db = db
+            self._graph = db.select_graph(self._graph_name)
+        except Exception as exc:
+            return exc
+        return None
+
+    def _build_ended(self, build: asyncio.Task[Exception | None]) -> None:
+        """Allow a retry after a build that failed or was cancelled."""
+        if (build.cancelled() or build.result() is not None) and self._connecting is build:
+            self._connecting = None
 
     @property
     def base_url(self) -> str:
         return f"redis://{self._host}:{self._port}"
 
     async def close(self) -> None:
-        """Close the underlying FalkorDB connection."""
-        targets = (
-            getattr(self, "_db", None),
-            getattr(getattr(self, "_db", None), "connection", None),
-            getattr(self, "_client", None),
-        )
+        """Close the underlying FalkorDB connection, after any build still in flight."""
+        self._closing = True
         try:
+            if self._connecting is not None:
+                # A build returns its failure; one that succeeds now closes its own db.
+                await asyncio.shield(self._connecting)
+            targets = (
+                getattr(self, "_db", None),
+                getattr(getattr(self, "_db", None), "connection", None),
+                getattr(self, "_client", None),
+            )
             for target in targets:
-                if target is None:
-                    continue
-                close = getattr(target, "aclose", None) or getattr(target, "close", None)
-                if close is None:
-                    continue
-                result = close()
-                if inspect.isawaitable(result):
-                    await result
-                return
+                if target is not None and await _close_handle(target):
+                    return
         finally:
             await self._pool.aclose()
 
@@ -268,7 +328,8 @@ class FalkorClient:
         token = _query_trace.set(trace)
         cancelled = False
         try:
-            result = await self._graph.query(cypher, params, timeout=self._query_timeout_ms)
+            graph = await self._connected_graph()
+            result = await graph.query(cypher, params, timeout=self._query_timeout_ms)
         except asyncio.CancelledError:
             cancelled = True
             stage_timing.record("falkor_query_cancelled", 0.0)
@@ -449,6 +510,7 @@ class FalkorClient:
         await self._wait_for_unique_constraint(label, prop)
 
     async def _execute_command(self, *parts: Any) -> Any:
+        await self._connected_graph()
         targets = (
             getattr(self, "_db", None),
             getattr(getattr(self, "_db", None), "connection", None),

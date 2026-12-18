@@ -36,6 +36,10 @@ pub struct ServerSpec {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_hook: Option<String>,
+    /// The template's stored `runtime_launch` declaration, unvalidated. The launch checks it
+    /// before any process starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_launch: Option<Value>,
     /// The HTTP or SSE endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -56,6 +60,7 @@ impl fmt::Debug for ServerSpec {
             .field("args", &self.args.len())
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
             .field("runtime_hook", &self.runtime_hook.is_some())
+            .field("runtime_launch", &self.runtime_launch.is_some())
             .field("url", &self.url.is_some())
             .field("header_names", &self.headers.keys().collect::<Vec<_>>())
             .field("connect_timeout_ms", &self.connect_timeout_ms)

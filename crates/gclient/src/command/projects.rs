@@ -6,12 +6,12 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use gobby_core::machine::read_machine_id_from_home;
-use gobby_core::project::{find_project_root, read_project_id};
-use reqwest::Method;
+use gobby_core::project::{find_project_root, read_project_id, PERSONAL_PROJECT_ID};
+use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{escape_terminal_text, OperatorClient, OperatorOutput};
+use super::{escape_terminal_text, status_error, OperatorClient, OperatorOutput, OperatorReply};
 use crate::command::CommandError;
 
 const GROUP_USAGE: &str = "Usage: gobby projects [OPTIONS] COMMAND [ARGS]...\n";
@@ -94,6 +94,24 @@ Options:
 ";
 const REBIND_CACHE_HINT: &str = "Note: a running daemon caches each project's root until it \
                                  restarts; run `gobby restart` so it uses the new checkout.\n";
+const REPAIR_USAGE: &str = "Usage: gobby projects repair [OPTIONS]\n";
+const REPAIR_HELP: &str = "
+  Repair checkout/marker drift from the current directory.
+
+  Without --fix, prints issues found. With --fix, registers a missing checkout
+  only when the cwd marker is valid at this root.
+
+Options:
+  --fix   Apply fixes (default is dry-run)
+  --help  Show this message and exit.
+";
+/// The projects that own no checkout: orphaned, migrated, global and personal.
+const CHECKOUT_FREE: [&str; 4] = [
+    "00000000-0000-0000-0000-000000000000",
+    "00000000-0000-0000-0000-000000000001",
+    "00000000-0000-0000-0000-000000000002",
+    PERSONAL_PROJECT_ID,
+];
 const INCLUDE_DELETED: &[(&str, &str)] = &[("include_deleted", "true")];
 /// Names that can be neither renamed, deleted nor taken. The daemon's PATCH does not check them.
 const SYSTEM_NAMES: [&str; 5] = ["_orphaned", "_migrated", "_personal", "_global", "gobby"];
@@ -121,6 +139,7 @@ pub async fn run(
         "delete" => delete(rest, client).await,
         "purge" => purge(rest, client).await,
         "rebind" => rebind(rest, cwd, gobby_home, client).await,
+        "repair" => repair(rest, cwd, gobby_home, client).await,
         option if option.starts_with('-') => return no_such_option(GROUP_USAGE, "", option),
         name => return usage_error(GROUP_USAGE, "", &format!("No such command '{name}'.")),
     };
@@ -413,6 +432,151 @@ async fn rebind(
         ),
         ..OperatorOutput::default()
     })
+}
+
+/// Report, or with `--fix` register, this machine's checkout of the project marked at the working
+/// directory. The daemon checks the root against isolation paths and overlays only when it
+/// registers; no route offers that check to a dry run.
+async fn repair(
+    arguments: &[String],
+    cwd: &Path,
+    gobby_home: &Path,
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
+    let parsed = match Arguments::parse(arguments, &["--fix"], REPAIR_USAGE, " repair") {
+        Ok(parsed) => parsed,
+        Err(output) => return Ok(output),
+    };
+    if parsed.has("--help") {
+        return Ok(help(REPAIR_USAGE, REPAIR_HELP));
+    }
+    if !parsed.positions.is_empty() {
+        return Ok(extra_arguments(REPAIR_USAGE, " repair", &parsed.positions));
+    }
+    read_machine_id_from_home(gobby_home)
+        .map_err(|_| refusal("Local machine ID is unavailable".to_owned()))?;
+    let root = root_candidate(cwd);
+    let invalid_root = || {
+        refusal(format!(
+            "checkout root '{}' is not a platform-local normalized absolute path",
+            root.display()
+        ))
+    };
+    if !root.is_absolute() || !root.is_dir() {
+        return Err(invalid_root());
+    }
+    let marker = root.join(".gobby").join("project.json");
+    if !marker.exists() {
+        return Ok(OperatorOutput {
+            exit: 1,
+            stdout: "Run 'gobby init' to initialize a project here.\n".to_owned(),
+            stderr: "No .gobby/project.json found in current directory.\n".to_owned(),
+        });
+    }
+    let local: Value = std::fs::read_to_string(&marker)
+        .map_err(|error| error.to_string())
+        .and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string()))
+        .map_err(|error| refusal(format!("Failed to read project.json: {error}")))?;
+    let id = local
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| refusal("project.json missing 'id' field.".to_owned()))?;
+    let unknown = || OperatorOutput {
+        exit: 1,
+        stdout: "The project may have been deleted. Run 'gobby init' to re-register.\n".to_owned(),
+        stderr: format!(
+            "Project {} not found in database.\n",
+            escape_terminal_text(id)
+        ),
+    };
+    // Python finds no project for an ID that is not a UUID, so none is sent to the daemon.
+    let Ok(uuid) = Uuid::parse_str(id) else {
+        return Ok(unknown());
+    };
+    // Compared in canonical form, so another spelling of a sentinel is refused too.
+    let uuid = uuid.to_string();
+    if CHECKOUT_FREE.contains(&uuid.as_str()) {
+        return Err(refusal(format!(
+            "checkout-free sentinel project {uuid} cannot own a checkout"
+        )));
+    }
+    let reply = client
+        .request(Method::GET, &["api", "projects", &uuid], &[], None, None)
+        .await?;
+    if reply.status == StatusCode::NOT_FOUND {
+        return Ok(unknown());
+    }
+    let row = reply_json(reply)?;
+    let name = text(&row, "name")?;
+    let canonical = std::fs::canonicalize(&root).map_err(|_| invalid_root())?;
+    let canonical = canonical
+        .to_str()
+        .ok_or_else(|| refusal("checkout root is not UTF-8".to_owned()))?;
+    let (shown_name, shown_root) = (escape_terminal_text(name), escape_terminal_text(canonical));
+    let stdout = match checkout_root(&row)? {
+        Some(existing) if existing == canonical => "No drift.\n".to_owned(),
+        Some(existing) => {
+            return Ok(OperatorOutput {
+                exit: 1,
+                stderr: format!(
+                    "Local checkout is {}; cwd is {shown_root}. Use `gobby projects rebind {} {}`.\n",
+                    escape_terminal_text(existing),
+                    escape_terminal_text(&shell_word(name)),
+                    escape_terminal_text(&shell_word(canonical)),
+                ),
+                ..OperatorOutput::default()
+            });
+        }
+        None if !parsed.has("--fix") => format!(
+            "Missing local checkout for {shown_name} at {shown_root}.\n\
+             Run with --fix to register this checkout.\n"
+        ),
+        None => {
+            let reply = client
+                .request(
+                    Method::POST,
+                    &["api", "projects", &uuid, "checkouts"],
+                    &[],
+                    None,
+                    Some(&json!({"root_path": canonical})),
+                )
+                .await?;
+            let reply = reply_json(reply)?;
+            let created = checkout_root(&reply)?
+                .ok_or_else(|| CommandError::connection("daemon returned no checkout"))?;
+            format!(
+                "Created local checkout for {shown_name} at {}.\n",
+                escape_terminal_text(created)
+            )
+        }
+    };
+    Ok(OperatorOutput {
+        stdout,
+        ..OperatorOutput::default()
+    })
+}
+
+/// A reply's JSON. Any 5xx is described by its status alone, because its body can quote backend
+/// output.
+fn reply_json(reply: OperatorReply) -> Result<Value, CommandError> {
+    if reply.status.is_server_error() {
+        return Err(CommandError {
+            code: 1,
+            message: status_error(reply.status),
+        });
+    }
+    reply.into_json()
+}
+
+/// `word` as one shell word, quoted as Python's `shlex.quote` quotes it.
+fn shell_word(word: &str) -> Cow<'_, str> {
+    let plain =
+        |character: char| character.is_ascii_alphanumeric() || "@%+=:,./_-".contains(character);
+    if !word.is_empty() && word.chars().all(plain) {
+        return Cow::Borrowed(word);
+    }
+    Cow::Owned(format!("'{}'", word.replace('\'', r#"'"'"'"#)))
 }
 
 /// An absolute path without `.` and `..`. The daemon refuses any other path, so it is sent as is.

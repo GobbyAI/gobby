@@ -16,11 +16,12 @@ use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{Method, Request, StatusCode};
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement, LauncherScope, Refusal};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_runtime::RuntimeFamily;
 use gobby_runtime::secret_write;
 use gobby_runtime::secrets::SecretStore;
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_postgres::{Client, NoTls};
@@ -29,6 +30,7 @@ use uuid::Uuid;
 use super::common::{
     TestDb, api_key_admission, call, claims, database_case, family, json_body, pool,
 };
+use super::secret_scope::python_store;
 
 const SECRETS: &str = "/api/config/secrets";
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
@@ -724,8 +726,10 @@ async fn failed_first_save_leaves_only_a_reusable_key_file() -> Result<()> {
 /// with the generic 500 and write nothing.
 async fn assert_embedding_secret_held(hub: &Hub, case: &str) -> Result<()> {
     let before = hub.state().await?;
-    let save = json!({"name": " Embeddings_API_Key ", "value": "after"});
-    assert_eq!(hub.save(&save).await?, internal(), "save, {case}");
+    for project in [Value::Null, json!(GLOBAL_PROJECT_ID)] {
+        let save = json!({"name": " Embeddings_API_Key ", "value": "after", "project_id": project});
+        assert_eq!(hub.save(&save).await?, internal(), "save, {case}");
+    }
     assert_eq!(
         hub.delete("Embeddings_API_Key").await?,
         internal(),
@@ -1031,6 +1035,194 @@ async fn invalid_bodies_are_422() -> Result<()> {
     .await
 }
 
+/// Every row but those in `project`'s scope, as [`Hub::state`] gives them.
+async fn state_outside(hub: &Hub, project: Uuid) -> Result<Vec<String>> {
+    let project = project.to_string();
+    let mut rows = hub.state().await?;
+    rows.retain(|row| !row.ends_with(&project));
+    Ok(rows)
+}
+
+#[tokio::test]
+async fn save_writes_the_given_projects_secret() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::new(db).await?;
+        let project = Uuid::new_v4();
+        db.seed_project(project).await?;
+        hub.seed_secret("bound", "global-value").await?;
+        hub.seed_config(QDRANT, r#""$secret:bound""#).await?;
+        let before = hub.state().await?;
+
+        // A config key references the global secret of this name. The project's own secret
+        // is no part of the config, so neither that secret nor the revision moves.
+        let answer = hub
+            .save(&json!({
+                "name": " Bound ", "value": "project-value",
+                "category": "mcp_server", "description": "Mine", "project_id": project,
+            }))
+            .await?;
+        assert_eq!(
+            saved_as(&answer),
+            (
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "name": "bound",
+                    "category": "mcp_server",
+                    "description": "Mine",
+                    "project_id": project,
+                    "scope": "project",
+                }),
+            )
+        );
+        assert!(
+            state_outside(&hub, project).await? == before,
+            "the project save changed something outside its scope"
+        );
+
+        let again = hub
+            .save(&json!({"name": "bound", "value": "project-update", "project_id": project}))
+            .await?;
+        assert_eq!(
+            again.1["secret"]["id"], answer.1["secret"]["id"],
+            "the second save made a new row"
+        );
+        assert!(
+            state_outside(&hub, project).await? == before,
+            "the project update changed something outside its scope"
+        );
+
+        let answers = python_store(
+            &db.url,
+            hub.home.path(),
+            &json!([
+                ["get", "bound", project, null],
+                ["get", "bound", null, null]
+            ]),
+        )
+        .await?;
+        assert!(
+            answers == json!(["project-update", "global-value"]),
+            "Python does not read the saved value in each scope"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_null_or_global_project_saves_the_global_secret() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::new(db).await?;
+        hub.seed_secret("bound", "before").await?;
+        hub.seed_config(QDRANT, r#""$secret:bound""#).await?;
+
+        // The global project's own id is still a config change of the keys that reference
+        // the secret, so the revision moves as it does with no project.
+        let mut revision = REVISION;
+        for (project, value) in [(Value::Null, "first"), (json!(GLOBAL_PROJECT_ID), "second")] {
+            let answer = hub
+                .save(&json!({"name": "bound", "value": value, "project_id": project}))
+                .await?;
+            assert_eq!(
+                saved_as(&answer),
+                saved(
+                    "bound",
+                    "general",
+                    Some(&format!("Config secret for {QDRANT}"))
+                )
+            );
+            revision += 1;
+            assert_eq!(hub.revision().await?, revision);
+            assert!(
+                hub.store.secret("bound").await?.as_deref() == Some(value),
+                "the global secret is not saved"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_unusable_project_saves_nothing() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::new(db).await?;
+        let before = hub.state().await?;
+
+        let invalid = detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid secret request");
+        for project in [
+            r#""""#,
+            r#""not-a-project""#,
+            r#""00000000-0000-0000-0000-00000000000""#,
+            r#""\ud800""#,
+            "1",
+            "false",
+            "[]",
+            "{}",
+        ] {
+            let body = format!(r#"{{"name": "mine", "value": "lost", "project_id": {project}}}"#);
+            assert_eq!(
+                hub.send(Method::POST, SECRETS, Some(body)).await?,
+                invalid,
+                "{project}"
+            );
+        }
+
+        let deleted = Uuid::new_v4();
+        db.seed_project(deleted).await?;
+        db.retire_project(deleted).await?;
+        for (label, project) in [("absent", Uuid::new_v4()), ("deleted", deleted)] {
+            let answer = hub
+                .save(&json!({"name": "mine", "value": "lost", "project_id": project}))
+                .await?;
+            assert_eq!(
+                answer,
+                detail(StatusCode::BAD_REQUEST, "Unknown project"),
+                "{label}"
+            );
+        }
+
+        let project = Uuid::new_v4();
+        db.seed_project(project).await?;
+        for (name, category, expected) in [
+            ("mine", "invalid", bad_category("invalid")),
+            ("2nd", "general", detail(StatusCode::BAD_REQUEST, BAD_NAME)),
+        ] {
+            let answer = hub
+                .save(&json!({
+                    "name": name, "value": "lost", "category": category, "project_id": project,
+                }))
+                .await?;
+            assert_eq!(answer, expected);
+        }
+        assert!(
+            hub.state().await? == before,
+            "a refused save wrote something"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// A save names its project in the body, so admission alone keeps a caller that is confined
+/// to one project from saving any project's secret.
+#[tokio::test]
+async fn project_scoped_callers_cannot_save() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::new(db).await?;
+        let mut served = Vec::new();
+        for (label, admission) in admissions() {
+            if hub.serves_to(&Method::POST, SECRETS, admission)? {
+                served.push(label);
+            }
+        }
+        assert_eq!(served, ["api_key", "browser"]);
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn unreadable_bodies_write_nothing() -> Result<()> {
     database_case(async |db| {
@@ -1217,4 +1409,83 @@ async fn proxied_deletions_are_checked() -> Result<()> {
         Ok(())
     })
     .await
+}
+
+/// `body` in UTF-16 little-endian after its byte order mark, which `json.loads` reads.
+fn utf16(body: &str) -> Vec<u8> {
+    let mut bytes = vec![0xff, 0xfe];
+    bytes.extend(body.encode_utf16().flat_map(u16::to_le_bytes));
+    bytes
+}
+
+/// The family's screen of a save before a forward to Python reads the body as `json.loads`
+/// does and lets through only an object whose `project_id` names the global scope. Duplicate
+/// keys take their last value, as in Python.
+#[tokio::test]
+async fn only_plainly_global_saves_pass_the_forward_screen() -> Result<()> {
+    let home = TempDir::new()?;
+    let pool = Arc::new(Pool::build(
+        "postgresql://test@127.0.0.1:1/test",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-secret-screen-test".into(),
+            acquire_timeout: std::time::Duration::from_secs(1),
+        },
+    )?);
+    let family = RuntimeFamily::new(pool, home.path().to_owned());
+    let screen = |method: Method, path: &str| {
+        <RuntimeFamily as RouteFamily<()>>::forward_screen(&family, &method, path)
+    };
+    assert!(
+        screen(Method::GET, SECRETS).is_none()
+            && screen(Method::POST, "/api/config/secrets/k").is_none(),
+        "a route other than the save is screened"
+    );
+    let save = screen(Method::POST, SECRETS).expect("the save is screened");
+    let project = Uuid::new_v4();
+    let global =
+        |selector: &str| format!(r#"{{"name": "k", "value": "v", "project_id": {selector}}}"#);
+    let forwarded = [
+        br#"{"name": "k", "value": "v"}"#.to_vec(),
+        global("null").into_bytes(),
+        global(&format!(r#""{GLOBAL_PROJECT_ID}""#)).into_bytes(),
+        global(&format!(r#""{}""#, GLOBAL_PROJECT_ID.to_uppercase())).into_bytes(),
+        format!(r#"{{"project_id": "{project}", "name": "k", "value": "v", "project_id": null}}"#)
+            .into_bytes(),
+        utf16(&global("null")),
+    ];
+    let refused = [
+        global(&format!(r#""{project}""#)).into_bytes(),
+        format!(r#"{{"project_id": null, "name": "k", "value": "v", "project_id": "{project}"}}"#)
+            .into_bytes(),
+        utf16(&global(&format!(r#""{project}""#))),
+        global(r#""mine""#).into_bytes(),
+        b"[]".to_vec(),
+        br#""text""#.to_vec(),
+        b"not json".to_vec(),
+        Vec::new(),
+        b"\xff{}".to_vec(),
+    ];
+    let mut answers = Vec::new();
+    for body in forwarded.iter().chain(&refused) {
+        answers.push(match save(body) {
+            None => None,
+            Some(response) => {
+                let status = response.status();
+                let bytes = response.into_body().collect().await?.to_bytes();
+                Some((status, serde_json::from_slice::<Value>(&bytes)?))
+            }
+        });
+    }
+    let refusal = Some((
+        StatusCode::BAD_REQUEST,
+        json!({"detail": "A project-scoped secret save is served natively only"}),
+    ));
+    let expected: Vec<_> = forwarded
+        .iter()
+        .map(|_| None)
+        .chain(refused.iter().map(|_| refusal.clone()))
+        .collect();
+    assert!(answers == expected, "a save is screened against its scope");
+    Ok(())
 }

@@ -1,7 +1,11 @@
-//! `redact_and_bound` scrubs secrets, then cuts the text to a character bound, as Python's
+//! `redact_and_bound` scrubs secrets, then cuts the text to a character bound, and
+//! `redact_for_attachment` scrubs secrets and omits text over the byte cap, as Python's
 //! `src/gobby/communications/redaction.py` does.
 
-use gobby_comms::redaction::{BoundTooSmall, TRUNCATION_MARKER, redact_and_bound};
+use gobby_core::redaction::{
+    BoundTooSmall, MAX_LOG_ATTACHMENT_BYTES, TRUNCATION_MARKER, redact_and_bound,
+    redact_for_attachment,
+};
 
 /// Text inside the bound comes back as it went in.
 #[test]
@@ -78,4 +82,23 @@ fn redaction_runs_before_the_cut() {
     );
     assert_eq!(bounded.chars().count(), 512);
     assert!(bounded.ends_with(TRUNCATION_MARKER));
+}
+
+/// An attachment is scrubbed but never cut: past the byte cap it is omitted whole.
+#[test]
+fn attachments_are_scrubbed_and_capped_in_utf8_bytes() {
+    assert_eq!(
+        redact_for_attachment("line one\n"),
+        Some("line one\n".to_owned())
+    );
+    assert_eq!(
+        redact_for_attachment("get https://api.telegram.org/bot123:SYNTHETIC/getMe\n"),
+        Some("get https://api.telegram.org/bot<redacted>/getMe\n".to_owned())
+    );
+    let at_cap = "x".repeat(MAX_LOG_ATTACHMENT_BYTES);
+    assert_eq!(redact_for_attachment(&at_cap), Some(at_cap.clone()));
+    assert_eq!(redact_for_attachment(&format!("{at_cap}x")), None);
+    let wide = "✓".repeat(MAX_LOG_ATTACHMENT_BYTES / 3 + 1);
+    assert!(wide.chars().count() < MAX_LOG_ATTACHMENT_BYTES);
+    assert_eq!(redact_for_attachment(&wide), None);
 }

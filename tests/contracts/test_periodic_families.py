@@ -33,6 +33,7 @@ from gobby.config.app import DaemonConfig
 from gobby.llm import model_registry
 from gobby.llm.model_registry import ModelInfo
 from gobby.mcp_proxy import oauth_keepalive
+from gobby.memory.falkor_client import FalkorClient
 from gobby.providers.capabilities.collectors.base import SourceSpec
 from gobby.providers.capabilities.models import ProviderSnapshot
 from gobby.providers.capabilities.refresh import CapabilityRefreshCoordinator
@@ -41,10 +42,12 @@ from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.hub.write_fence import RawRoute
 from gobby.worker.gate import owner_scope
 from gobby.worker.periodic import families, runtime, steps
+from tests import falkordb_fakes
 from tests.config_runtime_helpers import static_runtime_capture
 from tests.contracts import periodic_corpus
 from tests.contracts.periodic_corpus import IsShutdownRequested, LoopRun, Sleep
 from tests.contracts.recorder_v3 import RunDatabase
+from tests.falkordb_fakes import FalkorEdge
 
 PERIODIC = Path(__file__).parent / "periodic"
 CASES: dict[str, Any] = json.loads((PERIODIC / "cases" / "families.json").read_text())
@@ -53,8 +56,9 @@ MODEL_METADATA = "model-metadata-refresh"
 CAPABILITY_REFRESH = "provider-capability-refresh"
 OAUTH_KEEPALIVE = "mcp-oauth-keepalive"
 CODE_INDEX = "code-index-maintenance"
-HUB_ONLY_GROUPS = (MODEL_METADATA, CAPABILITY_REFRESH, CODE_INDEX)
-FAMILY_GROUPS = (MODEL_METADATA, CAPABILITY_REFRESH, OAUTH_KEEPALIVE, CODE_INDEX)
+SERVICE_HEALTH = "service-health"
+HUB_ONLY_GROUPS = (MODEL_METADATA, CAPABILITY_REFRESH, CODE_INDEX, SERVICE_HEALTH)
+FAMILY_GROUPS = (MODEL_METADATA, CAPABILITY_REFRESH, OAUTH_KEEPALIVE, CODE_INDEX, SERVICE_HEALTH)
 
 GENERATION = 1
 FINISH_BOUND_SECONDS = 60.0
@@ -609,6 +613,202 @@ async def test_oauth_keepalive_pass_failure_is_caught_and_the_next_iteration_run
 
     assert manager.mcp_db_manager.listings == 2
     assert [reply["ok"] for reply in (*failed, *after)] == [True, True]
+
+
+# Service health.
+
+
+@pytest.fixture(autouse=True)
+def falkordb(monkeypatch: pytest.MonkeyPatch) -> FalkorEdge:
+    """No test here reaches the graph service: every client builds on the fake package."""
+    return falkordb_fakes.install(monkeypatch)
+
+
+def graph_config(password: str | None = "synthetic-graph-password") -> DaemonConfig:
+    config = DaemonConfig()
+    config.databases.falkordb.password = password
+    return config
+
+
+async def never_answers(_client: FalkorClient) -> bool:
+    """A hung graph service: the connection is up and no reply ever comes."""
+    await asyncio.Event().wait()
+    return True
+
+
+async def test_service_health_marks_an_unanswered_ping_and_clears_it_on_recovery() -> None:
+    owner = owner_of(config=graph_config())
+    ping = mock.AsyncMock(side_effect=[False, True])
+
+    with mock.patch.object(FalkorClient, "ping", ping):
+        async with scheduled(owner) as plan:
+            assert SERVICE_HEALTH in plan.plans, "the worker serves the service-health group"
+            failed = await plan.run_attempt(SERVICE_HEALTH, 1)
+            after_failure = set(owner.degraded_services)
+            recovered = await plan.run_attempt(SERVICE_HEALTH, 2)
+
+    assert after_failure == {"falkordb"}
+    assert owner.degraded_services == set()
+    assert [reply["ok"] for reply in (*failed, *recovered)] == [True, True]
+    cadence = loop_list_group(SERVICE_HEALTH)["cadence"]["next_ms"]
+    assert [failed[-1]["next_delay_ms"], recovered[-1]["next_delay_ms"]] == [cadence, cadence]
+
+
+async def test_service_health_marks_a_hung_graph_service_within_its_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bound = getattr(families, "GRAPH_PING_TIMEOUT_SECONDS", None)
+    assert bound is not None, "the graph ping has a bound"
+    assert 0 < bound <= 5
+    monkeypatch.setattr(families, "GRAPH_PING_TIMEOUT_SECONDS", 0.05)
+    owner = owner_of(config=graph_config())
+
+    with mock.patch.object(FalkorClient, "ping", never_answers):
+        async with scheduled(owner) as plan:
+            finished = await plan.run_attempt(SERVICE_HEALTH, 1)
+
+    assert owner.degraded_services == {"falkordb"}
+    assert [reply["ok"] for reply in finished] == [True]
+
+
+@pytest.mark.parametrize(
+    "ping", [never_answers, mock.AsyncMock(return_value=True)], ids=["hung", "answers"]
+)
+async def test_service_health_marks_by_its_bound_when_the_client_never_closes(
+    monkeypatch: pytest.MonkeyPatch, ping: Callable[..., Any]
+) -> None:
+    monkeypatch.setattr(families, "GRAPH_PING_TIMEOUT_SECONDS", 0.05)
+    owner = owner_of(config=graph_config())
+    release = asyncio.Event()
+
+    async def close(_client: FalkorClient) -> None:
+        # Like the client's own cleanup, it waits again after a cancellation.
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    with (
+        mock.patch.object(FalkorClient, "ping", ping),
+        mock.patch.object(FalkorClient, "close", close),
+    ):
+        async with scheduled(owner) as plan:
+            attempt = asyncio.create_task(plan.run_attempt(SERVICE_HEALTH, 1))
+            done, _ = await asyncio.wait({attempt}, timeout=5)
+            marked = set(owner.degraded_services)
+            release.set()
+            finished = await attempt
+
+    assert done == {attempt}, "the step ends at its bound"
+    assert marked == {"falkordb"}
+    assert [reply["ok"] for reply in finished] == [True]
+
+
+async def test_service_health_keeps_one_probe_while_the_last_one_is_still_closing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(families, "GRAPH_PING_TIMEOUT_SECONDS", 0.05)
+    owner = owner_of(config=graph_config())
+    ping = mock.AsyncMock(return_value=True)
+    release, closed = asyncio.Event(), asyncio.Event()
+
+    async def close(_client: FalkorClient) -> None:
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+        closed.set()
+
+    with (
+        mock.patch.object(FalkorClient, "ping", ping),
+        mock.patch.object(FalkorClient, "close", close),
+    ):
+        async with scheduled(owner) as plan:
+            try:
+                await plan.run_attempt(SERVICE_HEALTH, 1)
+                stuck = await plan.run_attempt(SERVICE_HEALTH, 2)
+                while_stuck = (ping.await_count, set(owner.degraded_services))
+            finally:
+                release.set()
+            async with asyncio.timeout(FINISH_BOUND_SECONDS):
+                await closed.wait()
+            recovered = await plan.run_attempt(SERVICE_HEALTH, 3)
+
+    assert while_stuck == (1, {"falkordb"}), "the second attempt opens no second probe"
+    assert ping.await_count == 2, "a closed probe lets the next attempt ping again"
+    assert owner.degraded_services == set()
+    assert [reply["ok"] for reply in (*stuck, *recovered)] == [True, True]
+
+
+async def test_service_health_keeps_one_probe_while_the_client_is_still_being_built(
+    monkeypatch: pytest.MonkeyPatch, falkordb: FalkorEdge
+) -> None:
+    """The client's build blocks in a thread; the bound still holds and no second probe opens."""
+    bound = families.GRAPH_PING_TIMEOUT_SECONDS
+    monkeypatch.setattr(families, "GRAPH_PING_TIMEOUT_SECONDS", 0.05)
+    owner = owner_of(config=graph_config())
+    falkordb.stall()
+
+    async with scheduled(owner) as plan:
+        try:
+            first = await plan.run_attempt(SERVICE_HEALTH, 1)
+            stuck = await plan.run_attempt(SERVICE_HEALTH, 2)
+            while_stuck = (len(falkordb.build_threads), set(owner.degraded_services))
+            probes = set(families._GRAPH_PINGS)
+        finally:
+            falkordb.release.set()
+        if probes:
+            # The probe's own done callback, added first, releases its slot before this wakes.
+            await asyncio.wait(probes, timeout=FINISH_BOUND_SECONDS)
+        # The recovering probe builds in a thread too, so it gets the real bound.
+        monkeypatch.setattr(families, "GRAPH_PING_TIMEOUT_SECONDS", bound)
+        recovered = await plan.run_attempt(SERVICE_HEALTH, 3)
+
+    assert while_stuck == (1, {"falkordb"}), "the second attempt opens no second probe"
+    assert falkordb.builds[0].closed is True, "the probe closes what its build made"
+    assert len(falkordb.build_threads) == 2, "a finished probe lets the next attempt build again"
+    assert owner.degraded_services == set()
+    assert [reply["ok"] for reply in (*first, *stuck, *recovered)] == [True, True, True]
+
+
+async def test_service_health_logs_a_failed_ping_without_the_client_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    owner = owner_of(config=graph_config())
+    ping = mock.AsyncMock(side_effect=RuntimeError("AUTH synthetic-graph-password"))
+    caplog.set_level("DEBUG")
+
+    with mock.patch.object(FalkorClient, "ping", ping):
+        async with scheduled(owner) as plan:
+            await plan.run_attempt(SERVICE_HEALTH, 1)
+
+    assert owner.degraded_services == {"falkordb"}
+    assert "RuntimeError" in caplog.text
+    assert "synthetic-graph-password" not in caplog.text
+
+
+async def test_service_health_leaves_other_marks_alone() -> None:
+    owner = owner_of(config=graph_config())
+    owner.degraded_services.update({"falkordb", "gterm_host"})
+
+    with mock.patch.object(FalkorClient, "ping", mock.AsyncMock(return_value=True)):
+        async with scheduled(owner) as plan:
+            assert SERVICE_HEALTH in plan.plans, "the worker serves the service-health group"
+            await plan.run_attempt(SERVICE_HEALTH, 1)
+
+    assert owner.degraded_services == {"gterm_host"}
+
+
+async def test_service_health_does_not_ping_an_unconfigured_graph_service() -> None:
+    owner = owner_of(config=graph_config(password=None))
+    ping = mock.AsyncMock(return_value=False)
+
+    with mock.patch.object(FalkorClient, "ping", ping):
+        async with scheduled(owner) as plan:
+            assert SERVICE_HEALTH in plan.plans, "the worker serves the service-health group"
+            finished = await plan.run_attempt(SERVICE_HEALTH, 1)
+
+    ping.assert_not_awaited()
+    assert owner.degraded_services == set()
+    assert [reply["ok"] for reply in finished] == [True]
 
 
 # Code-index maintenance.
