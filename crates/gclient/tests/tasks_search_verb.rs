@@ -534,6 +534,29 @@ async fn search_json_refuses_a_bad_hit_id_or_a_mismatched_record() {
 }
 
 #[tokio::test]
+async fn search_refuses_a_reply_longer_than_the_limit() {
+    let daemon = MockDaemon::start("operator").await;
+    for _ in 0..2 {
+        daemon.enqueue("POST", SEARCH_TOOL, 200, found("q", synthetic_hits()));
+    }
+    let cwd = project_dir();
+    for arguments in [
+        &["search", "q", "-n", "1"][..],
+        &["search", "q", "-n", "1", "--json"],
+    ] {
+        let output = run(&daemon, arguments, &cwd).await;
+        assert_eq!(output.exit, 3, "{}", output.stderr);
+        assert_eq!(output.stdout, "");
+        assert!(!output.stderr.is_empty());
+    }
+    assert_eq!(search_bodies(&daemon).len(), 2, "one search request each");
+    assert!(
+        task_bodies(&daemon).is_empty(),
+        "no record read past the limit"
+    );
+}
+
+#[tokio::test]
 async fn search_reports_a_server_error_without_stdout() {
     let daemon = MockDaemon::start("operator").await;
     daemon.enqueue("POST", SEARCH_TOOL, 500, json!({"detail": "boom"}));
