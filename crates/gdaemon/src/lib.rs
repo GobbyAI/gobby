@@ -38,6 +38,7 @@ pub mod hook_definition_reads;
 pub mod hook_dispatch_composition;
 pub mod hook_edit_owners;
 pub mod hook_fact_reads;
+pub mod hook_flip_lifecycle;
 pub mod hook_handlers;
 pub mod hook_handoff_delivery;
 pub mod hook_inbox_drain;
