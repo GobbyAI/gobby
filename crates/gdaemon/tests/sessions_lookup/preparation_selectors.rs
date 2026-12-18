@@ -193,6 +193,9 @@ fn project_cache_accepts_only_the_row_from_trusted_project_resolution() {
                 row: BindingRow {
                     id: SESSION.into(),
                     machine_id: Some(MACHINE.into()),
+                    project_id: PROJECT.into(),
+                    source: "claude".into(),
+                    external_id: "lookup-twin".into(),
                     session_type: "terminal".into(),
                     terminal_context: Some(
                         json!({"parent_pid": 424242, "tmux_pane": "%synthetic"}),

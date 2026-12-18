@@ -10,6 +10,7 @@ pub mod lifecycle;
 mod query;
 pub mod resume_read;
 mod routes;
+pub mod runtime_health;
 pub mod session_create;
 pub mod store;
 pub mod sweep;

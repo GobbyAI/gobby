@@ -78,6 +78,12 @@ def _node_shell_workdir(input_data: dict[str, Any]) -> str | None:
 # rollout. Re-reading a few times covers that window; a longer gap stays refused.
 _PENDING_RECORD_RETRIES = 2
 _PENDING_RECORD_RETRY_DELAY_SECONDS = 0.2
+_UNATTRIBUTED = "unattributed pending call blocks every proof"
+# Names why a cell cannot be read without echoing its command text.
+_UNREADABLE_CELL = (
+    f"{_UNATTRIBUTED}: a pending functions.exec cell's exec_command is not statically readable "
+    "(computed, repeated in a loop or callback, or built by a template substitution)"
+)
 
 
 class _PendingLookup(NamedTuple):
@@ -249,8 +255,13 @@ def _match_pending_shell(
             entry["outer_call_id"], [{"cmd": entry["literal_command"], "workdir": entry["workdir"]}]
         )
     ]
-    if any(entry["literal_command"] is None for entry in invocations):
-        return _PendingLookup(None, "unattributed pending call blocks every proof")
+    unreadable = [entry for entry in invocations if entry["literal_command"] is None]
+    if unreadable:
+        cell = any(
+            calls.get(entry["outer_call_id"], ("", {}))[0] in FUNCTIONS_EXEC_NAMES
+            for entry in unreadable
+        )
+        return _PendingLookup(None, _UNREADABLE_CELL if cell else _UNATTRIBUTED)
     matches = [entry for entry in invocations if entry["literal_command"] == command]
     if len(matches) != 1:
         return _PendingLookup(

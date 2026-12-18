@@ -469,6 +469,73 @@ fn store_metadata_bytes_with_mode(
 
 #[cfg(test)]
 #[test]
+fn private_file_replaces_any_entry_owner_only_and_raw_reads_are_bounded() {
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let checkout = tempfile::tempdir().unwrap();
+    let gobby_dir = checkout.path().join(".gobby");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&gobby_dir)
+        .unwrap();
+    fs::write(gobby_dir.join("project.json"), b"{not json").unwrap();
+    let guard = super::lock(checkout.path(), super::MAX_LOCK_WAIT).unwrap();
+
+    assert_eq!(
+        guard.read_raw_bounded(64).unwrap().as_deref(),
+        Some(&b"{not json"[..])
+    );
+    assert!(matches!(
+        guard.read_raw_bounded(3),
+        Err(MetadataRefusal::Unreadable(io::ErrorKind::InvalidData))
+    ));
+
+    // A permissive existing file that is also linked from outside the directory.
+    let outside = checkout.path().join("outside");
+    fs::write(&outside, b"outside").unwrap();
+    fs::set_permissions(&outside, Permissions::from_mode(0o644)).unwrap();
+    let backup = gobby_dir.join("project.json.bak");
+    fs::hard_link(&outside, &backup).unwrap();
+    guard
+        .replace_private_file("project.json.bak", b"{not json")
+        .unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), b"{not json");
+    assert_eq!(fs::metadata(&backup).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&outside).unwrap(), b"outside");
+    assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o644);
+
+    // A symlink entry is replaced, never followed.
+    fs::remove_file(&backup).unwrap();
+    std::os::unix::fs::symlink(&outside, &backup).unwrap();
+    guard
+        .replace_private_file("project.json.bak", b"again")
+        .unwrap();
+    assert!(!fs::symlink_metadata(&backup).unwrap().is_symlink());
+    assert_eq!(fs::read(&backup).unwrap(), b"again");
+    assert_eq!(fs::read(&outside).unwrap(), b"outside");
+
+    for name in ["", ".", "..", "a/b", "project.json"] {
+        assert_eq!(
+            guard.replace_private_file(name, b"x").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "{name:?}"
+        );
+    }
+    assert_eq!(
+        fs::read(gobby_dir.join("project.json")).unwrap(),
+        b"{not json"
+    );
+    let staged: Vec<_> = fs::read_dir(&gobby_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(staged.is_empty(), "no staged file is left: {staged:?}");
+}
+
+#[cfg(test)]
+#[test]
 fn mode_preserving_replacement_keeps_current_mode_and_private_defaults() {
     use std::fs;
     use std::os::unix::fs::DirBuilderExt as _;
@@ -550,6 +617,49 @@ pub(super) fn remove_metadata(dir: &Dir) -> io::Result<()> {
     require_private_writer(dir)?;
     unlink(dir, METADATA)?;
     dir.sync_all()
+}
+
+/// Publishes `bytes` as a fresh owner-only file named `name` in the held directory: staged
+/// under a name the marker sweep never claims, then renamed over any existing entry, so an
+/// earlier file's mode, links or symlink target never receive the bytes.
+pub(super) fn replace_private_file(dir: &Dir, name: &str, bytes: &[u8]) -> io::Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.as_bytes() == METADATA.to_bytes()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a private metadata file needs a single component other than the marker",
+        ));
+    }
+    let target = CString::new(name).map_err(io::Error::other)?;
+    require_private_writer(dir)?;
+    let staged = CString::new(format!(".project-private.{}.tmp", uuid::Uuid::new_v4()))
+        .map_err(io::Error::other)?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+    let mut file = File::from(openat(dir.as_fd(), &staged, flags, 0o600)?);
+    let install = (|| {
+        file.write_all(bytes)?;
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        file.sync_all()?;
+        let fd = dir.as_raw_fd();
+        // SAFETY: Both names are NUL-terminated single components on the open directory fd.
+        if unsafe { libc::renameat(fd, staged.as_ptr(), fd, target.as_ptr()) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    })();
+    match install {
+        Ok(()) => dir.sync_all(),
+        Err(error) => {
+            // The staged name is private and unclaimed; the install error is what matters.
+            unlink(dir, &staged).ok();
+            Err(error)
+        }
+    }
 }
 
 /// Verify authority over the held directory entries before using pathname operations on them.

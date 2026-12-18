@@ -1752,6 +1752,7 @@ async fn merge_reconciles_claims_on_session_start_and_turn_end() {
                 vec![ClaimMerge {
                     reconcile,
                     observed_claim_task_id: None,
+                    binding: Some(step_binding(Uuid::from_u128(120))),
                     ..Default::default()
                 }],
             )
@@ -1775,6 +1776,7 @@ async fn merge_carries_the_observed_claim_task_id() {
         vec![ClaimMerge {
             reconcile: false,
             observed_claim_task_id: Some("fixture-claim-task".into()),
+            binding: Some(step_binding(Uuid::from_u128(120))),
             ..Default::default()
         }]
     );

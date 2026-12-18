@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
+use gobby_ai::llm::TextGenerationService;
 use gobby_core::admission::NodeAdmissionAuthority;
 use gobby_core::family::{ConfigEpoch, FamilyContext};
 use gobby_core::postgres_pool::Pool;
@@ -84,6 +85,11 @@ impl ProjectServices {
     /// The project whose checkout the daemon was started in.
     pub fn working_project(&self) -> Option<Uuid> {
         self.working_project
+    }
+
+    /// The daemon's text-generation service, when the context carries one.
+    pub fn text_generation(&self) -> Option<Arc<TextGenerationService>> {
+        self.context.extension::<TextGenerationService>()
     }
 
     /// The configuration epoch now.

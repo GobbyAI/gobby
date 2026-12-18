@@ -7,7 +7,7 @@ use super::{
 };
 use gobby_core::mcp::ToolCaller;
 use gobby_skills::mcp::{DeliveryFamily, ScriptMaterializer};
-use gobby_skills::runtime::{ChildCommand, ChildEnd, ChildRun, ChildRunner};
+use gobby_skills::runtime::{ChildCommand, ChildEnd, ChildRun, ChildRunner, StderrHead};
 use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::os::unix::fs::MetadataExt;
@@ -38,12 +38,14 @@ macro_rules! seed {
     };
 }
 
-/// A child owner that answers Node `v22.0.0` and ends each install with `install_code`.
+/// A child owner that answers Node `v22.0.0` and ends each install with `install_code`,
+/// having written `install_stderr`.
 #[derive(Clone)]
 struct FakeRunner {
     probes: Arc<AtomicUsize>,
     installs: Arc<AtomicUsize>,
     install_code: i32,
+    install_stderr: &'static [u8],
     probe_delay: Duration,
 }
 
@@ -53,6 +55,7 @@ impl FakeRunner {
             probes: Arc::new(AtomicUsize::new(0)),
             installs: Arc::new(AtomicUsize::new(0)),
             install_code,
+            install_stderr: b"",
             probe_delay,
         }
     }
@@ -92,10 +95,15 @@ impl ChildRunner for FakeRunner {
         spawned(std::process::id());
         self.installs.fetch_add(1, Ordering::SeqCst);
         let code = self.install_code;
+        let stderr = StderrHead {
+            kept: self.install_stderr.to_vec(),
+            total: u64::try_from(self.install_stderr.len()).unwrap_or(u64::MAX),
+        };
         async move {
             ChildRun {
                 end: ChildEnd::Exited { code },
                 teardown_confirmed: true,
+                stderr,
             }
         }
     }
@@ -321,17 +329,19 @@ fn materialize_node_floor_not_met_matches_python() {
     assert_eq!(runner.installs(), 0);
 }
 
-/// Python's warning carries npm's stderr. Rust never captures child output, so its warning
-/// stays fixed; every other field matches the recording.
+/// The install warning carries npm's trimmed stderr, so the reply replays Python's recording
+/// exactly.
 #[test]
-fn materialize_install_failure_reports_a_fixed_warning() {
-    let runner = FakeRunner::new(1, Duration::ZERO);
-    let (reply, mut expected, seeded) = replay(
+fn materialize_install_failure_carries_npm_stderr() {
+    let runner = FakeRunner {
+        install_stderr: b"npm ERR! synthetic install failure\n",
+        ..FakeRunner::new(1, Duration::ZERO)
+    };
+    let (reply, expected, seeded) = replay(
         recording!("materialize_skill_scripts_subprocess_failure"),
         seed!("materialize_skill_scripts_subprocess_failure"),
         &runner,
     );
-    expected["parser_deps"]["warning"] = json!("Parser dependency install failed: npm ci failed");
     assert_eq!(reply, expected);
     assert_eq!(runner.installs(), 1);
     let dir = scripts_dir(

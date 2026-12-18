@@ -8,8 +8,9 @@ use gobby_daemon::nodes::remote_reconcile::{
     AbsentSettlement, ChildLifecycle, DeadRunState, DeadTerminalReason, DeadTerminalRun,
     ExitRunState, ExitSettlement, ExitTerminal, ExitTerminalState, ExitTransition,
     ReconcilableTerminal, ReconcileDecision, RemoteReconcile, RemoteSweep, SWEEP_CLEANUP_REASON,
-    SweepRun, TerminalKey, TerminalState, fence_proves_stop, select_absent_settlement,
-    select_dead_cleanup, select_dead_terminal_reason, select_unlaunched_exit,
+    SweepRun, TerminalKey, TerminalState, exits_without_session_end, fence_proves_stop,
+    provider_exits_without_session_end, select_absent_settlement, select_dead_cleanup,
+    select_dead_terminal_reason, select_unlaunched_exit,
 };
 use gobby_terminals::repository::State as RowState;
 use gobby_workflows::event::TurnDisposition;
@@ -814,4 +815,26 @@ fn a_died_outcome_feeds_cleanup_for_an_active_run() {
         select_dead_cleanup(DeadRunState::Active, reason.as_deref()),
         Some(DIED)
     );
+}
+
+#[test]
+fn stop_without_session_end_exits_without_session_end() {
+    assert!(exits_without_session_end(["session_start", "stop"]));
+    assert!(exits_without_session_end(["stop", "stop", "before_tool"]));
+}
+
+#[test]
+fn session_end_or_no_stop_does_not_exit_without_session_end() {
+    assert!(!exits_without_session_end(["stop", "session_end"]));
+    assert!(!exits_without_session_end(["session_end"]));
+    assert!(!exits_without_session_end(["session_start", "before_tool"]));
+    assert!(!exits_without_session_end(std::iter::empty::<&str>()));
+}
+
+#[test]
+fn an_unknown_provider_source_does_not_exit_without_session_end() {
+    assert!(!provider_exits_without_session_end(
+        "reconcile-fixture-unknown-provider"
+    ));
+    assert!(!provider_exits_without_session_end(""));
 }

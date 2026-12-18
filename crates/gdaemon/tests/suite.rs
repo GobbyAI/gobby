@@ -113,6 +113,9 @@ mod child_watchdog;
 #[path = "cli_contract.rs"]
 mod cli_contract;
 
+#[cfg(unix)]
+mod comms_send_ops;
+
 #[path = "compare.rs"]
 mod compare;
 
@@ -580,6 +583,9 @@ mod voice_registration;
 
 #[cfg(unix)]
 mod voice_vocab;
+
+#[path = "web_chat_health.rs"]
+mod web_chat_health;
 
 #[cfg(unix)]
 mod webui_replay;

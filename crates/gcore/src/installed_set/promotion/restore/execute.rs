@@ -50,6 +50,8 @@ pub struct RestoreOutcome {
     pub restored: BTreeMap<&'static str, String>,
     pub burned: BTreeMap<&'static str, String>,
     pub moved_aside: Vec<String>,
+    /// Best-effort receipt and record write failures the swaps reported, for the caller to log.
+    pub warnings: Vec<String>,
 }
 
 /// Replace the staged members, settle their sidecars, verify and burn, then start the daemon.
@@ -67,13 +69,14 @@ pub fn execute_restore(
 }
 
 /// The steps that sign or execute a binary, injected so tests run no real binary.
-struct Seams<'s> {
-    stage_set: &'s dyn Fn(StageRequest<'_>) -> Result<StagedCandidate, String>,
-    stage_companion: &'s dyn Fn(ComponentStageRequest<'_>) -> Result<StagedCandidate, String>,
-    probe_version: &'s dyn Fn(&Path) -> Option<String>,
+pub(super) struct Seams<'s> {
+    pub(super) stage_set: &'s dyn Fn(StageRequest<'_>) -> Result<StagedCandidate, String>,
+    pub(super) stage_companion:
+        &'s dyn Fn(ComponentStageRequest<'_>) -> Result<StagedCandidate, String>,
+    pub(super) probe_version: &'s dyn Fn(&Path) -> Option<String>,
 }
 
-fn execute_with(
+pub(super) fn execute_with(
     request: RestoreExecution<'_>,
     seams: &Seams<'_>,
     verify_restart_target: impl FnOnce(&Path) -> io::Result<()>,
@@ -86,18 +89,69 @@ fn execute_with(
             .parent()
             .ok_or_else(|| io::Error::other("restore stage has no installed bin directory"))?,
     )?;
-    let probe = seams.probe_version;
-    let moved_aside = move_aside_unverified(&bin_dir, stage.members(), probe, request.now)?;
-    let outgoing: BTreeMap<&'static str, Option<String>> = stage
+    let mut progress = Progress::default();
+    let cause = match replace_after_stop(
+        &bin_dir,
+        &request,
+        seams,
+        &mut progress,
+        verify_restart_target,
+        start_daemon,
+    ) {
+        Ok(outcome) => return Ok(outcome),
+        Err(cause) => cause,
+    };
+    let not_replaced: Vec<&str> = stage
         .members()
         .iter()
-        .map(|member| (member.name, installed_version(&bin_dir, member.name, probe)))
+        .map(|member| member.name)
+        .filter(|name| !progress.replaced.contains(name))
         .collect();
-    promote(&bin_dir, &request, seams)?;
-    let restored = verify_members(&bin_dir, stage.members(), probe)?;
-    let burned = burn_outgoing(&bin_dir, &request, &restored, &outgoing)?;
+    let burn_note = burn_swapped_over(&bin_dir, &request, &progress);
+    Err(io::Error::other(format!(
+        "restore of generation {} failed after the daemon was stopped; replaced: {}; \
+         not replaced: {}; cause: {cause}; {burn_note}the daemon is stopped and was not restarted",
+        request.generation_id,
+        names(&progress.replaced),
+        names(&not_replaced),
+    )))
+}
+
+/// What the restore has done so far, which a failure reports and burns from.
+#[derive(Default)]
+struct Progress {
+    outgoing: BTreeMap<&'static str, Option<String>>,
+    /// Members whose copy is swapped in, in the order the swaps report them.
+    replaced: Vec<&'static str>,
+    warnings: Vec<String>,
+}
+
+fn replace_after_stop(
+    bin_dir: &Path,
+    request: &RestoreExecution<'_>,
+    seams: &Seams<'_>,
+    progress: &mut Progress,
+    verify_restart_target: impl FnOnce(&Path) -> io::Result<()>,
+    start_daemon: impl FnOnce() -> io::Result<()>,
+) -> io::Result<RestoreOutcome> {
+    let members = request.stage.members();
+    let probe = seams.probe_version;
+    let moved_aside = move_aside_unverified(bin_dir, members, probe, request.now)?;
+    progress.outgoing = members
+        .iter()
+        .map(|member| (member.name, installed_version(bin_dir, member.name, probe)))
+        .collect();
+    promote(
+        bin_dir,
+        request,
+        seams,
+        &mut progress.replaced,
+        &mut progress.warnings,
+    )?;
+    let restored = verify_members(bin_dir, members, probe)?;
+    let burned = burn_outgoing(bin_dir, request, members.iter(), &progress.outgoing)?;
     if restored.contains_key("gdaemon") {
-        verify_restart_target(&bin_dir)?;
+        verify_restart_target(bin_dir)?;
     }
     start_daemon()?;
     Ok(RestoreOutcome {
@@ -105,7 +159,34 @@ fn execute_with(
         restored,
         burned,
         moved_aside,
+        warnings: std::mem::take(&mut progress.warnings),
     })
+}
+
+/// Burn the outgoing version of every member already swapped over, even though the restore
+/// failed. Returns a note for the error when a burn could not be written, or "" when all landed.
+fn burn_swapped_over(
+    bin_dir: &Path,
+    request: &RestoreExecution<'_>,
+    progress: &Progress,
+) -> String {
+    let members = request.stage.members();
+    let replaced = progress
+        .replaced
+        .iter()
+        .filter_map(|name| members.iter().find(|member| member.name == *name));
+    match burn_outgoing(bin_dir, request, replaced, &progress.outgoing) {
+        Ok(_) => String::new(),
+        Err(error) => format!("outgoing versions were not all burned: {error}; "),
+    }
+}
+
+fn names(members: &[&str]) -> String {
+    if members.is_empty() {
+        "none".to_owned()
+    } else {
+        members.join(", ")
+    }
 }
 
 /// The installed member's path, when it is a regular file and not a link.
@@ -158,7 +239,13 @@ fn move_aside_unverified(
 
 /// Promote the copies: the workspace set members together, then each companion alone. Each
 /// member's sidecars settle under the swap's lock as soon as its copy is in place.
-fn promote(bin_dir: &Path, request: &RestoreExecution<'_>, seams: &Seams<'_>) -> io::Result<()> {
+fn promote(
+    bin_dir: &Path,
+    request: &RestoreExecution<'_>,
+    seams: &Seams<'_>,
+    replaced: &mut Vec<&'static str>,
+    warnings: &mut Vec<String>,
+) -> io::Result<()> {
     let stage = request.stage;
     let source = |name: &str| stage.directory().join(native_bin_name(name));
     let release = |name: &str| {
@@ -203,7 +290,7 @@ fn promote(bin_dir: &Path, request: &RestoreExecution<'_>, seams: &Seams<'_>) ->
                 None => Ok(()),
             },
         );
-        finished(report)?;
+        finished(report, replaced, warnings)?;
     }
     for member in stage.members() {
         if SET_MEMBERS.contains(&member.name) {
@@ -226,12 +313,24 @@ fn promote(bin_dir: &Path, request: &RestoreExecution<'_>, seams: &Seams<'_>) ->
             seams.probe_version,
             || settle_sidecars(bin_dir, stage.directory(), member),
         );
-        finished(report)?;
+        finished(report, replaced, warnings)?;
     }
     Ok(())
 }
 
-fn finished(report: SwapReport) -> io::Result<()> {
+/// Count each member the swap installed as replaced, whether or not its sidecars settled, keep
+/// its warnings, and return its failure as an error.
+fn finished(
+    report: SwapReport,
+    replaced: &mut Vec<&'static str>,
+    warnings: &mut Vec<String>,
+) -> io::Result<()> {
+    for name in report.promoted {
+        if !replaced.contains(&name) {
+            replaced.push(name);
+        }
+    }
+    warnings.extend(report.warnings);
     match report.failure {
         Some(failure) => Err(io::Error::other(failure.to_string())),
         None => Ok(()),
@@ -319,26 +418,27 @@ fn verify_members(
     Ok(restored)
 }
 
-/// Burn each replaced version that differs from the one restored, never the restored one.
-fn burn_outgoing(
+/// Burn each replaced version that differs from the one restored, never the restored one, in
+/// the order given and stopping at the first burn that cannot be written.
+fn burn_outgoing<'m>(
     bin_dir: &Path,
     request: &RestoreExecution<'_>,
-    restored: &BTreeMap<&'static str, String>,
+    restored: impl IntoIterator<Item = &'m RetainedMember>,
     outgoing: &BTreeMap<&'static str, Option<String>>,
 ) -> io::Result<BTreeMap<&'static str, String>> {
     let mut burned = BTreeMap::new();
-    for (name, version) in restored {
-        if let Some(Some(replaced)) = outgoing.get(name)
-            && replaced != version
+    for member in restored {
+        if let Some(Some(replaced)) = outgoing.get(member.name)
+            && *replaced != member.version
         {
             burn_version(
                 bin_dir,
-                name,
+                member.name,
                 replaced,
                 Some(request.generation_id),
                 request.now,
             )?;
-            burned.insert(*name, replaced.clone());
+            burned.insert(member.name, replaced.clone());
         }
     }
     Ok(burned)

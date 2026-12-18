@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
-use super::evidence::{Evidence, FRONTEND_SUBDIRS, Package, Python, Source};
-use super::{RefreshError, Synthesis};
+use super::evidence::{Evidence, FRONTEND_SUBDIRS, MARKER, Package, Python, Source, package_path};
+use super::{RefreshError, Synthesis, synthesis};
 
-const SLOTS: &[&str] = &[
+pub(super) const SLOTS: &[&str] = &[
     "unit_tests",
     "type_check",
     "lint",
@@ -21,37 +21,65 @@ const SLOTS: &[&str] = &[
 ];
 const RANK_TOLERANCE: f64 = 0.001;
 
-/// A command supported by deterministic checkout evidence.
+/// A command supported by deterministic checkout evidence: Python's `CommandCandidate`.
 #[derive(Debug)]
 pub struct VerificationCandidate {
     pub name: String,
+    pub slot: String,
     pub command: String,
     pub confidence: f64,
-    source: Source,
+    /// The evidence that supports the command, such as `Cargo.toml` or a workflow step.
+    pub source: String,
+    kind: Source,
+    pub rationale: String,
     pub custom: bool,
+}
+
+impl VerificationCandidate {
+    /// The kind of evidence behind the command, such as `manifest` or `ci`.
+    pub fn source_kind(&self) -> &'static str {
+        self.kind.as_str()
+    }
+
+    /// `CommandCandidate.to_prompt_dict`, with the confidence rounded to three places.
+    pub fn to_prompt(&self) -> Value {
+        json!({
+            "name": self.name,
+            "slot": self.slot,
+            "command": self.command,
+            "confidence": (self.confidence * 1000.0).round() / 1000.0,
+            "source": self.source,
+            "source_kind": self.source_kind(),
+            "rationale": self.rationale,
+            "custom": self.custom,
+        })
+    }
 }
 
 use VerificationCandidate as Candidate;
 
-pub(super) fn generate(evidence: Evidence, existing: Option<&Value>) -> Vec<Candidate> {
+/// The selected verification section and the synthesis entries refused on the way.
+pub(super) struct Selection {
+    pub(super) verification: Value,
+    pub(super) rejected: Vec<Value>,
+}
+
+pub(super) fn generate(evidence: &Evidence) -> Vec<Candidate> {
     let mut candidates = Vec::new();
-    if let Some(existing) = existing.and_then(Value::as_object) {
-        for name in SLOTS {
-            if let Some(command) = existing.get(*name).and_then(Value::as_str) {
-                add_existing(&mut candidates, name, command, false);
-            }
-        }
-        if let Some(custom) = existing.get("custom").and_then(Value::as_object) {
-            for (name, command) in custom {
+    for (name, value) in &evidence.existing {
+        if name == "custom" {
+            for (custom, command) in value.as_object().into_iter().flatten() {
                 if let Some(command) = command.as_str() {
-                    add_existing(&mut candidates, name, command, true);
+                    add_existing(&mut candidates, custom, command, true);
                 }
             }
+        } else if let Some(command) = value.as_str().filter(|_| SLOTS.contains(&name.as_str())) {
+            add_existing(&mut candidates, name, command, false);
         }
     }
 
     let mut primary = evidence.python.is_some();
-    if let Some(python) = evidence.python {
+    if let Some(python) = &evidence.python {
         add_python(&mut candidates, python);
     }
     if evidence.cargo {
@@ -68,6 +96,7 @@ pub(super) fn generate(evidence: Evidence, existing: Option<&Value>) -> Vec<Cand
                 primary.then_some(custom_name),
                 command,
                 0.56,
+                "Cargo.toml",
             );
         }
         if evidence.nextest {
@@ -77,6 +106,7 @@ pub(super) fn generate(evidence: Evidence, existing: Option<&Value>) -> Vec<Cand
                 primary.then_some("cargo_test"),
                 "cargo nextest run",
                 0.74,
+                "nextest config",
             );
         }
         primary = true;
@@ -93,39 +123,44 @@ pub(super) fn generate(evidence: Evidence, existing: Option<&Value>) -> Vec<Cand
                 primary.then_some(custom_name),
                 command,
                 confidence,
+                "go.mod",
             );
         }
         primary = true;
     }
-    for package in evidence.packages {
+    for package in &evidence.packages {
         primary |= add_package(&mut candidates, package, primary);
     }
 
-    for evidence in evidence.commands {
-        let Some(slot) = classify(&evidence.text) else {
+    for item in &evidence.items {
+        let Some(command) = item
+            .command
+            .as_deref()
+            .filter(|_| matches!(item.kind, Source::Ci | Source::Recipe | Source::Docs))
+        else {
             continue;
         };
-        let custom = frontend(&evidence.text);
+        let Some(slot) = classify(command) else {
+            continue;
+        };
+        let custom = frontend(command);
         let name = if custom {
             package_name("web", slot)
         } else {
             slot.to_owned()
         };
-        let confidence = match evidence.source {
-            Source::Ci => 0.82,
-            Source::Recipe => 0.78,
-            _ => 0.68,
-        };
         add(
             &mut candidates,
             Candidate {
                 name,
-                command: evidence.text,
-                confidence,
-                source: evidence.source,
+                slot: slot.to_owned(),
+                command: command.to_owned(),
+                confidence: item.confidence,
+                source: item.source.clone(),
+                kind: item.kind,
+                rationale: format!("Detected {slot} command in {} evidence", item.kind.as_str()),
                 custom,
             },
-            slot,
         );
     }
 
@@ -135,36 +170,45 @@ pub(super) fn generate(evidence: Evidence, existing: Option<&Value>) -> Vec<Cand
 pub(super) fn select(
     candidates: &[Candidate],
     synthesis: Synthesis<'_>,
-) -> Result<Value, RefreshError> {
+) -> Result<Selection, RefreshError> {
     let mut selected: BTreeMap<&str, &Candidate> = BTreeMap::new();
     for candidate in candidates {
         let current = selected.get(candidate.name.as_str());
         if current.is_none_or(|current| {
             candidate.confidence > current.confidence + RANK_TOLERANCE
                 || ((candidate.confidence - current.confidence).abs() <= RANK_TOLERANCE
-                    && candidate.source > current.source)
+                    && candidate.kind > current.kind)
         }) {
             selected.insert(&candidate.name, candidate);
         }
     }
-    match synthesis {
-        Synthesis::Off | Synthesis::Auto { response: None, .. } => {}
+    let (response, threshold, required) = match synthesis {
+        Synthesis::Off | Synthesis::Auto { response: None, .. } => {
+            return Ok(Selection {
+                verification: verification(selected),
+                rejected: Vec::new(),
+            });
+        }
         Synthesis::Auto {
             response: Some(response),
             confidence_threshold,
-        } => {
-            apply_synthesis(candidates, &mut selected, response, confidence_threshold);
-        }
+        } => (response, confidence_threshold, false),
         Synthesis::Required {
             response,
             confidence_threshold,
-        } => {
-            if !apply_synthesis(candidates, &mut selected, response, confidence_threshold) {
-                return Err(RefreshError::NoAcceptedSynthesis);
-            }
-        }
+        } => (response, confidence_threshold, true),
+    };
+    let review = synthesis::review(candidates, response, threshold);
+    if required && review.accepted.is_empty() {
+        return Err(RefreshError::NoAcceptedSynthesis);
     }
-    Ok(verification(selected))
+    for candidate in review.accepted {
+        selected.insert(&candidate.name, candidate);
+    }
+    Ok(Selection {
+        verification: verification(selected),
+        rejected: review.rejected,
+    })
 }
 
 fn verification(selected: BTreeMap<&str, &Candidate>) -> Value {
@@ -185,52 +229,10 @@ fn verification(selected: BTreeMap<&str, &Candidate>) -> Value {
     Value::Object(verification)
 }
 
-fn apply_synthesis<'a>(
-    candidates: &'a [Candidate],
-    selected: &mut BTreeMap<&'a str, &'a Candidate>,
-    response: &Value,
-    threshold: f64,
-) -> bool {
-    if !(0.0..=1.0).contains(&threshold) {
-        return false;
-    }
-    let proposals = ["commands", "custom"]
-        .into_iter()
-        .flat_map(|key| response[key].as_object().into_iter().flatten());
-    let mut accepted = false;
-    for (name, proposal) in proposals {
-        let (command, confidence) = match proposal.as_str() {
-            Some(command) => (Some(command), Some(0.0)),
-            None => (
-                proposal["command"].as_str(),
-                proposal["confidence"].as_f64(),
-            ),
-        };
-        let Some(command) = command.filter(|command| !command.trim().is_empty()) else {
-            continue;
-        };
-        if !confidence.is_some_and(|confidence| (threshold..=1.0).contains(&confidence)) {
-            continue;
-        }
-        // Indexing on the evidenced name and command prevents synthesis from adding commands.
-        let candidate = candidates.iter().rev().find(|candidate| {
-            candidate.name == *name
-                && candidate
-                    .command
-                    .split_whitespace()
-                    .eq(command.split_whitespace())
-        });
-        if let Some(candidate) = candidate.filter(|_| safe(command, None)) {
-            selected.insert(&candidate.name, candidate);
-            accepted = true;
-        }
-    }
-    accepted
-}
-
-fn add_existing(candidates: &mut Vec<Candidate>, name: &str, command: &str, custom: bool) {
+/// Python's `existing_command_confidence`.
+pub(super) fn existing_confidence(command: &str, custom: bool) -> f64 {
     let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
-    let confidence = if [
+    if [
         "cargo test",
         "cargo clippy",
         "go test ./...",
@@ -253,32 +255,41 @@ fn add_existing(candidates: &mut Vec<Candidate>, name: &str, command: &str, cust
         0.84
     } else {
         0.82
-    };
-    let slot = if custom {
-        classify(command).unwrap_or("custom")
+    }
+}
+
+fn add_existing(candidates: &mut Vec<Candidate>, name: &str, command: &str, custom: bool) {
+    let (slot, rationale) = if custom {
+        (
+            classify(command).unwrap_or("custom"),
+            "Existing custom verification command",
+        )
     } else {
-        name
+        (name, "Existing project verification command")
     };
     add(
         candidates,
         Candidate {
             name: name.to_owned(),
+            slot: slot.to_owned(),
             command: command.to_owned(),
-            confidence,
-            source: Source::Existing,
+            confidence: existing_confidence(command, custom),
+            source: MARKER.to_owned(),
+            kind: Source::Existing,
+            rationale: rationale.to_owned(),
             custom,
         },
-        slot,
     );
 }
 
-fn add_python(candidates: &mut Vec<Candidate>, python: Python) {
+fn add_python(candidates: &mut Vec<Candidate>, python: &Python) {
     let target = if python.src { "src/" } else { "." };
     let runner = python
         .manager
         .map(|manager| format!("{manager} run "))
         .unwrap_or_default();
-    if python.tests {
+    let pyproject = "pyproject.toml";
+    if python.tests || python.pytest_config {
         let protection = if python
             .project_name
             .as_deref()
@@ -294,6 +305,7 @@ fn add_python(candidates: &mut Vec<Candidate>, python: Python) {
             None,
             format!("{protection}{runner}pytest tests/ -v"),
             0.58,
+            pyproject,
         );
     }
     let strict = if python.mypy_strict {
@@ -307,6 +319,7 @@ fn add_python(candidates: &mut Vec<Candidate>, python: Python) {
         None,
         format!("{runner}mypy {target}{strict}"),
         0.68,
+        pyproject,
     );
     manifest(
         candidates,
@@ -314,6 +327,7 @@ fn add_python(candidates: &mut Vec<Candidate>, python: Python) {
         None,
         format!("{runner}ruff check {target}"),
         0.64,
+        pyproject,
     );
     manifest(
         candidates,
@@ -321,13 +335,14 @@ fn add_python(candidates: &mut Vec<Candidate>, python: Python) {
         None,
         format!("{runner}ruff format --check {target}"),
         0.64,
+        pyproject,
     );
     if python.build_system {
         let command = python
             .manager
             .map(|manager| format!("{manager} build"))
             .unwrap_or_else(|| "python -m build".to_owned());
-        manifest(candidates, "build", None, command, 0.56);
+        manifest(candidates, "build", None, command, 0.56, pyproject);
     }
 }
 
@@ -337,27 +352,31 @@ fn manifest(
     custom_name: Option<&str>,
     command: impl Into<String>,
     confidence: f64,
+    source: &str,
 ) {
     add(
         candidates,
         Candidate {
             name: custom_name.unwrap_or(slot).to_owned(),
+            slot: slot.to_owned(),
             command: command.into(),
             confidence,
-            source: Source::Manifest,
+            source: source.to_owned(),
+            kind: Source::Manifest,
+            rationale: format!("Detected {slot} command from manifest evidence"),
             custom: custom_name.is_some(),
         },
-        slot,
     );
 }
 
-fn add(candidates: &mut Vec<Candidate>, candidate: Candidate, slot: &str) {
-    if safe(&candidate.command, Some(slot)) {
+/// Keeps the candidate only when it is a safe validation command for its slot.
+fn add(candidates: &mut Vec<Candidate>, candidate: Candidate) {
+    if safe(&candidate.command, Some(&candidate.slot)) {
         candidates.push(candidate);
     }
 }
 
-fn add_package(candidates: &mut Vec<Candidate>, mut package: Package, custom: bool) -> bool {
+fn add_package(candidates: &mut Vec<Candidate>, package: &Package, custom: bool) -> bool {
     const PRIORITY: &[&str] = &[
         "test",
         "lint",
@@ -372,22 +391,27 @@ fn add_package(candidates: &mut Vec<Candidate>, mut package: Package, custom: bo
         "doc-tests",
         "security",
     ];
-    package.scripts.sort_by_key(|script| {
+    let mut scripts: Vec<&str> = package
+        .scripts
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    scripts.sort_by_key(|script| {
         PRIORITY
             .iter()
             .position(|name| name == script)
             .unwrap_or(PRIORITY.len())
     });
     let mut found = false;
-    for script in package.scripts {
-        let Some(slot) = script_slot(&script) else {
+    for script in scripts {
+        let Some(slot) = script_slot(script) else {
             continue;
         };
         found = true;
         let command = if script == "test" {
             "npm test".to_owned()
         } else {
-            let Ok(quoted) = shlex::try_quote(&script) else {
+            let Ok(quoted) = shlex::try_quote(script) else {
                 continue;
             };
             format!("npm run {quoted}")
@@ -406,12 +430,14 @@ fn add_package(candidates: &mut Vec<Candidate>, mut package: Package, custom: bo
             candidates,
             Candidate {
                 name,
+                slot: slot.to_owned(),
                 command,
                 confidence: 0.66,
-                source: Source::Package,
+                source: package_path(package.subdir),
+                kind: Source::Package,
+                rationale: format!("Detected {slot} command from package_script evidence"),
                 custom,
             },
-            slot,
         );
     }
     found
@@ -555,7 +581,7 @@ fn environment_assignment(token: &str) -> bool {
     })
 }
 
-fn safe(command: &str, slot: Option<&str>) -> bool {
+pub(super) fn safe(command: &str, slot: Option<&str>) -> bool {
     let Some(tokens) = invocation(command) else {
         return false;
     };

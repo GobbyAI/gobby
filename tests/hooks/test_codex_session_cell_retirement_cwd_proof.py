@@ -232,6 +232,23 @@ def test_open_unattributed_session_still_blocks_later_literal_cwd_proof(
     assert "cannot prove its working directory" in (response.reason or "")
 
 
+def test_open_session_from_unreadable_cell_names_why_it_blocks(
+    event_handlers: EventHandlers, tmp_path: Path
+) -> None:
+    """The refusal names the unreadable cell, as the Rust twin does
+    (codex_observations running_session_from_unreadable_cell_names_why_it_blocks_the_proof).
+    """
+    records = _open_session(_computed_launch("pytest", Path("/repo")), 0, waited=True)
+    # Not read-only, so the hook needs a cwd proof before it can run.
+    _, response = _hook(event_handlers, tmp_path, records, command=RUFF)
+    assert response.decision == "block"
+    assert (
+        "unattributed pending call blocks every proof: a pending functions.exec cell's "
+        "exec_command is not statically readable (computed, repeated in a loop or callback, "
+        "or built by a template substitution). "
+    ) in (response.reason or "")
+
+
 def test_evicted_unattributed_session_still_blocks_later_literal_cwd_proof(
     event_handlers: EventHandlers, tmp_path: Path
 ) -> None:

@@ -15,6 +15,7 @@ static STATIC_CALL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\btools(?:\.[$A-Za-z_][$\p{L}\p{N}_]*)+[\s\x1c-\x1f]*\(")
         .expect("valid static call pattern")
 });
+const LINE_TERMINATORS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
 static AMBIGUOUS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"[/\\"'`]"#).expect("valid ambiguous syntax pattern"));
 static INERT_POLL: LazyLock<Regex> = LazyLock::new(|| {
@@ -50,17 +51,20 @@ pub(super) fn may_type_input(source: &str, owned_session: Option<&str>) -> bool 
 }
 
 pub(super) fn sole_typed_session(source: &str, session: &str, owned_session: Option<&str>) -> bool {
-    let blanked = INERT_POLL.replace_all(source, |captures: &Captures<'_>| {
+    let Some(code) = static_code(source) else {
+        return false;
+    };
+    let blanked = rewrite_code_writes(source, &code, |captures| {
         rewrite_poll(captures, Some(session), false).into_owned()
     });
     !may_type_input(&blanked, owned_session)
 }
 
 fn may_run(source: &str, allow_exec: bool, owned_session: Option<&str>) -> bool {
-    if source.contains("${") {
+    let Some(original) = static_code(source) else {
         return true;
-    }
-    let blanked = INERT_POLL.replace_all(source, |captures: &Captures<'_>| {
+    };
+    let blanked = rewrite_code_writes(source, &original, |captures| {
         rewrite_poll(captures, owned_session, true).into_owned()
     });
     let Some(code) = static_code(&blanked) else {
@@ -70,6 +74,30 @@ fn may_run(source: &str, allow_exec: bool, owned_session: Option<&str>) -> bool 
         .find_iter(&code)
         .any(|word| !allow_exec || word.as_str() != "exec_command")
         || TOOLS.find_iter(&code).count() != STATIC_CALL.find_iter(&code).count()
+}
+
+/// Rewrites only write_stdin calls that are code in `source`, never string or comment text.
+/// `code` is `source` with inert text blanked. Text that only looks like a call can wrap a
+/// live one, so a match that starts in blanked text is kept whole.
+fn rewrite_code_writes<'a>(
+    source: &'a str,
+    code: &str,
+    rewrite: impl Fn(&Captures<'_>) -> String,
+) -> Cow<'a, str> {
+    INERT_POLL.replace_all(source, |captures: &Captures<'_>| {
+        let Some(matched) = captures.get(0) else {
+            return String::new();
+        };
+        if code
+            .as_bytes()
+            .get(matched.start()..)
+            .is_some_and(|rest| rest.starts_with(b"tools"))
+        {
+            rewrite(captures)
+        } else {
+            matched.as_str().to_owned()
+        }
+    })
 }
 
 fn rewrite_poll<'a>(
@@ -121,7 +149,8 @@ pub(super) fn static_code(source: &str) -> Option<String> {
         let rest = &source[index..];
         let character = rest.chars().next()?;
         let end = if rest.starts_with("//") {
-            Some(index + rest.find('\n').unwrap_or(rest.len()))
+            // JavaScript ends a line comment at any line terminator, not only LF.
+            Some(index + rest.find(LINE_TERMINATORS).unwrap_or(rest.len()))
         } else if let Some(comment) = rest.strip_prefix("/*") {
             Some(index + 4 + comment.find("*/")?)
         } else if matches!(character, '\'' | '"' | '`') {

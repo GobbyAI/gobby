@@ -17,7 +17,7 @@ use super::PassError;
 use super::compiled::{CompiledRuleSource, CompiledRules, rule_functions};
 use super::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
-    RuleDriver, StopAnalysisHost,
+    RuleDriver, SessionBinding, StopAnalysisHost,
 };
 use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
 use super::lifecycle::tool_identity;
@@ -238,6 +238,12 @@ pub struct ClaimMerge {
     pub observed_claim_task_id: Option<String>,
     pub tdd_skill: Option<String>,
     pub inherited_active_task_id: Option<String>,
+    /// The admitted session row the merge rechecks under its locks.
+    pub binding: Option<SessionBinding>,
+    /// Write nothing when the stored claims already match and there are no changes.
+    pub keep_matching: bool,
+    /// The cutoff of a bounded merge: no attempt starts and nothing is written after it.
+    pub deadline: Option<Instant>,
 }
 
 /// One persisted rule block. The telemetry record carries only the verdict metadata.
@@ -418,6 +424,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             event,
             supports_model_context,
             session_id,
+            session_binding,
             project,
             checkout_origin,
             tool_classes,
@@ -619,6 +626,9 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                 observed_claim_task_id: outcome.observed_claim_task_id.clone(),
                 tdd_skill: self.lifecycle.tdd_skill(),
                 inherited_active_task_id: None,
+                binding: session_binding,
+                keep_matching: false,
+                deadline: None,
             };
             self.store
                 .merge(id, &outcome.eager_changes, &claims)

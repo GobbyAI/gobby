@@ -3684,6 +3684,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "terminal_host.launchd_job",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "terminal_host.max_attachments_per_terminal",
       "public": "plain",
       "removed": false

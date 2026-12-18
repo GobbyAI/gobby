@@ -19,6 +19,7 @@ pub mod git_checkout;
 pub mod git_child;
 pub mod process_identity;
 pub mod project;
+pub mod protocol_text;
 
 // Always available - lightweight foundation modules.
 #[cfg(feature = "acp-client")]
