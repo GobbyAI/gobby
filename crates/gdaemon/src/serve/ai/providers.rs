@@ -3,21 +3,47 @@
 //! `providers` slot stays dormant and its requests reach Python until then.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use gobby_ai::{AiState, ProvidersFamily};
+use gobby_chat::runtime_health::ProviderHealthState;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::Extensions;
 use gobby_core::route_family::RouteFamily;
 
 use crate::front_door::FrontDoorState;
+use crate::web_chat_health::WebChatHealthAdapter;
 
 /// When `front_door.routes.providers` is Native, puts the providers family over the
-/// web-chat health adapter in the `providers` slot.
+/// web-chat health adapter in the `providers` slot. The adapter reads the shared AI
+/// state and the shared `ProviderHealthState`; without either the slot stays dormant.
 pub(super) fn select(
     families: &mut [&'static dyn RouteFamily<FrontDoorState>],
     extensions: &Extensions,
     routes: &BTreeMap<String, RouteBackend>,
 ) {
-    let _ = (families, extensions, routes);
+    if routes.get("providers") != Some(&RouteBackend::Native) {
+        return;
+    }
+    let (Some(ai), Some(runtime)) = (
+        extensions.get::<Arc<AiState>>(),
+        extensions.get::<ProviderHealthState>(),
+    ) else {
+        tracing::warn!(
+            target: super::super::TARGET,
+            "gdaemon serve: front_door.routes.providers requests native, but no native chat runtime publishes provider health; proxying"
+        );
+        return;
+    };
+    let Some(slot) = families
+        .iter_mut()
+        .find(|family| family.name() == "providers")
+    else {
+        return;
+    };
+    let ai = Arc::clone(ai.as_ref());
+    let health = Arc::new(WebChatHealthAdapter::new(runtime, Arc::clone(&ai)));
+    *slot = Box::leak(Box::new(ProvidersFamily::with_services(health, ai)));
 }
 
 #[cfg(test)]
