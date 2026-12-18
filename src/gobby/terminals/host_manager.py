@@ -31,6 +31,7 @@ from gobby.terminals.host_control import HostControlError
 from gobby.terminals.host_event_reader import InputActivitySink, arm_events
 from gobby.terminals.host_events import HostEventStream
 from gobby.terminals.host_identity import PidIdentity, is_live_gterm, pid_matches_ping
+from gobby.terminals.host_launchd import Runner as LaunchctlRunner
 from gobby.terminals.host_protocol import (
     CONTROL_PROTOCOL_VERSION,
     CONTROL_TOKEN_FILE_NAME,
@@ -99,6 +100,7 @@ class TerminalHostManager(HostShutdown):
         spawner: Spawner | None = None,
         pid_identity: PidIdentity | None = None,
         attach_history_lines: int = ATTACH_HISTORY_LINES,
+        launchctl_runner: LaunchctlRunner | None = None,
     ) -> None:
         self.config = config
         self.terminal_config = terminal_config
@@ -109,6 +111,8 @@ class TerminalHostManager(HostShutdown):
         self._connector = connector
         self._event_connector = event_connector
         self._spawner = spawner
+        # None keeps the plain spawn; the daemon passes the launchd runner on macOS.
+        self._launchctl_runner = launchctl_runner
         self._pid_identity = pid_identity or is_live_gterm
         self._client: Any | None = None
         self._frame_client: Any | None = None

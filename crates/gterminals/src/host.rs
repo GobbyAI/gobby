@@ -1,6 +1,7 @@
 //! Authenticated, single-owner lifecycle for the persistent gterm host.
 mod connect;
 mod epochs;
+pub mod launchd;
 mod process;
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -37,6 +38,8 @@ pub struct HostOptions {
     pub retry_ceiling: Duration,
     pub shutdown_grace: Duration,
     pub spawn_args: Vec<String>,
+    /// `Some` starts the host as a launchd job (macOS); `None` is the plain spawn.
+    pub launchctl: Option<Arc<dyn launchd::Launchctl>>,
 }
 
 impl HostOptions {
@@ -130,6 +133,7 @@ impl HostOptions {
             retry_ceiling: seconds("terminal_host.restart_backoff_ceiling_seconds", 30.0, false)?,
             shutdown_grace: seconds("terminal_host.shutdown_grace_seconds", 10.0, true)?,
             spawn_args,
+            launchctl: launchd::platform_launchctl(),
         }))
     }
 }
@@ -145,6 +149,7 @@ impl Default for HostOptions {
             retry_ceiling: Duration::from_secs(30),
             shutdown_grace: Duration::from_secs(10),
             spawn_args: Vec::new(),
+            launchctl: None,
         }
     }
 }

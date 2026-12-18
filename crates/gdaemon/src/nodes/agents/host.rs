@@ -67,6 +67,7 @@ pub fn node_host_options(home: &Path, machine_id: String) -> HostOptions {
         .into_iter()
         .flat_map(|(flag, value)| [flag.to_owned(), value.to_string()])
         .collect(),
+        launchctl: gobby_terminals::host::launchd::platform_launchctl(),
     }
 }
 
