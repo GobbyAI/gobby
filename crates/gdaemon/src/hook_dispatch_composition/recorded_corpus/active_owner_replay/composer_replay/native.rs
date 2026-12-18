@@ -39,6 +39,7 @@ use crate::{
     },
     hook_process_liveness::SystemLiveness,
 };
+use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::{hook_ledger::Ledger, process_identity::process_birth_identity};
 use gobby_ingress::sessions::{
     cli_claim::{ClaimDecision, Claimant, StartupPin, decide_cli_claim},
@@ -200,14 +201,14 @@ impl ReplayNative<'_> {
             observers: None,
         };
         let jobs = Arc::new(RecoveryJobs::new());
-        let terminal_host = Arc::new(ReplayTerminal::default());
+        let terminal_host = Arc::new(ReplayTerminal);
         let stop = NativeStop {
             runtime: Arc::new(StopRuntime {
                 pool: Arc::clone(pool),
                 status: status.clone(),
                 processor: Arc::clone(self.processor),
                 terminal: terminal_host.clone(),
-                wake_gate: terminal_host.clone(),
+                wake_dispatcher: Arc::new(LiveWakeDispatcher::default()),
                 attention: terminal_host.clone(),
                 web_chat: terminal_host.clone(),
             }),
@@ -327,7 +328,7 @@ impl ReplayNative<'_> {
         };
         let hooks = ProviderHookSetup {
             provider: Some(source.as_str().into()),
-            installer: Arc::new(ReplayTerminal::default()),
+            installer: Arc::new(ReplayTerminal),
         };
         let index = IndexPin {
             indexing_enabled: false,

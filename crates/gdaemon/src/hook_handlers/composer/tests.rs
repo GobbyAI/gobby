@@ -1,15 +1,18 @@
 use std::{
+    future::{Future, poll_fn},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
 use chrono::{DateTime, Utc};
 use gobby_agents::{
     host::{AttentionHost, NodeComposer, WakeEffect, WakeState, WakeTerminal},
-    messaging::wake::{LiveWake, WebChatWake},
+    messaging::wake::{LiveWake, LiveWakeDispatcher, WakeRequest, WebChatWake},
     turn::provider_failure::current_provider_failure,
 };
 use gobby_core::{
@@ -24,14 +27,12 @@ use gobby_workflows::event::{HookDecision, HookEventType, SessionSource};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
-    sync::{Mutex, Notify, OwnedMutexGuard, oneshot, watch},
+    sync::{Notify, oneshot, watch},
     time::Instant,
 };
 use uuid::Uuid;
 
-use super::provider_recovery::{
-    RecoveryJobs, WakeBinding, WakeSerializer, wake_after_binding_check,
-};
+use super::provider_recovery::{RecoveryJobs, WakeBinding, wake_after_binding_check};
 use super::worker_compact::{CompactContinuation, PostCompactTerminal, StartRuntime};
 use crate::hook_handlers::{
     compaction::{
@@ -357,29 +358,21 @@ fn grok_post_compact_consumes_marker_for_admitted_session_only() -> anyhow::Resu
 }
 
 #[derive(Default)]
-struct SharedWakeGate {
-    lock: Arc<Mutex<()>>,
-    entered: Notify,
+struct WakeWitness<'a> {
+    reads: AtomicUsize,
+    release: Option<&'a Notify>,
 }
 
-impl WakeSerializer for SharedWakeGate {
-    fn lock(&self, session: Uuid) -> BoxFut<'_, anyhow::Result<OwnedMutexGuard<()>>> {
-        assert_eq!(session, SESSION);
-        Box::pin(async move {
-            self.entered.notify_one();
-            Ok(Arc::clone(&self.lock).lock_owned().await)
-        })
-    }
-}
-
-#[derive(Default)]
-struct WakeWitness(AtomicUsize);
-
-impl AttentionHost for WakeWitness {
+impl AttentionHost for WakeWitness<'_> {
     fn wake_state(&self, session: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>> {
         assert_eq!(session, SESSION);
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(release) = self.release {
+                release.notified().await;
+            }
+            Ok(None)
+        })
     }
 
     fn lock_terminal<'a>(&'a self, _: &'a str) -> BoxFut<'a, Option<Box<dyn WakeTerminal + 'a>>> {
@@ -399,10 +392,26 @@ impl AttentionHost for WakeWitness {
     }
 }
 
-impl WebChatWake for WakeWitness {
+impl WebChatWake for WakeWitness<'_> {
     fn wake_web_chat(&self, _: Uuid) -> BoxFut<'_, WakeEffect> {
         panic!("no web chat belongs to this wake witness")
     }
+}
+
+const COMPETING_WAKE: WakeRequest<'static> = WakeRequest {
+    session: SESSION,
+    prompt: "Competing wake.",
+    require_unread: false,
+    bypass_debounce: false,
+};
+
+async fn ensure_pending(mut wake: Pin<&mut impl Future>) -> anyhow::Result<()> {
+    let pending = poll_fn(|cx| Poll::Ready(wake.as_mut().poll(cx).is_pending())).await;
+    anyhow::ensure!(
+        pending,
+        "wake completed before the dispatcher lock was released"
+    );
+    Ok(())
 }
 
 const RECOVERY: RecoveryAttempt = RecoveryAttempt {
@@ -449,7 +458,7 @@ fn delayed_provider_recovery_uses_shared_wake_gate_and_rechecks_binding() -> any
     with_hook_database(async |pool| {
         seed(&pool, SessionSource::Claude).await?;
         seed_terminal_failure(&pool, RECOVERY.generation).await?;
-        let gate = Arc::new(SharedWakeGate::default());
+        let dispatcher = Arc::new(LiveWakeDispatcher::default());
         let host = Arc::new(WakeWitness::default());
         let binding = || WakeBinding {
             session: SESSION,
@@ -461,28 +470,43 @@ fn delayed_provider_recovery_uses_shared_wake_gate_and_rechecks_binding() -> any
             recovery_generation(&pool, binding()).await?,
             Some(RECOVERY.generation)
         );
-        let held = gate.lock.lock().await;
+        let release = Notify::new();
+        let competing = WakeWitness {
+            release: Some(&release),
+            ..WakeWitness::default()
+        };
+        let held = dispatcher.dispatch(&competing, &competing, COMPETING_WAKE);
+        tokio::pin!(held);
+        ensure_pending(held.as_mut()).await?;
+        assert_eq!(competing.reads.load(Ordering::Relaxed), 1);
         let jobs = RecoveryJobs::new();
-        let (send, mut result) = oneshot::channel();
-        let (job_pool, job_gate, job_host) =
-            (Arc::clone(&pool), Arc::clone(&gate), Arc::clone(&host));
+        let (send, result) = oneshot::channel();
+        let (started, queued) = oneshot::channel();
+        let (job_pool, job_dispatcher, job_host) = (
+            Arc::clone(&pool),
+            Arc::clone(&dispatcher),
+            Arc::clone(&host),
+        );
         jobs.schedule(Duration::from_millis(10), async move {
-            let outcome = wake_after_binding_check(
-                &job_pool,
-                binding(),
-                job_gate.as_ref(),
-                job_host.as_ref(),
-                job_host.as_ref(),
-                "Continue.",
-                RECOVERY,
-            )
+            let outcome = async {
+                let wake = wake_after_binding_check(
+                    &job_pool,
+                    binding(),
+                    job_dispatcher.as_ref(),
+                    job_host.as_ref(),
+                    job_host.as_ref(),
+                    "Continue.",
+                    RECOVERY,
+                );
+                tokio::pin!(wake);
+                ensure_pending(wake.as_mut()).await?;
+                let _ = started.send(());
+                wake.await
+            }
             .await;
             let _ = send.send(outcome);
         })?;
-        tokio::select! {
-            _ = gate.entered.notified() => {},
-            _ = &mut result => anyhow::bail!("delayed recovery completed without taking the shared wake gate"),
-        }
+        queued.await?;
         pool.get()
             .await?
             .execute(
@@ -490,13 +514,17 @@ fn delayed_provider_recovery_uses_shared_wake_gate_and_rechecks_binding() -> any
                 &[&SESSION],
             )
             .await?;
-        drop(held);
+        release.notify_one();
+        assert!(matches!(
+            held.await?,
+            LiveWake::Failed(None, "session_not_found")
+        ));
 
         assert!(
             result.await??.is_none(),
             "rebound session must not raise attention or wake"
         );
-        assert_eq!(host.0.load(Ordering::Relaxed), 0);
+        assert_eq!(host.reads.load(Ordering::Relaxed), 0);
         let rebound = WakeBinding {
             external_id: "rebound",
             ..binding()
@@ -513,7 +541,7 @@ fn delayed_provider_recovery_uses_shared_wake_gate_and_rechecks_binding() -> any
         let matched = wake_after_binding_check(
             &pool,
             rebound,
-            gate.as_ref(),
+            dispatcher.as_ref(),
             host.as_ref(),
             host.as_ref(),
             "Continue.",
@@ -524,7 +552,7 @@ fn delayed_provider_recovery_uses_shared_wake_gate_and_rechecks_binding() -> any
             matched,
             Some(LiveWake::Failed(None, "session_not_found"))
         ));
-        assert_eq!(host.0.load(Ordering::Relaxed), 1);
+        assert_eq!(host.reads.load(Ordering::Relaxed), 1);
         jobs.shutdown().await;
         assert!(jobs.schedule(Duration::ZERO, async {}).is_err());
         Ok(())
@@ -536,9 +564,17 @@ fn delayed_provider_recovery_refuses_superseded_failure() -> anyhow::Result<()> 
     with_hook_database(async |pool| {
         seed(&pool, SessionSource::Claude).await?;
         seed_terminal_failure(&pool, RECOVERY.generation).await?;
-        let gate = SharedWakeGate::default();
+        let dispatcher = LiveWakeDispatcher::default();
         let host = WakeWitness::default();
-        let held = gate.lock.lock().await;
+        let release = Notify::new();
+        let competing = WakeWitness {
+            release: Some(&release),
+            ..WakeWitness::default()
+        };
+        let held = dispatcher.dispatch(&competing, &competing, COMPETING_WAKE);
+        tokio::pin!(held);
+        ensure_pending(held.as_mut()).await?;
+        assert_eq!(competing.reads.load(Ordering::Relaxed), 1);
         let binding = WakeBinding {
             session: SESSION,
             scope: SCOPE,
@@ -549,25 +585,33 @@ fn delayed_provider_recovery_refuses_superseded_failure() -> anyhow::Result<()> 
             recovery_generation(&pool, binding).await?,
             Some(RECOVERY.generation)
         );
-        let wake =
-            wake_after_binding_check(&pool, binding, &gate, &host, &host, "Continue.", RECOVERY);
+        let wake = wake_after_binding_check(
+            &pool,
+            binding,
+            &dispatcher,
+            &host,
+            &host,
+            "Continue.",
+            RECOVERY,
+        );
         tokio::pin!(wake);
-        tokio::select! {
-            _ = gate.entered.notified() => {},
-            _ = &mut wake => anyhow::bail!("recovery completed without taking the shared wake gate"),
-        }
+        ensure_pending(wake.as_mut()).await?;
         seed_terminal_failure(&pool, RECOVERY.generation + 1).await?;
         assert_eq!(
             recovery_generation(&pool, binding).await?,
             Some(RECOVERY.generation + 1)
         );
-        drop(held);
+        release.notify_one();
+        assert!(matches!(
+            held.await?,
+            LiveWake::Failed(None, "session_not_found")
+        ));
 
         assert!(
             wake.await?.is_none(),
             "superseded failure must not raise attention or wake"
         );
-        assert_eq!(host.0.load(Ordering::Relaxed), 0);
+        assert_eq!(host.reads.load(Ordering::Relaxed), 0);
         Ok(())
     })
 }
