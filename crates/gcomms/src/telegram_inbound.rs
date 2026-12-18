@@ -262,7 +262,7 @@ fn attachment(file: &Value) -> InboundAttachment {
         platform_file_id: field("file_id").unwrap_or_default(),
         filename: field("filename"),
         content_type: field("content_type"),
-        media_type: None,
+        media_type: field("media_type"),
     }
 }
 

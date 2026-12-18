@@ -19,6 +19,7 @@ use crate::adapter::{
 };
 use crate::commands::telegram_bot_commands;
 use crate::model::ChannelConfig;
+use crate::telegram_attachments;
 use crate::telegram_callbacks::{KeyboardScope, TelegramCallbackRegistry};
 use crate::telegram_formatting::{TELEGRAM_MAX_MESSAGE_LENGTH, labeled_chunks, py_strip};
 use crate::telegram_http::{TelegramHttp, TelegramHttpError};
@@ -168,7 +169,7 @@ impl Drop for PendingKeyboard<'_> {
 }
 
 impl TelegramAdapter {
-    fn http(&self) -> Result<Arc<TelegramHttp>, AdapterError> {
+    pub(crate) fn http(&self) -> Result<Arc<TelegramHttp>, AdapterError> {
         self.state()
             .session
             .as_ref()
@@ -637,8 +638,10 @@ impl ChannelAdapter for TelegramAdapter {
         attachment: &'a OutboundAttachment,
         file: &'a Path,
     ) -> AdapterCall<'a, Option<String>> {
-        let _ = (message, attachment, file);
-        Box::pin(async { Err(AdapterError::Unsupported) })
+        Box::pin(async move {
+            let http = self.http()?;
+            telegram_attachments::send_attachment(&http, message, attachment, file).await
+        })
     }
 
     fn fetch_attachment<'a>(
@@ -647,8 +650,10 @@ impl ChannelAdapter for TelegramAdapter {
         into: &'a Path,
         max_bytes: u64,
     ) -> AdapterCall<'a, FetchedAttachment> {
-        let _ = (attachment, into, max_bytes);
-        Box::pin(async { Err(AdapterError::Unsupported) })
+        Box::pin(async move {
+            let http = self.http()?;
+            telegram_attachments::fetch_attachment(&http, attachment, into, max_bytes).await
+        })
     }
 }
 
@@ -698,7 +703,7 @@ fn callback_text(status: Option<&str>) -> &'static str {
 }
 
 /// Python's `int(value)` for a thread id, which must be positive.
-fn outbound_thread_id(value: &str) -> Result<i64, AdapterError> {
+pub(crate) fn outbound_thread_id(value: &str) -> Result<i64, AdapterError> {
     let text = py_strip(value);
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     let parsed = (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
@@ -719,7 +724,7 @@ fn py_int(value: &Value) -> Option<i64> {
 }
 
 /// Python's `str(value)` for a JSON scalar.
-fn py_str(value: &Value) -> String {
+pub(crate) fn py_str(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         Value::Bool(true) => "True".to_owned(),
@@ -730,7 +735,7 @@ fn py_str(value: &Value) -> String {
 }
 
 /// Python's truth test of a JSON value.
-fn truthy(value: &Value) -> bool {
+pub(crate) fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(flag) => *flag,
@@ -743,7 +748,7 @@ fn truthy(value: &Value) -> bool {
 
 /// Telegram asked for a pause. Python reports it to the manager's rate limiter; nothing
 /// listens here yet.
-fn rate_limited(wait: Duration) {
+pub(crate) fn rate_limited(wait: Duration) {
     tracing::warn!(
         wait_seconds = wait.as_secs_f64(),
         "Telegram rate limited a call"
@@ -754,7 +759,7 @@ fn config_error(text: &str) -> AdapterError {
     AdapterError::Config(text.to_owned())
 }
 
-fn platform_error(text: &str) -> AdapterError {
+pub(crate) fn platform_error(text: &str) -> AdapterError {
     AdapterError::Platform(text.to_owned())
 }
 
@@ -781,7 +786,7 @@ fn without_description(error: TelegramHttpError) -> TelegramHttpError {
 }
 
 /// The adapter failure a call's failure stands for; no text carries the token or a URL.
-fn http_error(error: TelegramHttpError) -> AdapterError {
+pub(crate) fn http_error(error: TelegramHttpError) -> AdapterError {
     let text = error.to_string();
     match error {
         TelegramHttpError::Proxy | TelegramHttpError::Client => AdapterError::Config(text),
