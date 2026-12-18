@@ -23,6 +23,70 @@ fn process_region_path_info_matches_the_darwin_sdk_layout() {
     assert_eq!(offset_of!(ProcessRegionWithPath, vnode), 96);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn executable_regions_name_the_text_vnode_only_when_unambiguous() {
+    use super::sole_named_identity;
+
+    let text = b"/images/gterm-pin".to_vec();
+    let one_vnode = vec![
+        (b"/usr/lib/dyld".to_vec(), (1, 7)),
+        (text.clone(), (1, 42)),
+        (text.clone(), (1, 42)),
+    ];
+    assert_eq!(sole_named_identity(&one_vnode, &text), Some((1, 42)));
+    let two_vnodes = vec![(text.clone(), (1, 42)), (text.clone(), (1, 43))];
+    assert_eq!(
+        sole_named_identity(&two_vnodes, &text),
+        None,
+        "two vnodes under the text name are ambiguous"
+    );
+    assert_eq!(sole_named_identity(&one_vnode, b"/images/other"), None);
+}
+
+/// Replays scripted kernel answers through `agreed_text_identity`, counting text-path reads.
+#[cfg(target_os = "macos")]
+fn agree_on(
+    reported: &[&[u8]],
+    regions: &[Option<(u32, u64)>],
+) -> (std::io::Result<Option<(u32, u64)>>, usize) {
+    use super::agreed_text_identity;
+
+    let mut reported = reported.iter();
+    let mut regions = regions.iter();
+    let mut reads = 0;
+    let identity = agreed_text_identity(
+        || {
+            reads += 1;
+            Ok(Some(reported.next().expect("scripted text path").to_vec()))
+        },
+        |_| Ok(*regions.next().expect("scripted region scan")),
+    );
+    (identity, reads)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn text_identity_rereads_until_the_queries_agree() {
+    let (alias, pin): (&[u8], &[u8]) = (b"/dir/gterm", b"/images/gterm-pin");
+    // Round 1: the region carries the other alias; round 2 agrees.
+    let (identity, reads) = agree_on(&[alias, alias, pin, pin], &[None, Some((1, 42))]);
+    assert_eq!(identity.unwrap(), Some((1, 42)));
+    assert_eq!(reads, 4);
+    // A name that changes across the scan is not adopted, even with a region match.
+    let (identity, _) = agree_on(&[alias, pin, pin, pin], &[Some((1, 9)), Some((1, 42))]);
+    assert_eq!(identity.unwrap(), Some((1, 42)));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn text_identity_adopts_nothing_after_three_disagreeing_rounds() {
+    let alias: &[u8] = b"/dir/gterm";
+    let (identity, reads) = agree_on(&[alias; 6], &[None, None, None]);
+    assert_eq!(identity.unwrap(), None);
+    assert_eq!(reads, 6, "three rounds of two reads, then refusal");
+}
+
 /// Serializes fixture signing: concurrent codesign runs under the default parallel test
 /// threads intermittently fail or time out, which fails a test before it checks anything.
 #[cfg(target_os = "macos")]
@@ -245,36 +309,19 @@ async fn observe_changed_pin(change: impl FnOnce(&Path, &Path)) -> Result<bool, 
     after
 }
 
-#[cfg(target_os = "macos")]
 #[tokio::test]
-async fn reported_alias_of_a_live_pin_verifies_by_inode() {
-    use super::verify_reported_text;
-
-    let socket_dir = TempDir::new().unwrap();
-    let images = socket_dir.path().join("gterm-images");
-    std::fs::create_dir(&images).unwrap();
-    let source = named_gterm(socket_dir.path()).await;
-    let digest = digest_hex(&Sha256::digest(std::fs::read(&source).unwrap()));
-    let pin_name = format!("gterm-{digest}");
-    let pin = images.join(&pin_name);
-    std::fs::rename(&source, &pin).unwrap();
-    let mut child = Command::new(&pin)
-        .args(["-c", "read -r line"])
-        .stdin(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let pid = i32::try_from(child.id().expect("spawned fixture PID")).unwrap();
-    // The kernel never reported this name, so no mapping carries it as its path.
-    let alias = socket_dir.path().join("unreported-alias");
-    std::fs::hard_link(&pin, &alias).unwrap();
-    let observed = verify_reported_text(pid, &alias, &images, pin_name.as_bytes());
-    kill_and_reap_fixture(&mut child)
-        .await
-        .expect("reap alias fixture");
+async fn live_pinned_gterm_survives_promotion_of_its_installed_alias() {
+    let observed = observe_changed_pin(|_pin, source| {
+        // Promotion renames a new inode over the installed name; then the name goes away.
+        let staged = source.with_file_name(".gterm.new");
+        std::fs::copy("/bin/bash", &staged).unwrap();
+        std::fs::rename(&staged, source).unwrap();
+        std::fs::remove_file(source).unwrap();
+    })
+    .await;
     assert!(
-        observed.unwrap(),
-        "a reported hard-link alias of the live pin verifies by inode"
+        observed.as_ref().is_ok_and(|verified| *verified),
+        "the live pin inode stays the host after its installed alias is replaced: {observed:?}"
     );
 }
 
