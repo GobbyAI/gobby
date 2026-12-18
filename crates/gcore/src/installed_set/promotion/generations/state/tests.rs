@@ -123,6 +123,21 @@ fn set_hold_retains_the_installed_set_and_writes_the_python_hold_record() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn set_hold_keeps_the_state_holding_its_token_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let bin = tempfile::tempdir().unwrap();
+    set_hold(bin.path(), "task-a", "session-a", days(1), now()).unwrap();
+
+    let mode = fs::metadata(state_path(bin.path()))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
 #[test]
 fn set_hold_first_seq_is_the_lowest_generation_holding_installed_bytes() {
     let bin = tempfile::tempdir().unwrap();
