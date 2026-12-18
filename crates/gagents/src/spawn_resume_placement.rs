@@ -99,7 +99,7 @@ pub fn plan_resume_placement<'a>(
     let (tab_id, beside_id, axis) = if snapshot.get("kind").and_then(Value::as_str) == Some("tab") {
         let tab_id = tabs
             .iter()
-            .find(|tab| tab.title.unwrap_or("") == title)
+            .find(|tab| tab.title == Some(title))
             .map(|tab| tab.id);
         (tab_id, None, "down")
     } else {

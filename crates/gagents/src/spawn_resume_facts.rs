@@ -182,9 +182,9 @@ pub async fn read_resume_target(
         live_pane,
         agent_run_id: session.agent_run_id,
         linked_run_status,
-        workspace_path: None,
-        model: None,
-        reasoning_effort: None,
+        workspace_path: session.workspace_path,
+        model: session.model,
+        reasoning_effort: session.reasoning_effort,
     })))
 }
 
