@@ -17,9 +17,6 @@ mod agent_workspaces;
 mod fixture_database;
 mod hook_session_end_termination;
 
-#[path = "fixtures/host_process.rs"]
-mod host_process_fixture;
-
 #[path = "node_support/mod.rs"]
 mod node_support;
 
@@ -81,6 +78,8 @@ mod ag4_checkouts_attribution;
 mod ag4_checkouts_create;
 #[path = "ag4_checkouts_mcp_callers.rs"]
 mod ag4_checkouts_mcp_callers;
+#[path = "ag4_checkouts_merge.rs"]
+mod ag4_checkouts_merge;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
 #[path = "ag4_checkouts_status.rs"]
@@ -444,6 +443,9 @@ mod obs_observations;
 
 #[path = "obs_periodic.rs"]
 mod obs_periodic;
+
+#[path = "obs_status.rs"]
+mod obs_status;
 
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;

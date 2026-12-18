@@ -1,6 +1,6 @@
 //! Rule authoring diagnostics and publication boundaries.
 
-use super::{DETAIL, PROBE, RULES, definition, seed, status, stored};
+use super::{DETAIL, PROBE, RULES, TOGGLE, definition, seed, status, stored};
 use crate::rule2_support::Fixture;
 use anyhow::{Context, Result};
 use axum::http::Method;
@@ -210,7 +210,8 @@ async fn authored_direct_pattern_over_cap_refuses_without_publication() -> Resul
     let mut body = definition("synthetic-group");
     body["event"] = json!("before_tool");
     body["effects"][0]["command_pattern"] = json!("a".repeat(2049));
-    expect_over_cap_without_publication(body, "effects[0].command_pattern").await
+    expect_over_cap_without_publication(body, "effects[0].command_pattern").await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -222,13 +223,15 @@ async fn authored_regex_list_over_cap_refuses_without_publication() -> Result<()
         "variable": "synthetic_pattern",
         "value": {"regex": ["ok", "a".repeat(2049)]}
     }]);
-    expect_over_cap_without_publication(body, "effects[0].value.regex[1]").await
+    expect_over_cap_without_publication(body, "effects[0].value.regex[1]").await?;
+    Ok(())
 }
 
 #[tokio::test]
 async fn authored_condition_pattern_over_cap_refuses_without_publication() -> Result<()> {
     let body = hook_condition_definition(&"a".repeat(2049));
-    expect_over_cap_without_publication(body, "when").await
+    expect_over_cap_without_publication(body, "when").await?;
+    Ok(())
 }
 
 fn hook_condition_definition(pattern: &str) -> Value {
@@ -273,7 +276,8 @@ async fn authored_jinja_pattern_over_cap_refuses_without_publication() -> Result
         "{{{{ 'a' | regex_search('{}') }}}}",
         "a".repeat(2049)
     ));
-    expect_over_cap_without_publication(body, "effects[0].reason").await
+    expect_over_cap_without_publication(body, "effects[0].reason").await?;
+    Ok(())
 }
 
 async fn expect_over_cap_without_publication(body: Value, field: &str) -> Result<()> {
@@ -347,7 +351,8 @@ async fn regex_extraction_parser_failures_follow_field_use() -> Result<()> {
         "assistant_response_matches_any(, regex=True)",
         syntax,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -359,7 +364,8 @@ async fn regex_extraction_reports_tokenization_as_syntax() -> Result<()> {
         "assistant_response_matches_any(",
         "syntax",
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -371,7 +377,8 @@ async fn regex_extraction_reports_template_syntax() -> Result<()> {
         "{{ 'x' | regex_search( }}",
         "template",
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -383,7 +390,8 @@ async fn regex_extraction_refuses_verbose_patterns() -> Result<()> {
         "{{ 'x' | regex_search('(?x) x') }}",
         "verbose",
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -624,7 +632,8 @@ async fn expect_authored_refusal_without_publication(
 async fn authored_refusal_witness_parser_depth() -> Result<()> {
     let source = format!("{}1 # assistant_response_matches_any", "-".repeat(6001));
     expect_authored_refusal_without_publication("parser depth", "/when", "when", &source, "depth")
-        .await
+        .await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -636,7 +645,8 @@ async fn authored_refusal_witness_parser_syntax() -> Result<()> {
         "assistant_response_matches_any(, regex=True)",
         "syntax",
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -648,7 +658,8 @@ async fn authored_refusal_witness_parser_unsupported_syntax() -> Result<()> {
         "assistant_response_matches_any([*part for part in parts], regex=True)",
         "unsupported",
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -670,7 +681,8 @@ async fn authored_refusal_witness_matcher_backtrack_limit() -> Result<()> {
         &source,
         "pattern search exceeded the backtracking limit",
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -701,5 +713,60 @@ async fn rule_authored_regex_accepts_a_compatible_fallback() -> Result<()> {
         revisions.through_fence().await?,
         [format!("rules:{revision}")]
     );
+    Ok(())
+}
+
+/// Python's rule write runs `validate_rule(...).raise_for_errors()`, which refuses an effect
+/// template that calls a function outside the template vocabulary.
+#[tokio::test]
+async fn authored_template_with_an_unknown_function_refuses_without_publication() -> Result<()> {
+    expect_authored_refusal_without_publication(
+        "template function",
+        "/effects/0/reason",
+        "effects.0.reason",
+        "{{ synthetic_missing() }}",
+        "function not allowed",
+    )
+    .await?;
+    Ok(())
+}
+
+/// An undefined template value is only a warning in Python: the rule publishes and the create
+/// reply lists the warning at the effect field.
+#[tokio::test]
+async fn authored_undefined_template_value_publishes_with_a_warning() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut body = definition("synthetic-group");
+    body["effects"][0]["reason"] = json!("{{ synthetic_value }}");
+    let created = fixture
+        .send(
+            Method::POST,
+            RULES,
+            &json!({"name": PROBE, "definition": body}),
+            None,
+        )
+        .await?;
+    status(&created, 201, "warning-only template publishes");
+    let warnings = created.body["rule"]["warnings"]
+        .as_array()
+        .context("warnings list")?;
+    let located: Vec<_> = warnings
+        .iter()
+        .map(|warning| (&warning["field"], &warning["code"]))
+        .collect();
+    assert_eq!(
+        located,
+        [(&json!("effects.0.reason"), &json!("unresolved"))]
+    );
+    let detail = fixture
+        .send(Method::GET, DETAIL, &Value::Null, None)
+        .await?;
+    status(&detail, 200, "read stored rule");
+    assert_eq!(detail.body["rule"]["warnings"], json!([]));
+    let disabled = fixture
+        .send(Method::PUT, TOGGLE, &json!({"enabled": false}), None)
+        .await?;
+    status(&disabled, 200, "disable stored rule");
+    assert_eq!(disabled.body["rule"]["warnings"], json!([]));
     Ok(())
 }

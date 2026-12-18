@@ -1,9 +1,7 @@
 //! Response shaping for the wrapper's tools, following the Python wrapper's output rules.
 
+use gobby_core::project::GLOBAL_PROJECT_ID;
 use serde_json::{Map, Value, json};
-
-/// The daemon's project id for the global scope.
-const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
 
 /// Recursively removes `null` object fields, as the Python wrapper's `_strip_none` does.
 pub fn strip_none(value: Value) -> Value {

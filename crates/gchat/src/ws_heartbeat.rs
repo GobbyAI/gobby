@@ -73,6 +73,7 @@ pub struct ChatRuntime {
     pub(crate) decision_host: Option<Arc<dyn DecisionHost>>,
     pub(crate) reconnect_host: Option<Arc<dyn crate::ws_reconnect::ReconnectHost>>,
     pub(crate) turn_host: Option<Arc<dyn TurnHost>>,
+    pub(crate) speech: Option<Arc<dyn crate::speech::ChatSpeech>>,
     pub(crate) observation: ObserveRuntime,
 }
 

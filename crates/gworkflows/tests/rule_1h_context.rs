@@ -1016,3 +1016,16 @@ async fn pending_selection_fence_calls_renders_sorted_reasons_and_admits_the_act
         ),
     );
 }
+
+/// Python's `is_expression` collapses whitespace outside strings before it looks for a marker, so
+/// a value whose ` + ` appears only once newlines are collapsed is evaluated at runtime.
+#[tokio::test]
+async fn a_folded_set_variable_expression_is_evaluated() {
+    let rules = vec![skill_rule(
+        1,
+        None,
+        json!([{ "type": "set_variable", "variable": "fixture_total", "value": "1\n+\n2" }]),
+    )];
+    let answer = skill_pass(rules, &Map::new()).await;
+    assert_eq!(answer.eager_changes.get("fixture_total"), Some(&json!(3)));
+}
