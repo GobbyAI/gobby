@@ -382,6 +382,47 @@ async fn diff_refuses_a_malformed_page_without_stdout() {
     }
 }
 
+/// A page whose range disagrees with the request or its own bytes exits 3 with no stdout.
+#[tokio::test]
+async fn diff_refuses_an_inconsistent_page_range_without_stdout() {
+    let set = |mut reply: Value, pointer: &str, value: Value| {
+        *reply.pointer_mut(pointer).expect("page field") = value;
+        reply
+    };
+    let first = page(text("ab"), 0, 2, 6, (1, 1));
+    let cases: Vec<Vec<Value>> = vec![
+        // Starts away from the requested offset.
+        vec![page(text("ab"), 1, 3, 3, (1, 1))],
+        // Ends past its decoded bytes and claims completion.
+        vec![page(text("ab"), 0, 5, 5, (1, 1))],
+        // Claims completion short of the declared total.
+        vec![set(first.clone(), "/result/complete", json!(true))],
+        // Reaches the declared total but claims more remains.
+        vec![set(
+            page(text("ab"), 0, 2, 2, (1, 1)),
+            "/result/complete",
+            json!(false),
+        )],
+        vec![set(first.clone(), "/result/byte_start", json!("0"))],
+        vec![set(first.clone(), "/result/total_bytes", json!(null))],
+        // The second page skips bytes 2..4.
+        vec![first.clone(), page(text("cd"), 4, 6, 6, (0, 0))],
+    ];
+    let daemon = MockDaemon::start("operator").await;
+    for pages in &cases {
+        daemon.enqueue("POST", TASK_TOOL, 200, resolved(LINKED));
+        for reply in pages {
+            daemon.enqueue("POST", DIFF_TOOL, 200, reply.clone());
+        }
+    }
+    let cwd = project_dir();
+    for pages in &cases {
+        let output = run(&daemon, &["diff", LINKED], &cwd).await;
+        assert_eq!((output.exit, output.stdout.as_str()), (3, ""), "{pages:?}");
+    }
+    assert_eq!(bodies(&daemon, DIFF_TOOL).len(), 8);
+}
+
 #[tokio::test]
 async fn diff_help_matches_click() {
     let daemon = MockDaemon::start("operator").await;

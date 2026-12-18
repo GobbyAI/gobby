@@ -33,6 +33,9 @@ mod suggest;
 #[path = "tasks_validation_history.rs"]
 mod validation_history;
 
+#[path = "tasks_diff.rs"]
+mod diff;
+
 #[cfg(test)]
 #[path = "../../tests/tasks_ready_verb.rs"]
 mod ready_tests;
@@ -113,6 +116,9 @@ async fn run_in_terminal(
         }
         if verb == "suggest" {
             return suggest::run(rest, cwd, client).await;
+        }
+        if verb == "diff" {
+            return diff::run(rest, cwd, client).await;
         }
     }
     let reference = match arguments {
