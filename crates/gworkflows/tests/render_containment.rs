@@ -36,10 +36,16 @@ const SHORT_SUBJECT: usize = 1024;
 /// would strain the host if a regression let it through.
 const LARGE_REQUEST: usize = 32 * 1024 * 1024;
 
-/// Items of the join witnesses: 80 strings of 100 KiB join to about 8 MB, above the validation
-/// budget (about 6 MB) with no amplification in the template.
-const JOINED_ITEMS: usize = 80;
+/// Size of one join item: 100 KiB of data, with no amplification in the template.
 const JOINED_ITEM: usize = 100 * 1024;
+
+/// Items of the join pins: 80 items join to about 8 MB, above the validation budget (about
+/// 6 MB), so the charge minijinja takes on the joined result already refuses them.
+const JOINED_ITEMS: usize = 80;
+
+/// Items of the summing witness: 50 items sum to about 5 MB, under the charge on the result,
+/// while the string additions copy about 130 MB along the way.
+const SUMMED_ITEMS: usize = 50;
 
 fn block(reason: &str) -> Value {
     json!({"event": "before_tool", "effects": [{"type": "block", "reason": reason}]})
@@ -295,15 +301,23 @@ async fn large_requests_end_in_the_work_limit() {
         let report = validate(reason, &context).await;
         assert_template_error(reason, &report, Some(WORK_LIMIT));
     }
-    // Data-only joins past the budget: each item is small, the joined text is about 8 MB.
+    // Data-only joins past the budget. A linear join builds exactly what it is charged for, so
+    // these rows pin the outcome; the order is proven by the helper's unit tests.
     let items = vec![json!("a".repeat(JOINED_ITEM)); JOINED_ITEMS];
     let joined = variables(&[("xs", Value::Array(items))]);
-    let joins = [
-        "{{ xs | join('') | length }}",
-        "{{ xs | sum(start='') | length }}",
-        "{{ ''.join(xs) | length }}",
-    ];
-    let admitted = admitted_of(&joins, &joined, Some(WORK_LIMIT)).await;
+    for reason in ["{{ xs | join('') | length }}", "{{ ''.join(xs) | length }}"] {
+        assert_template_error(reason, &validate(reason, &joined).await, Some(WORK_LIMIT));
+    }
+    // Summing strings copies the growing text at every step: the result fits the charge taken
+    // after the call, but the work done along the way does not.
+    let items = vec![json!("a".repeat(JOINED_ITEM)); SUMMED_ITEMS];
+    let summed = variables(&[("xs", Value::Array(items))]);
+    let admitted = admitted_of(
+        &["{{ xs | sum(start='') | length }}"],
+        &summed,
+        Some(WORK_LIMIT),
+    )
+    .await;
     assert!(
         admitted.is_empty(),
         "admitted past the budget: {admitted:?}"
