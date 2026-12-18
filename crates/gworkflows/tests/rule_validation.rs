@@ -512,3 +512,41 @@ async fn variables_without_a_context_are_an_unresolved_warning() {
         true,
     );
 }
+
+/// A dry render that runs out of its work budget is refused. Python renders without a bound
+/// (named difference, security ruling).
+#[tokio::test]
+async fn a_template_past_the_work_budget_is_refused() {
+    let reason = "{% for i in range(10000) %}{% for j in range(10000) %}{% endfor %}{% endfor %}";
+    let report = run("fixture-work-budget", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[(
+            "effects.0.reason",
+            Template,
+            Error,
+            Some("template work limit exceeded"),
+        )],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        false,
+    );
+}
+
+/// A dry render that writes past the definition body limit is refused. Python renders without
+/// a bound (named difference, security ruling).
+#[tokio::test]
+async fn a_template_past_the_output_limit_is_refused() {
+    let reason = "{{ 'x' * 3000000 }}";
+    let report = run("fixture-output-limit", rule(None, block(reason))).await;
+    assert_report!(
+        &report,
+        &[(
+            "effects.0.reason",
+            Template,
+            Error,
+            Some("template output limit exceeded"),
+        )],
+        json!([["block", {"type": "block", "reason": reason}]]),
+        false,
+    );
+}
