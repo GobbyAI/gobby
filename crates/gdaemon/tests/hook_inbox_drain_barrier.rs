@@ -49,6 +49,15 @@ enum Step {
     ClaimRejected,
     /// Turns the ledger's directory into a plain file, so marking the hook fails, then settles.
     BreakLedger,
+    /// Marks the hook processed, as the admitted dispatcher finalizes it, then sets the
+    /// ledger's directory aside behind a plain file and settles.
+    FinalizeThenBreakLedger,
+    /// Marks the hook processed, then makes the inbox read-only, so no file there can be
+    /// unlinked, and settles.
+    FinalizeThenLockInbox,
+    /// Marks the hook processed, then sets its marker aside and puts a directory in its
+    /// place, so only this hook's own mark fails; the rest of the ledger stays usable.
+    FinalizeThenPinMarker,
 }
 
 struct Gate {
@@ -119,9 +128,81 @@ impl ReplayDispatch for Gate {
                     fs::write(&processed, b"").unwrap();
                     DispatchOutcome::Settled
                 }
+                Some(Step::FinalizeThenBreakLedger) => {
+                    ledger
+                        .mark_processed(envelope_id, None, None)
+                        .await
+                        .unwrap();
+                    let processed = self.inbox.join("processed");
+                    fs::rename(&processed, self.inbox.join(LEDGER_ASIDE)).unwrap();
+                    fs::write(&processed, b"").unwrap();
+                    DispatchOutcome::Settled
+                }
+                Some(Step::FinalizeThenLockInbox) => {
+                    use std::os::unix::fs::PermissionsExt;
+                    ledger
+                        .mark_processed(envelope_id, None, None)
+                        .await
+                        .unwrap();
+                    fs::set_permissions(&self.inbox, fs::Permissions::from_mode(0o500)).unwrap();
+                    DispatchOutcome::Settled
+                }
+                Some(Step::FinalizeThenPinMarker) => {
+                    ledger
+                        .mark_processed(envelope_id, None, None)
+                        .await
+                        .unwrap();
+                    let marker = only_marker(&self.inbox);
+                    fs::rename(&marker, self.inbox.join(MARKER_ASIDE)).unwrap();
+                    fs::create_dir(&marker).unwrap();
+                    DispatchOutcome::Settled
+                }
             }
         })
     }
+}
+
+/// Where `Step::FinalizeThenBreakLedger` sets the ledger's directory aside.
+const LEDGER_ASIDE: &str = "processed.aside";
+
+/// Undoes `Step::FinalizeThenBreakLedger`: the ledger's directory returns with its marks.
+fn repair_ledger(inbox: &Inbox) {
+    let processed = inbox.path().join("processed");
+    fs::remove_file(&processed).unwrap();
+    fs::rename(inbox.path().join(LEDGER_ASIDE), processed).unwrap();
+}
+
+/// Where `Step::FinalizeThenPinMarker` sets the hook's marker aside.
+const MARKER_ASIDE: &str = "marker.aside";
+
+/// The ledger's one marker, the step's own: it runs before any other hook is marked.
+fn only_marker(inbox: &Path) -> PathBuf {
+    let markers: Vec<PathBuf> = fs::read_dir(inbox.join("processed"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect();
+    assert_eq!(markers.len(), 1, "one marker: {markers:?}");
+    markers.into_iter().next().unwrap()
+}
+
+/// Undoes `Step::FinalizeThenPinMarker`: the hook's marker returns in place of the directory.
+fn repair_marker(inbox: &Inbox) {
+    let marker = fs::read_dir(inbox.path().join("processed"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.is_dir()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+        })
+        .expect("the pinned marker");
+    fs::remove_dir(&marker).unwrap();
+    fs::rename(inbox.path().join(MARKER_ASIDE), marker).unwrap();
 }
 
 fn drain(hub: &Hub, inbox: &Inbox, gate: &Arc<Gate>) -> Arc<HubInboxDrain> {
@@ -682,7 +763,10 @@ fn renewals_stop_at_the_hard_limit() {
         "the hard limit ends a barrier that keeps renewing: {fields_after:?}"
     );
     assert!(elapsed >= hard, "the barrier ran to its hard limit");
-    assert!(fields_after.residue_hook_count > 0, "the backlog is not done");
+    assert!(
+        fields_after.residue_hook_count > 0,
+        "the backlog is not done"
+    );
     assert!(fields_after.replayed < 16);
 }
 
@@ -785,4 +869,152 @@ fn a_settled_hook_that_cannot_be_marked_fails_the_pass() {
     pass.expect_err("an unmarked settlement fails the pass");
     assert_eq!(gate.calls(), vec![id]);
     assert!(path.exists(), "the file is kept for a later pass");
+}
+
+/// T-4, exactly once: the dispatcher finalized the hook's mark, the drain's own mark fails,
+/// and the pass fails with the file kept. Once the ledger is back, the next pass finds the
+/// mark and unlinks the file without dispatching it again. Python parity: the route marks
+/// the envelope processed (`src/gobby/servers/routes/mcp/hooks.py:326-337`), so after the
+/// drain's raise at `inbox.py:659` the next pass unlinks it as processed (`:599-602`).
+#[test]
+fn a_finalized_hook_is_not_dispatched_again_after_its_mark_fails() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("finalized");
+    let path = inbox.put(&id, &hook(LOCAL));
+    let gate = Gate::new(&inbox, [(id.clone(), Step::FinalizeThenBreakLedger)]);
+    let drain = drain(&hub, &inbox, &gate);
+    let failed = runtime.block_on(guarded(drain.drain_once(HORIZON_MS)));
+    assert!(path.exists(), "the file is kept while the ledger is broken");
+    repair_ledger(&inbox);
+    let healthy = runtime.block_on(guarded(drain.drain_once(HORIZON_MS)));
+    failed.expect_err("the failed mark fails the pass");
+    healthy.expect("the repaired ledger drains");
+    assert_eq!(gate.calls(), vec![id.clone()], "dispatched exactly once");
+    assert!(!path.exists(), "the processed hook is unlinked");
+    assert!(processed(&runtime, &inbox, &id));
+}
+
+/// T-4: the pass ends at its first failing file. Only that hook's mark fails and the rest
+/// of the ledger stays usable, so a pass that went on would dispatch the files after it;
+/// they are not dispatched, claimed or moved, and a later healthy pass drains them.
+#[test]
+fn a_failing_file_ends_the_pass_and_leaves_the_rest_for_later() {
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let (first, second, third) = (
+        residue_id("first"),
+        residue_id("second"),
+        residue_id("third"),
+    );
+    let paths = [&first, &second, &third].map(|id| inbox.put(id, &hook(LOCAL)));
+    in_order(&paths.each_ref().map(PathBuf::as_path));
+    let before = paths.each_ref().map(|path| inode(path));
+    let gate = Gate::new(&inbox, [(first.clone(), Step::FinalizeThenPinMarker)]);
+    let drain = drain(&hub, &inbox, &gate);
+    runtime
+        .block_on(guarded(drain.drain_once(HORIZON_MS)))
+        .expect_err("the first file fails the pass");
+    assert_eq!(
+        gate.calls(),
+        vec![first.clone()],
+        "the pass stopped at the failure"
+    );
+    assert_eq!(
+        paths.each_ref().map(|path| inode(path)),
+        before,
+        "no file was moved or replaced"
+    );
+    assert_eq!(
+        [&second, &third].map(|id| marker(&runtime, &inbox, id)),
+        [None, None],
+        "nothing later was claimed or marked"
+    );
+    repair_marker(&inbox);
+    runtime
+        .block_on(guarded(drain.drain_once(HORIZON_MS)))
+        .expect("a healthy pass drains the rest");
+    assert_eq!(gate.calls(), vec![first, second, third]);
+    assert!(
+        paths.iter().all(|path| !path.exists()),
+        "every hook is drained"
+    );
+}
+
+/// T-4: a failed pass names the file and the error's kind only, never the inbox's path or
+/// anything from the envelope.
+#[test]
+fn a_failed_pass_names_only_the_file_and_the_error_kind() {
+    const SENTINEL: &str = "sentinel-7f3c-envelope-content";
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("named");
+    let mut envelope = hook(LOCAL);
+    envelope["headers"]["X-Sentinel"] = json!(SENTINEL);
+    envelope["input_data"]["sentinel"] = json!(SENTINEL);
+    inbox.put(&id, &envelope);
+    fs::write(inbox.path().join("processed"), b"").unwrap();
+    let gate = Gate::new(&inbox, []);
+    let error = runtime
+        .block_on(guarded(drain(&hub, &inbox, &gate).drain_once(HORIZON_MS)))
+        .expect_err("an unreadable ledger fails the pass");
+    let inbox_path = inbox.path().display().to_string();
+    // The message is the text a log line or a degraded cause carries.
+    let gobby_core::family::lifecycle::HookError::Ordinary { message } = &error else {
+        panic!("a failed pass is ordinary: {error:?}");
+    };
+    for text in [message.clone(), format!("{error:?}")] {
+        assert!(
+            text.contains(&format!("{id}.json")),
+            "names the file: {text}"
+        );
+        assert!(!text.contains(SENTINEL), "no envelope content: {text}");
+        assert!(!text.contains(&inbox_path), "no inbox path: {text}");
+    }
+}
+
+/// T-4: a settled hook whose file cannot be unlinked fails the pass and the barrier, with
+/// its mark kept. Once the inbox is writable, the next pass unlinks it without dispatch.
+/// Python parity: `unlink_envelope` (`inbox.py:677`) has no try.
+#[test]
+fn a_settled_hook_that_cannot_be_unlinked_fails_the_pass_and_the_barrier() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(hub) = hub() else { return };
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    /// Makes the inbox writable again on every exit, a panic included, so its TempDir can
+    /// be removed.
+    struct Writable(PathBuf);
+    impl Drop for Writable {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let id = residue_id("pinned");
+    let path = inbox.put(&id, &hook(LOCAL));
+    let writable = Writable(inbox.path());
+    let gate = Gate::new(&inbox, [(id.clone(), Step::FinalizeThenLockInbox)]);
+    let drain = drain(&hub, &inbox, &gate);
+    let pass = runtime.block_on(guarded(drain.drain_once(HORIZON_MS)));
+    let refused = fs::write(inbox.path().join("probe"), b"").is_err();
+    let barrier = runtime.block_on(guarded(drain.barrier(
+        HORIZON_MS,
+        EXPIRY,
+        BARRIER_HARD_LIMIT,
+        BARRIER_POLL,
+    )));
+    drop(writable);
+    let kept = path.exists();
+    let healthy = runtime.block_on(guarded(drain.drain_once(HORIZON_MS)));
+    assert!(refused, "a read-only inbox refuses this test's writes");
+    pass.expect_err("a failed unlink fails the pass");
+    barrier.expect_err("a failed unlink fails the barrier");
+    assert!(kept, "the file is kept while it cannot be unlinked");
+    assert!(processed(&runtime, &inbox, &id), "the mark is kept");
+    healthy.expect("a writable inbox drains");
+    assert_eq!(gate.calls(), vec![id], "dispatched exactly once");
+    assert!(!path.exists());
 }

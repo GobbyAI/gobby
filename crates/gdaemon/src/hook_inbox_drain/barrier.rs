@@ -324,4 +324,14 @@ mod tests {
         let budget = Budget::new(Duration::from_secs(10), Duration::from_secs(4), start);
         assert_eq!(budget.deadline(), Some(start + Duration::from_secs(4)));
     }
+
+    /// A budget past what an `Instant` can hold never overflows: the hard limit caps it.
+    #[test]
+    fn an_unbounded_budget_is_capped_without_overflow() {
+        let start = Instant::now();
+        let budget = Budget::new(Duration::MAX, Duration::from_secs(25), start);
+        assert_eq!(budget.deadline(), Some(start + Duration::from_secs(25)));
+        budget.renew(start + Duration::from_secs(1));
+        assert_eq!(budget.deadline(), Some(start + Duration::from_secs(25)));
+    }
 }
