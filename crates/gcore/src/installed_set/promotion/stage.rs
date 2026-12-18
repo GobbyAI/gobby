@@ -43,7 +43,7 @@ pub struct ComponentStageRequest<'a> {
 
 /// Owns a private staging directory until the caller swaps or drops the copy.
 pub struct StagedCandidate {
-    _directory: StagingDirectory,
+    directory: StagingDirectory,
     path: PathBuf,
     runtime_stamp: Option<Vec<u8>>,
     pub(super) member: &'static str,
@@ -106,51 +106,146 @@ impl fmt::Debug for StagedCandidate {
     }
 }
 
-/// A kept exec stage is swept once older than this. It must outlast the deferred Gatekeeper
-/// exec scan of the staged path; the reason and the observed lag are in order 4910's record.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "RED 4909 stub; GREEN 4910 sweeps before staging")
-)]
+/// A kept exec stage is swept once older than this. macOS Gatekeeper scans an exec'd path
+/// after the process starts; a path gone before that scan crashed syspolicyd (ENOENT in
+/// `staticValidate`). The longest observed lag was seconds, so an hour is a wide margin.
 pub(super) const STAGE_SWEEP_AGE: Duration = Duration::from_secs(60 * 60);
 
-/// RED stub for order 4909: GREEN removes kept exec stages older than `STAGE_SWEEP_AGE`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "RED 4909 stub; GREEN 4910 sweeps before staging")
-)]
+/// Stage directory prefixes this module creates under the bin directory, before the
+/// 32-digit lowercase hex suffix.
+fn stage_prefixes() -> impl Iterator<Item = String> {
+    SET_MEMBERS
+        .into_iter()
+        .chain(COMPANION_MEMBERS)
+        .map(|member| format!(".{}-staging-", native_bin_name(member)))
+        .chain([".gobby-restore-".to_owned()])
+}
+
+fn is_stage_name(name: &str) -> bool {
+    stage_prefixes().any(|prefix| {
+        name.strip_prefix(&prefix).is_some_and(|suffix| {
+            suffix.len() == 32
+                && suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    })
+}
+
+/// Remove kept exec stages under `bin_dir` older than [`STAGE_SWEEP_AGE`]: only real
+/// directories with a stage name, owned by this user and mode 0700, inspected through the
+/// held directory without following links. Returns how many were removed.
+#[cfg(unix)]
+pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<usize> {
+    use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, openat, statat};
+
+    let directory = match openat(
+        CWD,
+        bin_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(directory) => directory,
+        Err(rustix::io::Errno::NOENT) => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    // SAFETY: geteuid takes no arguments, accesses no caller memory, and cannot fail.
+    let owner = unsafe { libc::geteuid() };
+    let mut stale = Vec::new();
+    for entry in Dir::read_from(&directory)? {
+        let entry = entry?;
+        let Some(name) = entry
+            .file_name()
+            .to_str()
+            .ok()
+            .filter(|name| is_stage_name(name))
+        else {
+            continue;
+        };
+        let stat = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let modified =
+            SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(stat.st_mtime).unwrap_or(0));
+        let old = now
+            .duration_since(modified)
+            .is_ok_and(|age| age > STAGE_SWEEP_AGE);
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+            && stat.st_uid == owner
+            && u32::from(stat.st_mode) & 0o777 == 0o700
+            && old
+        {
+            stale.push(bin_dir.join(name));
+        }
+    }
+    // Removed after the listing: removing entries mid-listing can make it skip others.
+    let mut removed = 0;
+    for path in stale {
+        // std's remove_dir_all removes a symbolic link itself and never follows one inside.
+        match fs::remove_dir_all(&path) {
+            Ok(()) => removed += 1,
+            Err(error) => log::warn!(
+                "could not sweep binary staging directory {}: {error}",
+                path.display()
+            ),
+        }
+    }
+    Ok(removed)
+}
+
+#[cfg(not(unix))]
 pub(super) fn sweep_stale_stages(_bin_dir: &Path, _now: SystemTime) -> io::Result<usize> {
     Ok(0)
 }
 
-pub(super) struct StagingDirectory(PathBuf);
+/// Sweep before staging; a sweep failure never blocks the promotion.
+pub(super) fn sweep_before_staging(bin_dir: &Path) {
+    if let Err(error) = sweep_stale_stages(bin_dir, SystemTime::now()) {
+        log::warn!(
+            "could not sweep binary staging directories in {}: {error}",
+            bin_dir.display()
+        );
+    }
+}
+
+pub(super) struct StagingDirectory {
+    path: PathBuf,
+    kept: bool,
+}
 
 impl StagingDirectory {
     pub(super) fn create(parent: &Path, prefix: &str) -> io::Result<Self> {
-        let directory = parent.join(format!(".{prefix}-{}", uuid::Uuid::new_v4().simple()));
+        let path = parent.join(format!(".{prefix}-{}", uuid::Uuid::new_v4().simple()));
         let mut create = DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;
             create.mode(0o700);
         }
-        create.create(&directory)?;
-        Ok(Self(directory))
+        create.create(&path)?;
+        Ok(Self { path, kept: false })
     }
 
     pub(super) fn path(&self) -> &Path {
-        &self.0
+        &self.path
+    }
+
+    /// Keep the directory past drop. Call it before anything in it is exec'd, so a deferred
+    /// exec scan still finds the path; [`sweep_stale_stages`] removes it later.
+    pub(super) fn keep_for_exec_scan(&mut self) {
+        self.kept = true;
     }
 }
 
 impl Drop for StagingDirectory {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0)
+        if self.kept {
+            return;
+        }
+        if let Err(error) = fs::remove_dir_all(&self.path)
             && error.kind() != io::ErrorKind::NotFound
         {
             log::warn!(
                 "could not clean up binary staging directory {}: {error}",
-                self.0.display()
+                self.path.display()
             );
         }
     }
@@ -198,6 +293,7 @@ pub(super) fn stage_component_with(
     sign(staged.path())?;
     let signed_sha256 = signed_stage_digest(staged.path())
         .map_err(|error| format!("{member}: cannot hash signed executable: {error}"))?;
+    staged.directory.keep_for_exec_scan();
     let observed = probe_version(staged.path());
     if observed.as_deref() != Some(identity.version.as_str()) {
         return Err(format!(
@@ -229,6 +325,7 @@ pub(super) fn stage_with(
     let mut staged = copy_candidate(member, request.source, &bin_dir, request.version)?;
     sign(staged.path())?;
     if member == "ghook" {
+        staged.directory.keep_for_exec_scan();
         let (code, payload) = probe_stamp(staged.path())?;
         staged.runtime_stamp = validate_stamp(
             code,
@@ -249,6 +346,7 @@ fn copy_candidate(
 ) -> Result<StagedCandidate, String> {
     let staged_io = |error| format!("{member} binary staging failed: {error}");
     let name = native_bin_name(member);
+    sweep_before_staging(bin_dir);
     let directory =
         StagingDirectory::create(bin_dir, &format!("{name}-staging")).map_err(staged_io)?;
     let path = directory.path().join(name);
@@ -257,7 +355,7 @@ fn copy_candidate(
 
     Ok(StagedCandidate {
         path,
-        _directory: directory,
+        directory,
         runtime_stamp: None,
         member,
         version: version.to_owned(),

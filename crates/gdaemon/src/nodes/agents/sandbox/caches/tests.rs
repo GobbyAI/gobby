@@ -696,3 +696,59 @@ fn a_root_kept_for_the_exec_grace_is_removed_before_a_fresh_layout() -> Result<(
     assert!(policy_root.join("assets/settings.json").exists());
     Ok(())
 }
+
+/// A resumed managed run reuses its execution id, and its credential reissue writes the
+/// launch files into the kept root before launch. The removal takes only what the grace
+/// kept (both exec subtrees, then the marker), so the launch files survive with the root.
+#[test]
+fn a_resumed_runs_launch_files_survive_the_kept_root_removal() -> Result<()> {
+    use crate::nodes::agents::sandbox::reaper::EXEC_GRACE_MARKER;
+
+    let dir = tempfile::tempdir()?;
+    let gobby_home = dir.path().join("gobby");
+    let build_root = dir.path().join("GobbyBuild");
+    let workspace = dir.path().join("checkout");
+    for path in [&gobby_home, &build_root, &workspace] {
+        fs::create_dir_all(path)?;
+    }
+    let build_root = build_root.canonicalize()?;
+    let inputs = inputs_with_build_root(&gobby_home, &build_root, &workspace);
+    let outside = tempfile::tempdir()?;
+    fs::write(outside.path().join("kept.txt"), b"kept")?;
+    let managed = resolve_nonstrict(&gobby_home.join("runtime").join("managed-executions"));
+    let execution = managed.join("execution-two");
+    let hook = execution.join("cache/xdg-cache-home/pre-commit/repo1/bin/hook");
+    fs::create_dir_all(hook.parent().context("hook has a parent")?)?;
+    fs::write(&hook, b"#!/bin/sh\n")?;
+    fs::create_dir_all(execution.join("assets/cargo-bin"))?;
+    symlink(outside.path(), execution.join("assets/cargo-bin/escape"))?;
+    fs::write(execution.join(EXEC_GRACE_MARKER), b"")?;
+    // The reissue after the mark.
+    fs::write(
+        execution.join("bootstrap.json"),
+        b"{\"credential_generation\":2}",
+    )?;
+    fs::write(execution.join("grant.json"), b"{\"grant\":2}")?;
+    let env = BTreeMap::from([(
+        "GOBBY_MANAGED_EXECUTION_BOOTSTRAP".to_string(),
+        text(&execution.join("bootstrap.json")),
+    )]);
+
+    let layout = run_layout(&inputs, &env)?;
+
+    assert_eq!(layout.root, execution);
+    assert!(execution.is_dir(), "the root holding launch files stays");
+    assert_eq!(
+        fs::read(execution.join("bootstrap.json"))?,
+        b"{\"credential_generation\":2}"
+    );
+    assert_eq!(fs::read(execution.join("grant.json"))?, b"{\"grant\":2}");
+    for gone in [EXEC_GRACE_MARKER, "cache", "assets"] {
+        assert!(
+            fs::symlink_metadata(execution.join(gone)).is_err(),
+            "{gone} survived the kept root removal"
+        );
+    }
+    assert_eq!(fs::read(outside.path().join("kept.txt"))?, b"kept");
+    Ok(())
+}
