@@ -1,5 +1,5 @@
 #[path = "support/cli_golden.rs"]
-mod cli_golden;
+pub(super) mod cli_golden;
 
 use std::collections::BTreeMap;
 
@@ -464,7 +464,7 @@ async fn stats_help_names_the_project_option_and_the_group_lists_stats() {
     assert!(
         group
             .stdout
-            .contains("\n  stats  Show session statistics.\n"),
+            .contains("\n  stats                Show session statistics.\n"),
         "{}",
         group.stdout
     );
@@ -589,4 +589,28 @@ async fn stats_stops_at_ten_thousand_sessions() {
         .chain((0..9).map(|page| Some(format!("cursor-{page}"))))
         .collect();
     assert_eq!(cursors, expected);
+}
+
+/// Click reports an option missing its value with the error line alone, without usage.
+#[tokio::test]
+async fn option_missing_its_value_prints_only_the_error_line() {
+    let daemon = MockDaemon::start("operator").await;
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    for (args, flag) in [
+        (vec!["list", "-p"], "-p"),
+        (vec!["list", "--json", "--limit"], "--limit"),
+        (vec!["stats", "--project"], "--project"),
+    ] {
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let output = sessions::run(&args, cwd.path(), &client).await;
+        assert_eq!(output.exit, 2, "{args:?}");
+        assert_eq!(output.stdout, "", "{args:?}");
+        assert_eq!(
+            output.stderr,
+            format!("Error: Option '{flag}' requires an argument.\n"),
+            "{args:?}"
+        );
+    }
+    assert!(daemon.requests().is_empty(), "usage errors sent no request");
 }

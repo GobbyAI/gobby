@@ -186,7 +186,7 @@ fn write_json_stamp(bin_dir: &Path, name: &str, value: &Value, style: Style) -> 
     write_stamp(bin_dir, name, text.as_bytes())
 }
 
-fn write_stamp(bin_dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_stamp(bin_dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     durable_replace(&bin_dir.join(name), bytes, 0o644)
         .map_err(|cause| io::Error::new(cause.kind(), format!("could not write {name}: {cause}")))
 }

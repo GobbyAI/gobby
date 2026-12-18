@@ -10,6 +10,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 use uuid::Uuid;
 
 use super::{CoordinationWait, CoordinationWaits, WaitOutcome};
+use crate::messaging::Mailbox;
 
 const CHANNEL: &str = "gobby_coordination_wait";
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -20,6 +21,29 @@ pub struct CoordinationDelivery {
     pub waiter: Uuid,
     pub owner: Uuid,
     pub wait: CoordinationWait,
+}
+
+impl CoordinationDelivery {
+    /// Deliver the completion notice to the waiter bound to the worker's trusted
+    /// machine. True once the notice is durable, which lets the worker acknowledge
+    /// the wait; a refused binding or a mailbox error leaves it pending for retry.
+    pub async fn deliver(self, mailbox: &Mailbox, machine: Uuid) -> bool {
+        match mailbox
+            .deliver_coordination_completion(&self.wait.id, self.waiter, machine)
+            .await
+        {
+            Ok(durable) => durable,
+            Err(error) => {
+                tracing::warn!(
+                    target: "gobby",
+                    waiter = %self.waiter,
+                    error_class = error.class().as_str(),
+                    "Coordination notice delivery failed; the worker will retry"
+                );
+                false
+            }
+        }
+    }
 }
 
 /// Run one worker for the trusted local machine until the future is dropped.

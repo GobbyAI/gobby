@@ -32,7 +32,7 @@ from click.testing import CliRunner, Result
 from qdrant_client import QdrantClient
 
 from gobby.cli import cli as root_cli
-from gobby.cli import daemon_preflight
+from gobby.cli import daemon_preflight, service_preflight
 from gobby.cli._daemon_protected_runs import clear_protected_runs as real_clear_protected_runs
 from gobby.cli._daemon_services import ServiceStartResult
 from gobby.cli.hub_backup import _stores as hub_stores
@@ -1310,6 +1310,7 @@ _DIRTY_BUNDLED_PATH = "src/gobby/install/shared/skills/gobby/references/code-ind
 
 def _run_real_start_preflight(monkeypatch: pytest.MonkeyPatch, integrity: IntegrityResult) -> None:
     """Run the real start-half preflight, stubbing only the host-bound gates."""
+    monkeypatch.setattr(service_preflight, "managed_services_refusal", lambda: None)
     monkeypatch.setattr(hub_cli, "restart_start_refusal", daemon_preflight.restart_start_refusal)
     config = DaemonConfig()
     config.agent_sandbox.enabled = False

@@ -11,7 +11,7 @@ import click
 import pytest
 from click.testing import CliRunner
 
-from gobby.cli import cli, daemon_preflight, install_setup_srt
+from gobby.cli import cli, daemon_preflight, install_setup_srt, service_preflight
 from gobby.cli.runtime import CliRuntime, get_cli_runtime
 from gobby.config.app import DaemonConfig
 from gobby.config.bootstrap import load_bootstrap
@@ -169,6 +169,7 @@ def plan_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Path | None]]
 @pytest.fixture(autouse=True)
 def _every_gate_passes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Default each gate to "no refusal" so a test states only what it exercises."""
+    monkeypatch.setattr(service_preflight, "managed_services_refusal", lambda: None)
     monkeypatch.setattr(daemon_preflight, "worktree_daemon_refusal", lambda: None)
     monkeypatch.setattr(
         daemon_preflight, "dirty_bundled_content_refusal", lambda *_args, **_kwargs: None

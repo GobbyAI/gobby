@@ -13,6 +13,8 @@ use super::operator::{
 };
 use super::CommandError;
 
+mod dirty_paths;
+
 const LIST_PATH: &[&str] = &["api", "sessions"];
 const SHOW_PATH: &[&str] = &["api", "mcp", "gobby-sessions", "tools", "get_session"];
 const ATTENTION_PATH: &[&str] = &["api", "attention", "roster"];
@@ -26,12 +28,18 @@ const GROUP_USAGE: &str = "Usage: gobby sessions [OPTIONS] COMMAND [ARGS]...";
 const LIST_USAGE: &str = "Usage: gobby sessions list [OPTIONS]";
 const SHOW_USAGE: &str = "Usage: gobby sessions show [OPTIONS] SESSION_ID";
 const STATS_USAGE: &str = "Usage: gobby sessions stats [OPTIONS]";
-const GROUP_HELP: &str = "\n\n  Manage sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  list   List sessions with optional filtering.\n  show   Show details for a session.\n  stats  Show session statistics.\n";
+const GROUP_HELP: &str = "\n\n  Manage sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  approve-dirty-paths  Let SESSION_REF write exactly PATHS, dirty with no...\n  list                 List sessions with optional filtering.\n  show                 Show details for a session.\n  stats                Show session statistics.\n";
 const LIST_HELP: &str = "\n\n  List sessions with optional filtering.\n\nOptions:\n  -p, --project TEXT              Filter by project (name or UUID)\n  -s, --status [active|completed|awaiting_handoff|expired]\n                                  Filter by status\n  --source [claude|grok|codex|droid|agy]\n                                  Filter by source\n  --machine-id TEXT               Filter by client machine id\n  -n, --limit INTEGER RANGE       Max sessions to show  [x>=1]\n  --json                          Output as JSON\n  --help                          Show this message and exit.\n";
 const SHOW_HELP: &str = "\n\n  Show details for a session.\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n";
 const STATS_HELP: &str = "\n\n  Show session statistics.\n\nOptions:\n  -p, --project TEXT  Filter by project (name or UUID)\n  --help              Show this message and exit.\n";
 
 pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
+    if let Some(("approve-dirty-paths", rest)) = arguments
+        .split_first()
+        .map(|(verb, rest)| (verb.as_str(), rest))
+    {
+        return dirty_paths::run(rest, cwd, client).await;
+    }
     let command = match parse(arguments) {
         Ok(command) => command,
         Err(output) => return output,
@@ -133,7 +141,7 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
         }
         let value = attached
             .or_else(|| remaining.next())
-            .ok_or_else(|| invalid(&format!("Option '{flag}' requires an argument.")))?;
+            .ok_or_else(|| missing_value(flag))?;
         match flag {
             "-p" | "--project" => options.project = Some(value),
             "-s" | "--status" => {
@@ -601,6 +609,18 @@ fn usage(syntax: &str, command: &str, problem: &str) -> OperatorOutput {
     OperatorOutput {
         exit: 2,
         stderr: format!("{syntax}\nTry 'gobby {command} --help' for help.\n\nError: {problem}\n"),
+        ..OperatorOutput::default()
+    }
+}
+
+/// Click reports an option missing its value with the error line alone, without usage.
+fn missing_value(flag: &str) -> OperatorOutput {
+    OperatorOutput {
+        exit: 2,
+        stderr: format!(
+            "Error: Option '{}' requires an argument.\n",
+            escape_terminal_text(flag)
+        ),
         ..OperatorOutput::default()
     }
 }

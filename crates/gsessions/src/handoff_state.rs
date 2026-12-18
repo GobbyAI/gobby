@@ -22,7 +22,7 @@ pub(crate) const FAILED: &str = "failed_handoff_attempt";
 pub(crate) const TURN_END: &str = "_handoff_turn_end_pending";
 const PULL: &str = "handoff_pull_pending";
 const FOUND_WORK: &str = "set_handoff_found_work";
-const CONTINUE: &str = "handoff_compact_continue_pending";
+pub(crate) const CONTINUE: &str = "handoff_compact_continue_pending";
 const CLEAR_ATTEMPT: &str = "clear_attempt";
 pub(crate) const FOUND_WORK_GATE: &str = "_found_work_gate_armed_at";
 const STAGED_MARKERS: [&str; 4] = [PENDING, PULL, TURN_END, FOUND_WORK];
@@ -68,7 +68,10 @@ pub(crate) async fn store_variables(
     Ok(())
 }
 
-async fn lock_session(tx: &Transaction<'_>, session_id: Uuid) -> Result<bool, TransactionError> {
+pub(crate) async fn lock_session(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<bool, TransactionError> {
     let row = tx
         .query_opt(
             "SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE",
@@ -258,55 +261,79 @@ pub async fn restore_staged_handoff(
 ) -> Result<bool, DomainError> {
     pool.transaction(None, async |tx| -> Result<_, TransactionError> {
         lock_session(tx, session_id).await?;
-        let Some(mut variables) = lock_variables(tx, session_id).await? else {
+        let Some(variables) = lock_variables(tx, session_id).await? else {
             return Ok(false);
         };
-        if !names_attempt(variables.get(PENDING), attempt_id) {
-            return Ok(false);
-        }
-        let pending = variables.get(PENDING).cloned().unwrap_or_default();
-        let Some(handoff_id) = text(Some(&pending), "handoff_record_id").and_then(python_uuid)
-        else {
-            return Ok(false);
-        };
-        if undelivered_markdown(tx, handoff_id, session_id)
-            .await?
-            .is_none()
-        {
-            return Ok(false);
-        }
-        let failed = failed_marker(&pending, variables.get(FOUND_WORK));
-        let (prior_markers, missing_markers) = restore_state(&pending);
-        for name in missing_markers {
-            let newer = variables.get(&name).is_some_and(|marker| {
-                marker.is_object() && !names_attempt(Some(marker), attempt_id)
-            });
-            if !newer {
-                variables.remove(&name);
-            }
-        }
-        variables.extend(prior_markers);
-        variables.insert(FAILED.to_owned(), failed);
-        if let Some(result) = &failure_result {
-            variables.insert(GATE.to_owned(), result.clone());
-        }
-        tx.execute(
-            "UPDATE sessions SET handoff_markdown = $2, updated_at = $3 WHERE id = $1",
-            &[
-                &session_id,
-                &text(Some(&pending), "prior_handoff_markdown"),
-                &Utc::now(),
-            ],
+        restore_staged_handoff_locked(
+            tx,
+            session_id,
+            variables,
+            attempt_id,
+            failure_result.as_ref(),
+            false,
         )
-        .await?;
-        if let Some(status) = text(Some(&pending), "prior_status") {
-            end_handoff_wait(tx, session_id, status).await?;
-        }
-        store_variables(tx, session_id, variables).await?;
-        Ok(true)
+        .await
     })
     .await
     .map_err(DomainError::internal)
+}
+
+/// Restore with the session row and its variables already locked, in that order.
+pub(crate) async fn restore_staged_handoff_locked(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+    mut variables: Variables,
+    attempt_id: &str,
+    failure_result: Option<&Value>,
+    preserve_foreign_markers: bool,
+) -> Result<bool, TransactionError> {
+    if !names_attempt(variables.get(PENDING), attempt_id) {
+        return Ok(false);
+    }
+    let pending = variables.get(PENDING).cloned().unwrap_or_default();
+    let Some(handoff_id) = text(Some(&pending), "handoff_record_id").and_then(python_uuid) else {
+        return Ok(false);
+    };
+    if undelivered_markdown(tx, handoff_id, session_id)
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    let failed = failed_marker(&pending, variables.get(FOUND_WORK));
+    let (mut prior_markers, missing_markers) = restore_state(&pending);
+    for name in missing_markers {
+        let newer = variables
+            .get(&name)
+            .is_some_and(|marker| marker.is_object() && !names_attempt(Some(marker), attempt_id));
+        if !newer {
+            variables.remove(&name);
+        }
+    }
+    if preserve_foreign_markers {
+        prior_markers.retain(|name, _| {
+            text(variables.get(name), "attempt_id").is_none_or(|owner| owner == attempt_id)
+        });
+    }
+    variables.extend(prior_markers);
+    variables.insert(FAILED.to_owned(), failed);
+    if let Some(result) = failure_result {
+        variables.insert(GATE.to_owned(), result.clone());
+    }
+    tx.execute(
+        "UPDATE sessions SET handoff_markdown = $2, updated_at = $3 WHERE id = $1",
+        &[
+            &session_id,
+            &text(Some(&pending), "prior_handoff_markdown"),
+            &Utc::now(),
+        ],
+    )
+    .await?;
+    if let Some(status) = text(Some(&pending), "prior_status") {
+        end_handoff_wait(tx, session_id, status).await?;
+    }
+    store_variables(tx, session_id, variables).await?;
+    Ok(true)
 }
 
 /// What staging replaced and what it added. A snapshot that names anything but a staged

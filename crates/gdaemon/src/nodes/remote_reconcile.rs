@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_agents::effects::EffectFailure;
+use gobby_terminals::repository::State as TerminalRowState;
 
 use crate::node_commands::{
     CancelPayload, CancelSignal, ReplyResult, ReportAgent, ReportBody, ReportExit, StoppedResult,
@@ -243,4 +244,55 @@ pub fn select_dead_cleanup(run: DeadRunState, dead_reason: Option<&str>) -> Opti
         DeadRunState::Active => dead_reason,
         DeadRunState::Missing | DeadRunState::Terminal => None,
     }
+}
+
+pub const SWEEP_CLEANUP_REASON: &str = "remote terminal exited before its run settled";
+
+#[derive(Debug, Clone, Copy)]
+pub struct SweepRun<'a> {
+    pub run_id: &'a str,
+    pub recovery_protected: bool,
+    pub has_child_session: bool,
+    pub terminals: &'a [TerminalRowState],
+}
+
+#[derive(Default)]
+pub struct RemoteSweep {
+    swept_by_machine: HashMap<String, HashSet<String>>,
+}
+
+impl RemoteSweep {
+    /// One sweep pass over all of an authenticated machine's active runs.
+    /// Returns the runs settled on this pass and the one before it; re-read each
+    /// and clean it only through `select_dead_cleanup` with `SWEEP_CLEANUP_REASON`.
+    pub fn pass<'a>(&mut self, machine_id: &str, runs: &[SweepRun<'a>]) -> Vec<&'a str> {
+        let swept_before = self.swept_by_machine.remove(machine_id).unwrap_or_default();
+        let mut swept_now = HashSet::new();
+        let mut due = Vec::new();
+        for run in runs {
+            if run.recovery_protected || !run.has_child_session || !settled(run.terminals) {
+                continue;
+            }
+            swept_now.insert(run.run_id.to_owned());
+            if swept_before.contains(run.run_id) {
+                due.push(run.run_id);
+            }
+        }
+        if !swept_now.is_empty() {
+            self.swept_by_machine
+                .insert(machine_id.to_owned(), swept_now);
+        }
+        due
+    }
+}
+
+/// At least one terminal, and every terminal exited.
+fn settled(terminals: &[TerminalRowState]) -> bool {
+    !terminals.is_empty()
+        && terminals.iter().all(|state| match state {
+            TerminalRowState::Exited => true,
+            TerminalRowState::Pending | TerminalRowState::Live | TerminalRowState::Orphaned => {
+                false
+            }
+        })
 }

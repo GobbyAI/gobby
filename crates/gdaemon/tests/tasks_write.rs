@@ -123,12 +123,13 @@ fn with_one_free_connection(test: impl AsyncFnOnce(Router, Arc<Pool>) -> Result<
         let mut extensions = Extensions::new();
         #[cfg(unix)]
         let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
-        extensions.insert(gobby_daemon::assignment_notifier(
-            Arc::clone(&pool),
-            CLAIM_MACHINE.parse()?,
+        gobby_daemon::install_assignment_notifier(
+            &mut extensions,
+            &pool,
+            Some(CLAIM_MACHINE),
             #[cfg(unix)]
             gobby_daemon::lifecycle::worker_ops::WorkerOps::new(worker_rx),
-        ));
+        );
         // The delete route refuses with 503 when no closure evaluator is bound.
         extensions.insert(ClosureEvaluatorPort(Arc::new(Allowing)));
         let context = FamilyContext::new(ContextParts {
@@ -218,6 +219,62 @@ async fn claim(router: &mut Router) -> Result<(StatusCode, Value)> {
         Some(json!({"session_id": "#1"})),
     )
     .await
+}
+
+/// Whether a Tasks family started over the installed notifier claims the claim route.
+async fn claims_claim_route(machine_id: Option<&str>) -> Result<bool> {
+    // The pool connects on first use. Neither the binding nor the route match uses it.
+    let pool = Arc::new(Pool::build(
+        "postgresql://127.0.0.1:1/unused",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-tasks-claim-binding-test".into(),
+            acquire_timeout: Duration::from_millis(50),
+        },
+    )?);
+    let mut extensions = Extensions::new();
+    gobby_daemon::install_assignment_notifier(
+        &mut extensions,
+        &pool,
+        machine_id,
+        #[cfg(unix)]
+        gobby_daemon::lifecycle::worker_ops::WorkerOps::new(tokio::sync::watch::channel(None).1),
+    );
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let context = FamilyContext::new(ContextParts {
+        publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(pool),
+        config,
+        home: Default::default(),
+        degraded: DegradedServices::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    let family = TasksFamily::new();
+    RouteFamily::<()>::start(&family, &context)
+        .await
+        .map_err(|error| anyhow::anyhow!("starting Tasks test family: {error:?}"))?;
+    let (parts, ()) = Request::post(format!("/api/tasks/{BLOCKER}/claim"))
+        .body(())?
+        .into_parts();
+    Ok(RouteFamily::<()>::claims(&family, &parts))
+}
+
+#[tokio::test]
+async fn installed_assignment_notifier_claims_the_claim_route() -> Result<()> {
+    assert!(claims_claim_route(Some(CLAIM_MACHINE)).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn claim_route_stays_proxied_without_a_uuid_machine_id() -> Result<()> {
+    assert!(!claims_claim_route(None).await?);
+    assert!(!claims_claim_route(Some("not-a-uuid")).await?);
+    Ok(())
 }
 
 #[test]
