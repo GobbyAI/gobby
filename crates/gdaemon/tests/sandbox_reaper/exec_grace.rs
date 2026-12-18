@@ -204,6 +204,10 @@ fn the_grace_sweep_ignores_a_linked_marker() -> TestResult {
     let root = Root::new(home.sandbox_root(RUN), outside.path())?;
     home.reaper().reap_roots(RUN)?;
     let marker = root.marker();
+    assert!(
+        marker.is_file(),
+        "the first reap must leave its grace marker"
+    );
     fs::remove_file(&marker)?;
     let old = outside.path().join("old-marker");
     write(&old, "")?;

@@ -814,6 +814,10 @@ fn install_keeps_the_staged_path_as_a_link_to_the_installed_inode() {
     let report = swap_staged(install.request(&[member(&stage, &receipt)]), |_, _| Ok(()));
 
     assert!(report.failure.is_none(), "{report:?}");
+    assert!(
+        fs::symlink_metadata(&staged_path).is_ok(),
+        "install must keep the staged path"
+    );
     let staged = fs::symlink_metadata(&staged_path).unwrap();
     let installed = fs::symlink_metadata(install.binary("ghook")).unwrap();
     assert_eq!(
@@ -873,6 +877,10 @@ fn companion_install_keeps_its_probed_stage_path_alive() {
     });
 
     assert!(report.failure.is_none(), "{report:?}");
+    assert!(
+        fs::symlink_metadata(&staged_path).is_ok(),
+        "companion install must keep its probed stage path"
+    );
     let kept = fs::symlink_metadata(&staged_path).unwrap();
     let installed = fs::symlink_metadata(install.binary("gterm")).unwrap();
     assert_eq!((kept.dev(), kept.ino()), (installed.dev(), installed.ino()));
