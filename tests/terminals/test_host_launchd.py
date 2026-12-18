@@ -778,17 +778,21 @@ def test_unreadable_directory_descriptor_is_closed_and_refused(
 ) -> None:
     directory = prepare_launchd_dir(tmp_path, uid=UID)
     closed: list[int] = []
-    real_close = os.close
 
-    def failing_fstat(fd: int) -> os.stat_result:
-        raise OSError("fstat failed")
+    class FstatFailsOs:
+        """host_launchd's own os binding only: the shared os module stays real."""
 
-    def recording_close(fd: int) -> None:
-        closed.append(fd)
-        real_close(fd)
+        def __getattr__(self, name: str) -> object:
+            return getattr(os, name)
 
-    monkeypatch.setattr(os, "fstat", failing_fstat)
-    monkeypatch.setattr(os, "close", recording_close)
+        def fstat(self, fd: int) -> os.stat_result:
+            raise OSError("fstat failed")
+
+        def close(self, fd: int) -> None:
+            closed.append(fd)
+            os.close(fd)
+
+    monkeypatch.setattr(host_launchd, "os", FstatFailsOs())
     with pytest.raises(LaunchdRefusedError) as refused:
         write_plist(directory, VECTOR_LABEL, b"<plist/>")
     assert refused.value.kind == "unsafe_directory"
