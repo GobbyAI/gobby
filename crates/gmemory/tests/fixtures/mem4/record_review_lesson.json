@@ -1,0 +1,2410 @@
+{
+ "project": "00000000-0000-4000-8000-00000000d001",
+ "session": "00000000-0000-4000-8000-00000000d002",
+ "task": "00000000-0000-4000-8000-00000000d003",
+ "cases": [
+  {
+   "name": "basic",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-basic",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-0",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "9:rev-basic24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 9:rev-basic24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-basic\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:7a721e21d0e3",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "no-fix policy",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-no-fix policy",
+    "decision": "no-fix-policy",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-1",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "17:rev-no-fix policy24:derived:148b945c7a92ddbc",
+    "decision": "no-fix-policy",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 17:rev-no-fix policy24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-no-fix policy\n- decision: no-fix-policy\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "no-fix-policy",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:ba1bf81c74b6",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "stale",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-stale",
+    "decision": "stale",
+    "finding": {},
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "decision": "stale",
+    "skipped_reason": "stale",
+    "promotable": false
+   }
+  },
+  {
+   "name": "invalid decision skip",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-invalid decision skip",
+    "decision": "invalid",
+    "finding": {},
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "decision": "invalid",
+    "skipped_reason": "invalid",
+    "promotable": false
+   }
+  },
+  {
+   "name": "unknown decision",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-unknown decision",
+    "decision": "maybe",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": false,
+    "error": "Invalid decision: maybe"
+   }
+  },
+  {
+   "name": "unknown source kind",
+   "arguments": {
+    "source_kind": "synthetic",
+    "source": "corpus",
+    "source_review": "rev-unknown source kind",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": false,
+    "error": "Invalid source_kind: synthetic"
+   }
+  },
+  {
+   "name": "unknown risk",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-unknown risk",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "abc123"
+    },
+    "risk": "huge"
+   },
+   "expected": {
+    "success": false,
+    "error": "Invalid risk: huge"
+   }
+  },
+  {
+   "name": "low risk",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-low risk",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "abc123"
+    },
+    "risk": "low"
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-2",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "12:rev-low risk24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 12:rev-low risk24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-low risk\n- decision: confirmed\n- risk: low\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:d203db59f4d2",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "no title or message",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-no title or message",
+    "decision": "confirmed",
+    "finding": {
+     "principle": "p"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": false,
+    "error": "finding missing required non-empty field group(s): title or message"
+   }
+  },
+  {
+   "name": "no guidance",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-no guidance",
+    "decision": "confirmed",
+    "finding": {
+     "title": "t"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": false,
+    "error": "finding missing required non-empty field group(s): principle or prevention"
+   }
+  },
+  {
+   "name": "nothing",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-nothing",
+    "decision": "confirmed",
+    "finding": {
+     "note": "x"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": false,
+    "error": "finding missing required non-empty field group(s): title or message; principle or prevention"
+   }
+  },
+  {
+   "name": "blank fields",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-blank fields",
+    "decision": "confirmed",
+    "finding": {
+     "title": "  ",
+     "message": "",
+     "principle": " ",
+     "prevention": null
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": false,
+    "error": "finding missing required non-empty field group(s): title or message; principle or prevention"
+   }
+  },
+  {
+   "name": "message only",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-message only",
+    "decision": "confirmed",
+    "finding": {
+     "message": "Leaked handle",
+     "prevention": "Close it"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-3",
+    "pattern_id": "non-promotable:7275725df506ad04",
+    "finding_fingerprint": "derived:d873cbcf451046d4",
+    "occurrence_key": "16:rev-message only24:derived:d873cbcf451046d4",
+    "decision": "confirmed",
+    "promotable": false
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:non-promotable-7275725df506ad04"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Leaked handle\n\n## Identity\n- pattern_id: non-promotable:7275725df506ad04\n- pattern_key: non-promotable-7275725df506ad04\n- promotable: false\n- finding_fingerprint: derived:d873cbcf451046d4\n- occurrence_key: 16:rev-message only24:derived:d873cbcf451046d4\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-message only\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: \n- root_cause: \n- prevention: Close it\n\n## Diagnostic\n- title: \n- message: Leaked handle\n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:non-promotable-7275725df506ad04",
+     "fingerprint:ba0cfa0d1a86",
+     "occurrence:b33a87c0e25e",
+     "lesson-type:review-signal",
+     "scope:unscoped",
+     "non-promotable"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "ci without fix",
+   "arguments": {
+    "source_kind": "ci_check",
+    "source": "corpus",
+    "source_review": "rev-ci without fix",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "log": "failed"
+    }
+   },
+   "expected": {
+    "success": true,
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "18:rev-ci without fix24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true,
+    "skipped_reason": "missing_verified_fix"
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ]
+  },
+  {
+   "name": "ci falsy fix",
+   "arguments": {
+    "source_kind": "static_analysis",
+    "source": "corpus",
+    "source_review": "rev-ci falsy fix",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "",
+     "fix_ref": 0
+    }
+   },
+   "expected": {
+    "success": true,
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "16:rev-ci falsy fix24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true,
+    "skipped_reason": "missing_verified_fix"
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ]
+  },
+  {
+   "name": "ci with fix",
+   "arguments": {
+    "source_kind": "test_failure",
+    "source": "corpus",
+    "source_review": "rev-ci with fix",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "fix_ref": "deadbeef"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-4",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "15:rev-ci with fix24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 15:rev-ci with fix24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: test_failure\n- source: corpus\n- source_review: rev-ci with fix\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"fix_ref\": \"deadbeef\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:test_failure",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:26a47119d400",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "ci no-fix policy",
+   "arguments": {
+    "source_kind": "ci_check",
+    "source": "corpus",
+    "source_review": "rev-ci no-fix policy",
+    "decision": "no-fix-policy",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {}
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-5",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "20:rev-ci no-fix policy24:derived:148b945c7a92ddbc",
+    "decision": "no-fix-policy",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 20:rev-ci no-fix policy24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: ci_check\n- source: corpus\n- source_review: rev-ci no-fix policy\n- decision: no-fix-policy\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "no-fix-policy",
+     "source-kind:ci_check",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:6ab5f903592b",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "plan review",
+   "arguments": {
+    "source_kind": "plan_review",
+    "source": "corpus",
+    "source_review": "rev-plan review",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-6",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "15:rev-plan review24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 15:rev-plan review24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: plan_review\n- source: corpus\n- source_review: rev-plan review\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:plan_review",
+     "lesson-domain:plan",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:cf1e2fcc6a63",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "task validation",
+   "arguments": {
+    "source_kind": "task_validation",
+    "source": "corpus",
+    "source_review": "rev-task validation",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-7",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "19:rev-task validation24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 19:rev-task validation24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: task_validation\n- source: corpus\n- source_review: rev-task validation\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:task_validation",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:fcbfabe3671a",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "explicit pattern",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-explicit pattern",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "pattern_id": "synthetic-corpus-pattern"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-8",
+    "pattern_id": "synthetic-corpus-pattern",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "20:rev-explicit pattern24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:synthetic-corpus-pattern"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: synthetic-corpus-pattern\n- pattern_key: synthetic-corpus-pattern\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 20:rev-explicit pattern24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-explicit pattern\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:synthetic-corpus-pattern",
+     "fingerprint:361b68dd96a7",
+     "occurrence:96045c0994df",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "long pattern",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-long pattern",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "pattern_id": "ppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-9",
+    "pattern_id": "ppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "16:rev-long pattern24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:ppppppppppppppppppppppppppppppppppppppppppppppppppp-49d87fa31c91"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: ppppppppppppppppppppppppppppppppppppppppppppppppppppp\n- pattern_key: ppppppppppppppppppppppppppppppppppppppppppppppppppp-49d87fa31c91\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 16:rev-long pattern24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-long pattern\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:ppppppppppppppppppppppppppppppppppppppppppppppppppp-49d87fa31c91",
+     "fingerprint:361b68dd96a7",
+     "occurrence:4c57b4ed87cc",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "pattern 52",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-pattern 52",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "pattern_id": "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-10",
+    "pattern_id": "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "14:rev-pattern 5224:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\n- pattern_key: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 14:rev-pattern 5224:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-pattern 52\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+     "fingerprint:361b68dd96a7",
+     "occurrence:8817f1d9bdae",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "plan class identity",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-plan class identity",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "pattern_id": "plan-review:review-signal:scope-gap:missing-tests",
+     "check_key": "missing-tests",
+     "category": "Scope Gap"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-11",
+    "pattern_id": "plan-review:review-signal:scope-gap:missing-tests",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "23:rev-plan class identity24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:plan-review-review-signal-scope-gap-missing-tests"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: plan-review:review-signal:scope-gap:missing-tests\n- pattern_key: plan-review-review-signal-scope-gap-missing-tests\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 23:rev-plan class identity24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-plan class identity\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:plan-review-review-signal-scope-gap-missing-tests",
+     "fingerprint:361b68dd96a7",
+     "occurrence:5870b15924f3",
+     "lesson-type:review-signal",
+     "check-key:missing-tests",
+     "category:scope-gap",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (missing-tests): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "plan class no check key",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-plan class no check key",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "pattern_id": "plan-review:x"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": false,
+    "error": "Class-scoped lesson identity requires an explicit check_key"
+   }
+  },
+  {
+   "name": "plan class bad check key",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-plan class bad check key",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "pattern_id": "plan-review:x",
+     "check_key": "Bad Key"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": false,
+    "error": "Invalid check key: 'Bad Key'"
+   }
+  },
+  {
+   "name": "plan class no category",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-plan class no category",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "pattern_id": "plan-review:x",
+     "check_key": "k"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": false,
+    "error": "plan-review lesson identity requires an explicit category"
+   }
+  },
+  {
+   "name": "plan class mismatch",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-plan class mismatch",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "pattern_id": "plan-review:x",
+     "check_key": "k",
+     "category": "c"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": false,
+    "error": "Class-scoped pattern_id must be 'plan-review:review-signal:c:k'"
+   }
+  },
+  {
+   "name": "epic class identity",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-epic class identity",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "pattern_id": "epic-qa:qa-miss:k",
+     "check_key": "k",
+     "lesson_type": "QA Miss"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-12",
+    "pattern_id": "epic-qa:qa-miss:k",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "23:rev-epic class identity24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:epic-qa-qa-miss-k"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: epic-qa:qa-miss:k\n- pattern_key: epic-qa-qa-miss-k\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 23:rev-epic class identity24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-epic class identity\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:epic-qa-qa-miss-k",
+     "fingerprint:361b68dd96a7",
+     "occurrence:ba16b3af0eee",
+     "lesson-type:qa-miss",
+     "check-key:k",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (k): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "epic class check key number",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-epic class check key number",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "pattern_id": "epic-qa:x",
+     "check_key": 5
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": false,
+    "error": "Class-scoped lesson identity requires an explicit check_key"
+   }
+  },
+  {
+   "name": "check key tag",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-check key tag",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "check_key": "a-b-1"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-13",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "17:rev-check key tag24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 17:rev-check key tag24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-check key tag\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:6cc68f172e48",
+     "lesson-type:review-signal",
+     "check-key:a-b-1",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (a-b-1): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "check key invalid",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-check key invalid",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "check_key": "a--b"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": false,
+    "error": "Invalid check key: 'a--b'"
+   }
+  },
+  {
+   "name": "long principle",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-long principle",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Prefer explicit timeouts on every outbound network call Prefer explicit timeouts on every outbound network call Prefer explicit timeouts on every outbound network call ",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-14",
+    "pattern_id": "review-signal:prefer-explicit-timeouts-on-every-outbound-network-call-pre-c7016cd002e9",
+    "finding_fingerprint": "derived:ee16f9f3e25ee495",
+    "occurrence_key": "18:rev-long principle24:derived:ee16f9f3e25ee495",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-prefer-explicit-timeouts-on-every-out-04c50627d582"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:prefer-explicit-timeouts-on-every-outbound-network-call-pre-c7016cd002e9\n- pattern_key: review-signal-prefer-explicit-timeouts-on-every-out-04c50627d582\n- promotable: true\n- finding_fingerprint: derived:ee16f9f3e25ee495\n- occurrence_key: 18:rev-long principle24:derived:ee16f9f3e25ee495\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-long principle\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Prefer explicit timeouts on every outbound network call Prefer explicit timeouts on every outbound network call Prefer explicit timeouts on every outbound network call\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-prefer-explicit-timeouts-on-every-out-04c50627d582",
+     "fingerprint:10ff8942fa3b",
+     "occurrence:a506a87d6923",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "non-promotable",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-non-promotable",
+    "decision": "confirmed",
+    "finding": {
+     "title": "No principle here",
+     "prevention": "Do the thing"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-15",
+    "pattern_id": "non-promotable:3a6a74ab4f63dbb8",
+    "finding_fingerprint": "derived:07cb2063fc3109ed",
+    "occurrence_key": "18:rev-non-promotable24:derived:07cb2063fc3109ed",
+    "decision": "confirmed",
+    "promotable": false
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:non-promotable-3a6a74ab4f63dbb8"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: No principle here\n\n## Identity\n- pattern_id: non-promotable:3a6a74ab4f63dbb8\n- pattern_key: non-promotable-3a6a74ab4f63dbb8\n- promotable: false\n- finding_fingerprint: derived:07cb2063fc3109ed\n- occurrence_key: 18:rev-non-promotable24:derived:07cb2063fc3109ed\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-non-promotable\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: \n- root_cause: \n- prevention: Do the thing\n\n## Diagnostic\n- title: No principle here\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:non-promotable-3a6a74ab4f63dbb8",
+     "fingerprint:05f7ea4e6bb5",
+     "occurrence:bcd69e41b66a",
+     "lesson-type:review-signal",
+     "scope:unscoped",
+     "non-promotable"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "non-promotable message",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-non-promotable message",
+    "decision": "confirmed",
+    "finding": {
+     "message": "msg only",
+     "prevention": "x"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-16",
+    "pattern_id": "non-promotable:65d7865803d3d312",
+    "finding_fingerprint": "derived:9a8cf0f1ad3a8906",
+    "occurrence_key": "26:rev-non-promotable message24:derived:9a8cf0f1ad3a8906",
+    "decision": "confirmed",
+    "promotable": false
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:non-promotable-65d7865803d3d312"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: msg only\n\n## Identity\n- pattern_id: non-promotable:65d7865803d3d312\n- pattern_key: non-promotable-65d7865803d3d312\n- promotable: false\n- finding_fingerprint: derived:9a8cf0f1ad3a8906\n- occurrence_key: 26:rev-non-promotable message24:derived:9a8cf0f1ad3a8906\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-non-promotable message\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: \n- root_cause: \n- prevention: x\n\n## Diagnostic\n- title: \n- message: msg only\n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:non-promotable-65d7865803d3d312",
+     "fingerprint:854b023851a2",
+     "occurrence:97bab85b0d6a",
+     "lesson-type:review-signal",
+     "scope:unscoped",
+     "non-promotable"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "lesson type",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-lesson type",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "lesson_type": "  Reviewer Miss!! "
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-17",
+    "pattern_id": "reviewer-miss:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "15:rev-lesson type24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:reviewer-miss-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: reviewer-miss:check-for-none-first-0fa5afa8d5ac\n- pattern_key: reviewer-miss-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 15:rev-lesson type24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-lesson type\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:reviewer-miss-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:6c9c0fce8c5d",
+     "lesson-type:reviewer-miss",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "empty lesson type",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-empty lesson type",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "lesson_type": "!!!"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-18",
+    "pattern_id": "unknown:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "21:rev-empty lesson type24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:unknown-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: unknown:check-for-none-first-0fa5afa8d5ac\n- pattern_key: unknown-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 21:rev-empty lesson type24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-empty lesson type\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:unknown-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:626be0f37dbf",
+     "lesson-type:unknown",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "native fingerprint",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-native fingerprint",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "finding_fingerprint": "native-fp-1"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-19",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "native-fp-1",
+    "occurrence_key": "22:rev-native fingerprint11:native-fp-1",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: native-fp-1\n- occurrence_key: 22:rev-native fingerprint11:native-fp-1\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-native fingerprint\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:331f4e2b4c17",
+     "occurrence:6b201569440a",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "fingerprint fields",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-fingerprint fields",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "rule_id": "E501",
+     "path": "src/a.py",
+     "symbol": "f",
+     "diagnostic_format": "sarif"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-20",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:2aad6b1273fb57bd",
+    "occurrence_key": "22:rev-fingerprint fields24:derived:2aad6b1273fb57bd",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:2aad6b1273fb57bd\n- occurrence_key: 22:rev-fingerprint fields24:derived:2aad6b1273fb57bd\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-fingerprint fields\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: E501\n- rule_url: \n- severity: \n- path: src/a.py\n- start_line: \n- end_line: \n- symbol: f\n- diagnostic_format: sarif\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:3f856bab741b",
+     "occurrence:5ca111b2aba0",
+     "lesson-type:review-signal",
+     "rule:e501",
+     "path:4cb4854bf9d4"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "optional tags",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-optional tags",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "rule_id": "Clippy::Unwrap",
+     "severity": "HIGH",
+     "category": "Error Handling"
+    },
+    "evidence": {
+     "commit": "abc123"
+    },
+    "repo": "gobby/\u00dcn\u00ef",
+    "language": "Rust 2024"
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-21",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:b584ea3adaba8659",
+    "occurrence_key": "17:rev-optional tags24:derived:b584ea3adaba8659",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:b584ea3adaba8659\n- occurrence_key: 17:rev-optional tags24:derived:b584ea3adaba8659\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-optional tags\n- decision: confirmed\n- risk: medium\n- repo: gobby/\u00dcn\u00ef\n- language: Rust 2024\n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: Clippy::Unwrap\n- rule_url: \n- severity: HIGH\n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:87291e12061c",
+     "occurrence:65ede87400bc",
+     "lesson-type:review-signal",
+     "category:error-handling",
+     "lang:rust-2024",
+     "repo:gobby-n-9193438b42a2",
+     "rule:clippy-unwrap",
+     "severity:high",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "guardrail target",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-guardrail target",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "guardrail_target": "checklist"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-22",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "20:rev-guardrail target24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 20:rev-guardrail target24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-guardrail target\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: checklist\n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:16b3d0fa3d9d",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "guardrail empty",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-guardrail empty",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "guardrail_target": ""
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-23",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "19:rev-guardrail empty24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 19:rev-guardrail empty24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-guardrail empty\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:4863eb6565c4",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "guardrail invalid",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-guardrail invalid",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "guardrail_target": "fence"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": false,
+    "error": "Invalid guardrail_target: fence"
+   }
+  },
+  {
+   "name": "paths",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-paths",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "path": "src/a.rs:12:4",
+     "file": "./src//b.rs"
+    },
+    "evidence": {
+     "commit": "c",
+     "files": [
+      "src/a.rs",
+      "docs/c.md",
+      ""
+     ],
+     "changed_paths": "lib/d.py"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-24",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:34ae687dbd3c8223",
+    "occurrence_key": "9:rev-paths24:derived:34ae687dbd3c8223",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:34ae687dbd3c8223\n- occurrence_key: 9:rev-paths24:derived:34ae687dbd3c8223\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-paths\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: src/a.rs:12:4\n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"changed_paths\": \"lib/d.py\", \"commit\": \"c\", \"files\": [\"src/a.rs\", \"docs/c.md\", \"\"]}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:de470713662e",
+     "occurrence:039e19ffe987",
+     "lesson-type:review-signal",
+     "path:bdfc5619650b",
+     "path:293d9fc80ed4",
+     "path:bdb0d3fdccda",
+     "path:e1108e679ef2"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "unsafe paths",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-unsafe paths",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "path": "../escape.rs"
+    },
+    "evidence": {
+     "file_path": "/abs/x"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-25",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:cda142c92231d964",
+    "occurrence_key": "16:rev-unsafe paths24:derived:cda142c92231d964",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:cda142c92231d964\n- occurrence_key: 16:rev-unsafe paths24:derived:cda142c92231d964\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-unsafe paths\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: ../escape.rs\n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"file_path\": \"/abs/x\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:9d7fd23f1e0c",
+     "occurrence:fc15f4e98a62",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "diagnostic fields",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-diagnostic fields",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call",
+     "message": "m",
+     "rule_id": "R1",
+     "rule_url": "https://x/r1",
+     "severity": "low",
+     "start_line": 3,
+     "end_line": 7.0,
+     "symbol": "Foo::bar",
+     "diagnostic_format": "",
+     "suggestion": "use ?",
+     "query_hints": [
+      "q",
+      1
+     ]
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-26",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:925b6dfd5af36158",
+    "occurrence_key": "21:rev-diagnostic fields24:derived:925b6dfd5af36158",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:925b6dfd5af36158\n- occurrence_key: 21:rev-diagnostic fields24:derived:925b6dfd5af36158\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-diagnostic fields\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: m\n- rule_id: R1\n- rule_url: https://x/r1\n- severity: low\n- path: \n- start_line: 3\n- end_line: 7.0\n- symbol: Foo::bar\n- diagnostic_format: raw\n- suggestion: use ?\n- query_hints: [\"q\", 1]\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:9f934fa19fe5",
+     "occurrence:dd1832b5d798",
+     "lesson-type:review-signal",
+     "rule:r1",
+     "severity:low",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "scalar text",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-scalar text",
+    "decision": "confirmed",
+    "finding": {
+     "title": true,
+     "principle": 1e+16,
+     "root_cause": [
+      "a",
+      null
+     ],
+     "prevention": {
+      "k": "v"
+     },
+     "message": 0
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-27",
+    "pattern_id": "review-signal:1e-16-a14483852059",
+    "finding_fingerprint": "derived:9256b20cec7a7fb5",
+    "occurrence_key": "15:rev-scalar text24:derived:9256b20cec7a7fb5",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-1e-16-a14483852059"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: True\n\n## Identity\n- pattern_id: review-signal:1e-16-a14483852059\n- pattern_key: review-signal-1e-16-a14483852059\n- promotable: true\n- finding_fingerprint: derived:9256b20cec7a7fb5\n- occurrence_key: 15:rev-scalar text24:derived:9256b20cec7a7fb5\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-scalar text\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: 1e+16\n- root_cause: ['a', None]\n- prevention: {'k': 'v'}\n\n## Diagnostic\n- title: True\n- message: 0\n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-1e-16-a14483852059",
+     "fingerprint:39dd75eba22e",
+     "occurrence:0e104bc6b9d8",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "unicode",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-unicode",
+    "decision": "confirmed",
+    "finding": {
+     "title": "\u00dcn\u00ef\u2028title\ud83d\ude00",
+     "principle": "na\u00efve caf\u00e9"
+    },
+    "evidence": {
+     "note": "\u00fcn\u00ef \ud83d\ude00",
+     "n": 0.1,
+     "big": 12345678901234567890,
+     "f": 1e+16,
+     "neg": -0.0,
+     "nested": {
+      "b": [
+       1,
+       2
+      ],
+      "a": null
+     }
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-28",
+    "pattern_id": "review-signal:na-ve-caf-28e86ad89c14",
+    "finding_fingerprint": "derived:ac5b5334f74c10b3",
+    "occurrence_key": "11:rev-unicode24:derived:ac5b5334f74c10b3",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-na-ve-caf-28e86ad89c14"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: \u00dcn\u00ef\u2028title\ud83d\ude00\n\n## Identity\n- pattern_id: review-signal:na-ve-caf-28e86ad89c14\n- pattern_key: review-signal-na-ve-caf-28e86ad89c14\n- promotable: true\n- finding_fingerprint: derived:ac5b5334f74c10b3\n- occurrence_key: 11:rev-unicode24:derived:ac5b5334f74c10b3\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-unicode\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: na\u00efve caf\u00e9\n- root_cause: \n- prevention: \n\n## Diagnostic\n- title: \u00dcn\u00ef\u2028title\ud83d\ude00\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"big\": 12345678901234567890, \"f\": 1e+16, \"n\": 0.1, \"neg\": -0.0, \"nested\": {\"a\": null, \"b\": [1, 2]}, \"note\": \"\\u00fcn\\u00ef \\ud83d\\ude00\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-na-ve-caf-28e86ad89c14",
+     "fingerprint:45a7968c8b8c",
+     "occurrence:fb13178fdb59",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "whitespace source",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "  Corpus Source  ",
+    "source_review": "  spaced  ",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-29",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "10:  spaced  24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 10:  spaced  24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source:   Corpus Source  \n- source_review:   spaced  \n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus-source",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:f5119e080f45",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "empty evidence",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-empty evidence",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {}
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-30",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "18:rev-empty evidence24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 18:rev-empty evidence24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-empty evidence\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:cd507217294e",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "repeat basic",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-basic",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-0",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "9:rev-basic24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true,
+    "skipped_reason": "duplicate_occurrence"
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ]
+  },
+  {
+   "name": "repeat with other finding",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-basic",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Other",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-31",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:4111513405f7c451",
+    "occurrence_key": "9:rev-basic24:derived:4111513405f7c451",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Other\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:4111513405f7c451\n- occurrence_key: 9:rev-basic24:derived:4111513405f7c451\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-basic\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Other\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:42e5794b1dbd",
+     "occurrence:c45b130c5085",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "repeat other project review",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-fresh",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "abc123"
+    }
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-32",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "9:rev-fresh24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 9:rev-fresh24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-fresh\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:076a268f7420",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "explicit session",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-explicit",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "abc123"
+    },
+    "session_id": "00000000-0000-4000-8000-00000000d002"
+   },
+   "expected": {
+    "success": true,
+    "lesson_id": "LESSON-33",
+    "pattern_id": "review-signal:check-for-none-first-0fa5afa8d5ac",
+    "finding_fingerprint": "derived:148b945c7a92ddbc",
+    "occurrence_key": "12:rev-explicit24:derived:148b945c7a92ddbc",
+    "decision": "confirmed",
+    "promotable": true
+   },
+   "lock": [
+    [
+     "review_learning_pattern:00000000-0000-4000-8000-00000000d001:review-signal-check-for-none-first-0fa5afa8d5ac"
+    ]
+   ],
+   "row": {
+    "content": "# Review Lesson: Null check\n\n## Identity\n- pattern_id: review-signal:check-for-none-first-0fa5afa8d5ac\n- pattern_key: review-signal-check-for-none-first-0fa5afa8d5ac\n- promotable: true\n- finding_fingerprint: derived:148b945c7a92ddbc\n- occurrence_key: 12:rev-explicit24:derived:148b945c7a92ddbc\n\n## Provenance\n- source_kind: review_comment\n- source: corpus\n- source_review: rev-explicit\n- decision: confirmed\n- risk: medium\n- repo: \n- language: \n- guardrail_target: \n\n## Lesson\n- principle: Check for None first\n- root_cause: \n- prevention: Guard the call\n\n## Diagnostic\n- title: Null check\n- message: \n- rule_id: \n- rule_url: \n- severity: \n- path: \n- start_line: \n- end_line: \n- symbol: \n- diagnostic_format: raw\n- suggestion: \n- query_hints: {}\n\n## Evidence\n{\"commit\": \"abc123\"}",
+    "memory_type": "pattern",
+    "project_id": "00000000-0000-4000-8000-00000000d001",
+    "source_type": "agent",
+    "source_session_id": "00000000-0000-4000-8000-00000000d002",
+    "tags": [
+     "review-lesson",
+     "confirmed",
+     "source-kind:review_comment",
+     "lesson-domain:code",
+     "source:corpus",
+     "pattern:review-signal-check-for-none-first-0fa5afa8d5ac",
+     "fingerprint:361b68dd96a7",
+     "occurrence:6f4706cf0625",
+     "lesson-type:review-signal",
+     "scope:unscoped"
+    ],
+    "rationale": "Confirmed review finding (unspecified): recurring pattern worth re-serving when similar code is reviewed",
+    "source_task_id": "00000000-0000-4000-8000-00000000d003",
+    "created_by_agent": "review-learning",
+    "is_global": null,
+    "supersedes": null
+   }
+  },
+  {
+   "name": "unknown session",
+   "arguments": {
+    "source_kind": "review_comment",
+    "source": "corpus",
+    "source_review": "rev-unknown",
+    "decision": "confirmed",
+    "finding": {
+     "title": "Null check",
+     "principle": "Check for None first",
+     "prevention": "Guard the call"
+    },
+    "evidence": {
+     "commit": "abc123"
+    },
+    "session_id": "no-such-session"
+   },
+   "expected": {
+    "success": false,
+    "error": "Review-learning could not resolve explicit session 'no-such-session'"
+   }
+  }
+ ]
+}

@@ -1,5 +1,7 @@
-use gobby_agents::turn::TurnEvidence;
+use chrono::{DateTime, Utc};
+use gobby_agents::turn::{TurnEvidence, TurnTransition};
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::envelope::Envelope;
 use gobby_ingress::handlers::agent::skill_hint::{
     InstalledSkillTriggers, SkillHintSource, add_skill_prompt_hint,
 };
@@ -15,6 +17,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::hook_deferred_activation::AgentInstructions;
+
+use super::continuation_delivery::NativePromptPublisher;
 
 /// Capabilities supplied after ingress verifies the event's session and project.
 pub struct AgentPorts<'a> {
@@ -94,7 +98,11 @@ pub trait AgentHostEffects: Send + Sync {
 }
 
 pub trait AgentTurns: Send + Sync {
-    fn begin(&self, session: Uuid, evidence: TurnEvidence) -> BoxFut<'_, Result<(), HandlerError>>;
+    fn begin(
+        &self,
+        session: Uuid,
+        evidence: TurnEvidence,
+    ) -> BoxFut<'_, Result<Option<TurnTransition>, HandlerError>>;
     fn end(
         &self,
         session: Uuid,
@@ -123,9 +131,53 @@ pub trait AgentPrompts: Send + Sync {
     ) -> BoxFut<'a, Result<Option<String>, HandlerError>>;
 }
 
+pub(crate) trait PromptReceiptPublisher: Send + Sync {
+    fn publish<'a>(
+        &'a self,
+        session: &'a SessionRow,
+        prompt: &'a str,
+        occurred_at: DateTime<Utc>,
+        generation: i64,
+    ) -> BoxFut<'a, ()>;
+}
+
+/// The hook caller supplies occurrence evidence from the admitted envelope.
+/// A normalized event timestamp can fall back to receipt time and is insufficient.
+pub struct AdmittedPromptReceipt<'a> {
+    publisher: &'a dyn PromptReceiptPublisher,
+    occurred_at: DateTime<Utc>,
+}
+
+impl<'a> AdmittedPromptReceipt<'a> {
+    /// Use the original socket-admitted envelope for this publisher's CLI caller.
+    pub fn from_envelope(
+        publisher: &'a NativePromptPublisher<'_>,
+        envelope: &Envelope,
+    ) -> Option<Self> {
+        let occurred_at = admitted_occurrence(envelope.enqueued_at.as_deref())?;
+        Some(Self {
+            publisher,
+            occurred_at,
+        })
+    }
+}
+
+fn admitted_occurrence(enqueued_at: Option<&str>) -> Option<DateTime<Utc>> {
+    let occurred_at = DateTime::parse_from_rfc3339(enqueued_at?).ok()?.to_utc();
+    (occurred_at <= Utc::now()).then_some(occurred_at)
+}
+
 pub async fn before_agent(
     event: &mut HookEvent,
     ports: &AgentPorts<'_>,
+) -> Result<HookResponse, HandlerError> {
+    before_agent_with_receipts(event, ports, None).await
+}
+
+pub async fn before_agent_with_receipts(
+    event: &mut HookEvent,
+    ports: &AgentPorts<'_>,
+    receipt: Option<AdmittedPromptReceipt<'_>>,
 ) -> Result<HookResponse, HandlerError> {
     let prompt = event
         .data
@@ -134,7 +186,7 @@ pub async fn before_agent(
         .unwrap_or("");
     let trimmed = strip(prompt);
     if let Some(session) = ports.session {
-        prepare_admitted_prompt(event, ports, session, prompt, trimmed).await;
+        prepare_admitted_prompt(event, ports, session, prompt, trimmed, receipt).await;
     }
 
     if is_help_prompt(trimmed) {
@@ -258,6 +310,7 @@ async fn prepare_admitted_prompt(
     session: &SessionRow,
     prompt: &str,
     trimmed: &str,
+    receipt: Option<AdmittedPromptReceipt<'_>>,
 ) {
     let _ = best_effort(
         event,
@@ -314,12 +367,26 @@ async fn prepare_admitted_prompt(
         && let Some(evidence) =
             best_effort(event, "project turn evidence", project_turn_evidence(event))
     {
-        let _ = best_effort(
+        let transition = best_effort(
             event,
             "begin turn",
             ports.turns.begin(session.id, evidence).await,
-        );
+        )
+        .flatten();
+        if let Some(receipt) = receipt
+            && let Some(generation) =
+                transition.and_then(|turn| receipt_generation(turn, session.id))
+        {
+            receipt
+                .publisher
+                .publish(session, prompt, receipt.occurred_at, generation)
+                .await;
+        }
     }
+}
+
+fn receipt_generation(turn: TurnTransition, session: Uuid) -> Option<i64> {
+    (turn.applied && turn.session_id == session).then_some(turn.generation)
 }
 
 async fn finish_turn(

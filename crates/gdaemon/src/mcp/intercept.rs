@@ -297,12 +297,16 @@ impl Call<'_> {
     async fn call_tool(
         &self,
         id: &Value,
-        read: WrapperRead,
+        mut read: WrapperRead,
         direct: bool,
     ) -> Option<Response<Body>> {
+        // The caller's name stays on the call the caller made, Python's completion input.
+        let raw = read.server.clone();
+        let selected =
+            super::resolve::select(self.tools.table(), &mut read.server, &read.tool, !direct);
         // A Native entry passes its own policy; any other passes the Proxy backend's
         // resolving policy, and relays whole when no Proxy backend is bound.
-        let policy = match self.tools.table().dispatch(&read.server, &read.tool) {
+        let policy = match selected {
             Dispatch::Native(policy) => {
                 let registered = self.tools.registry().tool(&read.server, &read.tool);
                 if let (Some(tool), Ok(arguments)) = (registered, &read.arguments)
@@ -344,7 +348,10 @@ impl Call<'_> {
         };
         self.table.check(&ticket).ok()?;
         let (server, tool) = (call.server.clone(), call.tool.clone());
-        let caller = call.clone();
+        let caller = CanonicalCall {
+            server: raw,
+            ..call.clone()
+        };
         let proxy = self.tools.proxy().filter(|_| !direct);
         let routed = policy_route(
             self.tools.table(),

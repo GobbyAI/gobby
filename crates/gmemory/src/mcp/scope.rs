@@ -19,6 +19,9 @@ pub(crate) struct ToolScope {
     pub current_project: Option<Uuid>,
     /// The verified calling session, never an argument.
     pub session_id: Option<Uuid>,
+    /// A pipeline step names only its run session: any other session reference is refused
+    /// without being resolved.
+    pub session_exact: bool,
 }
 
 impl ToolScope {
@@ -39,6 +42,7 @@ impl ToolScope {
                     .session_id
                     .as_deref()
                     .and_then(|id| Uuid::parse_str(id).ok()),
+                session_exact: false,
             }),
             ToolCaller::Session {
                 session_id,
@@ -53,10 +57,33 @@ impl ToolScope {
                 confined: true,
                 current_project: Some(Uuid::parse_str(project_id).map_err(|_| refused())?),
                 session_id: Some(Uuid::parse_str(session_id).map_err(|_| refused())?),
+                session_exact: false,
             }),
-            // Daemon-owned work has no memory write door yet.
+            // Daemon-owned work reaches only the write tools, through `of_write`.
             ToolCaller::DaemonOwned { .. } => Err(refused()),
         }
+    }
+
+    /// The scope of a write tool call: [`ToolScope::of`], except that a pipeline step,
+    /// a daemon-owned caller carrying its verified run fact, is held to that run's project
+    /// and the run session the gateway dispatched it for, and names no other session.
+    /// The gateway admits such a call only under its memory write policy.
+    pub(crate) fn of_write(context: &ToolContext) -> Result<Self, Value> {
+        let Some(ToolCaller::DaemonOwned { launcher }) = context.caller.as_ref() else {
+            return Self::of(context);
+        };
+        let refused = || json!({"success":false,"error":UNVERIFIED});
+        let fact = launcher.run_fact().ok_or_else(refused)?;
+        if context.project_id.as_deref() != Some(fact.project_id()) {
+            return Err(refused());
+        }
+        let session = context.session_id.as_deref().ok_or_else(refused)?;
+        Ok(Self {
+            confined: true,
+            current_project: Some(Uuid::parse_str(fact.project_id()).map_err(|_| refused())?),
+            session_id: Some(Uuid::parse_str(session).map_err(|_| refused())?),
+            session_exact: true,
+        })
     }
 
     /// Python's `get_current_project_id() or PERSONAL_PROJECT_ID`: the project a create

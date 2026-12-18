@@ -380,6 +380,7 @@ fn replay_case(corpus: &Path, case: &Case, served: Served) -> Result<Option<Valu
                 intent: None,
                 timeout: None,
                 body: &body,
+                caller_server: call.server.clone(),
                 call,
             })
             .await;

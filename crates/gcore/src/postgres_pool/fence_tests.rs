@@ -990,3 +990,158 @@ async fn fenced_transaction_until_charges_its_lock_target_to_the_same_deadline()
     assert!(written.is_empty(), "{written:?}");
     Ok(())
 }
+
+/// A dormant pool of two, the minimum, under `name`.
+fn dormant_pool(scratch: &Scratch, name: &str) -> Result<Pool> {
+    Ok(Pool::build(
+        &scratch.pool_url,
+        PoolSettings {
+            max_size: 2,
+            application_name: name.to_owned(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?)
+}
+
+async fn insert_until_dormant(
+    pool: &Pool,
+    deadline: tokio::time::Instant,
+    id: &str,
+) -> Result<(), TransactionError> {
+    pool.transaction_until(deadline, None, async |txn| {
+        txn.execute("INSERT INTO writes (id) VALUES ($1)", &[&id])
+            .await
+    })
+    .await
+    .map(drop)
+}
+
+#[tokio::test]
+async fn transaction_until_ends_an_armed_fence_wait_at_the_deadline() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let name = "gobby-gdaemon-until-fence-wait";
+    let pool = named_pool(&scratch, name)?;
+    let barrier = held_fence(&scratch).await?;
+
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    let outcome =
+        tokio::time::timeout(BOUNDED, insert_until_dormant(&pool, deadline, "late")).await;
+    let elapsed = started.elapsed();
+    let left_waiting = fence_waits(&scratch.admin, name).await?;
+    barrier.batch_execute("COMMIT").await?;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    let ended = match &outcome {
+        Ok(Err(TransactionError::DeadlinePassed)) => true,
+        Ok(Err(TransactionError::Server(error))) => {
+            error.code().map(|code| code.code()) == Some("55P03")
+        }
+        _ => false,
+    };
+    assert!(ended, "{outcome:?}");
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert_eq!(left_waiting, 0, "the fence wait outlived the deadline");
+    assert!(written.is_empty(), "{written:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn transaction_until_ends_its_checkout_wait_at_the_deadline() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, false).await?;
+    let pool = dormant_pool(&scratch, "gobby-gdaemon-until-checkout")?;
+    let taken = (pool.get().await?, pool.get().await?);
+
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    // Both connections come back at 1.5 s, well after the deadline.
+    let ((outcome, elapsed), ()) = tokio::join!(
+        async {
+            let outcome =
+                tokio::time::timeout(BOUNDED, insert_until_dormant(&pool, deadline, "late")).await;
+            (outcome, started.elapsed())
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            drop(taken);
+        },
+    );
+    // A dormant pool is not refused as unfenced.
+    let later = tokio::time::Instant::now() + Duration::from_secs(5);
+    let after = insert_until_dormant(&pool, later, "after").await;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    assert!(
+        matches!(outcome, Ok(Err(TransactionError::DeadlinePassed))),
+        "{outcome:?}"
+    );
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert!(after.is_ok(), "{after:?}");
+    assert_eq!(written, vec!["after".to_owned()]);
+    Ok(())
+}
+
+const CANCEL_KEY: &str = "until-cancelled-body";
+
+#[tokio::test]
+async fn transaction_until_closes_a_connection_cancelled_in_its_body() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, false).await?;
+    let pool = dormant_pool(&scratch, "gobby-gdaemon-until-cancelled")?;
+    // One slot stays taken, so the pool has one connection to lend.
+    let kept = pool.get().await?;
+    let (holder, connection) = tokio_postgres::connect(&scratch.pool_url, NoTls).await?;
+    tokio::spawn(connection);
+    holder.batch_execute("BEGIN").await?;
+    holder
+        .query_one("SELECT pg_advisory_xact_lock(hashtext($1))", &[&CANCEL_KEY])
+        .await?;
+    let held_from = tokio::time::Instant::now();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(300),
+        pool.transaction_until(deadline, None, async |txn| {
+            txn.query_one("SELECT pg_advisory_xact_lock(hashtext($1))", &[&CANCEL_KEY])
+                .await
+        }),
+    )
+    .await;
+    let started = Instant::now();
+    let next = tokio::time::timeout(Duration::from_secs(1), async {
+        let client = pool.get().await?;
+        client.query_one("SELECT 1", &[]).await?;
+        anyhow::Ok(())
+    })
+    .await;
+    let elapsed = started.elapsed();
+    // The holder keeps its lock for at least 3 s, so no release frees the next checkout.
+    tokio::time::sleep_until(held_from + Duration::from_secs(3)).await;
+    let still_held: i64 = holder
+        .query_one(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted \
+             AND pid = pg_backend_pid()",
+            &[],
+        )
+        .await?
+        .get(0);
+    holder.batch_execute("COMMIT").await?;
+    drop(kept);
+    scratch.close().await?;
+
+    assert!(cancelled.is_err(), "the body was still waiting at 300 ms");
+    assert_eq!(still_held, 1, "the holder kept its lock for 3 s");
+    assert!(matches!(next, Ok(Ok(()))), "{next:?}");
+    assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+    Ok(())
+}

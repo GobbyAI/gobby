@@ -6,11 +6,17 @@ use std::{
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::{Value, json};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::{
+    mark_due::Scheduled,
     store::{MemoryStore, StoreError},
-    write::{policy::py_strip, projection, store::Scope},
+    write::{
+        policy::py_strip,
+        projection,
+        store::{Restored, Scope},
+    },
 };
 
 use super::{Error, Result};
@@ -40,23 +46,34 @@ async fn restore_owned(state: Arc<OnceLock<MemoryStore>>, path: PathBuf) -> Resu
     let mut winners = winners.into_iter();
     let mut tasks = tokio::task::JoinSet::new();
     let mut first_error = None;
+    let mut wakes = Vec::new();
     loop {
         while tasks.len() < concurrency {
-            let Some(id) = winners.next() else { break };
+            let Some((id, outcome)) = winners.next() else {
+                break;
+            };
             let state = Arc::clone(&state);
             tasks.spawn(async move {
                 let store = state
                     .get()
                     .ok_or(StoreError::Projection("restore store unavailable"))?;
-                reconcile(store, id).await
+                reconcile(store, id, outcome).await
             });
         }
         let Some(result) = tasks.join_next().await else {
             break;
         };
-        if let Err(error) = result.map_err(Error::from).and_then(|outcome| outcome) {
-            first_error.get_or_insert(error);
+        match result.map_err(Error::from).and_then(|outcome| outcome) {
+            Ok(wake) => wakes.extend(wake),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
         }
+    }
+    // Python awaits every write mark-due it scheduled before the restore returns
+    // (src/gobby/sync/memories.py:240-253). Each wake logs its own failure.
+    for wake in wakes {
+        let _ = wake.await;
     }
     match first_error {
         Some(error) => Err(error),
@@ -64,10 +81,17 @@ async fn restore_owned(state: Arc<OnceLock<MemoryStore>>, path: PathBuf) -> Resu
     }
 }
 
-async fn reconcile(store: &MemoryStore, id: Uuid) -> Result<()> {
+/// Reconcile one winner's projections, then start its write mark-due when it was created or
+/// reactivated.
+async fn reconcile(
+    store: &MemoryStore,
+    id: Uuid,
+    outcome: Restored,
+) -> Result<Option<JoinHandle<()>>> {
     let Some(mut record) = store.get(&id.to_string(), None).await? else {
-        return Ok(());
+        return Ok(None);
     };
+    let wake = store.mark_due_wake(&record, outcome.wake_outcome());
     let scope = Scope {
         project_id: record["project_id"]
             .as_str()
@@ -78,7 +102,7 @@ async fn reconcile(store: &MemoryStore, id: Uuid) -> Result<()> {
             .ok_or(StoreError::Projection("restore record missing global flag"))?,
     };
     projection::reconcile(store, &mut record, Some(&scope), false).await;
-    Ok(())
+    Ok(wake.and_then(Scheduled::start))
 }
 
 fn load(path: &Path) -> Result<Vec<Value>> {

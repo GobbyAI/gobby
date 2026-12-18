@@ -29,6 +29,7 @@ use crate::{
         },
         terminal_owner::LocalCliProof,
     },
+    hook_process_liveness::SystemLiveness,
 };
 
 /// Terminal and clear state supplied by the admitted caller and the native seat owner.
@@ -46,6 +47,8 @@ pub struct LocalStartCaller<'a> {
     pub claim: Option<ProvenCli>,
     pub source: SessionSource,
     pub external_id: &'a str,
+    /// A resume-mode start, which may also prove a row whose CLI ended.
+    pub resume: bool,
 }
 
 pub struct ClearStartLookup<'a> {
@@ -83,16 +86,30 @@ impl<'a> NativeStartAuthority<'a> {
             claim.cli_pid() == cli.pid
                 && create_time_matches(cli.birth.created_at, claim.create_time())
         }) {
-            self.verified_session = VerifiedSession::from_cli_claim(
-                pool,
-                self.machine,
-                caller.source,
-                external_id,
-                claim,
-            )
-            .await
-            .map_err(|_| authority_unavailable())?
-            .filter(|session| session.project_id() == self.project);
+            let verified = if caller.resume {
+                VerifiedSession::from_cli_resume(
+                    pool,
+                    self.machine,
+                    self.project,
+                    caller.source,
+                    external_id,
+                    claim,
+                    &SystemLiveness,
+                )
+                .await
+            } else {
+                VerifiedSession::from_cli_claim(
+                    pool,
+                    self.machine,
+                    caller.source,
+                    external_id,
+                    claim,
+                )
+                .await
+            };
+            self.verified_session = verified
+                .map_err(|_| authority_unavailable())?
+                .filter(|session| session.project_id() == self.project);
         }
         if let Some(clear) = clear.filter(|_| caller.source == SessionSource::Codex) {
             let outcome = clear

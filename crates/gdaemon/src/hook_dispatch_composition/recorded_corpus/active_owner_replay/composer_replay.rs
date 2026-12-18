@@ -205,7 +205,8 @@ impl ObservedComposer {
             TargetExpectation::Recorded => {
                 anyhow::ensure!(
                     expected["raised"].is_string() == observed.error.is_some(),
-                    "raised disposition differs from recording"
+                    "raised disposition differs from recording: {:?}",
+                    observed.error
                 );
                 anyhow::ensure!(
                     expected["response"] == observed.response,

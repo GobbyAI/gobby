@@ -9,6 +9,8 @@ pub(crate) mod read_requests;
 pub(crate) mod reads;
 pub mod review_context;
 pub mod review_files;
+mod review_lesson;
+pub mod review_record;
 pub mod review_tools;
 pub(crate) mod scope;
 mod write_requests;

@@ -39,6 +39,9 @@ fn binding(scope: EpochScope, machine: &str) -> BoundSession {
         Some(BindingRow {
             id: ROW.into(),
             machine_id: Some(machine.into()),
+            project_id: "21000000-0000-4000-8000-0000000000b1".into(),
+            source: "claude".into(),
+            external_id: "fixture".into(),
             session_type: "terminal".into(),
             terminal_context: None,
         }),
