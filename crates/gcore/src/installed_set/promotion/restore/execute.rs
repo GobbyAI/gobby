@@ -50,6 +50,8 @@ pub struct RestoreOutcome {
     pub restored: BTreeMap<&'static str, String>,
     pub burned: BTreeMap<&'static str, String>,
     pub moved_aside: Vec<String>,
+    /// Best-effort receipt and record write failures the swaps reported, for the caller to log.
+    pub warnings: Vec<String>,
 }
 
 /// Replace the staged members, settle their sidecars, verify and burn, then start the daemon.
@@ -93,7 +95,8 @@ fn execute_with(
         .iter()
         .map(|member| (member.name, installed_version(&bin_dir, member.name, probe)))
         .collect();
-    promote(&bin_dir, &request, seams)?;
+    let (mut replaced, mut warnings) = (Vec::new(), Vec::new());
+    promote(&bin_dir, &request, seams, &mut replaced, &mut warnings)?;
     let restored = verify_members(&bin_dir, stage.members(), probe)?;
     let burned = burn_outgoing(&bin_dir, &request, &restored, &outgoing)?;
     if restored.contains_key("gdaemon") {
@@ -105,6 +108,7 @@ fn execute_with(
         restored,
         burned,
         moved_aside,
+        warnings: Vec::new(),
     })
 }
 
@@ -158,7 +162,13 @@ fn move_aside_unverified(
 
 /// Promote the copies: the workspace set members together, then each companion alone. Each
 /// member's sidecars settle under the swap's lock as soon as its copy is in place.
-fn promote(bin_dir: &Path, request: &RestoreExecution<'_>, seams: &Seams<'_>) -> io::Result<()> {
+fn promote(
+    bin_dir: &Path,
+    request: &RestoreExecution<'_>,
+    seams: &Seams<'_>,
+    replaced: &mut Vec<&'static str>,
+    warnings: &mut Vec<String>,
+) -> io::Result<()> {
     let stage = request.stage;
     let source = |name: &str| stage.directory().join(native_bin_name(name));
     let release = |name: &str| {
@@ -203,7 +213,7 @@ fn promote(bin_dir: &Path, request: &RestoreExecution<'_>, seams: &Seams<'_>) ->
                 None => Ok(()),
             },
         );
-        finished(report)?;
+        finished(report, replaced, warnings)?;
     }
     for member in stage.members() {
         if SET_MEMBERS.contains(&member.name) {
@@ -226,12 +236,17 @@ fn promote(bin_dir: &Path, request: &RestoreExecution<'_>, seams: &Seams<'_>) ->
             seams.probe_version,
             || settle_sidecars(bin_dir, stage.directory(), member),
         );
-        finished(report)?;
+        finished(report, replaced, warnings)?;
     }
     Ok(())
 }
 
-fn finished(report: SwapReport) -> io::Result<()> {
+/// The swap's failure as an error. Replacement accounting and warnings are not yet ported.
+fn finished(
+    report: SwapReport,
+    _replaced: &mut Vec<&'static str>,
+    _warnings: &mut Vec<String>,
+) -> io::Result<()> {
     match report.failure {
         Some(failure) => Err(io::Error::other(failure.to_string())),
         None => Ok(()),
