@@ -35,6 +35,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::hook_execution::{EXTERNAL, HUB, Hub, PROJECT, SESSION, uuid};
+use crate::hooks_policy::tool_classes::{PLAIN_TOOL, Registered, TERMINAL_TOOL};
 
 const NODE: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
 const DEFERRED: &str = "_help_deferred_activation";
@@ -67,6 +68,9 @@ struct Rules {
     response: HookResponse,
     staged: StagedEffects,
     seen: Mutex<Vec<Pass>>,
+    /// Per pass: whether its tool classes make the terminal tool, then the plain tool, an
+    /// operator tool.
+    operators: Mutex<Vec<(bool, bool)>>,
 }
 
 impl Rules {
@@ -79,11 +83,16 @@ impl Rules {
             response,
             staged,
             seen: Mutex::default(),
+            operators: Mutex::default(),
         })
     }
 
     fn seen(&self) -> Vec<Pass> {
         self.seen.lock().unwrap().clone()
+    }
+
+    fn operators(&self) -> Vec<(bool, bool)> {
+        self.operators.lock().unwrap().clone()
     }
 }
 
@@ -99,6 +108,10 @@ impl RuleDriver for Rules {
             project: input.project,
             origin: input.checkout_origin,
         });
+        self.operators.lock().unwrap().push((
+            input.tool_classes.is_operator_tool(Some(TERMINAL_TOOL)),
+            input.tool_classes.is_operator_tool(Some(PLAIN_TOOL)),
+        ));
         input.admission.release();
         Box::pin(async {
             Ok(DriverOutcome {
@@ -235,6 +248,8 @@ struct World {
     rules: Arc<Rules>,
     calls: Arc<Calls>,
     service: HubDeferredMaterialization,
+    /// The registrations the service classifies tools by, kept alive for its slot.
+    _registered: Registered,
 }
 
 /// A hub holding session `SESSION` on `machine`, its variables `variables`, and the service
@@ -255,11 +270,13 @@ fn world(
     )?;
     let calls = Arc::new(Calls::default());
     let steps = Arc::new(Steps(Arc::clone(&calls)));
+    let registered = Registered::new()?;
     let service = HubDeferredMaterialization {
         pool: Arc::clone(&hub.pool),
         status: Arc::new(|_| {}),
         hub_machine: uuid(HUB)?,
         rules: Arc::clone(&rules) as Arc<dyn RuleDriver>,
+        tools: registered.handle(),
         webhooks: Arc::new(Hooks {
             block,
             blocking_error: false,
@@ -276,6 +293,7 @@ fn world(
         rules,
         calls,
         service,
+        _registered: registered,
     })
 }
 
@@ -1158,5 +1176,26 @@ fn deferred_activation_carries_the_delivery_binding() -> Result<()> {
         .map(|pass| pass.binding)
         .collect();
     assert_eq!(seen, [Some(admitted), None]);
+    Ok(())
+}
+
+/// The startup pass classifies tools as the registrations declare them: the terminal-control
+/// tool is an operator tool and the plain tool is not.
+#[test]
+fn deferred_startup_reads_the_registered_tool_classes() -> Result<()> {
+    let world = world(
+        HUB,
+        json!({DEFERRED: true}),
+        Rules::answering(rule_context()),
+        None,
+    )?;
+    let mut work = event(HookEventType::BeforeTool, json!({"tool_name": "Read"}));
+    let activated = runtime()?.block_on(world.service.activate(&mut work, None, deadline()));
+    assert_eq!(activated, Ok(None));
+    assert_eq!(
+        world.rules.operators(),
+        [(true, false)],
+        "the startup pass reads the registered terminal class"
+    );
     Ok(())
 }

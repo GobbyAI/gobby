@@ -30,11 +30,11 @@ const ABORT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Python's `check-ref-format` timeout.
 const REF_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const CLONE_TIMEOUT: Duration = Duration::from_secs(120);
-fn failure(error: impl Into<String>) -> Value {
+pub(crate) fn failure(error: impl Into<String>) -> Value {
     json!({"success": false, "error": error.into()})
 }
 
-fn route_refusal(code: &str) -> Value {
+pub(crate) fn route_refusal(code: &str) -> Value {
     json!({"success": false, "error": code, "error_code": code, "stage": "none"})
 }
 
@@ -59,11 +59,11 @@ fn removal_in_progress(id: Uuid) -> Value {
 }
 
 /// The row a sync runs on, already proven to sit on this machine.
-struct Checkout {
-    id: Uuid,
-    path: String,
-    branch: Option<String>,
-    base: String,
+pub(crate) struct Checkout {
+    pub(crate) id: Uuid,
+    pub(crate) path: String,
+    pub(crate) branch: Option<String>,
+    pub(crate) base: String,
     deleting: bool,
 }
 
@@ -89,13 +89,13 @@ fn caller_owner(principal: &Principal, project: Uuid) -> Result<(Option<Uuid>, b
     }
 }
 
-fn local_machine(context: &FamilyContext) -> Option<Uuid> {
+pub(crate) fn local_machine(context: &FamilyContext) -> Option<Uuid> {
     read_machine_id_from_home(context.home())
         .ok()
         .and_then(|id| id.parse().ok())
 }
 
-fn storage(context: &FamilyContext) -> Result<Arc<Pool>, DomainError> {
+pub(crate) fn storage(context: &FamilyContext) -> Result<Arc<Pool>, DomainError> {
     context.serve_pool().ok_or_else(|| {
         DomainError::new(
             DomainErrorClass::Unavailable,
@@ -106,7 +106,7 @@ fn storage(context: &FamilyContext) -> Result<Arc<Pool>, DomainError> {
 
 /// The MCP ownership gate and reference lookup: the same order and refusals as the checkout
 /// attribution tools.
-async fn locate(
+pub(crate) async fn locate(
     pool: &Pool,
     kind: Kind,
     project: Uuid,
@@ -226,7 +226,7 @@ pub(crate) async fn mcp(
 }
 
 /// An optional string argument: absent or null takes the default.
-fn text_argument<'a>(
+pub(crate) fn text_argument<'a>(
     arguments: &'a Value,
     key: &str,
     default: Option<&'a str>,
@@ -495,7 +495,7 @@ async fn clone_unavailable(
     })
 }
 
-async fn run_blocking<T: Send + 'static>(
+pub(crate) async fn run_blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, DomainError> {
     tokio::task::spawn_blocking(work)
@@ -720,16 +720,20 @@ impl GitResult {
     }
 }
 
-fn git(path: &Path, args: &[&str], timeout: Duration) -> Result<GitOutput, GitChildError> {
+pub(crate) fn git(
+    path: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<GitOutput, GitChildError> {
     let args: Vec<OsString> = args.iter().map(OsString::from).collect();
     run_git(path, &args, None, timeout)
 }
 
-fn succeeded(output: &GitOutput) -> bool {
+pub(crate) fn succeeded(output: &GitOutput) -> bool {
     output.status == GitExit::Code(0)
 }
 
-fn text(bytes: &[u8]) -> String {
+pub(crate) fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 

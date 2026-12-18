@@ -1,5 +1,6 @@
 //! The native steps bound before admission at each lease's start.
 
+mod comms_retention;
 mod hook_retention;
 mod skills_retention;
 
@@ -506,6 +507,24 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         hook_retention::receipt_retention,
     )
     .cut(hook_retention::CUT, hook_retention::cut_active),
+    NativeEntry::existing(
+        comms_retention::GROUP,
+        comms_retention::MESSAGES,
+        Some(comms_retention::FAMILY),
+        true,
+        comms_retention::messages,
+    )
+    .cohort(comms_retention::COHORT)
+    .cut(comms_retention::CUT, comms_retention::cut_active),
+    NativeEntry::existing(
+        comms_retention::GROUP,
+        comms_retention::ATTACHMENT_FILES,
+        Some(comms_retention::FAMILY),
+        true,
+        comms_retention::attachment_files,
+    )
+    .cohort(comms_retention::COHORT)
+    .cut(comms_retention::CUT, comms_retention::cut_active),
 ];
 
 #[cfg(test)]
