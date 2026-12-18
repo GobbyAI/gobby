@@ -56,7 +56,7 @@ static BREAK_GLASS: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_
 /// that names its session presents that session's own token signed with it, as ghook presents
 /// the credential Python's `issue_session_api_token` minted: a session selector beside
 /// break-glass is refused 403 `session_requires_bound_credential`, in Python as here.
-static SIGNING_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
+pub(crate) static SIGNING_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
     let mut key = [0; 32];
     key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
@@ -88,10 +88,10 @@ fn corpus_rows(kind: &str) -> Value {
 }
 
 /// Resolves one synthetic key to one remote machine and counts every lookup.
-struct RemoteKey {
-    known_hash: String,
-    machine_id: String,
-    calls: AtomicUsize,
+pub(crate) struct RemoteKey {
+    pub(crate) known_hash: String,
+    pub(crate) machine_id: String,
+    pub(crate) calls: AtomicUsize,
 }
 
 impl KeyResolver for RemoteKey {
@@ -106,19 +106,19 @@ impl KeyResolver for RemoteKey {
     }
 }
 
-fn known_key() -> String {
+pub(crate) fn known_key() -> String {
     api_key_format::encode(&[7; 32])
 }
 
 /// What a test door's context carries beyond the defaults.
 #[derive(Default)]
-struct DoorParts {
-    serve_pool: Option<Arc<Pool>>,
-    extensions: ContextExtensions,
-    config: Option<ConfigEpoch>,
+pub(crate) struct DoorParts {
+    pub(crate) serve_pool: Option<Arc<Pool>>,
+    pub(crate) extensions: ContextExtensions,
+    pub(crate) config: Option<ConfigEpoch>,
 }
 
-fn context(home: &Path, parts: DoorParts) -> FamilyContext {
+pub(crate) fn context(home: &Path, parts: DoorParts) -> FamilyContext {
     let epoch = parts.config.unwrap_or_else(ConfigEpoch::unpublished);
     let (config_publisher, config) = config_channel(epoch);
     FamilyContext::new(ContextParts {
@@ -142,7 +142,7 @@ fn door(home: &Path, resolver: Arc<RemoteKey>) -> FrontDoor {
 }
 
 /// The hooks-Native door whose context carries `parts`.
-fn door_with(home: &Path, resolver: Arc<RemoteKey>, parts: DoorParts) -> FrontDoor {
+pub(crate) fn door_with(home: &Path, resolver: Arc<RemoteKey>, parts: DoorParts) -> FrontDoor {
     let auth = Arc::new(
         AuthState::new(
             "synthetic-secret".into(),
@@ -471,7 +471,7 @@ async fn hook_posts_pass_front_door_authentication() {
 // cloned hub database (`tests/contracts/test_hook_ingress_sequences.py`). The Droid, Grok, AGY
 // and Git parts of the five-CLI decisions wait for their adapters (docs/port/plan-drift.md).
 
-const PROJECT_ID: &str = "5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
+pub(crate) const PROJECT_ID: &str = "5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
 const PROJECT_NAME: &str = "synthetic-app";
 const USER_ID: &str = "8b1e2b3c-4d5e-4f60-8172-839405162738";
 const SESSION_ID: &str = "3f2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d";

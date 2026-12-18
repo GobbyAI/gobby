@@ -193,6 +193,9 @@ mod hooks_ingress;
 #[path = "hooks_node.rs"]
 mod hooks_node;
 
+#[path = "hooks_node_door.rs"]
+mod hooks_node_door;
+
 #[path = "hooks_policy.rs"]
 mod hooks_policy;
 
