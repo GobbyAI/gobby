@@ -17,6 +17,7 @@ use crate::durable_file::durable_replace;
 use crate::installed_set::promotion::generations::burn_version;
 use crate::installed_set::promotion::release::ReleaseIdentity;
 use crate::installed_set::promotion::release::native::probe_native_version;
+use crate::installed_set::promotion::signing::CodesignIdentity;
 use crate::installed_set::promotion::stage::{
     ComponentStageRequest, StageRequest, StagedCandidate, stage_candidate,
     stage_component_candidate,
@@ -41,6 +42,8 @@ pub struct RestoreExecution<'a> {
     pub source_commits: &'a BTreeMap<&'a str, &'a str>,
     pub hold_token: Option<&'a str>,
     pub now: SystemTime,
+    /// The signing identity resolved once before the stop; `None` signs ad hoc.
+    pub identity: Option<&'a CodesignIdentity>,
 }
 
 /// What a restore put in place, the outgoing versions it burned, and the files it set aside.
@@ -60,9 +63,10 @@ pub fn execute_restore(
     verify_restart_target: impl FnOnce(&Path) -> io::Result<()>,
     start_daemon: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<RestoreOutcome> {
+    // RED: #26814 signs with the identity each stager is handed.
     let seams = Seams {
-        stage_set: &|request| stage_candidate(request, |_| Ok(())),
-        stage_companion: &stage_component_candidate,
+        stage_set: &|request, _identity| stage_candidate(request, |_| Ok(())),
+        stage_companion: &|request, _identity| stage_component_candidate(request),
         probe_version: &probe_native_version,
     };
     execute_with(request, &seams, verify_restart_target, start_daemon)
@@ -70,9 +74,12 @@ pub fn execute_restore(
 
 /// The steps that sign or execute a binary, injected so tests run no real binary.
 pub(super) struct Seams<'s> {
-    pub(super) stage_set: &'s dyn Fn(StageRequest<'_>) -> Result<StagedCandidate, String>,
-    pub(super) stage_companion:
-        &'s dyn Fn(ComponentStageRequest<'_>) -> Result<StagedCandidate, String>,
+    pub(super) stage_set:
+        &'s dyn Fn(StageRequest<'_>, Option<&CodesignIdentity>) -> Result<StagedCandidate, String>,
+    pub(super) stage_companion: &'s dyn Fn(
+        ComponentStageRequest<'_>,
+        Option<&CodesignIdentity>,
+    ) -> Result<StagedCandidate, String>,
     pub(super) probe_version: &'s dyn Fn(&Path) -> Option<String>,
 }
 
@@ -261,13 +268,16 @@ fn promote(
     if !set.is_empty() {
         let mut staged = Vec::with_capacity(set.len());
         for member in &set {
-            let candidate = (seams.stage_set)(StageRequest {
-                member: member.name,
-                source: &source(member.name),
-                bin_dir,
-                version: &member.version,
-                allow_unstamped_ghook: true,
-            })
+            let candidate = (seams.stage_set)(
+                StageRequest {
+                    member: member.name,
+                    source: &source(member.name),
+                    bin_dir,
+                    version: &member.version,
+                    allow_unstamped_ghook: true,
+                },
+                None,
+            )
             .map_err(io::Error::other)?;
             staged.push(candidate);
         }
@@ -296,12 +306,15 @@ fn promote(
         if SET_MEMBERS.contains(&member.name) {
             continue;
         }
-        let staged = (seams.stage_companion)(ComponentStageRequest {
-            member: member.name,
-            source: &source(member.name),
-            bin_dir,
-            identity: release(member.name)?,
-        })
+        let staged = (seams.stage_companion)(
+            ComponentStageRequest {
+                member: member.name,
+                source: &source(member.name),
+                bin_dir,
+                identity: release(member.name)?,
+            },
+            None,
+        )
         .map_err(io::Error::other)?;
         let report = swap_component_settled(
             ComponentSwapRequest {

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from gobby.config.codesign import CodesignIdentity
 from gobby.install import bin_freshness_promotion
 from gobby.install.bin_freshness_locks import try_acquire_native_bin_lock
 from gobby.install.bin_freshness_models import managed_bin_specs
@@ -407,12 +408,19 @@ def _head_commit(workspace_root: Path | None) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def _codesign_workspace_binary(binary: Path) -> None:
+def _codesign_workspace_binary(
+    binary: Path,
+    identity: CodesignIdentity | None = None,
+    *,
+    run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> None:
     """Ad-hoc sign a staged workspace binary before inode promotion on macOS."""
+    # RED: #26814 signs with `identity` when one is given.
+    runner = spawn.run if run is None else run
     if sys.platform != "darwin" or shutil.which("codesign") is None:
         return
     try:
-        result = spawn.run(
+        result = runner(
             ["codesign", "-f", "-s", "-", str(binary)],
             check=False,
             capture_output=True,
