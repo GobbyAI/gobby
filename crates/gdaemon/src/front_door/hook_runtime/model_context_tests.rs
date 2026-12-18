@@ -204,6 +204,7 @@ fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
             platform_session_id: Some(session.to_string()),
             verified_agent: None,
             scope: EpochScope::Local,
+            hub: Some(hub),
             deadline: Instant::now() + Duration::from_secs(15),
             admission: Box::new(NoAdmission),
         }))

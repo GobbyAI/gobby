@@ -214,6 +214,7 @@ impl HookExecution {
             platform_session_id,
             verified_agent,
             scope,
+            hub: _,
             deadline,
             mut admission,
         } = delivery;
