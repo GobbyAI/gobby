@@ -1,12 +1,17 @@
 //! The launch environment of a stdio server on the machine that runs it (plan 1.2), ported from
 //! Python's stdio transport (`src/gobby/mcp_proxy/transports/stdio.py`):
 //!
-//! - the runtime hook runs first, on the literal args (`mcp_proxy/bundled.py`). The
-//!   `loopback_browser` hook is refused until the server definition declares its loopback config
-//!   as data, so no browser runs without that confinement;
+//! - a stored `runtime_launch` declaration is checked first, and a malformed one refuses the
+//!   launch without repeating it;
+//! - the runtime hook then runs on the literal args (`mcp_proxy/bundled.py`). The
+//!   `loopback_browser` hook is refused unless the server declares its config file, so no browser
+//!   runs without that confinement;
 //! - `${VAR}` and `${VAR:-default}` then expand in the args and the env values, as
 //!   `utils/env.py::expand_env_variables` does: one pass, an empty value counts as unset, and an
 //!   unset variable with no default stays literal. The command is never expanded;
+//! - after expansion, a declared config file is passed once, as `<argument>=<file>`: older copies
+//!   of the flag are dropped, and the file lives in the trusted root, owner-only. It never reaches
+//!   the environment;
 //! - a bare `npx` command prefers the local npm cache unless the spec's env says otherwise;
 //! - the child inherits only the MCP SDK's default variables, with the spec's env over them.
 
@@ -17,6 +22,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use gobby_templates::sync::mcp_templates::{
+    LaunchConfig, LaunchConfigSource, runtime_launch_config,
+};
 use regex::{Captures, Regex};
 
 use super::wire::ServerSpec;
@@ -117,6 +125,11 @@ pub fn expand(value: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
 /// Prepares `spec` for launch on `host`. It fails when the spec has no command or its hook is
 /// refused.
 pub fn prepare(spec: &ServerSpec, host: &Host) -> io::Result<Prepared> {
+    let config = match runtime_launch_config(spec.runtime_launch.as_ref()) {
+        Ok(config) => config,
+        // The accessor's message is fixed text: it never repeats the declaration.
+        Err(reason) => return Err(io::Error::new(io::ErrorKind::InvalidInput, reason)),
+    };
     let command = spec.command.clone().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -124,10 +137,15 @@ pub fn prepare(spec: &ServerSpec, host: &Host) -> io::Result<Prepared> {
         )
     })?;
     let lookup = |name: &str| host.var(name);
-    let args = runtime_args(spec.runtime_hook.as_deref(), &spec.args, host)?
-        .iter()
-        .map(|arg| expand(arg, lookup))
-        .collect();
+    let hooked = match (spec.runtime_hook.as_deref(), &config) {
+        // Python's loopback hook adds the Chrome path; the declared config confines the browser.
+        (Some(LOOPBACK_HOOK), Some(_)) => with_chrome(&spec.args, host),
+        (hook, _) => runtime_args(hook, &spec.args, host)?,
+    };
+    let mut args: Vec<String> = hooked.iter().map(|arg| expand(arg, lookup)).collect();
+    if let Some(config) = config {
+        args = with_config(&args, &config, host)?;
+    }
     let mut env: BTreeMap<String, String> = INHERITED
         .iter()
         .filter_map(|name| {
@@ -149,8 +167,8 @@ pub fn prepare(spec: &ServerSpec, host: &Host) -> io::Result<Prepared> {
 }
 
 /// The args after `hook`, as Python's `resolve_runtime_stdio_args` gives them. An unknown hook
-/// changes nothing. `loopback_browser` is refused with [`io::ErrorKind::Unsupported`] until its
-/// loopback config is declared data.
+/// changes nothing. `loopback_browser` is refused with [`io::ErrorKind::Unsupported`]: only
+/// [`prepare`] runs it, and only for a server that declares its config file.
 pub fn runtime_args(hook: Option<&str>, args: &[String], host: &Host) -> io::Result<Vec<String>> {
     match hook {
         Some(CHROME_HOOK) => Ok(with_chrome(args, host)),
@@ -168,6 +186,156 @@ fn with_chrome(args: &[String], host: &Host) -> Vec<String> {
         runtime.push(format!("--executable-path={chrome}"));
     }
     runtime
+}
+
+/// `args` with every copy of the config flag dropped from the option region and the declared
+/// file passed once, joined, at the end of that region: before the first `--`, which stays, so
+/// the flag is never positional. It runs after expansion, so an expanded argument cannot add a
+/// second copy.
+fn with_config(args: &[String], config: &LaunchConfig<'_>, host: &Host) -> io::Result<Vec<String>> {
+    let root = host.launch_root.as_deref().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "a declared launch config needs a trusted root",
+        )
+    })?;
+    let file = config_file(root, &config.source)?;
+    let file = file.to_str().ok_or_else(refused_config)?;
+    let boundary = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let (options, positional) = args.split_at(boundary);
+    let mut runtime = strip_flag(options, config.argument);
+    runtime.push(format!("{}={file}", config.argument));
+    runtime.extend_from_slice(positional);
+    Ok(runtime)
+}
+
+fn refused_config() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "the declared launch config is not a private file in the trusted root",
+    )
+}
+
+/// The declared config file in `root`, which is held private (0700, this user's, writable by no
+/// one else) for both sources. The held directory must be the one its canonical path names, and
+/// every ancestor of that path must belong to root or this user and be writable by no one else
+/// unless sticky, so no other user can replace any entry on the path the child opens. Both
+/// sources pass a path under that canonical root. Content goes to an owner-only file named by its
+/// hash, through a temporary file and a rename, so a running reader never sees a partial file. A
+/// path, relative to the root or absolute, must resolve to an owner-only regular file of this
+/// user directly in the root.
+#[cfg(unix)]
+fn config_file(root: &Path, source: &LaunchConfigSource<'_>) -> io::Result<PathBuf> {
+    use std::fs::{DirBuilder, File, Permissions};
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use gobby_core::held_directory;
+    use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
+    use sha2::{Digest as _, Sha256};
+
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+
+    match DirBuilder::new().mode(0o700).create(root) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    let directory = held_directory::open(root).map_err(|_| refused_config())?;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let user = unsafe { libc::geteuid() };
+    let held = directory.metadata()?;
+    if held.uid() != user || held.mode() & 0o022 != 0 {
+        return Err(refused_config());
+    }
+    if held.mode() & 0o077 != 0 {
+        directory.set_permissions(Permissions::from_mode(0o700))?;
+    }
+    let trusted = fs::canonicalize(root).map_err(|_| refused_config())?;
+    let ancestry_trusted = trusted.ancestors().skip(1).all(|ancestor| {
+        fs::symlink_metadata(ancestor).is_ok_and(|found| {
+            (found.uid() == 0 || found.uid() == user)
+                && (found.mode() & 0o022 == 0 || found.mode() & 0o1000 != 0)
+        })
+    });
+    if !ancestry_trusted {
+        return Err(refused_config());
+    }
+    // Only after the ancestry is trusted can the name no longer move: it must still name the
+    // held directory.
+    let named = fs::symlink_metadata(&trusted)?;
+    if named.dev() != held.dev() || named.ino() != held.ino() {
+        return Err(refused_config());
+    }
+    match source {
+        LaunchConfigSource::Content(content) => {
+            let bytes = serde_json::to_vec(content)?;
+            let name = format!("launch-{:x}.json", Sha256::digest(&bytes));
+            let temporary = format!(
+                ".{name}.{}.{}",
+                std::process::id(),
+                WRITES.fetch_add(1, Ordering::Relaxed)
+            );
+            let flags = OFlags::WRONLY
+                | OFlags::CREATE
+                | OFlags::EXCL
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC;
+            let mut file = File::from(openat(
+                &directory,
+                temporary.as_str(),
+                flags,
+                Mode::RUSR | Mode::WUSR,
+            )?);
+            let opened = file.metadata()?;
+            let written = if opened.is_file()
+                && opened.uid() == user
+                && opened.nlink() == 1
+                && opened.mode() & 0o077 == 0
+            {
+                file.write_all(&bytes)
+                    .and_then(|()| file.sync_all())
+                    .and_then(|()| {
+                        renameat(&directory, temporary.as_str(), &directory, name.as_str())
+                            .map_err(io::Error::from)
+                    })
+            } else {
+                Err(refused_config())
+            };
+            if written.is_err() {
+                // Best effort: the temporary name is private to this write.
+                let _ = unlinkat(&directory, temporary.as_str(), AtFlags::empty());
+            }
+            written?;
+            Ok(trusted.join(name))
+        }
+        LaunchConfigSource::Path(path) => {
+            let file = fs::canonicalize(trusted.join(path)).map_err(|_| refused_config())?;
+            let found = fs::metadata(&file)?;
+            // Directly in the root: no component sits between the checked root and the file.
+            if file.parent() != Some(trusted.as_path())
+                || !found.is_file()
+                || found.uid() != user
+                || found.mode() & 0o077 != 0
+            {
+                return Err(refused_config());
+            }
+            Ok(file)
+        }
+    }
+}
+
+/// This platform has no owner-only check for the config file yet, so a declaration is refused.
+#[cfg(not(unix))]
+fn config_file(_root: &Path, _source: &LaunchConfigSource<'_>) -> io::Result<PathBuf> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a declared launch config needs a Unix host",
+    ))
 }
 
 /// Drops `flag value` and `flag=value`.

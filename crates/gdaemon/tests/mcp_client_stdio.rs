@@ -1072,6 +1072,151 @@ fn the_loopback_hook_prepares_only_with_a_declared_config() {
     );
 }
 
+/// A trusted root that others can write, or that is a symlink, refuses both sources before any
+/// file is written or its mode changed. The stdio launch spawns only after `prepare` succeeds, so
+/// a refusal here starts no child.
+#[cfg(unix)]
+#[test]
+fn an_untrusted_config_root_is_refused() {
+    let tree = new_tree();
+    let parent = tree.launch_root.parent().expect("the Gobby home");
+    let group = parent.join("group");
+    let world = parent.join("world");
+    let private = parent.join("private");
+    for (directory, mode) in [(&group, 0o770), (&world, 0o707), (&private, 0o700)] {
+        fs::create_dir(directory).expect("a directory");
+        set_mode(directory, mode);
+        fs::write(directory.join("inside.json"), "{}").expect("a config file");
+        set_mode(&directory.join("inside.json"), 0o600);
+    }
+    let linked = parent.join("linked");
+    std::os::unix::fs::symlink(&private, &linked).expect("a symlink");
+
+    for (kind, root, mode) in [
+        ("group-writable", &group, 0o770),
+        ("world-writable", &world, 0o707),
+        ("symlinked", &linked, 0o700),
+    ] {
+        let env = Host {
+            launch_root: Some(root.clone()),
+            ..host(&tree, &[])
+        };
+        for declaration in [content_declaration(), path_declaration("inside.json")] {
+            assert!(
+                prepare(&declared(declaration, &[]), &env).is_err(),
+                "a {kind} root is refused"
+            );
+        }
+        let real = fs::canonicalize(root).expect("the root's directory");
+        let written: Vec<_> = fs::read_dir(&real)
+            .expect("the root's entries")
+            .map(|entry| entry.expect("an entry").file_name())
+            .filter(|name| name != "inside.json")
+            .collect();
+        assert!(written.is_empty(), "nothing is written in a {kind} root");
+        assert_eq!(mode_of(&real), mode, "a {kind} root keeps its mode");
+    }
+}
+
+/// A path declaration inside the trusted root is refused when its file grants any group or other
+/// access.
+#[cfg(unix)]
+#[test]
+fn an_in_root_path_others_can_access_is_refused() {
+    let tree = new_tree();
+    private_root(&tree);
+    let env = host(&tree, &[]);
+    for mode in [0o640, 0o604, 0o620, 0o602] {
+        let file = tree.launch_root.join(format!("open-{mode:o}.json"));
+        fs::write(&file, "{}").expect("a config file");
+        set_mode(&file, mode);
+        let path = file.display().to_string();
+        assert!(
+            prepare(&declared(path_declaration(&path), &[]), &env).is_err(),
+            "a {mode:o} config file is refused"
+        );
+    }
+}
+
+/// A path declaration in a folder below the trusted root is refused, even a private one, so no
+/// unchecked component sits between the root and the file.
+#[cfg(unix)]
+#[test]
+fn a_nested_path_declaration_is_refused() {
+    let tree = new_tree();
+    private_root(&tree);
+    let nested = tree.launch_root.join("nested");
+    fs::create_dir(&nested).expect("a nested folder");
+    set_mode(&nested, 0o700);
+    fs::write(nested.join("inside.json"), "{}").expect("a config file");
+    set_mode(&nested.join("inside.json"), 0o600);
+    let env = host(&tree, &[]);
+    assert!(
+        prepare(&declared(path_declaration("nested/inside.json"), &[]), &env).is_err(),
+        "a nested config file is refused"
+    );
+}
+
+/// The declared flag stays in the option region: it goes before the first `--`, which is kept
+/// and never taken as a flag's value, and copies after the boundary stay positional.
+#[cfg(unix)]
+#[test]
+fn the_config_flag_stays_before_an_end_of_options_boundary() {
+    let tree = new_tree();
+    let env = host(&tree, &[]);
+    let prepared = prepare(
+        &declared(
+            content_declaration(),
+            &["keep", CONFIG_FLAG, "--", "positional", CONFIG_FLAG],
+        ),
+        &env,
+    )
+    .expect("a declared launch");
+    let boundary = prepared
+        .args
+        .iter()
+        .position(|arg| arg == "--")
+        .expect("the boundary is kept");
+    let file = passed_file(&prepared.args[..boundary]);
+    assert_eq!(
+        prepared.args,
+        vec![
+            "keep".to_owned(),
+            format!("{CONFIG_FLAG}={}", file.display()),
+            "--".to_owned(),
+            "positional".to_owned(),
+            CONFIG_FLAG.to_owned(),
+        ],
+        "the flag ends the option region and the positional args are unchanged"
+    );
+}
+
+/// A trusted root below an ancestor that others can write is refused, unless that ancestor is
+/// sticky, as a shared temporary directory is.
+#[cfg(unix)]
+#[test]
+fn a_config_root_below_a_writable_ancestor_is_refused() {
+    let tree = new_tree();
+    let gobby_home = tree
+        .launch_root
+        .parent()
+        .expect("the Gobby home")
+        .to_owned();
+    let env = host(&tree, &[]);
+    for mode in [0o770, 0o707] {
+        set_mode(&gobby_home, mode);
+        assert!(
+            prepare(&declared(content_declaration(), &[]), &env).is_err(),
+            "a root below a {mode:o} ancestor is refused"
+        );
+    }
+    set_mode(&gobby_home, 0o1777);
+    let prepared =
+        prepare(&declared(content_declaration(), &[]), &env).expect("a sticky ancestor is trusted");
+    passed_file(&prepared.args);
+    set_mode(&gobby_home, 0o755);
+}
+
 /// A spec without a declaration keeps its wire form, so its pool fingerprint is unchanged, and a
 /// declared one round-trips.
 #[test]
