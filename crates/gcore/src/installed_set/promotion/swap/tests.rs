@@ -660,6 +660,87 @@ fn companion_settlement_failure_keeps_promoted_member_and_still_records() {
 }
 
 #[cfg(unix)]
+fn entries(directory: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_stage_refuses_missing_bin_dir_before_writing() {
+    let install = Install::new();
+    let bin_dir = install.root.path().join("absent");
+
+    let error = refused_stage(&install, &bin_dir);
+
+    assert!(error.contains("bin directory does not exist"), "{error}");
+    assert!(!bin_dir.exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_stage_refuses_untrusted_ancestor_before_writing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let install = Install::new();
+    fs::set_permissions(install.root.path(), fs::Permissions::from_mode(0o777)).unwrap();
+
+    let error = refused_stage(&install, &install.bin);
+
+    assert!(error.contains("writable only by its owner"), "{error}");
+    assert!(
+        entries(&install.bin).is_empty(),
+        "{:?}",
+        entries(&install.bin)
+    );
+}
+
+#[cfg(unix)]
+fn refused_stage(install: &Install, bin_dir: &Path) -> String {
+    use super::super::stage::{ComponentStageRequest, stage_component_with};
+
+    let source = install.root.path().join("gterm");
+    fs::write(&source, b"unsigned").unwrap();
+    let identity = ReleaseIdentity {
+        version: VERSION.into(),
+        source_identity: "fixture-source".into(),
+        artifact_sha256: super::super::release::file_digest(&source).unwrap(),
+    };
+    stage_component_with(
+        ComponentStageRequest {
+            member: "gterm",
+            source: &source,
+            bin_dir,
+            identity: &identity,
+        },
+        |path| fs::write(path, b"signed").map_err(|error| error.to_string()),
+        |_| Some(VERSION.into()),
+    )
+    .expect_err("an untrusted bin dir must refuse staging")
+}
+
+#[test]
+#[cfg(unix)]
+fn companion_swap_refuses_untrusted_ancestor_before_lock_or_generation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let install = Install::new();
+    let (staged, _) = stage_companion(&install, "gmcp");
+    let before = entries(&install.bin);
+    fs::set_permissions(install.root.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        Some("1.2.2".into())
+    });
+
+    assert_companion_refusal(&install, "gmcp", &report, "writable only by its owner");
+    assert_eq!(entries(&install.bin), before);
+}
+
+#[cfg(unix)]
 fn assert_companion_refusal(install: &Install, name: &str, report: &SwapReport, reason: &str) {
     assert!(report.promoted.is_empty(), "{report:?}");
     assert!(
