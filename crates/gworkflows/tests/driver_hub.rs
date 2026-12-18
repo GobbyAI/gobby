@@ -2,6 +2,8 @@
 mod base_merge_authority;
 #[path = "driver_hub/checkout_roots.rs"]
 mod checkout_roots;
+#[path = "driver_hub/claim_binding.rs"]
+mod claim_binding;
 #[path = "driver_hub/claim_merge_parity.rs"]
 mod claim_merge_parity;
 #[path = "driver_hub/dirty_facts.rs"]
@@ -49,7 +51,7 @@ use std::time::Duration;
 
 use driver_cases::{
     Admission, ClaimMerge, DriverLifecycle, LifecycleContext, ObserveNote, PassRunner, Probe,
-    event, input, note_row, subject_with_store,
+    event, input, note_row, step_binding, subject_with_store,
 };
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -57,7 +59,7 @@ use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys}
 use gobby_workflows::definitions::{RuleTriggerEvent, StoredRule};
 use gobby_workflows::engine::{
     CleanLedgerRelease,
-    driver::{DriverError, DriverOutcome, RuleDriver},
+    driver::{DriverError, DriverOutcome, RuleDriver, SessionBinding},
     eval_context::ProjectRecord,
     native_driver::{DriverStore, HubDriverStore, ReleaseError},
     observers::{HubObserverReads, ObserverRead, SessionRow},
@@ -1101,8 +1103,15 @@ fn claim_projection(cases: Vec<ClaimCase>) -> Vec<(&'static str, Value)> {
                     .expect("seed stored claim variables");
             }
             let changes = case.changes.as_object().expect("fixture changes").clone();
+            let claims = ClaimMerge {
+                binding: Some(SessionBinding {
+                    external_id: format!("claim-fixture-{}", case.session),
+                    ..step_binding(id)
+                }),
+                ..case.claims
+            };
             store
-                .merge(id, &changes, &case.claims)
+                .merge(id, &changes, &claims)
                 .await
                 .expect("fixture claim merge");
             let text: String = client
@@ -1343,6 +1352,7 @@ fn merge_across_a_gap(writes: &[(&str, Uuid)]) -> Option<ClaimGap> {
     let claims = ClaimMerge {
         reconcile: true,
         observed_claim_task_id: Some(observed.to_string()),
+        binding: Some(step_binding(session)),
         ..Default::default()
     };
     let gap = fixture_runtime().block_on(async {
@@ -1515,6 +1525,7 @@ fn isolated_malformed_observed_claim_fails_the_merge() {
     let claims = ClaimMerge {
         reconcile: false,
         observed_claim_task_id: Some("fixture-not-a-uuid".to_owned()),
+        binding: Some(step_binding(session)),
         ..Default::default()
     };
     let stored = json!({"fixture_claim_note": "original"});
@@ -1566,6 +1577,7 @@ fn isolated_canceled_merges_are_deadlines() {
     let reconcile = ClaimMerge {
         reconcile: true,
         observed_claim_task_id: None,
+        binding: Some(step_binding(session)),
         ..Default::default()
     };
     let owned = task(15).to_string();

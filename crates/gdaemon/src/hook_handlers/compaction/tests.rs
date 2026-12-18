@@ -29,6 +29,9 @@ fn bind(delivery: &mut HookEvent) -> BoundSession {
         Some(BindingRow {
             id: ROW.to_string(),
             machine_id: Some(MACHINE.to_string()),
+            project_id: PROJECT.to_string(),
+            source: "claude".into(),
+            external_id: "fixture".into(),
             session_type: "terminal".into(),
             terminal_context: Some(json!({"seat": "trusted"})),
         }),
