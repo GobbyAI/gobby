@@ -1,5 +1,6 @@
 //! The native steps bound before admission at each lease's start.
 
+mod hook_retention;
 mod skills_retention;
 
 use std::io;
@@ -453,6 +454,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cut(PIPELINES_CUT, pipelines_cut_active),
     expiry(sessions_jobs::stale_sessions, "expire-stale-sessions"),
+    NativeEntry::existing(
+        "session-expire",
+        hook_retention::RETIRE_HOOK_EFFECTS,
+        Some("hooks"),
+        true,
+        hook_retention::retire_effects,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
     expiry(sessions_jobs::empty_sessions, "expire-empty-sessions"),
     expiry(sessions_jobs::prune_empty, "prune-empty-sessions"),
     NativeEntry::existing(
@@ -489,6 +498,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cadence(chat_attachment_cadence)
     .cut(CHAT_ATTACHMENT_CUT, chat_attachment_cut_active),
+    NativeEntry::existing(
+        hook_retention::RECEIPT_RETENTION,
+        hook_retention::RECEIPT_RETENTION,
+        Some("hooks"),
+        true,
+        hook_retention::receipt_retention,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
 ];
 
 #[cfg(test)]
