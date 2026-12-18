@@ -2514,3 +2514,145 @@ async fn a_step_memory_write_outside_its_run_scope_writes_nothing() {
         "an unevaluated scope writes nothing; reply {reply}"
     );
 }
+
+/// The fixed refusal of a restricted create that asks for a global memory. It names no content.
+const RESTRICTED_GLOBAL: &str = "Memory write policy does not permit a global memory";
+
+impl StepRun {
+    /// A call entry whose step scope evaluates to Restrict.
+    async fn restricted_entry(&self) -> CallEntry {
+        self.entry(Arc::new(StepScopePolicy::new(
+            ToolScopeEvaluation::Decision(ToolScope::Restrict),
+        )))
+        .await
+    }
+
+    /// A live memory of `content` in `project`, global when `is_global`, tagged `seeded`.
+    async fn seed(&self, project: Uuid, is_global: bool, content: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        self.hub
+            .client
+            .execute(
+                "INSERT INTO memories (id, project_id, is_global, content, tags)
+                 VALUES ($1, $2, $3, $4, '[\"seeded\"]'::jsonb)",
+                &[&id, &project, &is_global, &content],
+            )
+            .await
+            .expect("seeded memory");
+        id
+    }
+
+    /// Every stored row whose content is `content`.
+    async fn rows(&self, content: &str) -> Vec<Value> {
+        self.hub
+            .client
+            .query(
+                "SELECT to_jsonb(memories) FROM memories WHERE content = $1",
+                &[&content],
+            )
+            .await
+            .expect("read isolated memory rows")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+}
+
+/// A restricted step's local create of content a live global row of `owner` holds leaves
+/// that row as it was and lands its own local row in the run project.
+async fn restricted_create_beside_a_global_duplicate(run: &StepRun, owner: Uuid) {
+    let entry = run.restricted_entry().await;
+    let (session, project) = (run.session.to_string(), run.project());
+    let content = "Content a global memory already holds.";
+    let global = run.seed(owner, true, content).await;
+    // A merge would add the step's tag to the global row.
+    let reply = run
+        .create(
+            &entry,
+            Some(&session),
+            &project,
+            content,
+            json!({"tags": ["step"]}),
+        )
+        .await;
+    let rows = run.rows(content).await;
+    let id = |row: &Value| row["id"].as_str().map(str::to_owned);
+    let held = rows
+        .iter()
+        .find(|row| id(row) == Some(global.to_string()))
+        .expect("the global row stays");
+    assert_eq!(
+        held["tags"],
+        json!(["seeded"]),
+        "its tags are unchanged; reply {reply}"
+    );
+    assert_eq!(held["project_id"], json!(owner.to_string()));
+    assert_ne!(
+        reply["memory"]["id"],
+        json!(global.to_string()),
+        "reply {reply}"
+    );
+    let created = rows
+        .iter()
+        .find(|row| row["id"] == reply["memory"]["id"])
+        .unwrap_or_else(|| panic!("the step's own row; reply {reply}"));
+    assert_eq!(created["project_id"], json!(project), "the run project");
+    assert_eq!(created["is_global"], json!(false), "a local row");
+}
+
+#[tokio::test]
+async fn a_restricted_step_create_leaves_a_foreign_global_duplicate_alone() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    restricted_create_beside_a_global_duplicate(&run, run.hub.other_project).await;
+}
+
+#[tokio::test]
+async fn a_restricted_step_create_leaves_its_projects_global_duplicate_alone() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    restricted_create_beside_a_global_duplicate(&run, run.hub.project).await;
+}
+
+#[tokio::test]
+async fn a_restricted_step_cannot_create_a_global_memory() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    let entry = run.restricted_entry().await;
+    let (session, project) = (run.session.to_string(), run.project());
+    let content = "A global memory a restricted step asked for.";
+    let reply = run
+        .create(
+            &entry,
+            Some(&session),
+            &project,
+            content,
+            json!({"is_global": true}),
+        )
+        .await;
+    assert_eq!(reply, json!({"success": false, "error": RESTRICTED_GLOBAL}));
+    assert_eq!(run.written(content).await, None, "nothing written");
+}
+
+#[tokio::test]
+async fn a_restricted_step_create_still_dedupes_its_projects_local_duplicate() {
+    let Some(run) = StepRun::open().await else {
+        return;
+    };
+    let entry = run.restricted_entry().await;
+    let (session, project) = (run.session.to_string(), run.project());
+    let content = "Content a local memory of the run project already holds.";
+    let local = run.seed(run.hub.project, false, content).await;
+    let reply = run
+        .create(&entry, Some(&session), &project, content, json!({}))
+        .await;
+    assert_eq!(
+        reply["memory"]["id"],
+        json!(local.to_string()),
+        "reply {reply}"
+    );
+    assert_eq!(run.rows(content).await.len(), 1, "no second row");
+}
