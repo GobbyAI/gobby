@@ -68,6 +68,7 @@ pub mod spawn_occupancy;
 pub mod spawn_prepare;
 pub mod spawn_provider;
 pub mod spawn_reasoning;
+pub mod spawn_resume;
 pub mod spawn_resume_admission;
 pub mod spawn_resume_context;
 pub mod spawn_resume_facts;

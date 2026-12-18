@@ -129,6 +129,25 @@ impl Fixture {
         verify_restart_target: impl FnOnce(&Path) -> io::Result<()>,
         start_daemon: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<RestoreOutcome> {
+        self.restore_hooked(
+            names,
+            hold_token,
+            &|_, _| (),
+            verify_restart_target,
+            start_daemon,
+        )
+    }
+
+    /// Restore like `restore_with`, calling `on_stage` with the restore stage directory and
+    /// each candidate as soon as it is staged, before any swap.
+    fn restore_hooked(
+        &self,
+        names: &[&str],
+        hold_token: Option<&str>,
+        on_stage: &dyn Fn(&Path, &StagedCandidate),
+        verify_restart_target: impl FnOnce(&Path) -> io::Result<()>,
+        start_daemon: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<RestoreOutcome> {
         let request = RestoreRequest {
             bin_dir: &self.bin,
             generation_id: GENERATION,
@@ -163,9 +182,16 @@ impl Fixture {
             .collect();
         let seams = Seams {
             stage_set: &|request| {
-                stage_with(request, |_| Ok(()), |_| Ok((2, Vec::new())), |_| Ok(()))
+                let candidate =
+                    stage_with(request, |_| Ok(()), |_| Ok((2, Vec::new())), |_| Ok(()))?;
+                on_stage(stage.directory(), &candidate);
+                Ok(candidate)
             },
-            stage_companion: &|request| stage_component_with(request, |_| Ok(()), version),
+            stage_companion: &|request| {
+                let candidate = stage_component_with(request, |_| Ok(()), version)?;
+                on_stage(stage.directory(), &candidate);
+                Ok(candidate)
+            },
             probe_version: &version,
         };
         execute_with(
@@ -205,6 +231,7 @@ fn outcome_names_the_generation_the_restored_version_and_the_burn() {
             restored: BTreeMap::from([("gdaemon", RESTORED.to_owned())]),
             burned: BTreeMap::from([("gdaemon", OUTGOING.to_owned())]),
             moved_aside: Vec::new(),
+            warnings: Vec::new(),
         }
     );
 }
@@ -434,4 +461,392 @@ fn restoring_gdaemon_leaves_gcode_and_ghook_untouched() {
             binary_bytes(name, OUTGOING).as_bytes()
         );
     }
+}
+
+// Failure accounting: `_replace_after_stop`'s except arm and `_burn_swapped_over`.
+
+/// The frame every failed restore's error carries, up to its cause.
+fn failure_frame(replaced: &str, not_replaced: &str) -> String {
+    format!(
+        "restore of generation {GENERATION} failed after the daemon was stopped; \
+         replaced: {replaced}; not replaced: {not_replaced}; cause: "
+    )
+}
+
+const STOPPED: &str = "the daemon is stopped and was not restarted";
+
+/// Remove the restore stage's copy of `file`, so settling it fails once the swap has run.
+fn drop_staged(stage_dir: &Path, file: &str) {
+    fs::remove_file(stage_dir.join(file)).unwrap();
+}
+
+/// Each burned member and its burned versions, from the generation store state.
+fn burned_versions(fixture: &Fixture) -> BTreeMap<String, Vec<String>> {
+    let state = fixture.state();
+    let Some(burned) = state.get("burned").and_then(Value::as_object) else {
+        return BTreeMap::new();
+    };
+    burned
+        .iter()
+        .map(|(name, versions)| {
+            let versions = versions.as_object().unwrap().keys().cloned().collect();
+            (name.clone(), versions)
+        })
+        .collect()
+}
+
+/// Restore the whole workspace set with `on_stage`, recording a start in `events`.
+fn set_failure(
+    fixture: &Fixture,
+    on_stage: &dyn Fn(&Path, &StagedCandidate),
+    events: &RefCell<Vec<&'static str>>,
+) -> String {
+    fixture
+        .restore_hooked(
+            &["gcode", "gdaemon", "ghook"],
+            None,
+            on_stage,
+            |_| Ok(()),
+            || {
+                events.borrow_mut().push("start daemon");
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string()
+}
+
+/// Delete ghook's staged executable once it is staged, so its swap alone fails.
+fn fail_ghook_swap(_: &Path, candidate: &StagedCandidate) {
+    if candidate.member == "ghook" {
+        fs::remove_file(candidate.path()).unwrap();
+    }
+}
+
+#[test]
+fn a_promotion_refused_after_the_stop_names_the_stopped_daemon_and_does_not_start() {
+    let fixture = Fixture::new(&["gmcp"]);
+    let events = RefCell::new(Vec::new());
+    // The restored version is burned after staging and before the swap admits it.
+    let message = fixture
+        .restore_hooked(
+            &["gmcp"],
+            None,
+            &|_, _| burn_version(&fixture.bin, "gmcp", RESTORED, None, moment()).unwrap(),
+            |_| Ok(()),
+            || {
+                events.borrow_mut().push("start daemon");
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.starts_with(&failure_frame("none", "gmcp")),
+        "{message}"
+    );
+    assert!(message.ends_with(STOPPED), "{message}");
+    assert!(events.borrow().is_empty());
+    assert_eq!(
+        fixture.installed(&native_bin_name("gmcp")),
+        binary_bytes("gmcp", OUTGOING).as_bytes()
+    );
+}
+
+#[test]
+fn a_set_sidecar_failure_after_every_swap_reports_and_burns_every_member() {
+    let fixture = Fixture::new(&["gcode", "gdaemon", "ghook"]);
+    let events = RefCell::new(Vec::new());
+    let message = set_failure(
+        &fixture,
+        &|stage_dir, candidate| {
+            if candidate.member == "ghook" {
+                drop_staged(stage_dir, ".gcode-version");
+            }
+        },
+        &events,
+    );
+    assert!(
+        message.starts_with(&failure_frame("gcode, gdaemon, ghook", "none")),
+        "{message}"
+    );
+    assert!(message.ends_with(STOPPED), "{message}");
+    assert!(events.borrow().is_empty());
+    let burned = burned_versions(&fixture);
+    for name in ["gcode", "gdaemon", "ghook"] {
+        assert_eq!(
+            fixture.installed(&native_bin_name(name)),
+            binary_bytes(name, RESTORED).as_bytes()
+        );
+        assert_eq!(burned[name], [OUTGOING]);
+    }
+}
+
+#[test]
+fn a_later_set_swap_failure_reports_and_burns_only_the_members_swapped_before_it() {
+    let fixture = Fixture::new(&["gcode", "gdaemon", "ghook"]);
+    let stamp = fixture.installed(IDENTITY_STAMP_NAME);
+    let events = RefCell::new(Vec::new());
+    let message = set_failure(&fixture, &fail_ghook_swap, &events);
+    assert!(
+        message.starts_with(&failure_frame("gcode, gdaemon", "ghook")),
+        "{message}"
+    );
+    assert!(message.contains("ghook swap failed"), "{message}");
+    assert!(message.ends_with(STOPPED), "{message}");
+    assert!(events.borrow().is_empty());
+    let burned = burned_versions(&fixture);
+    assert_eq!(
+        burned.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["gcode", "gdaemon"]
+    );
+    for name in ["gcode", "gdaemon"] {
+        assert_eq!(
+            fixture.installed(&native_bin_name(name)),
+            binary_bytes(name, RESTORED).as_bytes()
+        );
+        assert_eq!(burned[name], [OUTGOING]);
+        // The swapped members hold the restored bytes, so their sidecars describe them.
+        assert_eq!(fixture.installed(&format!(".{name}-version")), b"9.1.2\n");
+    }
+    assert_eq!(
+        fixture.installed(&native_bin_name("ghook")),
+        binary_bytes("ghook", OUTGOING).as_bytes()
+    );
+    // The identity stamp describes the whole set, so a part-way restore leaves it as it was.
+    assert_eq!(fixture.installed(IDENTITY_STAMP_NAME), stamp);
+}
+
+#[test]
+fn a_settle_failure_after_a_later_swap_failure_names_the_unsettled_member_and_both_causes() {
+    let fixture = Fixture::new(&["gcode", "gdaemon", "ghook"]);
+    let events = RefCell::new(Vec::new());
+    let message = set_failure(
+        &fixture,
+        &|stage_dir, candidate| {
+            if candidate.member == "ghook" {
+                drop_staged(stage_dir, ".gdaemon-version");
+            }
+            fail_ghook_swap(stage_dir, candidate);
+        },
+        &events,
+    );
+    assert!(
+        message.starts_with(&failure_frame("gcode, gdaemon", "ghook")),
+        "{message}"
+    );
+    assert!(
+        message.contains("stamps unsettled for gdaemon"),
+        "{message}"
+    );
+    assert!(message.contains("ghook swap failed"), "{message}");
+    assert!(message.ends_with(STOPPED), "{message}");
+    assert!(events.borrow().is_empty());
+}
+
+#[test]
+fn a_companion_settle_failure_names_the_member_as_replaced_and_burns_it() {
+    let fixture = Fixture::new(&["gmcp"]);
+    let events = RefCell::new(Vec::new());
+    let message = fixture
+        .restore_hooked(
+            &["gmcp"],
+            None,
+            &|stage_dir, _| drop_staged(stage_dir, ".gmcp-version"),
+            |_| Ok(()),
+            || {
+                events.borrow_mut().push("start daemon");
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.starts_with(&failure_frame("gmcp", "none")),
+        "{message}"
+    );
+    assert!(message.contains("stamps unsettled for gmcp"), "{message}");
+    assert!(message.ends_with(STOPPED), "{message}");
+    assert!(events.borrow().is_empty());
+    assert_eq!(burned_versions(&fixture)["gmcp"], [OUTGOING]);
+}
+
+#[test]
+fn a_failure_under_a_hold_never_shows_the_hold_token() {
+    let fixture = Fixture::new(&["gmcp"]);
+    let now = SystemTime::now();
+    let token = set_hold(
+        &fixture.bin,
+        "#1",
+        "session",
+        now + Duration::from_secs(3600),
+        now,
+    )
+    .unwrap();
+    let message = fixture
+        .restore_hooked(
+            &["gmcp"],
+            Some(&token),
+            &|stage_dir, _| drop_staged(stage_dir, ".gmcp-version"),
+            |_| Ok(()),
+            || Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.starts_with(&failure_frame("gmcp", "none")),
+        "{message}"
+    );
+    assert!(!message.contains(&token));
+}
+
+#[test]
+fn an_identity_stamp_settle_failure_reports_and_burns_every_member_swapped() {
+    let mut fixture = Fixture::new(&["gcode", "gdaemon", "ghook"]);
+    fixture.record("gdaemon", IDENTITY_STAMP_NAME, b"{}");
+    let events = RefCell::new(Vec::new());
+    let message = set_failure(
+        &fixture,
+        &|stage_dir, candidate| {
+            if candidate.member == "ghook" {
+                drop_staged(stage_dir, IDENTITY_STAMP_NAME);
+            }
+        },
+        &events,
+    );
+    assert!(
+        message.starts_with(&failure_frame("gcode, gdaemon, ghook", "none")),
+        "{message}"
+    );
+    assert!(
+        message.contains("stamps unsettled for gdaemon"),
+        "{message}"
+    );
+    assert!(message.ends_with(STOPPED), "{message}");
+    assert!(events.borrow().is_empty());
+    let burned = burned_versions(&fixture);
+    for name in ["gcode", "gdaemon", "ghook"] {
+        assert_eq!(burned[name], [OUTGOING]);
+    }
+}
+
+#[test]
+fn a_burn_that_cannot_be_written_after_a_failure_is_noted_before_the_stopped_daemon() {
+    let fixture = Fixture::new(&["gcode", "gdaemon", "ghook"]);
+    // gdaemon reports an empty version, which burn_version refuses.
+    fixture.install(&native_bin_name("gdaemon"), b"gdaemon ");
+    let events = RefCell::new(Vec::new());
+    let message = set_failure(&fixture, &fail_ghook_swap, &events);
+    assert!(
+        message.starts_with(&failure_frame("gcode, gdaemon", "ghook")),
+        "{message}"
+    );
+    assert!(
+        message.ends_with(&format!(
+            "; outgoing versions were not all burned: cannot burn 'gdaemon': the version is \
+             empty; {STOPPED}"
+        )),
+        "{message}"
+    );
+    assert!(events.borrow().is_empty());
+    assert_eq!(burned_versions(&fixture)["gcode"], [OUTGOING]);
+}
+
+#[test]
+fn failure_burns_run_in_replacement_order_and_stop_at_the_first_unwritable_burn() {
+    let fixture = Fixture::new(&["gcode", "gdaemon", "gclient"]);
+    // gdaemon reports an empty version, which burn_version refuses.
+    fixture.install(&native_bin_name("gdaemon"), b"gdaemon ");
+    let message = fixture
+        .restore_hooked(
+            &["gcode", "gdaemon", "gclient"],
+            None,
+            &|stage_dir, candidate| {
+                if candidate.member == "gclient" {
+                    drop_staged(stage_dir, ".gclient-version");
+                }
+            },
+            |_| Ok(()),
+            || Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.starts_with(&failure_frame("gcode, gdaemon, gclient", "none")),
+        "{message}"
+    );
+    assert!(
+        message.contains("outgoing versions were not all burned: cannot burn 'gdaemon'"),
+        "{message}"
+    );
+    // gcode was replaced before gdaemon and is burned; gclient after it and is not.
+    assert_eq!(
+        burned_versions(&fixture),
+        BTreeMap::from([("gcode".to_owned(), vec![OUTGOING.to_owned()])])
+    );
+}
+
+#[test]
+fn a_failed_restart_check_names_every_replaced_member_burns_them_and_does_not_start() {
+    let fixture = Fixture::new(&["gdaemon"]);
+    let events = RefCell::new(Vec::new());
+    let message = fixture
+        .restore_with(
+            &["gdaemon"],
+            None,
+            |_| Err(io::Error::other("synthetic restart check failure")),
+            || {
+                events.borrow_mut().push("start daemon");
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        message,
+        format!(
+            "{}synthetic restart check failure; {STOPPED}",
+            failure_frame("gdaemon", "none")
+        )
+    );
+    assert!(events.borrow().is_empty());
+    assert_eq!(burned_versions(&fixture)["gdaemon"], [OUTGOING]);
+}
+
+#[test]
+fn a_failed_start_is_reported_with_every_member_replaced() {
+    let fixture = Fixture::new(&["gmcp"]);
+    let message = fixture
+        .restore_with(
+            &["gmcp"],
+            None,
+            |_| Ok(()),
+            || Err(io::Error::other("synthetic start failure")),
+        )
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        message,
+        format!(
+            "{}synthetic start failure; {STOPPED}",
+            failure_frame("gmcp", "none")
+        )
+    );
+}
+
+#[test]
+fn a_finished_swap_marks_its_promoted_members_once_and_keeps_its_warnings() {
+    let mut replaced = vec!["gcode"];
+    let mut warnings = Vec::new();
+    let report = SwapReport {
+        promoted: vec!["gcode", "gdaemon"],
+        warnings: vec!["gdaemon: could not write new release receipt: synthetic".into()],
+        failure: None,
+    };
+    finished(report, &mut replaced, &mut warnings).unwrap();
+    assert_eq!(replaced, ["gcode", "gdaemon"]);
+    assert_eq!(
+        warnings,
+        ["gdaemon: could not write new release receipt: synthetic"]
+    );
 }

@@ -181,17 +181,18 @@ async fn restore_parse_errors_match_click() {
             &[SESSION, "a", "b"],
             usage_error("Got unexpected extra arguments (a b)"),
         ),
+        // Click reports a flag given a value with the error line alone, without usage.
         (
             &["--json=1", SESSION],
-            usage_error("Option '--json' does not take a value."),
+            "Error: Option '--json' does not take a value.\n".to_owned(),
         ),
         (
             &["--all=1"],
-            usage_error("Option '--all' does not take a value."),
+            "Error: Option '--all' does not take a value.\n".to_owned(),
         ),
         (
             &["--help=1"],
-            usage_error("Option '--help' does not take a value."),
+            "Error: Option '--help' does not take a value.\n".to_owned(),
         ),
     ] {
         let output = restore(args, &daemon).await;

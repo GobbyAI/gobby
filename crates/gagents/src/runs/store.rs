@@ -1,6 +1,6 @@
 //! Hub implementation of the agent-run read ports.
 
-use gobby_core::postgres_pool::Transaction;
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use tokio_postgres::{Row, types::FromSql};
 use uuid::Uuid;
@@ -9,6 +9,25 @@ use crate::run_reads::RunSummary;
 use crate::run_store::{RunCandidateRead, RunCandidates};
 
 use super::{AgentRunRow, RunReadError, RunRowRead, RunStatus, TerminalAction};
+
+/// Record `pid` and `terminal_id` on an unfinished run in the caller's transaction, as
+/// `update_runtime` does in `src/gobby/storage/agents/_runtime.py`. Returns `true` if the run
+/// row changed.
+pub async fn record_runtime_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+    pid: i32,
+    terminal_id: Uuid,
+) -> Result<bool, TransactionError> {
+    Ok(tx
+        .execute(
+            "UPDATE agent_runs SET pid = $2, terminal_id = $3, updated_at = now()
+             WHERE id = $1 AND status IN ('queued', 'pending', 'running')",
+            &[&run_id, &pid, &terminal_id],
+        )
+        .await?
+        == 1)
+}
 
 /// Reads run rows through the caller's transaction.
 pub struct HubRuns;
