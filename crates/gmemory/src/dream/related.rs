@@ -275,6 +275,32 @@ async fn keyword_with_fallback(
     }
 }
 
+/// The keyword query related evidence builds for one memory's content, and the ranked IDs it
+/// finds in a scope. A test fixture: it lets a recording prove its keyword hits against
+/// pg_search.
+#[doc(hidden)]
+pub async fn related_keyword_fixture(
+    store: &DreamStore,
+    content: &str,
+    scope: DreamScope,
+    limit: usize,
+) -> Result<(String, Vec<Uuid>), DreamStoreError> {
+    let query = distinctive_terms(content);
+    if query.is_empty() {
+        return Ok((query, Vec::new()));
+    }
+    let candidate = Uuid::nil();
+    let mut hits = keyword_with_fallback(
+        store,
+        &[(candidate, query.clone())],
+        scope,
+        limit,
+        Duration::from_secs(30),
+    )
+    .await?;
+    Ok((query, hits.remove(&candidate).unwrap_or_default()))
+}
+
 fn parse_error(error: &DreamStoreError) -> bool {
     matches!(error, DreamStoreError::Database(error)
         if error.as_db_error().is_some_and(|error| error.message().to_ascii_lowercase().contains("could not parse query string")))

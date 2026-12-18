@@ -27,6 +27,6 @@ pub use orchestrator::{
 pub use plan::{DreamAction, PlannedAction};
 pub use planner::{DreamPlanner, DreamPlannerRequest};
 pub use purge::DreamHiddenAction;
-pub use related::{DreamStoredVectors, DreamVectorHits, DreamVectors};
+pub use related::{DreamStoredVectors, DreamVectorHits, DreamVectors, related_keyword_fixture};
 pub use service::{DreamRunRequest, DreamServiceConfig, DreamServiceError, MemoryDreamService};
 pub use store::{ActiveRun, Admission, DreamRun, DreamStore, DreamStoreError, RunEnding};
