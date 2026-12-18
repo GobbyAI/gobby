@@ -374,7 +374,7 @@ impl Core {
     }
 
     /// One file; answers how many hooks it settled or refused for good. Any error retains
-    /// the file for the next pass.
+    /// the file for the next pass; a [`PassFault`] error also ends the current pass.
     async fn drain_file(
         &self,
         hub: &Hub,
