@@ -13,6 +13,7 @@ use super::{
     RestoreExecution, RestoreOutcome, RestoreReleaseRequest, RestoreRequest, RestoreSource,
     RestoreStage, execute_restore, preflight_restore_release, stage_admitted_restore,
 };
+use crate::installed_set::native_bin_name;
 use crate::installed_set::promotion::release::ReleaseIdentity;
 
 #[cfg(all(test, unix))]
@@ -86,16 +87,29 @@ fn run_with(
     stop_daemon: impl FnOnce() -> bool,
     execute: impl FnOnce(RestoreExecution<'_>) -> io::Result<RestoreOutcome>,
 ) -> io::Result<RestoreOutcome> {
-    let _ = (
-        plan.generation_id,
-        plan.hold_token,
-        plan.now,
-        plan.source_commits,
-        stage,
-        admit_releases,
-        start_refusal,
-        stop_daemon,
-        execute,
-    );
-    Err(io::Error::other("restore run is not implemented"))
+    let refused = |refusal: String| io::Error::other(format!("refusing to restore: {refusal}"));
+    // The stage removes its directory when dropped, on every path out of this function.
+    let stage = stage().map_err(refused)?;
+    let releases = admit_releases(&stage).map_err(refused)?;
+    let candidate = stage
+        .members()
+        .iter()
+        .any(|member| member.name == "gdaemon")
+        .then(|| stage.directory().join(native_bin_name("gdaemon")));
+    if let Some(refusal) = start_refusal(candidate.as_deref()) {
+        return Err(refused(refusal));
+    }
+    if !stop_daemon() {
+        return Err(io::Error::other(
+            "the daemon did not stop, so nothing was replaced",
+        ));
+    }
+    execute(RestoreExecution {
+        stage: &stage,
+        generation_id: plan.generation_id,
+        releases: &releases,
+        source_commits: plan.source_commits,
+        hold_token: plan.hold_token,
+        now: plan.now,
+    })
 }
