@@ -54,6 +54,30 @@ pub(crate) fn fstat(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
     Ok(unsafe { status.assume_init() })
 }
 
+/// Whether the open object carries an extended ACL, which can grant access its mode bits deny.
+#[cfg(target_os = "macos")]
+pub(crate) fn has_extended_acl(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    unsafe extern "C" {
+        fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+    }
+
+    // SAFETY: the borrowed descriptor stays open for the duration of the call.
+    let acl = unsafe { acl_get_fd(fd.as_raw_fd()) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        // Darwin reports ENOENT when the open object has no extended ACL.
+        return if error.raw_os_error() == Some(libc::ENOENT) {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    // SAFETY: acl_get_fd returned an owned ACL, which this call releases exactly once.
+    unsafe { acl_free(acl) };
+    Ok(true)
+}
+
 /// `fstatat(directory, name, AT_SYMLINK_NOFOLLOW)`: the entry itself, never a symlink's target.
 pub(crate) fn stat_at(directory: RawFd, name: &CStr) -> io::Result<libc::stat> {
     let mut status = std::mem::MaybeUninit::<libc::stat>::uninit();
