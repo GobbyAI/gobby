@@ -22,6 +22,7 @@ pub mod family_lifecycle;
 pub mod family_search;
 pub mod graph_views;
 pub mod job_prune;
+pub mod job_summaries;
 
 pub use crate::bm25_health::repair::{DEFAULT_LOCK_POLL, REPAIR_LOCK_NAME, RepairOptions, repair};
 
