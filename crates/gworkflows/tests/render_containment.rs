@@ -43,9 +43,12 @@ const JOINED_ITEM: usize = 100 * 1024;
 /// 6 MB), so the charge minijinja takes on the joined result already refuses them.
 const JOINED_ITEMS: usize = 80;
 
-/// Items of the summing witness: 50 items sum to about 5 MB, under the charge on the result,
-/// while the string additions copy about 130 MB along the way.
-const SUMMED_ITEMS: usize = 50;
+/// The summing witness: 100 items of 10 KiB sum to about 1 MB. minijinja charges that text
+/// twice, as the result of `sum` and as the string `length` receives (`vm/mod.rs:868-871`),
+/// about a third of the budget, while the string additions copy about 52 MB along the way
+/// (eight times the budget).
+const SUMMED_ITEMS: usize = 100;
+const SUMMED_ITEM: usize = 10 * 1024;
 
 fn block(reason: &str) -> Value {
     json!({"event": "before_tool", "effects": [{"type": "block", "reason": reason}]})
@@ -310,7 +313,7 @@ async fn large_requests_end_in_the_work_limit() {
     }
     // Summing strings copies the growing text at every step: the result fits the charge taken
     // after the call, but the work done along the way does not.
-    let items = vec![json!("a".repeat(JOINED_ITEM)); SUMMED_ITEMS];
+    let items = vec![json!("a".repeat(SUMMED_ITEM)); SUMMED_ITEMS];
     let summed = variables(&[("xs", Value::Array(items))]);
     let admitted = admitted_of(
         &["{{ xs | sum(start='') | length }}"],
