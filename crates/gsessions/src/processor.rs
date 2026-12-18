@@ -102,6 +102,11 @@ pub enum ProcessorEvent {
     },
     /// A `token_event` or `session_usage_updated` frame whose rows are committed.
     Usage(Value),
+    /// A committed write changed the session's reasoning effort or model.
+    SessionUpdated(Uuid),
+    /// A committed write changed the session's last assistant text or cleared its status
+    /// line.
+    ActivityLineChanged(Uuid),
     /// One rendered message for the attached session's speech feed, after its mirror.
     /// `complete` is false for the open group. A failed feed never stops the
     /// `SessionMessage` that follows it.
