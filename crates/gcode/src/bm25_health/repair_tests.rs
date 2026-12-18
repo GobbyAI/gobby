@@ -103,6 +103,18 @@ fn lock_timeout_text_formats_seconds_like_python() {
         lock_timeout_error(Duration::from_millis(1_500)),
         "timed out waiting for BM25 repair lock after 1.5s"
     );
+    assert_eq!(
+        lock_timeout_error(Duration::from_nanos(333_333_300)),
+        "timed out waiting for BM25 repair lock after 0.333333s"
+    );
+    assert_eq!(
+        lock_timeout_error(Duration::from_micros(10)),
+        "timed out waiting for BM25 repair lock after 1e-05s"
+    );
+    assert_eq!(
+        lock_timeout_error(Duration::from_secs(10_000_000_000_000_000)),
+        "timed out waiting for BM25 repair lock after 1e+16s"
+    );
 }
 
 #[test]

@@ -38,25 +38,47 @@ pub struct Bm25IndexCheck {
     pub details: Option<String>,
 }
 
+/// Verify every required BM25 index in the connection's current schema, without mutating
+/// it. A failure to read that schema yields the unavailable status.
 pub fn verify(conn: &mut Client) -> Bm25Health {
+    verify_checked(conn).unwrap_or_else(|error| unavailable(&postgres_errors::message(&error)))
+}
+
+/// [`verify`], returning the schema lookup's error (`verify_bm25_indexes`,
+/// src/gobby/code_index/bm25_health.py:49-51 and :240-245).
+pub(crate) fn verify_checked(conn: &mut Client) -> Result<Bm25Health, postgres::Error> {
+    let schema = conn
+        .query_one("SELECT current_schema()", &[])?
+        .get::<_, Option<String>>(0)
+        .filter(|schema| !schema.is_empty())
+        .unwrap_or_else(|| "public".to_string());
     let indexes = REQUIRED_INDEXES
         .into_iter()
-        .map(|name| verify_index(conn, name))
+        .map(|required| {
+            let index = required
+                .rsplit_once('.')
+                .map_or(required, |(_, index)| index);
+            verify_index(conn, &format!("{schema}.{index}"))
+        })
         .collect::<Vec<_>>();
-    Bm25Health {
+    Ok(Bm25Health {
         healthy: indexes.iter().all(|index| index.state == "healthy"),
         repair_command: REPAIR_COMMAND.to_string(),
         indexes,
-    }
+    })
 }
 
 /// The stable degraded payload when PostgreSQL cannot be inspected
 /// (`unavailable_bm25_status`, src/gobby/code_index/bm25_health.py:42-46).
-pub fn unavailable(_error: &str) -> Bm25Health {
+pub fn unavailable(error: &str) -> Bm25Health {
+    let indexes = REQUIRED_INDEXES
+        .into_iter()
+        .map(|name| index_health(name, "error", Some(error.to_string())))
+        .collect::<Vec<_>>();
     Bm25Health {
-        healthy: true,
+        healthy: false,
         repair_command: REPAIR_COMMAND.to_string(),
-        indexes: Vec::new(),
+        indexes,
     }
 }
 
@@ -79,7 +101,7 @@ impl Bm25Health {
     }
 }
 
-fn verify_index(conn: &mut Client, name: &'static str) -> Bm25IndexHealth {
+fn verify_index(conn: &mut Client, name: &str) -> Bm25IndexHealth {
     let exists = conn
         .query_one("SELECT to_regclass($1::TEXT)::TEXT", &[&name])
         .and_then(|row| row.try_get::<_, Option<String>>(0));
@@ -137,7 +159,7 @@ fn verify_index(conn: &mut Client, name: &'static str) -> Bm25IndexHealth {
     }
 }
 
-fn verification_error(name: &'static str, error: &postgres::Error) -> Bm25IndexHealth {
+fn verification_error(name: &str, error: &postgres::Error) -> Bm25IndexHealth {
     let state = if error
         .code()
         .is_some_and(|code| CORRUPTION_SQLSTATES.contains(&code.code()))
@@ -149,7 +171,7 @@ fn verification_error(name: &'static str, error: &postgres::Error) -> Bm25IndexH
     index_health(name, state, Some(postgres_errors::message(error)))
 }
 
-fn index_health(name: &'static str, state: &'static str, error: Option<String>) -> Bm25IndexHealth {
+fn index_health(name: &str, state: &'static str, error: Option<String>) -> Bm25IndexHealth {
     Bm25IndexHealth {
         name: name.to_string(),
         state: state.to_string(),
