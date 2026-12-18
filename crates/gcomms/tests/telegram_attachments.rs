@@ -19,6 +19,8 @@ use gobby_comms::model::ChannelConfig;
 use gobby_comms::telegram_adapter::{ChannelConfigWriter, TelegramAdapter};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 const TOKEN: &str = "123:fake-token";
@@ -812,4 +814,324 @@ async fn the_fake_reads_reqwest_multipart() {
             }},
         }])
     );
+}
+
+/// A directory this test created itself, removed with all it holds when the test ends,
+/// a failing one included.
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    /// Creates a fresh directory under a name no other run uses; fails if it exists.
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("gcomms-paced-{}", Uuid::new_v4()));
+        std::fs::create_dir(&path).expect("scratch directory");
+        Self { path }
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        // Only this directory, which `new` created exclusively.
+        drop(std::fs::remove_dir_all(&self.path));
+    }
+}
+
+/// How far [`ticking`] moves the paused clock at a time.
+const TICK: Duration = Duration::from_secs(1);
+
+/// The most ticks [`ticking`] gives a call before the test fails.
+const MAX_TICKS: u32 = 600;
+
+/// Runs `call` while the paused clock moves one [`TICK`] at a time, each tick only after the
+/// sockets have had real time to carry what was written, so no timer fires before bytes sent
+/// ahead of it arrive. Returns the call's result and the time it took on that clock.
+async fn ticking<T: Send + 'static>(
+    call: impl Future<Output = T> + Send + 'static,
+) -> (T, Duration) {
+    // An unfinished blocking task keeps the paused clock from jumping on its own.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let holder = tokio::task::spawn_blocking(move || held.recv().ok());
+    let begun = Instant::now();
+    let task = tokio::spawn(call);
+    let mut ticks = 0;
+    loop {
+        // Lets the runtime carry loopback bytes in real time while the clock stands still.
+        tokio::task::spawn_blocking(|| thread::sleep(Duration::from_millis(5)))
+            .await
+            .expect("settle");
+        if task.is_finished() {
+            break;
+        }
+        ticks += 1;
+        assert!(ticks <= MAX_TICKS, "the call never ended");
+        tokio::time::advance(TICK).await;
+    }
+    let took = begun.elapsed();
+    drop(release);
+    holder.await.expect("holder");
+    (task.await.expect("call"), took)
+}
+
+/// What the paced fake does with one connection.
+enum Paced {
+    /// Reads the request, then plays these steps until they end or the client hangs up.
+    Play(Vec<Step>),
+    /// Reads the request's body at most `per_tick` bytes a [`TICK`], waits `then` once all
+    /// of it is in, and sends `answer`.
+    SlowRead {
+        per_tick: usize,
+        then: Duration,
+        answer: Value,
+    },
+}
+
+enum Step {
+    Wait(Duration),
+    Write(Vec<u8>),
+}
+
+/// A JSON answer, played at once.
+fn json_now(answer: Value) -> Paced {
+    let body = answer.to_string();
+    Paced::Play(vec![Step::Write(json_answer(&body))])
+}
+
+fn json_answer(body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// What the paced fake saw, its times on the paused clock: each request's first line, the
+/// steps it finished, when (from the request's head) the last slow-read body was in whole,
+/// and how long the last answer took to send once its request was in.
+#[derive(Default)]
+struct Pacing {
+    paths: Vec<String>,
+    steps_done: usize,
+    body_in_after: Option<Duration>,
+    answering: Option<Duration>,
+}
+
+/// The receive buffer of the paced fake's sockets, so a client sending a large body is held
+/// back by it rather than by however far the kernel would grow the buffer.
+const PACED_RECEIVE_BUFFER: u32 = 1024 * 1024;
+
+/// Serves one connection per answer on a task of the test's own runtime, its waits on the
+/// paused clock that [`ticking`] moves.
+fn serve_paced(answers: Vec<Paced>) -> (String, Arc<Mutex<Pacing>>, tokio::task::JoinHandle<()>) {
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket
+        .set_recv_buffer_size(PACED_RECEIVE_BUFFER)
+        .expect("receive buffer");
+    socket
+        .bind("127.0.0.1:0".parse().expect("address"))
+        .expect("bind");
+    let root = format!("http://{}", socket.local_addr().expect("address"));
+    let listener = socket.listen(16).expect("listen");
+    let pacing = Arc::new(Mutex::new(Pacing::default()));
+    let seen = Arc::clone(&pacing);
+    let server = tokio::spawn(async move {
+        for answer in answers {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let head = read_head_async(&mut stream).await;
+            let begun = Instant::now();
+            let first_line = head.lines().next().unwrap_or_default().to_owned();
+            seen.lock().expect("pacing").paths.push(first_line);
+            let length: usize = head
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")?
+                        .parse()
+                        .ok()
+                })
+                .unwrap_or(0);
+            match answer {
+                Paced::Play(steps) => {
+                    read_body_async(&mut stream, length, usize::MAX).await;
+                    let received = Instant::now();
+                    for step in steps {
+                        match step {
+                            Step::Wait(gap) => tokio::time::sleep(gap).await,
+                            Step::Write(bytes) => {
+                                if stream.write_all(&bytes).await.is_err() {
+                                    break;
+                                }
+                                let mut seen = seen.lock().expect("pacing");
+                                seen.steps_done += 1;
+                                seen.answering = Some(received.elapsed());
+                            }
+                        }
+                    }
+                }
+                Paced::SlowRead {
+                    per_tick,
+                    then,
+                    answer,
+                } => {
+                    let mut body_read = 0;
+                    while body_read < length {
+                        tokio::time::sleep(TICK).await;
+                        body_read += read_body_async(
+                            &mut stream,
+                            per_tick.min(length - body_read),
+                            per_tick,
+                        )
+                        .await;
+                    }
+                    seen.lock().expect("pacing").body_in_after = Some(begun.elapsed());
+                    let received = Instant::now();
+                    tokio::time::sleep(then).await;
+                    if stream
+                        .write_all(&json_answer(&answer.to_string()))
+                        .await
+                        .is_ok()
+                    {
+                        seen.lock().expect("pacing").answering = Some(received.elapsed());
+                    }
+                }
+            }
+        }
+    });
+    (root, pacing, server)
+}
+
+/// A request's head, a byte at a time so none of the body is read with it.
+async fn read_head_async(stream: &mut tokio::net::TcpStream) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let byte = stream.read_u8().await.expect("request head");
+        head.push(byte);
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+/// Reads exactly `want` bytes in reads of at most `chunk`, and returns how many it read.
+async fn read_body_async(stream: &mut tokio::net::TcpStream, want: usize, chunk: usize) -> usize {
+    let mut part = vec![0; chunk.min(want).clamp(1, 1024 * 1024)];
+    let mut read = 0;
+    while read < want {
+        let size = part.len().min(want - read);
+        let got = stream.read(&mut part[..size]).await.expect("request body");
+        assert!(got > 0, "the request ended early");
+        read += got;
+    }
+    read
+}
+
+/// A connected adapter on the paced fake, which serves `rest` after the connect.
+async fn paced_adapter(
+    rest: Vec<Paced>,
+) -> (
+    Arc<TelegramAdapter>,
+    Arc<Mutex<Pacing>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let me = json!({"ok": true, "result": {"id": 99, "username": "gobbybot"}});
+    let done = json!({"ok": true, "result": true});
+    let mut answers = vec![json_now(me), json_now(done.clone()), json_now(done)];
+    answers.extend(rest);
+    let (root, pacing, server) = serve_paced(answers);
+    let adapter = Arc::new(TelegramAdapter::with_api_root(&root, Arc::new(Writer)));
+    let connecting = Arc::clone(&adapter);
+    let (connected, _) =
+        ticking(async move { connecting.connect(&channel(json!({})), &NoSecrets).await }).await;
+    connected.expect("connect");
+    (adapter, pacing, server)
+}
+
+/// Python's limits are per phase: each read of a download gets 30 s, and the download has no
+/// total limit. A file still arriving after 50 s, never silent for 30 s, is stored whole.
+#[tokio::test(start_paused = true)]
+async fn a_download_that_keeps_arriving_has_no_total_limit() {
+    let gap = Duration::from_secs(10);
+    let parts: [&[u8]; 5] = [b"JP", b"EG", b"-d", b"at", b"a!"];
+    let mut steps = vec![Step::Write(
+        b"HTTP/1.1 200 OK\r\ncontent-type: image/jpeg\r\ncontent-length: 10\r\nconnection: close\r\n\r\n"
+            .to_vec(),
+    )];
+    for part in parts {
+        steps.push(Step::Wait(gap));
+        steps.push(Step::Write(part.to_vec()));
+    }
+    let file_info =
+        json!({"ok": true, "result": {"file_id": "f1", "file_path": "photos/file_1.jpg"}});
+    let (adapter, pacing, server) =
+        paced_adapter(vec![json_now(file_info), Paced::Play(steps)]).await;
+    let dir = ScratchDir::new();
+    let into = dir.path.join("file");
+    let target = into.clone();
+    let (got, took) =
+        ticking(async move { adapter.fetch_attachment(&photo(), &target, 1024).await }).await;
+    let got = got.unwrap_or_else(|error| {
+        panic!(
+            "{error:?} after {took:?} with {} of 6 download writes made",
+            pacing.lock().expect("pacing").steps_done - 4
+        )
+    });
+    assert_eq!(got.size_bytes, 10);
+    assert_eq!(std::fs::read(&into).expect("stored"), b"JPEG-data!");
+    // Timed by the server, so a late accept, read or file store on real time cannot shift it.
+    assert_eq!(pacing.lock().expect("pacing").answering, Some(5 * gap));
+    assert!(took >= 5 * gap, "the download took only {took:?}");
+    let paths = pacing.lock().expect("pacing").paths.clone();
+    assert_eq!(
+        paths[4],
+        format!("GET /file/bot{TOKEN}/photos/file_1.jpg HTTP/1.1")
+    );
+    server.await.expect("server");
+}
+
+/// Python's limits are per phase: an upload has no total limit, and the answer gets 30 s
+/// once the file is sent. Telegram here takes the file in slowly, so sending it takes longer
+/// than 30 s, then answers 15 s after the last byte is in. The kernel's buffers can still be
+/// draining when the client's last write returns, so the answer comes well inside 30 s of it.
+#[tokio::test(start_paused = true)]
+async fn an_upload_that_keeps_going_has_no_total_limit() {
+    let per_tick = 1024 * 1024;
+    let then = Duration::from_secs(15);
+    let sent = json!({"ok": true, "result": {"message_id": 77}});
+    let (adapter, pacing, server) = paced_adapter(vec![Paced::SlowRead {
+        per_tick,
+        then,
+        answer: sent,
+    }])
+    .await;
+    let dir = ScratchDir::new();
+    let file = dir.path.join("pic.png");
+    // Far larger than the socket buffers on both ends, so the client waits to write it.
+    std::fs::write(&file, vec![7; 40 * per_tick]).expect("file");
+    let attachment = OutboundAttachment {
+        filename: "pic.png".to_owned(),
+        content_type: "image/png".to_owned(),
+    };
+    let message = outbound(&json!({"destination": "123"}));
+    let upload = file.clone();
+    let (got, took) = ticking(async move {
+        adapter
+            .send_attachment(&message, &attachment, &upload)
+            .await
+    })
+    .await;
+    let body_in_after = pacing.lock().expect("pacing").body_in_after;
+    let got = got.unwrap_or_else(|error| {
+        panic!("{error:?} after {took:?}; the body was in after {body_in_after:?}")
+    });
+    assert_eq!(got.as_deref(), Some("77"));
+    let body_in_after = body_in_after.expect("the whole body");
+    assert!(
+        body_in_after > Duration::from_secs(30),
+        "the upload took only {body_in_after:?}"
+    );
+    // Timed by the server, so a late accept or read on real time cannot shift it.
+    assert_eq!(pacing.lock().expect("pacing").answering, Some(then));
+    assert!(took >= body_in_after + then, "the call took only {took:?}");
+    let paths = pacing.lock().expect("pacing").paths.clone();
+    assert_eq!(paths[3], format!("POST /bot{TOKEN}/sendPhoto HTTP/1.1"));
+    server.await.expect("server");
 }

@@ -306,11 +306,7 @@ async fn download(
     }
     let mut temp = TempFile::create(into)?;
     let mut total: u64 = 0;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| http_error(error.into()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(http_error)? {
         total = total.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         if total > max_bytes {
             // Dropping the response hangs up on the rest of the file.
