@@ -7,8 +7,9 @@ use gobby_core::postgres_pool::Pool;
 use uuid::Uuid;
 
 use crate::{
-    completed_sections::{CompletedSectionsError, LandingRoots},
-    validation::{PlanStructure, PlanStructureError},
+    completed_sections::{CompletedSectionsError, LandingRoots, completed_plan_sections},
+    completion::SectionCompletion,
+    validation::{PlanStructure, PlanStructureError, validate_implementation_structure},
 };
 
 /// A structurally valid plan with its completed and executed sections resolved: the input to
@@ -33,12 +34,35 @@ pub enum PlanCompletionOutcome<'a> {
 /// coverage owners. The caller reads the plan bytes, so missing-file and read errors stay
 /// with the caller. With no `roots`, no landed commit is proven.
 pub async fn validate_plan_through_completion<'a>(
-    _pool: &Pool,
-    _project_id: Uuid,
-    _path: &'a Path,
-    _bytes: &'a [u8],
-    _plan_id_override: Option<&'a str>,
-    _roots: Option<LandingRoots<'_>>,
+    pool: &Pool,
+    project_id: Uuid,
+    path: &'a Path,
+    bytes: &'a [u8],
+    plan_id_override: Option<&'a str>,
+    roots: Option<LandingRoots<'_>>,
 ) -> PlanCompletionOutcome<'a> {
-    PlanCompletionOutcome::Structural(Vec::new())
+    let structure = match validate_implementation_structure(path, bytes, plan_id_override) {
+        Ok(structure) => structure,
+        Err(errors) => return PlanCompletionOutcome::Structural(errors),
+    };
+    match completed_plan_sections(
+        pool,
+        project_id,
+        structure.plan_id,
+        &structure.details,
+        roots,
+    )
+    .await
+    {
+        Ok(SectionCompletion {
+            completed,
+            executed,
+            ..
+        }) => PlanCompletionOutcome::Ready(ReadyForLint {
+            structure,
+            completed,
+            executed,
+        }),
+        Err(error) => PlanCompletionOutcome::ExemptionsUnavailable(error),
+    }
 }
