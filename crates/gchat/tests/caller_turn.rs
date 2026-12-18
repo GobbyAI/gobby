@@ -523,6 +523,69 @@ async fn dropping_a_superseded_caller_future_leaves_its_successor_running() {
 }
 
 #[tokio::test]
+async fn a_successor_right_after_a_drop_is_prepared_after_the_dropped_turn_ends() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = runtime(&host);
+    let caller = admitted();
+    tokio::select! {
+        _ = runtime.run_caller_turn(&caller, caller_turn("old", "block"), Arc::new(Output::default())) => {
+            panic!("blocked turn ended");
+        }
+        () = started(&host) => {}
+    }
+    finished_turn(&runtime, "new").await;
+    let events = host.events();
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert_eq!(
+        events[..2],
+        [Event::Prepared("old".into()), Event::Dropped("old".into())]
+    );
+    assert!(
+        matches!(
+            &events[2],
+            Event::Ended(ended, TurnEnd::Stop | TurnEnd::Superseded) if *ended == target(SHARED)
+        ),
+        "{events:?}"
+    );
+    assert_eq!(events[3], Event::Prepared("new".into()));
+}
+
+#[tokio::test]
+async fn an_implicit_web_stop_leaves_a_caller_turn_running() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = runtime(&host);
+    let (connection, _) = web_connection();
+    let caller = admitted();
+    let mut turn = Box::pin(runtime.run_caller_turn(
+        &caller,
+        caller_turn("old", "block"),
+        Arc::new(Output::default()),
+    ));
+    tokio::select! {
+        _ = &mut turn => panic!("blocked turn ended"),
+        () = started(&host) => {}
+    }
+    dispatch(&runtime, &connection, json!({"type":"stop_chat"})).await;
+    assert_eq!(host.events(), [Event::Prepared("old".into())]);
+    let (end, ()) = tokio::join!(
+        turn,
+        dispatch(
+            &runtime,
+            &connection,
+            json!({"type":"stop_chat", "conversation_id":SHARED}),
+        )
+    );
+    assert_eq!(end.expect("sink open"), CallerTurnEnd::Interrupted);
+    assert_eq!(
+        host.events(),
+        [
+            Event::Dropped("old".into()),
+            Event::Ended(target(SHARED), TurnEnd::Stop),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn caller_turns_make_no_speech_calls() {
     let host = Arc::new(FakeHost::default());
     let speech = Arc::new(SpeechLog::default());
@@ -618,9 +681,10 @@ async fn configure_sets_pending_context_and_resets_only_on_change() {
 async fn binding_prefers_the_live_session_then_the_request_then_the_configured_default() {
     let host = Arc::new(FakeHost::default());
     let runtime = runtime(&host);
+    let caller = admitted();
     let binding =
         |provider: Option<&str>, model: Option<&str>, configured: Option<(&str, Option<&str>)>| {
-            runtime.resolve_caller_binding(SHARED, provider, model, configured)
+            runtime.resolve_caller_binding(&caller, SHARED, provider, model, configured)
         };
     assert_eq!(binding(None, None, None), ("claude".into(), None));
     assert_eq!(
@@ -648,6 +712,17 @@ async fn binding_prefers_the_live_session_then_the_request_then_the_configured_d
         binding(None, None, Some(("grok", Some("g1")))),
         ("claude".into(), None)
     );
+    assert_eq!(
+        runtime.resolve_caller_binding(
+            &confined("other-project", None),
+            SHARED,
+            Some("codex"),
+            Some("m1"),
+            Some(("claude", Some("c1"))),
+        ),
+        ("codex".into(), Some("m1".into())),
+        "a foreign caller never reads the live binding"
+    );
     let host = Arc::new(FakeHost {
         live_model: Some("live-model".into()),
         ..FakeHost::default()
@@ -655,7 +730,13 @@ async fn binding_prefers_the_live_session_then_the_request_then_the_configured_d
     let runtime = self::runtime(&host);
     finished_turn(&runtime, "first").await;
     assert_eq!(
-        runtime.resolve_caller_binding(SHARED, Some("codex"), None, Some(("claude", Some("c1")))),
+        runtime.resolve_caller_binding(
+            &admitted(),
+            SHARED,
+            Some("codex"),
+            None,
+            Some(("claude", Some("c1")))
+        ),
         ("claude".into(), Some("live-model".into()))
     );
 }
