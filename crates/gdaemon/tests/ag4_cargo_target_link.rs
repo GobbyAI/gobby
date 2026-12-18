@@ -200,6 +200,26 @@ fn a_gobby_link_under_an_older_build_root_is_repointed() -> Result<()> {
     Ok(())
 }
 
+/// Named difference (6), coordinator 2970fa5f: relative link text resolves
+/// against the checkout, where Python resolves it against its own cwd.
+#[test]
+fn a_relative_gobby_link_is_resolved_against_the_checkout() -> Result<()> {
+    let layout = Layout::cargo()?;
+    let older = layout.root.join("old-root/work-folder");
+    fs::create_dir_all(&older)?;
+    fs::write(
+        older.join(".gobby-checkout"),
+        layout.checkout.display().to_string(),
+    )?;
+    symlink("../old-root/work-folder", layout.target())?;
+    let desired = layout.desired(PROJECT);
+
+    assert!(layout.link());
+    assert_eq!(fs::read_link(layout.target())?, desired);
+    assert_eq!(owner(&desired)?, layout.checkout.display().to_string());
+    Ok(())
+}
+
 #[test]
 fn a_foreign_link_is_left_alone() -> Result<()> {
     let layout = Layout::cargo()?;
@@ -278,6 +298,58 @@ fn a_linked_commondir_gets_no_exclude_line() -> Result<()> {
     Ok(())
 }
 
+/// A linked worktree whose `commondir` holds `text`; it returns the main and private
+/// repository folders.
+fn worktree_with_commondir(layout: &Layout, text: &[u8]) -> Result<(PathBuf, PathBuf)> {
+    fs::write(layout.checkout.join("Cargo.toml"), "[workspace]\n")?;
+    let main = layout.root.join("main");
+    let private = main.join(".git/worktrees/work");
+    fs::create_dir_all(&private)?;
+    fs::write(private.join("commondir"), text)?;
+    fs::write(
+        layout.checkout.join(".git"),
+        "gitdir: ../main/.git/worktrees/work\n",
+    )?;
+    Ok((main, private))
+}
+
+#[test]
+fn a_commondir_that_is_not_utf8_gets_no_exclude_line() -> Result<()> {
+    let layout = Layout::bare()?;
+    let (main, private) = worktree_with_commondir(&layout, b"\xff\xfe\n")?;
+
+    assert!(layout.link());
+    assert!(exclude_lines(&main.join(".git")).is_empty());
+    assert!(exclude_lines(&private).is_empty());
+    Ok(())
+}
+
+/// Named difference: Python reads a commondir of any size.
+#[test]
+fn a_commondir_over_one_mebibyte_gets_no_exclude_line() -> Result<()> {
+    let layout = Layout::bare()?;
+    let mut text = b"../..".to_vec();
+    text.resize(1024 * 1024 + 1, b'\n');
+    let (main, private) = worktree_with_commondir(&layout, &text)?;
+
+    assert!(layout.link());
+    assert!(exclude_lines(&main.join(".git")).is_empty());
+    assert!(exclude_lines(&private).is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_exclude_file_that_is_not_utf8_is_left_alone() -> Result<()> {
+    let layout = Layout::cargo()?;
+    fs::create_dir(layout.checkout.join(".git/info"))?;
+    let exclude = layout.checkout.join(".git/info/exclude");
+    fs::write(&exclude, b"\xff\xfe\n")?;
+
+    assert!(layout.link());
+    assert_eq!(fs::read(&exclude)?, b"\xff\xfe\n");
+    Ok(())
+}
+
 #[test]
 fn a_git_pointer_that_is_not_utf8_gets_no_exclude_line() -> Result<()> {
     let layout = Layout::bare()?;
@@ -326,6 +398,21 @@ fn an_exclude_file_over_one_mebibyte_is_left_alone() -> Result<()> {
 
     assert!(layout.link());
     assert_eq!(fs::read(&exclude)?, oversized);
+    Ok(())
+}
+
+#[test]
+fn an_exclude_file_of_exactly_one_mebibyte_is_appended() -> Result<()> {
+    let layout = Layout::cargo()?;
+    fs::create_dir(layout.checkout.join(".git/info"))?;
+    let exclude = layout.checkout.join(".git/info/exclude");
+    let mut bounded = vec![b'#'; 1024 * 1024 - 1];
+    bounded.push(b'\n');
+    fs::write(&exclude, &bounded)?;
+
+    assert!(layout.link());
+    bounded.extend_from_slice(b"/target\n");
+    assert_eq!(fs::read(&exclude)?, bounded);
     Ok(())
 }
 
