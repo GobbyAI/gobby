@@ -32,10 +32,13 @@ use crate::mcp::in_process::{
 };
 use crate::mcp::intercept::{self, Interception};
 use crate::mcp::registry_hook::{NativeToolsSlot, fill_native_tools};
+use crate::mcp::resolve::{AliasTable, PROXY_NAMESPACE};
 use crate::mcp::runtime::{self, NativeRuntime};
 use crate::mcp::session::OwnerKey;
 
 const CARRIER: &str = "fixture-carrier";
+/// A synthetic alias of [`CARRIER`] in the fixture's alias table.
+const CARRIER_ALIAS: &str = "fixture-carrier-alias";
 const MCP_SESSION: &str = "fixture-mcp-session";
 const DISPATCH_PROJECT: &str = "5e000000-0000-4000-8000-0000000000c1";
 
@@ -480,7 +483,9 @@ impl Gateway {
             ));
         }
         let registry = ToolRegistry::new(families).expect("the fixture registry");
-        let table = BackendTable::new(entries, Some(policy)).expect("the carrier table");
+        let table = BackendTable::new(entries, Some(policy))
+            .expect("the carrier table")
+            .with_aliases(AliasTable::new([(CARRIER_ALIAS.into(), CARRIER.into())]));
         let tools = NativeTools::new(
             registry,
             table,
@@ -1823,5 +1828,46 @@ async fn an_ended_invocation_refuses_new_calls_while_an_earlier_one_is_in_flight
         gateway.probe.nested(),
         [Err(InProcessDispatchError::Unauthorized)],
         "the parked handler's own nested call after the end is refused"
+    );
+}
+
+/// A nested in-process call naming an alias of a Native tool's server, or the proxy
+/// namespace, is dispatched natively under the server Python resolves, as Python's
+/// in-process `call_tool` aliases and then resolves the namespace to the tool's owner.
+#[tokio::test]
+async fn a_nested_call_naming_an_alias_or_the_namespace_dispatches_the_resolved_tool() {
+    let gateway = Gateway::new().await;
+    let mut answering = tokio::spawn(Gateway::call(
+        Arc::clone(&gateway.runtime),
+        wait_tool(),
+        json!({"timeout": 900}),
+    ));
+    handler_started(&gateway.probe, &mut answering).await;
+    let carrier = gateway.probe.carrier(0);
+    let mut observed = Vec::new();
+    for server in [CARRIER_ALIAS, PROXY_NAMESPACE] {
+        let answer = gateway
+            .probe
+            .slot
+            .call(server, "echo", Map::new(), &carrier)
+            .await;
+        observed.push((server, answer));
+    }
+    gateway.probe.release.notify_one();
+    answering.await.expect("the call answers");
+    assert_eq!(
+        (observed, gateway.probe.handled()),
+        (
+            vec![
+                (CARRIER_ALIAS, Ok(json!({"echo": true}))),
+                (PROXY_NAMESPACE, Ok(json!({"echo": true}))),
+            ],
+            vec![
+                handled("wait"),
+                handled("echo"),
+                handled("echo"),
+                handled("echo")
+            ],
+        )
     );
 }

@@ -53,8 +53,8 @@ use serde_json::{Value, json};
 
 use crate::common::rest_fixture::{
     AGENT_MACHINE, BREAK_GLASS, CONFIG_WRITE, Ctx, DISPATCH_PROJECT, Ep, Fixture, Handed, Hub,
-    LARGE, MIB, NATIVE, NATIVE_BRIEF, OTHER_PROJECT, RELAY, REMOTE, TICKET, allow, door_over,
-    ticketed,
+    LARGE, MIB, NATIVE, NATIVE_ALIAS, NATIVE_BRIEF, OTHER_PROJECT, RELAY, REMOTE, TICKET, allow,
+    door_over, ticketed,
 };
 pub(crate) use crate::common::rest_fixture::{
     AGENT_SESSION, EveryAgentLive, SIGNING_KEY, agent_bearer, credential_home,
@@ -2765,6 +2765,44 @@ fn a_rest_native_handler_gets_a_live_receipt_that_ends_with_its_answer() {
         assert_eq!(
             fixture.log.nested(),
             vec![Ok(json!({"echo": {"a": "nested"}})); 2]
+        );
+    });
+}
+
+/// The per-tool route resolves an alias of a Native tool's server as Python's per-tool
+/// route does: a call naming the alias is served exactly as the same call naming its
+/// target, natively, with the before phase asked about the target, the name Python's
+/// proxy pass sees. An agent bearer's call runs the policy phases.
+#[test]
+fn a_per_tool_call_naming_an_alias_is_served_as_a_call_naming_its_target() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let mut observed = Vec::new();
+        for server in [NATIVE, NATIVE_ALIAS] {
+            let (events, ops) = (fixture.log.events().len(), fixture.log.ops().len());
+            fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+            let mut decided = allow(NATIVE, "native_tool", json!({"a": 1}), json!({}));
+            decided["effective_session_id"] = json!(AGENT_SESSION);
+            fixture.decide(decided);
+            let reply = fixture
+                .send(&Req::per_tool(server, "native_tool", json!({"a": 1})).agent())
+                .await;
+            let asked: Vec<Value> = fixture.log.ops()[ops..]
+                .iter()
+                .filter(|op| op["phase"] == "before")
+                .map(|op| op["server_name"].clone())
+                .collect();
+            observed.push((reply, fixture.log.events()[events..].to_vec(), asked));
+        }
+        let canonical = observed[0].clone();
+        assert_eq!(
+            (&canonical.0, &canonical.2, &observed[1]),
+            (
+                &ok(json!({"success": true, "result": {"echo": {"a": 1}}})),
+                &vec![json!(NATIVE)],
+                &canonical,
+            )
         );
     });
 }

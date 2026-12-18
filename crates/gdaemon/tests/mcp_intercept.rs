@@ -50,6 +50,7 @@ use gobby_daemon::mcp::dispatch::{
     CallContext, CanonicalCall, PolicyError, PolicyOutcome, PostDispatch, PreDispatch,
 };
 use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
+use gobby_daemon::mcp::resolve::{AliasTable, PROXY_NAMESPACE};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::session::{
@@ -85,6 +86,8 @@ const BREAK_GLASS: &str = "fixture-break-glass-credential";
 
 /// The synthetic server every fixture tool is registered on.
 const SERVER: &str = "fixture-gw";
+/// A synthetic alias of [`SERVER`] in the fixture's alias table.
+const SERVER_ALIAS: &str = "fixture-gw-alias";
 const SESSIONS_SERVER: &str = "gobby-sessions";
 const STATUS_LINE_TOOL: &str = "set_status_line";
 const SESSION_TOOLS: &[&str] = &[
@@ -710,7 +713,8 @@ impl Gateway {
             )
             .collect();
         let table = BackendTable::new(entries, Some(Arc::clone(&policy) as Arc<dyn PreDispatch>))
-            .expect("Native entries with a bound policy build");
+            .expect("Native entries with a bound policy build")
+            .with_aliases(AliasTable::new([(SERVER_ALIAS.into(), SERVER.into())]));
         let tools = NativeTools::new(registry, table, Arc::new(FixtureSessions))
             .with_post_dispatch(Arc::new(FixtureHook {
                 seen: Arc::clone(&hooked),
@@ -3029,4 +3033,40 @@ async fn an_mcp_call_has_no_cancel_namespace() {
             Some(Err(Refused::Cancelled)),
         )
     );
+}
+
+/// A `call_tool` naming an alias of a Native tool's server, or the proxy namespace, is
+/// served natively under the server Python resolves: the alias is replaced by its target,
+/// the namespace by the server that owns the tool, and the policy pass sees the resolved
+/// name, as Python's proxy pass does. The tool is dispatched once and nothing is relayed.
+#[tokio::test]
+async fn an_aliased_or_namespaced_call_is_served_natively_under_the_resolved_server() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let given = json!({"a": 1});
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, server) in (2..).zip([SERVER_ALIAS, PROXY_NAMESPACE]) {
+        let probe = Probe::post(&call_tool(
+            id,
+            json!({"server_name": server, "tool_name": "native_echo", "arguments": given, "session_id": CALLER_REF}),
+        ));
+        let (body, passes, calls, relayed, _) = serve(&gateway, &door, &probe).await;
+        observed.push((server, body, passes, calls, relayed));
+        wanted.push((
+            server,
+            native(id, ECHO_TEXT, false),
+            vec![(
+                caller(),
+                CanonicalCall {
+                    server: SERVER.into(),
+                    tool: "native_echo".into(),
+                    arguments: object(given.clone()),
+                },
+            )],
+            vec![dispatched("native_echo", given.clone())],
+            0,
+        ));
+    }
+    assert_eq!(observed, wanted);
 }

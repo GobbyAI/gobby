@@ -39,6 +39,7 @@ use gobby_daemon::mcp::dispatch::{
 };
 use gobby_daemon::mcp::intercept::NativeTools;
 use gobby_daemon::mcp::leases::{HubLeases, LeaseError, LeaseStore, Leases};
+use gobby_daemon::mcp::resolve::{AliasTable, PROXY_NAMESPACE};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::session::{EffectBarrier, OwnerKey, SessionTable};
@@ -70,6 +71,8 @@ const RELAYED: &str = "fixture-relayed";
 const UNKNOWN: &str = "fixture-unknown";
 /// A synthetic server whose one tool takes a typed input with required properties.
 const TYPED: &str = "fixture-typed";
+/// A synthetic alias of [`NATIVE`] in the fixture's alias table.
+const NATIVE_ALIAS: &str = "fixture-native-alias";
 
 // The fixture's tools.
 
@@ -405,7 +408,8 @@ impl LeaseStore for RecordingStore {
 /// How Python answers the gateway's fetch of its list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Listing {
-    /// Python lists [`native_list`] for [`NATIVE`] and [`python_list`] for any other server.
+    /// Python lists [`native_list`] for [`NATIVE`] and its alias, and [`python_list`] for
+    /// any other server.
     Listed,
     /// Python does not know the server.
     NotFound,
@@ -487,7 +491,10 @@ impl InternalCall for FakePython {
                 .unwrap_or_default()
                 .to_owned();
             Ok(match listing {
-                Listing::Listed if server == NATIVE => python_answer(&id, &native_list()),
+                // Python aliases the caller's name before it lists.
+                Listing::Listed if server == NATIVE || server == NATIVE_ALIAS => {
+                    python_answer(&id, &native_list())
+                }
                 Listing::Listed => python_answer(&id, &python_list()),
                 Listing::NotFound => python_answer(
                     &id,
@@ -656,7 +663,8 @@ impl Discovery {
             passes: Arc::clone(&passes),
         });
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
-            .expect("Native entries with a bound policy build");
+            .expect("Native entries with a bound policy build")
+            .with_aliases(AliasTable::new([(NATIVE_ALIAS.into(), NATIVE.into())]));
         let leases = Arc::new(Leases::new(store));
         let hooked: Shared<usize> = Arc::default();
         let tools = NativeTools::new(registry(&dispatched), table, sessions)
@@ -2344,4 +2352,72 @@ fn the_brief_is_pythons_progressive_discovery_brief() {
         .collect();
     let wanted: Vec<String> = rows.into_iter().map(|(_, _, _, brief)| brief).collect();
     assert_eq!(observed, wanted);
+}
+
+/// `get_tool_schema` of an alias of a Native tool's server, or of the proxy namespace, is
+/// answered from the registry schema of the server the name resolves to, as Python's lookup
+/// replaces the alias and then resolves the namespace to the tool's owner: one probe, no
+/// policy pass, nothing relayed. Python records the lease under the name the caller gave,
+/// so the lease is that name with the tool.
+#[tokio::test]
+async fn get_tool_schema_of_an_alias_or_the_namespace_answers_the_resolved_tool_under_the_callers_lease()
+ {
+    let store = Arc::new(RecordingStore::default());
+    let gateway = Discovery::new(Arc::clone(&store) as Arc<dyn LeaseStore>).await;
+    let door = gateway.door("key-1");
+    let rows = [
+        (NATIVE_ALIAS, "first_tool"),
+        (PROXY_NAMESPACE, "second_tool"),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (server, tool)) in (2..).zip(rows) {
+        gateway.ensure_entry(api_key_owner("key-1"));
+        let answer = send(&door, &schema(id, server, tool)).await;
+        observed.push((
+            server,
+            answer.status,
+            answer.body,
+            gateway.effects(),
+            take(&store.appends),
+        ));
+        wanted.push((
+            server,
+            200,
+            schema_pin(id, tool),
+            native_effects(0),
+            vec![(CALLER_SESSION.to_owned(), format!("{server}:{tool}"))],
+        ));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// `list_tools` of an alias of an all-Native server overlays Python's list of the server
+/// the alias names: the fetch carries the caller's arguments as given, since Python
+/// replaces the alias itself, and the registry's briefs overlay the target's entries.
+#[tokio::test]
+async fn list_tools_of_an_alias_overlays_the_list_of_the_server_it_names() {
+    let store = Arc::new(RecordingStore::default());
+    let gateway = Discovery::new(Arc::clone(&store) as Arc<dyn LeaseStore>).await;
+    let door = gateway.door("key-1");
+    let held = gateway.ensure_entry(api_key_owner("key-1"));
+    let answer = send(&door, &list(2, NATIVE_ALIAS)).await;
+    let fetched = take(&gateway.python.fetched);
+    let mut seen = gateway.effects();
+    seen.fetches = fetched.len();
+    assert_eq!(
+        (held, answer.status, answer.body, fetched, seen),
+        (
+            true,
+            200,
+            pinned_sse(2, NATIVE_LIST_DATA),
+            vec![Fetched {
+                method: Method::POST,
+                path: "/mcp".into(),
+                session: Some(SESSION.into()),
+                params: json!({"name": "list_tools", "arguments": {"server_name": NATIVE_ALIAS, "session_id": CALLER_REF}}),
+            }],
+            native_effects(1),
+        )
+    );
 }

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use gobby_core::mcp::ToolRegistry;
 
 use super::dispatch::PreDispatch;
+use super::resolve::AliasTable;
 
 /// A tool's compiled backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +77,7 @@ impl std::error::Error for RoutingError {}
 pub struct BackendTable {
     entries: BTreeMap<ToolKey, Backend>,
     policy: Option<Arc<dyn PreDispatch>>,
+    aliases: AliasTable,
 }
 
 impl BackendTable {
@@ -98,7 +100,11 @@ impl BackendTable {
                 tool: key.tool.clone(),
             });
         }
-        Ok(Self { entries, policy })
+        Ok(Self {
+            entries,
+            policy,
+            aliases: AliasTable::bundled(),
+        })
     }
 
     /// The compiled default: every tool `registry` composes, on Proxy, with no
@@ -115,6 +121,7 @@ impl BackendTable {
         Self {
             entries,
             policy: None,
+            aliases: AliasTable::bundled(),
         }
     }
 
@@ -140,5 +147,16 @@ impl BackendTable {
     /// Every entry in server:tool order.
     pub fn entries(&self) -> impl Iterator<Item = (&ToolKey, Backend)> {
         self.entries.iter().map(|(key, backend)| (key, *backend))
+    }
+
+    /// The table with `aliases` in place of the bundled server-name aliases.
+    pub fn with_aliases(mut self, aliases: AliasTable) -> Self {
+        self.aliases = aliases;
+        self
+    }
+
+    /// The server-name aliases callers' names resolve through.
+    pub fn aliases(&self) -> &AliasTable {
+        &self.aliases
     }
 }

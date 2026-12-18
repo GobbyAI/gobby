@@ -352,6 +352,9 @@ mod mcp_proxy_compat;
 #[path = "mcp_registry_hook.rs"]
 mod mcp_registry_hook;
 
+#[path = "mcp_resolve.rs"]
+mod mcp_resolve;
+
 #[cfg(unix)]
 #[path = "native_daemon_notices.rs"]
 mod native_daemon_notices;
