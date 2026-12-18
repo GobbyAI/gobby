@@ -801,3 +801,166 @@ fn live_host_children_are_attributed_to_the_host() {
         );
     }
 }
+
+// --- the enabling key (supplemental RED) -------------------------------------------
+
+#[test]
+fn launchctl_from_config_is_off_unless_the_key_is_true() {
+    assert!(launchctl_from_config(None).unwrap().is_none());
+    assert!(
+        launchctl_from_config(Some(&serde_json::Value::Bool(false)))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        launchctl_from_config(Some(&serde_json::Value::Bool(true)))
+            .unwrap()
+            .is_some(),
+        cfg!(target_os = "macos")
+    );
+}
+
+#[test]
+fn launchctl_from_config_refuses_a_non_boolean_value() {
+    assert!(launchctl_from_config(Some(&serde_json::json!("yes"))).is_err());
+    assert!(launchctl_from_config(Some(&serde_json::Value::Null)).is_err());
+}
+
+// --- directory fd and sweep (supplemental RED) -------------------------------------
+
+fn symlinked_dir(root: &Path) -> (PathBuf, PathBuf) {
+    let target = root.join("elsewhere");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let swapped = root.join(LAUNCHD_DIR_NAME);
+    std::os::unix::fs::symlink(&target, &swapped).unwrap();
+    (swapped, target)
+}
+
+#[test]
+fn write_plist_refuses_a_symlinked_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let (swapped, target) = symlinked_dir(root.path());
+    assert_eq!(
+        write_plist(&swapped, VECTOR_LABEL, b"<plist/>"),
+        Err(LaunchdError::Refused(Refusal::UnsafeDirectory))
+    );
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+}
+
+#[test]
+fn sweep_plist_refuses_a_symlinked_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let (swapped, target) = symlinked_dir(root.path());
+    let planted = target.join(format!("{VECTOR_LABEL}.plist"));
+    std::fs::write(&planted, b"planted").unwrap();
+    assert_eq!(
+        sweep_plist(&swapped, VECTOR_LABEL),
+        Err(LaunchdError::Refused(Refusal::UnsafeDirectory))
+    );
+    assert_eq!(std::fs::read(&planted).unwrap(), b"planted");
+}
+
+#[test]
+fn sweep_plist_removes_the_file_and_tolerates_its_absence() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = prepare_dir(root.path(), uid()).unwrap();
+    write_plist(&dir, VECTOR_LABEL, b"<plist/>").unwrap();
+    assert_eq!(sweep_plist(&dir, VECTOR_LABEL), Ok(()));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    assert_eq!(sweep_plist(&dir, VECTOR_LABEL), Ok(()));
+}
+
+#[test]
+fn write_plist_in_an_unwritable_directory_is_plist_unwritable() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = prepare_dir(root.path(), uid()).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let written = write_plist(&dir, VECTOR_LABEL, b"<plist/>");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        written,
+        Err(LaunchdError::Refused(Refusal::PlistUnwritable))
+    );
+}
+
+// --- canonical listing integers (supplemental RED) ----------------------------------
+
+/// Answers every launchctl call with one fixed status-0 listing.
+#[derive(Debug)]
+struct RawListing(String);
+
+impl RawListing {
+    fn with_line(line: &str) -> Self {
+        Self(format!(
+            "{{\n\t\"Label\" = \"{VECTOR_LABEL}\";\n\t\"OnDemand\" = true;\n\t{line}\n\t\"Program\" = \"/example/bin/gterm\";\n}};\n"
+        ))
+    }
+}
+
+impl Launchctl for RawListing {
+    fn run(&self, _argv: &[OsString]) -> std::io::Result<LaunchctlOutput> {
+        Ok(LaunchctlOutput {
+            status: 0,
+            stdout: self.0.clone(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn job_state_refuses_non_canonical_listing_integers() {
+    for line in [
+        "\"PID\" = +5;",
+        "\"PID\" = \u{0665};",
+        "\"PID\" = 4294967296;",
+        "\"LastExitStatus\" = +5;",
+        "\"LastExitStatus\" = \u{0665};",
+        "\"LastExitStatus\" = 2147483648;",
+        "\"LastExitStatus\" = -2147483649;",
+    ] {
+        assert_eq!(
+            job_state(&RawListing::with_line(line), VECTOR_LABEL),
+            Err(LaunchdError::LaunchctlFailed),
+            "listing line {line}"
+        );
+    }
+}
+
+#[test]
+fn job_state_accepts_listing_integers_at_their_bounds() {
+    let cases = [
+        ("\"PID\" = 4294967295;", Some(u32::MAX), None),
+        ("\"LastExitStatus\" = 2147483647;", None, Some(i32::MAX)),
+        ("\"LastExitStatus\" = -2147483648;", None, Some(i32::MIN)),
+    ];
+    for (line, pid, last_exit_status) in cases {
+        assert_eq!(
+            job_state(&RawListing::with_line(line), VECTOR_LABEL),
+            Ok(JobState {
+                loaded: true,
+                pid,
+                last_exit_status,
+            }),
+            "listing line {line}"
+        );
+    }
+}
+
+// --- bootstrap errors carry the exit status only (supplemental RED) -------------------
+
+#[test]
+fn bootstrap_error_carries_the_exit_status_and_no_stderr() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = FakeLaunchctl::with(|state| {
+        state.bootstrap_status = 5;
+        state.bootstrap_stderr = format!("{SENTINEL_NAME}={SENTINEL_VALUE} /example/bin/gterm");
+    });
+    let error = launch_with(root.path(), &fake, None).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(error.kind(), "bootstrap_failed");
+    assert!(message.contains("exit 5"));
+    assert!(!message.contains(SENTINEL_NAME));
+    assert!(!message.contains(SENTINEL_VALUE));
+    assert!(!message.contains("/example/bin/gterm"));
+}

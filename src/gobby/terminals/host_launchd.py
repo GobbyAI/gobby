@@ -20,6 +20,10 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from gobby.config.terminal_host import TerminalHostConfig
 
 # Every gterm host job label starts with this prefix. `job_label` appends the
 # first 12 hex digits of sha256(resolved socket_dir), so an isolated test daemon
@@ -181,7 +185,7 @@ def write_plist(directory: Path, label: str, data: bytes) -> Path:
     return directory / name
 
 
-def _remove_plist(directory: Path, label: str) -> None:
+def sweep_plist(directory: Path, label: str) -> None:
     # unlink removes a symlink itself and never follows it.
     dir_fd = _open_directory(directory)
     try:
@@ -290,12 +294,12 @@ def launch_host_job(
         # A loaded label with no process is a finished host; bootstrap refuses
         # a label that is still loaded.
         _bootout(label, runner=runner, uid=uid)
-    _remove_plist(directory, label)
+    sweep_plist(directory, label)
     path = write_plist(directory, label, data)
     try:
         completed = _run(runner, [LAUNCHCTL_PATH, "bootstrap", f"gui/{uid}", str(path)])
     finally:
-        _remove_plist(directory, label)
+        sweep_plist(directory, label)
     if completed.returncode != 0:
         raise LaunchdBootstrapError(
             "bootstrap_failed",
@@ -383,6 +387,11 @@ def platform_runner() -> Runner | None:
     return system_runner if sys.platform == "darwin" else None
 
 
+def runner_for(config: TerminalHostConfig) -> Runner | None:
+    """The launchctl runner for this config: None unless the key enables the job."""
+    raise NotImplementedError
+
+
 __all__ = [
     "LABEL_PREFIX",
     "LAUNCHCTL_PATH",
@@ -401,6 +410,8 @@ __all__ = [
     "platform_runner",
     "plist_bytes",
     "prepare_launchd_dir",
+    "runner_for",
+    "sweep_plist",
     "system_runner",
     "write_plist",
 ]

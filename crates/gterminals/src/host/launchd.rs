@@ -111,11 +111,21 @@ pub fn platform_launchctl() -> Option<Arc<dyn Launchctl>> {
     }
 }
 
+/// The launchctl runner for the config value of `terminal_host.launchd_job`:
+/// None unless the key is `true`; a non-boolean value is an error.
+pub fn launchctl_from_config(
+    value: Option<&serde_json::Value>,
+) -> anyhow::Result<Option<Arc<dyn Launchctl>>> {
+    let _ = value;
+    todo!("supplemental RED")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     ForbiddenCharacter,
     UnsafeDirectory,
     PlistExists,
+    PlistUnwritable,
     InvalidLabel,
 }
 
@@ -125,6 +135,7 @@ impl Refusal {
             Self::ForbiddenCharacter => "forbidden_character",
             Self::UnsafeDirectory => "unsafe_directory",
             Self::PlistExists => "plist_exists",
+            Self::PlistUnwritable => "plist_unwritable",
             Self::InvalidLabel => "invalid_label",
         }
     }
@@ -373,6 +384,12 @@ pub fn write_plist(dir: &Path, label: &str, data: &[u8]) -> Result<PathBuf, Laun
         return Err(LaunchdError::Refused(Refusal::UnsafeDirectory));
     }
     Ok(path)
+}
+
+/// Remove `<label>.plist` from the checked directory `dir`; a missing file is fine.
+pub fn sweep_plist(dir: &Path, label: &str) -> Result<(), LaunchdError> {
+    let _ = (dir, label);
+    todo!("supplemental RED")
 }
 
 /// `unlink` removes a symlink itself and never follows it.

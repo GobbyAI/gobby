@@ -11,8 +11,8 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-from unittest.mock import AsyncMock, patch
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -656,3 +656,184 @@ async def test_manager_drain_boots_out_only_an_exited_job(
     await host.stop(drain_host=True)
     assert "bootout" not in running.verbs()
     assert running.verbs() == ["list"]
+
+
+# --- the enabling key (supplemental RED) -----------------------------------------
+
+
+def test_launchd_job_key_defaults_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert TerminalHostConfig.model_fields["launchd_job"].default is False
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert host_launchd.runner_for(TerminalHostConfig()) is None
+
+
+def test_launchd_job_key_on_selects_the_system_runner_on_macos_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    enabled = TerminalHostConfig.model_validate({"launchd_job": True})
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert host_launchd.runner_for(enabled) is system_runner
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert host_launchd.runner_for(enabled) is None
+
+
+@pytest.mark.parametrize("key_on", [False, True])
+def test_wiring_passes_the_runner_only_when_the_key_is_on(
+    monkeypatch: pytest.MonkeyPatch, key_on: bool
+) -> None:
+    from gobby.runner_init import terminal_wiring
+    from tests.terminals.fakes import FakeRuntime
+
+    host_class = MagicMock()
+    monkeypatch.setattr("gobby.terminals.host_manager.TerminalHostManager", host_class)
+    for target in (
+        "gobby.storage.terminals.TerminalManager",
+        "gobby.storage.agents.LocalAgentRunManager",
+        "gobby.storage.workspaces.WorkspaceManager",
+        "gobby.terminals.composer_lock.bind_composer_coordinator",
+        "gobby.runner_init.terminal_wiring.bind_wake_write_services",
+    ):
+        monkeypatch.setattr(target, MagicMock())
+    monkeypatch.setattr("gobby.utils.machine_id.require_machine_id", lambda: "machine-1")
+    native = FakeRuntime(backend="native")
+    monkeypatch.setattr(
+        "gobby.terminals.native_runtime.NativeTerminalRuntime",
+        lambda *args, **kwargs: native,
+    )
+    monkeypatch.setattr(sys, "platform", "darwin")
+    runner = MagicMock()
+    runner.agent_runner = None
+    runner.bootstrap_config.front_door.enabled = False
+    runner.bootstrap_config.front_door.routes = {}
+    config = MagicMock()
+    config.terminals = TerminalConfig()
+    config.terminal_host = TerminalHostConfig.model_validate({"launchd_job": key_on})
+
+    terminal_wiring.init_terminal_wiring(cast(Any, runner), cast(Any, config))
+
+    host_class.assert_called_once()
+    kwargs = host_class.call_args.kwargs
+    assert kwargs["config"] is config.terminal_host
+    assert runner.terminal_host_config is config.terminal_host
+    assert runner.terminal_host_manager is host_class.return_value
+    assert kwargs["launchctl_runner"] is (system_runner if key_on else None)
+
+
+# --- directory fd and sweep (supplemental RED) -----------------------------------
+
+
+def test_write_plist_refuses_a_symlinked_directory(tmp_path: Path) -> None:
+    target = tmp_path / "elsewhere"
+    target.mkdir(mode=0o700)
+    swapped = tmp_path / "launchd"
+    swapped.symlink_to(target)
+    with pytest.raises(LaunchdRefusedError) as refused:
+        write_plist(swapped, VECTOR_LABEL, b"<plist/>")
+    assert refused.value.kind == "unsafe_directory"
+    assert list(target.iterdir()) == []
+
+
+def test_sweep_plist_refuses_a_symlinked_directory(tmp_path: Path) -> None:
+    target = tmp_path / "elsewhere"
+    target.mkdir(mode=0o700)
+    planted = target / f"{VECTOR_LABEL}.plist"
+    planted.write_bytes(b"planted")
+    swapped = tmp_path / "launchd"
+    swapped.symlink_to(target)
+    with pytest.raises(LaunchdRefusedError) as refused:
+        host_launchd.sweep_plist(swapped, VECTOR_LABEL)
+    assert refused.value.kind == "unsafe_directory"
+    assert planted.read_bytes() == b"planted"
+
+
+def test_sweep_plist_removes_the_file_and_tolerates_its_absence(tmp_path: Path) -> None:
+    directory = prepare_launchd_dir(tmp_path, uid=UID)
+    write_plist(directory, VECTOR_LABEL, b"<plist/>")
+    host_launchd.sweep_plist(directory, VECTOR_LABEL)
+    assert list(directory.iterdir()) == []
+    host_launchd.sweep_plist(directory, VECTOR_LABEL)
+
+
+def test_write_plist_in_an_unwritable_directory_is_plist_unwritable(tmp_path: Path) -> None:
+    directory = prepare_launchd_dir(tmp_path, uid=UID)
+    directory.chmod(0o500)
+    try:
+        with pytest.raises(LaunchdRefusedError) as refused:
+            write_plist(directory, VECTOR_LABEL, b"<plist/>")
+    finally:
+        directory.chmod(0o700)
+    assert refused.value.kind == "plist_unwritable"
+
+
+# --- canonical listing integers (supplemental RED) --------------------------------
+
+
+def _listing_with(line: str) -> str:
+    return (
+        "{\n"
+        f'\t"Label" = "{VECTOR_LABEL}";\n'
+        '\t"OnDemand" = true;\n'
+        f"\t{line}\n"
+        '\t"Program" = "/example/bin/gterm";\n'
+        "};\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '"PID" = +5;',
+        '"PID" = ٥;',
+        '"PID" = 4294967296;',
+        '"LastExitStatus" = +5;',
+        '"LastExitStatus" = ٥;',
+        '"LastExitStatus" = 2147483648;',
+        '"LastExitStatus" = -2147483649;',
+    ],
+)
+def test_job_state_refuses_non_canonical_listing_integers(line: str) -> None:
+    listing = _listing_with(line)
+
+    def raw(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(list(argv), 0, listing, "")
+
+    with pytest.raises(LaunchdBootstrapError) as failed:
+        job_state(VECTOR_LABEL, runner=raw)
+    assert failed.value.kind == "unreadable_listing"
+
+
+@pytest.mark.parametrize(
+    ("line", "pid", "status"),
+    [
+        ('"PID" = 4294967295;', 4294967295, None),
+        ('"LastExitStatus" = 2147483647;', None, 2147483647),
+        ('"LastExitStatus" = -2147483648;', None, -2147483648),
+    ],
+)
+def test_job_state_accepts_listing_integers_at_their_bounds(
+    line: str, pid: int | None, status: int | None
+) -> None:
+    listing = _listing_with(line)
+
+    def raw(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(list(argv), 0, listing, "")
+
+    assert job_state(VECTOR_LABEL, runner=raw) == host_launchd.JobState(
+        loaded=True, pid=pid, last_exit_status=status
+    )
+
+
+# --- bootstrap errors carry the exit status only (supplemental RED) -----------------
+
+
+def test_bootstrap_error_carries_the_exit_status_and_no_stderr(tmp_path: Path) -> None:
+    echoed = f"{SENTINEL_NAME}={SENTINEL_VALUE} /example/bin/gterm"
+    fake = FakeLaunchctl(bootstrap_status=5, bootstrap_stderr=echoed)
+    with pytest.raises(LaunchdBootstrapError) as failed:
+        _launch(tmp_path, fake)
+    message = str(failed.value)
+    assert failed.value.kind == "bootstrap_failed"
+    assert "exit 5" in message
+    assert SENTINEL_NAME not in message
+    assert SENTINEL_VALUE not in message
+    assert "/example/bin/gterm" not in message
