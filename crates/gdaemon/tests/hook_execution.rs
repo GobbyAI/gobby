@@ -37,6 +37,11 @@ use gobby_ingress::adapter_execution::{
 use gobby_ingress::adapters::Adapter;
 use gobby_ingress::adapters::claude::ClaudeAdapter;
 use gobby_ingress::adapters::codex::{CodexObservations, CommandExecutionResult, PendingShell};
+use gobby_ingress::adapters::context_delivery::ADDITIONAL_CONTEXT_LIMIT;
+use gobby_ingress::adapters::degradation::{ContextEffect, ContextPiece};
+use gobby_ingress::adapters::droid::DroidAdapter;
+use gobby_ingress::adapters::grok::GrokAdapter;
+use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
 use gobby_ingress::cwd_marker_checkout::{
     CheckoutRegistrationError, CwdMarkerCheckout, CwdMarkerCheckoutPort,
 };
@@ -154,6 +159,21 @@ impl Hub {
             "INSERT INTO sessions (id, external_id, machine_id, source, project_id)
              VALUES ('{id}', '{external_id}', '{machine}', '{source}', '{project}');"
         ))?;
+        Ok(())
+    }
+
+    /// Stores `variables` as the session's whole variable object.
+    fn variables(&self, id: &str, variables: &Value) -> Result<()> {
+        let mut admin = connect_readwrite_without_grant(self.database.url())?;
+        admin.execute(
+            "DELETE FROM session_variables WHERE session_id = $1::text::uuid",
+            &[&id],
+        )?;
+        admin.execute(
+            "INSERT INTO session_variables (session_id, variables)
+             VALUES ($1::text::uuid, $2::text::jsonb)",
+            &[&id, &variables.to_string()],
+        )?;
         Ok(())
     }
 
@@ -2063,11 +2083,13 @@ fn carrying(
     Ok(outcome)
 }
 
-/// A denial whose context fits no single page still reaches the CLI with its reason. The
-/// binding has no carried queue, so that context is not shown, and the pass's staged effects
-/// go with it: a receipt must not mark unseen messages delivered. Python keeps such a denial
-/// only for a session whose queue it can read (degradation.py:168-221) and otherwise lets the
-/// tool run (degradation.py:197-200, hooks.py:863-882). An allow keeps that answer.
+/// A denial whose context fits no single page still reaches the CLI with its reason. Without
+/// a carried queue that context is not shown, and the pass's staged effects go with it: a
+/// receipt must not mark unseen messages delivered. Python keeps such a denial only for a
+/// session whose queue it can read (degradation.py:168-221) and otherwise lets the tool run
+/// (degradation.py:197-200, hooks.py:863-882). An allow keeps that answer. A bound Droid
+/// delivery with a receipt store carries its queue: page 1 renders with the denial and the
+/// remainder is staged with the pass's effects, though this store prepares no receipt.
 #[test]
 fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
     const CODEX_SESSION: &str = "22222222-3333-4444-8555-666666666666";
@@ -2079,6 +2101,20 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
         Ok(outcome)
     };
     let allowed: Reply = || carrying(staging(), two_pages());
+    let (droid_tool, droid_tool_effects) = paged(
+        "droid",
+        "PreToolUse",
+        denial,
+        Vec::new(),
+        "_carried_context_permissionDecisionReason",
+    )?;
+    let (droid_prompt, droid_prompt_effects) = paged(
+        "droid",
+        "UserPromptSubmit",
+        denial,
+        Vec::new(),
+        "_carried_context",
+    )?;
 
     let claude_prompt = claude_render_for(
         "user-prompt-submit",
@@ -2180,7 +2216,7 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
             denial,
             codex_permission,
         ),
-        ("droid tool", droid_pre, droid, denial, droid_tool_deny()),
+        ("droid tool", droid_pre, droid, denial, json!(droid_tool)),
         (
             "droid tool unbound",
             droid_pre,
@@ -2193,7 +2229,7 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
             droid_submit,
             droid,
             denial,
-            json!({"continue": true, "decision": "block", "reason": DENY_REASON}),
+            json!(droid_prompt),
         ),
         (
             "claude tool allow",
@@ -2224,13 +2260,18 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
         let answer =
             runtime.block_on(async { observe(door.handle(request, peer, false).await).await });
 
+        let effects = match name {
+            "droid tool" => droid_tool_effects.clone(),
+            "droid prompt" => droid_prompt_effects.clone(),
+            _ => json!(StagedEffects::default()),
+        };
         let asks = session
             .filter(|_| want != proceeds)
             .map(|session| {
                 asked(
                     session,
                     &envelope_id,
-                    json!(StagedEffects::default()),
+                    effects,
                     event_name != "UserPromptSubmit",
                 )
             })
@@ -2246,18 +2287,239 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
     Ok(())
 }
 
+/// Routes no help, so the oracle's Droid adapter keeps every prompt.
+struct NoHelp;
+
+impl HelpRouting for NoHelp {
+    fn help_prefix(&self, _prompt: &str) -> Option<String> {
+        None
+    }
+
+    fn rewrite_skill_expansion(&self, _expansion: &SkillExpansion<'_>) -> Option<String> {
+        None
+    }
+}
+
+/// The queued row every seeded queue holds, as the adapter reads it.
+fn queued() -> Vec<ContextPiece> {
+    vec![ContextPiece {
+        part: "queued".to_owned(),
+        body: "carried synthetic line".to_owned(),
+        number: 0,
+        total: 0,
+    }]
+}
+
+/// The stored form of [`queued`].
+fn queued_rows() -> Value {
+    json!([["queued", "carried synthetic line"]])
+}
+
+/// The adapter's own paging of `reply`'s answer over the carried `pending` queue: the rendered
+/// response, and the pass's staged effects with the queue's remainder staged under `variable`
+/// (a drained queue as null).
+fn paged(
+    source: &str,
+    hook_type: &str,
+    reply: Reply,
+    pending: Vec<ContextPiece>,
+    variable: &str,
+) -> Result<(Map<String, Value>, Value)> {
+    let outcome = reply().ok().context("the pass decides")?;
+    let mut remainder = None;
+    let mut effect = |effect: ContextEffect| {
+        if let ContextEffect::Stage(rows) = effect {
+            remainder = Some(if rows.is_empty() {
+                Value::Null
+            } else {
+                json!(rows)
+            });
+        }
+        Ok::<(), String>(())
+    };
+    let rendered = if source == "grok" {
+        GrokAdapter::new(EpochScope::Local).render_with_context(
+            hook_type,
+            &outcome.response,
+            Some(pending),
+            ADDITIONAL_CONTEXT_LIMIT,
+            &mut effect,
+        )?
+    } else {
+        DroidAdapter::new(EpochScope::Local, &NoHelp).render_with_context(
+            hook_type,
+            &outcome.response,
+            Some(pending),
+            ADDITIONAL_CONTEXT_LIMIT,
+            &mut effect,
+        )?
+    };
+    let staged = match remainder {
+        Some(rows) => outcome.staged_effects.merge(&StagedEffects {
+            session_variables: Some(json!({ variable: rows })),
+            ..StagedEffects::default()
+        }),
+        None => outcome.staged_effects,
+    };
+    Ok((rendered, json!(staged)))
+}
+
+/// The `prepared` receipt as a rendered response carries it.
+fn prepared_receipt() -> Value {
+    json!({
+        "receipt_id": "r-door-1",
+        "original_envelope_id": ENVELOPE,
+        "delivery_generation": 2,
+    })
+}
+
+/// A bound Grok or Droid delivery from the hub, under the `ENVELOPE` admission.
+fn bound(source: &'static str, hook_type: &'static str, session: &str, cwd: &str) -> Delivery {
+    let mut input = hub_tool_call(cwd);
+    input["hook_event_name"] = json!(hook_type);
+    input["prompt"] = json!("hello");
+    Delivery::claude(hook_type, EpochScope::Local, input)
+        .source(source)
+        .header(session)
+        .envelope(ENVELOPE)
+}
+
+/// degradation.py:168-221: a bound Grok or Droid delivery whose remainder a receipt can carry
+/// pages its context through the session's carried queue, named for the hook's channel. The
+/// queue ships first and page 1 renders; the remainder is staged with the pass's effects on
+/// the one receipt, and a drained queue stages null. A refused Grok tool call carries no
+/// context, so its queue stays untouched.
+#[test]
+fn grok_and_droid_page_context_through_the_session_queue() -> Result<()> {
+    const DENIED: &str = "_carried_context_permissionDecisionReason";
+    const ADDITIONAL: &str = "_carried_context";
+    let denial: Reply = || carrying(staging_deny(), two_pages());
+    let allowed: Reply = || carrying(staging(), two_pages());
+    let fits: Reply = || carrying(staging(), "short synthetic context".to_owned());
+
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "grok", PROJECT)?;
+    hub.session(DROID_SESSION, EXTERNAL, HUB, "droid", PROJECT)?;
+    let grok_tool = ("grok", "pre_tool_use", SESSION, true);
+    let droid_tool = ("droid", "PreToolUse", DROID_SESSION, true);
+    let droid_prompt = ("droid", "UserPromptSubmit", DROID_SESSION, false);
+
+    let mut wrong = Vec::new();
+    for (name, (source, hook_type, session, tool), seeded, reply, variable) in [
+        ("grok tool allow", grok_tool, false, allowed, ADDITIONAL),
+        (
+            "grok tool allow queued",
+            grok_tool,
+            true,
+            allowed,
+            ADDITIONAL,
+        ),
+        ("grok tool deny queued", grok_tool, true, denial, ADDITIONAL),
+        ("droid tool deny", droid_tool, false, denial, DENIED),
+        ("droid tool deny queued", droid_tool, true, denial, DENIED),
+        (
+            "droid prompt allow",
+            droid_prompt,
+            false,
+            allowed,
+            ADDITIONAL,
+        ),
+        (
+            "droid prompt deny queued",
+            droid_prompt,
+            true,
+            denial,
+            ADDITIONAL,
+        ),
+        ("droid prompt drained", droid_prompt, true, fits, ADDITIONAL),
+    ] {
+        let (stored, pending) = if seeded {
+            (json!({ variable: queued_rows() }), queued())
+        } else {
+            (json!({}), Vec::new())
+        };
+        hub.variables(session, &stored)?;
+        let pass = Recorder::new(reply);
+        let receipts = Receipts::new(prepared);
+        let delivery = bound(source, hook_type, session, &hub.project_dir);
+        let outcome = run(&binding(&hub, with_receipts(&pass, &receipts)), &delivery)?;
+
+        let (mut response, staged) = paged(source, hook_type, reply, pending, variable)?;
+        response.insert("_gobby_delivery_receipt".to_owned(), prepared_receipt());
+        let observed = (outcome, receipts.seen());
+        let expected = (
+            Ok(AdapterOutcome {
+                response,
+                evaluated: tool,
+            }),
+            vec![asked(session, ENVELOPE, staged, tool)],
+        );
+        if observed != expected {
+            wrong.push((name, observed, expected));
+        }
+    }
+    assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+    Ok(())
+}
+
+/// A delivery with no carrier for its remainder reads no queue (lead ruling on #26870): with
+/// no receipt store here, the queued row stays queued and the fresh context renders alone. An
+/// unbound delivery is pinned in `a_denial_stands_when_its_context_cannot_be_carried`. A queue
+/// that cannot be read keeps the denial without its context and stages nothing
+/// (degradation.py:197-200).
+#[test]
+fn a_queue_without_a_carrier_or_a_read_ships_nothing_queued() -> Result<()> {
+    let denial: Reply = || carrying(staging_deny(), two_pages());
+    let fits: Reply = || carrying(staging(), "short synthetic context".to_owned());
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(DROID_SESSION, EXTERNAL, HUB, "droid", PROJECT)?;
+    hub.variables(DROID_SESSION, &json!({"_carried_context": queued_rows()}))?;
+    let delivery = bound("droid", "UserPromptSubmit", DROID_SESSION, &hub.project_dir);
+
+    let uncarried = run(&binding(&hub, Parts::with(&Recorder::new(fits))), &delivery)?;
+    let (alone, _) = paged(
+        "droid",
+        "UserPromptSubmit",
+        fits,
+        Vec::new(),
+        "_carried_context",
+    )?;
+
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.batch_execute("ALTER TABLE session_variables RENAME TO session_variables_unreadable;")?;
+    let receipts = Receipts::new(prepared);
+    let unread = run(
+        &binding(&hub, with_receipts(&Recorder::new(denial), &receipts)),
+        &delivery,
+    )?;
+    let mut bare = json!({"continue": true, "decision": "block", "reason": DENY_REASON});
+    bare["_gobby_delivery_receipt"] = prepared_receipt();
+
+    assert_eq!(
+        (
+            uncarried.map(|outcome| json!(outcome.response)),
+            unread.map(|outcome| json!(outcome.response)),
+            receipts.seen(),
+        ),
+        (
+            Ok(json!(alone)),
+            Ok(bare),
+            vec![asked(
+                DROID_SESSION,
+                ENVELOPE,
+                json!(StagedEffects::default()),
+                false,
+            )],
+        ),
+    );
+    Ok(())
+}
+
 /// Claude's rendering of `response` with the `prepared` receipt attached
 /// (receipt_redelivery.py:149-153).
 fn with_receipt(response: HookResponse) -> Map<String, Value> {
     let mut rendered = claude_render(response);
-    rendered.insert(
-        "_gobby_delivery_receipt".to_owned(),
-        json!({
-            "receipt_id": "r-door-1",
-            "original_envelope_id": ENVELOPE,
-            "delivery_generation": 2,
-        }),
-    );
+    rendered.insert("_gobby_delivery_receipt".to_owned(), prepared_receipt());
     rendered
 }
 
