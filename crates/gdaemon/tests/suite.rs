@@ -178,6 +178,9 @@ mod hook_execution;
 #[path = "hook_inbox_drain.rs"]
 mod hook_inbox_drain;
 
+#[path = "hook_receipt_retention.rs"]
+mod hook_receipt_retention;
+
 #[path = "hook_skill_metadata.rs"]
 mod hook_skill_metadata;
 
