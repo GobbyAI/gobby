@@ -1,0 +1,27 @@
+//! The ports `GET /api/admin/status` composes from other chunks.
+//!
+//! Each port is bound by inserting an `Arc<dyn Port>` into the family context's
+//! extensions. An unbound port leaves the block to Python's own status reply until the
+//! activation that binds it, and with no reply the block takes Python's empty default.
+
+use serde_json::Value;
+
+/// The code index BM25 start verification, which CIX-2 binds at its activation
+/// (`src/gobby/servers/routes/admin/_health.py:272-279`).
+///
+/// When bound, its answer is `postgres.code_index.verification` as given: `None` is
+/// JSON `null`, with no fallback to Python's reply. A verification object whose
+/// `healthy` is falsy (Python truthiness) marks `postgres.code_index.healthy` false, as Python does.
+pub trait CodeIndexVerification: Send + Sync {
+    /// The start verification record, or `None` when none was recorded.
+    fn verification(&self) -> Option<Value>;
+}
+
+/// The generation endpoint health rows, which AI-1C's coordinator binds
+/// (`src/gobby/servers/routes/admin/_health.py:705-706`).
+///
+/// When bound, its rows are `generation_endpoints` as given.
+pub trait GenerationEndpoints: Send + Sync {
+    /// The endpoint health rows, in the coordinator's order.
+    fn snapshot(&self) -> Vec<Value>;
+}
