@@ -350,6 +350,24 @@ pub(crate) fn bind_daemon_owned(
     Ok(BoundDispatch::mint(&scope, Outbound::DaemonOwned(owned)))
 }
 
+/// Binds a pipeline step's memory write under its daemon-owned scope: the run fact its
+/// launcher carries, the step's session and project, and the policy pass's own deadline.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the in-process step entry binds it in the next commit"
+    )
+)]
+pub(crate) async fn bind_daemon_owned_step(
+    context: &CallContext,
+    call: &CanonicalCall,
+    policy: &dyn PreDispatch,
+) -> Result<BoundDispatch, PolicyError> {
+    let _ = (context, call, policy);
+    Err(PolicyError::Refused)
+}
+
 /// The dispatcher over the daemon's `NativeTools` table, recording native calls in its
 /// metrics pool.
 pub(crate) struct NativeDispatch {
