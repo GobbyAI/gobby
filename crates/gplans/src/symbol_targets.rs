@@ -1,14 +1,18 @@
 //! Symbol-scoped target parsing for plan Targets blocks, ported from Python's
 //! `gobby.plans.symbol_targets`. This module holds the pure-text half: target references,
 //! issue codes and the result envelope. `scope` resolves the validation scope and declares the
-//! index reads; `file_targets` checks one file's targets against them. Consumer coverage and
-//! the composer are later stages.
+//! index reads; `file_targets` checks one file's targets against them; `consumer_coverage`
+//! finds consumers of exact targets that the plan leaves out. The composer is a later stage.
 
+mod consumer_coverage;
 mod file_targets;
 mod scope;
 
 use std::{collections::HashMap, sync::LazyLock};
 
+pub use consumer_coverage::{
+    consumer_coverage_skip_reason, consumer_coverage_skipped, validate_consumer_coverage,
+};
 pub use file_targets::validate_file_targets;
 pub use scope::{
     ContextValue, IndexReadError, IndexedFile, IndexedSymbol, ProjectContext, SymbolIndexStorage,

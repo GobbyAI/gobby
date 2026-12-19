@@ -68,6 +68,8 @@ pub struct IndexedFile {
 /// The fields of an indexed symbol that symbol validation reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedSymbol {
+    /// The symbol's index id. Consumer coverage ignores a symbol whose id is missing or empty.
+    pub id: Option<String>,
     pub qualified_name: String,
 }
 
@@ -96,6 +98,13 @@ pub trait SymbolIndexStorage {
         file_path: &str,
         content_hash: &str,
     ) -> Result<Vec<IndexedSymbol>, IndexReadError>;
+
+    /// The files that use the symbol, as the project's index records them.
+    fn get_symbol_usages(
+        &self,
+        project_id: &str,
+        symbol_id: &str,
+    ) -> Result<Vec<String>, IndexReadError>;
 }
 
 /// Python's `visible_indexed_file`: the project's own record, or else the parent record an
