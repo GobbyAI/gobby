@@ -34,6 +34,8 @@ use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
+mod claim_fence;
+
 const CALL: &str = "call-1";
 const PATCH: &str =
     "diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n@@ -1 +1 @@\n-old\n+new\n";

@@ -16,6 +16,7 @@ use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
+use tokio_postgres::IsolationLevel;
 use uuid::Uuid;
 
 use super::{EditReservationError, HookEditOwner, HookEditScope};
@@ -729,5 +730,82 @@ async fn mutation_keeps_unbound_legacy_edits_and_skips_shell_overlap_and_landed_
     let stored = fixture.variables(SESSION).await?;
     assert_eq!(stored["task_edited_files"][&task], json!(["ours.rs"]));
     assert_eq!(stored[OVERLAPS][root], json!(["overlap.rs"]));
+    Ok(())
+}
+
+/// A claim release in flight costs the edit its task, never the edit: every named path stays
+/// recorded for the session, also the one a commit after the edit would keep from a task.
+#[tokio::test]
+async fn mutation_during_an_open_claim_release_keeps_every_path_unclaimed() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let root = fixture.root();
+    let task = TASK.to_string();
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    fs::write(fixture.worktree.join("landed.rs"), b"landed")?;
+    git(&fixture.worktree, &["add", "landed.rs"])?;
+    git(&fixture.worktree, &["commit", "-m", "landed after event"])?;
+    fs::write(fixture.worktree.join("ours.rs"), b"ours")?;
+    fixture
+        .seed(
+            SESSION,
+            &json!({
+                "claimed_tasks": {(&task): true},
+                "task_tool_bindings": {"codex:call": {
+                    "started_at": 100, "task_id": task, "checkout_tasks": {(root): task}
+                }},
+            }),
+        )
+        .await?;
+    let hook = event(
+        HookEventType::AfterTool,
+        &fixture.worktree,
+        Some("call"),
+        json!({
+            "tool_name": "Edit", "canonical_structured_mutation": true,
+            "canonical_edit_file_paths": ["landed.rs", "ours.rs"],
+        }),
+    );
+    let mut client = fixture.pool.get().await?;
+    let release = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()
+        .await?;
+    let released = release
+        .execute(
+            "UPDATE tasks SET claimed_by_session_id = NULL WHERE id = $1",
+            &[&TASK],
+        )
+        .await?;
+    assert_eq!(released, 1);
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        owner.record_file_mutation(fixture.scope(), &hook, true),
+    )
+    .await
+    .context("the mutation waited for the release")??;
+
+    // The release is still open here.
+    let stored = fixture.variables(SESSION).await?;
+    release.commit().await?;
+    for ledger in [
+        "task_edited_files",
+        "task_edited_file_times",
+        "task_live_edit_starts",
+        "task_edited_file_checkouts",
+        "task_edited_file_checkouts_history",
+        "task_edited_checkout_hashes",
+        "task_edited_checkout_times",
+    ] {
+        assert!(stored[ledger][&task].is_null(), "{ledger}: {stored}");
+    }
+    assert_eq!(
+        stored["session_unclaimed_edits"][root],
+        json!({
+            "landed.rs": {"digest": gobby_sessions::git_blob_sha1(b"landed"), "edited_at": 120.0},
+            "ours.rs": {"digest": gobby_sessions::git_blob_sha1(b"ours"), "edited_at": 120.0},
+        })
+    );
     Ok(())
 }
