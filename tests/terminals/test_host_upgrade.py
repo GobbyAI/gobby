@@ -426,6 +426,49 @@ async def test_failed_candidates_are_not_retried(tmp_path: Path, temp_db: HubDat
 
 
 @pytest.mark.asyncio
+async def test_unanswered_upgrade_logs_once_per_candidate(
+    tmp_path: Path, temp_db: HubDatabase, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A host that keeps answering host_busy, or refuses, leaves a daemon log line (#26996)."""
+    caplog.set_level(logging.WARNING, logger="gobby.terminals.host_upgrade")
+    exe = tmp_path / "bin" / "gterm"
+    running = _install(exe, b"gterm 0.1.51")
+    host = _Host(binary_sha256=running)
+
+    def host_busy(_attempt_id: str) -> dict[str, Any]:
+        raise HostCommandError("host_busy")
+
+    def upgrade_refused(_attempt_id: str) -> dict[str, Any]:
+        raise HostCommandError("upgrade_refused", detail="probe exited 3")
+
+    def lines_naming(candidate: str) -> list[str]:
+        return [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "gobby.terminals.host_upgrade" and candidate in record.getMessage()
+        ]
+
+    host.reply = host_busy
+    rig = _rig(tmp_path, TerminalManager(temp_db), host, exe)
+    await rig.manager.start()
+
+    busy_candidate = _install(exe, b"gterm 0.1.52")
+    await rig.ticks.run(5)
+    assert len(host.requests) >= 2, "host_busy is asked again on later ticks"
+    busy_lines = lines_naming(busy_candidate)
+    assert len(busy_lines) == 1, busy_lines
+    assert "host_busy" in busy_lines[0]
+
+    refused_candidate = _install(exe, b"gterm 0.1.53")
+    host.reply = upgrade_refused
+    await rig.ticks.run(3)
+    refused_lines = lines_naming(refused_candidate)
+    assert len(refused_lines) == 1, refused_lines
+    assert "upgrade_refused" in refused_lines[0]
+    await rig.manager.stop()
+
+
+@pytest.mark.asyncio
 async def test_pre_handover_host_is_left_alone(tmp_path: Path, temp_db: HubDatabase) -> None:
     """2.1.4: a host without the capability is never sent the verb."""
     exe = tmp_path / "bin" / "gterm"

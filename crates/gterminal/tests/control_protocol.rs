@@ -2428,6 +2428,76 @@ fn host_upgrade_admission_is_serialized_and_rechecked() {
 }
 
 /// Plan gterm-host-handover 1.3.6.
+/// A spawn the host answers with an error drops the reservation it named, so one
+/// failed pane launch does not hold every later upgrade at `host_busy` while the
+/// daemon's control connection stays open (#26996).
+#[test]
+fn failed_spawn_releases_its_reservation_for_upgrade_admission() {
+    let dir = temp_socket_dir();
+    let token = "control-token-failed-spawn";
+    write_token(dir.path(), token);
+    let (mut child, mut stream) = authed(dir.path(), token);
+    let refusal = candidate_script(dir.path(), "refusal", "exit 3");
+    let cwd = dir.path().to_string_lossy().into_owned();
+    // An empty argv fails inside spawn_prepared, after the reservation check;
+    // zero rows fails dimension validation, before it.
+    let cases = [
+        ("empty-argv", json!([]), 24),
+        ("zero-rows", json!(["/bin/sh", "-c", "exit 0"]), 0),
+    ];
+    let mut seq = 0;
+    for (case, argv, rows) in cases {
+        let reserved = rpc(
+            &mut stream,
+            "reserve_observer",
+            json!({"terminal_id": case, "reserve_key": case}),
+        );
+        assert_eq!(reserved["ok"], true, "{case}: {reserved}");
+        seq += 1;
+        let failed = seq_spawn(
+            &mut stream,
+            seq,
+            json!({
+                "terminal_id": case,
+                "spawn_key": format!("{case}-first"),
+                "reservation_id": reserved["reservation_id"],
+                "reserve_key": case,
+                "argv": argv,
+                "cwd": cwd,
+                "rows": rows,
+                "cols": 80,
+            }),
+        );
+        assert_eq!(failed["ok"], false, "{case}: {failed}");
+
+        let upgrade = host_upgrade(
+            &mut stream,
+            &refusal,
+            &format!("attempt-{case}"),
+            serde_json::Value::Null,
+        );
+        assert_eq!(upgrade["error"], "upgrade_refused", "{case}: {upgrade}");
+
+        seq += 1;
+        let reused = seq_spawn(
+            &mut stream,
+            seq,
+            json!({
+                "terminal_id": case,
+                "spawn_key": format!("{case}-again"),
+                "reservation_id": reserved["reservation_id"],
+                "reserve_key": case,
+                "argv": ["/bin/sh", "-c", "exit 0"],
+                "cwd": cwd,
+                "rows": 24,
+                "cols": 80,
+            }),
+        );
+        assert_eq!(reused["error"], "invalid_reservation", "{case}: {reused}");
+    }
+    shutdown_host(&mut child, &mut stream);
+}
+
 #[test]
 fn pane_text_retries_transient_capture_responses() {
     let (mut client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
