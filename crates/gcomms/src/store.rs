@@ -1,8 +1,8 @@
-//! Hub access to the communications tables. The one native write, an identity's session
-//! link, sets the columns Python's `update_identity_session` sets, so Python reads the row
-//! as its own (D19).
+//! Hub access to the communications tables. Each native write sets the columns Python's
+//! matching statement sets, so Python reads the row as its own (D19): an identity's session
+//! link here, and a message insert inside a caller's transaction ([`insert_message_in`]).
 
-use gobby_core::postgres_pool::{Pool, PoolError};
+use gobby_core::postgres_pool::{Pool, PoolError, Transaction, TransactionError};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -40,6 +40,23 @@ pub enum StoreError {
     /// A stored direction outside `comms_messages_direction_check`.
     #[error("a communications message has an unknown direction")]
     Direction,
+    /// A statement inside a transaction failed, or its commit did; the transaction is rolled
+    /// back.
+    #[error(transparent)]
+    Transaction(#[from] TransactionError),
+    /// A message insert neither wrote a row nor found the platform duplicate it yielded to
+    /// (Python's `RuntimeError("Failed to create communications message")`).
+    #[error("Failed to create communications message")]
+    Insert,
+    /// A decision's callback generation does not fit the stored integer range; nothing is
+    /// written.
+    #[error("decision {0} has a callback generation beyond the stored range")]
+    Generation(Uuid),
+    /// A decision answer's mailbox row id is already taken by a row with other columns
+    /// (Python's `create_message` idempotency `ValueError`), or that row vanished between
+    /// the skipped insert and its read.
+    #[error("a decision answer's mailbox row conflicts with an existing message")]
+    MailboxConflict,
 }
 
 /// The id of the channel named `name`, as Python's `get_channel_by_name` finds it
@@ -276,4 +293,58 @@ fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
         error: row.try_get("error")?,
         metadata_json: row.try_get("metadata_json")?,
     })
+}
+
+/// The `comms_messages` columns [`message`] reads, as Python's `SELECT *` returns them.
+const MESSAGE_COLUMNS: &str = "id, channel_id, identity_id, direction, content, content_type, \
+     platform_message_id, platform_thread_id, session_id, status, error, metadata_json, created_at";
+
+/// The stored message with this id (Python's `get_message`,
+/// `storage/communications.py:484`).
+pub async fn get_message(pool: &Pool, id: Uuid) -> Result<Option<CommsMessage>, StoreError> {
+    // RED stub: the read lands with GREEN.
+    let _ = (pool, id, MESSAGE_COLUMNS);
+    Ok(None)
+}
+
+/// The message on the channel named `channel_name` whose `platform_message_id`, or one of
+/// whose recorded chunk ids (`metadata_json.platform_message_ids`), is
+/// `platform_message_id`, as Python's `get_message_by_platform_id`
+/// (`storage/communications.py:520`) finds it. `platform_destination` and `direction`
+/// narrow the match only when given; the destination is compared with
+/// `metadata_json->>'platform_destination'`. Python's statement has no `ORDER BY`, so of
+/// several matches one is returned in no stated order.
+pub async fn message_by_platform_id(
+    pool: &Pool,
+    channel_name: &str,
+    platform_message_id: &str,
+    platform_destination: Option<&str>,
+    direction: Option<Direction>,
+) -> Result<Option<CommsMessage>, StoreError> {
+    // RED stub: the read lands with GREEN.
+    let _ = (
+        pool,
+        channel_name,
+        platform_message_id,
+        platform_destination,
+        direction,
+    );
+    Ok(None)
+}
+
+/// Insert `message` in the caller's transaction, or yield to the platform duplicate already
+/// stored, as Python's `_insert_message` (`storage/communications.py:415`) does: the
+/// platform key is scoped to the destination (`ON CONFLICT (channel_id,
+/// (COALESCE(metadata_json->>'platform_destination', '')), platform_message_id) WHERE
+/// platform_message_id IS NOT NULL DO NOTHING`), and a skipped insert reads the row holding
+/// that key, the destination compared as Python's `str()` spells it (absent or null is
+/// `''`). Returns the stored row and whether this call inserted it; `Insert` when neither
+/// happened. `created_at` is the column default, as Python leaves it.
+pub async fn insert_message_in(
+    tx: &Transaction<'_>,
+    message: &CommsMessage,
+) -> Result<(CommsMessage, bool), StoreError> {
+    // RED stub: the insert lands with GREEN.
+    let _ = (tx, message);
+    Err(StoreError::Insert)
 }
