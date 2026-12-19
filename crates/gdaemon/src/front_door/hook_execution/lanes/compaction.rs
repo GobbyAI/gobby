@@ -11,10 +11,18 @@ use gobby_ingress::pipeline::compaction::{CompactionReader, UnboundCompactionRea
 use gobby_ingress::sessions::lookup::BoundSession;
 use gobby_sessions::hook_rows::HookMutationScope;
 
-use super::{CompactionDelivery, CompactionPart, HelpRoutingSource, LaneHandles};
+use super::{
+    CompactionDelivery, CompactionPart, HelpRoutingSource, LaneHandles, TurnComposer, WorkerHandoff,
+};
 use crate::hook_handlers::compaction::CompactionPorts;
 
-pub(super) fn part(_handles: &LaneHandles) -> Arc<dyn CompactionPart> {
+/// The part records submits through `turns` and boundaries through `worker_handoff`; unbound,
+/// it calls neither.
+pub(super) fn part(
+    _handles: &LaneHandles,
+    _turns: Arc<dyn TurnComposer>,
+    _worker_handoff: Arc<dyn WorkerHandoff>,
+) -> Arc<dyn CompactionPart> {
     Arc::new(UnboundCompaction)
 }
 

@@ -168,6 +168,8 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         live_decision_id: live.map(str::to_owned),
         platform_session_id: session,
         verified_agent,
+        agent_run: false,
+        peer: None,
         scope,
         hub: hub
             .as_deref()
@@ -276,6 +278,14 @@ async fn settle(
             tracing::warn!(target: LOG, "retrying hook after rule evaluation timeout: {message}");
             release(claim).await;
             answer::retry("adapter_timeout")
+        }
+        Err(error @ AdapterExecutionError::Forbidden { .. }) => {
+            processed(
+                claim,
+                answer::exception(hook_type, critical, &error.to_string()),
+                hook_type,
+            )
+            .await
         }
         Err(
             AdapterExecutionError::InvalidRequest { message }

@@ -4,8 +4,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_agents::turn::TurnEvidence;
 use gobby_core::family::{ConfigEpoch, config_channel};
@@ -32,6 +34,9 @@ use gobby_workflows::event::{
 use serde_json::{Map, json};
 
 use super::{EXTERNAL, HUB, Hub, PROJECT, Parts, Recorder, SESSION, allow, uuid};
+
+#[path = "seam/rule_driver.rs"]
+mod rule_driver;
 
 /// The serve.rs line budget the seam family shares.
 const SERVE_CAP: usize = 996;
@@ -211,6 +216,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "trait BackgroundWaits",
         "trait CompactionDelivery",
         "trait CompactionPart",
+        "use DoorRuleDriver",
         "trait HelpRoutingSource",
         "struct HoldInput",
         "trait HoldOpen",
@@ -282,6 +288,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "fnsweep<'a>(&'a self,scope:&'aEpochScope,mode:SweepMode)",
         "pubhold_open_interactions:Option<Arc<dynInteractions>>",
         "pubbroker:BroadcastBroker",
+        "pubattention:Arc<AttentionStore>",
         "pubtraitToolAttribution:SkillMetadataSource+Sync{",
         "fnnormalize<'a>(&'aself,scope:EpochScope,event:&'amutHookEvent)",
     ] {
@@ -297,6 +304,13 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         .find("tool_attribution::services(&handles,Arc::clone(&worker_handoff))")
         .context("attribution takes the worker handoff")?;
     assert!(first < services);
+    // So does the compaction part, with the one turn composer the lanes expose.
+    for step in [
+        "letturns=",
+        "compaction::part(&handles,Arc::clone(&turns),Arc::clone(&worker_handoff))",
+    ] {
+        assert!(build.contains(step), "build runs `{step}`");
+    }
 
     let mut lane_files: Vec<&str> = lanes
         .lines()
@@ -312,7 +326,9 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
             "hold_open",
             "observation",
             "preparation",
+            "project_reads",
             "prompt",
+            "rule_driver",
             "session_end",
             "session_start",
             "session_start_response",
@@ -346,6 +362,7 @@ fn one_production_site_builds_the_daemon_wide_hook_owners() -> Result<()> {
         ["LiveWakeDispatcher", "::default()"],
         ["RecoveryJobs", "::new()"],
         ["SessionCoordinator", "::default()"],
+        ["AttentionStore", "::"],
     ] {
         let call = owner.concat();
         let sites: Vec<(String, usize)> = sources
@@ -403,7 +420,7 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
         "lethold_open_interactions=interactions(ctx,parts).await;",
         "parts.extensions.insert(LaneHandles{drain:drain.clone(),hold_open_interactions,..handles})",
         "lifecycle_feeds(ctx,parts,&door)",
-        "HookDoorHandoff(Mutex::new(Some(ServedDoor{door,drain})))",
+        "HookDoorHandoff(Mutex::new(Some(ServedDoor{",
     ] {
         let at = install
             .find(step)
@@ -450,6 +467,67 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
         "&BTreeMap<String,RouteBackend>,Option<Arc<dynPreDispatch>>,&mutExtensions)\
          ->Option<Arc<dynPreDispatch>>"
     );
+    Ok(())
+}
+
+/// The lanes' attention store publishes through the daemon's one frame publisher.
+#[test]
+fn the_lanes_attention_store_publishes_through_the_daemon() -> Result<()> {
+    let door = source("src/serve/hook_door.rs")?;
+    let handles = squeezed(body(&door, "fn lane_handles(")?);
+    assert!(handles.contains(
+        "attention:Arc::new(AttentionStore::with_frame_publisher(Arc::clone(&inputs.pool),\
+         ||(Utc::now(),Instant::now()),Arc::clone(&parts.publisher)"
+    ));
+    Ok(())
+}
+
+/// A served door that never reaches shutdown still drains its audit and stops recovery, when a
+/// runtime is there to run it.
+#[test]
+fn a_dropped_served_door_still_shuts_down() -> Result<()> {
+    let door = source("src/serve/hook_door.rs")?;
+    let dropped = squeezed(body(&door, "impl Drop for ServedDoor {")?);
+    for step in ["Handle::try_current()", ".spawn(shutdown(Some("] {
+        assert!(dropped.contains(step), "the drop runs `{step}`");
+    }
+    assert!(!dropped.contains("block_on"), "a drop never blocks");
+    Ok(())
+}
+
+/// Guard: the door's rule pass and the lanes resolve a hook's project through one function.
+#[test]
+fn one_function_resolves_a_hooks_project() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/front_door");
+    let mut sources = Vec::new();
+    production_sources(&root, &mut sources)?;
+    let sites: Vec<String> = sources
+        .iter()
+        .filter(|(_, text)| text.contains("resolve_hook_project("))
+        .filter_map(|(path, _)| Some(path.strip_prefix(&root).ok()?.display().to_string()))
+        .collect();
+    assert_eq!(sites, ["hook_execution/lanes/project_reads.rs"]);
+    let execution = source("src/front_door/hook_execution.rs")?;
+    assert!(body(&execution, "async fn pass(")?.contains("resolve_project("));
+    Ok(())
+}
+
+/// Guard: only the front door's kernel observation makes a verified peer.
+#[test]
+fn one_production_site_verifies_a_socket_peer() -> Result<()> {
+    let call = ["VerifiedSocketPeer", "::new("].concat();
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut sites = Vec::new();
+    for member in ["gdaemon/src", "gingress/src"] {
+        let root = crates.join(member);
+        let mut sources = Vec::new();
+        production_sources(&root, &mut sources)?;
+        for (path, text) in &sources {
+            let relative = path.strip_prefix(&root)?.display().to_string();
+            sites.extend(text.matches(&call).map(|_| format!("{member}/{relative}")));
+        }
+    }
+    assert_eq!(sites, ["gdaemon/src/front_door/peer_identity.rs"]);
     Ok(())
 }
 
@@ -547,6 +625,11 @@ fn handles(hub: &Hub) -> Result<LaneHandles> {
         coordinator: Arc::new(SessionCoordinator::default()),
         hold_open_interactions: None,
         broker: BroadcastBroker::default(),
+        attention: Arc::new(AttentionStore::new(
+            Arc::clone(&hub.pool),
+            || (chrono::Utc::now(), Instant::now()),
+            |_frame| Box::pin(async {}),
+        )),
     })
 }
 

@@ -4,8 +4,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use chrono::Utc;
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{ContextParts, Extensions, FamilyContext};
@@ -166,6 +168,11 @@ fn lane_handles(
         coordinator: Arc::new(SessionCoordinator::default()),
         hold_open_interactions: None,
         broker: BroadcastBroker::clone(&*broker?),
+        attention: Arc::new(AttentionStore::new(
+            Arc::clone(&inputs.pool),
+            || (Utc::now(), Instant::now()),
+            |_frame| Box::pin(async {}),
+        )),
     })
 }
 

@@ -12,7 +12,7 @@ use gobby_sessions::{
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::Mutex};
 use uuid::Uuid;
 
 use super::{DispatchError, json_truthy};
@@ -61,7 +61,7 @@ pub struct VerifiedPostCompact {
 
 #[derive(Default)]
 pub struct CompactionOwnership {
-    sessions: HashMap<CompactionKey, SessionState>,
+    sessions: Mutex<HashMap<CompactionKey, SessionState>>,
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -117,7 +117,7 @@ fn has_transcript(event: &HookEvent) -> bool {
 
 impl CompactionOwnership {
     pub fn route<'a>(
-        &'a mut self,
+        &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
         received_at: OffsetDateTime,
@@ -132,7 +132,7 @@ impl CompactionOwnership {
     }
 
     pub(super) fn route_in_project<'a>(
-        &'a mut self,
+        &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
         project: Option<Uuid>,
@@ -156,8 +156,9 @@ impl CompactionOwnership {
                 HookEventType::PreCompact | HookEventType::PostCompact
             ) || (event.event_type == HookEventType::SessionStart
                 && event.data.get("source").and_then(Value::as_str) == Some("compact"));
+            let mut sessions = self.sessions.lock().await;
             if compaction {
-                let state = match self.sessions.entry(key) {
+                let state = match sessions.entry(key) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         let baseline = if matches!(scope, EpochScope::Remote(_)) {
@@ -211,7 +212,7 @@ impl CompactionOwnership {
                     None,
                 ));
             }
-            let Some(state) = self.sessions.get_mut(&key) else {
+            let Some(state) = sessions.get_mut(&key) else {
                 return Ok(Default::default());
             };
             let Some(held_since) = state.held_since else {
