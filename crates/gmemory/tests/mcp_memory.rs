@@ -2,8 +2,10 @@
 //!
 //! Python's tool is src/gobby/mcp_proxy/tools/memory.py:356-425. Named native differences: a
 //! fault answers fixed text; a caller without a verified identity is refused, daemon-owned work
-//! included; and a session or agent that names another session is answered and counted, with
-//! nothing recorded on that session, where Python records the fetch on it.
+//! included; a session or agent that names another session is answered and counted, with
+//! nothing recorded on that session, where Python records the fetch on it; `#N` names a session
+//! of the caller's project, where Python records nothing for it; and a session id prefix names
+//! no session, where Python resolves it.
 
 use gobby_core::{
     mcp::{LauncherScope, ToolCaller, ToolContext},
@@ -196,22 +198,29 @@ async fn records(db: &RunDatabase, session: &str) -> Value {
 #[tokio::test]
 async fn get_memory_records_access() {
     let (db, family) = seeded().await;
-    let [older, newest, unrelated] = [
+    let [older, newest, unrelated, closed] = [
         "00000000-0000-4000-8000-00000000a5e1",
         "00000000-0000-4000-8000-00000000a5e2",
         "00000000-0000-4000-8000-00000000a5e3",
+        "00000000-0000-4000-8000-00000000a5e4",
     ];
-    // The caller's newest claim is in another project: Python lists a session's claims without a
-    // project filter. Another session's claim is newer still.
+    // The caller's newest open claim is in another project: Python lists a session's claims
+    // without a project filter. Another session's claim and the caller's closed one are newer
+    // still.
     execute(
         &db,
         format!(
-            "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id, updated_at)
+            "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id, updated_at,
+                                closed_at)
              VALUES
-                ('{older}', '{PROJECT}', 'Older claim', 1, '{SESSION}', '2026-01-01T00:00:00Z'),
-                ('{newest}', '{ELSEWHERE}', 'Newest claim', 1, '{SESSION}', '2026-01-02T00:00:00Z'),
+                ('{older}', '{PROJECT}', 'Older claim', 1, '{SESSION}', '2026-01-01T00:00:00Z',
+                 NULL),
+                ('{newest}', '{ELSEWHERE}', 'Newest claim', 1, '{SESSION}', '2026-01-02T00:00:00Z',
+                 NULL),
                 ('{unrelated}', '{PROJECT}', 'Not theirs', 2, '{OTHER_SESSION}',
-                 '2026-01-03T00:00:00Z');"
+                 '2026-01-03T00:00:00Z', NULL),
+                ('{closed}', '{PROJECT}', 'Closed claim', 3, '{SESSION}', '2026-01-04T00:00:00Z',
+                 '2026-01-04T00:00:00Z');"
         ),
     )
     .await;
