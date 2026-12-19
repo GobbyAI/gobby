@@ -117,3 +117,7 @@ path = "tests/close_snapshot.rs"
 [[test]]
 name = "landing_freeze"
 path = "tests/landing_freeze.rs"
+
+[[test]]
+name = "landing_freeze_tool"
+path = "tests/landing_freeze_tool.rs"
