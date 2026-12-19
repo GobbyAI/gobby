@@ -1,8 +1,17 @@
 //! Python's `gobby.plans.symbol_index_scope`: the filesystem root and code-index projects a
 //! symbol validation reads, and the index reads it needs. The reads are a trait, as Python's
 //! `SymbolIndexStorage` is a Protocol; the code index owns the real implementation.
+//!
+//! Named differences from Python, both about unusual project roots:
+//! - D2: the overlay id hashes the lossy UTF-8 form of the root, as the code index does, so it
+//!   differs for a root that is not valid UTF-8.
+//! - D3: a leading `~` in the root expands to the user's home, but `~user` stays literal.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use gobby_core::{deployment::resolve_user_path, project::code_index_id_for_canonical_root};
+
+use super::strip;
 
 /// Python's `SymbolValidationScope`: where target files are read, and which code-index projects
 /// describe them.
@@ -99,8 +108,15 @@ pub fn visible_indexed_file<S: SymbolIndexStorage + ?Sized>(
     scope: &SymbolValidationScope,
     file_path: &str,
 ) -> Result<(String, Option<IndexedFile>), IndexReadError> {
-    let _ = (storage, scope, file_path);
-    Err(IndexReadError(String::new()))
+    let indexed_file = storage.get_file(&scope.primary_project_id, file_path)?;
+    if indexed_file.is_none()
+        && scope.parent_project_id.is_some()
+        && let Some((project_id, pinned)) =
+            storage.get_pinned_file(&scope.primary_project_id, file_path)?
+    {
+        return Ok((project_id, Some(pinned)));
+    }
+    Ok((scope.primary_project_id.clone(), indexed_file))
 }
 
 /// Python's `resolve_validation_scope`. An isolated checkout (both parent fields present)
@@ -112,6 +128,62 @@ pub fn resolve_validation_scope(
     context: Option<&ProjectContext>,
     expected_project_id: Option<&str>,
 ) -> Result<SymbolValidationScope, String> {
-    let _ = (context, expected_project_id);
-    Err(String::new())
+    let Some(context) = context else {
+        return Err("project context is missing".to_owned());
+    };
+    let (Some(project_id), Some(project_path)) = (
+        nonempty_context_string(&context.id),
+        nonempty_context_string(&context.project_path),
+    ) else {
+        return Err("project context requires id and project_path".to_owned());
+    };
+    let has_parent_id = context.parent_project_id != ContextValue::Absent;
+    let has_parent_path = context.parent_project_path != ContextValue::Absent;
+    if has_parent_id != has_parent_path {
+        return Err(
+            "isolation context requires parent_project_id and parent_project_path together"
+                .to_owned(),
+        );
+    }
+
+    // Python's `_canonical_root`: `expanduser().resolve()`, which never fails non-strict.
+    let filesystem_root = resolve_user_path(Path::new(project_path));
+    let mut logical_project_id = project_id;
+    let mut primary_project_id = project_id.to_owned();
+    let mut parent_project_id = None;
+    if has_parent_id {
+        let (Some(parent_id), Some(_)) = (
+            nonempty_context_string(&context.parent_project_id),
+            nonempty_context_string(&context.parent_project_path),
+        ) else {
+            return Err("isolation parent fields must be non-empty strings".to_owned());
+        };
+        if project_id != parent_id {
+            return Err("isolation context id does not match parent_project_id".to_owned());
+        }
+        logical_project_id = parent_id;
+        primary_project_id = code_index_id_for_canonical_root(&filesystem_root);
+        parent_project_id = Some(parent_id.to_owned());
+    }
+
+    if let Some(expected) = expected_project_id
+        && expected != logical_project_id
+    {
+        return Err(format!(
+            "project context does not match the requested logical project {expected}"
+        ));
+    }
+    Ok(SymbolValidationScope {
+        filesystem_root,
+        primary_project_id,
+        parent_project_id,
+    })
+}
+
+/// Python's `_nonempty_context_string`: a string, stripped, and not empty.
+fn nonempty_context_string(value: &ContextValue) -> Option<&str> {
+    match value {
+        ContextValue::Text(text) => Some(strip(text)).filter(|stripped| !stripped.is_empty()),
+        ContextValue::Absent | ContextValue::NonText => None,
+    }
 }

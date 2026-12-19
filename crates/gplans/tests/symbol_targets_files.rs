@@ -192,6 +192,7 @@ struct ScopeExpected {
     project_ids: Vec<Primary>,
 }
 
+/// `{overlay}` in an expected id or error names the overlay id of the canonical `repo`.
 struct ScopeCase {
     name: &'static str,
     context: Option<ProjectContext>,
@@ -300,6 +301,29 @@ fn file_cases() -> Vec<FileCase> {
                 Some("retired"),
                 [true, false, true],
                 "src/gone/deep/x.py::*",
+            )],
+            fake: Fake {
+                files: HashMap::from([]),
+                pins: HashMap::from([]),
+                symbols: HashMap::from([]),
+                file_error: Some("unread"),
+                pin_error: None,
+                symbols_error: None,
+            },
+            expected: vec![],
+        },
+        FileCase {
+            name: "executed_whole_file_delete_below_a_regular_file",
+            file_path: "src/a.py/x.py",
+            parent: false,
+            completed: &[],
+            targets: vec![target(
+                "1.1",
+                "src/a.py/x.py",
+                None,
+                Some("retired"),
+                [true, false, true],
+                "src/a.py/x.py::*",
             )],
             fake: Fake {
                 files: HashMap::from([]),
@@ -2286,8 +2310,8 @@ fn scope_cases(base: &Path) -> Vec<ScopeCase> {
                 text(base, "p1"),
                 text(base, "{base}/repo"),
             ),
-            expected_project_id: Some("overlay"),
-            expected: Err("project context does not match the requested logical project overlay"),
+            expected_project_id: Some("{overlay}"),
+            expected: Err("project context does not match the requested logical project {overlay}"),
         },
     ]
 }
@@ -2305,10 +2329,14 @@ fn resolve_validation_scope_matches_python() {
     let base = build_tree(dir.path(), &tree());
     let mut failures = Vec::new();
     let mut failed = Vec::new();
+    let repo_overlay = code_index_id_for_canonical_root(&base.join("repo"));
     let all = scope_cases(&base);
     let count = all.len();
     for case in &all {
-        let actual = resolve_validation_scope(case.context.as_ref(), case.expected_project_id);
+        let expected_id = case
+            .expected_project_id
+            .map(|id| id.replace("{overlay}", &repo_overlay));
+        let actual = resolve_validation_scope(case.context.as_ref(), expected_id.as_deref());
         let expected = case.expected.as_ref().map(|expected| {
             let root = base.join(expected.root);
             let overlay = code_index_id_for_canonical_root(&root);
@@ -2331,7 +2359,7 @@ fn resolve_validation_scope_matches_python() {
                 scope == want
                     && scope.project_ids() == ids.iter().map(String::as_str).collect::<Vec<_>>()
             }
-            (Err(error), Err(want)) => error.as_str() == **want,
+            (Err(error), Err(want)) => *error == want.replace("{overlay}", &repo_overlay),
             _ => false,
         };
         if !matches {
