@@ -11,7 +11,9 @@ use crate::{
     completion::SectionCompletion,
     semantic_lint::{SemanticLintResult, lint_plan_document},
     symbol_targets::{
-        ProjectContext, SymbolIndexStorage, SymbolValidationResult, skipped_symbol_validation,
+        CONSUMER_COVERAGE, ContextValue, ProjectContext, SymbolIndexStorage,
+        SymbolValidationOptions, SymbolValidationResult, skipped_symbol_validation,
+        validate_symbol_targets,
     },
     validation::{PlanStructure, PlanStructureError, validate_implementation_structure},
 };
@@ -52,10 +54,37 @@ impl ReadyForLint<'_> {
         code_index: Option<&S>,
         options: &PlanValidationOptions<'_>,
     ) -> PlanValidation {
-        let _ = (context, code_index, options);
+        // Python builds the lint root from the raw path text; only the symbol scope strips it.
+        let project_root = context.and_then(|context| match &context.project_path {
+            ContextValue::Text(text) => Some(Path::new(text)),
+            ContextValue::Absent | ContextValue::NonText => None,
+        });
+        let semantic_lint = self.semantic_lint(project_root);
+        let symbol_validation = if semantic_lint.valid() {
+            let completed_section_ids = self
+                .completed
+                .union(&self.executed)
+                .map(|id| (*id).to_owned())
+                .collect();
+            validate_symbol_targets(
+                &self.structure.lines,
+                &self.structure.sections,
+                context,
+                code_index,
+                &SymbolValidationOptions {
+                    expected_project_id: options.expected_project_id,
+                    required: options.require_symbol_validation,
+                    consumer_coverage_blocking: options.consumer_coverage_blocking
+                        || self.structure.has_manifest_entries,
+                    completed_section_ids: &completed_section_ids,
+                },
+            )
+        } else {
+            skipped_symbol_validation()
+        };
         PlanValidation {
-            semantic_lint: SemanticLintResult::default(),
-            symbol_validation: skipped_symbol_validation(),
+            semantic_lint,
+            symbol_validation,
         }
     }
 }
@@ -89,14 +118,32 @@ impl PlanValidation {
     /// The lint errors, or the blocking symbol messages when lint found none.
     #[must_use]
     pub fn errors(&self) -> Vec<String> {
-        Vec::new()
+        let mut errors = self.semantic_lint.errors();
+        errors.extend(
+            self.symbol_validation
+                .errors()
+                .into_iter()
+                .map(str::to_owned),
+        );
+        errors
     }
 
     /// The lint warnings, then the non-blocking consumer-coverage messages. Other non-blocking
     /// symbol issues stay in `symbol_validation`.
     #[must_use]
     pub fn warnings(&self) -> Vec<String> {
-        Vec::new()
+        let coverage = self
+            .symbol_validation
+            .issues
+            .iter()
+            .filter(|issue| issue.code == CONSUMER_COVERAGE && !issue.blocking)
+            .map(|issue| issue.message.clone());
+        self.semantic_lint
+            .warnings
+            .iter()
+            .cloned()
+            .chain(coverage)
+            .collect()
     }
 }
 

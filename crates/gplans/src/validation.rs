@@ -146,7 +146,7 @@ pub fn validate_implementation_structure<'a>(
         details,
         lines: source.lines,
         sections: outline.sections,
-        has_manifest_entries: false,
+        has_manifest_entries: !manifest.entries.is_empty(),
     })
 }
 
