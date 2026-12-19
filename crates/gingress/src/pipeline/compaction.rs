@@ -1,6 +1,6 @@
 //! Per-manager state for deferred Claude compaction deliveries.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
@@ -82,7 +82,10 @@ struct SessionState {
     holds: u64,
     verified: Option<String>,
     unknown_since: Option<OffsetDateTime>,
-    manual_pre_ran: bool,
+    /// When the hook behind this baseline was received. None once the session has settled.
+    baseline_at: Option<OffsetDateTime>,
+    /// The manual PreCompacts run since the last settle.
+    manual_pres: u64,
 }
 
 const GRACE: Duration = Duration::seconds(120);
@@ -167,7 +170,7 @@ impl CompactionOwnership {
             if compaction {
                 let known = self.sessions().contains_key(&key);
                 let first = if known {
-                    SessionState::default()
+                    None
                 } else {
                     let baseline = if matches!(scope, EpochScope::Remote(_)) {
                         None
@@ -179,29 +182,45 @@ impl CompactionOwnership {
                             fresh: false,
                         })
                     };
-                    match baseline {
+                    Some(match baseline {
                         Some(scan) => SessionState {
                             verified: scan.newest,
+                            baseline_at: Some(received_at),
                             ..Default::default()
                         },
                         None => SessionState {
                             unknown_since: Some(received_at.saturating_sub(Duration::nanoseconds(
                                 i64::from(received_at.nanosecond() % 1_000_000),
                             ))),
+                            baseline_at: Some(received_at),
                             ..Default::default()
                         },
+                    })
+                };
+                // Routes can race on the first baseline. The earliest hook's stays, since a
+                // later scan can already see the boundary the session has yet to settle.
+                let mut sessions = self.sessions();
+                let state = match sessions.entry(key) {
+                    Entry::Vacant(entry) => entry.insert(first.unwrap_or_default()),
+                    Entry::Occupied(entry) => {
+                        let state = entry.into_mut();
+                        if let Some(first) = first
+                            && state.baseline_at > first.baseline_at
+                        {
+                            state.verified = first.verified;
+                            state.unknown_since = first.unknown_since;
+                            state.baseline_at = first.baseline_at;
+                        }
+                        state
                     }
                 };
-                // Another route may have taken the first hold during the scan; its baseline stays.
-                let mut sessions = self.sessions();
-                let state = sessions.entry(key).or_insert(first);
                 if event.event_type == HookEventType::PreCompact
                     && event
                         .data
                         .get("trigger")
                         .is_some_and(|trigger| trigger.as_str() != Some("auto"))
                 {
-                    state.manual_pre_ran = true;
+                    state.manual_pres += 1;
                     return Ok(Default::default());
                 }
                 match event.event_type {
@@ -210,7 +229,7 @@ impl CompactionOwnership {
                     HookEventType::PostCompact => state.post = Some((event.clone(), received_at)),
                     _ => return Ok(Default::default()),
                 }
-                state.held_since = Some(received_at);
+                state.held_since = state.held_since.max(Some(received_at));
                 state.holds += 1;
                 return Ok((
                     CompactionRoute {
@@ -225,9 +244,9 @@ impl CompactionOwnership {
                     || BoundaryQuery::After(state.verified.clone()),
                     BoundaryQuery::Since,
                 );
-                Some((state.held_since?, state.holds, query))
+                Some((state.held_since?, state.holds, state.manual_pres, query))
             });
-            let Some((held_since, holds, query)) = held else {
+            let Some((held_since, holds, manual_pres, query)) = held else {
                 return Ok(Default::default());
             };
             // A remote path can coincide with a readable hub path. Do not pass
@@ -245,7 +264,7 @@ impl CompactionOwnership {
                 // Another route settled this hold during the scan.
                 return Ok(Default::default());
             };
-            // A hold taken during the scan waits for its own boundary.
+            // A hold taken during the scan is left for a later event to settle.
             let renewed = state.holds != holds;
             let waiting = renewed || received_at - held_since < GRACE;
             let Some(scan) = scan.filter(|scan| !renewed && (scan.fresh || !waiting)) else {
@@ -256,7 +275,8 @@ impl CompactionOwnership {
                 }
                 return Ok(Default::default());
             };
-            let pre = state.pre.take().filter(|_| !state.manual_pre_ran);
+            // A manual run that came after the scan began counts for the next settle.
+            let pre = state.pre.take().filter(|_| manual_pres == 0);
             let post = state.post.take();
             let verified_post = if scan.fresh
                 && let Some((_, received_at)) = &post
@@ -271,8 +291,9 @@ impl CompactionOwnership {
             };
             let lifecycle = [pre, state.start.take(), post.map(|(event, _)| event)];
             state.held_since = None;
-            state.manual_pre_ran = false;
+            state.manual_pres -= manual_pres;
             state.unknown_since = None;
+            state.baseline_at = None;
             state.verified = scan.newest.or_else(|| state.verified.take());
             let replays = if scan.fresh {
                 lifecycle
