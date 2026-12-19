@@ -1,19 +1,35 @@
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::postgres_pool::PoolSettings;
+use gobby_core::postgres_pool::{PoolSettings, Transaction};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_ingress::handlers::skill_interceptor::{
     InstalledSkill, SkillInterceptionError, SkillMetadataSource,
 };
 use gobby_sessions::hook_rows::HookMutationScope;
+use gobby_sessions::mutate::StatusSink;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use gobby_workflows::event::{HookEventType, SessionSource};
+use gobby_workflows::seams::memory::ScriptedCheckout;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
 use super::*;
+use crate::front_door::hook_runtime::git_operation_ownership::{
+    GitOperationOwnership, GitOperationScope, HubGitOperationHost,
+};
+use crate::hook_edit_owners::HookEditOwner;
+use crate::hook_fact_reads::HookFactReads;
+use crate::hook_handlers::after_tool::AfterToolPorts;
+use crate::hook_handlers::composer::tool_ports::NativeTools;
+use crate::hook_handlers::shell_receipts::{
+    OwnedPath, ShellCheckout, ShellEdits, ShellWriteLedger,
+};
+use crate::hook_handlers::tool::{BeforeToolAdmission, BeforeToolPorts};
 
 const HUB: Uuid = Uuid::from_u128(0x81f6_1a00_0000_4000_8000_0000_0000_0001);
 const NODE: Uuid = Uuid::from_u128(0x81f6_1a00_0000_4000_8000_0000_0000_0002);
@@ -106,21 +122,21 @@ fn database() -> anyhow::Result<RunDatabase> {
 /// Run one case on a fresh migrated database with the session's variables seeded.
 fn with_pool<F>(seeded: Value, case: F) -> anyhow::Result<()>
 where
-    F: AsyncFnOnce(&Pool) -> anyhow::Result<()>,
+    F: AsyncFnOnce(&Arc<Pool>) -> anyhow::Result<()>,
 {
     let database = database()?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            let pool = Pool::build(
+            let pool = Arc::new(Pool::build(
                 database.url(),
                 PoolSettings {
                     max_size: 2,
                     application_name: "gobby-gdaemon-tool-lane-test".into(),
                     acquire_timeout: Duration::from_secs(5),
                 },
-            )?;
+            )?);
             pool.get()
                 .await?
                 .execute(
@@ -297,6 +313,223 @@ fn task_binding_start_on_another_execution_machine_is_a_handler_error() -> anyho
             other => anyhow::bail!("expected the snapshot handler error, got {other:?}"),
         }
         assert_eq!(variables(pool).await?, json!({}));
+        Ok(())
+    })
+}
+
+#[derive(Clone, Default)]
+struct LogOutput(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for LogOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("log").write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Break the variables store, run one binding call and hold its log to one value-safe line.
+fn store_failure_warns_once(kind: HookEventType, start: bool) -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        // Only the login role owns the table; the pool discards a session left outside its role.
+        pool.get()
+            .await?
+            .batch_execute(
+                "RESET ROLE; DROP TABLE session_variables CASCADE; SET ROLE gobby_daemon_runtime",
+            )
+            .await?;
+        let event = tool_event(
+            kind,
+            json!({
+                "tool_name": "private-tool",
+                "tool_input": {"command": "private-command"},
+                "verification_execution_id": "private-call"
+            }),
+        );
+        let output = LogOutput::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer({
+                let output = output.clone();
+                move || output.clone()
+            })
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let answer = services(pool, HUB)
+            .task_binding(owner(), &event, start)
+            .await;
+        drop(guard);
+
+        match answer {
+            Err(BeforeToolOwnershipError::Handler(HandlerError::Handler { message })) => {
+                assert_eq!(message, STORE_UNAVAILABLE);
+            }
+            other => anyhow::bail!("expected the store handler error, got {other:?}"),
+        }
+        let logged = String::from_utf8(output.0.lock().expect("log").clone())?;
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 1, "{logged}");
+        assert!(lines[0].contains("WARN"), "{logged}");
+        assert!(
+            lines[0].contains("Failed to update the task tool binding"),
+            "{logged}"
+        );
+        assert!(
+            lines[0].contains(&format!("session_id={SESSION}")),
+            "{logged}"
+        );
+        // The class is PostgreSQL's code for the missing table, never its message.
+        assert!(lines[0].contains("error_class="), "{logged}");
+        assert!(lines[0].contains("SQLSTATE 42P01"), "{logged}");
+        for private in [
+            "session_variables",
+            "does not exist",
+            "statement failed",
+            "SELECT",
+            "private-",
+            EXTERNAL,
+        ] {
+            assert!(!logged.contains(private), "{private}: {logged}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn task_binding_start_store_failure_warns_once_without_the_error() -> anyhow::Result<()> {
+    store_failure_warns_once(HookEventType::BeforeTool, true)
+}
+
+#[test]
+fn task_binding_completion_store_failure_warns_once_without_the_error() -> anyhow::Result<()> {
+    store_failure_warns_once(HookEventType::AfterTool, false)
+}
+
+/// Types an absent receipt owner; a call through it would be a shell write nobody owns.
+struct NoLedger;
+
+impl ShellWriteLedger for NoLedger {
+    async fn claimed_paths(
+        &self,
+        _: &Transaction<'_>,
+        _: ShellCheckout<'_>,
+    ) -> anyhow::Result<BTreeMap<String, OwnedPath>> {
+        anyhow::bail!("no ledger is bound")
+    }
+
+    async fn held_paths(
+        &self,
+        _: &Transaction<'_>,
+        _: ShellCheckout<'_>,
+        _: &BTreeSet<String>,
+    ) -> anyhow::Result<BTreeSet<String>> {
+        anyhow::bail!("no ledger is bound")
+    }
+
+    async fn record(&self, _: &Transaction<'_>, _: ShellEdits<'_>) -> anyhow::Result<()> {
+        anyhow::bail!("no ledger is bound")
+    }
+}
+
+/// The answers of the four shell receipt ports, in delivery order, with no receipt owner.
+async fn answers_without_receipts(
+    pool: &Arc<Pool>,
+    binding: Option<WakeBinding<'_>>,
+) -> [(&'static str, Result<Option<String>, HandlerError>); 4] {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status: StatusSink = Arc::new(|_| {});
+    let edits = HookEditOwner::new(Arc::clone(pool), ScriptedCheckout::default, None);
+    let reads = HookFactReads::new(
+        Arc::clone(pool),
+        EpochScope::Local,
+        PROJECT,
+        SESSION,
+        Some(HUB),
+        deadline,
+        ScriptedCheckout::default,
+    );
+    let git = HubGitOperationHost::new(
+        Arc::clone(pool),
+        &reads,
+        GitOperationScope {
+            session_id: SESSION,
+            machine_id: HUB,
+        },
+        deadline,
+    );
+    let services = services(pool, HUB);
+    let tools = NativeTools::<_, NoLedger> {
+        pool,
+        status: &status,
+        edits: &edits,
+        receipts: None,
+        git: GitOperationOwnership::new(&git),
+        services: &services,
+        skills: &NoAttribution,
+        catalog: "{}",
+        admission: BeforeToolAdmission {
+            session_id: Some(SESSION),
+            execution_id: Some("call".into()),
+            ..BeforeToolAdmission::default()
+        },
+        binding,
+        epoch: EpochScope::Local,
+        deadline,
+    };
+    let data = json!({"tool_name": "Bash", "tool_input": {"command": "true"}});
+    let before = tool_event(HookEventType::BeforeTool, data.clone());
+    let after = tool_event(HookEventType::AfterTool, data);
+    let session = SESSION.to_string();
+    [
+        (
+            "begin",
+            tools
+                .begin_shell_receipt(&before, SESSION)
+                .await
+                .map(|()| None),
+        ),
+        ("job_tree", tools.receipt_job_tree(&after, &session).await),
+        (
+            "record",
+            tools
+                .record_worktree_shell_writes(&after, &session, None)
+                .await
+                .map(|()| None),
+        ),
+        (
+            "adopt",
+            tools
+                .adopt_shell_writes(&after, &session, None)
+                .await
+                .map(|()| None),
+        ),
+    ]
+}
+
+#[test]
+fn absent_receipt_owner_leaves_shell_receipts_untouched() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        assert_eq!(
+            answers_without_receipts(pool, Some(owner())).await,
+            ["begin", "job_tree", "record", "adopt"].map(|port| (port, Ok(None)))
+        );
+        assert_eq!(variables(pool).await?, json!({}));
+        Ok(())
+    })
+}
+
+#[test]
+fn absent_receipt_owner_still_requires_the_admitted_session() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        for (port, answer) in answers_without_receipts(pool, None).await {
+            assert!(
+                matches!(answer, Err(HandlerError::SeamUnavailable { .. })),
+                "{port}: {answer:?}"
+            );
+        }
         Ok(())
     })
 }
