@@ -13,7 +13,9 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
+use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use tempfile::TempDir;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::WorktreeLane;
@@ -22,6 +24,7 @@ use crate::hook_handlers::composer::worktree_ports::WorktreeServices;
 use crate::hook_handlers::worktree::native::{Owner, Registry};
 use crate::hook_handlers::worktree::{
     BranchMode, CreateCheckout, CreateProject, HookScope, PinnedBase, Record, WorktreePorts,
+    worktree_create,
 };
 
 const HUB: Uuid = Uuid::from_u128(0x81f7_0000_0000_4000_8000_0000_0000_0001);
@@ -367,6 +370,81 @@ async fn project_metadata_is_copied_into_a_new_checkout() {
     assert!(checkout.join(".gobby/project.json").is_file());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_with_the_hub_down_is_blocked_without_naming_its_address() {
+    use gobby_ingress::seams::HandlerError;
+
+    let repo = Repo::new(&metadata());
+    let lane = WorktreeLane::new(idle_pool(), &repo.home, HUB);
+    let mut event = HookEvent {
+        event_type: HookEventType::WorktreeCreate,
+        session_id: "fixture-session".into(),
+        source: SessionSource::Claude,
+        timestamp: OffsetDateTime::UNIX_EPOCH,
+        machine_id: None,
+        project_id: None,
+        user_id: None,
+        task_id: None,
+        workflow_id: None,
+        cwd: Some(repo.root.display().to_string()),
+        data: Default::default(),
+        metadata: Default::default(),
+        lifecycle: Default::default(),
+    };
+    event.data.insert("name".into(), "topic".into());
+    let result = worktree_create(&mut event, &lane.ports(Some((OWNER, &repo.root)))).await;
+    assert!(
+        matches!(
+            &result,
+            Err(HandlerError::Handler { message }) if message == "Worktree registry is unavailable"
+        ),
+        "{result:?}"
+    );
+    assert!(!repo.home.join("worktrees").exists());
+}
+
+/// The failure text reaches the agent's block reason, so it may not name the hub.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_hub_is_refused_without_naming_its_address() {
+    let repo = Repo::new(&metadata());
+    let registry = repo.registry();
+    let path = repo.home.join("worktrees/repo/topic");
+    let row = record(LOCAL_ROW, &path, "topic");
+    let project = repo.project();
+    let base = PinnedBase {
+        branch: "main".into(),
+        commit: repo.head.clone(),
+    };
+    let request = CreateCheckout {
+        project: &project,
+        name: "topic",
+        path: &path,
+        base: &base,
+        mode: BranchMode::Create,
+    };
+    let errors = [
+        registry.acquire(OWNER, &path, None).err(),
+        registry.replace(OWNER, None, &request).err(),
+        registry.foreign(&path).await.err(),
+        registry.record(&path).await.err(),
+        registry.occupied(&path, None, None).await.err(),
+        registry.delete(LOCAL_ROW).await.err(),
+    ];
+    for error in errors {
+        assert_eq!(
+            error.expect("the hub is unreachable").0,
+            "Worktree registry is unavailable"
+        );
+    }
+    let error = registry
+        .clean_cargo(OWNER, &row)
+        .expect_err("the hub is unreachable");
+    assert_eq!(
+        error.0,
+        "agent_build.build_root could not be read or is invalid"
+    );
+}
+
 fn database() -> anyhow::Result<RunDatabase> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
@@ -465,10 +543,19 @@ fn the_registry_reads_and_writes_this_hubs_rows_at_python_sql() -> anyhow::Resul
 
         // get_by_branch and get_by_path: this machine's rows only.
         assert_eq!(
-            registry.branch(PROJECT, "feat/a").await,
+            registry
+                .branch(PROJECT, "feat/a")
+                .await
+                .expect("branch lookup"),
             Some(record(LOCAL_ROW, &a, "feat/a"))
         );
-        assert_eq!(registry.branch(PROJECT, "absent").await, None);
+        assert_eq!(
+            registry
+                .branch(PROJECT, "absent")
+                .await
+                .expect("branch lookup"),
+            None
+        );
         assert_eq!(
             registry.record(&a).await.expect("a lookup"),
             Some(record(LOCAL_ROW, &a, "feat/a"))

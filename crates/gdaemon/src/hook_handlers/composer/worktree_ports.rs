@@ -15,7 +15,7 @@ use crate::hook_handlers::worktree::{
 pub trait WorktreeServices: Registry + Sync {
     fn project<'a>(&'a self, cwd: Option<&'a Path>) -> BoxFut<'a, Effect<Option<CreateProject>>>;
     fn base<'a>(&'a self, project: &'a CreateProject) -> BoxFut<'a, Effect<PinnedBase>>;
-    fn branch<'a>(&'a self, project: Uuid, name: &'a str) -> BoxFut<'a, Option<Record>>;
+    fn branch<'a>(&'a self, project: Uuid, name: &'a str) -> BoxFut<'a, Effect<Option<Record>>>;
     fn checkout_head<'a>(
         &'a self,
         project: &'a CreateProject,
@@ -104,7 +104,7 @@ impl<R: WorktreeServices, I: ProviderHookInstaller> WorktreePorts for NativeWork
         self.registry.base(project).await
     }
 
-    async fn find_branch(&self, project: Uuid, name: &str) -> Option<Record> {
+    async fn find_branch(&self, project: Uuid, name: &str) -> Effect<Option<Record>> {
         self.registry.branch(project, name).await
     }
 
@@ -131,19 +131,12 @@ impl<R: WorktreeServices, I: ProviderHookInstaller> WorktreePorts for NativeWork
 
     async fn remove_missing_registration(
         &self,
-        project: &CreateProject,
+        _: &CreateProject,
         name: &str,
         commit: &str,
     ) -> Effect<()> {
-        let id = project.project_id.ok_or_else(unavailable)?;
-        let record = self.registry.branch(id, name).await;
         let local = self.local()?;
-        blocking(|| {
-            if let Some(record) = &record {
-                local.clear_missing_registration(record, commit)?;
-            }
-            local.clear_missing_branch(name, commit)
-        })
+        blocking(|| local.clear_missing_branch(name, commit))
     }
 
     /// Python's `generate_worktree_path`: the managed root, the repository's folder name, then

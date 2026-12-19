@@ -24,7 +24,6 @@ enum Access {
 
 struct Records {
     access: Access,
-    fail_cargo: bool,
     trace: RefCell<Vec<(&'static str, Owner)>>,
 }
 
@@ -32,7 +31,6 @@ impl Default for Records {
     fn default() -> Self {
         Self {
             access: Access::Vacant,
-            fail_cargo: false,
             trace: RefCell::default(),
         }
     }
@@ -61,11 +59,7 @@ impl Registry for Records {
     fn clean_cargo(&self, owner: Owner, record: &Record) -> Effect<()> {
         assert_eq!(record.id, RECORD);
         self.trace.borrow_mut().push(("cargo", owner));
-        if self.fail_cargo {
-            Err(WorktreeFailure("Cargo target cleanup failed".into()))
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
 
     fn replace(
@@ -339,40 +333,112 @@ fn reuse_rejects_changed_tip_before_creating_checkout() {
 }
 
 #[test]
-fn stale_registration_fences_cargo_before_clearing_only_that_registration() {
+fn missing_checkout_outside_the_root_is_replaced_while_a_session_is_bound_to_it() {
     let fixture = Fixture::new();
-    fixture.add();
-    fs::remove_dir_all(&fixture.checkout).expect("remove disposable fixture directory");
-    let record = fixture.record();
-    let mut registry = Records {
-        fail_cargo: true,
+    let outside = fixture.scratch().join("elsewhere");
+    let old = outside.to_str().expect("fixture path");
+    git(
+        &fixture.project.repo,
+        &["worktree", "add", "-b", BRANCH, old, &fixture.base.commit],
+    );
+    fs::remove_dir_all(&outside).expect("remove disposable fixture directory");
+    let registry = Records {
+        access: Access::Occupied,
         ..Records::default()
     };
-    let error = fixture
-        .adapter(&registry)
-        .clear_missing_registration(&record, &fixture.base.commit)
-        .expect_err("failed Cargo cleanup retains registration");
-    assert!(error.to_string().contains("Cargo target cleanup failed"));
+    let adapter = fixture.adapter(&registry);
+    adapter
+        .clear_missing_branch(BRANCH, &fixture.base.commit)
+        .expect("Python releases a missing checkout wherever it was");
+    let request = fixture.create(BranchMode::Reuse);
+    adapter
+        .create_checkout(&request)
+        .expect("Python creates without asking who was bound to the old one");
+    let stale = Record {
+        path: outside,
+        ..fixture.record()
+    };
+    let id = adapter
+        .replace_record(Some(&stale), &request)
+        .expect("the old row is replaced");
+    assert_eq!(id, NEW_RECORD);
     assert!(fixture.listed());
-    registry.fail_cargo = false;
-    fixture
-        .adapter(&registry)
-        .clear_missing_registration(&record, &fixture.base.commit)
-        .expect("clear stale registration");
+}
+
+#[test]
+fn clearing_a_branch_preserves_a_present_linked_or_moved_checkout() {
+    let fixture = Fixture::new();
+    fixture.add();
+    let registry = Records::default();
+    let adapter = fixture.adapter(&registry);
+    let commit = &fixture.base.commit;
+    let refused = |commit: &str| {
+        let error = adapter
+            .clear_missing_branch(BRANCH, commit)
+            .expect_err("the registration must stay");
+        assert!(fixture.listed());
+        error.0
+    };
+    let present = "Branch checkout is still present; registration was preserved";
+    assert_eq!(refused(commit), present);
+
+    let moved = fixture.scratch().join("moved");
+    fs::rename(&fixture.checkout, &moved).expect("move the fixture checkout");
+    std::os::unix::fs::symlink(&moved, &fixture.checkout).expect("a link in its place");
+    assert_eq!(refused(commit), "Checkout path is not a directory");
+    fs::remove_file(&fixture.checkout).expect("remove the link");
+
+    assert_eq!(
+        refused(&"0".repeat(40)),
+        "Branch registration differs from the selected commit or is locked"
+    );
+}
+
+#[test]
+fn a_linked_worktree_project_creates_rolls_back_and_never_removes_the_primary() {
+    let fixture = Fixture::new();
+    let linked = fixture.scratch().join("linked");
+    let path = linked.to_str().expect("fixture path");
+    git(
+        &fixture.project.repo,
+        &["worktree", "add", "-b", "linked", path],
+    );
+    let project = CreateProject {
+        repo: linked.clone(),
+        project_id: Some(OWNER.project),
+    };
+    let registry = Records::default();
+    let adapter = LocalWorktrees::new(
+        LocalScope {
+            owner: OWNER,
+            repository: &linked,
+            checkout_root: fixture.scratch(),
+        },
+        &registry,
+    );
+    let request = CreateCheckout {
+        project: &project,
+        ..fixture.create(BranchMode::Create)
+    };
+    adapter
+        .create_checkout(&request)
+        .expect("Python creates from a linked worktree");
+    assert!(fixture.listed());
+    adapter
+        .rollback_checkout(&request)
+        .expect("and rolls the new checkout back");
     assert!(!fixture.listed());
-    assert_eq!(
-        fixture.branch().as_deref(),
-        Some(fixture.base.commit.as_str())
-    );
-    assert_eq!(
-        registry
-            .trace
-            .borrow()
-            .iter()
-            .filter(|(event, _)| *event == "cargo")
-            .count(),
-        2
-    );
+    assert_eq!(fixture.branch(), None);
+
+    let error = adapter
+        .remove_checkout(&RemoveCheckout {
+            repo: &linked,
+            path: &fixture.project.repo,
+            ..fixture.remove()
+        })
+        .expect_err("the primary checkout is never removed");
+    assert_eq!(error.0, "Primary checkout cannot be mutated");
+    assert!(fixture.project.repo.join(".git").is_dir());
 }
 
 #[test]
@@ -523,7 +589,10 @@ fn refused_create_preserves_the_checkout_and_branch_already_there() {
             .adapter(&registry)
             .create_checkout(&fixture.create(mode))
             .expect_err("the path is already a checkout");
-        assert_eq!(error.0, "Checkout path is already in use");
+        assert_eq!(
+            error.0,
+            format!("Path already exists: {}", fixture.checkout.display())
+        );
         assert!(fixture.listed());
         assert!(fixture.checkout.is_dir());
         assert_eq!(
@@ -562,6 +631,74 @@ fn failed_post_add_verification_rolls_back_and_answers_as_python() {
             .rollback_checkout(&request)
             .expect("a later rollback finds nothing left to undo");
     }
+}
+
+#[test]
+fn a_branch_that_moves_during_create_keeps_its_commit_and_loses_the_checkout() {
+    for mode in [BranchMode::Create, BranchMode::Reuse] {
+        let fixture = Fixture::new();
+        let repo = &fixture.project.repo;
+        let base = fixture.base.commit.as_str();
+        if mode == BranchMode::Reuse {
+            git(repo, &["branch", BRANCH, base]);
+        }
+        let tree = format!("{base}^{{tree}}");
+        let moved = git(
+            repo,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit-tree",
+                &tree,
+                "-p",
+                base,
+                "-m",
+                "moved",
+            ],
+        );
+        let registry = Records::default();
+        let error = fixture
+            .adapter(&registry)
+            .create_checkout_with(&fixture.create(mode), launch_git, |_, reference| {
+                git(repo, &["update-ref", reference, &moved]);
+                Err(refusal("Created checkout differs from selected commit"))
+            })
+            .expect_err("the branch moved");
+        assert_eq!(error.0, "Destination branch moved after fork selection");
+        assert!(!fixture.listed());
+        assert!(!fixture.checkout.exists());
+        assert_eq!(fixture.branch(), Some(moved));
+    }
+}
+
+#[test]
+fn a_create_git_refuses_answers_with_its_error_text() {
+    let fixture = Fixture::new();
+    let elsewhere = fixture.root.join("elsewhere");
+    git(
+        &fixture.project.repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            BRANCH,
+            elsewhere.to_str().expect("fixture path"),
+            &fixture.base.commit,
+        ],
+    );
+    let registry = Records::default();
+    let error = fixture
+        .adapter(&registry)
+        .create_checkout(&fixture.create(BranchMode::Reuse))
+        .expect_err("the branch is checked out elsewhere");
+    assert!(
+        error.0.starts_with("Failed to create worktree: ") && error.0.contains("fatal: "),
+        "{error}"
+    );
+    assert!(!fixture.listed());
+    assert!(elsewhere.is_dir());
 }
 
 #[test]

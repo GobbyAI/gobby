@@ -37,7 +37,7 @@ impl PgWorktreeRegistry {
 
     /// `get_by_path` (`storage/worktrees.py:271`).
     async fn row_at(&self, path: &Path) -> Effect<Option<Record>> {
-        let client = self.pool.get().await.map_err(failed)?;
+        let client = self.pool.get().await.map_err(unavailable)?;
         let row = client
             .query_opt(
                 "SELECT id, project_id, worktree_path, branch_name, base_branch FROM worktrees
@@ -45,13 +45,13 @@ impl PgWorktreeRegistry {
                 &[&text(path)?, &self.hub],
             )
             .await
-            .map_err(failed)?;
+            .map_err(unavailable)?;
         row.map(|row| read_record(&row)).transpose()
     }
 
     /// `get_by_branch` (`storage/worktrees.py:347`).
     async fn row_for(&self, project: Uuid, name: &str) -> Effect<Option<Record>> {
-        let client = self.pool.get().await.map_err(failed)?;
+        let client = self.pool.get().await.map_err(unavailable)?;
         let row = client
             .query_opt(
                 "SELECT id, project_id, worktree_path, branch_name, base_branch FROM worktrees
@@ -59,13 +59,13 @@ impl PgWorktreeRegistry {
                 &[&project, &name, &self.hub],
             )
             .await
-            .map_err(failed)?;
+            .map_err(unavailable)?;
         row.map(|row| read_record(&row)).transpose()
     }
 
     /// `has_path_on_other_machine` (`storage/worktrees.py:300`).
     async fn is_foreign(&self, path: &Path) -> Effect<bool> {
-        let client = self.pool.get().await.map_err(failed)?;
+        let client = self.pool.get().await.map_err(unavailable)?;
         client
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM worktrees
@@ -74,7 +74,7 @@ impl PgWorktreeRegistry {
             )
             .await
             .and_then(|row| row.try_get(0))
-            .map_err(failed)
+            .map_err(unavailable)
     }
 
     /// `refuse_occupied_worktree` (`worktrees/occupancy.py:15-71`): a live session of this
@@ -86,7 +86,7 @@ impl PgWorktreeRegistry {
         record: Option<Uuid>,
         leaving: Option<Uuid>,
     ) -> Effect<bool> {
-        let client = self.pool.get().await.map_err(failed)?;
+        let client = self.pool.get().await.map_err(unavailable)?;
         let rows = client
             .query(
                 "WITH bound AS (SELECT agent_session_id FROM worktrees WHERE id = $1)
@@ -109,13 +109,13 @@ impl PgWorktreeRegistry {
                 ],
             )
             .await
-            .map_err(failed)?;
+            .map_err(unavailable)?;
         let mut workspaces = Vec::new();
         for row in rows {
-            if row.try_get(1).map_err(failed)? {
+            if row.try_get(1).map_err(unavailable)? {
                 return Ok(true);
             }
-            workspaces.extend(row.try_get::<_, Option<String>>(0).map_err(failed)?);
+            workspaces.extend(row.try_get::<_, Option<String>>(0).map_err(unavailable)?);
         }
         let path = path.to_owned();
         on_blocking_pool(move || {
@@ -126,6 +126,12 @@ impl PgWorktreeRegistry {
         })
         .await
     }
+}
+
+/// A database failure. The text reaches the agent and the log, so it never carries the error,
+/// which can name the hub's address.
+fn unavailable<E>(_: E) -> WorktreeFailure {
+    WorktreeFailure("Worktree registry is unavailable".into())
 }
 
 fn failed(error: impl std::fmt::Display) -> WorktreeFailure {
@@ -142,11 +148,11 @@ fn read_record(row: &tokio_postgres::Row) -> Effect<Record> {
     let read = |column: usize| {
         row.try_get::<_, Option<String>>(column)
             .map(Option::unwrap_or_default)
-            .map_err(failed)
+            .map_err(unavailable)
     };
     Ok(Record {
-        id: row.try_get(0).map_err(failed)?,
-        project_id: row.try_get(1).map_err(failed)?,
+        id: row.try_get(0).map_err(unavailable)?,
+        project_id: row.try_get(1).map_err(unavailable)?,
         path: read(2)?.into(),
         branch: read(3)?,
         base_branch: read(4)?,
@@ -237,7 +243,7 @@ impl Registry for PgWorktreeRegistry {
         }
         tokio::task::block_in_place(|| {
             let build_root = build_root(&self.home, &self.pool)
-                .map_err(|error| failed(format!("agent_build.build_root is invalid: {error}")))?;
+                .map_err(|_| failed("agent_build.build_root could not be read or is invalid"))?;
             cleanup_checkout_cargo_target_dir(
                 &build_root,
                 &record.path,
@@ -280,7 +286,7 @@ impl Registry for PgWorktreeRegistry {
             .await?;
             Ok::<_, TransactionError>(id)
         }))
-        .map_err(failed)
+        .map_err(unavailable)
     }
 }
 
@@ -314,13 +320,8 @@ impl WorktreeServices for PgWorktreeRegistry {
         }))
     }
 
-    fn branch<'a>(&'a self, project: Uuid, name: &'a str) -> BoxFut<'a, Option<Record>> {
-        Box::pin(async move {
-            self.row_for(project, name).await.unwrap_or_else(|error| {
-                tracing::warn!(target: "gobby.hooks", %error, "worktree branch lookup failed");
-                None
-            })
-        })
+    fn branch<'a>(&'a self, project: Uuid, name: &'a str) -> BoxFut<'a, Effect<Option<Record>>> {
+        Box::pin(self.row_for(project, name))
     }
 
     fn checkout_head<'a>(
@@ -348,7 +349,7 @@ impl WorktreeServices for PgWorktreeRegistry {
             self.pool
                 .transaction(None, async |txn| delete_row(txn, self.hub, id).await)
                 .await
-                .map_err(failed)
+                .map_err(unavailable)
         })
     }
 
