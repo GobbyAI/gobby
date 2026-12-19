@@ -658,6 +658,7 @@ async fn execute_recorded_after_tool(
             platform_session_id: Some(LOCAL_SESSION.to_string()),
             verified_agent: None,
             scope: EpochScope::Local,
+            hub: Some(HUB),
             deadline: Instant::now() + Duration::from_secs(5),
             admission: Box::new(Release),
         })
