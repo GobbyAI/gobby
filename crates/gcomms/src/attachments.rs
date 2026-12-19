@@ -528,6 +528,46 @@ impl ConversationBindings {
             .await
     }
 
+    /// The status fallback's guarded switch (Python's `telegram_fallback._switch_if_current`).
+    /// Under the gate: `false` when the raw holder is no longer `expected_session_id`, or when
+    /// that session is the live holder again (it resumed); otherwise the conversation switches
+    /// to `replacement_session_id` as [`Self::switch_conversation`] switches it, rolling back
+    /// to the previous holder on failure, and answers `true`. A [`Refusal`] means this
+    /// replacement cannot take the conversation; the caller tries the next one.
+    ///
+    /// Disjointness: the one ungated writer, [`Self::remove_if_held`], refuses every `dm:` and
+    /// managed key, and the fallback reaches this method only for `dm:` or managed keys, so
+    /// the two never act on the same key.
+    pub async fn switch_if_held(
+        &self,
+        channel: &ChannelConfig,
+        conversation_id: &str,
+        expected_session_id: Uuid,
+        replacement_session_id: Uuid,
+    ) -> Result<bool, BindingError> {
+        let _ = (
+            channel,
+            conversation_id,
+            expected_session_id,
+            replacement_session_id,
+        );
+        Ok(false)
+    }
+
+    /// The status fallback's guarded clear (Python's `telegram_fallback._clear_if_ended`).
+    /// Under the gate: `false` while `expected_session_id` is the live holder; otherwise the
+    /// conversation is cleared as [`Self::clear_conversation_target`] clears it, `true` only
+    /// when `expected_session_id` was still the raw holder.
+    pub async fn clear_if_ended(
+        &self,
+        channel: &ChannelConfig,
+        conversation_id: &str,
+        expected_session_id: Uuid,
+    ) -> Result<bool, BindingError> {
+        let _ = (channel, conversation_id, expected_session_id);
+        Ok(false)
+    }
+
     /// Detaches `session_id` from the conversation it holds live.
     pub async fn detach_conversation(
         &self,
@@ -595,9 +635,24 @@ impl ConversationBindings {
             .collect()
     }
 
-    /// Removes the conversation's raw holder only when it is `session_id`, leaving any managed
-    /// flag and persisted target alone (Python's fallback `_conversation_attachments.pop`).
+    /// Removes the conversation's raw holder only when it is `session_id` (Python's fallback
+    /// `_conversation_attachments.pop`), for a key that is neither `dm:` nor managed; any
+    /// other key is refused with `false` and left alone.
+    ///
+    /// Disjointness: this is the one writer that takes no gate. The fallback calls it only for
+    /// keys that are neither `dm:` nor managed, and reaches [`Self::switch_if_held`] only for
+    /// `dm:` or managed keys, so a gated switch never sees this removal on its key.
     pub fn remove_if_held(
+        &self,
+        channel_id: Uuid,
+        conversation_id: &str,
+        session_id: Uuid,
+    ) -> bool {
+        self.remove_held_unchecked(channel_id, conversation_id, session_id)
+    }
+
+    /// Removes the conversation's raw holder only when it is `session_id`, whatever the key.
+    fn remove_held_unchecked(
         &self,
         channel_id: Uuid,
         conversation_id: &str,
@@ -730,7 +785,7 @@ impl ConversationBindings {
             self.state().managed.remove(&key);
         }
         // Only a raw removal can have run since the check, and it removes only this holder.
-        self.remove_if_held(channel_id, conversation_id, expected_session_id);
+        self.remove_held_unchecked(channel_id, conversation_id, expected_session_id);
         Ok(true)
     }
 }
