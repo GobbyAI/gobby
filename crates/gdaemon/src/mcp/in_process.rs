@@ -38,6 +38,7 @@ pub mod config;
 mod decisions;
 pub use decisions::DecisionsFamily;
 pub mod memory;
+pub mod review_learning;
 
 /// What the gateway verified for one invocation. It has no `Debug` and no serde, because it
 /// holds the outbound credential.

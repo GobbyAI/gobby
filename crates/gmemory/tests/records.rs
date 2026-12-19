@@ -12,6 +12,8 @@ mod mcp_descriptors;
 mod mcp_reads;
 #[path = "mcp_review.rs"]
 mod mcp_review;
+#[path = "mcp_review_closure.rs"]
+mod mcp_review_closure;
 #[path = "mcp_surface.rs"]
 mod mcp_surface;
 #[path = "mcp_writes.rs"]
