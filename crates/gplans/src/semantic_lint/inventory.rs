@@ -65,7 +65,7 @@ static ACCEPTANCE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static LOOSE_ACCEPTANCE: LazyLock<Regex> =
     LazyLock::new(|| regex(concat!("(?i)^", py_ws!(), "*Acceptance", py_ws!(), "*:")));
-static BULLET: LazyLock<Regex> =
+pub(super) static BULLET: LazyLock<Regex> =
     LazyLock::new(|| regex(concat!("^", py_ws!(), r"*(?:[-*+]|\d+[.)])", py_ws!(), "+")));
 static FENCE: LazyLock<Regex> = LazyLock::new(|| regex(concat!("^", py_ws!(), "*(```|~~~)")));
 pub(super) static BACKTICK: LazyLock<Regex> = LazyLock::new(|| regex(r"`([^`\n]+)`"));
@@ -83,7 +83,7 @@ static PATH_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
-const PRIMARY_TOKEN_SEPARATOR: &str = " \u{2014} ";
+pub(super) const PRIMARY_TOKEN_SEPARATOR: &str = " \u{2014} ";
 
 const KNOWN_FILE_SUFFIXES: [&str; 23] = [
     ".cjs", ".css", ".go", ".html", ".java", ".js", ".json", ".jsonl", ".jsx", ".md", ".mjs",
@@ -226,7 +226,7 @@ pub fn collect_strict_target_inventory(
         .collect()
 }
 
-fn primary_target_path(line: &str) -> Option<String> {
+pub(super) fn primary_target_path(line: &str) -> Option<String> {
     let entry = before_separator(line);
     if let Some(ticked) = BACKTICK
         .captures(entry)
@@ -360,7 +360,7 @@ pub fn normalize_file_path(value: &str) -> Option<String> {
 }
 
 /// Python's `_suffix`: everything from the last `.` of the whole path, lowercased.
-fn suffix(path: &str) -> String {
+pub(super) fn suffix(path: &str) -> String {
     path.rfind('.')
         .map_or_else(String::new, |index| path[index..].to_lowercase())
 }
