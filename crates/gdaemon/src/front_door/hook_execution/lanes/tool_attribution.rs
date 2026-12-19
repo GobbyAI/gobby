@@ -1,26 +1,42 @@
-//! The tool attribution lane: project resolution, event normalization, handoff scheduling,
-//! shell receipts, edit index notification and skill metadata. Unbound: no project, the event
-//! unchanged, no handoff, no receipts, no notification and no skills, as the door does today.
-//! It never refuses.
+//! The tool attribution lane: event normalization, handoff scheduling, shell receipts and skill
+//! metadata. The door resolves the project before a tool hook runs, so the lane resolves none.
+//! Edit index notification is unbound.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
-use gobby_core::{hook_ledger::EpochScope, postgres_pool::Transaction, route_family::BoxFut};
+use anyhow::Context as _;
+use gobby_core::{
+    hook_ledger::EpochScope, postgres_pool::Transaction, route_family::BoxFut,
+    session_variables::SessionVariableMutation,
+};
 use gobby_ingress::handlers::skill_interceptor::{
     InstalledSkill, SkillInterceptionError, SkillMetadataSource,
 };
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::hook_rows::HookMutationScope;
-use gobby_workflows::event::HookEvent;
+use gobby_workflows::{
+    event::HookEvent,
+    normalize::{applies_rewritten_input, normalize_tool_fields},
+    seams::{CheckoutReads, LocalCheckout},
+};
 use uuid::Uuid;
 
 use super::{AttributionBundle, LaneHandles, ToolAttribution, WorkerHandoff};
-use crate::hook_handlers::{
-    composer::provider_recovery::WakeBinding,
-    shell_receipts::{OwnedPath, ShellCheckout, ShellEdits, ShellWriteLedger},
+use crate::{
+    front_door::hook_execution::UnboundCheckoutBackend,
+    hook_edit_owners::{SettledEdits, record_settled_edits},
+    hook_fact_reads::ownership::{checkout_ledgers, live_held_paths, newest_owners},
+    hook_handlers::{
+        composer::provider_recovery::WakeBinding,
+        shell_receipts::{
+            OwnedPath, ShellCheckout, ShellEdits, ShellReceiptOwner, ShellWriteLedger,
+        },
+    },
+    hook_skill_metadata::HubSkillMetadata,
 };
 
 #[cfg(test)]
@@ -32,51 +48,161 @@ pub struct LaneShellLedger;
 impl ShellWriteLedger for LaneShellLedger {
     async fn claimed_paths(
         &self,
-        _txn: &Transaction<'_>,
-        _checkout: ShellCheckout<'_>,
+        txn: &Transaction<'_>,
+        checkout: ShellCheckout<'_>,
     ) -> anyhow::Result<BTreeMap<String, OwnedPath>> {
-        Ok(BTreeMap::new())
+        let claims: BTreeSet<String> = txn
+            .query(
+                "SELECT id::text FROM tasks WHERE claimed_by_session_id = $1 AND project_id = $2
+                 AND closed_at IS NULL",
+                &[&checkout.session, &checkout.scope.project_id],
+            )
+            .await?
+            .iter()
+            .map(|row| row.try_get(0))
+            .collect::<Result<_, _>>()?;
+        if claims.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let ledgers = checkout_ledgers(txn, root(checkout)?).await?;
+        let recorded = ledgers
+            .iter()
+            .filter(|ledger| claims.contains(&ledger.task))
+            .flat_map(|ledger| ledger.hashes.keys().cloned())
+            .collect();
+        let mut current = fingerprints(checkout.root, recorded).await?;
+        Ok(newest_owners(&ledgers, &current)
+            .into_iter()
+            .filter(|(_, task)| claims.contains(task))
+            .filter_map(|(path, task_id)| {
+                let digest = current.remove(&path)?;
+                Some((path, OwnedPath { task_id, digest }))
+            })
+            .collect())
     }
 
     async fn held_paths(
         &self,
-        _txn: &Transaction<'_>,
-        _checkout: ShellCheckout<'_>,
-        _paths: &BTreeSet<String>,
+        txn: &Transaction<'_>,
+        checkout: ShellCheckout<'_>,
+        paths: &BTreeSet<String>,
     ) -> anyhow::Result<BTreeSet<String>> {
-        Ok(BTreeSet::new())
+        live_held_paths(
+            txn,
+            checkout.scope.machine_id,
+            checkout.session,
+            root(checkout)?,
+            paths,
+        )
+        .await
     }
 
-    async fn record(&self, _txn: &Transaction<'_>, _edits: ShellEdits<'_>) -> anyhow::Result<()> {
-        Ok(())
+    async fn record(&self, txn: &Transaction<'_>, edits: ShellEdits<'_>) -> anyhow::Result<()> {
+        let checkout = edits.checkout;
+        // Read the contents under the lock that covers their record, so that a later writer's
+        // record is never replaced by an earlier read.
+        txn.acquire_lock(&SessionVariableMutation {
+            session_id: checkout.session,
+        })
+        .await?;
+        let digests = fingerprints(checkout.root, edits.paths.clone()).await?;
+        record_settled_edits(
+            txn,
+            SettledEdits {
+                session: checkout.session,
+                project: checkout.scope.project_id,
+                root: root(checkout)?,
+                paths: edits.paths,
+                digests: &digests,
+                started_at: edits.task_started_at,
+                edited_at: edits.edited_at,
+            },
+        )
+        .await
     }
 }
 
-/// Handoffs are scheduled through `worker_handoff`; unbound, none is scheduled.
+fn root(checkout: ShellCheckout<'_>) -> anyhow::Result<&str> {
+    checkout
+        .root
+        .to_str()
+        .context("the checkout root is not UTF-8")
+}
+
+/// The current content of each readable path under `root`; `None` is a missing path.
+async fn fingerprints(
+    root: &Path,
+    paths: BTreeSet<String>,
+) -> anyhow::Result<BTreeMap<String, Option<String>>> {
+    let root = root.to_path_buf();
+    Ok(tokio::task::spawn_blocking(move || held_fingerprints(root, paths)).await?)
+}
+
+#[cfg(unix)]
+fn held_fingerprints(root: PathBuf, paths: BTreeSet<String>) -> BTreeMap<String, Option<String>> {
+    use gobby_core::held_directory;
+
+    use crate::hook_handlers::shell_receipts::held_fingerprint;
+
+    let Ok(held) = held_directory::open(&root) else {
+        return BTreeMap::new();
+    };
+    if root.canonicalize().ok().as_ref() != Some(&root)
+        || !held_directory::still_names(&root, &held)
+    {
+        return BTreeMap::new();
+    }
+    let held = std::os::fd::OwnedFd::from(held);
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let digest = held_fingerprint(&held, &path)?;
+            Some((path, digest))
+        })
+        .collect()
+}
+
+#[cfg(not(unix))]
+fn held_fingerprints(_root: PathBuf, _paths: BTreeSet<String>) -> BTreeMap<String, Option<String>> {
+    BTreeMap::new()
+}
+
+/// Handoffs are scheduled through `worker_handoff`.
 pub(super) fn services(
-    _handles: &LaneHandles,
-    _worker_handoff: Arc<dyn WorkerHandoff>,
+    handles: &LaneHandles,
+    worker_handoff: Arc<dyn WorkerHandoff>,
 ) -> Arc<dyn ToolAttribution + Send> {
-    Arc::new(UnboundAttribution)
+    Arc::new(LaneAttribution {
+        skills: HubSkillMetadata::new(Arc::clone(&handles.pool)),
+        worker_handoff,
+    })
 }
 
 /// The owners for one delivery; `scope` is that delivery's, never cached.
 pub(super) fn bundle<'a>(
-    _handles: &'a LaneHandles,
+    handles: &'a LaneHandles,
     services: &'a dyn ToolAttribution,
-    _scope: HookMutationScope,
+    scope: HookMutationScope,
 ) -> AttributionBundle<'a> {
     AttributionBundle {
         services,
-        receipts: None,
+        receipts: Some(ShellReceiptOwner::new(
+            Arc::clone(&handles.pool),
+            LaneShellLedger,
+            scope,
+            handles.hub,
+        )),
         notify_index: None,
         skills: services,
     }
 }
 
-struct UnboundAttribution;
+struct LaneAttribution {
+    skills: HubSkillMetadata,
+    worker_handoff: Arc<dyn WorkerHandoff>,
+}
 
-impl ToolAttribution for UnboundAttribution {
+impl ToolAttribution for LaneAttribution {
     fn resolve_project<'a>(
         &'a self,
         _cwd: Option<&'a str>,
@@ -84,37 +210,63 @@ impl ToolAttribution for UnboundAttribution {
         Box::pin(async { Ok(None) })
     }
 
+    /// `scope` is the admitted one. The event's own machine never selects the checkout.
     fn normalize<'a>(
         &'a self,
-        _scope: EpochScope,
-        _event: &'a mut HookEvent,
+        scope: EpochScope,
+        event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<(), HandlerError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            let mut data = event.data.clone();
+            let cwd = event.cwd.clone().unwrap_or_default();
+            let can_rewrite = applies_rewritten_input(Some(event.source));
+            // Shell metadata can read the disk and run Git.
+            event.data = tokio::task::spawn_blocking(move || {
+                let local = LocalCheckout::default();
+                let mut backend = UnboundCheckoutBackend;
+                let mut reads = CheckoutReads::new(scope, &cwd, &local, &mut backend);
+                normalize_tool_fields(&mut reads, &mut data, can_rewrite).map(|()| data)
+            })
+            .await
+            .map_err(|_| normalization_failed())?
+            .map_err(|_| normalization_failed())?;
+            Ok(())
+        })
     }
 
     fn schedule_handoff<'a>(
         &'a self,
-        _owner: WakeBinding<'a>,
-        _event: &'a HookEvent,
+        owner: WakeBinding<'a>,
+        event: &'a HookEvent,
     ) -> BoxFut<'a, Result<(), HandlerError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.worker_handoff.after_tool(owner, event).await;
+            Ok(())
+        })
     }
 }
 
-impl SkillMetadataSource for UnboundAttribution {
+/// The cause can quote the tool's input, so it is not repeated.
+fn normalization_failed() -> HandlerError {
+    HandlerError::Handler {
+        message: "tool event normalization failed".into(),
+    }
+}
+
+impl SkillMetadataSource for LaneAttribution {
     fn installed(
         &self,
-        _project: Option<Uuid>,
-        _require_complete: bool,
+        project: Option<Uuid>,
+        require_complete: bool,
     ) -> BoxFut<'_, Result<Vec<InstalledSkill>, SkillInterceptionError>> {
-        Box::pin(async { Ok(Vec::new()) })
+        self.skills.installed(project, require_complete)
     }
 
     fn exclusions(
         &self,
-        _session: Uuid,
-        _project: Option<Uuid>,
+        session: Uuid,
+        project: Option<Uuid>,
     ) -> BoxFut<'_, Result<Vec<String>, HandlerError>> {
-        Box::pin(async { Ok(Vec::new()) })
+        self.skills.exclusions(session, project)
     }
 }

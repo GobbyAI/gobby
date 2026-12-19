@@ -668,7 +668,7 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
             .services
             .schedule_handoff(binding, &event)
             .await?;
-        assert!(attribution.receipts.is_none());
+        assert!(attribution.receipts.is_some());
         assert!(attribution.notify_index.is_none());
         assert!(attribution.skills.installed(None, true).await?.is_empty());
         assert!(

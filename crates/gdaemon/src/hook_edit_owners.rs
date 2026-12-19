@@ -1,6 +1,6 @@
 //! Dormant owners for admitted hook edits.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -269,7 +269,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                     paths.retain(|path| !overlap.contains(path.as_str()));
                 }
                 let task = match started.and_then(|time| ledger::checkout_task(&variables, root, time)) {
-                    Some(task) if claim_is_current(tx, scope, task).await? => Some(task),
+                    Some(task) if claim_is_current(tx, scope.session, scope.project, task).await? => Some(task),
                     _ => None,
                 };
                 if let Some(task) = task {
@@ -310,13 +310,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 }
                 ((), *variables != original)
             }).await?;
-            tx.execute(
-                "UPDATE sessions SET had_edits = true WHERE id = $1 AND had_edits IS DISTINCT FROM true
-                 AND EXISTS (SELECT 1 FROM tasks WHERE claimed_by_session_id = $1
-                             AND project_id = $2 AND closed_at IS NULL)",
-                &[&scope.session, &scope.project],
-            ).await?;
-            Ok(())
+            mark_had_edits(tx, scope.session, scope.project).await
         }).await?;
         // The paths came from this checkout epoch. Publish only after the locked
         // admission check and ledger transaction have both succeeded.
@@ -536,9 +530,85 @@ async fn registered_roots(
     Ok(rows.into_iter().map(|row| row.get("root")).collect())
 }
 
+/// The paths a settled shell call changed in one checkout.
+pub(crate) struct SettledEdits<'a> {
+    pub(crate) session: Uuid,
+    pub(crate) project: Uuid,
+    pub(crate) root: &'a str,
+    pub(crate) paths: &'a BTreeSet<String>,
+    /// The content of each readable path, read under the session-variable lock. `None` is a
+    /// deleted path.
+    pub(crate) digests: &'a BTreeMap<String, Option<String>>,
+    pub(crate) started_at: Option<f64>,
+    pub(crate) edited_at: f64,
+}
+
+/// Records settled shell edits for the task selected when the call started, or as unclaimed.
+/// The caller holds the session-variable lock. If another claimed task of the session edits
+/// any of the paths live, nothing is recorded.
+pub(crate) async fn record_settled_edits(
+    tx: &Transaction<'_>,
+    edits: SettledEdits<'_>,
+) -> anyhow::Result<()> {
+    let SettledEdits {
+        session,
+        project,
+        root,
+        ..
+    } = edits;
+    let variables = full_layered_variables(tx, session).await?;
+    let task = match edits
+        .started_at
+        .and_then(|time| ledger::checkout_task(&variables, root, time))
+    {
+        Some(task) if claim_is_current(tx, session, project, task).await? => Some(task),
+        _ => None,
+    };
+    if edits.started_at.is_some() && task.is_none() {
+        tracing::warn!(session_id = %session, "shell edit has no owned task selection at tool start");
+    }
+    let paths: Vec<_> = edits.paths.iter().cloned().collect();
+    if task.is_some() && ledger::conflicts(&variables, task, root, &paths).is_some() {
+        tracing::warn!(session_id = %session, "shell edit belongs to another claimed task; not recorded");
+        return Ok(());
+    }
+    let digests = edits
+        .digests
+        .iter()
+        .map(|(path, digest)| (path.clone(), json!(digest)))
+        .collect();
+    let now = ledger::epoch(OffsetDateTime::now_utc());
+    mutate_in(tx, session, EDIT_KEYS, false, |variables| {
+        ledger::record_paths(
+            variables,
+            task,
+            root,
+            &paths,
+            &digests,
+            edits.edited_at,
+            now,
+        );
+        ((), true)
+    })
+    .await?;
+    mark_had_edits(tx, session, project).await
+}
+
+async fn mark_had_edits(tx: &Transaction<'_>, session: Uuid, project: Uuid) -> anyhow::Result<()> {
+    tx.execute(
+        "UPDATE sessions SET had_edits = true WHERE id = $1 AND had_edits IS DISTINCT FROM true
+         AND EXISTS (SELECT 1 FROM tasks WHERE claimed_by_session_id = $1
+                     AND project_id = $2 AND closed_at IS NULL)",
+        &[&session, &project],
+    )
+    .await?;
+    Ok(())
+}
+
 async fn claim_is_current(
     tx: &Transaction<'_>,
-    scope: HookEditScope,
+    session: Uuid,
+    project: Uuid,
     task: &str,
 ) -> anyhow::Result<bool> {
     let Ok(task) = Uuid::parse_str(task) else {
@@ -546,7 +616,7 @@ async fn claim_is_current(
     };
     Ok(tx.query_opt(
         "SELECT id FROM tasks WHERE id = $1 AND project_id = $2 AND claimed_by_session_id = $3 AND closed_at IS NULL",
-        &[&task, &scope.project, &scope.session],
+        &[&task, &project, &session],
     ).await?.is_some())
 }
 
