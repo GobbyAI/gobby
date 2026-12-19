@@ -120,6 +120,14 @@ impl GraphClient {
         &mut self.connection
     }
 
+    /// Whether the store holds this client's graph. `GRAPH.QUERY` creates an absent graph, so a
+    /// read that must not create one asks first.
+    pub fn graph_exists(&mut self) -> anyhow::Result<bool> {
+        Ok(redis::cmd("EXISTS")
+            .arg(&self.graph_name)
+            .query::<bool>(&mut self.connection)?)
+    }
+
     /// Drop this client's whole graph with `GRAPH.DELETE`. Live tests use it to remove the
     /// uniquely named graph they created.
     pub fn delete_graph(&mut self) -> anyhow::Result<()> {

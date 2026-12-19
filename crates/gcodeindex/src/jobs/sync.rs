@@ -2,7 +2,7 @@
 //! projects pending indexed files and moved overlay pins into the vector and graph
 //! projections, retrying transient failures and gating each store behind its breaker.
 //! The periodic driver owns the cadence: `step` runs one pass and asks for the interval as
-//! its next delay. Dormant: no periodic step registers it until the family is activated.
+//! its next delay. [`super::native`] registers it, dormant until the family's cut is active.
 //!
 //! Named difference: Python classified projection failures by exception class plus stderr
 //! text (sync_worker.py:44-47, :85-102); here the projector reports a typed
@@ -480,7 +480,8 @@ impl SyncWorker {
         }
     }
 
-    fn warn_pool_unavailable(&self) {
+    /// Reports a skipped pass at most once per [`POOL_WARNING_INTERVAL`].
+    pub(super) fn warn_pool_unavailable(&self) {
         let mut warned_at = self
             .pool_warned_at
             .lock()

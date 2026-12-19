@@ -485,14 +485,7 @@ impl<'a> GitOperationOwnership<'a> {
         execution_id: &str,
     ) -> Result<(), GitOperationError> {
         self.host
-            .mutate_entries(
-                scope,
-                Box::new(|entries| {
-                    Ok(cancel_entries(entries, |_, entry| {
-                        pending_call(entry, execution_id)
-                    }))
-                }),
-            )
+            .mutate_entries(scope, cancel_call(execution_id))
             .await
     }
 
@@ -575,6 +568,24 @@ fn is_pending(entry: &Value) -> bool {
 
 fn pending_call(entry: &Value, execution_id: &str) -> bool {
     is_pending(entry) && entry.get("call_id").and_then(Value::as_str) == Some(execution_id)
+}
+
+/// Cancels one pending call where no checkout read is needed, such as a call the CLI denied.
+pub async fn cancel_hub_git_operation_call(
+    pool: &Pool,
+    scope: GitOperationScope,
+    deadline: Instant,
+    execution_id: &str,
+) -> Result<(), GitOperationError> {
+    mutate_hub_entries(pool, scope, deadline, cancel_call(execution_id)).await
+}
+
+fn cancel_call(execution_id: &str) -> OperationChange<'_> {
+    Box::new(move |entries| {
+        Ok(cancel_entries(entries, |_, entry| {
+            pending_call(entry, execution_id)
+        }))
+    })
 }
 
 fn cancel_entries(

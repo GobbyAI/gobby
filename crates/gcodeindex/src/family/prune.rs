@@ -3,13 +3,14 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use gobby_code::node::hub::job_prune::{self, GlobalPruneOutcome, PruneEntry, PruneHub};
 use gobby_core::config::{
-    DaemonServedConfig, INDEXING_EXTRA_EXCLUDES_KEY, INDEXING_RESPECT_GITIGNORE_KEY,
+    DaemonServedConfig, INDEXING_EXTRA_EXCLUDES_KEY, INDEXING_RESPECT_GITIGNORE_KEY, QdrantConfig,
     resolve_indexing_config_from_source, resolve_qdrant_config,
 };
 use gobby_core::family::FamilyContext;
 use gobby_core::grant::deployment_token;
 use gobby_core::postgres_pool::PoolError;
 use gobby_runtime::active_credentials::ActiveCredentials;
+use gobby_runtime::config::ActiveState;
 use serde_json::{Map, Value, json};
 
 use super::graph::falkor_config;
@@ -57,37 +58,12 @@ async fn run(
     let falkor = falkor_config(context, pool, &active)
         .await
         .map_err(|_| unavailable())?;
-    let mut source = DaemonServedConfig::new(
-        active.revision,
-        [
-            INDEXING_EXTRA_EXCLUDES_KEY,
-            INDEXING_RESPECT_GITIGNORE_KEY,
-            "databases.qdrant.url",
-            QDRANT_API_KEY,
-        ]
-        .into_iter()
-        .filter_map(|key| {
-            let value = values.get(key).filter(|value| !value.is_null())?;
-            Some((
-                key.to_owned(),
-                value
-                    .as_str()
-                    .map_or_else(|| value.to_string(), str::to_owned),
-            ))
-        })
-        .collect(),
+    let mut source = served(
+        &active,
+        &[INDEXING_EXTRA_EXCLUDES_KEY, INDEXING_RESPECT_GITIGNORE_KEY],
     );
     let indexing = resolve_indexing_config_from_source(&mut source).map_err(|_| failed())?;
-    let mut qdrant = resolve_qdrant_config(&mut source);
-    if let Some(config) = &mut qdrant
-        && config.api_key.is_none()
-        && values
-            .get(QDRANT_API_KEY)
-            .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
-    {
-        let key = stored_qdrant_key(context, active.revision).await;
-        config.api_key = Some(key.ok_or_else(unavailable)?);
-    }
+    let qdrant = qdrant_config(context, &active).await?;
     let home = context.home().to_path_buf();
 
     // A prune may outlive the request and must not hold up Tokio runtime shutdown.
@@ -129,7 +105,48 @@ async fn run(
     result.await.map_err(|_| failed())?
 }
 
-/// The Qdrant key sealed in the configuration this prune read, while that one is still active.
+/// The published non-null values of `keys`, as a configuration source.
+fn served(active: &ActiveState, keys: &[&str]) -> DaemonServedConfig {
+    let values = &active.document.active_values;
+    DaemonServedConfig::new(
+        active.revision,
+        keys.iter()
+            .filter_map(|key| {
+                let value = values.get(*key).filter(|value| !value.is_null())?;
+                Some((
+                    (*key).to_owned(),
+                    value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_owned),
+                ))
+            })
+            .collect(),
+    )
+}
+
+/// The published Qdrant store with its key opened, `None` when none is configured. A
+/// configured key that does not open is refused, never sent as a keyless request.
+pub(crate) async fn qdrant_config(
+    context: &FamilyContext,
+    active: &ActiveState,
+) -> Result<Option<QdrantConfig>, Box<Response>> {
+    let mut source = served(active, &["databases.qdrant.url", QDRANT_API_KEY]);
+    let mut qdrant = resolve_qdrant_config(&mut source);
+    if let Some(config) = &mut qdrant
+        && config.api_key.is_none()
+        && active
+            .document
+            .active_values
+            .get(QDRANT_API_KEY)
+            .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+    {
+        let key = stored_qdrant_key(context, active.revision).await;
+        config.api_key = Some(key.ok_or_else(unavailable)?);
+    }
+    Ok(qdrant)
+}
+
+/// The Qdrant key sealed in the configuration its caller read, while that one is still active.
 async fn stored_qdrant_key(context: &FamilyContext, revision: i64) -> Option<String> {
     context
         .extension::<ActiveCredentials>()?

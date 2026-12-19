@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -29,6 +28,8 @@ use gobby_workflows::event::{HookDecision, HookResponse, SessionSource};
 use regex::Regex;
 use serde_json::{Map, Value};
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+
+use crate::lifecycle::pid_file::platform::open_regular_read;
 
 #[cfg(test)]
 #[path = "proxy_hooks_tests.rs"]
@@ -543,11 +544,7 @@ fn in_linked_worktree(path: &Path) -> Option<bool> {
 /// Reads a `.git` file without following a link, and only while it stays a regular file of
 /// at most `GIT_FILE_BYTES`.
 fn read_git_file(entry: &Path) -> Option<String> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(entry)
-        .ok()?;
+    let file = open_regular_read(entry).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }

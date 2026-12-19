@@ -43,8 +43,9 @@ pub(crate) async fn project_by_ref(
 }
 
 /// The task a `project#N` reference or a bare UUID names, in any project
-/// (lifecycle_access.py:109-125). Other references stay in the caller's project.
-async fn named_task(client: &Client, reference: &str) -> Result<Option<Uuid>, Error> {
+/// (lifecycle_access.py:109-125). Other references stay in the caller's project. Naming a task
+/// admits nobody to it: the user checks the task's project or calls [`admit_reference`].
+pub async fn named_task(client: &Client, reference: &str) -> Result<Option<Uuid>, Error> {
     let Some((project, number)) = reference
         .rsplit_once('#')
         .filter(|(project, _)| !project.is_empty())

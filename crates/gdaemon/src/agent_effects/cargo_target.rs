@@ -45,7 +45,7 @@ pub(crate) fn build_root(home: &Path, pool: &Pool) -> anyhow::Result<PathBuf> {
     Ok(configured.unwrap_or_else(|| home.join("cache")))
 }
 
-pub(super) fn cleanup_checkout_cargo_target_dir(
+pub(crate) fn cleanup_checkout_cargo_target_dir(
     build_root: &Path,
     checkout: &Path,
     project_id: &str,

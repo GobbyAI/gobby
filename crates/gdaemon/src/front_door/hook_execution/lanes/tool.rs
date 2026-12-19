@@ -2,8 +2,9 @@
 //! does today; the lane's slot arrives with the door's composition.
 
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
+use gobby_core::session_variables::SessionVariableError;
 use gobby_ingress::seams::HandlerError;
 use gobby_workflows::engine::observers::task_bindings::{self as lifecycle, BindingStart};
 use gobby_workflows::event::HookEvent;
@@ -13,6 +14,7 @@ use super::{LaneHandles, ToolAttribution};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::composer::tool_ports::ToolServices;
 use crate::hook_handlers::tool::BeforeToolOwnershipError;
+use crate::startup::readiness::{ProbeError, postgres_error_class};
 
 /// Handler texts name no variables, SQL or store error: the session's state stays private.
 const SNAPSHOT_UNAVAILABLE: &str = "task binding checkout snapshot unavailable";
@@ -22,6 +24,24 @@ fn handler(message: &str) -> BeforeToolOwnershipError {
     BeforeToolOwnershipError::Handler(HandlerError::Handler {
         message: message.into(),
     })
+}
+
+/// Log a failed binding write by its class alone: the error itself can carry SQL, a server
+/// message or variable names.
+fn store_unavailable(session: Uuid, error: SessionVariableError) -> BeforeToolOwnershipError {
+    let error_class = match error {
+        SessionVariableError::Transaction(TransactionError::Pool(error)) => {
+            postgres_error_class(&ProbeError::Pool(error))
+        }
+        SessionVariableError::Transaction(
+            TransactionError::Server(error) | TransactionError::IndeterminateCommit(error),
+        ) => postgres_error_class(&ProbeError::Database(error)),
+        SessionVariableError::Transaction(_) => "transaction refused".into(),
+        SessionVariableError::Decode(_) => "invalid stored payload".into(),
+        SessionVariableError::Undeclared(_) => "undeclared variable".into(),
+    };
+    tracing::warn!(session_id = %session, %error_class, "Failed to update the task tool binding");
+    handler(STORE_UNAVAILABLE)
 }
 
 pub(super) fn bind(_handles: &LaneHandles) {}
@@ -54,7 +74,7 @@ impl ToolServices for LaneToolServices<'_> {
             if !start {
                 return lifecycle::complete(self.pool, owner.session, event)
                     .await
-                    .map_err(|_| handler(STORE_UNAVAILABLE));
+                    .map_err(|error| store_unavailable(owner.session, error));
             }
             match lifecycle::start(self.pool, owner.session, self.execution_machine, event).await {
                 Ok(BindingStart::Accepted) => Ok(()),
@@ -74,7 +94,7 @@ impl ToolServices for LaneToolServices<'_> {
                 // another machine than this delivery's trusted one, or their snapshot failed,
                 // so nothing is admitted or written.
                 Ok(BindingStart::CheckoutSnapshotUnavailable) => Err(handler(SNAPSHOT_UNAVAILABLE)),
-                Err(_) => Err(handler(STORE_UNAVAILABLE)),
+                Err(error) => Err(store_unavailable(owner.session, error)),
             }
         })
     }

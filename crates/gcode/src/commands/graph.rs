@@ -10,7 +10,7 @@ pub(crate) use lifecycle::{
     rebuild_project_graph, sync_file,
 };
 pub(crate) use payload::{file, graph_blast_radius, neighbors, overview, report};
-pub(crate) use projects::run as projects;
+pub(crate) use projects::{read_existing_graph_project_ids, run as projects};
 pub use reads::GraphPathResponse;
 pub(crate) use reads::read_symbol_path;
 pub(crate) use reads::{blast_radius, callees, callers, imports, path, usages};
