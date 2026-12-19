@@ -211,6 +211,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "struct LaneHandles",
         "trait LaneOverrides",
         "use LaneShellLedger",
+        "use {PromptEffects, effects}",
         "struct Lanes",
         "trait PendingReceiptSweep",
         "struct PromptPorts",

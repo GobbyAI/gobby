@@ -61,6 +61,7 @@ mod webhooks;
 mod worker_handoff;
 mod worktree;
 
+pub use prompt::effects::{PromptEffects, effects};
 pub use tool_attribution::LaneShellLedger;
 
 /// The handles serve hands every lane, inserted once by the hook door's install and cloned

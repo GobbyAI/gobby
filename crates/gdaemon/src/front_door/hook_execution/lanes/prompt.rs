@@ -1,6 +1,11 @@
-//! The prompt lane: the help-prompt rule bypass, first-turn server name suggestions and agent
-//! instructions. Unbound: no hook bypasses the rule pass, suggestions are unavailable as
-//! discovery answers today, and agent instructions refuse as unbound.
+//! The prompt lane: the help-prompt rule bypass, first-turn server name suggestions, agent
+//! instructions and the agent prompt effects. Unbound: no hook bypasses the rule pass,
+//! suggestions are unavailable as discovery answers today, and agent instructions refuse as
+//! unbound.
+
+pub(super) mod effects;
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashSet;
 use std::sync::Arc;
