@@ -40,10 +40,11 @@ const ALLOWED_UPDATES: [&str; 4] = [
 /// How long Telegram holds a long poll open, and how long the call may take in all.
 const LONG_POLL_SECONDS: u64 = 30;
 const LONG_POLL_LIMIT: Duration = Duration::from_secs(35);
-/// The most sent keyboards whose message is remembered (Python's `_MAX_TRACKED_EDIT_STATE`).
-const MAX_TRACKED_KEYBOARDS: usize = 1_024;
+/// The most messages whose keyboard, overflow chunks or link preview options are
+/// remembered, each (Python's `_MAX_TRACKED_EDIT_STATE`).
+const MAX_TRACKED_EDIT_STATE: usize = 1_024;
 const SECRET_PREFIX: &str = "$secret:";
-const NOT_CONNECTED: &str = "Telegram adapter is not connected";
+pub(crate) const NOT_CONNECTED: &str = "Telegram adapter is not connected";
 
 /// Stores configuration values the adapter changes, such as the poll offset (Python's
 /// `_update_channel_config`).
@@ -57,14 +58,14 @@ pub trait ChannelConfigWriter: Send + Sync {
 }
 
 /// What a successful connect set up.
-struct Session {
-    http: Arc<TelegramHttp>,
+pub(crate) struct Session {
+    pub(crate) http: Arc<TelegramHttp>,
     channel_id: Uuid,
     bot_username: Option<String>,
     bot_user_id: Option<String>,
     /// The channel's webhook secret with any `$secret:` reference resolved.
     webhook_secret: Option<String>,
-    link_preview_options: Option<Map<String, Value>>,
+    pub(crate) link_preview_options: Option<Map<String, Value>>,
 }
 
 /// The poll offset as a contiguous watermark (Python's `_advance_acknowledged_offset`).
@@ -94,16 +95,31 @@ impl Offsets {
     }
 }
 
-struct State {
-    session: Option<Session>,
+/// A sent message's `(chat, root message)` key (Python's `message_key`).
+pub(crate) type MessageKey = (String, String);
+
+pub(crate) struct State {
+    pub(crate) session: Option<Session>,
     offsets: Offsets,
-    callbacks: TelegramCallbackRegistry,
+    pub(crate) callbacks: TelegramCallbackRegistry,
     /// The keyboard last sent on each `(chat, root message)`, oldest first.
-    keyboards: VecDeque<((String, String), Value)>,
+    keyboards: VecDeque<(MessageKey, Value)>,
+    /// The chunk ids after the root of each multi-chunk `(chat, root message)`, least
+    /// recently written first (Python's `_edit_overflow_ids`).
+    pub(crate) overflow_ids: VecDeque<(MessageKey, Vec<String>)>,
+    /// The link preview options of each `(chat, root message)` sent with options other than
+    /// the channel's, least recently written first; `None` is a message sent with none
+    /// (Python's `_message_link_preview_options`).
+    pub(crate) link_previews: VecDeque<(MessageKey, Option<Map<String, Value>>)>,
 }
 
 impl State {
-    fn remember_keyboard(&mut self, key: (String, String), markup: Value, message_id: &str) {
+    pub(crate) fn remember_keyboard(
+        &mut self,
+        key: (String, String),
+        markup: Value,
+        message_id: &str,
+    ) {
         self.callbacks.bind_keyboard(&markup, message_id);
         if let Some(at) = self.keyboards.iter().position(|(held, _)| *held == key)
             && let Some((_, previous)) = self.keyboards.remove(at)
@@ -111,7 +127,7 @@ impl State {
             self.callbacks.discard_keyboard(&previous);
         }
         self.keyboards.push_back((key, markup));
-        if self.keyboards.len() > MAX_TRACKED_KEYBOARDS
+        if self.keyboards.len() > MAX_TRACKED_EDIT_STATE
             && let Some((_, oldest)) = self.keyboards.pop_front()
         {
             self.callbacks.discard_keyboard(&oldest);
@@ -143,21 +159,23 @@ impl TelegramAdapter {
                 offsets: Offsets::default(),
                 callbacks: TelegramCallbackRegistry::new(),
                 keyboards: VecDeque::new(),
+                overflow_ids: VecDeque::new(),
+                link_previews: VecDeque::new(),
             }),
         }
     }
 
     /// The state. No caller holds it across an `.await`.
-    fn state(&self) -> MutexGuard<'_, State> {
+    pub(crate) fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// A registered keyboard not yet bound to a sent message; dropping it discards the
 /// keyboard's callback entries, so a failed or cancelled send leaves none behind.
-struct PendingKeyboard<'a> {
-    adapter: &'a TelegramAdapter,
-    markup: Option<Value>,
+pub(crate) struct PendingKeyboard<'a> {
+    pub(crate) adapter: &'a TelegramAdapter,
+    pub(crate) markup: Option<Value>,
 }
 
 impl Drop for PendingKeyboard<'_> {
@@ -509,10 +527,20 @@ impl TelegramAdapter {
         let (Some(root), Some(last)) = (message_ids.first(), message_ids.last()) else {
             return Ok(None);
         };
+        let key = (chat_id.to_owned(), root.clone());
+        let mut state = self.state();
         if let Some(markup) = pending.markup.take() {
-            self.state()
-                .remember_keyboard((chat_id.to_owned(), root.clone()), markup, last);
+            state.remember_keyboard(key.clone(), markup, last);
         }
+        // What an in-place edit of this message reuses (the tail of Python's send_message).
+        if link_preview_options != default_previews {
+            remember_last(&mut state.link_previews, key.clone(), link_preview_options);
+        }
+        if let Some(overflow) = message_ids.get(1..).filter(|ids| !ids.is_empty()) {
+            remember_last(&mut state.overflow_ids, key, overflow.to_vec());
+        }
+        // Released before `pending` drops, since its drop takes the same lock.
+        drop(state);
         Ok(Some(root.clone()))
     }
 
@@ -720,6 +748,23 @@ fn py_int(value: &Value) -> Option<i64> {
         Value::Bool(flag) => Some(i64::from(*flag)),
         Value::Number(number) => number.as_i64(),
         _ => None,
+    }
+}
+
+/// Writes `value` for `key` as the most recent entry and drops the least recent past
+/// [`MAX_TRACKED_EDIT_STATE`] (Python's `OrderedDict` assignment, `move_to_end` and
+/// `popitem(last=False)`).
+pub(crate) fn remember_last<V>(
+    held: &mut VecDeque<((String, String), V)>,
+    key: (String, String),
+    value: V,
+) {
+    if let Some(at) = held.iter().position(|(known, _)| *known == key) {
+        held.remove(at);
+    }
+    held.push_back((key, value));
+    if held.len() > MAX_TRACKED_EDIT_STATE {
+        held.pop_front();
     }
 }
 
