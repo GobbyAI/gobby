@@ -14,6 +14,7 @@ use uuid::Uuid;
 use super::{
     BackgroundReceipt, ShellCheckout, ShellEdits, ShellWriteLedger,
     job_tree::{self, JobProcesses, JobTree},
+    registration::HOLD_REGISTRATION,
     terminal_pid,
 };
 
@@ -75,16 +76,6 @@ pub(super) fn waiting_trees(variables: &Value) -> BTreeMap<String, JobTree> {
         })
         .collect()
 }
-
-const HOLD_REGISTRATION: &str = "SELECT EXISTS (
-        SELECT 1 FROM worktrees WHERE machine_id = $1 AND project_id = $2
-          AND worktree_path = $3 AND status = 'active'
-        LIMIT 1 FOR SHARE
-     ) OR EXISTS (
-        SELECT 1 FROM project_checkouts WHERE machine_id = $1 AND project_id = $2
-          AND root_path = $3
-        LIMIT 1 FOR SHARE
-     )";
 
 pub(super) struct ScopedState {
     pub(super) terminal: Value,
