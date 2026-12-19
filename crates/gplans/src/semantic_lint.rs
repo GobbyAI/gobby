@@ -1,13 +1,16 @@
 //! Deterministic semantic lint for plan drafts, ported from Python's
 //! `gobby.plans.semantic_lint`. This module holds the pure-text rules: Target inventories,
 //! path normalization, target coverage and table-row decomposition, plus the plan-wide
-//! dependency-resolution, shared-target-ordering and derived-carrier lints.
+//! dependency-resolution, shared-target-ordering and derived-carrier lints, and the
+//! consumers-unchanged inventory check.
 
+mod consumers;
 mod coverage;
 mod delete_lines;
 mod inventory;
 mod ordering;
 
+pub use consumers::collect_unchanged_consumers;
 pub use coverage::{lint_table_row_decomposition, lint_target_coverage};
 pub use delete_lines::{DeleteLinesProof, DeleteLinesProofError, parse_delete_lines_proof};
 pub use inventory::{
@@ -43,6 +46,8 @@ pub enum SemanticLintDetails {
         triggers: Vec<String>,
         missing_carriers: Vec<String>,
     },
+    /// Python attaches no details (`{}`) to a consumers-unchanged issue.
+    ConsumersUnchanged,
 }
 
 /// One deterministic plan-lint violation.

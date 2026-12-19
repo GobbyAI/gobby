@@ -220,7 +220,7 @@ async fn session_row(
 }
 
 /// The fault's class: never its message, which can carry memory content or connection text.
-fn class(fault: &StoreError) -> &'static str {
+pub(super) fn class(fault: &StoreError) -> &'static str {
     match fault {
         StoreError::Pool(_) => "Pool",
         StoreError::Postgres(_) => "Postgres",
