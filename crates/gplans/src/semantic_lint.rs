@@ -3,8 +3,9 @@
 //! path normalization, target coverage and table-row decomposition, plus the plan-wide
 //! dependency-resolution, shared-target-ordering and derived-carrier lints, and the
 //! consumers-unchanged inventory check, and the production-size growth lint, which reads
-//! target files under the project root.
+//! target files under the project root. `lint_plan_document` composes them in Python's order.
 
+mod compose;
 mod consumers;
 mod coverage;
 mod delete_lines;
@@ -13,6 +14,7 @@ mod inventory;
 mod ordering;
 mod production_size;
 
+pub use compose::lint_plan_document;
 pub use consumers::collect_unchanged_consumers;
 pub use coverage::{lint_table_row_decomposition, lint_target_coverage};
 pub use delete_lines::{DeleteLinesProof, DeleteLinesProofError, parse_delete_lines_proof};
@@ -75,6 +77,7 @@ pub enum SemanticLintDetails {
 pub struct SemanticLintIssue {
     pub code: &'static str,
     pub section_id: String,
+    /// Untrusted plan text. Escape it when rendering diagnostics.
     pub message: String,
     /// The one-based line of the section heading.
     pub line: Option<usize>,
