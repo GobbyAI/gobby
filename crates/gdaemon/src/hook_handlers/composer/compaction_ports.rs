@@ -33,7 +33,7 @@ pub struct NativeCompactionSessions<'a, R> {
     pub tasks: &'a dyn CompactTaskContext,
 }
 
-impl<'a, R: Deref<Target = HookRows<'a>>> NativeCompactionSessions<'a, R> {
+impl<'r, R: Deref<Target = HookRows<'r>>> NativeCompactionSessions<'r, R> {
     async fn get(&self, target: CompactionTarget) -> Result<Option<SessionRow>, HandlerError> {
         let binding = self.binding;
         if target.id != binding.session
@@ -56,8 +56,8 @@ impl<'a, R: Deref<Target = HookRows<'a>>> NativeCompactionSessions<'a, R> {
     }
 }
 
-impl<'a, R: Deref<Target = HookRows<'a>> + Sync> CompactionSessions
-    for NativeCompactionSessions<'a, R>
+impl<'r, R: Deref<Target = HookRows<'r>> + Sync> CompactionSessions
+    for NativeCompactionSessions<'r, R>
 {
     fn load(&self, target: CompactionTarget) -> CompactionEffect<'_, Option<CompactionSession>> {
         Box::pin(async move {

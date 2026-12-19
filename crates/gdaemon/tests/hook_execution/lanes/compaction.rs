@@ -11,7 +11,7 @@
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -30,7 +30,6 @@ use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_skills::registry::Registry;
 use serde_json::{Value, json};
-use tokio::time::Instant;
 
 use crate::hook_execution::{HUB, Hub, uuid};
 
