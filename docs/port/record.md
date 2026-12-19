@@ -3046,6 +3046,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - `HTTP POST /api/internal/mcp-compat/tools/call`
 - `HTTP POST /api/internal/mcp-compat/tools/context`
 - `HTTP POST /api/internal/mcp-compat/tools/list`
+- `HTTP POST /api/internal/mcp-compat/tools/policy`
 - `HTTP POST /api/internal/mcp-compat/tools/schema`
 - `HTTP POST /api/mcp/tools/call`
 - `HTTP POST /api/mcp/tools/schema`

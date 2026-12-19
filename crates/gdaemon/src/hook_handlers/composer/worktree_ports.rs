@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use gobby_core::route_family::BoxFut;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use uuid::Uuid;
 
 use crate::hook_handlers::worktree::{
@@ -14,7 +15,7 @@ use crate::hook_handlers::worktree::{
 pub trait WorktreeServices: Registry + Sync {
     fn project<'a>(&'a self, cwd: Option<&'a Path>) -> BoxFut<'a, Effect<Option<CreateProject>>>;
     fn base<'a>(&'a self, project: &'a CreateProject) -> BoxFut<'a, Effect<PinnedBase>>;
-    fn branch<'a>(&'a self, project: Uuid, name: &'a str) -> BoxFut<'a, Option<Record>>;
+    fn branch<'a>(&'a self, project: Uuid, name: &'a str) -> BoxFut<'a, Effect<Option<Record>>>;
     fn checkout_head<'a>(
         &'a self,
         project: &'a CreateProject,
@@ -43,12 +44,32 @@ pub trait WorktreeServices: Registry + Sync {
     ) -> BoxFut<'a, Effect<bool>>;
 }
 
+/// Pins a new checkout into its parent's code index, reading whether indexing runs per call.
+pub trait CheckoutPin: Sync {
+    fn pin<'a>(&'a self, path: &'a Path) -> BoxFut<'a, Effect<()>>;
+}
+
+impl CheckoutPin for IndexPin {
+    fn pin<'a>(&'a self, path: &'a Path) -> BoxFut<'a, Effect<()>> {
+        Box::pin(IndexPin::pin(self, path))
+    }
+}
+
 pub struct NativeWorktrees<'a, R, I> {
     pub scope: Option<LocalScope<'a>>,
     pub registry_enabled: bool,
     pub registry: &'a R,
     pub hooks: &'a ProviderHookSetup<I>,
-    pub index: &'a IndexPin,
+    pub index: &'a dyn CheckoutPin,
+}
+
+/// Run blocking Git and filesystem work in this task, handing the worker's other tasks to
+/// another worker. A single-threaded runtime has none to hand them to.
+fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    match Handle::current().runtime_flavor() {
+        RuntimeFlavor::CurrentThread => work(),
+        _ => tokio::task::block_in_place(work),
+    }
 }
 
 impl<R: WorktreeServices, I> NativeWorktrees<'_, R, I> {
@@ -83,7 +104,7 @@ impl<R: WorktreeServices, I: ProviderHookInstaller> WorktreePorts for NativeWork
         self.registry.base(project).await
     }
 
-    async fn find_branch(&self, project: Uuid, name: &str) -> Option<Record> {
+    async fn find_branch(&self, project: Uuid, name: &str) -> Effect<Option<Record>> {
         self.registry.branch(project, name).await
     }
 
@@ -100,8 +121,8 @@ impl<R: WorktreeServices, I: ProviderHookInstaller> WorktreePorts for NativeWork
     }
 
     async fn cleanup_cargo(&self, record: &Record) -> Effect<()> {
-        self.registry
-            .clean_cargo(self.scope.ok_or_else(unavailable)?.owner, record)
+        let owner = self.scope.ok_or_else(unavailable)?.owner;
+        blocking(|| self.registry.clean_cargo(owner, record))
     }
 
     async fn read_branch_tip(&self, project: &CreateProject, name: &str) -> Effect<Option<String>> {
@@ -110,26 +131,30 @@ impl<R: WorktreeServices, I: ProviderHookInstaller> WorktreePorts for NativeWork
 
     async fn remove_missing_registration(
         &self,
-        project: &CreateProject,
+        _: &CreateProject,
         name: &str,
         commit: &str,
     ) -> Effect<()> {
-        let id = project.project_id.ok_or_else(unavailable)?;
-        if let Some(record) = self.registry.branch(id, name).await {
-            self.local()?.clear_missing_registration(&record, commit)?;
-        }
-        Ok(())
+        let local = self.local()?;
+        blocking(|| local.clear_missing_branch(name, commit))
     }
 
-    fn create_path(&self, _: &CreateProject, name: &str) -> PathBuf {
-        self.scope.map_or_else(
-            || PathBuf::from(name),
-            |scope| scope.checkout_root.join(name),
-        )
+    /// Python's `generate_worktree_path`: the managed root, the repository's folder name, then
+    /// the branch as a folder name.
+    fn create_path(&self, project: &CreateProject, name: &str) -> PathBuf {
+        let mut path = self
+            .scope
+            .map_or_else(PathBuf::new, |scope| scope.checkout_root.to_owned());
+        if let Some(repository) = project.repo.file_name() {
+            path.push(repository);
+        }
+        path.push(gobby_agents::checkout_dir_name(name));
+        path
     }
 
     async fn create_checkout(&self, request: &CreateCheckout<'_>) -> Effect<()> {
-        self.local()?.create_checkout(request)
+        let local = self.local()?;
+        blocking(|| local.create_checkout(request))
     }
 
     async fn delete_record(&self, id: Uuid) -> Effect<()> {
@@ -152,7 +177,8 @@ impl<R: WorktreeServices, I: ProviderHookInstaller> WorktreePorts for NativeWork
         {
             return Err(unavailable());
         }
-        self.local()?.replace_record(existing, request)
+        let local = self.local()?;
+        blocking(|| local.replace_record(existing, request))
     }
 
     async fn copy_project_metadata(&self, request: &CreateCheckout<'_>) -> Effect<()> {
@@ -171,7 +197,8 @@ impl<R: WorktreeServices, I: ProviderHookInstaller> WorktreePorts for NativeWork
     }
 
     async fn rollback_checkout(&self, request: &CreateCheckout<'_>) -> Effect<()> {
-        self.local()?.rollback_checkout(request)
+        let local = self.local()?;
+        blocking(|| local.rollback_checkout(request))
     }
 
     async fn find_repo(&self, path: &Path) -> Option<PathBuf> {
@@ -200,7 +227,8 @@ impl<R: WorktreeServices, I: ProviderHookInstaller> WorktreePorts for NativeWork
     }
 
     async fn remove_checkout(&self, request: &RemoveCheckout<'_>) -> Effect<()> {
-        self.local()?.remove_checkout(request)
+        let local = self.local()?;
+        blocking(|| local.remove_checkout(request))
     }
 }
 

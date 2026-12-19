@@ -24,6 +24,7 @@ mod fence;
 mod vacated_parent;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -40,7 +41,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 
-use support::{CHILD, FOREIGN_PROJECT, PROJECT, ROOT, with_database_url};
+use support::{CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT, with_database_url};
 
 const WRITE_APP: &str = "gobby-gdaemon-task-close-test";
 const WRITE_TOKEN: &str = "task-close-test";
@@ -659,24 +660,27 @@ fn non_operator_session_without_an_enabled_definition_refuses() -> Result<()> {
     Ok(())
 }
 
-/// A registered primary checkout whose project metadata cannot be read as a policy.
+/// A registered primary checkout with its project metadata.
 struct Checkout(PathBuf);
 
 impl Checkout {
+    /// Metadata that cannot be read as a policy.
     async fn malformed(client: &Client) -> Result<Self> {
+        let metadata = r#"{"task_protection_policy":{"foreign_claims":"false"}}"#;
+        Self::create(client, PROJECT, metadata).await
+    }
+
+    async fn create(client: &Client, project: &str, metadata: &str) -> Result<Self> {
         let root = std::env::temp_dir().join(format!("gobby-task-close-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root)?;
         let checkout = Self(root);
         fs::create_dir(checkout.0.join(".gobby"))?;
-        fs::write(
-            checkout.0.join(".gobby/project.json"),
-            r#"{"task_protection_policy":{"foreign_claims":"false"}}"#,
-        )?;
+        fs::write(checkout.0.join(".gobby/project.json"), metadata)?;
         client
             .execute(
                 "INSERT INTO project_checkouts (machine_id, project_id, root_path)
                  VALUES ($1::text::uuid, $2::text::uuid, $3)",
-                &[&MACHINE, &PROJECT, &checkout.0.to_str().unwrap()],
+                &[&MACHINE, &project, &checkout.0.to_str().unwrap()],
             )
             .await?;
         Ok(checkout)
@@ -714,6 +718,48 @@ fn unreadable_protection_policy_refuses_before_evaluation_without_candidate() ->
             !shown.contains(LINKED_SHA),
             "D63: no candidate is disclosed: {shown}"
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn pending_recovery_in_an_ancestors_project_refuses_a_close_without_candidate() -> Result<()> {
+    with_close_database(async |client, pool| {
+        let _own = Checkout::create(&client, PROJECT, "{}").await?;
+        let ancestor = Checkout::create(&client, FOREIGN_PROJECT, "{}").await?;
+        let recovery = ancestor.0.join(".gobby/.project-update-recovery");
+        fs::create_dir(&recovery)?;
+        // Any other mode is refused as RecoveryInvalid before the entries are read.
+        fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700))?;
+        fs::write(recovery.join("pending.json"), "{}")?;
+        client
+            .execute(
+                "UPDATE tasks SET commits = $1, parent_task_id = $2::text::uuid
+                 WHERE id = $3::text::uuid",
+                &[&json!([LINKED_SHA]), &FOREIGN, &CHILD],
+            )
+            .await?;
+        let evaluator = Scripted::allowing();
+        let close = request(CHILD, Some(GUARDED));
+        let refusal = assert_refused(
+            &client,
+            &pool,
+            &close,
+            &evaluator,
+            "task_protection_policy_unavailable",
+        )
+        .await?;
+        assert!(evaluator.evaluated().is_empty());
+        let shown = format!("{refusal} {refusal:?}");
+        assert!(shown.contains("PendingRecovery"), "{shown}");
+        assert!(
+            !shown.contains(LINKED_SHA),
+            "D63: no candidate is disclosed: {shown}"
+        );
+        // The recovery entry alone refused: without it the same close reaches the evaluator.
+        fs::remove_dir_all(recovery)?;
+        let _ = close_task(&pool, &close, &evaluator).await;
+        assert!(!evaluator.evaluated().is_empty());
         Ok(())
     })
 }

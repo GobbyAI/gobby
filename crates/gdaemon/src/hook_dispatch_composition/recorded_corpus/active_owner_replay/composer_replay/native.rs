@@ -28,7 +28,10 @@ use crate::{
             admission::native::NativeStartAdmission,
             materialize::native::{NativeStartInputs, NativeStartRows},
             response::{native::NativeSessionStartResponse, startup_claim::ClaimOwner},
-            terminal_owner::{TerminalOwner, native::NativeTerminalStore},
+            terminal_owner::{
+                TerminalOwner,
+                native::{NativeTerminalStore, tests::RecordingTurns},
+            },
         },
         shell_receipts::ShellReceiptOwner,
         tool::BeforeToolAdmission,
@@ -39,7 +42,6 @@ use crate::{
     },
     hook_process_liveness::SystemLiveness,
 };
-use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::{hook_ledger::Ledger, process_identity::process_birth_identity};
 use gobby_ingress::sessions::{
     cli_claim::{ClaimDecision, Claimant, StartupPin, decide_cli_claim},
@@ -53,7 +55,6 @@ use gobby_sessions::{
     mutate::StatusSink,
     processor::Processor,
 };
-use gobby_terminals::composer_ledger::ComposerLedger;
 
 pub(in super::super) struct ReplayNative<'a> {
     pub composition: &'a HookDispatchComposition<'a>,
@@ -186,8 +187,7 @@ impl ReplayNative<'_> {
                 Arc::clone(pool),
                 machine,
                 status.clone(),
-                Arc::new(tokio::sync::Mutex::new(ComposerLedger::default())),
-                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(RecordingTurns::default()),
             ),
             authority.cli(),
         );
@@ -213,9 +213,7 @@ impl ReplayNative<'_> {
                 status: status.clone(),
                 processor: Arc::clone(self.processor),
                 terminal: terminal_host.clone(),
-                wake_dispatcher: Arc::new(LiveWakeDispatcher::default()),
-                attention: terminal_host.clone(),
-                web_chat: terminal_host.clone(),
+                resume_wake: terminal_host,
             }),
             binding: binding.map(|binding| StopBinding {
                 session: binding.session,
@@ -286,7 +284,7 @@ impl ReplayNative<'_> {
             pool,
             status: &status,
             edits: &edits,
-            receipts: &receipts,
+            receipts: Some(&receipts),
             git: GitOperationOwnership::new(&git_host),
             services: &host,
             skills: &host,

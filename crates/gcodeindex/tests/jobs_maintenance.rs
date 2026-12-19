@@ -17,6 +17,7 @@ use gobby_codeindex::jobs::maintenance::{
     Eligibility, GcodeCliReindexer, MaintenanceError, MaintenanceJob, MaintenanceLaunch,
     MaintenanceSettings, MaintenanceStore, PassReport, Reindex, Reindexer, resolve_indexed_project,
 };
+use gobby_codeindex::jobs::maintenance_launch::LaunchLease;
 use gobby_codeindex::jobs::sync::{
     FailureKind, IndexedProject, ProjectionFailure, SharedBreaker, StoreError,
 };
@@ -217,7 +218,7 @@ struct FakeLaunch {
 }
 
 impl MaintenanceLaunch for FakeLaunch {
-    fn open(&self, project_id: &str, timeout: Duration) -> Result<ProviderEnvironment, String> {
+    fn open(&self, project_id: &str, timeout: Duration) -> Result<LaunchLease, String> {
         self.log
             .lock()
             .unwrap()
@@ -231,10 +232,10 @@ impl MaintenanceLaunch for FakeLaunch {
         {
             return Err("grant refused".into());
         }
-        Ok(ProviderEnvironment::from([(
-            OsString::from("GRANT"),
-            OsString::from(project_id),
-        )]))
+        Ok(
+            ProviderEnvironment::from([(OsString::from("GRANT"), OsString::from(project_id))])
+                .into(),
+        )
     }
 }
 

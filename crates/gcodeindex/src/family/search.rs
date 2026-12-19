@@ -100,7 +100,7 @@ pub(super) fn read_hub_identity(home: &Path) -> Result<(String, String), &'stati
     Ok((machine, url))
 }
 
-pub(super) fn active_flag(values: &Map<String, Value>, key: &str) -> Result<bool, &'static str> {
+pub(crate) fn active_flag(values: &Map<String, Value>, key: &str) -> Result<bool, &'static str> {
     values.get(key).map_or(Ok(true), |value| {
         value.as_bool().ok_or("decode published index setting")
     })

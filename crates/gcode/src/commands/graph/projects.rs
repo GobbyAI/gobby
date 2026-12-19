@@ -41,6 +41,18 @@ pub(crate) fn read_graph_project_ids(client: &mut GraphClient) -> anyhow::Result
     Ok(project_ids.into_iter().collect())
 }
 
+/// [`read_graph_project_ids`], or none when the store holds no such graph. A query alone would
+/// create the absent graph.
+pub(crate) fn read_existing_graph_project_ids(
+    client: &mut GraphClient,
+) -> anyhow::Result<Vec<String>> {
+    if client.graph_exists()? {
+        read_graph_project_ids(client)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 /// Print every project namespace in the configured code-index graph.
 pub(crate) fn run(ctx: &Context, format: Format) -> anyhow::Result<()> {
     code_graph::require_graph_reads(ctx)?;

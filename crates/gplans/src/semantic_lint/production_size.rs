@@ -277,12 +277,28 @@ pub(super) enum FileRead {
     NotFile,
     /// A regular file whose open or read failed.
     Failed,
-    /// Up to `READ_CAP_BYTES` of the file; `over_cap` when more remained.
+    /// Up to the read's cap of the file; `over_cap` when more remained.
     Bytes { data: Vec<u8>, over_cap: bool },
 }
 
-/// Stat, open once, re-check the handle and read at most one byte past the cap.
+/// Reads up to `READ_CAP_BYTES` of a file.
 pub(super) fn read_capped(canonical: &Path) -> FileRead {
+    read_up_to(canonical, READ_CAP_BYTES)
+}
+
+/// Python's `is_file() and not has_generated_header()`. A file whose header cannot be read
+/// counts as hand-written, as in Python. Only the first `HEADER_CAP_BYTES` are judged. The
+/// caller proves that `canonical` is canonical and inside its root.
+pub(crate) fn is_hand_written_file(canonical: &Path) -> bool {
+    match read_up_to(canonical, HEADER_CAP_BYTES) {
+        FileRead::NotFile => false,
+        FileRead::Failed => true,
+        FileRead::Bytes { data, .. } => !has_generated_header(&data),
+    }
+}
+
+/// Stat, open once, re-check the handle and read at most one byte past the cap.
+fn read_up_to(canonical: &Path, cap: usize) -> FileRead {
     // Stat before opening, as Python does, so a FIFO or device is never opened.
     if !std::fs::metadata(canonical).is_ok_and(|metadata| metadata.is_file()) {
         return FileRead::NotFile;
@@ -296,11 +312,11 @@ pub(super) fn read_capped(canonical: &Path) -> FileRead {
         Err(_) => return FileRead::Failed,
     }
     let mut data = Vec::new();
-    let limit = u64::try_from(READ_CAP_BYTES).map_or(u64::MAX, |cap| cap.saturating_add(1));
+    let limit = u64::try_from(cap).map_or(u64::MAX, |cap| cap.saturating_add(1));
     if file.take(limit).read_to_end(&mut data).is_err() {
         return FileRead::Failed;
     }
-    let over_cap = data.len() > READ_CAP_BYTES;
-    data.truncate(READ_CAP_BYTES);
+    let over_cap = data.len() > cap;
+    data.truncate(cap);
     FileRead::Bytes { data, over_cap }
 }
