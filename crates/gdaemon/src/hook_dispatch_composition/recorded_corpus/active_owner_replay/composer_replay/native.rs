@@ -28,7 +28,10 @@ use crate::{
             admission::native::NativeStartAdmission,
             materialize::native::{NativeStartInputs, NativeStartRows},
             response::{native::NativeSessionStartResponse, startup_claim::ClaimOwner},
-            terminal_owner::{TerminalOwner, native::NativeTerminalStore},
+            terminal_owner::{
+                TerminalOwner,
+                native::{NativeTerminalStore, tests::RecordingTurns},
+            },
         },
         shell_receipts::ShellReceiptOwner,
         tool::BeforeToolAdmission,
@@ -185,9 +188,7 @@ impl ReplayNative<'_> {
                 Arc::clone(pool),
                 machine,
                 status.clone(),
-                Arc::new(
-                    crate::hook_handlers::session_start::terminal_owner::native::tests::RecordingTurns::default(),
-                ),
+                Arc::new(RecordingTurns::default()),
             ),
             authority.cli(),
         );

@@ -311,7 +311,7 @@ impl ActivationReconcile {
             let lock = StepInstanceMutation::new(session_id);
             let recovered = self
                 .pool
-                .transaction(Some(&lock), async |txn| -> Result<_, BodyError> {
+                .fenced_transaction(Some(&lock), async |txn| -> Result<_, BodyError> {
                     let locked = match admit_row(txn, scope, Guard::Shared).await? {
                         Ok(locked) => locked,
                         Err(reason) => return Ok(Err(reason)),
@@ -367,7 +367,7 @@ impl ActivationReconcile {
         let name = resolved_agent_name(variables, agent_run);
         let (session_id, project) = (session.id, session.project_id);
         self.pool
-            .transaction(None, async |txn| -> Result<_, BodyError> {
+            .fenced_transaction(None, async |txn| -> Result<_, BodyError> {
                 let state = step_instance_state(txn, session_id)
                     .await
                     .map_err(|_| BodyError::Storage)?;
@@ -418,7 +418,7 @@ impl ActivationReconcile {
         let lock = StepInstanceMutation::new(scope.session_id);
         let written = self
             .pool
-            .transaction(Some(&lock), async |txn| -> Result<_, BodyError> {
+            .fenced_transaction(Some(&lock), async |txn| -> Result<_, BodyError> {
                 txn.acquire_lock(&SessionVariableMutation {
                     session_id: scope.session_id,
                 })
@@ -504,7 +504,8 @@ impl ActivationReconcile {
 
 impl SessionActivation for ActivationReconcile {
     /// The transcript activation, then the body even when the first failed. The first's error
-    /// wins; otherwise the body's.
+    /// wins; otherwise the body's. A pool that was never armed refuses first, and the body's
+    /// writes hold the write fence.
     fn reconcile<'a>(
         &'a self,
         event: &'a HookEvent,
@@ -513,6 +514,11 @@ impl SessionActivation for ActivationReconcile {
         hook_scope: Option<EpochScope>,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
+            // A pool that was never armed refuses before any step writes.
+            self.pool
+                .fenced_transaction(None, async |_| Ok::<_, TransactionError>(()))
+                .await
+                .map_err(|_| DriverError::SeamUnavailable)?;
             let first = self
                 .first
                 .reconcile(event, session_id, project, hook_scope)

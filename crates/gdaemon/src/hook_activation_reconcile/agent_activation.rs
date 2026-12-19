@@ -44,9 +44,14 @@ impl DefaultAgentActivation for DefinitionAgentActivation {
     }
 }
 
-/// The owner's outcome as the reconcile body reads it. RED stub: every outcome reads as held.
-fn answer(_outcome: Option<ActivationOutcome>) -> SessionStartActivation {
-    SessionStartActivation::Held
+/// The owner's outcome as the reconcile body reads it. No outcome means durable state names
+/// no identity to bind.
+fn answer(outcome: Option<ActivationOutcome>) -> SessionStartActivation {
+    match outcome {
+        Some(ActivationOutcome::Applied { .. }) => SessionStartActivation::Applied,
+        Some(ActivationOutcome::Held { .. }) => SessionStartActivation::Held,
+        None => SessionStartActivation::Unbound,
+    }
 }
 
 #[cfg(test)]

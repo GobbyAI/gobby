@@ -208,6 +208,22 @@ pub async fn materialize_session_start(
         | SessionStartWrite::Compact { row, .. } => Some(row.id),
         SessionStartWrite::Register { .. } => None,
     };
+    // Python's texts when the write returns no row: a rebind that finds the row ineligible
+    // (handoff.py:248) and a compact start left without a session id (flow.py:412-416).
+    let absent = match &write {
+        SessionStartWrite::Resume(row) => Some(MaterializedStart::Refuse(format!(
+            "Session {} is ineligible for explicit resume",
+            row.id
+        ))),
+        SessionStartWrite::Refresh(_) => Some(refuse("SessionStart verified row is unavailable")),
+        SessionStartWrite::Compact { .. } => {
+            Some(refuse("Compact reactivation did not return a session ID."))
+        }
+        SessionStartWrite::Register { .. } if mode == StartMode::Compact => {
+            Some(refuse("Compact reactivation did not return a session ID."))
+        }
+        SessionStartWrite::Register { .. } => None,
+    };
     let transcript = ports
         .derive_transcript(event, transcript_row, &external)
         .await?;
@@ -215,11 +231,7 @@ pub async fn materialize_session_start(
         .write(event, scope, write, transcript.as_deref())
         .await?
     else {
-        return Ok(if target.is_some() {
-            refuse("SessionStart verified row is unavailable")
-        } else {
-            MaterializedStart::WithoutRow
-        });
+        return Ok(absent.unwrap_or(MaterializedStart::WithoutRow));
     };
     if target.is_some_and(|target| target != id)
         || predecessor.as_ref().is_some_and(|row| row.id == id)
@@ -299,6 +311,16 @@ fn select_write<'a>(
                 selected.filter(|row| scope.resumes(row.id) && row.external_id == observed)?;
             Some((SessionStartWrite::Resume(row), observed, Some(row)))
         }
+        // Admission keeps compact with no row only when its identity or compact lookup
+        // failed; Python then registers a new session (handoff.py:89-90, :113-119).
+        StartMode::Compact if selected.is_none() => Some((
+            SessionStartWrite::Register {
+                prior: None,
+                predecessor,
+            },
+            observed,
+            None,
+        )),
         StartMode::Compact => {
             let witness = scope.verified_compact.as_ref()?;
             let row = selected.filter(|row| {
