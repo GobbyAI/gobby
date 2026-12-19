@@ -12,15 +12,24 @@
 //! graph-project listing and adoption.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use gobby_code::node::hub::job_maintenance::ReconcileOutcome;
-use gobby_code::node::hub::job_sync::SyncHub;
-use gobby_core::child::ProviderEnvironment;
+use gobby_code::node::hub::job_maintenance::{self, ReconcileOutcome};
+use gobby_code::node::hub::job_sync::{self, SyncHub};
+use gobby_core::child::{
+    Capture, ChildSpec, EnvPolicy, LeaderExit, ProviderEnvironment, RunOutcome, RunSpec,
+    run_blocking,
+};
+use gobby_core::installed_set::{native_bin_dir, native_bin_name};
 use gobby_core::periodic::NativeOutcome;
+use gobby_core::project::code_index_id_for_root;
+use serde_json::Value;
 
-use super::sync::{IndexedProject, ProjectionFailure, SharedBreaker, StoreError};
+use super::breaker::SyncCircuitBreaker;
+use super::child::{STDERR_CAP, STDOUT_CAP, classify, deadline, final_error_block, redact};
+use super::sync::{FailureKind, IndexedProject, ProjectionFailure, SharedBreaker, StoreError};
+use super::sync_hub::{expand_root, store_error};
 use super::{JobCtx, JobSpec};
 
 /// The job and the setting its per-project index timeout comes from.
@@ -47,18 +56,51 @@ pub enum Eligibility {
 impl Eligibility {
     /// Python's kind name, which a reconcile records as its reason.
     pub fn kind(&self) -> &'static str {
-        todo!("4958: Eligibility::kind")
+        match self {
+            Self::Active(_) => "active",
+            Self::Overlay(_) => "overlay",
+            Self::Unregistered => "unregistered",
+            Self::MissingRoot => "missing_root",
+            Self::IdentityMismatch => "identity_mismatch",
+        }
     }
 }
 
 /// `resolve_indexed_project` (eligibility.py:60-86) over an already expanded root.
 pub fn resolve_indexed_project(
-    _project_id: &str,
-    _root: Option<&Path>,
-    _exists: bool,
-    _deleted: bool,
+    project_id: &str,
+    root: Option<&Path>,
+    exists: bool,
+    deleted: bool,
 ) -> Eligibility {
-    todo!("4958: resolve_indexed_project")
+    if !exists || deleted {
+        if !deleted
+            && let Some(root) = root.filter(|root| root.is_dir())
+            && code_index_id_for_root(root) == project_id
+        {
+            return Eligibility::Overlay(root.to_path_buf());
+        }
+        return Eligibility::Unregistered;
+    }
+    match root {
+        Some(root) if root.is_dir() => {
+            if project_json_id(root).as_deref() == Some(project_id) {
+                Eligibility::Active(root.to_path_buf())
+            } else {
+                Eligibility::IdentityMismatch
+            }
+        }
+        _ => Eligibility::MissingRoot,
+    }
+}
+
+/// `_project_json_id` (eligibility.py:88-105): a non-empty string `id`, else none.
+fn project_json_id(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(root.join(".gobby").join("project.json")).ok()?;
+    match serde_json::from_str::<Value>(&text).ok()?.get("id")? {
+        Value::String(id) if !id.is_empty() => Some(id.clone()),
+        _ => None,
+    }
 }
 
 /// The settings each pass reads afresh.
@@ -73,7 +115,7 @@ pub struct MaintenanceSettings {
 impl MaintenanceSettings {
     /// The delay before the first pass: a whole interval, as Python waits before every pass.
     pub fn first_delay(&self) -> Duration {
-        todo!("4958: first_delay")
+        self.interval
     }
 }
 
@@ -91,7 +133,8 @@ pub trait MaintenanceStore: Send + Sync {
 }
 
 /// Opens a project's managed launch: the environment its `gcode` child runs under. The
-/// grant-issuing implementation is wired with the job's registration.
+/// grant-issuing implementation is wired with the job's registration. The environment
+/// carries grant material: it goes to the child only and is never logged.
 pub trait MaintenanceLaunch: Send + Sync {
     fn open(&self, project_id: &str, timeout: Duration) -> Result<ProviderEnvironment, String>;
 }
@@ -110,7 +153,8 @@ pub trait Reindexer: Send + Sync {
     fn reindex(&self, root: &Path, env: &ProviderEnvironment, timeout: Duration) -> Reindex;
 }
 
-/// Runs the installed `gcode index --project <root> --skip-if-locked`.
+/// Runs the installed `gcode index --project <root> --skip-if-locked`
+/// (gcode_gateway.py:429-444).
 pub struct GcodeCliReindexer {
     binary: PathBuf,
 }
@@ -122,7 +166,7 @@ impl GcodeCliReindexer {
 
     /// The installed `gcode`, `None` without a home.
     pub fn installed() -> Option<Self> {
-        todo!("4958: installed")
+        Some(Self::new(native_bin_dir()?.join(native_bin_name("gcode"))))
     }
 
     pub fn binary(&self) -> &Path {
@@ -131,8 +175,77 @@ impl GcodeCliReindexer {
 }
 
 impl Reindexer for GcodeCliReindexer {
-    fn reindex(&self, _root: &Path, _env: &ProviderEnvironment, _timeout: Duration) -> Reindex {
-        todo!("4958: GcodeCliReindexer::reindex")
+    /// A config-unavailable failure is read from stderr before exit 3, as
+    /// gcode_gateway.py:752-765 raises it before the caller reads the exit status.
+    fn reindex(&self, root: &Path, env: &ProviderEnvironment, timeout: Duration) -> Reindex {
+        let failed = |kind, detail: String| Reindex::Failed(ProjectionFailure::new(kind, detail));
+        let Ok(cwd) = std::env::current_dir() else {
+            return failed(
+                FailureKind::Unavailable,
+                "the daemon has no working directory".into(),
+            );
+        };
+        let child = ChildSpec::new(self.binary.as_os_str(), cwd)
+            .args([
+                "index".into(),
+                "--project".into(),
+                root.as_os_str().to_owned(),
+                "--skip-if-locked".into(),
+            ])
+            .env(
+                std::env::vars_os().collect(),
+                EnvPolicy::Inherit {
+                    remove: &[],
+                    overlay: env.clone(),
+                },
+            );
+        let spec = RunSpec {
+            child,
+            stdin: None,
+            stdout: Capture::Head(STDOUT_CAP),
+            stderr: Capture::Tail(STDERR_CAP),
+            leader_exit: LeaderExit::AwaitEof,
+        };
+        let (code, capture) = match run_blocking(spec, deadline(timeout)) {
+            RunOutcome::Exited { code, capture, .. } => (code, capture),
+            RunOutcome::Signaled {
+                signal, capture, ..
+            } => (-signal, capture),
+            RunOutcome::TimedOut { capture, .. } => {
+                let stderr = String::from_utf8_lossy(&capture.stderr);
+                let block = final_error_block(stderr.trim());
+                let mut detail = format!("gcode index timed out after {timeout:?}");
+                if !block.is_empty() {
+                    detail = format!("{detail}; stderr tail: {block}");
+                }
+                return failed(FailureKind::Timeout, redact(&detail));
+            }
+            RunOutcome::SpawnFailed(error) => {
+                return failed(
+                    FailureKind::Unavailable,
+                    redact(&format!("gcode could not run: {error}")),
+                );
+            }
+            RunOutcome::Cancelled { .. } | RunOutcome::StageUnmet { .. } => {
+                return failed(
+                    FailureKind::Command,
+                    "gcode index was stopped before it finished".into(),
+                );
+            }
+        };
+        if code == 0 {
+            return Reindex::Indexed;
+        }
+        let failure = classify(
+            code,
+            &String::from_utf8_lossy(&capture.stdout),
+            &String::from_utf8_lossy(&capture.stderr),
+        );
+        if code == 3 && failure.kind != FailureKind::ConfigUnavailable {
+            Reindex::Busy
+        } else {
+            Reindex::Failed(failure)
+        }
     }
 }
 
@@ -156,24 +269,47 @@ impl HubMaintenanceStore {
 
 impl MaintenanceStore for HubMaintenanceStore {
     fn list_projects(&self) -> Result<Vec<IndexedProject>, StoreError> {
-        let _ = (&self.hub, &self.home, &self.clear);
-        todo!("4958: HubMaintenanceStore::list_projects")
+        let projects = self
+            .hub
+            .with(job_sync::list_projects)
+            .map_err(store_error)?;
+        Ok(projects
+            .into_iter()
+            .map(|project| IndexedProject {
+                id: project.id,
+                root: project
+                    .root_path
+                    .map(|root| expand_root(&root, self.home.as_deref())),
+            })
+            .collect())
     }
 
-    fn registry_state(&self, _project_id: &str) -> Result<(bool, bool), StoreError> {
-        todo!("4958: HubMaintenanceStore::registry_state")
+    fn registry_state(&self, project_id: &str) -> Result<(bool, bool), StoreError> {
+        self.hub
+            .with(|conn, _machine| job_maintenance::registry_state(conn, project_id))
+            .map_err(store_error)
     }
 
+    /// The clear's error text is redacted before the reconcile logs it.
     fn reconcile_stale_selector(
         &self,
-        _project_id: &str,
-        _reason: &str,
+        project_id: &str,
+        reason: &str,
     ) -> Result<ReconcileOutcome, StoreError> {
-        todo!("4958: HubMaintenanceStore::reconcile_stale_selector")
+        self.hub
+            .with(|conn, machine| {
+                job_maintenance::reconcile_stale_selector(conn, machine, project_id, reason, || {
+                    (self.clear)(project_id).map_err(|error| redact(&error))
+                })
+            })
+            .map_err(store_error)
     }
 
-    fn purge_missing_project(&self, _project_id: &str) -> Result<(), StoreError> {
-        todo!("4958: HubMaintenanceStore::purge_missing_project")
+    fn purge_missing_project(&self, project_id: &str) -> Result<(), StoreError> {
+        self.hub
+            .with(|conn, machine| job_sync::purge_project(conn, machine, project_id))
+            .map(drop)
+            .map_err(store_error)
     }
 }
 
@@ -196,6 +332,12 @@ pub struct PassReport {
 pub enum MaintenanceError {
     Store(StoreError),
     Interrupted(super::Interrupted),
+}
+
+impl From<StoreError> for MaintenanceError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
 }
 
 /// The long-lived maintenance job. The breaker is the gateway breaker the daemon shares.
@@ -224,16 +366,153 @@ impl MaintenanceJob {
     /// One pass over the machine's indexed projects (maintenance.py:103-245).
     pub fn pass(
         &self,
-        _ctx: &JobCtx,
-        _settings: &MaintenanceSettings,
+        ctx: &JobCtx,
+        settings: &MaintenanceSettings,
     ) -> Result<PassReport, MaintenanceError> {
-        let _ = (&self.store, &self.launch, &self.reindexer, &self.breaker);
-        todo!("4958: MaintenanceJob::pass")
+        let projects = self.store.list_projects()?;
+        if self.reindexer.is_none() {
+            log::warn!("gcode unavailable; skipping maintenance index. Run `gobby install`.");
+        } else if self.launch.is_none() {
+            log::error!("Maintenance reindex skipped: launch factory is not configured");
+        }
+        let mut report = PassReport::default();
+        for project in projects {
+            ctx.checkpoint().map_err(MaintenanceError::Interrupted)?;
+            let (exists, deleted) = self.store.registry_state(&project.id)?;
+            match resolve_indexed_project(&project.id, project.root.as_deref(), exists, deleted) {
+                Eligibility::Overlay(_) => report.overlays.push(project.id),
+                Eligibility::Active(root) => {
+                    self.reindex_active(project.id, &root, settings, &mut report)?;
+                }
+                stale => {
+                    let reason = stale.kind();
+                    let outcome = self.store.reconcile_stale_selector(&project.id, reason)?;
+                    if outcome == ReconcileOutcome::Reconciled {
+                        log::info!(
+                            "Reconciled stale code-index selector {} ({reason})",
+                            project.id
+                        );
+                    }
+                    report.reconciled.push((project.id, reason, outcome));
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// maintenance.py:170-215. The launch's environment goes only to the child.
+    fn reindex_active(
+        &self,
+        project_id: String,
+        root: &Path,
+        settings: &MaintenanceSettings,
+        report: &mut PassReport,
+    ) -> Result<(), StoreError> {
+        let (Some(launch), Some(reindexer)) = (&self.launch, &self.reindexer) else {
+            report.not_attempted.push(project_id);
+            return Ok(());
+        };
+        if !self.breaker().should_attempt() {
+            report.not_attempted.push(project_id);
+            return Ok(());
+        }
+        let outcome = match launch.open(&project_id, settings.index_timeout) {
+            Ok(env) => reindexer.reindex(root, &env, settings.index_timeout),
+            Err(_) => {
+                self.breaker().record_inconclusive();
+                log::error!(
+                    "Maintenance reindex failed for {project_id}: its launch could not be opened"
+                );
+                report.failed.push(project_id);
+                return Ok(());
+            }
+        };
+        let failure = match outcome {
+            Reindex::Failed(failure) if failure.kind == FailureKind::ConfigUnavailable => {
+                self.breaker().record_failure();
+                log::warn!(
+                    "Maintenance reindex for {project_id}: daemon config unavailable: {}",
+                    failure.detail
+                );
+                report.failed.push(project_id);
+                return Ok(());
+            }
+            Reindex::Failed(failure) if failure.kind == FailureKind::Unavailable => {
+                self.breaker().record_inconclusive();
+                log::error!(
+                    "Maintenance reindex failed for {project_id}: {}",
+                    failure.detail
+                );
+                report.failed.push(project_id);
+                return Ok(());
+            }
+            Reindex::Indexed => {
+                self.breaker().record_success();
+                report.reindexed.push(project_id);
+                return Ok(());
+            }
+            Reindex::Busy => {
+                self.breaker().record_success();
+                log::debug!("Maintenance reindex skipped for {project_id} (index lock busy)");
+                report.busy.push(project_id);
+                return Ok(());
+            }
+            Reindex::Failed(failure) => failure,
+        };
+        self.breaker().record_success();
+        match failure.kind {
+            FailureKind::ProjectNotFound => {
+                self.store.purge_missing_project(&project_id)?;
+                report.purged.push(project_id);
+            }
+            FailureKind::Timeout => {
+                log::error!(
+                    "Maintenance reindex timed out for {project_id}: {}",
+                    failure.detail
+                );
+                report.failed.push(project_id);
+            }
+            _ => {
+                log::error!(
+                    "Maintenance reindex failed for {project_id}: {}",
+                    failure.detail
+                );
+                report.failed.push(project_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn breaker(&self) -> MutexGuard<'_, SyncCircuitBreaker> {
+        self.breaker.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// One driver step: a pass, with the interval as the next delay. A failed pass is
     /// logged and reported, as Python's loop logs it and waits for the next interval.
-    pub fn step(&self, _ctx: &JobCtx, _settings: &MaintenanceSettings) -> NativeOutcome {
-        todo!("4958: MaintenanceJob::step")
+    pub fn step(&self, ctx: &JobCtx, settings: &MaintenanceSettings) -> NativeOutcome {
+        let outcome = |ok, error, count| NativeOutcome {
+            ok,
+            error,
+            next_delay: Some(settings.interval),
+            count,
+        };
+        match self.pass(ctx, settings) {
+            Ok(report) => outcome(true, None, Some(report.reindexed.len() as u64)),
+            Err(MaintenanceError::Store(error)) => {
+                log::error!("Code index maintenance error: {error}");
+                outcome(
+                    false,
+                    Some(format!("Code index maintenance error: {error}")),
+                    None,
+                )
+            }
+            Err(MaintenanceError::Interrupted(interrupted)) => outcome(
+                false,
+                Some(format!(
+                    "Code index maintenance pass interrupted: {interrupted:?}"
+                )),
+                None,
+            ),
+        }
     }
 }

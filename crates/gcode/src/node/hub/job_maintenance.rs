@@ -11,6 +11,9 @@
 use postgres::Client;
 
 use crate::config::Context;
+use crate::db;
+use crate::index_lock::with_exclusive_project_lock;
+use crate::node::hub::job_sync;
 
 /// How a stale selector's reconcile ended (`_reconcile_stale_selector`'s return value).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,30 +25,64 @@ pub enum ReconcileOutcome {
 }
 
 /// `(exists, deleted)` for the project's hub registry row (projects.py:113-121).
-pub fn registry_state(_conn: &mut Client, _project_id: &str) -> anyhow::Result<(bool, bool)> {
-    todo!("4958: registry_state")
+pub fn registry_state(conn: &mut Client, project_id: &str) -> anyhow::Result<(bool, bool)> {
+    let project = db::id_param(project_id)?;
+    let row = conn.query_opt(
+        "SELECT deleted_at IS NOT NULL FROM projects WHERE id = $1",
+        &[&project],
+    )?;
+    Ok(row.map_or((false, false), |row| (true, row.get(0))))
 }
 
 /// `_reconcile_stale_selector` (maintenance.py:345-377). A project with a registry row,
 /// deleted or not, has its projections cleared first by `clear`; a failed clear records one
 /// `graph` cleanup row with error `reconcile:<reason>` and keeps the selector. Otherwise the
 /// machine's own selector is deleted, and every other machine's is kept.
+///
+/// `clear`'s error text reaches the log as given, so the caller redacts it first.
 pub fn reconcile_stale_selector(
-    _conn: &mut Client,
-    _machine_id: &str,
-    _project_id: &str,
-    _reason: &str,
-    _clear: impl FnOnce() -> Result<(), String>,
+    conn: &mut Client,
+    machine_id: &str,
+    project_id: &str,
+    reason: &str,
+    clear: impl FnOnce() -> Result<(), String>,
 ) -> anyhow::Result<ReconcileOutcome> {
-    todo!("4958: reconcile_stale_selector")
+    let (exists, _deleted) = registry_state(conn, project_id)?;
+    if exists && let Err(error) = clear() {
+        log::warn!(
+            "Failed to clear projections for stale code-index project {project_id} ({reason}): \
+             {error}"
+        );
+        let project = db::id_param(project_id)?;
+        let last_error = format!("reconcile:{reason}");
+        conn.execute(
+            "INSERT INTO code_index_projection_cleanup_pending
+                (project_id, store, attempts, last_error)
+             VALUES ($1, 'graph', 1, $2)
+             ON CONFLICT (project_id, store) DO UPDATE
+             SET attempts = code_index_projection_cleanup_pending.attempts + 1,
+                 last_error = excluded.last_error, updated_at = now()",
+            &[&project, &last_error],
+        )?;
+        return Ok(ReconcileOutcome::Failed);
+    }
+    job_sync::purge_project(conn, machine_id, project_id)?;
+    Ok(ReconcileOutcome::Reconciled)
 }
 
 /// `gcode graph clear --project-id` then `gcode vector clear --project-id`, in process: the
 /// graph projection, then the vector sync stamps and the project's points, under the
 /// exclusive project lock the commands take (dispatch.rs `GraphCommand::Clear`,
 /// `VectorCommand::Clear`).
-pub fn clear_projections(_ctx: &Context) -> anyhow::Result<()> {
-    todo!("4958: clear_projections")
+pub fn clear_projections(ctx: &Context) -> anyhow::Result<()> {
+    with_exclusive_project_lock(ctx, || {
+        crate::commands::graph::clear_project_graph(ctx)?;
+        let mut lifecycle = crate::commands::vector::lifecycle_from_context(ctx)?;
+        let mut conn = db::connect_readwrite(&ctx.database_url)?;
+        db::reset_vectors_sync_for_project(&mut conn, &ctx.project_id)?;
+        lifecycle.clear_project_vectors()?;
+        Ok(())
+    })
 }
 
 #[cfg(all(test, gcode_postgres_tests))]

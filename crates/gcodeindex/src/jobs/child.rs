@@ -211,15 +211,19 @@ fn redact_urls(text: &str) -> String {
         out.push_str(head);
         let end = tail.find(ends_value).unwrap_or(tail.len());
         let (url, after) = tail.split_at(end);
+        // A password may hold an unescaped `/`, so userinfo ends at the last `@` before
+        // any query or fragment, not at the first `/`.
+        let userinfo_scope = url.find(['?', '#']).unwrap_or(url.len());
+        let url = match url[..userinfo_scope].rfind('@') {
+            Some(at) => {
+                out.push_str("***@");
+                &url[at + 1..]
+            }
+            None => url,
+        };
         let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
         let (authority, path) = url.split_at(authority_end);
-        match authority.rfind('@') {
-            Some(at) => {
-                out.push_str("***");
-                out.push_str(&authority[at..]);
-            }
-            None => out.push_str(authority),
-        }
+        out.push_str(authority);
         match path.find('?') {
             Some(query) => {
                 out.push_str(&path[..query]);

@@ -61,7 +61,7 @@ impl HubSyncStore {
 }
 
 /// A hub failure as the worker reads it: an unreachable hub skips the pass quietly.
-fn store_error(error: HubError) -> StoreError {
+pub(super) fn store_error(error: HubError) -> StoreError {
     match error {
         HubError::Connect(error) => {
             StoreError::PoolUnavailable(redact(&format!("code index hub unavailable: {error:#}")))
@@ -196,15 +196,40 @@ impl SyncStore for HubSyncStore {
 }
 
 /// Python's `Path(root).expanduser()` (sync_worker.py:395-398): a leading `~` component
-/// becomes `home`; any other root, and a `~` with no home, is kept as written. No resolve.
+/// becomes `home`, and a leading `~name` that account's passwd home. Any other root, a `~`
+/// with no home, and a `~name` with no passwd entry are kept as written; Python 3.13 raises
+/// on the last, which would abort the pass. No resolve.
 pub fn expand_root(root_path: &str, home: Option<&Path>) -> PathBuf {
-    match (home, root_path.strip_prefix('~')) {
-        (Some(home), Some("")) => home.to_path_buf(),
-        (Some(home), Some(rest)) if rest.starts_with('/') => {
-            home.join(rest.trim_start_matches('/'))
+    let Some(rest) = root_path.strip_prefix('~') else {
+        return PathBuf::from(root_path);
+    };
+    let (user, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    let base = if user.is_empty() {
+        home.map(Path::to_path_buf)
+    } else {
+        named_home(user)
+    };
+    match base {
+        Some(base) => {
+            let tail = tail.trim_start_matches('/');
+            if tail.is_empty() {
+                base
+            } else {
+                base.join(tail)
+            }
         }
-        _ => PathBuf::from(root_path),
+        None => PathBuf::from(root_path),
     }
+}
+
+#[cfg(unix)]
+fn named_home(user: &str) -> Option<PathBuf> {
+    gobby_core::files_home::named_account_home(user)
+}
+
+#[cfg(not(unix))]
+fn named_home(_user: &str) -> Option<PathBuf> {
+    None
 }
 
 /// Runs the installed `gcode` per file under the projection timeout.
@@ -409,11 +434,84 @@ pub fn check_success(store: &str, stdout: &str) -> Result<(), ProjectionFailure>
             .filter(|value| truthy(value))
             .map(|value| match value {
                 Value::String(text) => text.clone(),
-                other => other.to_string(),
+                other => python_repr(other),
             })
     };
     let detail = shown("error")
         .or_else(|| shown("status"))
         .unwrap_or_else(|| "degraded projection".to_string());
-    Err(incomplete(&detail))
+    Err(incomplete(&cap_detail(detail)))
+}
+
+/// The most bytes of a degraded result's detail kept, a Rust-only bound: Python never capped
+/// it, but the detail is logged and stored once per file.
+const DETAIL_CAP: usize = 1024;
+
+/// `detail` cut to [`DETAIL_CAP`] bytes on a character boundary, marked when cut.
+fn cap_detail(mut detail: String) -> String {
+    if detail.len() > DETAIL_CAP {
+        let mut end = DETAIL_CAP;
+        while !detail.is_char_boundary(end) {
+            end -= 1;
+        }
+        detail.truncate(end);
+        detail.push_str(" [truncated]");
+    }
+    detail
+}
+
+/// Python's `repr()` of a decoded JSON value, which `str()` matches for every non-string.
+fn python_repr(value: &Value) -> String {
+    match value {
+        Value::Null => "None".to_string(),
+        Value::Bool(true) => "True".to_string(),
+        Value::Bool(false) => "False".to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => python_str_repr(text),
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(python_repr).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Value::Object(fields) => {
+            let fields: Vec<String> = fields
+                .iter()
+                .map(|(key, value)| format!("{}: {}", python_str_repr(key), python_repr(value)))
+                .collect();
+            format!("{{{}}}", fields.join(", "))
+        }
+    }
+}
+
+/// Python's `repr()` of a `str`: single quotes unless the text holds `'` and no `"`.
+fn python_str_repr(text: &str) -> String {
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push(quote);
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() => {
+                let code = u32::from(c);
+                if code <= 0xff {
+                    out.push_str(&format!("\\x{code:02x}"));
+                } else {
+                    out.push_str(&format!("\\u{code:04x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
 }
