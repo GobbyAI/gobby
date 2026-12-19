@@ -47,8 +47,9 @@ const LESSON: &str = "00000000-0000-4000-8000-00000000e503";
 const ELSEWHERE: &str = "00000000-0000-4000-8000-00000000e504";
 const SIX_WORDS: &str = "Where is the lighthouse lamp kept";
 const FIVE_WORDS: &str = "Where is the lighthouse kept";
-/// Seven words, over the six-word floor, and a lifecycle instruction under twelve words: not substantive, so the turn
-/// searches the session's last assistant message instead (prompt_triage.py:75-93).
+/// Seven words, over the six-word floor, and a lifecycle instruction under twelve words:
+/// not substantive, so the turn searches the session's last assistant message instead
+/// (prompt_triage.py:75-93).
 const LIFECYCLE: &str = "please close the task for this session";
 
 /// A session bearer whose verified claims name `project` and `session`.
@@ -428,5 +429,19 @@ async fn surface_memories_never_fails_its_caller() {
         )
         .await,
         Some(empty("handoff"))
+    );
+    // Only a session bearer surfaces: an API key naming the same session and project is the
+    // empty index, with no search.
+    let api_key = gobby_core::mcp::ToolContext {
+        session_id: Some(SESSION.into()),
+        project_id: Some(PROJECT.into()),
+        caller: Some(gobby_core::mcp::ToolCaller::ApiKey {
+            user_id: USER.into(),
+        }),
+        ..gobby_core::mcp::ToolContext::default()
+    };
+    assert_eq!(
+        surface(&family, &api_key, SIX_WORDS, "task", SESSION).await,
+        Some(empty("task"))
     );
 }
