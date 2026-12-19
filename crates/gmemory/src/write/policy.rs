@@ -10,14 +10,11 @@ pub(crate) const MAX_SUPERSEDES: usize = 20;
 const MAX_CONTENT_CHARS: usize = 3000;
 const ID_NAMESPACE: Uuid = Uuid::from_u128(0xa3b2c1d0_1234_5678_9abc_def012345678);
 
-/// The project and session a caller's writes are held to.
+/// A caller's leave to write the record rows. Python's record writes admit the operator
+/// classes alone, each over every project, so no write scope is confined.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WriteScope {
     Unconfined,
-    Confined {
-        project_id: Uuid,
-        session_id: Option<String>,
-    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,47 +32,19 @@ impl WriteScope {
             Admission::Unauthenticated => return Err(ScopeError::Unauthenticated),
             Admission::Rejected(refusal) => return Err(ScopeError::Refused(refusal.clone())),
         };
-        let (project_id, session_id) = match caller {
+        match caller {
             Caller::ApiKey { .. } | Caller::BreakGlass | Caller::Browser { .. } => {
-                return Ok(Self::Unconfined);
+                Ok(Self::Unconfined)
             }
-            Caller::Agent(claims) => (&claims.project_id, Some(claims.session_id.clone())),
-            Caller::BrowserConfined(bound) => (&bound.project_id, bound.session_id.clone()),
-            // A renewal bearer is admitted only to renew itself, and a runtime grant only on
-            // the routes its family binds; neither holds a memory write scope.
-            Caller::AgentRenewal(_)
+            // Python refuses an agent and a managed browser on every record write. A renewal
+            // bearer is admitted only to renew itself, and a runtime grant only on the routes
+            // its family binds; in-process callers hold no HTTP write either.
+            Caller::Agent(_)
+            | Caller::BrowserConfined(_)
+            | Caller::AgentRenewal(_)
             | Caller::RuntimeGrant(_)
             | Caller::Internal { .. }
-            | Caller::DaemonOwned { .. } => {
-                return Err(ScopeError::Forbidden);
-            }
-        };
-        Ok(Self::Confined {
-            project_id: Uuid::parse_str(project_id).map_err(|_| ScopeError::Forbidden)?,
-            session_id,
-        })
-    }
-
-    /// The owner every addressed row must have, or `None` for any owner.
-    pub(crate) fn owner(&self) -> Option<Uuid> {
-        match self {
-            Self::Unconfined => None,
-            Self::Confined { project_id, .. } => Some(*project_id),
-        }
-    }
-
-    pub(crate) fn may_target(&self, project_id: &str) -> bool {
-        self.owner()
-            .is_none_or(|owner| Uuid::parse_str(project_id) == Ok(owner))
-    }
-
-    /// A confined caller may name only its own session as the source.
-    pub(crate) fn may_claim_session(&self, source: Option<&str>) -> bool {
-        match (self, source) {
-            (Self::Unconfined, _) | (_, None) => true,
-            (Self::Confined { session_id, .. }, Some(source)) => {
-                session_id.as_deref() == Some(source)
-            }
+            | Caller::DaemonOwned { .. } => Err(ScopeError::Forbidden),
         }
     }
 }
