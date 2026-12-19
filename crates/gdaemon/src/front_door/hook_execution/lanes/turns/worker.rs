@@ -41,7 +41,7 @@ use tokio::time::Instant;
 use super::super::TurnComposer;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::lifecycle::worker_handshake::WorkerChannel;
-use crate::lifecycle::worker_ops::WorkerOps;
+use crate::lifecycle::worker_ops::{ComposerOp, OpError, WorkerOps};
 
 /// How long one composer op may take; it covers the ledger's 1 s input wait.
 const OP_DEADLINE: Duration = Duration::from_secs(5);
@@ -60,7 +60,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
 
     /// Sends `op` with the binding's five facts and `extra`. Anything but a true reply logs one
     /// fixed warning and succeeds, except a false `composer.close_wait`: no dialog was open.
-    async fn op(&self, binding: WakeBinding<'_>, op: &str, extra: Option<(&str, Value)>) {
+    async fn op(&self, binding: WakeBinding<'_>, op: ComposerOp, extra: Option<(&str, Value)>) {
         let mut params = json!({
             "session_id": binding.session.to_string(),
             "machine_id": binding.scope.machine_id.to_string(),
@@ -71,12 +71,13 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
         if let Some((key, value)) = extra {
             params[key] = value;
         }
-        let reply = self
-            .ops
-            .invoke(op, params, Instant::now() + OP_DEADLINE)
-            .await;
+        let deadline = Instant::now() + OP_DEADLINE;
+        let reply = match self.ops.current() {
+            Some(client) => client.invoke_composer(op, params, deadline).await,
+            None => Err(OpError::NotServing),
+        };
         let expected = match reply {
-            Ok(Value::Bool(applied)) => applied || op == "composer.close_wait",
+            Ok(Value::Bool(applied)) => applied || op == ComposerOp::CloseWait,
             _ => false,
         };
         if !expected {
@@ -92,7 +93,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
         };
         self.op(
             binding,
-            "composer.close_wait",
+            ComposerOp::CloseWait,
             Some(("outcome", json!(outcome))),
         )
         .await;
@@ -101,7 +102,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
     async fn queued(&self, binding: WakeBinding<'_>, consumed_at: DateTime<Utc>) {
         self.op(
             binding,
-            "composer.record_queued_submit",
+            ComposerOp::RecordQueuedSubmit,
             Some(("consumed_at", json!(consumed_at.to_rfc3339()))),
         )
         .await;
@@ -171,7 +172,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
 impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnComposer<C> {
     fn submitted<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            self.op(binding, "composer.record_submit", None).await;
+            self.op(binding, ComposerOp::RecordSubmit, None).await;
             Ok(())
         })
     }
@@ -193,7 +194,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnCompos
 
     fn open_wait<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            self.op(binding, "composer.open_wait", None).await;
+            self.op(binding, ComposerOp::OpenWait, None).await;
             Ok(())
         })
     }
@@ -218,7 +219,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnCompos
             // The worker blocks a composer only for a provider limit.
             if reason == BlockReason::ProviderLimit {
                 let reason = Some(("reason", json!("provider_limit")));
-                self.op(binding, "composer.block", reason).await;
+                self.op(binding, ComposerOp::Block, reason).await;
             }
             Ok(())
         })
@@ -322,7 +323,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnCompos
             let status = Arc::clone(&self.status);
             let session = binding.session;
             Self::reduced(enter_wait(&self.pool, session, kind, token, evidence, status).await);
-            self.op(binding, "composer.open_wait", None).await;
+            self.op(binding, ComposerOp::OpenWait, None).await;
             Ok(())
         })
     }

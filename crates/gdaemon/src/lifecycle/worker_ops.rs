@@ -57,6 +57,28 @@ pub(crate) enum NoticeWakeOp {
     Poll,
 }
 
+/// The ops [`WorkerOpClient::invoke_composer`] may send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComposerOp {
+    RecordSubmit,
+    RecordQueuedSubmit,
+    OpenWait,
+    CloseWait,
+    Block,
+}
+
+impl ComposerOp {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::RecordSubmit => "composer.record_submit",
+            Self::RecordQueuedSubmit => "composer.record_queued_submit",
+            Self::OpenWait => "composer.open_wait",
+            Self::CloseWait => "composer.close_wait",
+            Self::Block => "composer.block",
+        }
+    }
+}
+
 /// A typed client for one exchange generation.
 pub struct WorkerOpClient<C = WorkerLink> {
     client: ExchangeClient<C>,
@@ -129,6 +151,16 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             NoticeWakeOp::Poll => "poll_live_wakes",
         };
         self.call(op, params, deadline, Admission::NoticeWake).await
+    }
+
+    pub(crate) async fn invoke_composer(
+        &self,
+        op: ComposerOp,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, OpError> {
+        self.call(op.name(), params, deadline, Admission::Admitted)
+            .await
     }
 
     /// Invokes `op` for a caller whose credential is not yet proven, answering by `deadline`.
