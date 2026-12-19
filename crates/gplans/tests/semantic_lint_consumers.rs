@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use gobby_plans::{
-    document::{PlanKind, collect_section_outline, decode_plan},
+    document::{PlanKind, PlanSection, collect_section_outline, decode_plan},
     semantic_lint::{SemanticLintDetails, SemanticLintIssue, collect_unchanged_consumers},
 };
 
@@ -330,5 +330,77 @@ fn empty_root_is_the_current_directory() {
             .get("1.1")
             .map(|paths| paths.iter().cloned().collect::<Vec<_>>()),
         Some(vec!["Cargo.toml".to_owned()])
+    );
+}
+
+/// Two deliverables sharing an id, which neither parser emits (Python refuses the plan; the Rust
+/// outline drops the second heading), so the second section's id is rewritten after parsing.
+/// Python's dict keeps the last inventory and its issues accumulate in order; the expected
+/// values are Python's output for the same rewrite (session-23387/pair22_dup.py).
+#[test]
+fn duplicate_section_id_keeps_last_inventory() {
+    fn deliverable(section_id: &str, paths: [&str; 2]) -> String {
+        let entries: String = paths
+            .iter()
+            .map(|path| {
+                format!("- `{path}` \u{2014} no-edit-reason: the existing call already fits\n")
+            })
+            .collect();
+        format!(
+            "### {section_id} Owner [category: code]\n`kind: deliverable`\n\nTargets:\n\
+             - `src/edited.py::item`\n\nImplement the owner.\n\nConsumers unchanged:\n{entries}\n\
+             **Acceptance:**\n- {section_id}.1 - Owner is complete. behavior: owner works.\n\n"
+        )
+    }
+    let base = tempfile::tempdir().expect("tempdir");
+    let repo = base.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    for name in ["caller.py", "other.py"] {
+        std::fs::write(repo.join("src").join(name), "x\n").expect("file");
+    }
+    let text = format!(
+        "> **Plan ID:** dup\n\n# Pair 22 dup\n\n## P1: Work\n`kind: framing`\n\n{}{}",
+        deliverable("1.1", ["src/caller.py", "src/missing.py"]),
+        deliverable("1.2", ["src/other.py", "src/gone.py"]),
+    );
+    let source = decode_plan(text.as_bytes()).expect("fixture is UTF-8");
+    let outline = collect_section_outline(&source.lines, PlanKind::Implementation);
+    let sections: Vec<PlanSection<'_>> = outline
+        .sections
+        .iter()
+        .map(|section| PlanSection {
+            section_id: if section.section_id == "1.2" {
+                "1.1"
+            } else {
+                section.section_id
+            },
+            parent_id: section.parent_id,
+            heading_level: section.heading_level,
+            title: section.title,
+            kind: section.kind,
+            source_span: section.source_span,
+        })
+        .collect();
+    let (inventories, issues) = collect_unchanged_consumers(&source.lines, &sections, Some(&repo));
+    let inventories: Inventories = inventories
+        .into_iter()
+        .map(|(id, paths)| (id, paths.into_iter().collect()))
+        .collect();
+    assert_eq!(
+        inventories,
+        vec![("1.1".to_owned(), vec!["src/other.py".to_owned()])]
+    );
+    assert_eq!(
+        issues,
+        vec![
+            issue(
+                "1.1",
+                "Consumer `src/missing.py` must be an existing file inside the repository"
+            ),
+            issue(
+                "1.1",
+                "Consumer `src/gone.py` must be an existing file inside the repository"
+            ),
+        ]
     );
 }
