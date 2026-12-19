@@ -16,6 +16,7 @@ from gobby.communications.models import (
 )
 from gobby.communications.redaction import MAX_LOG_ATTACHMENT_BYTES
 from gobby.config.app import DaemonConfig
+from gobby.config.communications import CommunicationsConfig
 from gobby.servers.auth_service import AuthService
 from gobby.servers.http import HTTPServer
 from gobby.storage.hub.protocol import HubDatabase
@@ -613,3 +614,35 @@ def test_send_attachment_reports_adapter_failure(
 
     assert response.status_code == 502
     assert response.json() == {"detail": "sendDocument failed"}
+
+
+def test_send_attachment_cap_is_the_configured_attachment_max_bytes(
+    comms_manager: MagicMock, temp_db: HubDatabase
+) -> None:
+    """`communications.attachment_max_bytes` defaults to 65536, and the route enforces the
+    configured value: one byte over it answers 413 naming it, and exactly the cap passes."""
+    assert CommunicationsConfig().model_dump().get("attachment_max_bytes") == 65536
+
+    config = DaemonConfig()
+    config.communications = CommunicationsConfig.model_validate(
+        {"enabled": True, "attachment_max_bytes": 16}
+    )
+    srv = create_http_server(config=config, database=temp_db)
+    srv.services.communications_manager = comms_manager
+    comms_manager.send_attachment = AsyncMock(return_value=_attachment_pair())
+    client = TestClient(srv.app)
+
+    over = client.post(
+        "/api/comms/attachment",
+        json={"channel_name": "gobby-telegram", "filename": "errors-new.txt", "content": "x" * 17},
+    )
+    assert over.status_code == 413
+    assert over.json() == {"detail": "content exceeds 16 bytes"}
+    comms_manager.send_attachment.assert_not_awaited()
+
+    exact = client.post(
+        "/api/comms/attachment",
+        json={"channel_name": "gobby-telegram", "filename": "errors-new.txt", "content": "x" * 16},
+    )
+    assert exact.status_code == 200
+    comms_manager.send_attachment.assert_awaited_once()
