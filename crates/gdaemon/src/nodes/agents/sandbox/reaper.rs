@@ -1,6 +1,10 @@
 //! Ports `sandbox_reaper.py`'s per-run reap: retain a run's monitor backlog, newest
 //! violation log and its settings under `logs/sandbox-violations`, then remove the run's
 //! roots under `run/sandbox` and `runtime/managed-executions` without following links.
+//! Unlike Python, a root holding exec subtrees is pruned to them and kept for the exec
+//! grace (see [`grace`]); each reap removes kept roots past it.
+
+mod grace;
 
 use std::{
     collections::BTreeMap,
@@ -9,6 +13,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     os::unix::io::AsRawFd,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use gobby_agents::{release::SandboxRetention, retained_violation_count};
@@ -22,12 +27,17 @@ use crate::hook_session_end::{
     ReapedSessionEndSandbox, SessionEndSandboxReaping, SessionEndSandboxRequest,
 };
 
+/// Marks a run root pruned to its exec-holding subtrees; its age starts the exec grace.
+pub const EXEC_GRACE_MARKER: &str = ".gobby-exec-grace";
+
 /// `SandboxReapResult`: what one reap removed, skipped and retained.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SandboxReap {
     pub removed_roots: usize,
     pub removed_bytes: u64,
     pub skipped_roots: usize,
+    /// Roots pruned to their exec-holding subtrees and kept for the exec grace.
+    pub retained_roots: usize,
     pub first_skipped_path: Option<PathBuf>,
     pub retained_violation_log: Option<PathBuf>,
     pub retained_settings: Option<PathBuf>,
@@ -63,11 +73,25 @@ impl SandboxReaper {
         }
         // A backlog that cannot be retained stays for broker recovery, as in Python.
         let _ = self.retain_monitor_backlog(run_id);
-        let roots = [
-            self.gobby_home.join("run").join("sandbox").join(run_id),
-            managed_execution_root(&self.gobby_home).join(run_id),
+        let parents = [
+            self.gobby_home.join("run").join("sandbox"),
+            managed_execution_root(&self.gobby_home),
         ];
-        Ok(self.reap_run_roots(run_id, &roots))
+        let roots = parents.clone().map(|parent| parent.join(run_id));
+        let mut reap = self.reap_run_roots(run_id, &roots);
+        let now = SystemTime::now();
+        for parent in &parents {
+            let (removed, failed) = grace::remove_expired(parent, now);
+            reap.removed_roots += removed;
+            // A held-handle removal stops at a directory it may not empty: grant the owner
+            // access, still without following links, and remove what the grace kept again.
+            for root in failed {
+                if remove_kept_with_access(&root) == grace::Marked::Removed {
+                    reap.removed_roots += 1;
+                }
+            }
+        }
+        Ok(reap)
     }
 
     fn retention_root(&self) -> PathBuf {
@@ -121,6 +145,10 @@ impl SandboxReaper {
 
         for root in to_remove {
             if Some(root) == failed_root {
+                continue;
+            }
+            if retain_for_exec_grace(root) {
+                reap.retained_roots += 1;
                 continue;
             }
             match remove_sized(root) {
@@ -324,6 +352,49 @@ fn make_retention_directory(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
         result => result,
     }
+}
+
+/// Run end for a root that holds exec subtrees: remove its registered temporary directory,
+/// then prune it to those subtrees and mark it. `false` leaves the root to full removal: no
+/// exec subtree, or any failure, so a root is never partly retained.
+fn retain_for_exec_grace(root: &Path) -> bool {
+    if !real_directory(lstat(root).ok().flatten().as_ref()) {
+        return false;
+    }
+    let tmp_gone = match registered_run_tmp(root) {
+        Ok(Some(run_tmp)) => !run_tmp.exists() || remove_root(&run_tmp, false).unwrap_or(false),
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    tmp_gone && grace::prune_and_mark(root).unwrap_or(false)
+}
+
+/// A new or resumed run whose root was kept for the exec grace lays out over nothing the
+/// grace kept: the exec subtrees, then the marker, are removed first without following links,
+/// and the root too when nothing else is in it. Launch files written after the mark (a
+/// resumed managed run's reissued credential) stay. A root is kept only when it carries a
+/// regular marker this user owns, decided as the grace sweep decides it; anything else is
+/// left alone. An error, so the layout refuses, while the marker cannot be removed.
+pub(super) fn remove_kept_root(root: &Path) -> io::Result<()> {
+    match grace::remove_if_marked(root) {
+        grace::Marked::Kept | grace::Marked::Removed => return Ok(()),
+        grace::Marked::Failed => {}
+    }
+    if remove_kept_with_access(root) == grace::Marked::Failed {
+        Err(io::Error::other(format!(
+            "could not remove the run root kept for the exec grace at {}",
+            root.display()
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// As in the sweep: a held-handle removal that failed part way is retried once after every
+/// directory left under the root gains owner access.
+fn remove_kept_with_access(root: &Path) -> grace::Marked {
+    grant_owner_access(root);
+    grace::remove_if_marked(root)
 }
 
 /// The root's size with its registered temporary directory, then its removal: the

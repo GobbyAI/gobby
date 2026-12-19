@@ -78,6 +78,8 @@ mod ag4_checkouts_attribution;
 mod ag4_checkouts_create;
 #[path = "ag4_checkouts_mcp_callers.rs"]
 mod ag4_checkouts_mcp_callers;
+#[path = "ag4_checkouts_merge.rs"]
+mod ag4_checkouts_merge;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
 #[path = "ag4_checkouts_status.rs"]
@@ -139,6 +141,9 @@ mod cron_runtime;
 #[path = "cron_system_jobs.rs"]
 mod cron_system_jobs;
 
+#[path = "cwd_marker_checkouts.rs"]
+mod cwd_marker_checkouts;
+
 #[path = "decoded_path.rs"]
 mod decoded_path;
 
@@ -177,6 +182,9 @@ mod hook_execution;
 
 #[path = "hook_inbox_drain.rs"]
 mod hook_inbox_drain;
+
+#[path = "hook_receipt_retention.rs"]
+mod hook_receipt_retention;
 
 #[path = "hook_skill_metadata.rs"]
 mod hook_skill_metadata;

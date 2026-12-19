@@ -4,6 +4,8 @@ use std::path::Path;
 
 use super::RetainedMember;
 use crate::installed_set::promotion::stage::StagingDirectory;
+#[cfg(unix)]
+use crate::installed_set::promotion::stage::sweep_before_staging;
 
 #[cfg(unix)]
 use {
@@ -23,7 +25,8 @@ use {
 #[cfg(all(test, unix))]
 mod tests;
 
-/// Owns detached restore files and removes the stage when dropped.
+/// Owns detached restore files. The stage is removed on drop until its first probe runs;
+/// after that the stale-stage sweep removes it.
 pub struct RestoreStage {
     directory: StagingDirectory,
     members: Vec<RetainedMember>,
@@ -63,7 +66,8 @@ pub(super) fn stage_checked_restore(
     let source = open_directory(&store, Path::new(generation_id), &root)
         .map_err(|error| format!("retained generation directory: {error}"))?;
     let generation = bin_dir.join("generations").join(generation_id);
-    let directory = StagingDirectory::create(bin_dir, "gobby-restore")
+    sweep_before_staging(bin_dir);
+    let mut directory = StagingDirectory::create(bin_dir, "gobby-restore")
         .map_err(|error| format!("could not create private restore stage: {error}"))?;
 
     let alias = generation.join(native_bin_name("gobby"));
@@ -92,7 +96,9 @@ pub(super) fn stage_checked_restore(
         }
     }
 
-    // Every selected executable and sidecar must be staged before any executable runs.
+    // Every selected executable and sidecar must be staged before any executable runs. Once
+    // one runs, the stage outlives this value for the deferred exec scan; the sweep removes it.
+    directory.keep_for_exec_scan();
     probe_versions(directory.path(), generation_id, &members, probe)?;
     Ok(RestoreStage { directory, members })
 }

@@ -58,6 +58,24 @@ impl Fixture {
             .collect::<Vec<_>>();
         assert_eq!(entries, ["generations"]);
     }
+
+    /// A probed restore stage stays for the sweep beside the generations, private.
+    fn assert_kept_stage(&self) {
+        let mut entries = fs::read_dir(&self.bin)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        entries.sort();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[1], "generations");
+        let suffix = entries[0].strip_prefix(".gobby-restore-").unwrap();
+        assert!(suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let metadata = fs::metadata(self.bin.join(&entries[0])).unwrap();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o777,
+            0o700
+        );
+    }
 }
 
 fn must_not_probe(_: &Path) -> Option<String> {
@@ -65,7 +83,7 @@ fn must_not_probe(_: &Path) -> Option<String> {
 }
 
 #[test]
-fn creates_detached_stage_for_exact_members_and_sidecars_and_cleans_on_drop() {
+fn creates_detached_stage_for_exact_members_and_sidecars_and_keeps_it_after_the_probe() {
     let fixture = Fixture::new();
     let member = fixture.member("gterm");
     let binary = fixture.retained.join(native_bin_name("gterm"));
@@ -95,8 +113,11 @@ fn creates_detached_stage_for_exact_members_and_sidecars_and_cleans_on_drop() {
         format!("{VERSION}\n")
     );
     drop(stage);
-    assert!(!directory.exists());
-    fixture.assert_no_staging();
+    assert!(
+        directory.exists(),
+        "a probed restore stage is kept for the sweep"
+    );
+    fixture.assert_kept_stage();
 }
 
 #[test]
@@ -194,7 +215,7 @@ fn copies_the_whole_selection_before_first_probe_and_cleans_on_later_missing_fil
 }
 
 #[test]
-fn refuses_wrong_staged_version_and_removes_stage() {
+fn refuses_wrong_staged_version_and_keeps_the_probed_stage() {
     let fixture = Fixture::new();
     let member = fixture.member("gdaemon");
     let error = fixture
@@ -205,5 +226,5 @@ fn refuses_wrong_staged_version_and_removes_stage() {
         error.contains("version") && error.contains("9.1.3"),
         "{error}"
     );
-    fixture.assert_no_staging();
+    fixture.assert_kept_stage();
 }

@@ -484,10 +484,24 @@ pub(crate) async fn end_admitted_run(
     composed: Option<&ComposedResult>,
     admitted: Option<&Admitted>,
 ) -> Result<(EndedRun, StoredEnding), StopFailure> {
+    end_bound_run(pool, sessions, request, stopped, composed, admitted, None).await
+}
+
+/// [`end_admitted_run`], which with `expected` also leaves the run as it is once its terminal
+/// row is gone or holds another attempt than the one admitted.
+pub(crate) async fn end_bound_run(
+    pool: &Pool,
+    sessions: StatusSink,
+    request: &RunTermination<'_>,
+    stopped: &StoppedTerminal,
+    composed: Option<&ComposedResult>,
+    admitted: Option<&Admitted>,
+    expected: Option<&TerminalIncarnation>,
+) -> Result<(EndedRun, StoredEnding), StopFailure> {
     let error = error_text(request.intent.reason, stopped.captured.as_deref());
     let (status, ended_here, stored) = pool
         .fenced_transaction(None, async |tx| {
-            end_run(tx, sessions, request, &error, composed, admitted).await
+            end_run(tx, sessions, request, &error, composed, admitted, expected).await
         })
         .await
         .map_err(StopFailure::Ending)?
@@ -509,6 +523,7 @@ async fn end_run(
     error: &str,
     composed: Option<&ComposedResult>,
     admitted: Option<&Admitted>,
+    expected: Option<&TerminalIncarnation>,
 ) -> Result<Option<(RunStatus, bool, StoredEnding)>, RunReadError> {
     let intent = &request.intent;
     let Some(row) = tx
@@ -548,8 +563,17 @@ async fn end_run(
             return Ok(Some((status, false, stored)));
         }
     }
-    if let Some(terminal_id) = terminal_id {
-        get_for_update(tx, terminal_id).await?;
+    let locked = match terminal_id {
+        Some(terminal_id) => get_for_update(tx, terminal_id).await?,
+        None => None,
+    };
+    if let Some(expected) = expected
+        && locked.as_ref().is_none_or(|terminal| {
+            terminal.id != expected.terminal_id
+                || terminal.attempt_generation != expected.attempt_generation
+        })
+    {
+        return Ok(Some((status, false, stored)));
     }
     let cancelled = intent.action == TerminalAction::Cancel;
     let (status, error, terminal_reason) = match intent.action {
