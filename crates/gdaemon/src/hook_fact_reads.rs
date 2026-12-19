@@ -35,7 +35,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 mod edit_targets;
-mod ownership;
+pub(crate) mod ownership;
 mod scratchpad_scope;
 mod stop_confirmation;
 mod stop_evidence;
