@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use gobby_core::machine::read_local_machine_id;
 use gobby_core::mcp::{ToolCaller, ToolContext};
 use gobby_sessions::{lineage::is_ancestor, model::isoformat, variables::record_memory_review};
-use gobby_tasks::lifecycle::{Caller, admit_reference};
+use gobby_tasks::lifecycle::{Caller, admit_reference, named_task};
 use gobby_tasks::refs::resolve_mcp_task_reference;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -308,6 +308,13 @@ async fn task_in(
         Some(id) => connection.query_opt(TASK, &[&id, &Some(project)]).await?,
         None => None,
     };
+    // `<project-uuid>#N`, which the shared resolver refuses, in the caller's own project: it
+    // needs no admission (lifecycle_access.py:109-126).
+    if row.is_none()
+        && let Some(id) = named_task(&connection, reference).await?
+    {
+        row = connection.query_opt(TASK, &[&id, &Some(project)]).await?;
+    }
     // Another project's task, when the caller is admitted to it (memory_review.py:191-200).
     if row.is_none()
         && let Some(caller) = admission
