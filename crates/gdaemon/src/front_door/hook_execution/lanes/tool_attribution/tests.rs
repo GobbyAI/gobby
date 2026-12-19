@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 
@@ -28,6 +29,8 @@ use crate::hook_handlers::shell_receipts::{
     OwnedPath, ShellCheckout, ShellEdits, ShellWriteLedger,
 };
 
+mod owners;
+
 const MACHINE: Uuid = Uuid::from_u128(269_061);
 const PROJECT: Uuid = Uuid::from_u128(269_062);
 const OWNER: Uuid = Uuid::from_u128(269_063);
@@ -40,7 +43,7 @@ const FAR_MACHINE: Uuid = Uuid::from_u128(269_069);
 const FAR: Uuid = Uuid::from_u128(269_070);
 
 struct Fixture {
-    pool: Pool,
+    pool: Arc<Pool>,
     root: PathBuf,
     _dir: tempfile::TempDir,
     _database: RunDatabase,
@@ -92,7 +95,7 @@ impl Fixture {
         let dir = tempfile::tempdir()?;
         let root = dir.path().canonicalize()?;
         Ok(Self {
-            pool,
+            pool: Arc::new(pool),
             root,
             _dir: dir,
             _database: database,
