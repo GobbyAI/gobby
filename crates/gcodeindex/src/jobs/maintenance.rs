@@ -7,9 +7,10 @@
 //! next delay, and [`MaintenanceSettings::first_delay`] keeps a boot from starting a reindex
 //! at once. Dormant: no periodic step registers it until the family is activated.
 //!
-//! Not in this pass yet (pair 4b): the pending projection cleanup retries, the orphaned
-//! project sweep, which Python also ran after reconciling an unregistered selector, and the
-//! graph-project listing and adoption.
+//! With a [`MaintenanceSweep`] attached ([`MaintenanceJob::with_sweep`]), the pass also
+//! sweeps orphaned projects first and again after reconciling an unregistered selector,
+//! lists the graph's project namespaces once, and adopts the ones the hub does not know
+//! (see [`super::maintenance_sweep`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard, PoisonError};
@@ -28,6 +29,7 @@ use serde_json::Value;
 
 use super::breaker::SyncCircuitBreaker;
 use super::child::{STDERR_CAP, STDOUT_CAP, classify, deadline, final_error_block, redact};
+use super::maintenance_sweep::{MaintenanceSweep, SweepPass, SweepReport};
 use super::sync::{FailureKind, IndexedProject, ProjectionFailure, SharedBreaker, StoreError};
 use super::sync_hub::{expand_root, store_error};
 use super::{JobCtx, JobSpec};
@@ -325,6 +327,8 @@ pub struct PassReport {
     pub not_attempted: Vec<String>,
     pub failed: Vec<String>,
     pub purged: Vec<String>,
+    /// The orphan sweep and graph adoption; empty without a sweep attached.
+    pub sweep: SweepReport,
 }
 
 /// Why a pass stopped.
@@ -346,6 +350,7 @@ pub struct MaintenanceJob {
     launch: Option<Arc<dyn MaintenanceLaunch>>,
     reindexer: Option<Arc<dyn Reindexer>>,
     breaker: SharedBreaker,
+    sweep: Option<MaintenanceSweep>,
 }
 
 impl MaintenanceJob {
@@ -360,7 +365,14 @@ impl MaintenanceJob {
             launch,
             reindexer,
             breaker,
+            sweep: None,
         }
+    }
+
+    /// Attach the orphan sweep and graph adoption to every pass.
+    pub fn with_sweep(mut self, sweep: MaintenanceSweep) -> Self {
+        self.sweep = Some(sweep);
+        self
     }
 
     /// One pass over the machine's indexed projects (maintenance.py:103-245).
@@ -369,20 +381,33 @@ impl MaintenanceJob {
         ctx: &JobCtx,
         settings: &MaintenanceSettings,
     ) -> Result<PassReport, MaintenanceError> {
+        let launch = self.launch.as_deref();
+        let mut report = PassReport::default();
+        let mut sweep_pass = match &self.sweep {
+            Some(sweep) => Some(sweep.begin(launch, &mut report.sweep)?),
+            None => None,
+        };
         let projects = self.store.list_projects()?;
         if self.reindexer.is_none() {
             log::warn!("gcode unavailable; skipping maintenance index. Run `gobby install`.");
         } else if self.launch.is_none() {
             log::error!("Maintenance reindex skipped: launch factory is not configured");
         }
-        let mut report = PassReport::default();
+        let mut active_local_ids = Vec::new();
         for project in projects {
             ctx.checkpoint().map_err(MaintenanceError::Interrupted)?;
             let (exists, deleted) = self.store.registry_state(&project.id)?;
             match resolve_indexed_project(&project.id, project.root.as_deref(), exists, deleted) {
                 Eligibility::Overlay(_) => report.overlays.push(project.id),
                 Eligibility::Active(root) => {
-                    self.reindex_active(project.id, &root, settings, &mut report)?;
+                    active_local_ids.push(project.id.clone());
+                    self.reindex_active(
+                        project.id,
+                        &root,
+                        settings,
+                        sweep_pass.as_mut(),
+                        &mut report,
+                    )?;
                 }
                 stale => {
                     let reason = stale.kind();
@@ -394,18 +419,37 @@ impl MaintenanceJob {
                         );
                     }
                     report.reconciled.push((project.id, reason, outcome));
+                    if let (Some(sweep), Some(pass)) = (&self.sweep, &sweep_pass)
+                        && outcome == ReconcileOutcome::Reconciled
+                        && matches!(stale, Eligibility::Unregistered)
+                    {
+                        sweep.after_unregistered_reconcile(pass, launch, &mut report.sweep)?;
+                    }
                 }
             }
+        }
+        if let (Some(sweep), Some(pass)) = (&self.sweep, sweep_pass) {
+            sweep.finish(
+                pass,
+                launch,
+                &self.breaker,
+                &active_local_ids,
+                &mut report.sweep,
+            )?;
         }
         Ok(report)
     }
 
-    /// maintenance.py:170-215. The launch's environment goes only to the child.
+    /// maintenance.py:170-215. The launch's environment goes only to the child. A reindex
+    /// that ran, busy or failed, lists the graph under the same launch when this pass has
+    /// yet to; a refused launch, unreachable daemon config or a `gcode` that could not run
+    /// does not (maintenance.py:180-188, gcode_gateway.py:752-765).
     fn reindex_active(
         &self,
         project_id: String,
         root: &Path,
         settings: &MaintenanceSettings,
+        sweep_pass: Option<&mut SweepPass>,
         report: &mut PassReport,
     ) -> Result<(), StoreError> {
         let (Some(launch), Some(reindexer)) = (&self.launch, &self.reindexer) else {
@@ -417,7 +461,23 @@ impl MaintenanceJob {
             return Ok(());
         }
         let outcome = match launch.open(&project_id, settings.index_timeout) {
-            Ok(env) => reindexer.reindex(root, &env, settings.index_timeout),
+            Ok(env) => {
+                let outcome = reindexer.reindex(root, &env, settings.index_timeout);
+                let ran = !matches!(
+                    &outcome,
+                    Reindex::Failed(failure) if matches!(
+                        failure.kind,
+                        FailureKind::ConfigUnavailable | FailureKind::Unavailable
+                    )
+                );
+                if let (Some(sweep), Some(pass)) = (&self.sweep, sweep_pass)
+                    && ran
+                    && pass.listing_pending
+                {
+                    sweep.list_through_root(pass, root, &env);
+                }
+                outcome
+            }
             Err(_) => {
                 self.breaker().record_inconclusive();
                 log::error!(

@@ -7,6 +7,10 @@
 //! Python cleared a stale project's projections through a launched `gcode graph clear` and
 //! `gcode vector clear`; [`clear_projections`] runs the same two clears in process, under the
 //! same exclusive project lock. The end state and the failure row are Python's.
+//!
+//! The orphan sweep's hub rows are here too: the hub-wide orphan list, the purge that checks
+//! the orphan predicate again in its own transaction, the rootless graph-listing targets and
+//! the adoption of unknown graph namespaces (`_storage/projects.py:99-260`).
 
 use postgres::Client;
 
@@ -68,6 +72,153 @@ pub fn reconcile_stale_selector(
     }
     job_sync::purge_project(conn, machine_id, project_id)?;
     Ok(ReconcileOutcome::Reconciled)
+}
+
+/// The seeded system project ids (`CHECKOUT_FREE_PROJECT_IDS`, src/gobby/storage/projects.py
+/// :20-31; gtasks mirrors them in crates/gtasks/src/git.rs:16, and gcode does not depend on
+/// gtasks).
+pub const CHECKOUT_FREE_PROJECT_IDS: [&str; 4] = [
+    "00000000-0000-0000-0000-000000000000",
+    "00000000-0000-0000-0000-000000000001",
+    "00000000-0000-0000-0000-000000000002",
+    "00000000-0000-0000-0000-000000060887",
+];
+
+/// What a purge of an orphaned project deleted (`purge_index_project`, projects.py:205-260).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PurgeCounts {
+    pub files: i64,
+    pub symbols: i64,
+    pub calls: i64,
+    pub content_chunks: i64,
+    pub imports: i64,
+    pub pins: u64,
+    pub pin_gaps: u64,
+}
+
+/// `list_orphaned_index_projects` (projects.py:146-160): indexed projects no machine selects
+/// and no registry row owns, on the whole hub, by `updated_at` then id.
+pub fn orphaned_projects(conn: &mut Client) -> anyhow::Result<Vec<String>> {
+    let rows = conn.query(
+        &format!(
+            "SELECT p.id::text FROM code_indexed_projects p
+             WHERE {ORPHAN_PREDICATE}
+             ORDER BY p.updated_at, p.id"
+        ),
+        &[],
+    )?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// `_ORPHAN_PROJECT_PREDICATE` (projects.py:17-20) over `code_indexed_projects p`: no machine
+/// selects the project and no registry row owns it.
+const ORPHAN_PREDICATE: &str = "NOT EXISTS (
+        SELECT 1 FROM code_indexed_project_states s WHERE s.project_id = p.id
+    )
+    AND NOT EXISTS (SELECT 1 FROM projects r WHERE r.id = p.id)";
+
+/// `purge_index_project` (projects.py:205-260): delete the project row, its content by
+/// cascade, and its overlay pins and pin gaps on every machine, in one transaction and only
+/// while the project is still an orphan. `None` when it came back alive: nothing is deleted.
+pub fn purge_orphan(conn: &mut Client, project_id: &str) -> anyhow::Result<Option<PurgeCounts>> {
+    let project = db::id_param(project_id)?;
+    let mut tx = conn.transaction()?;
+    let mut count = |table: &str| -> anyhow::Result<i64> {
+        let sql = format!("SELECT COUNT(*) FROM {table} WHERE project_id = $1");
+        Ok(tx.query_one(&sql, &[&project])?.get(0))
+    };
+    let mut counts = PurgeCounts {
+        files: count("code_indexed_files")?,
+        symbols: count("code_symbols")?,
+        calls: count("code_calls")?,
+        content_chunks: count("code_content_chunks")?,
+        imports: count("code_imports")?,
+        ..PurgeCounts::default()
+    };
+    let deleted = tx.execute(
+        &format!("DELETE FROM code_indexed_projects p WHERE p.id = $1 AND {ORPHAN_PREDICATE}"),
+        &[&project],
+    )?;
+    if deleted == 0 {
+        // Alive again, or never indexed: nothing goes, the pins included.
+        tx.rollback()?;
+        return Ok(None);
+    }
+    counts.pins = tx.execute(
+        "DELETE FROM code_overlay_pins WHERE overlay_project_id = $1",
+        &[&project],
+    )?;
+    counts.pin_gaps = tx.execute(
+        "DELETE FROM code_overlay_pin_gaps WHERE overlay_project_id = $1",
+        &[&project],
+    )?;
+    tx.commit()?;
+    Ok(Some(counts))
+}
+
+/// `graph_listing_maintenance_targets` (projects.py:99-111): every indexed project and every
+/// soft-deleted registry project, less `active_local_ids`, by id.
+pub fn graph_listing_targets(
+    conn: &mut Client,
+    active_local_ids: &[String],
+) -> anyhow::Result<Vec<String>> {
+    let active = db::id_params(active_local_ids)?;
+    let rows = conn.query(
+        "SELECT id::text FROM (
+             SELECT id FROM code_indexed_projects
+             UNION
+             SELECT id FROM projects WHERE deleted_at IS NOT NULL
+         ) AS targets
+         WHERE id <> ALL($1::uuid[])
+         ORDER BY id",
+        &[&active],
+    )?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// `adopt_unknown_graph_projects` (projects.py:162-203): give each canonical-UUID graph
+/// namespace that no indexed, selector or registry row knows a bare `code_indexed_projects`
+/// row, and return the ids adopted. A non-canonical spelling is skipped. A registry holding
+/// only the seeded system projects adopts nothing. Never writes a selector or registry row.
+pub fn adopt_unknown_graph_projects(
+    conn: &mut Client,
+    project_ids: &[String],
+) -> anyhow::Result<Vec<String>> {
+    let mut candidates: Vec<uuid::Uuid> = Vec::new();
+    let mut skipped = 0_usize;
+    for name in project_ids {
+        // A non-canonical spelling would be cleared under its canonical id, miss the graph's
+        // own nodes, and come back on the next listing.
+        match uuid::Uuid::parse_str(name) {
+            Ok(id) if id.hyphenated().to_string() == *name => {
+                if !candidates.contains(&id) {
+                    candidates.push(id);
+                }
+            }
+            _ => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        // The names are graph data: counted, never echoed.
+        log::warn!("Skipped {skipped} graph project id(s) that are not canonical UUIDs");
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let system = db::id_params(&CHECKOUT_FREE_PROJECT_IDS.map(str::to_owned))?;
+    let rows = conn.query(
+        "INSERT INTO code_indexed_projects (id)
+         SELECT x FROM unnest($1::uuid[]) AS x
+         WHERE EXISTS (SELECT 1 FROM projects p WHERE p.id <> ALL($2::uuid[]))
+           AND NOT EXISTS (SELECT 1 FROM projects r WHERE r.id = x)
+           AND NOT EXISTS (
+               SELECT 1 FROM code_indexed_project_states s WHERE s.project_id = x
+           )
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id::text",
+        &[&candidates, &system],
+    )?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
 /// `gcode graph clear --project-id` then `gcode vector clear --project-id`, in process: the

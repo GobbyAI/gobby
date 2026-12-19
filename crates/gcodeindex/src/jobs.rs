@@ -4,6 +4,7 @@
 pub mod breaker;
 pub mod child;
 pub mod maintenance;
+pub mod maintenance_sweep;
 mod run;
 pub mod sync;
 pub mod sync_hub;
