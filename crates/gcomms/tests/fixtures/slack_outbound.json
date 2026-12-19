@@ -1,0 +1,789 @@
+{
+  "auth_ok": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      }
+    ]
+  },
+  "auth_refused": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      }
+    ],
+    "error": "ValueError"
+  },
+  "auth_http_error": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      }
+    ],
+    "error": "HTTPStatusError"
+  },
+  "plain": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/chat.postMessage",
+        "content_type": "application/json",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "channel": "C12345",
+          "text": "Hello"
+        }
+      }
+    ],
+    "result": "123.456"
+  },
+  "long_text": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/chat.postMessage",
+        "content_type": "application/json",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "channel": "C12345",
+          "text": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "thread_ts": "thread_1"
+        }
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/chat.postMessage",
+        "content_type": "application/json",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "channel": "C12345",
+          "text": "tail",
+          "thread_ts": "thread_1"
+        }
+      }
+    ],
+    "result": null
+  },
+  "markdown": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/chat.postMessage",
+        "content_type": "application/json",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "channel": "C12345",
+          "blocks": [
+            {
+              "type": "section",
+              "text": {
+                "type": "mrkdwn",
+                "text": "*bold* and _italic_"
+              }
+            }
+          ],
+          "text": "*bold* and _italic_"
+        }
+      }
+    ],
+    "result": "123.456"
+  },
+  "long_markdown": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/chat.postMessage",
+        "content_type": "application/json",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "channel": "C12345",
+          "blocks": [
+            {
+              "type": "section",
+              "text": {
+                "type": "mrkdwn",
+                "text": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+              }
+            }
+          ],
+          "text": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+        }
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/chat.postMessage",
+        "content_type": "application/json",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "channel": "C12345",
+          "blocks": [
+            {
+              "type": "section",
+              "text": {
+                "type": "mrkdwn",
+                "text": "tail"
+              }
+            }
+          ],
+          "text": "tail"
+        }
+      }
+    ],
+    "result": "123.456"
+  },
+  "empty": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/chat.postMessage",
+        "content_type": "application/json",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "channel": "C12345",
+          "text": ""
+        }
+      }
+    ],
+    "result": "123.456"
+  },
+  "blocks": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/chat.postMessage",
+        "content_type": "application/json",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "channel": "C12345",
+          "blocks": [
+            {
+              "type": "section",
+              "text": {
+                "type": "mrkdwn",
+                "text": "Hello"
+              }
+            }
+          ],
+          "text": "Hello fallback"
+        }
+      }
+    ],
+    "result": "123.456"
+  },
+  "blocks_default": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/chat.postMessage",
+        "content_type": "application/json",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "channel": "C12345",
+          "blocks": [
+            {
+              "type": "section",
+              "text": {
+                "type": "mrkdwn",
+                "text": "Hello"
+              }
+            }
+          ],
+          "text": "Message from Gobby"
+        }
+      }
+    ],
+    "result": "123.456"
+  },
+  "blocks_null": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/chat.postMessage",
+        "content_type": "application/json",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "channel": "C12345",
+          "blocks": [
+            {
+              "type": "section",
+              "text": {
+                "type": "mrkdwn",
+                "text": "Hello"
+              }
+            }
+          ],
+          "text": null
+        }
+      }
+    ],
+    "result": "123.456"
+  },
+  "blocks_syntax": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      }
+    ],
+    "error": "ValueError"
+  },
+  "blocks_object": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      }
+    ],
+    "error": "ValueError"
+  },
+  "blocks_missing_type": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      }
+    ],
+    "error": "ValueError"
+  },
+  "chunk_refused": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/chat.postMessage",
+        "content_type": "application/json",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "channel": "C12345",
+          "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/chat.postMessage",
+        "content_type": "application/json",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "channel": "C12345",
+          "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      }
+    ],
+    "error": "ValueError"
+  },
+  "upload": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.getUploadURLExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "filename": "test.txt",
+          "length": "18"
+        }
+      },
+      {
+        "method": "PUT",
+        "host": "files.slack.com",
+        "path": "/upload/v1/fixture?example=fixture-url-marker",
+        "content_type": "text/plain",
+        "authorization": null,
+        "body": "file-content-bytes"
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.completeUploadExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "files": [
+            {
+              "id": "F123456",
+              "title": "test.txt"
+            }
+          ],
+          "channel_id": "C12345",
+          "thread_ts": "thread_1",
+          "initial_comment": "Here's the file"
+        }
+      }
+    ],
+    "result": "111.222"
+  },
+  "upload_no_shares": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.getUploadURLExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "filename": "test.txt",
+          "length": "18"
+        }
+      },
+      {
+        "method": "PUT",
+        "host": "files.slack.com",
+        "path": "/upload/v1/fixture?example=fixture-url-marker",
+        "content_type": "text/plain",
+        "authorization": null,
+        "body": "file-content-bytes"
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.completeUploadExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "files": [
+            {
+              "id": "F123456",
+              "title": "test.txt"
+            }
+          ],
+          "channel_id": "C12345"
+        }
+      }
+    ],
+    "result": null
+  },
+  "upload_ts_missing": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.getUploadURLExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "filename": "test.txt",
+          "length": "18"
+        }
+      },
+      {
+        "method": "PUT",
+        "host": "files.slack.com",
+        "path": "/upload/v1/fixture?example=fixture-url-marker",
+        "content_type": "text/plain",
+        "authorization": null,
+        "body": "file-content-bytes"
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.completeUploadExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "files": [
+            {
+              "id": "F123456",
+              "title": "test.txt"
+            }
+          ],
+          "channel_id": "C12345"
+        }
+      }
+    ],
+    "result": "None"
+  },
+  "upload_ts_null": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.getUploadURLExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "filename": "test.txt",
+          "length": "18"
+        }
+      },
+      {
+        "method": "PUT",
+        "host": "files.slack.com",
+        "path": "/upload/v1/fixture?example=fixture-url-marker",
+        "content_type": "text/plain",
+        "authorization": null,
+        "body": "file-content-bytes"
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.completeUploadExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "files": [
+            {
+              "id": "F123456",
+              "title": "test.txt"
+            }
+          ],
+          "channel_id": "C12345"
+        }
+      }
+    ],
+    "result": "None"
+  },
+  "upload_ts_number": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.getUploadURLExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "filename": "test.txt",
+          "length": "18"
+        }
+      },
+      {
+        "method": "PUT",
+        "host": "files.slack.com",
+        "path": "/upload/v1/fixture?example=fixture-url-marker",
+        "content_type": "text/plain",
+        "authorization": null,
+        "body": "file-content-bytes"
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.completeUploadExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "files": [
+            {
+              "id": "F123456",
+              "title": "test.txt"
+            }
+          ],
+          "channel_id": "C12345"
+        }
+      }
+    ],
+    "result": "123"
+  },
+  "upload_retry_date": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.getUploadURLExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "filename": "test.txt",
+          "length": "18"
+        }
+      },
+      {
+        "method": "PUT",
+        "host": "files.slack.com",
+        "path": "/upload/v1/fixture?example=fixture-url-marker",
+        "content_type": "text/plain",
+        "authorization": null,
+        "body": "file-content-bytes"
+      },
+      {
+        "method": "PUT",
+        "host": "files.slack.com",
+        "path": "/upload/v1/fixture?example=fixture-url-marker",
+        "content_type": "text/plain",
+        "authorization": null,
+        "body": "file-content-bytes"
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.completeUploadExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "files": [
+            {
+              "id": "F123456",
+              "title": "test.txt"
+            }
+          ],
+          "channel_id": "C12345"
+        }
+      }
+    ],
+    "result": "111.222",
+    "retry_delays": [
+      0.0
+    ]
+  },
+  "upload_refused": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.getUploadURLExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "filename": "test.txt",
+          "length": "18"
+        }
+      }
+    ],
+    "error": "ValueError"
+  },
+  "upload_put_rejected": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.getUploadURLExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "filename": "test.txt",
+          "length": "18"
+        }
+      },
+      {
+        "method": "PUT",
+        "host": "files.slack.com",
+        "path": "/upload/v1/fixture?example=fixture-url-marker",
+        "content_type": "text/plain",
+        "authorization": null,
+        "body": "file-content-bytes"
+      }
+    ],
+    "error": "HTTPStatusError"
+  },
+  "upload_completion_refused": {
+    "requests": [
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/auth.test",
+        "content_type": null,
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.getUploadURLExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "filename": "test.txt",
+          "length": "18"
+        }
+      },
+      {
+        "method": "PUT",
+        "host": "files.slack.com",
+        "path": "/upload/v1/fixture?example=fixture-url-marker",
+        "content_type": "text/plain",
+        "authorization": null,
+        "body": "file-content-bytes"
+      },
+      {
+        "method": "POST",
+        "host": "slack.com",
+        "path": "/api/files.completeUploadExternal",
+        "content_type": "application/x-www-form-urlencoded",
+        "authorization": "Bearer fixture-slack-bearer",
+        "body": {
+          "files": [
+            {
+              "id": "F123456",
+              "title": "test.txt"
+            }
+          ],
+          "channel_id": "C12345"
+        }
+      }
+    ],
+    "error": "ValueError"
+  }
+}

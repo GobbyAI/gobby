@@ -41,19 +41,25 @@ pub(super) fn tools(
     )]
 }
 
-/// The verified calling session and its project, or no session for a call that carries none:
-/// no caller, an API key or an unconfined browser, with no session id, in the dispatched
-/// project. Python lets such a call delete only unclaimed tasks. An agent bearer, a
-/// daemon-owned or bound caller, or a session id with no verified session behind it, is
-/// refused.
+/// The verified session or agent caller's own session and its project, or no session for a call
+/// that carries none: no caller, an API key or an unconfined browser, with no session id, in the
+/// dispatched project. Python lets such a call delete only unclaimed tasks. A daemon-owned or
+/// bound caller, or a session id with no verified session behind it, is refused.
 fn caller(context: &ToolContext) -> Result<(Option<Uuid>, &str), ToolError> {
     const UNVERIFIED: &str = "delete_task requires the verified session and project";
     match &context.caller {
-        Some(ToolCaller::Session {
-            session_id,
-            project_id,
-            ..
-        }) => {
+        Some(
+            ToolCaller::Session {
+                session_id,
+                project_id,
+                ..
+            }
+            | ToolCaller::Agent {
+                session_id,
+                project_id,
+                ..
+            },
+        ) => {
             if context.session_id.as_deref() != Some(session_id.as_str())
                 || context.project_id.as_deref() != Some(project_id.as_str())
             {

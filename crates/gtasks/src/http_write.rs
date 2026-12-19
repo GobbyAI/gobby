@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::{
     Failure, Handles, Reads, admitted_task, answer, body, confined, connect, id, internal, project,
-    reply, zulu_comment,
+    reply, zulu_times,
 };
 use crate::detail::scoped_reference;
 use crate::model::isoformat;
@@ -369,13 +369,15 @@ pub(super) async fn add_edge(
                 }
                 other => internal(other),
             })?;
-        Ok::<_, Failure>(json!({
+        let mut row = json!({
             "id": edge.id,
             "task_id": edge.task_id,
             "depends_on": edge.depends_on,
             "dep_type": edge.dep_type.as_str(),
             "created_at": edge.created_at,
-        }))
+        });
+        zulu_times(&mut row);
+        Ok::<_, Failure>(row)
     };
     match write.await {
         Ok(edge) => reply(StatusCode::CREATED, &edge),
@@ -467,7 +469,7 @@ pub(super) async fn create_comment(
         if let Some(publisher) = &handles.publisher {
             publish_comment_added(publisher.as_ref(), &task, &row);
         }
-        zulu_comment(&mut row);
+        zulu_times(&mut row);
         Ok(row)
     };
     answer(write.await)

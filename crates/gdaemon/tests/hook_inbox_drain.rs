@@ -58,6 +58,9 @@ const GROK: &str = "00000000-0000-4000-8000-00000000f305";
 const GROK_UNREADABLE: &str = "00000000-0000-4000-8000-00000000f306";
 /// A Grok session on the hub with no stored delivery.
 const GROK_EMPTY: &str = "00000000-0000-4000-8000-00000000f307";
+/// Another machine's session, added by the row that needs it.
+const COLLIDING: &str = "00000000-0000-4000-8000-00000000f308";
+const COLLIDING_PROJECT: &str = "00000000-0000-4000-8000-00000000f202";
 /// The residue envelope a stored Grok delivery carries.
 const CARRIER: &str = "n-1767225600000-grok-carrier";
 const RECEIPT: &str = "00000000-0000-4000-8000-00000000f401";
@@ -1485,6 +1488,85 @@ fn remaining_files_are_classified_once() {
     let dispatched: HashSet<String> = pass.dispatched.into_iter().collect();
     assert_eq!(dispatched, HashSet::from([residue_id("settled")]));
     assert_eq!(pass.fields, fields(1, 1, 1, 1));
+}
+
+/// A capable hook that names its session only by its provider id.
+fn hook_by_provider_id(external_id: &str) -> Value {
+    let mut envelope = hook(UNKNOWN);
+    envelope["headers"] = json!({});
+    envelope["input_data"]["session_id"] = json!(external_id);
+    envelope
+}
+
+/// RED: a newer row of another machine, in another project, hides the hub's own session, so its
+/// envelope is retained as foreign.
+#[test]
+fn provider_id_binds_the_hubs_session_behind_a_newer_foreign_row() {
+    let hub = hub().expect("DATABASE_URL names the isolated test hub");
+    let runtime = runtime();
+    runtime
+        .block_on(async {
+            hub.pool
+                .get()
+                .await?
+                .batch_execute(&format!(
+                    "INSERT INTO projects (id, name) \
+                         VALUES ('{COLLIDING_PROJECT}', 'colliding-synthetic'); \
+                     INSERT INTO sessions (id, external_id, machine_id, source, project_id, \
+                                           status, updated_at) VALUES \
+                         ('{COLLIDING}', 'ext-local', '{FOREIGN}', 'claude', \
+                          '{COLLIDING_PROJECT}', 'active', now() + interval '1 minute');"
+                ))
+                .await?;
+            anyhow::Ok(())
+        })
+        .expect("seed the colliding row");
+    let inbox = Inbox::new();
+    let id = residue_id("colliding");
+    let path = inbox.put(&id, &hook_by_provider_id("ext-local"));
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert_eq!(pass.dispatched, vec![id]);
+    assert_eq!(
+        pass.bindings,
+        vec![ReplayBinding {
+            hub_machine: uuid(HUB),
+            session: Some(CheckedSession {
+                id: uuid(LOCAL),
+                project_id: uuid(PROJECT),
+            }),
+        }]
+    );
+    assert!(!path.exists());
+    assert_eq!(pass.fields, fields(1, 0, 0, 0));
+}
+
+/// Control: the hub's machine is a preference in the provider-id lookup. With only another
+/// machine's row, the envelope is still retained as foreign and never replayed unbound.
+#[test]
+fn provider_id_of_another_machines_session_is_retained_before_the_seam() {
+    let hub = hub().expect("DATABASE_URL names the isolated test hub");
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    let id = residue_id("away-provider-id");
+    let path = inbox.put(&id, &hook_by_provider_id("ext-away"));
+    let before = inode(&path);
+    let pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert!(pass.dispatched.is_empty());
+    assert_eq!(inode(&path), before, "the envelope is retained in place");
+    assert_eq!(marker(&runtime, &inbox, &id), None, "no marker is written");
+    assert_eq!(pass.fields, fields(0, 1, 0, 0));
 }
 
 #[path = "hook_inbox_drain_barrier.rs"]

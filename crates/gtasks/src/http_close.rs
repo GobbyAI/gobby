@@ -1,17 +1,20 @@
 //! The native `POST /api/tasks/{id}/close` (`tasks_lifecycle_routes.py:189-228`).
 //!
 //! The route is dormant. As in Python, the session the body names selects the policy and the
-//! attribution without proof, and no task protection or claim gate applies. Two conditions
-//! hold before it serves a caller:
-//! - the front door establishes operator authority without the body, also when the body names
-//!   no session;
-//! - a close also archives the plan of an ancestor epic it closed, as Python does after commit.
+//! attribution without proof, and no task protection or claim gate applies. One condition holds
+//! before it serves a caller: the front door establishes operator authority without the body,
+//! also when the body names no session. An agent's own credential must not reach this route.
+//! The check here cannot stand in for that: of the admitted callers it refuses a confined
+//! browser, an agent renewal and a runtime grant, and lets `ApiKey`, `BreakGlass`, `Browser`,
+//! `Agent`, `Internal` and `DaemonOwned` through. The front door owes one test row for each
+//! caller class it refuses.
 //!
 //! Native answers Python does not give: 503 when the policy gives no decision, with nothing
 //! written; 400 when the task changes under the close, where Python waits for the row lock; and
 //! 400 for a commit on a checkout-free project, which Python looks up in its own directory.
 
 use std::path::Path as FsPath;
+use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
@@ -26,6 +29,7 @@ use serde_json::{Map, Value, json};
 use super::{
     Failure, Handles, admitted_task, answer, body, confined, connect, internal, lifecycle,
 };
+use crate::close::envelope::archive_closed_plans;
 use crate::close::plain::{ClosingCommit, close_plain};
 use crate::close::{CloseRefusal, CloseRequest};
 use crate::commits::normalize_commit_sha;
@@ -107,9 +111,25 @@ async fn close_inner(
         prospective_commits: None,
         expected_closure_revision: None,
     };
-    close_plain(pool, request, commit, evaluator)
+    let committed = close_plain(pool, request, commit, evaluator)
         .await
         .map_err(|error| refusal(&error, input.commit_sha.as_deref()))?;
+    // As in Python, the plan of the task the request names stays as it is.
+    if let Some((closed, stamp)) = committed
+        && !closed.closed_ancestors.is_empty()
+    {
+        match handles.home.as_deref().map(read_machine_id_from_home) {
+            Some(Ok(machine)) => {
+                archive_closed_plans(Arc::clone(pool), closed.closed_ancestors, stamp, machine)
+                    .await;
+            }
+            _ => tracing::warn!(
+                target: "gobby.tasks",
+                task = %task_id,
+                "no machine id; the plans of closed ancestors were not archived"
+            ),
+        }
+    }
     // The close has committed, so a failed read is a 500; 503 means nothing was written.
     let task = pool
         .transaction(None, async |tx| task_json(tx, &task_id).await)

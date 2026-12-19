@@ -215,7 +215,7 @@ async fn fence(
     machine: Uuid,
     envelope: &Map<String, Value>,
 ) -> Fence {
-    let session = match fence_session(rows, envelope).await {
+    let session = match fence_session(rows, machine, envelope).await {
         Ok(session) => session,
         Err(_) => {
             tracing::warn!("cannot establish hook replay freshness");
@@ -287,6 +287,7 @@ async fn fence(
 /// provider id in any project.
 async fn fence_session(
     rows: &HookRows<'_>,
+    machine: Uuid,
     envelope: &Map<String, Value>,
 ) -> Result<Option<SessionRow>, DomainError> {
     let data = envelope.get("input_data");
@@ -313,8 +314,13 @@ async fn fence_session(
     }
     match (provider_session_id(data), text(envelope.get("source"))) {
         (Some(external_id), Some(source)) => {
-            rows.find_by_external_id_any_project(external_id, source, Some(TERMINAL_SESSION_TYPE))
-                .await
+            rows.find_by_external_id_any_project(
+                external_id,
+                source,
+                Some(TERMINAL_SESSION_TYPE),
+                machine,
+            )
+            .await
         }
         _ => Ok(None),
     }

@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::envelope::extend_linked;
 use super::envelope_git::Git;
-use super::{CloseRefusal, CloseRequest, Terms, commit_close_on, row_error};
+use super::{CloseRefusal, CloseRequest, Closed, Terms, commit_close_on, row_error};
 use crate::closure::ClosureEvaluator;
 
 /// The commit a close links, already resolved in the project's checkout.
@@ -23,17 +23,17 @@ pub(crate) struct ClosingCommit<'a> {
 }
 
 /// Close `request`'s task and link `commit` in the same transaction. A closed task is left
-/// as it is.
+/// as it is and answers `None`; a close answers with its time.
 pub(crate) async fn close_plain(
     pool: &Pool,
     mut request: CloseRequest,
     commit: Option<ClosingCommit<'_>>,
     evaluator: &dyn ClosureEvaluator,
-) -> Result<(), CloseRefusal> {
+) -> Result<Option<(Closed, String)>, CloseRefusal> {
     let mut before = None;
     if let Some(commit) = &commit {
         let Some(linked) = open_links(pool, &request.task_id).await? else {
-            return Ok(());
+            return Ok(None);
         };
         let backend = DaemonGit::new();
         let repo = Git {
@@ -59,8 +59,7 @@ pub(crate) async fn close_plain(
         }
         Ok(())
     })
-    .await?;
-    Ok(())
+    .await
 }
 
 /// The links of an open task; `None` when it is closed.
