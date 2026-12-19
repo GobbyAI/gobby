@@ -190,6 +190,40 @@ async fn dedicated_session_runs_as_runtime_role() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A refused try lends its connection on, and a taken lock keeps its own.
+#[tokio::test]
+async fn a_refused_lock_try_returns_its_connection() -> anyhow::Result<()> {
+    let Some(database_url) = test_database_url() else {
+        return Ok(());
+    };
+    let pool = Pool::build(
+        &database_url,
+        settings(&unique_application_name(), 2, Duration::from_secs(5)),
+    )?;
+    let key = format!("locked-session-{}", uuid::Uuid::new_v4());
+    let holder = pool
+        .try_locked_dedicated_session(&key)
+        .await?
+        .context("a free lock")?;
+    let mut pids = HashSet::new();
+    for _ in 0..3 {
+        assert!(pool.try_locked_dedicated_session(&key).await?.is_none());
+        assert_eq!((pool.status().size, pool.status().available), (2, 1));
+        let (pid, ..) = session(&*pool.get().await?).await?;
+        pids.insert(pid);
+    }
+    assert_eq!(pids.len(), 1, "the refused connection is lent again");
+
+    assert!(holder.session_unlock(&key).await?);
+    let next = pool
+        .try_locked_dedicated_session(&key)
+        .await?
+        .context("a released lock")?;
+    assert!(!holder.try_session_lock(&key).await?);
+    assert!(next.session_unlock(&key).await?);
+    Ok(())
+}
+
 async fn server_connections(
     observer: &tokio_postgres::Client,
     application_name: &str,
