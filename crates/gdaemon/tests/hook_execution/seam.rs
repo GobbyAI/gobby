@@ -219,6 +219,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "struct LaneHandles",
         "trait LaneOverrides",
         "use LaneShellLedger",
+        "use LaneToolServices",
         "struct Lanes",
         "use ObservationLane",
         "trait PendingReceiptSweep",
@@ -718,10 +719,16 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         let observers = lanes.observation().observers();
         observers.enrich(&event, &mut response, &[]).await?;
         observers.broadcast(&event, &response).await?;
-        assert_eq!(
-            format!("{response:?}"),
-            format!("{:?}", HookResponse::default())
-        );
+        // Bound: without a platform session the response carries the event's identity only.
+        let mut expected = HookResponse::default();
+        for (key, value) in [
+            ("external_id", EXTERNAL),
+            ("machine_id", HUB),
+            ("project_id", PROJECT),
+        ] {
+            expected.metadata.insert(key.into(), json!(value));
+        }
+        assert_eq!(format!("{response:?}"), format!("{expected:?}"));
 
         let end = lanes.end_services();
         assert!(matches!(

@@ -53,7 +53,11 @@ pub trait ToolServices: Sync {
         owner: WakeBinding<'a>,
         event: &'a HookEvent,
     ) -> BoxFut<'a, Result<(), HandlerError>>;
-    fn normalize<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), HandlerError>>;
+    fn normalize<'a>(
+        &'a self,
+        scope: EpochScope,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<(), HandlerError>>;
 }
 
 pub struct NativeTools<'a, B, L> {
@@ -412,7 +416,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
     }
 
     async fn normalize_tool_fields(&self, event: &mut HookEvent) -> Result<(), HandlerError> {
-        self.services.normalize(event).await
+        self.services.normalize(self.epoch, event).await
     }
 
     fn is_edit_tool(&self, name: &str) -> bool {

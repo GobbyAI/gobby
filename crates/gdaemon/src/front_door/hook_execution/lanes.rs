@@ -71,6 +71,7 @@ mod worker_handoff;
 mod worktree;
 
 pub use observation::ObservationLane;
+pub use tool::LaneToolServices;
 pub use tool_attribution::LaneShellLedger;
 pub use worktree::WorktreeLane;
 

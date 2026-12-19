@@ -23,6 +23,8 @@ mod create;
 mod delegate;
 #[path = "mcp/delete_claims.rs"]
 mod delete_claims;
+#[path = "mcp/foreign_lineage.rs"]
+mod foreign_lineage;
 #[path = "mcp/foreign_uuids.rs"]
 mod foreign_uuids;
 #[path = "mcp/labels.rs"]

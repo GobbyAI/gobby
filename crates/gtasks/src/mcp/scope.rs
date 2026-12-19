@@ -4,7 +4,6 @@
 use gobby_core::mcp::{ToolContext, ToolError};
 use gobby_core::session_ref::{SessionRefError, resolve_reference};
 use tokio_postgres::Client;
-use uuid::Uuid;
 
 use super::{Arguments, raised};
 use crate::detail::resolve_mcp_task_reference;
@@ -43,17 +42,9 @@ pub(super) async fn project_by_ref(
     client: &Client,
     reference: &str,
 ) -> Result<Option<String>, ToolError> {
-    let id = Uuid::parse_str(reference).ok();
-    let row = client
-        .query_opt(
-            "SELECT id::text FROM projects
-             WHERE deleted_at IS NULL AND (id = $1 OR name = $2)
-             ORDER BY (id = $1) IS TRUE DESC LIMIT 1",
-            &[&id, &reference],
-        )
+    crate::lifecycle::project_by_ref(client, reference)
         .await
-        .map_err(raised)?;
-    row.map(|row| row.try_get(0)).transpose().map_err(raised)
+        .map_err(raised)
 }
 
 /// `resolve_task_id_for_mcp` (`tasks/_resolution.py:12-55`): without a project the

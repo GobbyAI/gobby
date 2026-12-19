@@ -13,6 +13,8 @@ pub mod git;
 pub mod graph;
 mod http;
 pub mod hub;
+pub mod lifecycle;
+pub mod lineage;
 pub mod mcp;
 pub mod model;
 pub mod operator_list;
