@@ -210,6 +210,10 @@ fn production_families_with_broker(
     if let Some(ops) = deps.services.get::<gobby_terminals::WorkspaceOps>() {
         families.push(Box::new(gobby_terminals::WorkspaceMcp::new(Some(ops))));
     }
+    // Dormant: the front door's Memory family binds no records until its activation.
+    families.push(Box::new(
+        super::in_process::review_learning::ReviewLearningFamily::new(&gobby_memory::MEMORY),
+    ));
     families
 }
 

@@ -142,6 +142,8 @@ fn handles(pool: Arc<Pool>, homes: &Homes) -> LaneHandles {
         recovery: Arc::new(RecoveryJobs::new()),
         drain: None,
         coordinator: Arc::new(SessionCoordinator::default()),
+        hold_open_interactions: None,
+        broker: BroadcastBroker::default(),
     }
 }
 
