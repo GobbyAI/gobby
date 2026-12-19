@@ -439,6 +439,85 @@ fn rollback_reuse_preserves_preexisting_branch() {
 }
 
 #[test]
+fn rollback_works_from_another_adapter_than_the_create() {
+    let fixture = Fixture::new();
+    let registry = Records::default();
+    let request = fixture.create(BranchMode::Create);
+    fixture
+        .adapter(&registry)
+        .create_checkout(&request)
+        .expect("create disposable worktree");
+    fixture
+        .adapter(&registry)
+        .rollback_checkout(&request)
+        .expect("roll back through a second adapter");
+    assert!(!fixture.listed());
+    assert!(!fixture.checkout.exists());
+    assert_eq!(fixture.branch(), None);
+}
+
+#[test]
+fn rollback_removes_a_checkout_that_setup_wrote_files_into() {
+    let fixture = Fixture::new();
+    let registry = Records::default();
+    let adapter = fixture.adapter(&registry);
+    let request = fixture.create(BranchMode::Create);
+    adapter
+        .create_checkout(&request)
+        .expect("create disposable worktree");
+    fs::write(fixture.checkout.join("setup.json"), "{}").expect("a setup file");
+    adapter
+        .rollback_checkout(&request)
+        .expect("roll back past an untracked file");
+    assert!(!fixture.listed());
+    assert!(!fixture.checkout.exists());
+    assert_eq!(fixture.branch(), None);
+}
+
+#[test]
+fn missing_checkout_without_a_record_is_cleared_by_branch_unless_locked() {
+    for locked in [false, true] {
+        let fixture = Fixture::new();
+        fixture.add();
+        if locked {
+            let checkout = fixture.checkout.to_str().expect("fixture path");
+            git(&fixture.project.repo, &["worktree", "lock", checkout]);
+        }
+        fs::remove_dir_all(&fixture.checkout).expect("remove disposable fixture directory");
+        let registry = Records::default();
+        let cleared = fixture
+            .adapter(&registry)
+            .clear_missing_branch(BRANCH, &fixture.base.commit);
+        assert_eq!(fixture.listed(), locked);
+        assert_eq!(cleared.is_err(), locked);
+        assert_eq!(
+            fixture.branch().as_deref(),
+            Some(fixture.base.commit.as_str())
+        );
+    }
+}
+
+#[test]
+fn refused_create_preserves_the_checkout_and_branch_already_there() {
+    for mode in [BranchMode::Create, BranchMode::Reuse] {
+        let fixture = Fixture::new();
+        fixture.add();
+        let registry = Records::default();
+        let error = fixture
+            .adapter(&registry)
+            .create_checkout(&fixture.create(mode))
+            .expect_err("the path is already a checkout");
+        assert_eq!(error.0, "Checkout path is already in use");
+        assert!(fixture.listed());
+        assert!(fixture.checkout.is_dir());
+        assert_eq!(
+            fixture.branch().as_deref(),
+            Some(fixture.base.commit.as_str())
+        );
+    }
+}
+
+#[test]
 fn failed_post_add_verification_rolls_back_and_answers_as_python() {
     for mode in [BranchMode::Create, BranchMode::Reuse] {
         let fixture = Fixture::new();

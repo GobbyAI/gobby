@@ -208,6 +208,12 @@ impl<'a, R: Registry> LocalWorktrees<'a, R> {
         remove_registration(repo, &record.path)
     }
 
+    /// Release the missing checkout that still holds `name` at `commit`, with or without a
+    /// record. A shell for now: nothing is released, as today.
+    pub fn clear_missing_branch(&self, _name: &str, _commit: &str) -> Effect<()> {
+        Ok(())
+    }
+
     pub fn replace_record(
         &self,
         existing: Option<&Record>,
