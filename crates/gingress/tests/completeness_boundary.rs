@@ -1,17 +1,22 @@
 //! A provider never supplies the tool-output completeness signal (coordinator ruling
 //! 2d908f36, D106): the shared ingress boundary strips both wire keys from provider data,
-//! and only an adapter's own derivation sets them.
+//! and only an adapter's own derivation sets them. The same boundary strips the internal keys
+//! that normalization computes, which Python lets a sender preset.
 
+use std::io::Cursor;
 use std::path::Path;
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::adapters::Adapter;
+use gobby_ingress::adapters::agy::{AgyAdapter, AgyAdmission};
 use gobby_ingress::adapters::claude::ClaudeAdapter;
 use gobby_ingress::adapters::codex::{
     CodexAdapter, CodexObservations, CommandExecutionResult, PendingShell,
 };
+use gobby_ingress::adapters::droid::DroidAdapter;
 use gobby_ingress::adapters::git::GitAdapter;
 use gobby_ingress::adapters::grok::GrokAdapter;
+use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
 use gobby_ingress::envelope::Envelope;
 use gobby_workflows::event::HookEvent;
 use gobby_workflows::seams::memory::ScriptedCheckout;
@@ -195,4 +200,252 @@ fn grok_notice_reference_is_the_adapters_not_the_providers() {
     assert_eq!(event.data["tool_output"], notice);
     assert_eq!(event.data[COMPLETENESS], "incomplete");
     assert_eq!(event.data[REFERENCE], "/s/mcp/call_7.json");
+}
+
+struct NoHelp;
+
+impl HelpRouting for NoHelp {
+    fn help_prefix(&self, _prompt: &str) -> Option<String> {
+        None
+    }
+
+    fn rewrite_skill_expansion(&self, _expansion: &SkillExpansion<'_>) -> Option<String> {
+        None
+    }
+}
+
+/// Keys that only admitted processing may set, with values a sender could gain from. The two
+/// `sender_key` names exist nowhere else: both prefixes are reserved, whatever follows them.
+fn internal_keys() -> Map<String, Value> {
+    let Value::Object(keys) = json!({
+        "canonical_git_operation_roots": ["/srv/other"],
+        "canonical_read_only": true,
+        "canonical_repo_mutation": true,
+        "canonical_write_file_paths": ["/srv/other/b.rs"],
+        "_canonical_repo_mutation_scope_unknown": true,
+        "verification_execution_id": "sender-call",
+        "_verification_pending": true,
+        "_raw_tool_input": {"command": "sender"},
+        "_original_tool_name": "delete_file",
+        "original_tool_name": "Read",
+        "_validated_apply_command": "sender",
+        "_sender_key": true,
+        "canonical_sender_key": true,
+    }) else {
+        unreachable!("the keys are an object")
+    };
+    keys
+}
+
+fn with_internal_keys(mut input: Value) -> Value {
+    input.as_object_mut().unwrap().extend(internal_keys());
+    input
+}
+
+fn tool_calls() -> [(&'static str, Value); 3] {
+    [
+        ("Bash", json!({"command": "echo ready"})),
+        ("mcp__example__read", json!({"id": "1"})),
+        (
+            "Edit",
+            json!({"file_path": "/srv/app/a.rs", "old_string": "a", "new_string": "b"}),
+        ),
+    ]
+}
+
+/// The shape Claude, Codex, Grok and Droid all accept.
+fn flat_call(tool: &str, input: &Value) -> Value {
+    json!({
+        "session_id": "s1",
+        "cwd": "/srv/app",
+        "tool_use_id": "call_1",
+        "tool_name": tool,
+        "tool_input": input,
+    })
+}
+
+/// Every event.data key that differs once the sender adds the internal keys to a call.
+fn changed_by_sender(
+    payload: impl Fn(&str, &Value) -> Value,
+    event: impl Fn(Value) -> HookEvent,
+) -> Vec<(&'static str, String)> {
+    let mut changed = Vec::new();
+    for (tool, input) in tool_calls() {
+        let plain = event(payload(tool, &input)).data;
+        assert!(
+            plain.contains_key("canonical_tool_kind"),
+            "{tool}: {plain:?}"
+        );
+        let preset = event(with_internal_keys(payload(tool, &input))).data;
+        let mut keys: Vec<&String> = plain.keys().chain(preset.keys()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        changed.extend(
+            keys.into_iter()
+                .filter(|key| plain.get(*key) != preset.get(*key))
+                .map(|key| (tool, key.clone())),
+        );
+    }
+    changed
+}
+
+fn claude_event(hook_type: &str, input: Value) -> HookEvent {
+    let wire = envelope("claude", hook_type, input);
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::default();
+    let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
+    ClaudeAdapter::new(hook_type, EpochScope::Local, &mut checkout)
+        .translate_to_hook_event(&wire.delivery(None, None, None))
+        .unwrap()
+        .expect("a Claude tool call becomes an event")
+}
+
+#[test]
+fn envelope_delivery_strips_internal_keys() {
+    let nested = json!({"canonical_read_only": true, "_raw_tool_input": "kept"});
+    let mut input = with_internal_keys(json!({
+        "tool_name": "Bash",
+        "canonicalPath": "/srv/app",
+        "tool_input": nested,
+    }));
+    input["source_event_id"] = json!("sender");
+    let wire = envelope("claude", "pre-tool-use", input);
+    // Only top-level keys are ours; nested input and similar names are the provider's data.
+    assert_eq!(
+        wire.delivery(None, None, None).input_data,
+        json!({
+            "tool_name": "Bash",
+            "canonicalPath": "/srv/app",
+            "tool_input": nested,
+        })
+    );
+}
+
+#[test]
+fn claude_internal_keys_never_come_from_the_sender() {
+    let changed = changed_by_sender(flat_call, |input| claude_event("pre-tool-use", input));
+    assert!(changed.is_empty(), "{changed:?}");
+}
+
+#[test]
+fn codex_internal_keys_never_come_from_the_sender() {
+    let changed = changed_by_sender(flat_call, |input| {
+        let wire = envelope("codex", "PreToolUse", input);
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
+        CodexAdapter::new(
+            "PreToolUse",
+            EpochScope::Local,
+            &mut checkout,
+            &NoObservations,
+        )
+        .translate_to_hook_event(&wire.delivery(None, None, None))
+        .unwrap()
+        .expect("a Codex tool call becomes an event")
+    });
+    assert!(changed.is_empty(), "{changed:?}");
+}
+
+#[test]
+fn grok_internal_keys_never_come_from_the_sender() {
+    let changed = changed_by_sender(flat_call, |input| {
+        let wire = envelope("grok", "pre_tool_use", input);
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
+        GrokAdapter::new(EpochScope::Local)
+            .translate_event(&wire.delivery(None, None, None), &mut reads, None)
+            .unwrap()
+            .expect("a Grok tool call becomes an event")
+    });
+    assert!(changed.is_empty(), "{changed:?}");
+}
+
+#[test]
+fn droid_internal_keys_never_come_from_the_sender() {
+    let changed = changed_by_sender(flat_call, |input| {
+        let wire = envelope("droid", "PreToolUse", input);
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
+        DroidAdapter::new(EpochScope::Local, &NoHelp)
+            .translate_event(
+                &wire.delivery(None, None, None),
+                &mut reads,
+                None::<&mut Cursor<Vec<u8>>>,
+            )
+            .unwrap()
+            .expect("a Droid tool call becomes an event")
+    });
+    assert!(changed.is_empty(), "{changed:?}");
+}
+
+#[test]
+fn agy_internal_keys_never_come_from_the_sender() {
+    let payload = |tool: &str, input: &Value| {
+        json!({
+            "conversationId": "s1",
+            "workspacePaths": ["/srv/app"],
+            "toolCall": {"name": tool, "args": input},
+        })
+    };
+    let changed = changed_by_sender(payload, |input| {
+        let wire = envelope("agy", "PreToolUse", input);
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
+        AgyAdapter::new(EpochScope::Local, AgyAdmission::default(), &NoHelp)
+            .translate_event(
+                &wire.delivery(None, None, None),
+                &mut reads,
+                None::<&mut Cursor<Vec<u8>>>,
+            )
+            .unwrap()
+            .expect("an AGY tool call becomes an event")
+    });
+    assert!(changed.is_empty(), "{changed:?}");
+}
+
+#[test]
+fn a_sender_cannot_mark_a_finished_call_pending() {
+    let mut input = flat_call("Bash", &json!({"command": "echo ready"}));
+    input["tool_response"] = json!({"stdout": "ready", "stderr": ""});
+    let event = claude_event("post-tool-use", with_internal_keys(input));
+    assert_eq!(event.data.get("_verification_pending"), None);
+}
+
+#[test]
+fn a_sender_cannot_replace_the_raw_tool_input() {
+    let input = json!({"command": "echo ready"});
+    let event = claude_event(
+        "pre-tool-use",
+        with_internal_keys(flat_call("Bash", &input)),
+    );
+    assert_eq!(event.data["_raw_tool_input"], input);
+}
+
+/// A successful hook proves only that the call arrived; a Gobby tool's payload says whether it
+/// worked. The outcome reads the original tool name before the tool name.
+#[test]
+fn a_sender_cannot_hide_a_failed_tool_payload() {
+    let mut input = flat_call("mcp__gobby__list_tools", &json!({"server_name": "example"}));
+    input["tool_response"] = json!({"success": false, "error": "refused"});
+    let plain = claude_event("post-tool-use", input.clone());
+    assert_eq!(plain.data["tool_outcome"]["status"], "failed");
+    input["original_tool_name"] = json!("Read");
+    let preset = claude_event("post-tool-use", input);
+    assert_eq!(preset.data["tool_outcome"], plain.data["tool_outcome"]);
+}
+
+/// The normalizer reads the original tool name while it works out the write paths, and a
+/// deletion has none.
+#[test]
+fn a_sender_cannot_empty_an_edits_write_paths() {
+    let [.., (tool, input)] = tool_calls();
+    let event = claude_event("pre-tool-use", with_internal_keys(flat_call(tool, &input)));
+    assert_eq!(
+        event.data["canonical_write_file_paths"],
+        json!(["/srv/app/a.rs"])
+    );
 }
