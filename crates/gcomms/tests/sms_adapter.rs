@@ -167,6 +167,7 @@ async fn connect_validates_configuration_without_io() {
         ("account_sid", ".."),
         ("account_sid", "bad%2Fsid"),
         ("auth_token", "$secret:MISSING"),
+        ("auth_token", "unresolved-bare-value"),
         ("from_number", ""),
     ] {
         let mut invalid = config(false);
@@ -183,10 +184,16 @@ async fn connect_validates_configuration_without_io() {
         SmsAdapter::with_loopback("192.0.2.10:80".parse().expect("test address")),
         Err(AdapterError::Config(_))
     ));
-    adapter
-        .connect(&config(false), &Secrets)
-        .await
-        .expect("connected");
+    for reference in ["$secret:SM1_TEST", "SM1_TEST"] {
+        let mut resolved = config(false);
+        resolved
+            .config_json
+            .insert("auth_token".to_owned(), json!(reference));
+        adapter
+            .connect(&resolved, &Secrets)
+            .await
+            .expect("resolved secret name");
+    }
     adapter.disconnect().await.expect("disconnect");
     adapter.disconnect().await.expect("second disconnect");
     assert!(matches!(
