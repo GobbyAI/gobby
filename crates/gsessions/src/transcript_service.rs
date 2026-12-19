@@ -83,7 +83,7 @@ impl TranscriptHost {
         &self.permits
     }
 
-    pub(crate) fn archive_root(&self, config: Option<&ConfigEpoch>) -> PathBuf {
+    pub fn archive_root(&self, config: Option<&ConfigEpoch>) -> PathBuf {
         archive_root(&self.home, config)
     }
 
@@ -221,7 +221,12 @@ impl Owned {
 
 /// The configured archive directory, or `<home>/session_transcripts` when it is unset.
 pub(crate) fn archive_root(home: &Path, config: Option<&ConfigEpoch>) -> PathBuf {
-    configured_folder(config, ARCHIVE_DIR_KEY).unwrap_or_else(|| home.join("session_transcripts"))
+    configured_archive_dir(config).unwrap_or_else(|| home.join("session_transcripts"))
+}
+
+/// The archive directory `config` sets, if it sets one.
+pub fn configured_archive_dir(config: Option<&ConfigEpoch>) -> Option<PathBuf> {
+    configured_folder(config, ARCHIVE_DIR_KEY)
 }
 
 /// The folder the setting `key` names. A null or empty value names none.
