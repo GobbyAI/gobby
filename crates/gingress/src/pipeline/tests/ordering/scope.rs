@@ -79,7 +79,7 @@ fn manager_checks_caller_scope_before_reading_compaction_owner() {
         .unwrap()
         .clone();
         let mut release = Release;
-        let mut manager = HookManager::default();
+        let manager = HookManager::default();
         let response = ready(manager.dispatch(
             &script.ports(),
             AdmittedDelivery {
@@ -108,7 +108,7 @@ fn manager_keeps_compaction_state_separate_for_admitted_projects() {
     let mut script = Script::new([Action::ScanNewest, Action::ScanNewest]);
     script.replay_fixture = true;
     let ports = script.ports();
-    let mut manager = HookManager::default();
+    let manager = HookManager::default();
     let mut release = Release;
     for project in [Uuid::from_u128(51), Uuid::from_u128(52)] {
         let mut delivery = event(HookEventType::SessionStart);

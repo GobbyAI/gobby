@@ -391,10 +391,44 @@ def _isolated_template_clone(url: str, schema: str) -> Iterator[str]:
             if not admin.execute(ready, (template,)).fetchone():
                 _publish_template(admin, url, template, schema)
     with isolated_test_database(url, _template=template) as isolated_url:
+        # The template refuses connections, so its schema version is read from the clone.
+        held = _schema_version(isolated_url, schema)
+        if held != identity["latest_version"]:
+            raise RuntimeError(
+                f"Test database template {template} holds schema version {held}, but this "
+                f"checkout expects {identity['latest_version']}. Drop that template on the "
+                "test hub and run again."
+            )
         yield isolated_url
 
 
+def _schema_version(url: str, schema: str) -> int | None:
+    """The newest schema version recorded in ``schema``; None when it records none."""
+    query = sql.SQL("SELECT max(version) FROM {}").format(
+        sql.Identifier(schema, "schema_migrations")
+    )
+    with psycopg.connect(url) as connection:
+        try:
+            row = connection.execute(query).fetchone()
+        except psycopg.errors.UndefinedTable:
+            return None
+    return row[0] if row else None
+
+
 def _publish_template(admin: psycopg.Connection[Any], url: str, template: str, schema: str) -> None:
+    installed = schema_contract.installed_schema_identity()
+    expected = schema_contract.expected_schema_identity()
+    differences = [
+        f"{field} {installed.get(field)} instead of {value}"
+        for field, value in expected.items()
+        if installed.get(field) != value
+    ]
+    if differences:
+        raise RuntimeError(
+            f"The resolved gdaemon cannot fill test database template {template}, because its "
+            f"schema identity differs from this checkout's: {', '.join(differences)}. Set "
+            "GOBBY_NATIVE_BIN_DIR to the directory of this checkout's own gdaemon build."
+        )
     # Until publication, failures and crashes use the ordinary run database cleanup.
     with isolated_test_database(url) as staging_url:
         apply_schema(staging_url, schema=schema)

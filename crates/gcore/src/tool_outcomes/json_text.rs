@@ -41,14 +41,14 @@ pub(super) enum ContainerText {
     PastCeiling,
 }
 
-/// Whose rules refused text follows.
+/// Whose text is read. Either way, text `serde_json` refuses only for its nesting depth is
+/// read past that limit, as Python reads it, up to [`DEPTH_CEILING`]. The two differ only
+/// when such text passes the syntax check and still cannot be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reading {
-    /// A raw result's text: text `serde_json` refuses for its nesting depth, which Python
-    /// parses, is refused.
+    /// A raw result's text: unreadable text is refused, so the result fails closed.
     Raw,
-    /// An event's output text: text `serde_json` refuses only for its nesting depth is
-    /// read past that limit, as Python reads it, up to [`DEPTH_CEILING`].
+    /// An event's output text: unreadable text is plain.
     Event,
 }
 
@@ -92,9 +92,9 @@ pub(super) fn parse_json_container(value: &Value, reading: Reading) -> Container
             let reason = error.to_string();
             if reason.starts_with(DEPTH_REFUSAL) && spelled.max_depth > DEPTH_CEILING {
                 ContainerText::PastCeiling
-            } else if reason.starts_with(DEPTH_REFUSAL) && reading == Reading::Event {
-                read_past_depth(&spelled)
-            } else if reason.starts_with(DEPTH_REFUSAL) || reason.starts_with(RANGE_REFUSAL) {
+            } else if reason.starts_with(DEPTH_REFUSAL) {
+                read_past_depth(&spelled, reading)
+            } else if reason.starts_with(RANGE_REFUSAL) {
                 ContainerText::Refused
             } else {
                 ContainerText::Plain
@@ -113,8 +113,9 @@ fn container(parsed: Value) -> ContainerText {
 
 /// Text `serde_json` refused for its depth, nested no deeper than [`DEPTH_CEILING`]:
 /// plain when it is not JSON, otherwise its value with every container below
-/// [`KEPT_DEPTH`] read as `null`.
-fn read_past_depth(spelled: &Spelled<'_>) -> ContainerText {
+/// [`KEPT_DEPTH`] read as `null`. JSON that still cannot be read is refused in a raw
+/// result and plain in an event's output text.
+fn read_past_depth(spelled: &Spelled<'_>, reading: Reading) -> ContainerText {
     // A raw value is checked for its syntax without a depth limit.
     if serde_json::from_str::<&RawValue>(&spelled.text).is_err() {
         return ContainerText::Plain;
@@ -123,6 +124,7 @@ fn read_past_depth(spelled: &Spelled<'_>) -> ContainerText {
         Ok(parsed) => container(parsed),
         // The rewrite leaves no integer text beyond `f64` in value position.
         Err(error) if error.to_string().starts_with(RANGE_REFUSAL) => ContainerText::Refused,
+        Err(_) if reading == Reading::Raw => ContainerText::Refused,
         Err(_) => ContainerText::Plain,
     }
 }

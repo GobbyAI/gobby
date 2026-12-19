@@ -581,14 +581,26 @@ fn acceptance_diagnostics_distinguish_invalid_items_and_sections() {
     assert_eq!(
         diagnostics,
         [
-            (4, "1", Error::MalformedAcceptanceItem),
-            (5, "1", Error::MissingArtifact),
-            (6, "1", Error::DuplicateAcceptanceId),
-            (7, "1", Error::ForeignAcceptanceId),
-            (8, "1", Error::InvalidAcceptanceId),
+            (4, "1", Error::MalformedAcceptanceItem { item_id: "1.1" }),
+            (5, "1", Error::MissingArtifact { item_id: "1.2" }),
+            (6, "1", Error::DuplicateAcceptanceId { item_id: "1.2" }),
+            (7, "1", Error::ForeignAcceptanceId { item_id: "2.1" }),
+            (
+                8,
+                "1",
+                Error::InvalidAcceptanceId {
+                    item_id: "1.ab".into()
+                }
+            ),
             (3, "1", Error::EmptyAcceptance),
             (9, "2", Error::MissingAcceptance),
-            (13, "3", Error::UnexpectedAcceptance),
+            (
+                13,
+                "3",
+                Error::UnexpectedAcceptance {
+                    kind: PlanSectionKind::Verification
+                }
+            ),
         ]
     );
 }
@@ -677,11 +689,21 @@ fn deferral_diagnostics_preserve_fence_lines_and_original_id_validation() {
         [
             (1, "D1", Error::MissingDeferral),
             (5, "D2", Error::InvalidDeferralWrapper),
-            (10, "D3", Error::MissingDeferralFields),
-            (15, "D4", Error::InvalidOriginalAcceptanceItems),
+            (
+                10,
+                "D3",
+                Error::MissingDeferralFields {
+                    fields: vec!["reason", "original_acceptance_items"]
+                }
+            ),
+            (
+                15,
+                "D4",
+                Error::OriginalAcceptanceItemNotScalar { index: 1 }
+            ),
             (20, "D5", Error::InvalidDeferralYaml),
             (25, "D6", Error::InvalidDeferralWrapper),
-            (30, "D7", Error::InvalidOriginalAcceptanceItems),
+            (30, "D7", Error::OriginalAcceptanceItemsNotList),
         ]
     );
 }
@@ -707,7 +729,7 @@ fn deferral_rejects_a_structured_owner() {
         [gobby_plans::document::PlanSectionDetailError {
             line: 3,
             section_id: "D1",
-            kind: PlanSectionDetailErrorKind::InvalidDeferralField,
+            kind: PlanSectionDetailErrorKind::InvalidDeferralField { field: "owner" },
         }]
     );
 }

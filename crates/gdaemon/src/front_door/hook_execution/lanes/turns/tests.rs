@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, TimeZone, Utc};
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_agents::turn::{ResumedTool, TurnEvidence};
 use gobby_core::family::{ConfigEpoch, config_channel};
@@ -38,6 +39,9 @@ use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig, rig_at};
 use crate::lifecycle::worker_ops::{ComposerOp, WorkerOps};
 use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
+
+#[path = "tests/hung_worker.rs"]
+mod hung_worker;
 
 const OWNER: &str = "0b5c6d7e-8f90-4a1b-8c2d-3e4f5a6b7c8d";
 const MACHINE: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
@@ -301,7 +305,7 @@ fn resume_without_a_queued_prompt_only_closes_the_wait() -> Result<()> {
 fn end_closes_the_wait_by_disposition() -> Result<()> {
     let hub = Hub::new()?;
     let runtime = runtime()?;
-    let worker = worker(&runtime, Vec::new());
+    let worker = worker(&runtime, vec![Answer::Reply(json!(true)); 5]);
     let composer = composer(&hub, &worker);
     let mut observed = Vec::new();
     let mut seen = 0;
@@ -410,7 +414,7 @@ fn enter_opens_and_resolve_closes_the_wait() -> Result<()> {
 fn every_op_sends_exactly_the_admitted_facts_and_its_extra() -> Result<()> {
     let hub = Hub::new()?;
     let runtime = runtime()?;
-    let worker = worker(&runtime, Vec::new());
+    let worker = worker(&runtime, vec![Answer::Reply(json!(true)); 8]);
     let composer = composer(&hub, &worker);
     runtime.block_on(async {
         let binding = binding()?;
@@ -656,6 +660,11 @@ fn the_lanes_turns_slot_is_the_worker_composer() -> Result<()> {
             Arc::clone(&hub.pool),
             hub.home.path().to_path_buf(),
         )),
+        attention: Arc::new(AttentionStore::new(
+            Arc::clone(&hub.pool),
+            || (Utc::now(), std::time::Instant::now()),
+            |_| Box::pin(async {}),
+        )),
         tools: Arc::new(NativeToolsSlot::default()),
         status: Arc::new(StatusWorker(Arc::new(|_, _| {}))),
         wake: Arc::new(LiveWakeDispatcher::default()),
@@ -747,7 +756,9 @@ fn a_second_resume_sends_no_close() -> Result<()> {
     Ok(())
 }
 
-/// A close that failed closed nothing, so the next tool event sends it again.
+/// A close that failed closed nothing, so the next tool event sends it again. A person may have
+/// typed into the wait it left open, so the retry says "ambiguous" and the ledger keeps that text.
+/// Python says "resumed" again and drops it.
 #[test]
 fn a_failed_close_is_sent_again() -> Result<()> {
     let hub = Hub::new()?;
@@ -771,7 +782,7 @@ fn a_failed_close_is_sent_again() -> Result<()> {
     })?;
     assert_eq!(
         worker.worker.frames(),
-        [close("resumed"), close("resumed")],
+        [close("resumed"), close("ambiguous")],
         "the failed close, then the one that was answered"
     );
     assert_eq!(warnings.taken(), warned(OP_FAILED, 1));

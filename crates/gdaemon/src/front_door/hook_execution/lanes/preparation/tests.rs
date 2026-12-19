@@ -3,8 +3,10 @@
 //! the served tools slot, as the door reads them today.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use chrono::Utc;
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::family::{ConfigEpoch, FramePublisher, config_channel};
 use gobby_core::mcp::{ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
@@ -50,6 +52,11 @@ pub(in crate::front_door::hook_execution::lanes) fn handles(
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     LaneHandles {
         transcripts: Arc::new(TranscriptHost::new(Arc::clone(&pool), home.clone())),
+        attention: Arc::new(AttentionStore::new(
+            Arc::clone(&pool),
+            || (Utc::now(), Instant::now()),
+            |_| Box::pin(async {}),
+        )),
         pool,
         user_home: home.clone(),
         home,

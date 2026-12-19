@@ -359,6 +359,22 @@ pub async fn by_name(
     }))
 }
 
+/// The live global skill body that bundled sync wrote from exactly `source_path`.
+pub(crate) async fn installed_bundled_body(
+    tx: &Transaction<'_>,
+    source_path: &str,
+) -> Result<Option<String>, TransactionError> {
+    let row = tx
+        .query_opt(
+            "SELECT content FROM skills
+              WHERE source_path = $1 AND source_type = 'filesystem'
+                AND project_id IS NULL AND deleted_at IS NULL",
+            &[&source_path],
+        )
+        .await?;
+    Ok(row.map(|row| row.get(0)))
+}
+
 /// Project a live owner by exact ID inside the caller's read snapshot.
 pub(crate) async fn delivery_owner(
     tx: &Transaction<'_>,

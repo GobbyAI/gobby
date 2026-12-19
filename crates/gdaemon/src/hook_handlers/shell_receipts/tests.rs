@@ -599,6 +599,71 @@ async fn checkout_removed_after_admission_cannot_receive_a_receipt() -> anyhow::
     Ok(())
 }
 
+#[tokio::test]
+async fn only_an_active_clone_of_this_project_and_machine_receives_a_receipt() -> anyhow::Result<()>
+{
+    let (_database, pool) = ledger_fixture().await?;
+    let other_project = Uuid::from_u128(402);
+    let client = pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'shell-other')",
+            &[&other_project],
+        )
+        .await?;
+    for (root, machine, project, status) in [
+        ("/fixture/active", MACHINE, PROJECT, "active"),
+        ("/fixture/syncing", MACHINE, PROJECT, "syncing"),
+        ("/fixture/project", MACHINE, other_project, "active"),
+        ("/fixture/machine", REMOTE, PROJECT, "active"),
+    ] {
+        client
+            .execute(
+                "INSERT INTO clones (id, project_id, machine_id, clone_path, status)
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[&Uuid::new_v4(), &project, &machine, &root, &status],
+            )
+            .await?;
+    }
+    drop(client);
+    let caller = Store {
+        pool: &pool,
+        session: OWNER,
+        scope: HookMutationScope {
+            machine_id: MACHINE,
+            project_id: PROJECT,
+        },
+    };
+    let binding = Binding {
+        started_at: 60.0,
+        attributable: true,
+    };
+    let mut registered = Vec::new();
+    for root in [
+        "/fixture/active",
+        "/fixture/syncing",
+        "/fixture/project",
+        "/fixture/machine",
+    ] {
+        if caller.registered(root).await? {
+            registered.push(root);
+        }
+        // The write checks the registration again, so it decides on its own.
+        caller
+            .register(root, root, &Digests::new(), binding, 61.0)
+            .await?;
+    }
+    assert_eq!(registered, ["/fixture/active"]);
+    let stored = variables(&pool, OWNER).await?;
+    let receipts: Vec<_> = stored["worktree_shell_calls"]
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("no receipt was stored"))?
+        .keys()
+        .collect();
+    assert_eq!(receipts, ["/fixture/active"]);
+    Ok(())
+}
+
 fn process(pid: u32, group: u32, session: u32) -> JobProcess {
     JobProcess {
         pid,

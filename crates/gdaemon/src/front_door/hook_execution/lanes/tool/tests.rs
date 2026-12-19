@@ -323,6 +323,46 @@ fn task_binding_start_on_another_execution_machine_is_a_handler_error() -> anyho
     })
 }
 
+/// Stricter than Python: the session moved, or took another identity, between its admission
+/// and the call, so the call is refused and nothing is written.
+#[test]
+fn task_binding_start_refuses_a_session_that_no_longer_matches_its_admission() -> anyhow::Result<()>
+{
+    for change in [
+        "project_id = '81f61a00-0000-4000-8000-000000000006'",
+        "source = 'claude'",
+        "external_id = 'another-external'",
+    ] {
+        with_pool(json!({}), async |pool| {
+            pool.get()
+                .await?
+                .batch_execute(&format!(
+                    "INSERT INTO projects (id, name) VALUES
+                        ('81f61a00-0000-4000-8000-000000000006', 'tool-lane-destination');
+                     UPDATE sessions SET {change} WHERE id = '{SESSION}';"
+                ))
+                .await?;
+            let before = tool_event(
+                HookEventType::BeforeTool,
+                json!({"tool_name": "Read", "verification_execution_id": "call"}),
+            );
+
+            match services(pool, HUB)
+                .task_binding(owner(), &before, true)
+                .await
+            {
+                Err(BeforeToolOwnershipError::Handler(HandlerError::Handler { message })) => {
+                    assert_eq!(message, SNAPSHOT_UNAVAILABLE, "{change}");
+                }
+                other => anyhow::bail!("{change}: expected the handler error, got {other:?}"),
+            }
+            assert_eq!(variables(pool).await?, json!({}), "{change}");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Default)]
 struct LogOutput(Arc<Mutex<Vec<u8>>>);
 

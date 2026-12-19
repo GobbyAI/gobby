@@ -261,6 +261,19 @@ pub async fn visible_skill_metadata(
         .collect()
 }
 
+/// The body of the live installed skill that bundled sync wrote from `source_path`.
+pub async fn installed_bundled_body(
+    pool: &Pool,
+    source_path: &str,
+) -> Result<Option<String>, DomainError> {
+    let body = pool
+        .transaction(None, async |tx| -> Result<_, Failure> {
+            Ok(repo::installed_bundled_body(tx, source_path).await?)
+        })
+        .await?;
+    Ok(body)
+}
+
 /// Resolve presence into column changes. Python stores an empty `allowed_tools` list or
 /// an empty `metadata` mapping as NULL, and so does this.
 fn changes(request: SkillUpdate) -> Result<Changes, DomainError> {
