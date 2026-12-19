@@ -38,13 +38,17 @@ const ROUTER_FOLDER: &str = "gobby";
 const ROUTER_BODY: &str = "# Synthetic router\n\nRoutes help requests.\n<!-- synthetic-end -->";
 const DESCRIPTION: &str = "Synthetic router. (personal)";
 
-/// Frames the lane's owners publish, so the attention row can read them.
+/// Frames the lane's owners publish, each with its audience filter, so the attention row can
+/// read them.
 #[derive(Default)]
-struct Frames(Mutex<Vec<String>>);
+struct Frames(Mutex<Vec<(Value, String)>>);
 
 impl FramePublisher for Frames {
-    fn publish_frames(&self, _filter: &Value, frames: Vec<String>) -> Result<(), PublishRefused> {
-        self.0.lock().expect("frames lock").extend(frames);
+    fn publish_frames(&self, filter: &Value, frames: Vec<String>) -> Result<(), PublishRefused> {
+        self.0
+            .lock()
+            .expect("frames lock")
+            .extend(frames.into_iter().map(|frame| (filter.clone(), frame)));
         Ok(())
     }
 }
@@ -606,8 +610,9 @@ mod compaction_ports {
     }
 
     /// PreCompact attention (ttl 60 s). RED: no attention owner, so no frame names the session.
-    // UNVERIFIED: that the lane's AttentionStore publishes through LaneHandles.publisher and that
-    // the frame carries the entry id `session:<id>` and the text `compacting`.
+    // The store publishes through its frame publisher:
+    // the frame carries the entry id `session:<id>` and the text `compacting`, and its audience
+    // filter is the event itself.
     #[test]
     fn pre_compact_publishes_compacting_attention() -> Result<()> {
         let lane = Lane::new()?;
@@ -619,13 +624,16 @@ mod compaction_ports {
             PROJECT,
         )?;
         let frames = lane.frames.0.lock().expect("frames lock").clone();
-        assert!(
-            frames
-                .iter()
-                .any(|frame| frame.contains(&format!("session:{CLAUDE}"))
-                    && frame.contains("compacting")),
-            "{frames:?}"
-        );
+        let (filter, frame) = frames
+            .iter()
+            .find(|(_, frame)| {
+                frame.contains(&format!("session:{CLAUDE}")) && frame.contains("compacting")
+            })
+            .with_context(|| format!("no compacting frame: {frames:?}"))?;
+        assert_eq!(filter, &serde_json::from_str::<Value>(frame)?);
+        assert_eq!(filter["type"], "agent_event");
+        assert_eq!(filter["event"], "attention_metadata_changed");
+        assert_eq!(filter["entry_id"], format!("session:{CLAUDE}"));
         Ok(())
     }
 
@@ -772,7 +780,10 @@ mod compaction_ports {
     /// No published frame names session `id`.
     fn no_frame_names(lane: &Lane, id: &str) {
         let frames = lane.frames.0.lock().expect("frames lock").clone();
-        assert!(!frames.iter().any(|frame| frame.contains(id)), "{frames:?}");
+        assert!(
+            !frames.iter().any(|(_, frame)| frame.contains(id)),
+            "{frames:?}"
+        );
     }
 
     /// Security control: a PostCompact admitted for another project writes nothing. Passes on RED.
