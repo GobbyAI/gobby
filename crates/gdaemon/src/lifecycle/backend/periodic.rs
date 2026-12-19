@@ -30,7 +30,7 @@ use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire, 
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
 use crate::periodic::driver::{DRAIN_BOUND, LEASE_LOSS_BOUND, NATIVE_STOP_BOUND};
-use crate::periodic::natives::{CohortPolicy, NATIVE_STEPS, NativeContext, NativeEntry};
+use crate::periodic::natives::{self, CohortPolicy, NativeContext, NativeEntry};
 use crate::periodic::registry::CohortRefusal;
 use crate::periodic::{
     self, AdmissionDeps, Attachment, DriverHandle, GroupSpec, NativeStep, Registry, SegmentSpec,
@@ -242,7 +242,7 @@ fn bind_natives(
             continue;
         }
         // A generation-native entry's own `spec` row counts for that entry alone, and only
-        // when the table lacks its group.
+        // when the table lacks its group. The row joins the table when the entry binds.
         let own_row: Vec<GroupSpec> = entry
             .spec
             .filter(|_| !inventory.iter().any(|row| row.group == entry.group))
@@ -285,7 +285,11 @@ fn bind_natives(
         let Some(step) = construct(entry, context, native_families, hub) else {
             continue;
         };
-        if registry.bind_native(entry.step, step).is_err() {
+        let bound = match own_row.into_iter().next() {
+            Some(row) => registry.bind_generation(row, entry.step, step),
+            None => registry.bind_native(entry.step, step),
+        };
+        if bound.is_err() {
             tracing::warn!(
                 target: "gobby.lifecycle",
                 "periodic native {} unbound: the registry refused the binding",
@@ -599,6 +603,20 @@ impl BackendSupervisor {
         self
     }
 
+    /// [`daemon_lease`] over this supervisor's state and every registered native step.
+    fn production_lease(&self, native_cron: bool) -> (Arc<Registry>, AdmissionDeps) {
+        let entries: Vec<NativeEntry> = natives::registered().copied().collect();
+        daemon_lease(
+            &self.config.home,
+            &entries,
+            &self.lease_work.native_families,
+            self.fence.as_ref(),
+            self.lease_work.family.as_ref(),
+            native_cron,
+            self.lease_work.embedding_serving.as_ref(),
+        )
+    }
+
     /// Starts this lease's work. In Rust mode it builds the lease's registry, binds its native
     /// steps and starts the periodic driver; in Python mode it does nothing. Called once per
     /// lifetime, under the lease guard right after the entry heartbeat, or directly when there
@@ -623,15 +641,7 @@ impl BackendSupervisor {
                 })
         });
         let (registry, deps) = match &self.lease_work.source {
-            LeaseSource::Daemon => daemon_lease(
-                &self.config.home,
-                NATIVE_STEPS,
-                &self.lease_work.native_families,
-                self.fence.as_ref(),
-                self.lease_work.family.as_ref(),
-                source.is_some(),
-                self.lease_work.embedding_serving.as_ref(),
-            ),
+            LeaseSource::Daemon => self.production_lease(source.is_some()),
             LeaseSource::Given { build, deps } => (build(), *deps),
         };
         if let Some(owners) = &self.owners {
