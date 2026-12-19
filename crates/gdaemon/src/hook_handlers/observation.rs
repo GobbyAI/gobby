@@ -26,6 +26,10 @@ pub trait ObservationPorts: Sync {
         effect: TurnEffect,
     ) -> impl Future<Output = ()> + Send;
 
+    /// Ends the pending Git-operation claim of a call that will never run.
+    fn cancel_git_operation(&self, session: Uuid, call_id: &str)
+    -> impl Future<Output = ()> + Send;
+
     fn resolve_model(
         &self,
         source: SessionSource,
@@ -134,6 +138,12 @@ pub async fn permission_denied(
 ) -> Result<HookResponse, HandlerError> {
     let response = observe(HookEventType::PermissionDenied, event, ports, None);
     dispatch_wait(event, ports, TurnEffect::Resolve(WaitResolution::Abandoned)).await;
+    let call_id = event.data.get("tool_use_id").and_then(Value::as_str);
+    if let Some(call_id) = call_id.filter(|id| !id.is_empty())
+        && let Some(session) = platform_session(event)
+    {
+        ports.cancel_git_operation(session, call_id).await;
+    }
     Ok(response)
 }
 

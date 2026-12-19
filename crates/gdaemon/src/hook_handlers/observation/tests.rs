@@ -12,6 +12,7 @@ const SESSION: &str = "00000000-0000-0000-0000-000000000007";
 enum Call {
     Observe(String, Option<String>, Option<String>),
     Turn(TurnEffect),
+    CancelGit(String),
     ResolveModel(SessionSource, String),
     RecordModel(String),
     Usage(i64, i64, i64, i64, Option<String>),
@@ -62,6 +63,11 @@ impl ObservationPorts for Recorder {
             assert!(!token.is_empty());
         }
         self.record(Call::Turn(effect));
+    }
+
+    async fn cancel_git_operation(&self, session: Uuid, call_id: &str) {
+        assert_eq!(session, Uuid::from_u128(7));
+        self.record(Call::CancelGit(call_id.into()));
     }
 
     async fn resolve_model(&self, source: SessionSource, name: &str) -> Option<String> {
@@ -226,6 +232,34 @@ async fn recorded_permission_events_dispatch_the_correlated_request() {
         &[
             observation("PERMISSION_DENIED", Some(SESSION), None),
             Call::Turn(TurnEffect::Resolve(WaitResolution::Abandoned)),
+            Call::CancelGit("toolu_03".into()),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn permission_denied_cancels_only_the_call_its_own_payload_names() {
+    let ports = Recorder::default();
+    let mut hook = admitted(HookEventType::PermissionDenied);
+    hook.lifecycle.request_id = Some("other-call".into());
+    for call_id in [None, Some(Value::Null), Some(json!("")), Some(json!(3))] {
+        hook.data.remove("tool_use_id");
+        if let Some(call_id) = call_id {
+            hook.data.insert("tool_use_id".into(), call_id);
+        }
+        assert_observation!(
+            ports,
+            permission_denied(&mut hook, &ports).await,
+            &[observation("PERMISSION_DENIED", Some(SESSION), None)],
+        );
+    }
+    hook.data.insert("tool_use_id".into(), json!("toolu_03"));
+    assert_observation!(
+        ports,
+        permission_denied(&mut hook, &ports).await,
+        &[
+            observation("PERMISSION_DENIED", Some(SESSION), None),
+            Call::CancelGit("toolu_03".into()),
         ],
     );
 }
