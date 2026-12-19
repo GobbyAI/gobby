@@ -696,7 +696,8 @@ fn a_resume_with_no_worker_attached_keeps_its_row_and_raises_the_block() -> anyh
     })
 }
 
-/// The check just before the persist: a reopened turn or an unreadable failure stops the resume.
+/// The check just before the persist: a reopened turn, a failure with no valid attempt count or an
+/// unreadable turn stops the resume.
 #[test]
 fn a_resume_whose_failure_no_longer_stands_queues_nothing() -> anyhow::Result<()> {
     run(PLAIN, async |fixture| {
@@ -727,10 +728,18 @@ fn a_resume_whose_failure_no_longer_stands_queues_nothing() -> anyhow::Result<()
 
         patch("turn_lifecycle.turn_state", json!("terminal")).await?;
         patch("turn_lifecycle.provider_error.attempts", json!(-1)).await?;
+        let absent = stop
+            .wake_provider_recovery(attempt, "server_error", PROMPT)
+            .await?;
+        assert_eq!(absent, WakeOutcome::ScopeChanged);
+
+        patch("turn_lifecycle.provider_error.attempts", json!(1)).await?;
+        // Above `i64::MAX`, which no turn generation can hold.
+        patch("turn_lifecycle.generation", json!(u64::MAX)).await?;
         let unreadable = stop
             .wake_provider_recovery(attempt, "server_error", PROMPT)
             .await;
-        assert!(unreadable.is_err(), "an unreadable failure is an error");
+        assert!(unreadable.is_err(), "an unreadable turn is an error");
 
         assert!(fixture.queued().await?.is_empty());
         assert!(rig.worker.frames().is_empty());
