@@ -3,13 +3,19 @@
 //!
 //! A [`LaunchLease`] carries the child's environment and the revocation of the grant behind it.
 //! The caller revokes explicitly through [`LaunchLease::release`] once its child has exited, on
-//! every outcome. `Drop` is a backstop for an unwinding caller only. Revocation is synchronous:
-//! a lease is held on the job's own thread, so neither path depends on an async runtime that
-//! could drop the call.
+//! every outcome. `Drop` is a backstop for an unwinding caller only.
+//!
+//! Issue and revoke run as tasks spawned on the daemon's runtime, which owns them to
+//! completion, and the calling thread waits on a channel. Nothing calls `Handle::block_on`, so
+//! no call can panic as a nested runtime, whether it comes from a job's own std thread
+//! (jobs/run.rs) or a blocking-pool thread inside the runtime's context. No async task holds a
+//! lease: every maintenance job runs on its own std thread. The wait is bounded, so even a lease
+//! dropped on a runtime thread cannot hang; its spawned revoke still runs once that thread
+//! yields, and the grant's server-side deadline covers a revoke that never runs.
 
 use std::ffi::OsString;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use gobby_core::child::ProviderEnvironment;
@@ -19,6 +25,9 @@ use gobby_runtime::maintenance_grant::{
 use tokio::runtime::Handle;
 
 use super::maintenance::MaintenanceLaunch;
+
+/// How long a release waits for its revoke before reporting it unfinished.
+pub const REVOKE_WAIT: Duration = Duration::from_secs(30);
 
 /// What revokes a lease's grant. It runs at most once.
 pub type Release = Box<dyn FnOnce() -> Result<(), String> + Send>;
@@ -37,8 +46,10 @@ impl LaunchLease {
 
     /// A lease whose grant `release` revokes.
     pub fn with_release(env: ProviderEnvironment, release: Release) -> Self {
-        let _ = release;
-        Self { env, release: None }
+        Self {
+            env,
+            release: Some(release),
+        }
     }
 
     /// The child's environment. It carries grant material: pass it to the child only.
@@ -46,9 +57,13 @@ impl LaunchLease {
         &self.env
     }
 
-    /// Revokes the grant now. Call once the child has exited.
-    pub fn release(self) -> Result<(), String> {
-        Ok(())
+    /// Revokes the grant now. Call once the child has exited. The error names the project at
+    /// most, never grant material.
+    pub fn release(mut self) -> Result<(), String> {
+        match self.release.take() {
+            Some(release) => release(),
+            None => Ok(()),
+        }
     }
 }
 
@@ -59,8 +74,17 @@ impl From<ProviderEnvironment> for LaunchLease {
 }
 
 impl Drop for LaunchLease {
+    /// The backstop for a caller that unwinds before its explicit release. It never panics: a
+    /// failed or panicking revoke is logged with the release's own redacted text.
     fn drop(&mut self) {
-        let _ = self.release.take();
+        let Some(release) = self.release.take() else {
+            return;
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(release)) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::warn!("Maintenance launch lease dropped: {error}"),
+            Err(_) => log::warn!("Maintenance launch lease dropped: its revocation panicked"),
+        }
     }
 }
 
@@ -137,8 +161,56 @@ impl<I: MaintenanceIssuer> ManagedMaintenanceLaunch<I> {
 }
 
 impl<I: MaintenanceIssuer> MaintenanceLaunch for ManagedMaintenanceLaunch<I> {
+    /// Issues a grant for `project_id` whose deadline is `timeout`, waiting up to `timeout`
+    /// for the issue. An issue that finishes after the wait gave up is revoked at once.
     fn open(&self, project_id: &str, timeout: Duration) -> Result<LaunchLease, String> {
-        let _ = (&self.runtime, &self.issuer, project_id, timeout);
-        Err("maintenance launch is not wired".into())
+        // No buffer: a send succeeds only into a waiting receiver. A buffered grant sent as the
+        // wait ends would be dropped with the channel, unrevoked.
+        let (sent, received) = mpsc::sync_channel(0);
+        let issuer = Arc::clone(&self.issuer);
+        let project = project_id.to_owned();
+        self.runtime.spawn(async move {
+            let issued = issuer.open(&project, timeout).await.map_err(drop);
+            if let Err(mpsc::SendError(Ok(abandoned))) = sent.send(issued)
+                && issuer.revoke(abandoned).await.is_err()
+            {
+                log::warn!("Maintenance grant for {project} was abandoned and not revoked");
+            }
+        });
+        let issued = match received.recv_timeout(timeout) {
+            Ok(Ok(issued)) => issued,
+            Ok(Err(())) => {
+                return Err(format!(
+                    "maintenance grant issue failed for project {project_id}"
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "maintenance grant issue did not finish for project {project_id}"
+                ));
+            }
+        };
+        let env = I::env(&issued);
+        let runtime = self.runtime.clone();
+        let issuer = Arc::clone(&self.issuer);
+        let project = project_id.to_owned();
+        Ok(LaunchLease::with_release(
+            env,
+            Box::new(move || {
+                let (sent, received) = mpsc::sync_channel(1);
+                runtime.spawn(async move {
+                    let _ = sent.send(issuer.revoke(issued).await.is_ok());
+                });
+                match received.recv_timeout(REVOKE_WAIT) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(format!(
+                        "maintenance grant revocation failed for project {project}"
+                    )),
+                    Err(_) => Err(format!(
+                        "maintenance grant revocation did not finish for project {project}"
+                    )),
+                }
+            }),
+        ))
     }
 }

@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gobby_code::node::hub::job_maintenance::ReconcileOutcome;
-use gobby_codeindex::jobs::JobCtx;
 use gobby_codeindex::jobs::breaker::{BreakerLimits, BreakerState, Monotonic, SyncCircuitBreaker};
 use gobby_codeindex::jobs::maintenance::{
     MaintenanceError, MaintenanceJob, MaintenanceLaunch, MaintenanceSettings, MaintenanceStore,
@@ -28,6 +27,7 @@ use gobby_codeindex::jobs::maintenance_sweep::{
 use gobby_codeindex::jobs::sync::{
     FailureKind, IndexedProject, ProjectionFailure, SharedBreaker, StoreError,
 };
+use gobby_codeindex::jobs::{Interrupted, JobCtx};
 use gobby_core::child::ProviderEnvironment;
 use gobby_core::installed_set::{native_bin_dir, native_bin_name};
 use tempfile::TempDir;
@@ -294,6 +294,36 @@ impl Clock {
     }
 }
 
+/// Admits every launch and stops the job at the first, as a lost lease does mid-sweep.
+struct StoppingLaunch {
+    ctx: JobCtx,
+    opened: Mutex<Vec<String>>,
+}
+
+impl MaintenanceLaunch for StoppingLaunch {
+    fn open(&self, project_id: &str, _timeout: Duration) -> Result<LaunchLease, String> {
+        self.opened.lock().unwrap().push(project_id.to_owned());
+        self.ctx.cancel();
+        Ok(ProviderEnvironment::new().into())
+    }
+}
+
+/// A stopped job finishes the orphan it is on and opens no launch for the next.
+#[test]
+fn a_stopped_job_sweeps_no_further_orphan() {
+    let harness = Harness::new();
+    harness.orphans(&[O1, O2]);
+
+    let (outcome, opened) = harness.stopped_pass();
+
+    assert!(matches!(
+        outcome,
+        Err(MaintenanceError::Interrupted(Interrupted::Stopped))
+    ));
+    assert_eq!(opened, strings(&[O1]));
+    assert_eq!(harness.about(O2), Vec::<String>::new());
+}
+
 struct Harness {
     dir: TempDir,
     log: Log,
@@ -433,6 +463,24 @@ impl Harness {
 
     fn count(&self, event: &str) -> usize {
         self.events().iter().filter(|seen| *seen == event).count()
+    }
+
+    /// A pass whose launch stops the job as it opens.
+    fn stopped_pass(&self) -> (Result<PassReport, MaintenanceError>, Vec<String>) {
+        let launch = Arc::new(StoppingLaunch {
+            ctx: ctx(),
+            opened: Mutex::default(),
+        });
+        let outcome = MaintenanceJob::new(
+            Arc::clone(&self.store) as Arc<dyn MaintenanceStore>,
+            Some(Arc::clone(&launch) as Arc<dyn MaintenanceLaunch>),
+            Some(Arc::clone(&self.reindexer) as Arc<dyn Reindexer>),
+            Arc::clone(&self.breaker),
+        )
+        .with_sweep(self.sweep(true))
+        .pass(&launch.ctx, &settings());
+        let opened = launch.opened.lock().unwrap().clone();
+        (outcome, opened)
     }
 
     /// Events that name `id`.

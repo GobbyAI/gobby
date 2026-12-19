@@ -14,13 +14,13 @@ use std::ffi::OsString;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gobby_codeindex::jobs::maintenance::MaintenanceLaunch;
 use gobby_codeindex::jobs::maintenance_launch::{MaintenanceIssuer, ManagedMaintenanceLaunch};
 use gobby_core::child::ProviderEnvironment;
 use tokio::runtime::{Builder, Handle};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 
 const TARGET: &str = "c9e3a2f4-6d5b-4a7c-9e8f-3b4a5f6e7d8c";
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -33,6 +33,8 @@ struct Recorder {
     next: AtomicUsize,
     fail_open: bool,
     fail_revoke: bool,
+    /// An issue waits here for a permit.
+    hold: Option<Semaphore>,
 }
 
 impl Recorder {
@@ -53,6 +55,9 @@ impl MaintenanceIssuer for Recorder {
     async fn open(&self, project_id: &str, deadline: Duration) -> Result<Issued, String> {
         // A real await point: the launch must drive the future on the runtime.
         tokio::task::yield_now().await;
+        if let Some(hold) = &self.hold {
+            hold.acquire().await.expect("the hold stays open").forget();
+        }
         self.log
             .lock()
             .unwrap()
@@ -225,6 +230,33 @@ fn managed_issue_failure_is_redacted_and_revokes_nothing() {
     );
 }
 
+/// An issue that outlives its caller's wait has no lease, so the launch revokes it itself.
+#[test]
+fn managed_issue_that_outlives_its_wait_is_revoked() {
+    let runtime = Runtime::start();
+    let issuer = Arc::new(Recorder {
+        hold: Some(Semaphore::new(0)),
+        ..Recorder::default()
+    });
+    let wait = Duration::from_millis(1);
+    let error = launch(&runtime, &issuer)
+        .open(TARGET, wait)
+        .expect_err("the wait ends before the issue");
+    assert_no_material(&error);
+    assert_eq!(issuer.events(), Vec::<String>::new(), "nothing issued yet");
+
+    issuer.hold.as_ref().expect("held").add_permits(1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while issuer.events().len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        issuer.events(),
+        vec![format!("open {TARGET} {wait:?}"), "revoke 1".to_string()],
+        "the late issue is revoked, once"
+    );
+}
+
 #[test]
 fn managed_revoke_failure_is_reported_without_material() {
     let runtime = Runtime::start();
@@ -244,6 +276,56 @@ fn managed_revoke_failure_is_reported_without_material() {
         vec![format!("open {TARGET} {TIMEOUT:?}"), "revoke 1".to_string()],
         "the revoke was attempted once"
     );
+}
+
+struct Captured(Mutex<Vec<String>>);
+
+impl log::Log for Captured {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        self.0.lock().unwrap().push(record.args().to_string());
+    }
+
+    fn flush(&self) {}
+}
+
+/// The drop path has no caller to tell, so it logs, naming the project and nothing else.
+#[test]
+fn managed_drop_revoke_failure_is_logged_without_material() {
+    const DROPPED: &str = "d1f4b3a5-7e6c-4b8d-8f9a-4c5b6a7f8e9d";
+    static LOG: Captured = Captured(Mutex::new(Vec::new()));
+    log::set_logger(&LOG).expect("the only logger of this binary");
+    log::set_max_level(log::LevelFilter::Trace);
+    let runtime = Runtime::start();
+    let issuer = Arc::new(Recorder {
+        fail_revoke: true,
+        ..Recorder::default()
+    });
+    let lease = launch(&runtime, &issuer)
+        .open(DROPPED, TIMEOUT)
+        .expect("open");
+    drop(lease);
+    assert_eq!(
+        issuer.events(),
+        vec![
+            format!("open {DROPPED} {TIMEOUT:?}"),
+            "revoke 1".to_string()
+        ],
+        "the revoke was attempted once"
+    );
+    let logged = LOG.0.lock().unwrap().clone();
+    let about_it: Vec<_> = logged
+        .iter()
+        .filter(|line| line.contains(DROPPED))
+        .collect();
+    assert_eq!(about_it.len(), 1, "one line for the project: {logged:?}");
+    for line in &logged {
+        assert_no_material(line);
+        assert!(!line.contains("grant-1"), "grant material in {line:?}");
+    }
 }
 
 #[test]

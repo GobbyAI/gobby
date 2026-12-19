@@ -15,6 +15,7 @@
 use std::path::PathBuf;
 
 use gobby_core::config::{FalkorConfig, QdrantConfig};
+use gobby_core::degradation::ServiceState;
 use postgres::Client;
 
 use crate::config::{Context, ProjectIndexScope};
@@ -262,13 +263,24 @@ impl ProjectionTargets {
     /// The clear's context for `project_id`. The vector clear resolves its embedding from
     /// the hub, as the launched `gcode vector clear` did.
     fn context(&self, database_url: &str, project_id: &str) -> Context {
-        Context::for_machine(
+        let mut ctx = Context::for_machine(
             database_url,
             &self.machine_id,
             project_id,
             PathBuf::new(),
             ProjectIndexScope::Single,
-        )
+        );
+        ctx.falkordb = self
+            .falkor
+            .clone()
+            .map(|falkor| crate::config::FalkorConfig {
+                host: falkor.host,
+                port: falkor.port,
+                password: falkor.password,
+                graph_name: crate::config::FALKORDB_GRAPH_NAME.to_owned(),
+            });
+        ctx.qdrant = self.qdrant.clone();
+        ctx
     }
 }
 
@@ -280,6 +292,24 @@ pub fn clear_project_projections(
     project_id: &str,
 ) -> anyhow::Result<()> {
     clear_projections(&targets.context(database_url, project_id))
+}
+
+/// Every project namespace in `falkor`'s code-index graph, sorted: the daemon's own listing
+/// when no launch was admitted for one (`list_graph_namespaces`, graph_namespaces.py:66-118).
+/// A store without the graph has none, and the graph is not created. As in `gcode graph
+/// projects`, a namespace that is not a string fails the listing; Python skipped it.
+pub fn graph_namespaces(falkor: &FalkorConfig) -> anyhow::Result<Vec<String>> {
+    let (namespaces, state) = gobby_core::falkor::with_graph(
+        Some(falkor),
+        crate::config::FALKORDB_GRAPH_NAME,
+        Vec::new(),
+        crate::commands::graph::read_existing_graph_project_ids,
+    )?;
+    anyhow::ensure!(
+        state == ServiceState::Available,
+        "the code-index graph store is unreachable"
+    );
+    Ok(namespaces)
 }
 
 #[cfg(all(test, gcode_postgres_tests))]

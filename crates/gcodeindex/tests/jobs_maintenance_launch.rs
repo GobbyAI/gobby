@@ -467,6 +467,81 @@ fn a_lease_never_shows_its_environment() {
     lease.release().expect("release");
 }
 
+struct Captured(Mutex<Vec<String>>);
+
+impl log::Log for Captured {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        self.0.lock().unwrap().push(record.args().to_string());
+    }
+
+    fn flush(&self) {}
+}
+
+/// Opens leases whose revocation always fails.
+struct UnrevokableLaunch;
+
+const REVOKE_FAILED: &str = "maintenance grant revocation failed in this row";
+
+impl MaintenanceLaunch for UnrevokableLaunch {
+    fn open(&self, _project_id: &str, _timeout: Duration) -> Result<LaunchLease, String> {
+        Ok(LaunchLease::with_release(
+            ProviderEnvironment::from([(OsString::from("GRANT"), OsString::from(SECRET))]),
+            Box::new(|| Err(REVOKE_FAILED.into())),
+        ))
+    }
+}
+
+/// The explicit release reports its failure to the pass, which logs it and goes on: both
+/// projects are still reindexed and counted.
+#[test]
+fn a_release_failure_in_a_pass_is_logged_and_does_not_end_it() {
+    static LOG: Captured = Captured(Mutex::new(Vec::new()));
+    log::set_logger(&LOG).expect("the only logger of this binary");
+    log::set_max_level(log::LevelFilter::Trace);
+    let dir = TempDir::new().unwrap();
+    let log = Log::default();
+    let store = Store {
+        log: Arc::clone(&log),
+        projects: [ACTIVE, TARGET]
+            .map(|id| IndexedProject {
+                id: id.into(),
+                root: Some(checkout(dir.path(), id)),
+            })
+            .into(),
+    };
+    let job = MaintenanceJob::new(
+        Arc::new(store),
+        Some(Arc::new(UnrevokableLaunch)),
+        Some(Arc::new(Child {
+            log: Arc::clone(&log),
+            result: Reindex::Indexed,
+        })),
+        breaker(),
+    );
+    let report = job
+        .pass(&JobCtx::new(Duration::from_secs(60)), &settings())
+        .expect("a failed revoke does not end the pass");
+    assert_eq!(report.reindexed, [ACTIVE.to_owned(), TARGET.to_owned()]);
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+
+    let logged = LOG.0.lock().unwrap().clone();
+    for id in [ACTIVE, TARGET] {
+        let count = logged
+            .iter()
+            .filter(|line| line.contains(id) && line.contains(REVOKE_FAILED))
+            .count();
+        assert_eq!(count, 1, "{id}: {logged:?}");
+    }
+    for line in &logged {
+        assert!(!line.contains(SECRET), "{line}");
+        assert!(!line.contains("launch-secret"), "{line}");
+    }
+}
+
 /// A reindex child that waits for the test to let it exit.
 struct HeldChild {
     log: Log,

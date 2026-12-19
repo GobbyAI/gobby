@@ -91,6 +91,36 @@ fn record_message_is_redacted() {
 }
 
 #[test]
+fn record_carries_no_token_or_store_credential() {
+    for (name, message, secret) in [
+        ("grant token", "refused: token=tok-5521 sent", "tok-5521"),
+        (
+            "bearer",
+            "refused: Authorization: Bearer brr-5521",
+            "brr-5521",
+        ),
+        ("falkor password", "connect password=flk-5521", "flk-5521"),
+        (
+            "falkor url",
+            "connect redis://default:flk-5521@graph:6379",
+            "flk-5521",
+        ),
+        ("qdrant api key", "refused api_key=qdr-5521", "qdr-5521"),
+    ] {
+        let line = render_failure(
+            MaintenanceEvent::OrphanProjectionCleanup,
+            PROJECT,
+            LoggedFailure {
+                kind: "ProjectionFailure",
+                message,
+            },
+        );
+        assert!(!line.contains(secret), "{name}: {line}");
+        assert!(line.contains("***"), "{name}: {line}");
+    }
+}
+
+#[test]
 fn records_append_one_line_each_under_a_created_parent() {
     let dir = tempfile::tempdir().expect("dir");
     let path = dir

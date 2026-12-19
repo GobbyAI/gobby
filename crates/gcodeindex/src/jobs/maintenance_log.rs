@@ -13,8 +13,14 @@
 //! kind, and `exception` is the traceback's final line, `"<type>: <message>\n"`. The message
 //! is redacted before it is written.
 
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
+
+use serde_json::Value;
+
+use super::child::redact;
 
 /// Python's `_MAX_LOG_FILE_BYTES`.
 pub const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
@@ -68,24 +74,54 @@ impl std::error::Error for MaintenanceLogError {}
 
 /// The record line for one failure, without its terminator, with the message redacted.
 pub fn render_failure(
-    _event: MaintenanceEvent,
-    _project_id: &str,
-    _failure: LoggedFailure<'_>,
+    event: MaintenanceEvent,
+    project_id: &str,
+    failure: LoggedFailure<'_>,
 ) -> String {
-    String::new()
+    let message = redact(failure.message);
+    let exception = format!("{}: {message}\n", failure.kind);
+    // Sorted by key, as `sort_keys=True` writes them.
+    let fields = [
+        ("event", event.name()),
+        ("exception", exception.as_str()),
+        ("exception_message", message.as_str()),
+        ("exception_type", failure.kind),
+        ("project_id", project_id),
+        ("status", "failed"),
+    ]
+    .map(|(key, value)| format!("\"{key}\": {}", json_string(value)));
+    format!("{{{}}}", fields.join(", "))
+}
+
+/// `value` as `json.dumps` writes it: everything outside printable ASCII is `\uXXXX`, as
+/// UTF-16 surrogate pairs above the basic plane.
+fn json_string(value: &str) -> String {
+    let quoted = Value::from(value).to_string();
+    let mut out = String::with_capacity(quoted.len());
+    for c in quoted.chars() {
+        if c <= '~' {
+            out.push(c);
+            continue;
+        }
+        for unit in c.encode_utf16(&mut [0; 2]) {
+            out.push_str(&format!("\\u{unit:04x}"));
+        }
+    }
+    out
 }
 
 /// The maintenance log file at an expanded path.
 pub struct MaintenanceLog {
     path: PathBuf,
-    sink: Mutex<()>,
+    /// Whether the file could not be opened, so every record goes to the process log.
+    fallback: Mutex<bool>,
 }
 
 impl MaintenanceLog {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
-            sink: Mutex::new(()),
+            fallback: Mutex::new(false),
         }
     }
 
@@ -97,11 +133,68 @@ impl MaintenanceLog {
     /// opened sends this and every later record to the process log instead.
     pub fn record_failure(
         &self,
-        _event: MaintenanceEvent,
-        _project_id: &str,
-        _failure: LoggedFailure<'_>,
+        event: MaintenanceEvent,
+        project_id: &str,
+        failure: LoggedFailure<'_>,
     ) -> Result<(), MaintenanceLogError> {
-        let _sink = self.sink.lock();
+        let line = render_failure(event, project_id, failure) + "\n";
+        let size = line.len() as u64;
+        if size > MAX_LOG_FILE_BYTES {
+            return Err(MaintenanceLogError::TooLarge {
+                size,
+                max: MAX_LOG_FILE_BYTES,
+            });
+        }
+        let mut fallback = self.fallback.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*fallback {
+            let opened = self.open();
+            *fallback = opened.is_err();
+            match opened.and_then(|file| self.append(file, &line)) {
+                Ok(()) => return Ok(()),
+                Err(error) => log::warn!(
+                    "Failed to write code-index maintenance log file {}: {error}",
+                    self.path.display()
+                ),
+            }
+        }
+        log::warn!("{}", line.trim_end());
         Ok(())
+    }
+
+    fn open(&self) -> io::Result<File> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+    }
+
+    /// Appends `line`, rotating first when a non-empty file would reach the limit.
+    fn append(&self, mut file: File, line: &str) -> io::Result<()> {
+        let written = file.metadata()?.len();
+        if written > 0 && written + line.len() as u64 >= MAX_LOG_FILE_BYTES {
+            drop(file);
+            for n in (1..BACKUP_COUNT).rev() {
+                rename_if_present(&self.backup(n), &self.backup(n + 1))?;
+            }
+            rename_if_present(&self.path, &self.backup(1))?;
+            file = self.open()?;
+        }
+        file.write_all(line.as_bytes())
+    }
+
+    fn backup(&self, n: u32) -> PathBuf {
+        let mut name = self.path.clone().into_os_string();
+        name.push(format!(".{n}"));
+        name.into()
+    }
+}
+
+fn rename_if_present(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        renamed => renamed,
     }
 }

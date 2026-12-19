@@ -5,7 +5,7 @@
 //! --skip-if-locked` as a child under the per-project launch, gated by the gateway breaker.
 //! The periodic driver owns the cadence: `step` runs one pass and asks for the interval as its
 //! next delay, and [`MaintenanceSettings::first_delay`] keeps a boot from starting a reindex
-//! at once. Dormant: no periodic step registers it until the family is activated.
+//! at once. [`super::native`] registers it, dormant until the family's cut is active.
 //!
 //! With a [`MaintenanceSweep`] attached ([`MaintenanceJob::with_sweep`]), the pass also
 //! sweeps orphaned projects first and again after reconciling an unregistered selector,
@@ -253,8 +253,8 @@ impl Reindexer for GcodeCliReindexer {
     }
 }
 
-/// A projection clear for one project id, failing with its error text; the in-process clear
-/// is wired with the job's registration.
+/// A projection clear for one project id, failing with its error text;
+/// [`super::native`] supplies the in-process clear.
 pub type ProjectionClear = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 /// The machine's maintenance rows on the hub.
@@ -386,7 +386,7 @@ impl MaintenanceJob {
         let launch = self.launch.as_deref();
         let mut report = PassReport::default();
         let mut sweep_pass = match &self.sweep {
-            Some(sweep) => Some(sweep.begin(launch, &mut report.sweep)?),
+            Some(sweep) => Some(sweep.begin(ctx, launch, &mut report.sweep)?),
             None => None,
         };
         let projects = self.store.list_projects()?;
@@ -425,13 +425,14 @@ impl MaintenanceJob {
                         && outcome == ReconcileOutcome::Reconciled
                         && matches!(stale, Eligibility::Unregistered)
                     {
-                        sweep.after_unregistered_reconcile(pass, launch, &mut report.sweep)?;
+                        sweep.after_unregistered_reconcile(ctx, pass, launch, &mut report.sweep)?;
                     }
                 }
             }
         }
         if let (Some(sweep), Some(pass)) = (&self.sweep, sweep_pass) {
             sweep.finish(
+                ctx,
                 pass,
                 launch,
                 &self.breaker,
@@ -478,6 +479,9 @@ impl MaintenanceJob {
                     && pass.listing_pending
                 {
                     sweep.list_through_root(pass, root, env);
+                }
+                if let Err(error) = lease.release() {
+                    log::warn!("Maintenance reindex for {project_id}: {error}");
                 }
                 outcome
             }
