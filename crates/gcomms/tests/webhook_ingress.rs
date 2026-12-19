@@ -379,9 +379,15 @@ impl Harness {
             channel("gobby_chat", Some("any"), json!({})),
             channel("unheard_of", Some("any"), json!({})),
         ]);
-        let (_, mut unresolved) = channel("slack", Some("$secret:missing"), json!({}));
-        unresolved.config.name = "unresolved".to_owned();
-        channels.insert("unresolved".to_owned(), unresolved);
+        for (name, secret) in [
+            ("unresolved", "$secret:missing"),
+            ("isn't", "$secret:missing"),
+            ("can't", "$secret:slack_signing"),
+        ] {
+            let (_, mut slack) = channel("slack", Some(secret), json!({}));
+            slack.config.name = name.to_owned();
+            channels.insert(name.to_owned(), slack);
+        }
         for (name, config) in [
             (
                 "slack-own",
@@ -598,6 +604,20 @@ async fn an_unknown_channel_and_a_missing_secret_answer_pythons_text() -> Result
         StatusCode::BAD_REQUEST,
         "Webhook secret for channel 'unresolved' is not configured",
     );
+    // Python quotes the name with `repr`.
+    for (name, text) in [
+        (
+            "isn't",
+            "Webhook secret for channel \"isn't\" is not configured",
+        ),
+        (
+            "can't",
+            "Webhook signature verification failed for channel \"can't\"",
+        ),
+    ] {
+        let reply = h.post(name, &vec![], "{}").await?;
+        assert_detail(&reply, StatusCode::BAD_REQUEST, text);
+    }
     h.assert_untouched("refused");
     Ok(())
 }
@@ -768,6 +788,8 @@ async fn failures_answer_fixed_text() -> Result<()> {
         platform(),
         AdapterError::Transient(PRIVATE.to_owned()),
         AdapterError::Unsupported,
+        // Also the adapter's own signature refusal: the route's check has passed by then.
+        AdapterError::Config(PRIVATE.to_owned()),
     ] {
         let h = Harness::new(&[]);
         h.reply_with(Err(error));
@@ -775,12 +797,6 @@ async fn failures_answer_fixed_text() -> Result<()> {
         assert_detail(&reply, StatusCode::INTERNAL_SERVER_ERROR, internal);
         assert_eq!(h.batches(), Vec::new());
     }
-
-    // The adapter checks the signature too, and refuses with a configuration error.
-    let h = Harness::new(&[]);
-    h.reply_with(Err(AdapterError::Config(PRIVATE.to_owned())));
-    let reply = h.post("telegram", &telegram_headers(), "{}").await?;
-    assert_unverified(&reply, "telegram");
 
     let h = Harness::new(&[]);
     h.sink.fails.store(true, Ordering::SeqCst);
@@ -985,6 +1001,16 @@ async fn a_platform_that_hangs_up_cannot_interrupt_storing() -> Result<()> {
         Ok(h.adapter.acknowledged.load(Ordering::SeqCst) == 1)
     })
     .await
+}
+
+#[tokio::test]
+async fn a_head_is_a_get_without_its_body() -> Result<()> {
+    let h = Harness::new(&[]);
+    let request = Request::head("/api/comms/webhooks/slack?challenge=c1").body(Body::empty())?;
+    let reply = send(&h.router, request).await?;
+    assert_eq!((reply.status, reply.text.as_str()), (StatusCode::OK, ""));
+    h.assert_untouched("HEAD");
+    Ok(())
 }
 
 #[tokio::test]

@@ -164,8 +164,11 @@ pub struct ChannelRuntime {
 }
 
 impl ActiveChannels for ChannelRuntime {
-    fn active_channel(&self, _name: &str) -> Option<ActiveChannel> {
-        None
+    fn active_channel(&self, name: &str) -> Option<ActiveChannel> {
+        self.state().active.get(name).map(|active| ActiveChannel {
+            config: active.channel.clone(),
+            adapter: Arc::clone(&active.adapter),
+        })
     }
 }
 
@@ -553,7 +556,7 @@ fn store_outage(error: &StoreError) -> bool {
 
 /// A string as Python's `repr` quotes it: single quotes unless the text holds a single
 /// quote and no double quote.
-fn python_repr(text: &str) -> String {
+pub(crate) fn python_repr(text: &str) -> String {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {
