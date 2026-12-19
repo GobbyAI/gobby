@@ -11,9 +11,10 @@
 //! - No error and no `Debug` carries the hub DSN, its password or the grant.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use gobby_core::capability_signing_key::ensure_capability_signing_key;
 use gobby_core::grant::{GrantBundle, deployment_token};
 use gobby_runtime::maintenance_grant::{
@@ -27,6 +28,32 @@ use super::common::{TestDb, database_case, pool};
 use super::handshake_managed::{Seat, bindings, direct, seat};
 
 const DEADLINE: Duration = Duration::from_secs(90);
+
+/// `database_case` on the isolated hub, which these witnesses require: without
+/// `DATABASE_URL` they fail instead of passing vacuously.
+async fn hub_case(case: impl AsyncFnOnce(&TestDb) -> Result<()>) -> Result<()> {
+    ensure!(
+        std::env::var_os("DATABASE_URL").is_some(),
+        "the maintenance grant witnesses need DATABASE_URL on the isolated test hub"
+    );
+    database_case(case).await
+}
+
+/// The project's bindings: how many, and how many are not revoked.
+async fn project_bindings(db: &TestDb, project: Uuid) -> Result<(i64, i64)> {
+    let row = db
+        .admin()
+        .query_one(
+            &format!(
+                "SELECT count(*), count(*) FILTER (WHERE revoked_at IS NULL) \
+                 FROM \"{}\".principal_bindings WHERE project_id = $1",
+                db.auth
+            ),
+            &[&project],
+        )
+        .await?;
+    Ok((row.try_get(0)?, row.try_get(1)?))
+}
 
 /// Registers `project` as an indexed code-index project, which admits it.
 async fn indexed(db: &TestDb, project: Uuid) -> Result<()> {
@@ -107,7 +134,7 @@ fn assert_no_hub_material(db: &TestDb, text: &str) {
 
 #[tokio::test]
 async fn grant_for_one_project_refuses_the_orphan_check_for_another() -> Result<()> {
-    database_case(async |db| {
+    hub_case(async |db| {
         let seat = seat(db).await?;
         let (granted, other) = (Uuid::new_v4(), Uuid::new_v4());
         indexed(db, granted).await?;
@@ -141,7 +168,7 @@ async fn grant_for_one_project_refuses_the_orphan_check_for_another() -> Result<
 
 #[tokio::test]
 async fn soft_deleted_registry_project_is_admitted() -> Result<()> {
-    database_case(async |db| {
+    hub_case(async |db| {
         let seat = seat(db).await?;
         db.retire_project(seat.project).await?;
         let issuer = issuer(db, &seat)?;
@@ -166,7 +193,7 @@ async fn soft_deleted_registry_project_is_admitted() -> Result<()> {
 
 #[tokio::test]
 async fn target_not_admitted_issues_nothing() -> Result<()> {
-    database_case(async |db| {
+    hub_case(async |db| {
         let seat = seat(db).await?;
         let issuer = issuer(db, &seat)?;
         let before = db.binding_count().await?;
@@ -193,7 +220,7 @@ async fn target_not_admitted_issues_nothing() -> Result<()> {
 
 #[tokio::test]
 async fn revoke_ends_the_binding_and_its_authority() -> Result<()> {
-    database_case(async |db| {
+    hub_case(async |db| {
         let seat = seat(db).await?;
         let project = Uuid::new_v4();
         indexed(db, project).await?;
@@ -208,6 +235,11 @@ async fn revoke_ends_the_binding_and_its_authority() -> Result<()> {
             issued.grant_path().to_owned(),
         );
         assert_eq!(bindings(db, execution).await?, [(1, false, false, false)]);
+        assert_eq!(
+            orphan_check(db, &dsn, project).await?,
+            Ok(true),
+            "before revocation the grant answers for its project"
+        );
 
         issuer
             .revoke(issued)
@@ -233,8 +265,75 @@ async fn revoke_ends_the_binding_and_its_authority() -> Result<()> {
 }
 
 #[tokio::test]
+async fn grant_is_private_and_the_env_carries_no_secret() -> Result<()> {
+    hub_case(async |db| {
+        let seat = seat(db).await?;
+        let project = Uuid::new_v4();
+        indexed(db, project).await?;
+        let issuer = issuer(db, &seat)?;
+        let issued = issuer
+            .open(&project.to_string(), DEADLINE)
+            .await
+            .map_err(|error| anyhow!("issued: {error}"))?;
+
+        let mode = |path: &std::path::Path| -> Result<u32> {
+            Ok(fs::metadata(path)?.permissions().mode() & 0o777)
+        };
+        let directory = issued
+            .grant_path()
+            .parent()
+            .ok_or_else(|| anyhow!("the grant has a directory"))?;
+        assert_eq!(mode(issued.grant_path())?, 0o600, "the grant file is 0600");
+        assert_eq!(mode(directory)?, 0o700, "its directory is 0700");
+
+        let envelope: Value = serde_json::from_str(&fs::read_to_string(issued.grant_path())?)?;
+        let token = envelope["managed_api_token"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| anyhow!("the envelope carries the child's token"))?;
+        let dsn = grant_dsn(&issued)?;
+        for value in issued.env().values() {
+            assert!(!value.contains(token), "a token in the child env");
+            assert!(!value.contains(&dsn), "the grant DSN in the child env");
+            assert_no_hub_material(db, value);
+        }
+        issuer
+            .revoke(issued)
+            .await
+            .map_err(|error| anyhow!("revoke: {error}"))?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn failure_after_issuance_revokes_before_returning() -> Result<()> {
+    hub_case(async |db| {
+        let seat = seat(db).await?;
+        let project = Uuid::new_v4();
+        indexed(db, project).await?;
+        let issuer = issuer(db, &seat)?;
+
+        // A deadline no capability token can carry fails the launch after the principal exists.
+        let failed = issuer.open(&project.to_string(), Duration::MAX).await;
+
+        assert!(
+            matches!(failed, Err(MaintenanceGrantError::Launch)),
+            "the launch fails after issuance"
+        );
+        assert_eq!(
+            project_bindings(db, project).await?,
+            (1, 0),
+            "the principal was issued and is revoked before open returns"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn errors_and_debug_carry_no_hub_material() -> Result<()> {
-    database_case(async |db| {
+    hub_case(async |db| {
         let seat = seat(db).await?;
         let issuer = issuer(db, &seat)?;
         let refused = issuer
