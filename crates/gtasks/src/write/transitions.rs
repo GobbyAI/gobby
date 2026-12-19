@@ -200,10 +200,12 @@ pub(super) async fn reopen_in(
         }
     };
     for ancestor in closed_ancestors {
+        // Python stamps each row as it writes it, so an ancestor is later than the task, whose
+        // now() is the transaction's start.
         tx.execute(
             "UPDATE tasks SET closed_at = NULL, closed_reason = NULL,
                          closed_in_session_id = NULL, closed_commit_sha = NULL,
-                         updated_at = now()
+                         updated_at = clock_timestamp()
                      WHERE id = $1",
             &[&ancestor],
         )
