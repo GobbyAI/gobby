@@ -99,6 +99,8 @@ fn lanes(hub: &Hub) -> Result<(Lanes, Arc<ConfigEpochPublisher>)> {
         recovery: Arc::new(RecoveryJobs::new()),
         drain: None,
         coordinator: Arc::new(SessionCoordinator::default()),
+        hold_open_interactions: None,
+        broker: BroadcastBroker::default(),
     };
     Ok((Lanes::build(handles, None), publisher))
 }
