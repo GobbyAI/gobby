@@ -27,8 +27,16 @@
 //!   warning names its seat. It also waits for a worker when none is attached. While a worker is
 //!   stopping it is still attached and refuses the hold, which is then dropped at once with the
 //!   generic warning. The next provider limit sets the hold again.
+//! - The worker's link carries one frame at a time. Once an op has used up its limit behind a
+//!   frame, a resume's close, a queued submit and an open are skipped while that same frame is in
+//!   flight, so a hung worker costs tool calls one limit. A prompt's submit, a provider-limit hold
+//!   and the closes nothing repeats are always tried.
+//! - After a close that failed or got no answer, the seat's next close says "ambiguous", which
+//!   keeps text typed into the wait that stayed open. Python says "resumed" again and drops it. A
+//!   resume's close that is answered late still lands as "resumed" and drops what was typed before
+//!   it landed. A daemon restart forgets which seats owe an "ambiguous" close.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -53,7 +61,9 @@ use uuid::Uuid;
 use super::super::TurnComposer;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::lifecycle::worker_handshake::WorkerChannel;
-use crate::lifecycle::worker_ops::{ComposerOp, OpError, WorkerOps};
+use crate::lifecycle::worker_ops::{
+    ComposerOp, MIN_WRITE_BUDGET, OpError, WorkerOpClient, WorkerOps,
+};
 
 /// How long one composer op may take; it covers the ledger's 1 s input wait.
 const OP_DEADLINE: Duration = Duration::from_secs(5);
@@ -69,11 +79,56 @@ enum SeatClose {
     Answered(u64),
 }
 
-/// The resume closes that let a later resume skip its own.
+/// The resume closes that let a later resume skip its own, and the closes still owed.
 #[derive(Default)]
 struct Closes {
     tokens: u64,
     seats: HashMap<Uuid, SeatClose>,
+    /// Seats whose last close failed or got no answer, so their wait may still be open. Only an
+    /// answered close or submit settles one; an open, a turn's end and a new worker do not.
+    owed: HashSet<Uuid>,
+}
+
+/// How one op is tried.
+#[derive(Clone, Copy)]
+struct Attempt {
+    deadline: Instant,
+    /// Not sent while the link is still held by the frame an earlier op ran out of time behind.
+    skips: bool,
+    /// Tried again when it was never written.
+    retries: bool,
+}
+
+impl Attempt {
+    /// For an op nothing repeats: always sent, and tried again until its deadline.
+    fn new() -> Self {
+        Self {
+            deadline: Instant::now() + OP_DEADLINE,
+            skips: false,
+            retries: true,
+        }
+    }
+
+    /// For an op whose loss only holds automatic writes back.
+    fn skipping(self) -> Self {
+        Self {
+            skips: true,
+            ..self
+        }
+    }
+
+    /// For a close, which the next tool event sends again.
+    fn once(self) -> Self {
+        Self {
+            retries: false,
+            ..self
+        }
+    }
+
+    /// Whether too little time is left for another frame to be written.
+    fn is_spent(self) -> bool {
+        self.deadline.saturating_duration_since(Instant::now()) < MIN_WRITE_BUDGET
+    }
 }
 
 impl Closes {
@@ -119,8 +174,21 @@ impl Drop for Opening<'_> {
     }
 }
 
-fn lock(closes: &Mutex<Closes>) -> MutexGuard<'_, Closes> {
-    closes.lock().unwrap_or_else(PoisonError::into_inner)
+/// Leaves a seat owing a close when one ends, also when its hook is dropped first. The caller
+/// settles it once the close was answered.
+struct Closing<'a> {
+    closes: &'a Mutex<Closes>,
+    seat: Uuid,
+}
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        lock(self.closes).owed.insert(self.seat);
+    }
+}
+
+fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The turn composer over the serve pool, the worker's op client and the session status sink.
@@ -129,6 +197,8 @@ pub(super) struct WorkerTurnComposer<C> {
     ops: WorkerOps<C>,
     status: StatusSink,
     closes: Mutex<Closes>,
+    /// The worker generation and frame that held the link when an op last ran out of time.
+    hung: Mutex<Option<(u64, u64)>>,
 }
 
 impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
@@ -138,6 +208,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
             ops,
             status,
             closes: Mutex::default(),
+            hung: Mutex::default(),
         }
     }
 
@@ -145,12 +216,13 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
     /// worker that answered it true or false. Anything but a true reply logs one fixed warning
     /// and succeeds, except a false `composer.close_wait`: no dialog was open.
     ///
-    /// Only an op that was never written is tried again, all within one [`OP_DEADLINE`].
+    /// Only an op that was never written is tried again, all before the attempt's deadline.
     async fn op(
         &self,
         binding: WakeBinding<'_>,
         op: ComposerOp,
         extra: Option<(&str, Value)>,
+        attempt: Attempt,
     ) -> Option<u64> {
         let mut params = json!({
             "session_id": binding.session.to_string(),
@@ -162,25 +234,38 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
         if let Some((key, value)) = extra {
             params[key] = value;
         }
-        let deadline = Instant::now() + OP_DEADLINE;
-        let (reply, generation) = loop {
-            let (reply, generation) = match self.ops.current() {
-                Some(client) => (
-                    client.invoke_composer(op, params.clone(), deadline).await,
-                    Some(client.generation()),
-                ),
+        let (reply, client) = loop {
+            let client = self.ops.current();
+            let reply = match &client {
+                Some(client) if attempt.skips && self.is_hung(client) => {
+                    break (Err(OpError::Unwritten), None);
+                }
+                Some(client) => {
+                    client
+                        .invoke_composer(op, params.clone(), attempt.deadline)
+                        .await
+                }
                 // Only a provider-limit hold waits for a worker (COORD-26902-N1).
-                None if op == ComposerOp::Block => (Err(OpError::Unwritten), None),
-                None => (Err(OpError::NotServing), None),
+                None if op == ComposerOp::Block => Err(OpError::Unwritten),
+                None => Err(OpError::NotServing),
             };
             let again = reply == Err(OpError::Unwritten)
-                && op != ComposerOp::CloseWait
-                && Instant::now() + RETRY_EVERY < deadline;
+                && attempt.retries
+                && Instant::now() + RETRY_EVERY < attempt.deadline;
             if !again {
-                break (reply, generation);
+                break (reply, client);
             }
             tokio::time::sleep(RETRY_EVERY).await;
         };
+        // A full queue refuses an op at once; that says nothing about the frame on the link.
+        if matches!(reply, Err(OpError::Deadline | OpError::Unwritten))
+            && attempt.is_spent()
+            && let Some(client) = &client
+            && let Some(frame) = client.frame_in_flight()
+        {
+            *lock(&self.hung) = Some((client.generation(), frame));
+        }
+        let generation = client.map(|client| client.generation());
         match reply {
             Ok(Value::Bool(true)) => generation,
             Ok(Value::Bool(false)) if op == ComposerOp::CloseWait => generation,
@@ -199,14 +284,33 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
         }
     }
 
+    /// Whether the frame an earlier op ran out of time behind is still on `client`'s link.
+    fn is_hung(&self, client: &WorkerOpClient<C>) -> bool {
+        let frame = client.frame_in_flight();
+        frame.is_some_and(|frame| *lock(&self.hung) == Some((client.generation(), frame)))
+    }
+
     /// Opens the seat's wait, so its next resume owes a close whatever this op's outcome.
+    ///
+    /// An open resets the ledger's old wait, and with it any text typed there. So an owed close
+    /// goes first, within the same limit, and unless it is answered the open is not sent.
     async fn open(&self, binding: WakeBinding<'_>) {
         let _opening = Opening::begin(&self.closes, binding.session);
-        self.op(binding, ComposerOp::OpenWait, None).await;
+        let attempt = Attempt::new().skipping();
+        let owed = lock(&self.closes).owed.contains(&binding.session);
+        if owed
+            && self
+                .close(binding, WaitResolution::Ambiguous, attempt)
+                .await
+                .is_none()
+        {
+            return;
+        }
+        self.op(binding, ComposerOp::OpenWait, None, attempt).await;
     }
 
     /// Closes the seat's wait, unless the current worker answered a close with no open since.
-    async fn close_resumed(&self, binding: WakeBinding<'_>) {
+    async fn close_resumed(&self, binding: WakeBinding<'_>, attempt: Attempt) {
         let seat = binding.session;
         let current = self.ops.current().map(|client| client.generation());
         let token = {
@@ -218,29 +322,51 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
             }
             closes.send(seat)
         };
-        let answered_by = self.close(binding, WaitResolution::Resumed).await;
+        let answered_by = self
+            .close(binding, WaitResolution::Resumed, attempt.once())
+            .await;
         lock(&self.closes).settle(seat, token, answered_by);
     }
 
-    async fn close(&self, binding: WakeBinding<'_>, resolution: WaitResolution) -> Option<u64> {
+    /// Sends one close, as "ambiguous" when the seat owes one, and returns the generation that
+    /// answered it. A close the worker answered with an error left the wait open, so it is still
+    /// owed, as one with no answer is.
+    async fn close(
+        &self,
+        binding: WakeBinding<'_>,
+        resolution: WaitResolution,
+        attempt: Attempt,
+    ) -> Option<u64> {
+        let seat = binding.session;
+        let owed = lock(&self.closes).owed.contains(&seat);
         let outcome = match resolution {
+            _ if owed => "ambiguous",
             WaitResolution::Resumed => "resumed",
             WaitResolution::Abandoned => "abandoned",
             WaitResolution::Ambiguous => "ambiguous",
         };
-        self.op(
-            binding,
-            ComposerOp::CloseWait,
-            Some(("outcome", json!(outcome))),
-        )
-        .await
+        let extra = Some(("outcome", json!(outcome)));
+        let closing = Closing {
+            closes: &self.closes,
+            seat,
+        };
+        let answered_by = self
+            .op(binding, ComposerOp::CloseWait, extra, attempt)
+            .await;
+        drop(closing);
+        if answered_by.is_some() {
+            lock(&self.closes).owed.remove(&seat);
+        }
+        answered_by
     }
 
-    async fn queued(&self, binding: WakeBinding<'_>, consumed_at: DateTime<Utc>) {
+    async fn queued(&self, binding: WakeBinding<'_>, consumed_at: DateTime<Utc>, attempt: Attempt) {
+        let extra = Some(("consumed_at", json!(consumed_at.to_rfc3339())));
         self.op(
             binding,
             ComposerOp::RecordQueuedSubmit,
-            Some(("consumed_at", json!(consumed_at.to_rfc3339()))),
+            extra,
+            attempt.skipping(),
         )
         .await;
     }
@@ -309,7 +435,12 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
 impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnComposer<C> {
     fn submitted<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            self.op(binding, ComposerOp::RecordSubmit, None).await;
+            let attempt = Attempt::new();
+            let recorded = self.op(binding, ComposerOp::RecordSubmit, None, attempt);
+            // A recorded submit closes the wait in the ledger itself. A false one may not have.
+            if recorded.await.is_some() {
+                lock(&self.closes).owed.remove(&binding.session);
+            }
             Ok(())
         })
     }
@@ -320,7 +451,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnCompos
         consumed_at: DateTime<Utc>,
     ) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            self.queued(binding, consumed_at).await;
+            self.queued(binding, consumed_at, Attempt::new()).await;
             Ok(())
         })
     }
@@ -342,7 +473,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnCompos
         resolution: WaitResolution,
     ) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            self.close(binding, resolution).await;
+            self.close(binding, resolution, Attempt::new().once()).await;
             Ok(())
         })
     }
@@ -356,7 +487,8 @@ impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnCompos
             // The worker blocks a composer only for a provider limit.
             if reason == BlockReason::ProviderLimit {
                 let reason = Some(("reason", json!("provider_limit")));
-                self.op(binding, ComposerOp::Block, reason).await;
+                self.op(binding, ComposerOp::Block, reason, Attempt::new())
+                    .await;
             }
             Ok(())
         })
@@ -393,12 +525,15 @@ impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnCompos
                 }
                 None => resumed_work(&self.pool, session, evidence, tool, status).await,
             };
-            if let (Some(transition), Some(prompt)) = (Self::reduced(result), queued)
+            let result = Self::reduced(result);
+            // Both ops share one limit, because a resume runs on every tool event.
+            let attempt = Attempt::new().skipping();
+            if let (Some(transition), Some(prompt)) = (result, queued)
                 && transition.queued_prompt_adopted
             {
-                self.queued(binding, prompt.submitted_at).await;
+                self.queued(binding, prompt.submitted_at, attempt).await;
             }
-            self.close_resumed(binding).await;
+            self.close_resumed(binding, attempt).await;
             Ok(())
         })
     }
@@ -430,7 +565,8 @@ impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnCompos
                 && transition.queued_prompt_adopted
                 && disposition != TurnDisposition::UserInterrupted
             {
-                self.queued(binding, prompt.submitted_at).await;
+                self.queued(binding, prompt.submitted_at, Attempt::new())
+                    .await;
             }
             let outcome = match disposition {
                 TurnDisposition::Completed => Some(WaitResolution::Resumed),
@@ -441,7 +577,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnCompos
             // An ended seat may never resume, so it keeps no entry.
             lock(&self.closes).seats.remove(&session);
             if let Some(outcome) = outcome {
-                self.close(binding, outcome).await;
+                self.close(binding, outcome, Attempt::new().once()).await;
             }
             Ok(())
         })
@@ -483,7 +619,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnCompos
             let result =
                 resolve_wait(&self.pool, session, token, resolution, evidence, status).await;
             Self::reduced(result);
-            self.close(binding, resolution).await;
+            self.close(binding, resolution, Attempt::new().once()).await;
             Ok(())
         })
     }

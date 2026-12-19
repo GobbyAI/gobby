@@ -9,7 +9,8 @@ use uuid::Uuid;
 use crate::admission::AdmissionPolicy;
 use crate::attestations::{AttestationRefusal, record_attestation};
 use crate::close::envelope::{
-    CloseEnvelope, ForeignClosePaths, finalize, prepare_close_envelope_with_ownership,
+    CloseEnvelope, ForeignClosePaths, archive_closed_plans, finalize,
+    prepare_close_envelope_with_ownership,
 };
 use crate::close::repair::{RepairRefusal, RepairRequest, repair_closed_candidate};
 use crate::close::{CloseRefusal, validate_reason};
@@ -267,8 +268,14 @@ async fn close(
     )
     .await
     {
-        Ok(closed) => {
+        Ok(committed) => {
             response["closed"] = json!(true);
+            let Some((closed, stamp)) = committed else {
+                return Ok(response);
+            };
+            let mut tasks = closed.closed_ancestors.clone();
+            tasks.push(closed.task_id);
+            archive_closed_plans(Arc::clone(&pool), tasks, stamp, machine).await;
             if !closed.closed_ancestors.is_empty() {
                 match closed_ancestor_summaries(&pool, &closed.closed_ancestors).await {
                     Ok(summaries) if !summaries.is_empty() => {

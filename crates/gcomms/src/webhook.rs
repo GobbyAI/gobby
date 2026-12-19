@@ -3,7 +3,8 @@
 //! `verify_webhook_with_timeout` (`webhook_verification.py`), and each platform's
 //! `verify_webhook`: Slack, Twilio SMS, Telegram and Discord.
 //!
-//! Python receives every webhook until COMMS-2 activates, so nothing calls this yet.
+//! Python receives every webhook until COMMS-2 activates: only the dormant webhook route
+//! calls this.
 //!
 //! Header names match in any case: Python's route hands the verifiers
 //! `dict(request.headers)`, whose names ASGI has already lowercased
@@ -27,6 +28,7 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 use crate::adapter::SecretLookup;
+use crate::runtime::python_repr;
 
 /// How long a verifier may run (Python's `_WEBHOOK_VERIFICATION_TIMEOUT_SECONDS`).
 pub const WEBHOOK_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,13 +44,13 @@ const SECRET_REFERENCE: &str = "$secret:";
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WebhookRefusal {
     /// The channel's `$secret:` reference names no stored secret.
-    #[error("Webhook secret for channel '{0}' is not configured")]
+    #[error("Webhook secret for channel {} is not configured", python_repr(.0))]
     SecretNotConfigured(String),
     /// The exact bytes the platform signed are unavailable.
     #[error("raw_body must be provided for webhook signature verification")]
     RawBodyMissing,
     /// The verifier refused the request, timed out or failed.
-    #[error("Webhook signature verification failed for channel '{0}'")]
+    #[error("Webhook signature verification failed for channel {}", python_repr(.0))]
     VerificationFailed(String),
 }
 

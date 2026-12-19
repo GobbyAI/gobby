@@ -495,7 +495,7 @@ pub(crate) fn py_strip(value: &str) -> &str {
     value.trim_matches(py_isspace)
 }
 
-fn py_lstrip_chars(value: &[char]) -> &[char] {
+pub(crate) fn py_lstrip_chars(value: &[char]) -> &[char] {
     let start = value
         .iter()
         .position(|&ch| !py_isspace(ch))
@@ -503,7 +503,7 @@ fn py_lstrip_chars(value: &[char]) -> &[char] {
     &value[start..]
 }
 
-fn py_rstrip_chars(value: &[char]) -> &[char] {
+pub(crate) fn py_rstrip_chars(value: &[char]) -> &[char] {
     let end = value
         .iter()
         .rposition(|&ch| !py_isspace(ch))

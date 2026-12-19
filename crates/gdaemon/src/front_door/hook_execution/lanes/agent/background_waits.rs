@@ -22,20 +22,22 @@ impl PoolBackgroundWaits {
 impl BackgroundWaits for PoolBackgroundWaits {
     fn clear<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, Result<(), HandlerError>> {
         Box::pin(async move {
-            let client = self.pool.get().await.map_err(|_| unavailable())?;
             // The prompt is the provider's completion notification or the operator, so the turn
             // is already live: mark the outcome delivered so no wake lands in it.
-            client
-                .execute(
-                    "UPDATE coordination_waits SET outcome = 'cancelled', \
-                     completed_at = clock_timestamp(), delivered_at = clock_timestamp() \
-                     WHERE waiter_session_id = $1 AND owner_session_id = waiter_session_id \
-                     AND outcome = 'waiting'",
-                    &[&binding.session],
-                )
+            self.pool
+                .transaction(None, async |txn| -> anyhow::Result<()> {
+                    txn.execute(
+                        "UPDATE coordination_waits SET outcome = 'cancelled', \
+                         completed_at = clock_timestamp(), delivered_at = clock_timestamp() \
+                         WHERE waiter_session_id = $1 AND owner_session_id = waiter_session_id \
+                         AND outcome = 'waiting'",
+                        &[&binding.session],
+                    )
+                    .await?;
+                    Ok(())
+                })
                 .await
-                .map_err(|_| unavailable())?;
-            Ok(())
+                .map_err(|_| unavailable())
         })
     }
 }
