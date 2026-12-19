@@ -459,6 +459,7 @@ async fn review_task_memories_admits_a_foreign_closure_its_descendant_owns() {
     // The last row's claims name a project other than the reviewer's stored one.
     for (context, session, task) in [
         (&context, &reviewer, task_id(2)),
+        (&context, &reviewer, format!("{foreign}#2")),
         (&context, &reviewer, task_id(3)),
         (&context, &reviewer, task_id(4)),
         (&context, &reviewer, task_id(5)),
