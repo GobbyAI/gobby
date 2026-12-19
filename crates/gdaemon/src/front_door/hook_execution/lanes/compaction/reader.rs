@@ -46,7 +46,12 @@ impl CompactionReader for LaneReader {
         Box::pin(async move {
             self.remember(None);
             let row = HookRows::new(&self.pool, &self.sink, None, self.hub)
-                .find_by_external_id_any_project(&event.session_id, event.source.as_str(), None)
+                .find_by_external_id_any_project(
+                    &event.session_id,
+                    event.source.as_str(),
+                    None,
+                    self.hub,
+                )
                 .await
                 .map_err(|_| DispatchError::SeamUnavailable)?;
             let Some(row) = row.filter(|row| row.machine_id == self.hub) else {

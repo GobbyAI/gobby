@@ -261,11 +261,13 @@ impl<'a> HookRows<'a> {
         Ok(rows.pop())
     }
 
+    /// The latest session matching the external identity across projects, preferring `machine`.
     pub async fn find_by_external_id_any_project(
         &self,
         external_id: &str,
         source: &str,
         session_type: Option<&str>,
+        _machine: Uuid,
     ) -> Row {
         let mut rows = self.query_rows(
             "WHERE s.external_id = $1 AND s.source = $2 AND ($3::text IS NULL OR s.session_type = $3)

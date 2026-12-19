@@ -40,6 +40,9 @@ const GROK_FOREIGN: &str = "00000000-0000-4000-8000-00000000e303";
 const CLAUDE: &str = "00000000-0000-4000-8000-00000000e304";
 /// A Claude session on the node that has expired.
 const EXPIRED: &str = "00000000-0000-4000-8000-00000000e305";
+/// Another machine's session, added by the rows that need it.
+const COLLIDING: &str = "00000000-0000-4000-8000-00000000e306";
+const COLLIDING_PROJECT: &str = "00000000-0000-4000-8000-00000000e202";
 const CARRIER: &str = "n-1767225600000-carrier";
 const BELOW: &str = "n-1767225600000-below-floor";
 const TURN_START: &str = "2026-01-02T00:00:00+00:00";
@@ -650,4 +653,56 @@ fn replay_decides_in_drain_order() {
         hub.variables(GROK)["grok_pending_delivery"].clone(),
     );
     rows.finish();
+}
+
+/// Sends a stop that names its session only by `external_id`, as `NODE`.
+fn stop_by_provider_id(hub: &Hub, external_id: &str) -> Value {
+    let mut stop = envelope("claude", "stop", None, Some("2026-01-03T00:00:00+00:00"));
+    stop["input_data"]["session_id"] = json!(external_id);
+    send(
+        &runtime(),
+        hub,
+        Some(NODE),
+        request("n-provider-id", stop, 1.0, false, false),
+    )
+}
+
+/// RED: a newer row of another machine, in another project, hides the node's expired session,
+/// so the fence lets the replay run.
+#[test]
+fn replay_fence_finds_the_nodes_session_behind_a_newer_foreign_row() {
+    let Some(mut hub) = hub() else { return };
+    hub.client
+        .batch_execute(&format!(
+            "INSERT INTO projects (id, name) VALUES ('{COLLIDING_PROJECT}', 'colliding-synthetic'); \
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, \
+                                   updated_at) VALUES \
+                 ('{COLLIDING}', 'ext-expired', '{FOREIGN}', 'claude', '{COLLIDING_PROJECT}', \
+                  'active', now() + interval '1 minute');"
+        ))
+        .expect("seed the colliding row");
+    assert_eq!(
+        stop_by_provider_id(&hub, "ext-expired"),
+        decision(
+            "archived",
+            "session is terminal; delayed replay cannot revive it"
+        )
+    );
+}
+
+/// Control: another machine's expired session does not fence the node's replay.
+#[test]
+fn replay_fence_ignores_an_expired_session_of_another_machine() {
+    let Some(mut hub) = hub() else { return };
+    hub.client
+        .batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) \
+             VALUES ('{COLLIDING}', 'ext-foreign-expired', '{FOREIGN}', 'claude', '{PROJECT}', \
+                     'expired');"
+        ))
+        .expect("seed the foreign row");
+    assert_eq!(
+        stop_by_provider_id(&hub, "ext-foreign-expired"),
+        decision("execute", "")
+    );
 }
