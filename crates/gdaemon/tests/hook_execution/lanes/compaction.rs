@@ -953,7 +953,8 @@ mod compaction_ports {
         auto_pre_compact_settles_at_its_boundary(|_| Ok(()))
     }
 
-    /// RED: the reader finds the newer terminal row of another machine, refuses it, and holds nothing.
+    /// RED: the reader finds the newer terminal row of another machine and refuses it, so the held
+    /// PreCompact never replays.
     #[test]
     fn auto_pre_compact_waits_behind_a_newer_row_of_another_machine() -> Result<()> {
         auto_pre_compact_settles_at_its_boundary(|lane| {
@@ -961,7 +962,8 @@ mod compaction_ports {
         })
     }
 
-    /// RED: the reader finds the newer web chat row, whose transcript has no boundary to wait for.
+    /// RED: the reader finds the newer web chat row, which has no transcript, so the held PreCompact
+    /// never replays.
     #[test]
     fn auto_pre_compact_waits_behind_a_newer_web_chat_row() -> Result<()> {
         auto_pre_compact_settles_at_its_boundary(|lane| {

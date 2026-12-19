@@ -49,7 +49,7 @@ impl CompactionReader for LaneReader {
                 .find_by_external_id_any_project(
                     &event.session_id,
                     event.source.as_str(),
-                    None,
+                    Some("terminal"),
                     self.hub,
                 )
                 .await
