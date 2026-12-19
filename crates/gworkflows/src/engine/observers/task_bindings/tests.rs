@@ -1,7 +1,7 @@
 use serde_json::json;
 use time::OffsetDateTime;
 
-use super::lifecycle::{CheckoutFacts, complete_in, start_in};
+use super::lifecycle::{CheckoutFacts, begin_turn_in, complete_in, start_in};
 use super::*;
 
 fn hook(kind: HookEventType, data: Value) -> HookEvent {
@@ -253,4 +253,70 @@ fn task_binding_continuation_requires_a_unique_match_and_stops_a_claude_job() {
     stop.data.insert("tool_output".into(), json!("stopped"));
     assert!(complete_in(&mut variables, &stop));
     assert_eq!(variables[BINDINGS]["claude:one"]["pending"], false);
+}
+
+fn turn_facts() -> CheckoutFacts {
+    CheckoutFacts {
+        roots: state(json!({"/parent": "parent", "/owned": "owned", "/outside": "other"})),
+        selected_lineage: BTreeSet::from(["leaf".into(), "parent".into()]),
+    }
+}
+
+#[test]
+fn task_turn_begin_records_a_codex_turn_with_its_selection_and_checkouts() {
+    let mut turn = hook(HookEventType::BeforeAgent, json!({"turn_id": "turn-1"}));
+    turn.timestamp = OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(1500);
+    let mut variables = state(json!({
+        "claimed_tasks": {"leaf": {}, "owned": {}},
+        "task_selection_history": [
+            {"epoch": "1969-12-31T23:59:59+00:00", "task_id": "owned"},
+            {"epoch": "1970-01-01T00:00:01+00:00", "task_id": "leaf"}
+        ],
+        "unrelated": true
+    }));
+
+    assert!(begin_turn_in(&mut variables, &turn, &turn_facts()));
+    assert_eq!(
+        variables[TURN],
+        json!({
+            "turn_id": "turn-1", "started_at": 1.5, "selection_count": 2,
+            "checkout_tasks": {"/parent": "leaf", "/owned": "owned", "/outside": null}
+        })
+    );
+    assert_eq!(variables["unrelated"], true);
+}
+
+#[test]
+fn task_turn_begin_counts_selections_without_a_current_one() {
+    let turn = hook(HookEventType::BeforeAgent, json!({"turn_id": "turn-2"}));
+    let mut variables = state(json!({"claimed_tasks": {"owned": {}}}));
+    let facts = CheckoutFacts {
+        roots: state(json!({"/owned": "owned", "/outside": "other"})),
+        selected_lineage: BTreeSet::new(),
+    };
+
+    assert!(begin_turn_in(&mut variables, &turn, &facts));
+    assert_eq!(
+        variables[TURN],
+        json!({
+            "turn_id": "turn-2", "started_at": 0.0, "selection_count": 0,
+            "checkout_tasks": {"/owned": "owned", "/outside": null}
+        })
+    );
+}
+
+#[test]
+fn task_turn_begin_skips_other_providers_and_falsy_turn_ids() {
+    let mut claude = hook(HookEventType::BeforeAgent, json!({"turn_id": "turn-1"}));
+    claude.source = SessionSource::Claude;
+    let unset = hook(HookEventType::BeforeAgent, json!({}));
+    let empty = hook(HookEventType::BeforeAgent, json!({"turn_id": ""}));
+    let null = hook(HookEventType::BeforeAgent, json!({"turn_id": null}));
+    let seeded = state(json!({"claimed_tasks": {"owned": {}}}));
+
+    for event in [&claude, &unset, &empty, &null] {
+        let mut variables = seeded.clone();
+        assert!(!begin_turn_in(&mut variables, event, &turn_facts()));
+        assert_eq!(variables, seeded);
+    }
 }

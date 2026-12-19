@@ -14,7 +14,7 @@ use crate::event::{HookEvent, HookEventType, SessionSource};
 use crate::normalize::segments::truthy;
 
 mod lifecycle;
-pub use lifecycle::{BindingStart, complete, start};
+pub use lifecycle::{BindingStart, begin_turn, complete, start};
 
 #[cfg(test)]
 mod tests;
