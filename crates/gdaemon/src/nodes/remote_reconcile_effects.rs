@@ -5,7 +5,9 @@
 //!
 //! Each effect rechecks its rows under lock in one fenced transaction, run before terminal,
 //! then applies the decision `remote_reconcile` selects. A failed run ends with the given
-//! error; nothing is stopped and nothing is sent. Nothing calls these yet.
+//! error; nothing is stopped and nothing is sent. Nothing calls these yet, and nothing may
+//! until the caller hands each run failed here to the completion deliverer after the commit
+//! (see [`crate::completion_delivery`]), which also revokes the run's credentials.
 
 use std::fmt;
 
