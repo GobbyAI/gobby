@@ -450,6 +450,39 @@ fn codex_app_request_without_a_json_rpc_id_keeps_the_item_token() {
     }
 }
 
+/// The provider writes a request's own `requestId`, so it must not name the wait.
+#[test]
+fn codex_app_request_ignores_the_providers_own_request_id() {
+    for method in [COMMAND_APPROVAL, FILE_APPROVAL, USER_INPUT, ELICITATION] {
+        let lifecycle = app_event(
+            method,
+            json!({"_gobby_request_id": "rpc", "requestId": "provider"}),
+            json!({"turn_id": "turn", "item_id": "item"}),
+        )
+        .lifecycle;
+        assert_eq!(lifecycle.wait_token.as_deref(), Some("rpc"), "{method}");
+    }
+}
+
+#[test]
+fn codex_app_request_id_of_another_type_keeps_the_item_token() {
+    for id in [
+        json!(""),
+        json!(true),
+        json!(1.5),
+        json!([7]),
+        json!({"id": 7}),
+    ] {
+        let lifecycle = app_event(
+            COMMAND_APPROVAL,
+            json!({"_gobby_request_id": id, "requestId": "provider"}),
+            json!({"turn_id": "turn", "item_id": "item"}),
+        )
+        .lifecycle;
+        assert_eq!(lifecycle.wait_token.as_deref(), Some("item"), "{id}");
+    }
+}
+
 /// Tool starts and finishes pair by `request_id`, so the wait token must not replace it.
 #[test]
 fn codex_app_request_id_stays_the_item_id() {
