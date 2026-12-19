@@ -4,19 +4,46 @@
 //! It keeps each handed-off run in memory and, from one task, calls the worker op that
 //! delivers it, then rereads the run's `completion_subscribers` rows. Serve builds it for a
 //! worker the Rust runner serves and stops it after the runtime owner ends.
+//!
+//! A second task revokes the managed credentials of each handed-off run, once, as Python does
+//! after an ending commits (`_execute_terminal_transition` in
+//! `src/gobby/storage/agents/_lifecycle.py`). It waits neither for the delivery nor for the
+//! recovery gate, and a failure is only logged.
+//!
+//! Conditions for the endings that do not hand off yet, and for serve:
+//! - Nothing may bind an ending until its caller hands each run it ended to this deliverer
+//!   after the commit. The header of each such ending names the condition.
+//! - Without this deliverer nothing is revoked. A form of serve that ends runs natively and
+//!   does not build it needs a revoke of its own first.
+//! - A handoff refused at shutdown, a revoke cut off by a stop or a crash, and a hub failure
+//!   are left to `reconcile_daemon`, which Python runs at each daemon start in the worker op
+//!   `recovery.agent_run_reconciliation`. Whoever ports that op keeps the call.
+//!
+//! That later call has three gaps, all in Python today: it is skipped when the worker has no
+//! agent runner, it does not run again before the next start, and it is skipped when the
+//! credential rotation before it raises. Until then the login ends at its own expiry.
+//!
+//! A revoke that did not complete because sessions were still open has already stopped new
+//! logins. A connection that survived it stays usable until it closes or a later revoke ends
+//! it.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use gobby_agents::runs::RunStatus;
 use gobby_agents::runs::completion::{
     CompletionDelivery, CompletionHandoff, CompletionRefusal, ComposedResult,
 };
 use gobby_core::family::Extensions;
+use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
 use gobby_core::route_family::BoxFut;
+use gobby_runtime::managed::ManagedCredentials;
+use gobby_runtime::managed_credentials_for_home;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -81,6 +108,21 @@ pub enum RevokeFailure {
     Failed,
 }
 
+/// The warning logged for the failure, without the run id.
+impl fmt::Display for RevokeFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unavailable => "credential revoke is unavailable on this daemon",
+            Self::StatusUnread => "credential revoke skipped a run whose status could not be read",
+            Self::NotEnded => "credential revoke skipped a run that is missing or has not ended",
+            Self::Incomplete(code) => {
+                return write!(f, "credential revoke did not complete: {code}");
+            }
+            Self::Failed => "credential revoke failed",
+        })
+    }
+}
+
 /// Revokes the managed credentials of a run that has ended.
 pub type RevokeRun = Arc<dyn Fn(Uuid) -> BoxFut<'static, Result<(), RevokeFailure>> + Send + Sync>;
 
@@ -92,24 +134,93 @@ pub struct HubPorts {
 
 /// Both ports over the serve pool. When the revoke cannot be built it refuses every run, and
 /// delivery still starts.
-pub fn hub_ports(pool: &Arc<Pool>, _home: &Path, _database_url: Option<&str>) -> HubPorts {
+pub fn hub_ports(pool: &Arc<Pool>, home: &Path, database_url: Option<&str>) -> HubPorts {
     HubPorts {
         pending: hub_pending(Arc::clone(pool)),
-        revoke: Arc::new(|_| Box::pin(async { Err(RevokeFailure::Unavailable) })),
+        revoke: hub_revoke(pool, home, database_url)
+            .unwrap_or_else(|| Arc::new(|_| Box::pin(async { Err(RevokeFailure::Unavailable) }))),
     }
 }
 
-type Admission = Arc<Mutex<Option<mpsc::UnboundedSender<CompletionHandoff>>>>;
+/// The revoke over the serve pool, or `None` without a database address or a UUID machine id.
+fn hub_revoke(pool: &Arc<Pool>, home: &Path, database_url: Option<&str>) -> Option<RevokeRun> {
+    let machine = read_machine_id_from_home(home).ok()?.parse().ok()?;
+    let credentials = Arc::new(managed_credentials_for_home(
+        Arc::clone(pool),
+        database_url?.to_owned(),
+        machine,
+        home,
+    ));
+    let pool = Arc::clone(pool);
+    Some(Arc::new(move |run_id| {
+        let (pool, credentials) = (Arc::clone(&pool), Arc::clone(&credentials));
+        Box::pin(async move { revoke_ended(&pool, &credentials, run_id).await })
+    }))
+}
 
-/// Stops the deliverer: admission closes and the task ends.
+/// Reads the run's status once and, when the run has ended, revokes every login it holds.
+async fn revoke_ended(
+    pool: &Pool,
+    credentials: &ManagedCredentials,
+    run_id: Uuid,
+) -> Result<(), RevokeFailure> {
+    let status = stored_status(pool, run_id)
+        .await?
+        .as_deref()
+        .and_then(RunStatus::parse)
+        .filter(|status| {
+            matches!(
+                status,
+                RunStatus::Success | RunStatus::Error | RunStatus::Timeout | RunStatus::Cancelled
+            )
+        })
+        .ok_or(RevokeFailure::NotEnded)?;
+    let reason = format!("agent-run-{}", status.as_str());
+    let outcome = credentials
+        .revoke(run_id, None, &reason)
+        .await
+        .map_err(|_| RevokeFailure::Failed)?;
+    if outcome.completed {
+        Ok(())
+    } else {
+        Err(RevokeFailure::Incomplete(
+            outcome.failure_code.unwrap_or_default(),
+        ))
+    }
+}
+
+/// The run's stored status, or `None` without the run. The pool connection is given back
+/// before the revoke takes its own.
+async fn stored_status(pool: &Pool, run_id: Uuid) -> Result<Option<String>, RevokeFailure> {
+    let unread = |_| RevokeFailure::StatusUnread;
+    let client = pool.get().await.map_err(|_| RevokeFailure::StatusUnread)?;
+    client
+        .query_opt("SELECT status FROM agent_runs WHERE id = $1", &[&run_id])
+        .await
+        .map_err(unread)?
+        .map(|row| row.try_get(0))
+        .transpose()
+        .map_err(unread)
+}
+
+/// Where an accepted handoff goes: the run to its delivery, its id to the revoke.
+struct Queues {
+    handoffs: mpsc::UnboundedSender<CompletionHandoff>,
+    revokes: mpsc::UnboundedSender<Uuid>,
+}
+
+type Admission = Arc<Mutex<Option<Queues>>>;
+
+/// Stops the deliverer: admission closes and both tasks end.
 pub struct DeliveryStop {
     admission: Admission,
     halt: watch::Sender<bool>,
     task: JoinHandle<()>,
+    revoking: JoinHandle<()>,
 }
 
 impl DeliveryStop {
-    /// Closes admission and ends the task, dropping the kept runs.
+    /// Closes admission and ends both tasks, dropping the kept runs and a revoke in progress.
     pub async fn stop(self) {
         self.admission
             .lock()
@@ -117,23 +228,27 @@ impl DeliveryStop {
             .take();
         self.halt.send_replace(true);
         let _ = self.task.await;
+        let _ = self.revoking.await;
     }
 }
 
-/// Builds the deliverer and its task.
+/// Builds the deliverer and its two tasks.
 pub fn completion_delivery<C: WorkerChannel + Send + 'static>(
     ops: WorkerOps<C>,
     ports: HubPorts,
     progress: RecoveryProgress,
 ) -> (Arc<dyn CompletionDelivery>, DeliveryStop) {
     let (handoffs, received) = mpsc::unbounded_channel();
-    let admission: Admission = Arc::new(Mutex::new(Some(handoffs)));
+    let (revokes, ended) = mpsc::unbounded_channel();
+    let admission: Admission = Arc::new(Mutex::new(Some(Queues { handoffs, revokes })));
     let (halt, halted) = watch::channel(false);
+    let revoking = tokio::spawn(revoke_each(ports.revoke, ended, halted.clone()));
     let task = tokio::spawn(deliver(ops, ports.pending, progress, received, halted));
     let stop = DeliveryStop {
         admission: Arc::clone(&admission),
         halt,
         task,
+        revoking,
     };
     (Arc::new(Deliverer { admission }), stop)
 }
@@ -165,7 +280,14 @@ impl CompletionDelivery for Deliverer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
         {
-            Some(handoffs) => handoffs.send(handoff).is_ok(),
+            Some(queues) => {
+                let run_id = run_of(&handoff);
+                let accepted = queues.handoffs.send(handoff).is_ok();
+                if accepted && queues.revokes.send(run_id).is_err() {
+                    warn_unrevoked(run_id, &RevokeFailure::Unavailable);
+                }
+                accepted
+            }
             None => false,
         };
         Box::pin(async move {
@@ -181,6 +303,30 @@ impl CompletionDelivery for Deliverer {
 /// Returns once a stop is asked for, or once its sender is gone.
 async fn halted(halt: &mut watch::Receiver<bool>) {
     let _ = halt.wait_for(|halted| *halted).await;
+}
+
+fn warn_unrevoked(run_id: Uuid, failure: &RevokeFailure) {
+    tracing::warn!(target: "gobby.agents", run_id = %run_id, "{failure}");
+}
+
+/// The revoke task: one attempt for each accepted hand-off, one run at a time.
+async fn revoke_each(
+    revoke: RevokeRun,
+    mut ended: mpsc::UnboundedReceiver<Uuid>,
+    mut halt: watch::Receiver<bool>,
+) {
+    let each = async {
+        while let Some(run_id) = ended.recv().await {
+            if let Err(failure) = revoke(run_id).await {
+                warn_unrevoked(run_id, &failure);
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = halted(&mut halt) => {}
+        () = each => {}
+    }
 }
 
 /// A kept run: its latest hand-off, the time of its next call, and the admission number of
