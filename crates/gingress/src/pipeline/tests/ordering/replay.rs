@@ -82,7 +82,7 @@ fn compaction_dispatch_checks_each_replay_skips_failed_and_prepends_start_contex
         Webhook,
     ]);
     script.replay_fixture = true;
-    let mut manager = HookManager::default();
+    let manager = HookManager::default();
     let ports = script.ports();
     let mut release = Release;
     let mut dispatch_one = |kind| {

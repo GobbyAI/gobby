@@ -10,7 +10,7 @@ use std::path::Path;
 
 use chrono::{DateTime, FixedOffset, Utc};
 use gobby_core::daemon_git::DaemonGit;
-use gobby_core::postgres_pool::{Pool, RowError, Transaction, TransactionError};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -48,18 +48,18 @@ pub struct RepairRequest<'a> {
 pub enum RepairRefusal {
     /// Python's `ValueError` text, answered as `closed_candidate_repair_refused`.
     Refused(String),
-    Database(TransactionError),
+    Database,
 }
 
 impl From<TransactionError> for RepairRefusal {
-    fn from(error: TransactionError) -> Self {
-        Self::Database(error)
+    fn from(_: TransactionError) -> Self {
+        Self::Database
     }
 }
 
 impl From<tokio_postgres::Error> for RepairRefusal {
-    fn from(error: tokio_postgres::Error) -> Self {
-        Self::Database(error.into())
+    fn from(_: tokio_postgres::Error) -> Self {
+        Self::Database
     }
 }
 
@@ -67,8 +67,8 @@ fn refused<T>(text: impl Into<String>) -> Result<T, RepairRefusal> {
     Err(RepairRefusal::Refused(text.into()))
 }
 
-fn column(error: tokio_postgres::Error) -> RepairRefusal {
-    RepairRefusal::Database(RowError::from(error).into())
+fn column(_: tokio_postgres::Error) -> RepairRefusal {
+    RepairRefusal::Database
 }
 
 /// Correct `request`'s task marker to the full candidate its original close review named.

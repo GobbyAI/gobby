@@ -58,6 +58,13 @@ pub struct ProjectContext {
 #[error("{0}")]
 pub struct IndexReadError(pub String);
 
+/// The fields of a project's index statistics that symbol validation reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedProject {
+    /// The checkout the index was built from; `None` when the record has none.
+    pub root_path: Option<String>,
+}
+
 /// The fields of an indexed file record that symbol validation reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedFile {
@@ -68,13 +75,19 @@ pub struct IndexedFile {
 /// The fields of an indexed symbol that symbol validation reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedSymbol {
+    /// The symbol's index id. Consumer coverage ignores a symbol whose id is missing or empty.
+    pub id: Option<String>,
     pub qualified_name: String,
 }
 
 /// The code-index reads symbol validation needs (Python's `SymbolIndexStorage`).
 pub trait SymbolIndexStorage {
-    /// The project's own record for the file; `None` when it has none or a local state
-    /// records the file as deleted.
+    /// This machine's index record for the project; `None` when it has no index.
+    fn get_project_stats(&self, project_id: &str)
+    -> Result<Option<IndexedProject>, IndexReadError>;
+
+    /// The record of the file version this machine selects; `None` when it selects none. A file
+    /// recorded as deleted has a marker record, whose hash matches no content.
     fn get_file(
         &self,
         project_id: &str,
@@ -96,6 +109,13 @@ pub trait SymbolIndexStorage {
         file_path: &str,
         content_hash: &str,
     ) -> Result<Vec<IndexedSymbol>, IndexReadError>;
+
+    /// The files that use the symbol, as the project's index records them.
+    fn get_symbol_usages(
+        &self,
+        project_id: &str,
+        symbol_id: &str,
+    ) -> Result<Vec<String>, IndexReadError>;
 }
 
 /// Python's `visible_indexed_file`: the project's own record, or else the parent record an

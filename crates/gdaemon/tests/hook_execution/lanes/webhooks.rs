@@ -13,6 +13,8 @@ use axum::extract::State;
 use axum::http::{StatusCode, Uri};
 use axum::routing::post;
 use axum::{Json, Router};
+use chrono::Utc;
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::admission::Confinement;
 use gobby_core::family::{ConfigEpoch, ConfigEpochPublisher, config_channel};
@@ -116,6 +118,11 @@ fn lanes_over(hub: &Hub, broker: BroadcastBroker) -> Result<(Lanes, Arc<ConfigEp
         coordinator: Arc::new(SessionCoordinator::default()),
         hold_open_interactions: None,
         broker,
+        attention: Arc::new(AttentionStore::new(
+            Arc::clone(&hub.pool),
+            || (Utc::now(), Instant::now()),
+            |_| Box::pin(async {}),
+        )),
     };
     Ok((Lanes::build(handles, None), publisher))
 }

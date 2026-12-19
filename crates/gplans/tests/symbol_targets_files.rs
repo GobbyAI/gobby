@@ -15,7 +15,7 @@ use std::{
 
 use gobby_core::project::code_index_id_for_canonical_root;
 use gobby_plans::symbol_targets::{
-    ContextValue, IndexReadError, IndexedFile, IndexedSymbol, ProjectContext,
+    ContextValue, IndexReadError, IndexedFile, IndexedProject, IndexedSymbol, ProjectContext,
     SYMBOL_TARGET_ISSUE_CODES, SymbolIndexStorage, SymbolTarget, SymbolValidationIssue,
     SymbolValidationScope, resolve_validation_scope, validate_file_targets,
 };
@@ -73,6 +73,13 @@ fn fail(error: Option<&'static str>) -> Result<(), IndexReadError> {
 }
 
 impl SymbolIndexStorage for Fake {
+    fn get_project_stats(
+        &self,
+        _project_id: &str,
+    ) -> Result<Option<IndexedProject>, IndexReadError> {
+        panic!("the per-file checks read no project stats")
+    }
+
     fn get_file(
         &self,
         project_id: &str,
@@ -109,8 +116,19 @@ impl SymbolIndexStorage for Fake {
             .unwrap_or_default();
         Ok(names
             .into_iter()
-            .map(|qualified_name| IndexedSymbol { qualified_name })
+            .map(|qualified_name| IndexedSymbol {
+                id: None,
+                qualified_name,
+            })
             .collect())
+    }
+
+    fn get_symbol_usages(
+        &self,
+        _project_id: &str,
+        _symbol_id: &str,
+    ) -> Result<Vec<String>, IndexReadError> {
+        panic!("the per-file checks read no usages")
     }
 }
 

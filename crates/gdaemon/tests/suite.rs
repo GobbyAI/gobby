@@ -162,6 +162,10 @@ mod front_door;
 #[path = "full_daemon.rs"]
 mod full_daemon;
 
+#[cfg(unix)]
+#[path = "full_daemon_hook_claims.rs"]
+mod full_daemon_hook_claims;
+
 #[path = "full_daemon_session_token.rs"]
 mod full_daemon_session_token;
 
@@ -318,6 +322,7 @@ mod mcp_discovery;
 #[path = "mcp_gateway.rs"]
 mod mcp_gateway;
 mod mem2_dispatch_gateway;
+mod memory_cutover;
 mod memory_dream;
 
 #[cfg(unix)]

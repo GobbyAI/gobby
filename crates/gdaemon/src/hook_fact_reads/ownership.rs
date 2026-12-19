@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use gobby_core::session_variables::decode_default_value;
+use gobby_core::{postgres_pool, session_variables::decode_default_value};
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_workflows::engine::observers::Read;
 use gobby_workflows::engine::{
@@ -36,6 +36,26 @@ const LEDGERS: &str = "
     ) AS h(task, checkouts)
     WHERE jsonb_typeof(h.checkouts -> $1::text) = 'object'";
 
+/// The sessions on machine `$2` with a status in `$1`, except `$3`, and their variables
+/// named in `$4`.
+const LIVE_OWNERS: &str = "
+    SELECT s.id, s.seq_num, s.project_id, p.name,
+           (SELECT jsonb_object_agg(d.name, d.default_value ORDER BY d.project_id IS NOT NULL)
+            FROM session_variable_defaults AS d
+            WHERE d.deleted_at IS NULL AND d.enabled
+              AND (d.project_id IS NULL OR d.project_id = s.project_id)
+              AND d.name = ANY($4)) AS defaults,
+           (SELECT jsonb_object_agg(key, value)
+            FROM jsonb_each(CASE WHEN jsonb_typeof(v.variables) = 'object'
+                 THEN v.variables ELSE '{}'::jsonb END)
+            WHERE key = ANY($4)) AS variables
+    FROM sessions AS s
+    LEFT JOIN projects AS p ON p.id = s.project_id
+    LEFT JOIN session_variables AS v ON v.session_id = s.id
+    WHERE s.status = ANY($1) AND s.machine_id = $2
+      AND s.id IS DISTINCT FROM $3::uuid
+    ORDER BY s.seq_num";
+
 impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
     pub(super) async fn read_live_path_owners(
         &self,
@@ -50,36 +70,32 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
         let excluded = exclude_session_id.parse::<Uuid>().ok();
         let (mut owners, ledgers) = tokio::time::timeout_at(self.deadline.into(), async {
             let mut client = self.pool.get().await.map_err(hub_unavailable)?;
-            let txn = client.build_transaction()
-                .isolation_level(IsolationLevel::RepeatableRead).read_only(true)
-                .start().await.map_err(hub_unavailable)?;
-            let rows = txn.query(
-                "SELECT s.id, s.seq_num, s.project_id, p.name,
-                        (SELECT jsonb_object_agg(d.name, d.default_value ORDER BY d.project_id IS NOT NULL)
-                         FROM session_variable_defaults AS d
-                         WHERE d.deleted_at IS NULL AND d.enabled
-                           AND (d.project_id IS NULL OR d.project_id = s.project_id)
-                           AND d.name = ANY($4)) AS defaults,
-                        (SELECT jsonb_object_agg(key, value)
-                         FROM jsonb_each(CASE WHEN jsonb_typeof(v.variables) = 'object'
-                              THEN v.variables ELSE '{}'::jsonb END)
-                         WHERE key = ANY($4)) AS variables
-                 FROM sessions AS s
-                 LEFT JOIN projects AS p ON p.id = s.project_id
-                 LEFT JOIN session_variables AS v ON v.session_id = s.id
-                 WHERE s.status = ANY($1) AND s.machine_id = $2
-                   AND s.id IS DISTINCT FROM $3::uuid
-                 ORDER BY s.seq_num",
-                &[&TERMINAL_OWNER_STATUSES.as_slice(), &machine, &excluded, &OWNER_KEYS.as_slice()],
-            ).await.map_err(hub_unavailable)?;
-            let mut owners = PathOwners::new();
-            for row in &rows {
-                add_live_owner(row, &root, paths, &mut owners).map_err(hub_unavailable)?;
-            }
+            let txn = client
+                .build_transaction()
+                .isolation_level(IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await
+                .map_err(hub_unavailable)?;
+            let rows = txn
+                .query(
+                    LIVE_OWNERS,
+                    &[
+                        &TERMINAL_OWNER_STATUSES.as_slice(),
+                        &machine,
+                        &excluded,
+                        &OWNER_KEYS.as_slice(),
+                    ],
+                )
+                .await
+                .map_err(hub_unavailable)?;
+            let owners = live_owners(&rows, &root, paths).map_err(hub_unavailable)?;
             let ledgers = read_ledgers(&txn, &root, !owners.is_empty()).await?;
             txn.commit().await.map_err(hub_unavailable)?;
             Ok::<_, OwnershipReadError>((owners, ledgers))
-        }).await.map_err(hub_unavailable)??;
+        })
+        .await
+        .map_err(hub_unavailable)??;
         let held = owners.keys().cloned().collect();
         for (path, task) in self.ledger_owners(&root, &held, ledgers).await {
             if let Some(holders) = owners.get_mut(&path) {
@@ -157,37 +173,83 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
             .filter(|path| paths.contains(*path))
             .cloned()
             .collect();
-        let fingerprints = self.file_fingerprints(root, &wanted).await;
-        let mut newest = BTreeMap::<String, (f64, &str)>::new();
-        for ledger in &ledgers {
-            for (path, recorded) in &ledger.hashes {
-                if let Some(Read::Available(current)) = fingerprints.get(path)
-                    && recorded == current
-                {
-                    let candidate = (
-                        ledger.times.get(path).copied().unwrap_or(0.0),
-                        ledger.task.as_str(),
-                    );
-                    if newest.get(path).is_none_or(|winner| candidate > *winner) {
-                        newest.insert(path.clone(), candidate);
-                    }
+        let current = self
+            .file_fingerprints(root, &wanted)
+            .await
+            .into_iter()
+            .filter_map(|(path, digest)| match digest {
+                Read::Available(digest) => Some((path, digest)),
+                _ => None,
+            })
+            .collect();
+        newest_owners(&ledgers, &current)
+    }
+}
+
+/// The task with the newest record of each path's current content.
+pub(crate) fn newest_owners(
+    ledgers: &[Ledger],
+    current: &BTreeMap<String, Option<String>>,
+) -> BTreeMap<String, String> {
+    let mut newest = BTreeMap::<String, (f64, &str)>::new();
+    for ledger in ledgers {
+        for (path, recorded) in &ledger.hashes {
+            if current.get(path) == Some(recorded) {
+                let candidate = (
+                    ledger.times.get(path).copied().unwrap_or(0.0),
+                    ledger.task.as_str(),
+                );
+                if newest.get(path).is_none_or(|winner| candidate > *winner) {
+                    newest.insert(path.clone(), candidate);
                 }
             }
         }
-        newest
-            .into_iter()
-            .map(|(path, (_, task))| (path, task.to_owned()))
-            .collect()
     }
+    newest
+        .into_iter()
+        .map(|(path, (_, task))| (path, task.to_owned()))
+        .collect()
+}
+
+/// The paths other live sessions on `machine` hold dirty under `root`, where they overlap
+/// `paths`. Each answer is the holder's own path.
+pub(crate) async fn live_held_paths(
+    txn: &postgres_pool::Transaction<'_>,
+    machine: Uuid,
+    excluded: Uuid,
+    root: &str,
+    paths: &BTreeSet<String>,
+) -> anyhow::Result<BTreeSet<String>> {
+    let rows = txn
+        .query(
+            LIVE_OWNERS,
+            &[
+                &TERMINAL_OWNER_STATUSES.as_slice(),
+                &machine,
+                &excluded,
+                &OWNER_KEYS.as_slice(),
+            ],
+        )
+        .await?;
+    Ok(live_owners(&rows, root, Some(paths))?.into_keys().collect())
+}
+
+/// Every task's recorded contents under `root`, competing and historical ones included.
+pub(crate) async fn checkout_ledgers(
+    txn: &postgres_pool::Transaction<'_>,
+    root: &str,
+) -> anyhow::Result<Vec<Ledger>> {
+    Ok(parse_ledgers(&txn.query(LEDGERS, &[&root]).await?)?)
 }
 
 fn hub_unavailable(_: impl std::fmt::Display) -> OwnershipReadError {
     ownership_unavailable("checkout ownership hub read failed")
 }
 
-struct Ledger {
-    task: String,
-    hashes: BTreeMap<String, Option<String>>,
+/// The contents one task recorded in a checkout.
+pub(crate) struct Ledger {
+    pub(crate) task: String,
+    pub(crate) hashes: BTreeMap<String, Option<String>>,
     times: BTreeMap<String, f64>,
 }
 
@@ -200,10 +262,15 @@ async fn read_ledgers(
         return Ok(Vec::new());
     }
     // Historical and released claims still compete for the contents of a path.
-    txn.query(LEDGERS, &[&root])
+    let rows = txn
+        .query(LEDGERS, &[&root])
         .await
-        .map_err(hub_unavailable)?
-        .iter()
+        .map_err(hub_unavailable)?;
+    parse_ledgers(&rows).map_err(hub_unavailable)
+}
+
+fn parse_ledgers(rows: &[Row]) -> Result<Vec<Ledger>, tokio_postgres::Error> {
+    rows.iter()
         .map(|row| {
             let hashes: Value = row.try_get(1)?;
             let times: Option<Value> = row.try_get(2)?;
@@ -222,8 +289,19 @@ async fn read_ledgers(
                 times: times.as_ref().into_iter().flat_map(edit_times).collect(),
             })
         })
-        .collect::<Result<_, tokio_postgres::Error>>()
-        .map_err(hub_unavailable)
+        .collect()
+}
+
+fn live_owners(
+    rows: &[Row],
+    root: &str,
+    paths: Option<&BTreeSet<String>>,
+) -> Result<PathOwners, tokio_postgres::Error> {
+    let mut owners = PathOwners::new();
+    for row in rows {
+        add_live_owner(row, root, paths, &mut owners)?;
+    }
+    Ok(owners)
 }
 
 fn add_live_owner(

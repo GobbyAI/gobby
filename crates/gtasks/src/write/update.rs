@@ -462,7 +462,7 @@ async fn mutation_policy(
     let depth: i32 = column(&row, 3)?;
     let role = session_role(tx, session)
         .await
-        .map_err(|error| WriteError::PolicyUnavailable(error.to_string()))?
+        .map_err(|_| WriteError::DefinitionUnavailable)?
         .filter(|role| !role.is_empty());
     // is_operator_session: an unspawned, unseated terminal answers to no definition.
     if run.as_deref().is_none_or(str::is_empty)
@@ -478,7 +478,7 @@ async fn mutation_policy(
             match read_enabled_agent_definition_fenced(tx, role, Some(project)).await {
                 Ok(definition) => definition,
                 Err(FencedReadError::Invalid) => None,
-                Err(error) => return Err(WriteError::PolicyUnavailable(error.to_string())),
+                Err(_) => return Err(WriteError::DefinitionUnavailable),
             }
         }
         _ => None,
