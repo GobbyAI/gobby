@@ -51,30 +51,49 @@ impl ComposerChanges {
         Some(format!("{:x}", digest.finalize()))
     }
 
-    fn restored(epoch: &str, generation: u64, events: &mut CarriedEvents) -> Option<Self> {
+    /// The carried composer history and how it was proven (`checkpoint` or
+    /// `anchor`), or the fixed reason the restore must fall back.
+    fn restored(
+        epoch: &str,
+        generation: u64,
+        events: &mut CarriedEvents,
+    ) -> Result<(Self, &'static str), &'static str> {
+        const RING_INVALID: &str = "ring_invalid";
+        const UNREADABLE: &str = "checkpoint_unreadable";
         if epoch.is_empty() || generation == 0 || events.ring.len() > EVENT_QUEUE_ENTRIES {
-            return None;
+            return Err(RING_INVALID);
         }
-        let start = events.cursor.checked_sub(events.ring.len() as u64)?;
+        let start = events
+            .cursor
+            .checked_sub(events.ring.len() as u64)
+            .ok_or(RING_INVALID)?;
         for (seq, event) in (start..events.cursor).zip(&events.ring) {
             if event["epoch"] != epoch || event["seq"].as_u64() != Some(seq + 1) {
-                return None;
+                return Err(RING_INVALID);
             }
         }
         if let Some(mut checkpoint) = events.composer_history.take() {
-            let changes: Self =
-                serde_json::from_value(checkpoint.get_mut("changes")?.take()).ok()?;
+            let changes = checkpoint.get_mut("changes").ok_or(UNREADABLE)?.take();
+            let changes: Self = serde_json::from_value(changes).map_err(|_| UNREADABLE)?;
             if changes.floor > events.cursor
                 || changes.last.len() > EVENT_QUEUE_ENTRIES
                 || changes.last.iter().any(|(id, seq)| {
                     id.is_empty() || id.len() > 256 || *seq == 0 || *seq > events.cursor
                 })
-                || checkpoint.get("checksum")?.as_str()?
-                    != changes.checksum(epoch, generation, events)?
             {
-                return None;
+                return Err("checkpoint_out_of_bounds");
             }
-            return Some(changes);
+            let saved = checkpoint
+                .get("checksum")
+                .and_then(Value::as_str)
+                .ok_or(UNREADABLE)?;
+            let expected = changes
+                .checksum(epoch, generation, events)
+                .ok_or(UNREADABLE)?;
+            if saved != expected {
+                return Err("checksum_miss");
+            }
+            return Ok((changes, "checkpoint"));
         }
 
         // The first journaling host carried only its ring. A host-issued write
@@ -94,15 +113,16 @@ impl ComposerChanges {
                 && event["host_terminal_id"]
                     .as_str()
                     .is_some_and(|id| !id.is_empty())
-        })?;
+        });
+        let anchor = anchor.ok_or("anchor_miss")?;
         let mut changes = Self {
             floor: start + anchor as u64 + 1,
             ..Self::default()
         };
         for event in &events.ring[anchor + 1..] {
-            changes.observe(event["seq"].as_u64()?, event);
+            changes.observe(event["seq"].as_u64().ok_or(RING_INVALID)?, event);
         }
-        Some(changes)
+        Ok((changes, "anchor"))
     }
 }
 
@@ -227,13 +247,18 @@ impl HostEvents {
                 "carried event cursor exhausted",
             ));
         }
-        let composers =
-            ComposerChanges::restored(&epoch, generation, &mut carried).unwrap_or_else(|| {
-                ComposerChanges {
-                    floor: cursor.saturating_add(1),
-                    ..ComposerChanges::default()
+        let (composers, checkpoint) =
+            match ComposerChanges::restored(&epoch, generation, &mut carried) {
+                Ok(restored) => restored,
+                Err(reason) => {
+                    tracing::warn!(reason = %reason, "composer history fallback");
+                    let fallback = ComposerChanges {
+                        floor: cursor.saturating_add(1),
+                        ..ComposerChanges::default()
+                    };
+                    (fallback, "fallback")
                 }
-            });
+            };
         let ring = carried.ring;
         let mut entries = VecDeque::with_capacity(ring.len());
         let mut ring_bytes = 0;
@@ -251,6 +276,17 @@ impl HostEvents {
             ring_bytes += bytes;
             entries.push_back((seq, bytes, event));
         }
+        // Exactly the host side of the daemon's composer resume. The only string
+        // is this host's own epoch; nothing carried from an event is logged.
+        tracing::info!(
+            epoch = %epoch,
+            generation,
+            cursor,
+            composer_floor = composers.floor,
+            resume_gap = composers.floor > cursor,
+            checkpoint = %checkpoint,
+            "event log restored"
+        );
         Ok(Self {
             epoch,
             event_queue_bytes,

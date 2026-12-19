@@ -226,12 +226,16 @@ impl ToolServices for ReplayHost<'_> {
         })
     }
 
-    fn normalize<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), HandlerError>> {
-        Box::pin(async {
+    fn normalize<'a>(
+        &'a self,
+        scope: EpochScope,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        Box::pin(async move {
             let local = LocalCheckout::default();
             let mut backend = ScriptedCheckout::default();
             let mut reads = CheckoutReads::new(
-                EpochScope::Local,
+                scope,
                 self.checkout.to_str().ok_or_else(unavailable)?,
                 &local,
                 &mut backend,
