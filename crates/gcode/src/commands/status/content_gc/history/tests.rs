@@ -264,6 +264,7 @@ fn recent_trees_are_read_without_signature_display() {
 
     let repo = Repo::init(&[]);
     let signer = signer.to_str().expect("utf-8 path");
+    repo.git(&["config", "gpg.format", "openpgp"]);
     repo.git(&["config", "gpg.program", signer]);
     repo.git(&["config", "log.showSignature", "true"]);
     repo.write("keep.txt", "kept\n");
