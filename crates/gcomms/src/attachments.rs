@@ -35,9 +35,11 @@
 //! reads the raw holder, drops the lock, looks the session up, then re-reads the raw holder
 //! and answers only when it is unchanged, so a holder replaced during the lookup is never
 //! reported. The gate is not re-entrant: switch and detach call the inner, already-gated
-//! steps rather than the public methods. The synchronous raw accessors do not take the gate;
-//! a raw removal can therefore interleave between the awaits of a gated mutation, which
-//! re-reads the raw holder before it commits.
+//! steps rather than the public methods. The synchronous raw accessors do not take the gate.
+//! The one ungated writer, `remove_if_held`, refuses every `dm:` and managed key, checking and
+//! removing under one lock acquisition, so it never touches a key the gated fallback switch
+//! handles; on a `group` key it can still interleave between the awaits of a gated mutation,
+//! which re-reads the raw holder before it commits.
 //!
 //! Errors and logs carry ids only, never conversation text.
 
@@ -236,6 +238,22 @@ impl BindingState {
     fn remove(&mut self, key: &BindingKey) -> Option<Uuid> {
         self.position(key.channel_id, &key.conversation_id)
             .map(|index| self.holders.remove(index).1)
+    }
+
+    /// Removes the conversation's holder only when it is `session_id`; whether it did.
+    fn remove_if_holder(
+        &mut self,
+        channel_id: Uuid,
+        conversation_id: &str,
+        session_id: Uuid,
+    ) -> bool {
+        match self.position(channel_id, conversation_id) {
+            Some(index) if self.holders[index].1 == session_id => {
+                self.holders.remove(index);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Whether `session_id` holds, live or stale, a conversation other than `key`.
@@ -480,8 +498,20 @@ impl ConversationBindings {
             .stored_channel_by_name(channel_name)
             .await?
             .ok_or(Refusal::ChannelNotFound)?;
-        let key = BindingKey::new(channel.id, conversation_id);
         let _gate = self.gate.lock().await;
+        self.switch_held(channel_name, channel.id, conversation_id, session_id)
+            .await
+    }
+
+    /// `switch_conversation`'s locked half. The caller holds the gate.
+    async fn switch_held(
+        &self,
+        channel_name: &str,
+        channel_id: Uuid,
+        conversation_id: &str,
+        session_id: Uuid,
+    ) -> Result<(), BindingError> {
+        let key = BindingKey::new(channel_id, conversation_id);
         // Python pops the holder for the switch's duration under its lock, so its readers
         // never see the gap. Natively the readers take no gate, so the holder stays in place
         // and the commit replaces it in one step (see `Claim::switching`).
@@ -545,13 +575,21 @@ impl ConversationBindings {
         expected_session_id: Uuid,
         replacement_session_id: Uuid,
     ) -> Result<bool, BindingError> {
-        let _ = (
-            channel,
+        let _gate = self.gate.lock().await;
+        if self.raw_holder(channel.id, conversation_id) != Some(expected_session_id) {
+            return Ok(false);
+        }
+        if self.attached_session(channel.id, conversation_id).await? == Some(expected_session_id) {
+            return Ok(false);
+        }
+        self.switch_held(
+            &channel.name,
+            channel.id,
             conversation_id,
-            expected_session_id,
             replacement_session_id,
-        );
-        Ok(false)
+        )
+        .await?;
+        Ok(true)
     }
 
     /// The status fallback's guarded clear (Python's `telegram_fallback._clear_if_ended`).
@@ -564,8 +602,12 @@ impl ConversationBindings {
         conversation_id: &str,
         expected_session_id: Uuid,
     ) -> Result<bool, BindingError> {
-        let _ = (channel, conversation_id, expected_session_id);
-        Ok(false)
+        let _gate = self.gate.lock().await;
+        if self.attached_session(channel.id, conversation_id).await? == Some(expected_session_id) {
+            return Ok(false);
+        }
+        self.clear_held(channel.id, conversation_id, expected_session_id)
+            .await
     }
 
     /// Detaches `session_id` from the conversation it holds live.
@@ -648,7 +690,17 @@ impl ConversationBindings {
         conversation_id: &str,
         session_id: Uuid,
     ) -> bool {
-        self.remove_held_unchecked(channel_id, conversation_id, session_id)
+        // One guard covers the refusal check and the removal, so no managed flag can be set
+        // between them.
+        let mut state = self.state();
+        if conversation_id.starts_with("dm:")
+            || state
+                .managed
+                .contains(&BindingKey::new(channel_id, conversation_id))
+        {
+            return false;
+        }
+        state.remove_if_holder(channel_id, conversation_id, session_id)
     }
 
     /// Removes the conversation's raw holder only when it is `session_id`, whatever the key.
@@ -658,14 +710,8 @@ impl ConversationBindings {
         conversation_id: &str,
         session_id: Uuid,
     ) -> bool {
-        let mut state = self.state();
-        match state.position(channel_id, conversation_id) {
-            Some(index) if state.holders[index].1 == session_id => {
-                state.holders.remove(index);
-                true
-            }
-            _ => false,
-        }
+        self.state()
+            .remove_if_holder(channel_id, conversation_id, session_id)
     }
 
     /// Where transcript mirroring starts for the session: the transcript length when it was
