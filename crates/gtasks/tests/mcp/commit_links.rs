@@ -53,7 +53,6 @@ fn auto_link_ok() -> Case {
 struct Checkout(PathBuf);
 
 impl Checkout {
-    /// `tests/contracts/recorder_v3_git.py::build_history`.
     /// A repository with no commit yet.
     fn empty() -> Result<Self> {
         let root = std::env::temp_dir().join(format!("gobby-links-mcp-{}", uuid::Uuid::new_v4()));
@@ -66,6 +65,7 @@ impl Checkout {
         Ok(checkout)
     }
 
+    /// `tests/contracts/recorder_v3_git.py::build_history`.
     fn build(history: &str) -> Result<Self> {
         let checkout = Self::empty()?;
         let manifest = parsed(include_str!("../../../../tests/contracts/v3/manifest.json"));

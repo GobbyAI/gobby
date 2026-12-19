@@ -90,16 +90,20 @@ async fn tagged_history(
             code: 0, stdout, ..
         } => stdout,
         GitOutcome::Exited { stderr, .. } => {
-            return Err(CommitError::Git(format!(
+            return Err(CommitError::History(format!(
                 "git log unavailable: {}",
                 String::from_utf8_lossy(&stderr).trim()
             )));
         }
         GitOutcome::SpawnFailed(error) => {
-            return Err(CommitError::Git(format!("git log unavailable: {error}")));
+            return Err(CommitError::History(format!(
+                "git log unavailable: {error}"
+            )));
         }
         GitOutcome::TimedOut { .. } => {
-            return Err(CommitError::Git("git log unavailable: timed out".into()));
+            return Err(CommitError::History(
+                "git log unavailable: timed out".into(),
+            ));
         }
     };
     Ok(String::from_utf8_lossy(&stdout)

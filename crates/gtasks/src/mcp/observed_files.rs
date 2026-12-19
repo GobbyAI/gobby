@@ -106,6 +106,7 @@ async fn update(
         current_machine: &current_machine,
         caller_machine: context.machine_id.as_deref(),
         project_path: None,
+        any_registered_root: false,
     };
     let require_commits = arguments.bool("require_commits").unwrap_or(false);
     match update_observed_files(&pool, &git, &checkout, &task_id, require_commits).await {
