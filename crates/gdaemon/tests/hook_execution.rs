@@ -24,6 +24,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::hook_execution::lanes::LaneOverrides;
 use gobby_daemon::front_door::hook_execution::{
     AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsPort, CwdMarkerCheckouts, DroidSessionsRoot,
     GrokSessionsRoot, HookExecution, ReceiptStore, RulePass, UnboundCheckoutBackend, project_error,
@@ -72,6 +73,31 @@ use crate::fixture_database::migrated_database;
 use crate::hooks_ingress::{
     Home, PEER, delivery, hook_post, live_post, observe, scripted_door, session_post,
 };
+
+#[path = "hook_execution/seam.rs"]
+mod seam;
+
+/// Each lane's own rows.
+#[path = "hook_execution/lanes"]
+mod lanes {
+    mod agent;
+    mod compaction;
+    mod continuation;
+    mod hold_open;
+    mod observation;
+    mod preparation;
+    mod prompt;
+    mod session_end;
+    mod session_start;
+    mod session_start_response;
+    mod stop;
+    mod tool;
+    mod tool_attribution;
+    mod turns;
+    mod webhooks;
+    mod worker_handoff;
+    mod worktree;
+}
 
 pub(crate) const HUB: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
 const NODE: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
@@ -474,6 +500,8 @@ struct Parts<D = Recorder> {
     config: ConfigEpoch,
     checkouts: Option<Arc<Checkouts>>,
     receipts: Option<Arc<dyn ReceiptPreparation>>,
+    /// Lane port replacements; `None` builds every lane's own part.
+    lanes: Option<Arc<dyn LaneOverrides>>,
 }
 
 impl<D> Parts<D> {
@@ -490,6 +518,7 @@ impl<D> Parts<D> {
             config: ConfigEpoch::unpublished(),
             checkouts: Some(Checkouts::new(admitted)),
             receipts: None,
+            lanes: None,
         }
     }
 }
@@ -533,6 +562,9 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
     }
     if let Some(receipts) = parts.receipts {
         extensions.insert(ReceiptStore(receipts));
+    }
+    if let Some(overrides) = parts.lanes {
+        extensions.insert(overrides);
     }
     let (config_publisher, config) = config_channel(parts.config);
     HookExecution::new(FamilyContext::new(ContextParts {
@@ -4246,6 +4278,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         config: ConfigEpoch::unpublished(),
         checkouts: Some(Checkouts::new(admitted)),
         receipts: None,
+        lanes: None,
     };
     let delivery = Delivery::claude(
         "pre-tool-use",

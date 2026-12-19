@@ -45,8 +45,14 @@ struct Control<'c> {
     stops: bool,
     /// Runs inside the stop, after the start check has passed.
     on_stop: &'c dyn Fn(),
+    /// What resolving bootstrap.yaml's `codesign_identity` returns.
+    identity: Result<Option<CodesignIdentity>, IdentityRefusal>,
+    /// For each identity resolution, the caller steps that had run before it.
+    resolutions: RefCell<Vec<Vec<&'static str>>>,
     events: RefCell<Vec<&'static str>>,
     candidate: RefCell<Option<Candidate>>,
+    /// The identity value the execution carried, once it ran.
+    executed_identity: RefCell<Option<Option<String>>>,
 }
 
 /// The gdaemon candidate the start check saw, with its bytes, or `None` for no candidate.
@@ -59,8 +65,11 @@ impl Default for Control<'_> {
             start_refusal: None,
             stops: true,
             on_stop: &|| {},
+            identity: Ok(None),
+            resolutions: RefCell::new(Vec::new()),
             events: RefCell::new(Vec::new()),
             candidate: RefCell::new(None),
+            executed_identity: RefCell::new(None),
         }
     }
 }
@@ -162,10 +171,12 @@ impl Fixture {
             })
             .collect();
         let seams = Seams {
-            stage_set: &|request| {
+            stage_set: &|request, _identity| {
                 stage_with(request, |_| Ok(()), |_| Ok((2, Vec::new())), |_| Ok(()))
             },
-            stage_companion: &|request| stage_component_with(request, |_| Ok(()), version),
+            stage_companion: &|request, _identity| {
+                stage_component_with(request, |_| Ok(()), version)
+            },
             probe_version: &version,
         };
         let events = &control.events;
@@ -202,11 +213,21 @@ impl Fixture {
                 control.start_refusal.map(str::to_owned)
             },
             || {
+                let so_far = events.borrow().clone();
+                control.resolutions.borrow_mut().push(so_far);
+                control.identity.clone()
+            },
+            || {
                 events.borrow_mut().push("stop");
                 (control.on_stop)();
                 control.stops
             },
             |execution| {
+                *control.executed_identity.borrow_mut() = Some(
+                    execution
+                        .identity
+                        .map(|identity| identity.as_str().to_owned()),
+                );
                 execute_with(
                     execution,
                     &seams,
@@ -432,6 +453,67 @@ fn a_daemon_that_does_not_stop_replaces_nothing_and_is_not_started() {
         fixture.installed("gdaemon"),
         binary_bytes("gdaemon", OUTGOING).as_bytes()
     );
+}
+
+#[test]
+fn an_invalid_signing_identity_is_refused_before_the_stop_and_changes_nothing() {
+    let fixture = Fixture::new(&["gcode", "gdaemon", "ghook"]);
+    let before = fixture.bin_entries();
+    let generation_before = fs::read(fixture.retained.join("manifest.json")).unwrap();
+    let control = Control {
+        identity: Err(IdentityRefusal::LeadingDash),
+        ..Control::default()
+    };
+    let message = fixture
+        .run(&["gcode", "gdaemon", "ghook"], None, &control)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        message,
+        "refusing to restore: bootstrap.yaml codesign_identity refused: leading_dash"
+    );
+    assert!(!control.events.borrow().contains(&"stop"));
+    assert!(control.executed_identity.borrow().is_none());
+    assert_eq!(fixture.bin_entries(), before);
+    for name in ["gcode", "gdaemon", "ghook"] {
+        assert_eq!(
+            fixture.installed(name),
+            binary_bytes(name, OUTGOING).as_bytes()
+        );
+    }
+    assert_eq!(
+        fs::read(fixture.retained.join("manifest.json")).unwrap(),
+        generation_before
+    );
+}
+
+#[test]
+fn the_signing_identity_is_resolved_once_before_the_stop_and_carried_to_the_execution() {
+    let fixture = Fixture::new(&["gdaemon"]);
+    let control = Control {
+        identity: Ok(Some(CodesignIdentity::for_tests("SENTINEL-RUN"))),
+        ..Control::default()
+    };
+    fixture.run(&["gdaemon"], None, &control).unwrap();
+    let resolutions = control.resolutions.borrow();
+    assert_eq!(resolutions.len(), 1, "resolved exactly once");
+    assert!(
+        !resolutions[0].contains(&"stop"),
+        "resolved before the stop"
+    );
+    assert_eq!(
+        *control.executed_identity.borrow(),
+        Some(Some("SENTINEL-RUN".to_owned()))
+    );
+}
+
+#[test]
+fn an_unset_signing_identity_carries_none_to_the_execution() {
+    let fixture = Fixture::new(&["gdaemon"]);
+    let control = Control::default();
+    fixture.run(&["gdaemon"], None, &control).unwrap();
+    assert_eq!(control.resolutions.borrow().len(), 1);
+    assert_eq!(*control.executed_identity.borrow(), Some(None));
 }
 
 #[test]

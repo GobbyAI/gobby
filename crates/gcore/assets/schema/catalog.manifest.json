@@ -8057,6 +8057,10 @@
       "definition": "CREATE OR REPLACE FUNCTION $schema.enforce_chat_attachments_bound_at_write_once()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nBEGIN\nIF OLD.bound_at IS NOT NULL AND NEW.bound_at IS DISTINCT FROM OLD.bound_at THEN\nRAISE EXCEPTION 'chat_attachments.bound_at is write-once';\nEND IF;\nRETURN NEW;\nEND;\n$function$"
     },
     {
+      "name": "$schema.gobby_shared_preload_libraries()",
+      "definition": "CREATE OR REPLACE FUNCTION $schema.gobby_shared_preload_libraries()\n RETURNS text\n LANGUAGE sql\n STABLE SECURITY DEFINER\n SET search_path TO 'pg_catalog', 'pg_temp'\nAS $function$SELECT current_setting('shared_preload_libraries')$function$"
+    },
+    {
       "name": "$schema.memories_tags_to_text(tags jsonb)",
       "definition": "CREATE OR REPLACE FUNCTION $schema.memories_tags_to_text(tags jsonb)\n RETURNS text\n LANGUAGE sql\n IMMUTABLE PARALLEL SAFE STRICT\nAS $function$\nSELECT COALESCE(string_agg(value, ' ' ORDER BY ord), '')\nFROM jsonb_array_elements_text(tags) WITH ORDINALITY AS t(value, ord);\n$function$"
     },

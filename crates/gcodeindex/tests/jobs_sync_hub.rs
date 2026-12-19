@@ -732,3 +732,72 @@ fn a_missing_binary_is_unavailable() {
 
     assert_eq!(failure.kind, FailureKind::Unavailable);
 }
+
+// Carried review nits (pair 4).
+
+#[test]
+fn redact_strips_a_userinfo_password_holding_a_slash() {
+    let redacted = redact("connect postgresql://gobby:hun/ter2@h/db done");
+
+    assert!(!redacted.contains("hun/ter2"), "{redacted}");
+    assert!(!redacted.contains("ter2"), "{redacted}");
+    assert!(redacted.contains("h/db done"), "{redacted}");
+}
+
+/// A Rust-only bound: Python never caps this detail, but it is logged and stored per file.
+#[test]
+fn a_degraded_results_error_detail_is_capped() {
+    let stdout = serde_json::json!({"status": "ok", "error": "e".repeat(10_000)}).to_string();
+
+    let failure = check_success("vector", &stdout).expect_err("degraded result");
+
+    assert_eq!(kind(&failure), command());
+    assert!(failure.detail.len() < 1200, "{}", failure.detail.len());
+    assert!(
+        failure.detail.ends_with("[truncated]"),
+        "{}",
+        failure.detail
+    );
+}
+
+/// Python renders a non-string `error` with `str()`.
+#[test]
+fn a_non_string_error_detail_reads_as_python_renders_it() {
+    let cases = [
+        (r#"{"error":true}"#, "True"),
+        (r#"{"error":{"k":"v"}}"#, "{'k': 'v'}"),
+        (r#"{"error":[1,"a"]}"#, "[1, 'a']"),
+    ];
+    for (stdout, shown) in cases {
+        let failure = check_success("graph", stdout).expect_err(stdout);
+
+        assert_eq!(
+            failure.detail,
+            format!("gcode graph sync-file incomplete: {shown}"),
+            "{stdout}"
+        );
+    }
+}
+
+/// `Path("~/").expanduser()` is the home itself, and `~user` names that user's home. An
+/// unknown user is kept as written, where Python 3.13 raises and aborts the pass: a named
+/// difference, so eligibility classifies the root instead.
+#[test]
+fn expand_root_follows_python_expanduser_for_a_bare_home_and_a_named_user() {
+    let home = Path::new("/home/me");
+    let root_home = if cfg!(target_os = "macos") {
+        "/var/root/etc"
+    } else {
+        "/root/etc"
+    };
+
+    assert_eq!(expand_root("~/", Some(home)).as_os_str(), home.as_os_str());
+    assert_eq!(
+        expand_root("~root/etc", Some(home)),
+        PathBuf::from(root_home)
+    );
+    assert_eq!(
+        expand_root("~nosuchuser-4957/x", Some(home)),
+        PathBuf::from("~nosuchuser-4957/x")
+    );
+}

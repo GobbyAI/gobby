@@ -610,6 +610,12 @@ pub(crate) const MIGRATIONS: &[EmbeddedMigration] = &[
             "../../assets/schema/migrations/510_pipeline_execution_failure_error.sql"
         ),
     },
+    EmbeddedMigration {
+        version: 511,
+        filename: "511_preload_settings_reader.sql",
+        checksum: "d0332f858066106d5db5a4e6c8ddedb2317c45c0a3299254eccb8be20999dbda",
+        sql: include_str!("../../assets/schema/migrations/511_preload_settings_reader.sql"),
+    },
 ];
 // Numbered migrations after canonical baseline@420 land here.
 const _: &str = include_str!("../../assets/schema/migrations/.gitkeep");

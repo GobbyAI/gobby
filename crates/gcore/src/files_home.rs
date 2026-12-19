@@ -309,6 +309,15 @@ mod windows_grammar;
 #[cfg(all(unix, feature = "route-family"))]
 pub(crate) use unix::check_ancestor;
 
+/// The named account's home from the passwd database, as Python's `expanduser` reads `~name`;
+/// `None` when the account has no entry. No environment variable is consulted.
+#[cfg(unix)]
+pub fn named_account_home(name: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    export_unix::account_home(Some(name.as_bytes()))
+        .map(|home| std::path::PathBuf::from(std::ffi::OsString::from_vec(home)))
+}
+
 /// A held files_home root, owned per operation.
 pub struct FilesHome {
     #[cfg(unix)]

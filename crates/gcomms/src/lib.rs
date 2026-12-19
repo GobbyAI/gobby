@@ -25,6 +25,8 @@ pub mod telegram_adapter;
 mod telegram_attachments;
 pub mod telegram_callbacks;
 pub mod telegram_decisions;
+mod telegram_edit;
+pub mod telegram_fallback;
 pub mod telegram_formatting;
 pub mod telegram_http;
 pub mod telegram_inbound;
