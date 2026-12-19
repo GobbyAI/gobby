@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use gobby_code::node::hub::job_trigger::index_files;
 use gobby_codeindex::jobs::trigger::{Batch, EditTrigger, RunResult};
+use gobby_core::config::IndexingConfig;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_test_support::database::start_run_database;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
@@ -62,7 +63,13 @@ fn a_notified_edit_reaches_the_index() {
     let threads = trigger.tick(
         true,
         Arc::new(move |batch: &Batch| -> RunResult {
-            index_files(&url, MACHINE, &batch.root, &batch.files)
+            index_files(
+                &url,
+                MACHINE,
+                &batch.root,
+                &batch.files,
+                &IndexingConfig::default(),
+            )
         }),
     );
     assert_eq!(threads.len(), 1, "one tick starts the root's batch");

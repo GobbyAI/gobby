@@ -45,6 +45,52 @@ fn refused() -> RunResult {
 }
 
 #[test]
+fn a_rewrite_that_keeps_size_and_mtime_lifts_the_suspension() {
+    let dir = tempfile::tempdir().expect("root");
+    let r = root(&dir);
+    write(&r, "src/a.rs", "pub fn a() {}\n");
+    let path = r.join("src/a.rs");
+    let modified = std::fs::metadata(&path)
+        .and_then(|stat| stat.modified())
+        .expect("modification time");
+    let trigger = EditTrigger::new();
+    let now = Instant::now();
+    let a_only = batch(&r, &["src/a.rs"]);
+    trigger.notify_file_changed(&r, Path::new("src/a.rs"));
+    assert_eq!(starts(&trigger, now, true), vec![a_only.clone()]);
+    trigger.finish_at(now, a_only.clone(), refused());
+
+    write(&r, "src/a.rs", "pub fn b() {}\n");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(modified))
+        .expect("restore the modification time");
+    trigger.notify_file_changed(&r, Path::new("src/a.rs"));
+    assert_eq!(
+        starts(&trigger, now, true),
+        vec![a_only],
+        "the change time alone shows the rewrite"
+    );
+}
+
+#[test]
+fn a_link_inside_the_root_is_batched_as_its_target() {
+    let dir = tempfile::tempdir().expect("root");
+    let r = root(&dir);
+    write(&r, "src/target.rs", "pub fn target() {}\n");
+    std::os::unix::fs::symlink(r.join("src/target.rs"), r.join("src/link.rs"))
+        .expect("link inside");
+    let trigger = EditTrigger::new();
+    trigger.notify_file_changed(&r, Path::new("src/link.rs"));
+    trigger.notify_file_changed(&r, Path::new("src/target.rs"));
+    assert_eq!(
+        starts(&trigger, Instant::now(), true),
+        vec![batch(&r, &["src/target.rs"])]
+    );
+}
+
+#[test]
 fn trigger_batches_each_root_once() {
     let first = tempfile::tempdir().expect("first root");
     let second = tempfile::tempdir().expect("second root");

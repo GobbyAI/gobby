@@ -167,6 +167,111 @@ fn git(dir: &Path, hooks: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+/// [`super::index_files`] under the default indexing settings.
+fn index_files(
+    database_url: &str,
+    machine: &str,
+    root: &Path,
+    files: &[PathBuf],
+) -> Result<Vec<PathBuf>, TriggerError> {
+    super::index_files(
+        database_url,
+        machine,
+        root,
+        files,
+        &IndexingConfig::default(),
+    )
+}
+
+#[test]
+fn index_files_applies_the_configured_excludes() {
+    let (run, mut conn) = database();
+    let dir = tempfile::tempdir().expect("checkout");
+    let root = canonical(&dir);
+    mark_project(&root, PROJECT);
+    register(&mut conn, MACHINE, PROJECT, &root);
+    write(&root, "src/kept.rs", "pub fn kept() {}\n");
+    write(&root, "private/hidden.rs", "pub fn hidden() {}\n");
+
+    let busy = super::index_files(
+        run.url(),
+        MACHINE,
+        &root,
+        &paths(&["private/hidden.rs", "src/kept.rs"]),
+        &IndexingConfig {
+            extra_excludes: vec!["private".to_string()],
+            ..IndexingConfig::default()
+        },
+    )
+    .expect("the batch indexes");
+    assert!(busy.is_empty(), "no file was busy: {busy:?}");
+    assert_eq!(
+        selected(&mut conn, MACHINE, PROJECT),
+        vec!["src/kept.rs"],
+        "a file the operator excludes is not indexed"
+    );
+}
+
+#[test]
+fn a_link_inside_the_root_is_indexed_as_its_target() {
+    let (run, mut conn) = database();
+    let dir = tempfile::tempdir().expect("checkout");
+    let root = canonical(&dir);
+    mark_project(&root, PROJECT);
+    register(&mut conn, MACHINE, PROJECT, &root);
+    write(&root, "src/target.rs", "pub fn target() {}\n");
+    std::os::unix::fs::symlink(root.join("src/target.rs"), root.join("src/link.rs"))
+        .expect("link inside");
+
+    index_files(run.url(), MACHINE, &root, &paths(&["src/link.rs"])).expect("the link indexes");
+    assert_eq!(
+        selected(&mut conn, MACHINE, PROJECT),
+        vec!["src/target.rs"],
+        "the index records the link's target, as Python's resolved path does"
+    );
+}
+
+#[test]
+fn a_deleted_file_leaves_the_index() {
+    let (run, mut conn) = database();
+    let dir = tempfile::tempdir().expect("checkout");
+    let root = canonical(&dir);
+    mark_project(&root, PROJECT);
+    register(&mut conn, MACHINE, PROJECT, &root);
+    write(&root, "src/gone.rs", "pub fn gone() {}\n");
+    index_files(run.url(), MACHINE, &root, &paths(&["src/gone.rs"])).expect("the file indexes");
+    assert_eq!(selected(&mut conn, MACHINE, PROJECT), vec!["src/gone.rs"]);
+
+    std::fs::remove_file(root.join("src/gone.rs")).expect("delete the file");
+    index_files(run.url(), MACHINE, &root, &paths(&["src/gone.rs"])).expect("the deletion indexes");
+    assert!(
+        selected(&mut conn, MACHINE, PROJECT).is_empty(),
+        "a deleted file's selection is removed"
+    );
+}
+
+/// Nothing listens on port 1, so the run fails at its connection.
+#[test]
+fn a_failed_run_names_no_credential() {
+    let dir = tempfile::tempdir().expect("checkout");
+    let root = canonical(&dir);
+    mark_project(&root, PROJECT);
+    write(&root, "src/a.rs", "pub fn a() {}\n");
+    let url = "postgresql://fixture_user:fixture_pw@127.0.0.1:1/fixture_db";
+
+    let error = index_files(url, MACHINE, &root, &paths(&["src/a.rs"])).expect_err("no server");
+    assert!(matches!(error, TriggerError::Failed(_)), "{error:?}");
+    for secret in ["fixture_user", "fixture_pw"] {
+        assert!(!format!("{error:?}").contains(secret), "{error:?}");
+    }
+
+    let echoed = anyhow::anyhow!("query failed").context(format!("connect {url}"));
+    let TriggerError::Failed(text) = trigger_error(&echoed, url) else {
+        panic!("an untyped error is a failed run");
+    };
+    assert_eq!(text, "connect <hub database>: query failed");
+}
+
 #[test]
 fn index_files_indexes_named_files_and_returns_busy_ones() {
     let (run, mut conn) = database();
