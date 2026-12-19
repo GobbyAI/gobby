@@ -302,10 +302,26 @@ const MESSAGE_COLUMNS: &str = "id, channel_id, identity_id, direction, content, 
 /// The stored message with this id (Python's `get_message`,
 /// `storage/communications.py:484`).
 pub async fn get_message(pool: &Pool, id: Uuid) -> Result<Option<CommsMessage>, StoreError> {
-    // RED stub: the read lands with GREEN.
-    let _ = (pool, id, MESSAGE_COLUMNS);
-    Ok(None)
+    let client = pool.get().await?;
+    let row = client
+        .query_opt(
+            &format!("SELECT {MESSAGE_COLUMNS} FROM comms_messages WHERE id = $1"),
+            &[&id],
+        )
+        .await?;
+    row.as_ref().map(message).transpose()
 }
+
+/// Python's `get_message_by_platform_id` statement with its optional filters written as
+/// `$n IS NULL OR ...`. The channel is matched through its unique name, as Python's join
+/// does; `LIMIT 1` is Python's `fetchone`.
+const MESSAGE_BY_PLATFORM_ID: &str = "\
+FROM comms_messages \
+WHERE channel_id = (SELECT id FROM comms_channels WHERE name = $1) \
+  AND (platform_message_id = $2 OR metadata_json->'platform_message_ids' ? $2) \
+  AND ($3::text IS NULL OR metadata_json->>'platform_destination' = $3) \
+  AND ($4::text IS NULL OR direction = $4) \
+LIMIT 1";
 
 /// The message on the channel named `channel_name` whose `platform_message_id`, or one of
 /// whose recorded chunk ids (`metadata_json.platform_message_ids`), is
@@ -321,16 +337,38 @@ pub async fn message_by_platform_id(
     platform_destination: Option<&str>,
     direction: Option<Direction>,
 ) -> Result<Option<CommsMessage>, StoreError> {
-    // RED stub: the read lands with GREEN.
-    let _ = (
-        pool,
-        channel_name,
-        platform_message_id,
-        platform_destination,
-        direction,
-    );
-    Ok(None)
+    let client = pool.get().await?;
+    let direction = direction.map(Direction::as_str);
+    let row = client
+        .query_opt(
+            &format!("SELECT {MESSAGE_COLUMNS} {MESSAGE_BY_PLATFORM_ID}"),
+            &[
+                &channel_name,
+                &platform_message_id,
+                &platform_destination,
+                &direction,
+            ],
+        )
+        .await?;
+    row.as_ref().map(message).transpose()
 }
+
+/// Python's `_insert_message` insert (`storage/communications.py:433-439`): every column but
+/// `created_at`, the platform key scoped to the destination.
+const INSERT_MESSAGE: &str = "\
+INSERT INTO comms_messages (\
+    id, channel_id, identity_id, direction, content, content_type, \
+    platform_message_id, platform_thread_id, session_id, status, error, metadata_json\
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+ON CONFLICT (channel_id, (COALESCE(metadata_json->>'platform_destination', '')), \
+             platform_message_id) \
+WHERE platform_message_id IS NOT NULL DO NOTHING";
+
+/// Python's read of the platform duplicate a skipped insert yielded to.
+const PLATFORM_DUPLICATE: &str = "\
+FROM comms_messages \
+WHERE channel_id = $1 AND platform_message_id = $2 \
+  AND COALESCE(metadata_json->>'platform_destination', '') = $3";
 
 /// Insert `message` in the caller's transaction, or yield to the platform duplicate already
 /// stored, as Python's `_insert_message` (`storage/communications.py:415`) does: the
@@ -344,7 +382,52 @@ pub async fn insert_message_in(
     tx: &Transaction<'_>,
     message: &CommsMessage,
 ) -> Result<(CommsMessage, bool), StoreError> {
-    // RED stub: the insert lands with GREEN.
-    let _ = (tx, message);
-    Err(StoreError::Insert)
+    let direction = message.direction.as_str();
+    let inserted = tx
+        .query_opt(
+            &format!("{INSERT_MESSAGE} RETURNING {MESSAGE_COLUMNS}"),
+            &[
+                &message.id,
+                &message.channel_id,
+                &message.identity_id,
+                &direction,
+                &message.content,
+                &message.content_type,
+                &message.platform_message_id,
+                &message.platform_thread_id,
+                &message.session_id,
+                &message.status,
+                &message.error,
+                &message.metadata_json,
+            ],
+        )
+        .await?;
+    if let Some(row) = inserted {
+        return Ok((self::message(&row)?, true));
+    }
+    let Some(platform_message_id) = &message.platform_message_id else {
+        return Err(StoreError::Insert);
+    };
+    let destination_key = destination_key(message.metadata_json.get("platform_destination"));
+    let duplicate = tx
+        .query_opt(
+            &format!("SELECT {MESSAGE_COLUMNS} {PLATFORM_DUPLICATE}"),
+            &[&message.channel_id, platform_message_id, &destination_key],
+        )
+        .await?;
+    match duplicate {
+        Some(row) => Ok((self::message(&row)?, false)),
+        None => Err(StoreError::Insert),
+    }
+}
+
+/// A destination as Python's `str()` spells it for the duplicate read: a string as is,
+/// absent or null as `''`, any other value as its JSON text (a boolean is `true`, where
+/// Python writes `True`).
+fn destination_key(destination: Option<&Value>) -> String {
+    match destination {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+    }
 }

@@ -797,6 +797,83 @@ async fn accept_returns_the_stored_platform_duplicate_as_the_answer() -> Result<
         "the mailbox row takes the stored id"
     );
     assert_eq!(hub.counts().await?, (2, 1));
+    assert!(
+        hub.metadata(SECOND_ANSWER)
+            .await?
+            .get("answer_delivery")
+            .is_none(),
+        "the stored copy keeps its own metadata, unstamped"
+    );
+    let wake: Value = hub
+        .db
+        .client
+        .query_one(
+            "SELECT metadata_json->'wake_requested' FROM inter_session_messages",
+            &[],
+        )
+        .await?
+        .try_get(0)?;
+    assert_eq!(
+        wake,
+        json!(false),
+        "the unstamped answer requests no wake, as in Python"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn accept_refuses_a_callback_carrying_registry_keys() -> Result<()> {
+    let Some(hub) = Hub::open().await? else {
+        return Ok(());
+    };
+    let metadata = pending("100", 2);
+    hub.plant_decision(DECISION, Some(OTHER_ASKER), "100", &metadata)
+        .await?;
+    hub.plant_decision(
+        SECOND_DECISION,
+        Some(OTHER_ASKER),
+        "200",
+        &pending("200", 2),
+    )
+    .await?;
+    let before = hub.counts().await?;
+
+    let mut answer_keyed = callback(ANSWER, DECISION, "cb-1");
+    answer_keyed.metadata_json["callback_answer_id"] = json!(SECOND_ANSWER.to_string());
+    let other_decision = callback(ANSWER, SECOND_DECISION, "cb-1");
+    let mut unbound = callback(ANSWER, DECISION, "cb-1");
+    unbound
+        .metadata_json
+        .as_object_mut()
+        .context("callback metadata")?
+        .remove("callback_decision_id");
+    for (click, why) in [
+        (&answer_keyed, "a callback carrying callback_answer_id"),
+        (&other_decision, "a callback bound to another decision"),
+        (&unbound, "a callback bound to no decision"),
+    ] {
+        let refused = hub
+            .store
+            .accept_callback_decision(DECISION, 2, click)
+            .await?;
+        assert!(refused.is_none(), "{why} is refused");
+        assert_eq!(
+            hub.metadata(DECISION).await?,
+            metadata,
+            "{why} writes nothing"
+        );
+        assert_eq!(hub.counts().await?, before, "{why} writes nothing");
+    }
+    assert_eq!(hub.metadata(SECOND_DECISION).await?, pending("200", 2));
+
+    let accepted = hub
+        .store
+        .accept_callback_decision(DECISION, 2, &callback(ANSWER, DECISION, "cb-1"))
+        .await?;
+    assert!(
+        accepted.is_some(),
+        "control: a callback bound to this decision alone is accepted"
+    );
     Ok(())
 }
 
