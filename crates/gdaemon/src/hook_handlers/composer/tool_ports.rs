@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use gobby_agents::turn::{ResumedTool, enter_wait, resumed_work};
+use gobby_agents::turn::ResumedTool;
 use gobby_core::{hook_ledger::EpochScope, postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::{
     handlers::{
@@ -9,10 +9,7 @@ use gobby_ingress::{
     },
     seams::HandlerError,
 };
-use gobby_sessions::{
-    mutate::StatusSink,
-    progress::hook_tools::{record_tool_completion, record_tool_start},
-};
+use gobby_sessions::progress::hook_tools::{record_tool_completion, record_tool_start};
 use gobby_workflows::{
     event::{HookEvent, HookResponse},
     evidence::{receipt::BackgroundReceipt, tool_errors::track_tool_outcome},
@@ -23,8 +20,11 @@ use uuid::Uuid;
 
 use super::provider_recovery::{WakeBinding, still_admitted};
 use crate::{
-    front_door::hook_runtime::git_operation_ownership::{
-        GitOperationError, GitOperationOwnership, GitOperationScope,
+    front_door::{
+        hook_execution::lanes::TurnComposer,
+        hook_runtime::git_operation_ownership::{
+            GitOperationError, GitOperationOwnership, GitOperationScope,
+        },
     },
     hook_edit_owners::{EditReservationError, HookEditOwner, HookEditScope, is_named_edit},
     hook_handlers::{
@@ -62,7 +62,7 @@ pub trait ToolServices: Sync {
 
 pub struct NativeTools<'a, B, L> {
     pub pool: &'a Pool,
-    pub status: &'a StatusSink,
+    pub turns: &'a dyn TurnComposer,
     pub edits: &'a HookEditOwner<'a, B>,
     /// `None` records no shell receipts, so shell writes go unattributed, until the tool
     /// attribution lane supplies an owner.
@@ -159,49 +159,34 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
         transition: BeforeToolTurn,
     ) -> BoxFut<'a, Result<(), HandlerError>> {
         Box::pin(async move {
-            self.admitted(session).await?;
+            let owner = self.admitted(session).await?;
             let event = self.correlated(event);
             let evidence = project_turn_evidence(&event).map_err(|_| unavailable())?;
             match transition {
                 BeforeToolTurn::EnterWait(kind) => {
-                    let token = self
-                        .admission
-                        .execution_id
+                    if self.admission.execution_id.is_none() {
+                        return Err(unavailable());
+                    }
+                    // The answer resolves the wait by this token, so the wait opens with it.
+                    let token = event
+                        .lifecycle
+                        .wait_token
                         .as_deref()
                         .ok_or_else(unavailable)?;
-                    enter_wait(
-                        self.pool,
-                        session,
-                        kind,
-                        token,
-                        evidence,
-                        self.status.clone(),
-                    )
-                    .await
+                    self.turns.enter(owner, kind, token, evidence).await
                 }
                 BeforeToolTurn::Start => {
-                    resumed_work(
-                        self.pool,
-                        session,
-                        evidence,
-                        Some(ResumedTool::Start),
-                        self.status.clone(),
-                    )
-                    .await
+                    self.turns
+                        .resume(owner, evidence, Some(ResumedTool::Start))
+                        .await
                 }
                 BeforeToolTurn::Finish => {
-                    resumed_work(
-                        self.pool,
-                        session,
-                        evidence,
-                        Some(ResumedTool::Finish),
-                        self.status.clone(),
-                    )
-                    .await
+                    self.turns
+                        .resume(owner, evidence, Some(ResumedTool::Finish))
+                        .await
                 }
             }
-            .map_err(|_| unavailable())?;
-            Ok(())
+            .map_err(|_| unavailable())
         })
     }
 

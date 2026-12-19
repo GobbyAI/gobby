@@ -1939,6 +1939,16 @@
           "default": 1048576,
           "description": "Maximum rollout tail size for completed commands and reasoning effort"
         },
+        "communications.attachment_max_bytes": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 65536,
+          "description": "Largest content, in UTF-8 bytes, that POST /api/comms/attachment sends"
+        },
         "communications.auto_create_sessions": {
           "type": "boolean",
           "namespace": "communications",

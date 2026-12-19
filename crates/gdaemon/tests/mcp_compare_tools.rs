@@ -318,7 +318,7 @@ impl LeaseStore for LeaseTrace {
 
 /// Makes the compare log of `home` a FIFO and opens its read end, so a record's arrival is
 /// an event and a full pipe holds the next write.
-fn piped_log(home: &Path) -> AsyncFd<File> {
+pub(crate) fn piped_log(home: &Path) -> AsyncFd<File> {
     let path = log_path(home);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let name = CString::new(path.as_os_str().as_bytes()).unwrap();

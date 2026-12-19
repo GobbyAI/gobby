@@ -3473,6 +3473,9 @@ fn transfer_ok_cases() -> [(Case, &'static str, &'static str); 2] {
 /// transfer. Each outcome is the answer (as JSON and as text), the probe's call count, the
 /// task's owner, the frames published and the lifecycle events written.
 fn locked_recheck_outcomes(change: impl Fn(&Case) -> String) -> Result<Vec<Value>> {
+    // Without a database the callers fail here by name; the shared helper would skip it and
+    // leave them no outcomes to compare.
+    database_url_for_tests()?;
     let mut outcomes = Vec::new();
     for (case, task, _) in transfer_ok_cases() {
         let sql = change(&case);

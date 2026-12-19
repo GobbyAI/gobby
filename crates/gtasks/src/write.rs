@@ -68,6 +68,10 @@ pub enum WriteError {
     Protection(ProtectionRefusal),
     /// The protection policy could not be read for a project with a checkout.
     PolicyUnavailable(String),
+    /// The caller's session role or definition could not be read. Python lets the storage error
+    /// propagate, so the tools raise this; its text is fixed, because a storage error can name
+    /// the hub's endpoint.
+    DefinitionUnavailable,
     /// A claim of a closed task (`TaskClosedError`, HTTP 400).
     TaskClosed(String),
     /// Another session holds the claim (`TaskAlreadyClaimedError`, HTTP 400).
@@ -126,6 +130,7 @@ impl fmt::Display for WriteError {
             Self::PolicyUnavailable(cause) => {
                 write!(f, "Task protection policy unavailable: {cause}")
             }
+            Self::DefinitionUnavailable => f.write_str("The caller's definition could not be read"),
             // src/gobby/storage/tasks/_transitions.py:159
             Self::TaskClosed(task_id) => {
                 write!(f, "Cannot claim task {task_id}: task is closed")

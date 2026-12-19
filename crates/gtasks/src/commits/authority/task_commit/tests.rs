@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use anyhow::Result;
+use gobby_core::mcp::ToolCaller;
 use serde_json::json;
 
 use super::super::tests::{
@@ -54,16 +55,28 @@ fn the_claim_holder_links_and_unlinks_in_its_checkout() -> Result<()> {
 #[test]
 fn provenance_precedes_the_task_reference() -> Result<()> {
     with_fixture(async |fx| {
-        let anonymous = fx.tool(None, CALLER);
+        let launched = fx.operator(
+            ToolCaller::DaemonOwned {
+                launcher: gobby_core::mcp::LauncherScope::unbound(),
+            },
+            PROJECT,
+        );
         for action in [CommitAction::Link, CommitAction::Unlink] {
+            // Daemon-owned work is no caller of these tools.
             let (code, message) = refusal(
-                authorize_task_commit(&fx.client, &anonymous, &request(action, "#999", None)).await,
+                authorize_task_commit(&fx.client, &launched, &request(action, "#999", None)).await,
             );
             assert_eq!(code, CALLER_REQUIRED);
             assert_eq!(
                 message,
                 format!("{} needs a verified caller.", action.name())
             );
+            // No verified caller has no provenance to check, so its task reference is read.
+            let anonymous = fx.tool(None, CALLER);
+            let (code, _) = refusal(
+                authorize_task_commit(&fx.client, &anonymous, &request(action, "#999", None)).await,
+            );
+            assert_eq!(code, INVALID_TASK);
             // A verified session must be the session the call was dispatched for.
             let redirected = fx.tool(Some(session_caller(CALLER, PROJECT)), OWNER);
             let (code, message) = refusal(
@@ -90,20 +103,16 @@ fn the_task_and_its_checkout_are_checked_in_python_order() -> Result<()> {
         );
         assert_eq!(code, INVALID_TASK);
         assert!(message.starts_with("Invalid task_id: "), "{message}");
-        // A task resolved by UUID stays inside the verified project.
-        let (code, message) = refusal(
-            authorize_task_commit(
-                &fx.client,
-                &ctx,
-                &request(CommitAction::Link, FOREIGN, None),
-            )
-            .await,
-        );
-        assert_eq!(code, SCOPE_MISMATCH);
-        assert_eq!(
-            message,
-            format!("Task {FOREIGN} belongs to another project.")
-        );
+        // A task UUID resolves in any project; the task's own project selects the checkout.
+        fx.register_foreign_checkout().await?;
+        let admitted = authorize_task_commit(
+            &fx.client,
+            &ctx,
+            &request(CommitAction::Link, FOREIGN, None),
+        )
+        .await?;
+        assert_eq!(admitted.task_id, FOREIGN);
+        assert_eq!(std::fs::canonicalize(&admitted.checkout)?, fx.outside);
         // The checkout is validated before unlink's session check and the claim check.
         claim(&fx.client, ROOT, OWNER).await?;
         let [kind, _] = operator_kinds();
@@ -131,15 +140,17 @@ fn unlink_needs_a_session_before_claim_authority() -> Result<()> {
     with_fixture(async |fx| {
         let [kind, _] = operator_kinds();
         let operator = fx.operator(kind, PROJECT);
-        // Unclaimed: the Operator links, and its unlink is refused for want of a session.
-        let admitted = authorize_task_commit(
-            &fx.client,
-            &operator,
-            &request(CommitAction::Link, "#1", None),
-        )
-        .await?;
-        assert_eq!(admitted.claim_actor, ClaimActor::Operator);
-        assert_eq!(admitted.session, None);
+        // Unclaimed: a call without a session links, and the claim is rechecked at the write, so
+        // it never carries the Operator's standing there.
+        let anonymous = fx.tool(None, CALLER);
+        for ctx in [&operator, &anonymous] {
+            let admitted =
+                authorize_task_commit(&fx.client, ctx, &request(CommitAction::Link, "#1", None))
+                    .await?;
+            assert_eq!(admitted.claim_actor, ClaimActor::Caller(None));
+            assert_eq!(admitted.session, None);
+        }
+        // Its unlink is refused for want of a session.
         let (code, message) = refusal(
             authorize_task_commit(
                 &fx.client,

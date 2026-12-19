@@ -174,7 +174,7 @@ pub(super) fn effective_cwd(
     }
 }
 
-pub(super) fn edit_call_key(id: &str, root: &str) -> String {
+pub(crate) fn edit_call_key(id: &str, root: &str) -> String {
     format!("edit:{id}:{root}")
 }
 

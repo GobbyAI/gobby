@@ -290,6 +290,7 @@
           "tail_bytes": 1048576
         },
         "communications": {
+          "attachment_max_bytes": 65536,
           "auto_create_sessions": true,
           "enabled": false,
           "operator_alert_channel": "",
@@ -1456,6 +1457,7 @@
           "tail_bytes": 1048576
         },
         "communications": {
+          "attachment_max_bytes": 65536,
           "auto_create_sessions": true,
           "enabled": false,
           "operator_alert_channel": "",
