@@ -2,11 +2,16 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use gobby_sessions::transcript_service::HubTranscripts;
 use serde_json::{Value, json};
 
 const MAX_BYTES: u64 = 256 * 1024;
 
-pub(super) async fn capture(path: Option<Option<&str>>, lines: i64) -> Result<Value, String> {
+pub(super) async fn capture(
+    path: Option<Option<&str>>,
+    lines: i64,
+    _transcripts: Option<HubTranscripts>,
+) -> Result<Value, String> {
     let path = path.ok_or("session_not_found")?;
     let path = path
         .filter(|path| !path.is_empty())

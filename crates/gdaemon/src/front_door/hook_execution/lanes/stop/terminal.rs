@@ -80,10 +80,10 @@ impl StopTerminal for LaneStopTerminal {
             let Some(row) = row else {
                 return Ok(None);
             };
-            let (transcript_roots, archive_dir) = {
+            let (folders, archive_dir) = {
                 let config = self.config.borrow();
                 (
-                    TranscriptFolders::new(&self.user_home, Some(&config)).roots(),
+                    TranscriptFolders::new(&self.user_home, Some(&config)),
                     self.transcripts.archive_root(Some(&config)),
                 )
             };
@@ -94,12 +94,12 @@ impl StopTerminal for LaneStopTerminal {
             let prompt = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let roots = TranscriptRoots {
-                    transcript_roots: &transcript_roots,
+                    transcript_roots: &folders.roots(),
                     archive_dir: &archive_dir,
                 };
                 let transcript = TranscriptReference::from_session_row(&row, hub, &roots)
                     .map_err(|_| anyhow!("the session transcript is unavailable"))?;
-                TailCursor::at_eof(Some(&transcript.primary))
+                TailCursor::at_eof(&folders, &row.source, Some(&transcript.primary))
                     .and_then(|cursor| cursor.latest_queued_prompt())
                     .context("the session transcript could not be read")
             })

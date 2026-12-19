@@ -9,8 +9,8 @@ use schemars::{JsonSchema, Schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::failed;
 use super::writes::{plain_types, resolved_caller};
+use super::{Transcripts, failed};
 use crate::handoff_read::{self, HandoffRead};
 use crate::handoff_stage::{self, FOUND_WORK_DISPOSITIONS};
 use crate::ports::UnboundHandoffHost;
@@ -75,11 +75,11 @@ fn published_schema(schema: &mut Schema) {
     }
 }
 
-pub(super) fn tools(pool: &Arc<Pool>) -> [ToolDefinition; 2] {
-    let (read_pool, stage_pool) = (Arc::clone(pool), Arc::clone(pool));
+pub(super) fn tools(transcripts: &Transcripts) -> [ToolDefinition; 2] {
+    let (read, stage_pool) = (transcripts.clone(), Arc::clone(&transcripts.pool));
     [
         ToolDefinition::new("get_handoff", GET_HANDOFF, move |ctx, args| {
-            get_handoff(Arc::clone(&read_pool), ctx, args)
+            get_handoff(read.clone(), ctx, args)
         }),
         ToolDefinition::new("set_handoff", SET_HANDOFF, move |ctx, args| {
             set_handoff(Arc::clone(&stage_pool), ctx, args)
@@ -88,17 +88,21 @@ pub(super) fn tools(pool: &Arc<Pool>) -> [ToolDefinition; 2] {
 }
 
 async fn get_handoff(
-    pool: Arc<Pool>,
+    transcripts: Transcripts,
     ctx: ToolContext,
     args: GetHandoffArgs,
 ) -> Result<Value, ToolError> {
-    let caller = resolved_caller(&pool, &ctx).await?;
+    let pool = &transcripts.pool;
+    let caller = resolved_caller(pool, &ctx).await?;
+    let hub = transcripts
+        .host()
+        .and_then(|(host, config)| host.hub_transcripts(config.as_ref()));
     let selection = HandoffRead {
         agent_run_id: args.agent_run_id.as_deref(),
         failed_attempt_id: args.failed_attempt_id.as_deref(),
         reconcile_late_compact: args.reconcile_late_compact,
     };
-    handoff_read::get_handoff(&pool, caller, selection, None)
+    handoff_read::get_handoff(pool, caller, selection, None, hub.as_ref())
         .await
         .map_err(|error| failed(error.message()))
 }

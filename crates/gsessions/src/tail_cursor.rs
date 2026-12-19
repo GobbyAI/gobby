@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::transcript_mirror::{Effect, MirrorError};
 use crate::transcript_service::expand_user;
 use crate::transcripts::index::file_identity;
+use crate::transcripts::paths::TranscriptFolders;
 use crate::transcripts::raw_read::open_regular_io;
 use crate::turn_interrupt::TurnInterruptObserver;
 
@@ -32,6 +33,9 @@ pub enum CursorError {
     Unavailable,
     #[error("session has no transcript path")]
     NoPath,
+    /// The path is not a transcript of its source's own folder.
+    #[error("transcript is outside its source's folder")]
+    Refused,
     #[error("transcript is unavailable: {0}")]
     Open(#[source] io::Error),
     #[error("transcript became unavailable: {0}")]
@@ -55,7 +59,11 @@ pub struct TailCursor {
 
 impl TailCursor {
     /// Opens a cursor at the current end of a readable transcript.
-    pub fn at_eof(path: Option<&Path>) -> Result<Self, CursorError> {
+    pub fn at_eof(
+        _folders: &TranscriptFolders,
+        _source: &str,
+        path: Option<&Path>,
+    ) -> Result<Self, CursorError> {
         let path = expand_path(given_path(path)?);
         let (identity, offset, discard_partial) = inspect_end(&path).map_err(CursorError::Open)?;
         Ok(Self {
@@ -209,20 +217,22 @@ pub struct TurnObserver {
 impl TurnObserver {
     /// Opens a probe, or returns none for a provider that records no turn state.
     pub fn open(
+        folders: &TranscriptFolders,
         source: &str,
         path: Option<&Path>,
         observation: TurnObservation,
     ) -> Result<Option<Self>, CursorError> {
+        let at_eof = |path: Option<&Path>| TailCursor::at_eof(folders, source, path);
         let (provider, cursor) = match source {
-            "claude" => (Provider::Claude, TailCursor::at_eof(path)?),
-            "codex" => (Provider::Codex, TailCursor::at_eof(path)?),
+            "claude" => (Provider::Claude, at_eof(path)?),
+            "codex" => (Provider::Codex, at_eof(path)?),
             "grok" => {
                 let transcript = given_path(path)?;
                 if transcript.file_name().is_none() {
                     return Err(CursorError::NoPath);
                 }
                 let events = transcript.with_file_name(GROK_EVENTS_FILENAME);
-                (Provider::Grok, TailCursor::at_eof(Some(&events))?)
+                (Provider::Grok, at_eof(Some(&events))?)
             }
             _ => return Ok(None),
         };

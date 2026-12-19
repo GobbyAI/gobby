@@ -166,7 +166,11 @@ pub fn find_transcript_on_disk(
 }
 
 /// A readable stored transcript needs no discovery or association update.
-pub fn usable_hook_transcript(path: &Path) -> bool {
+pub fn usable_hook_transcript(
+    _folders: Option<&TranscriptFolders>,
+    _source: &str,
+    path: &Path,
+) -> bool {
     path != Path::new(MISSING_TRANSCRIPT_PATH) && readable_file(path)
 }
 

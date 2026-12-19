@@ -293,9 +293,9 @@ impl ToolFamily for SessionsTools {
             &self.flusher,
             self.terminals.as_ref(),
         ));
-        tools.extend(handoff::tools(&self.pool));
-        tools.extend(control::tools(&self.pool, self.composer_release.as_ref()));
         let transcripts = Transcripts::new(Arc::clone(&self.pool), self.transcripts.clone());
+        tools.extend(handoff::tools(&transcripts));
+        tools.extend(control::tools(&self.pool, self.composer_release.as_ref()));
         let message_reader = transcripts.clone();
         tools.push(ToolDefinition::new(
             "get_session_messages",

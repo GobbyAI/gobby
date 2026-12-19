@@ -18,6 +18,7 @@ use crate::{
         names_attempt, release_gate, restore_staged_handoff_locked, store_variables, text,
     },
     refs::python_uuid,
+    transcript_service::HubTranscripts,
 };
 
 #[derive(Clone, Copy)]
@@ -360,6 +361,7 @@ pub async fn inspect_reclaimed_compact(
     pool: &Pool,
     claim: &DeliveryClaim,
     started: DateTime<Utc>,
+    transcripts: Option<&HubTranscripts>,
 ) -> Result<RecoveredCompact, DomainError> {
     pool.transaction(None, async |tx| -> Result<_, TransactionError> {
         let row = tx
@@ -404,6 +406,7 @@ pub async fn inspect_reclaimed_compact(
             row.get(3),
             boundary_since,
             boundary_since + UNCONFIRMED_WINDOW,
+            transcripts,
         )
         .await
         {
@@ -425,6 +428,7 @@ pub async fn expire_unconfirmed_compact(
     session_id: Uuid,
     attempt_id: &str,
     now: DateTime<Utc>,
+    transcripts: Option<&HubTranscripts>,
 ) -> Result<CompactExpiry, DomainError> {
     pool.transaction(None, async |tx| -> Result<_, TransactionError> {
         let session = tx
@@ -479,6 +483,7 @@ pub async fn expire_unconfirmed_compact(
             session.get(2),
             authored,
             deadline,
+            transcripts,
         )
         .await
         {

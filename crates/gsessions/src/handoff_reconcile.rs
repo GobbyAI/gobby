@@ -16,6 +16,7 @@ use crate::handoff_state::{
     lock_variables, names_attempt, release_gate, store_variables, text,
 };
 use crate::refs::python_uuid;
+use crate::transcript_service::HubTranscripts;
 
 const DELIVERY_FAILURES: &str = "context_compact_handoff_delivery_failures";
 pub(crate) const NOTIFICATION: &str = "compact_notification_started_at";
@@ -44,6 +45,7 @@ pub(crate) async fn reconcile_late_compact(
     pool: &Pool,
     session_id: Uuid,
     attempt_id: &str,
+    transcripts: Option<&HubTranscripts>,
 ) -> Result<Option<Delivered>, HandoffError> {
     pool.transaction(None, async |tx| -> Result<_, HandoffError> {
         let session = tx
@@ -117,6 +119,7 @@ pub(crate) async fn reconcile_late_compact(
             external_id,
             authored,
             deadline,
+            transcripts,
         )
         .await;
         if !confirmed {
@@ -150,6 +153,7 @@ pub(crate) async fn has_compact_boundary(
     external_id: String,
     since: DateTime<Utc>,
     deadline: DateTime<Utc>,
+    _transcripts: Option<&HubTranscripts>,
 ) -> bool {
     if notification
         .and_then(Value::as_str)
