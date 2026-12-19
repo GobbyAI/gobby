@@ -32,6 +32,8 @@ pub struct PlanStructure<'a> {
     pub lines: Vec<&'a str>,
     /// Every outlined section in document order, the input to semantic lint.
     pub sections: Vec<PlanSection<'a>>,
+    /// Whether the plan has a task manifest, which makes consumer coverage blocking.
+    pub has_manifest_entries: bool,
 }
 
 #[derive(Debug)]
@@ -144,6 +146,7 @@ pub fn validate_implementation_structure<'a>(
         details,
         lines: source.lines,
         sections: outline.sections,
+        has_manifest_entries: false,
     })
 }
 

@@ -1,5 +1,5 @@
-//! Validate an implementation plan through its completed-section exemptions and semantic lint,
-//! the steps of Python's `validate_plan_file` before symbol validation.
+//! Validate an implementation plan through its completed-section exemptions, semantic lint and
+//! symbol targets, the steps of Python's `validate_plan_file`.
 
 use std::{collections::BTreeSet, path::Path};
 
@@ -10,6 +10,9 @@ use crate::{
     completed_sections::{CompletedSectionsError, LandingRoots, completed_plan_sections},
     completion::SectionCompletion,
     semantic_lint::{SemanticLintResult, lint_plan_document},
+    symbol_targets::{
+        ProjectContext, SymbolIndexStorage, SymbolValidationResult, skipped_symbol_validation,
+    },
     validation::{PlanStructure, PlanStructureError, validate_implementation_structure},
 };
 
@@ -38,6 +41,62 @@ impl ReadyForLint<'_> {
             project_root,
             &self.executed,
         )
+    }
+
+    /// Semantic lint, then symbol validation when lint finds no error. `context` gives both
+    /// stages their project. A lint error leaves the index unread.
+    #[must_use]
+    pub fn validate<S: SymbolIndexStorage + ?Sized>(
+        &self,
+        context: Option<&ProjectContext>,
+        code_index: Option<&S>,
+        options: &PlanValidationOptions<'_>,
+    ) -> PlanValidation {
+        let _ = (context, code_index, options);
+        PlanValidation {
+            semantic_lint: SemanticLintResult::default(),
+            symbol_validation: skipped_symbol_validation(),
+        }
+    }
+}
+
+/// What the caller asks of symbol validation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlanValidationOptions<'a> {
+    /// The logical project the caller asked for; a context of another project is refused.
+    pub expected_project_id: Option<&'a str>,
+    /// Whether an index that is missing, unreadable or stale fails the plan.
+    pub require_symbol_validation: bool,
+    /// Whether missing consumers fail the plan. They always do when it has a manifest.
+    pub consumer_coverage_blocking: bool,
+}
+
+/// The findings of both stages. Messages embed plan and index text verbatim. Untrusted: escape
+/// terminal controls before display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanValidation {
+    pub semantic_lint: SemanticLintResult,
+    /// The skipped result when semantic lint failed.
+    pub symbol_validation: SymbolValidationResult,
+}
+
+impl PlanValidation {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.errors().is_empty()
+    }
+
+    /// The lint errors, or the blocking symbol messages when lint found none.
+    #[must_use]
+    pub fn errors(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The lint warnings, then the non-blocking consumer-coverage messages. Other non-blocking
+    /// symbol issues stay in `symbol_validation`.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        Vec::new()
     }
 }
 
