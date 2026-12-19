@@ -284,7 +284,7 @@ impl ReplayNative<'_> {
             pool,
             status: &status,
             edits: &edits,
-            receipts: &receipts,
+            receipts: Some(&receipts),
             git: GitOperationOwnership::new(&git_host),
             services: &host,
             skills: &host,
