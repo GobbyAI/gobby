@@ -139,7 +139,8 @@ impl UsageBroadcast for HubUsage {
     }
 }
 
-/// Reads a session's `project#seq` reference by its id, and nothing else from the row.
+/// Reads a session's `project#seq` reference by its id: the project name, or the project id
+/// when the name is blank, and the sequence number. It reads nothing else from the row.
 struct HubSessionRefs {
     pool: Arc<Pool>,
 }
@@ -154,8 +155,8 @@ impl SessionRefRead for HubSessionRefs {
             };
             let read = client
                 .query_opt(
-                    "SELECT p.name, s.seq_num FROM sessions s
-                     JOIN projects p ON p.id = s.project_id WHERE s.id = $1",
+                    "SELECT s.project_id, p.name, s.seq_num FROM sessions s
+                     LEFT JOIN projects p ON p.id = s.project_id WHERE s.id = $1",
                     &[&session],
                 )
                 .await;
@@ -164,9 +165,19 @@ impl SessionRefRead for HubSessionRefs {
                 return None;
             };
             let row = row?;
-            let name: Option<String> = row.try_get(0).ok()?;
-            let seq: Option<i32> = row.try_get(1).ok()?;
-            Some(format!("{}#{}", name?, seq?))
+            let project: Uuid = row.try_get(0).ok()?;
+            let name: Option<String> = row.try_get(1).ok()?;
+            // A zero sequence number is no number, as Python's truthiness guard reads it.
+            let seq = row
+                .try_get::<_, Option<i32>>(2)
+                .ok()?
+                .filter(|seq| *seq != 0)?;
+            // A blank project name falls back to the project id.
+            let project = match name.as_deref().map(str::trim) {
+                Some(name) if !name.is_empty() => name.to_owned(),
+                _ => project.to_string(),
+            };
+            Some(format!("{project}#{seq}"))
         })
     }
 }

@@ -25,6 +25,9 @@ use crate::hook_handlers::session_start::response::StartEffect;
 const PROJECT: Uuid = Uuid::from_u128(0x26901000_0000_4000_8000_0000000000a1);
 const SESSION: Uuid = Uuid::from_u128(0x26901000_0000_4000_8000_0000000000b1);
 const UNNUMBERED: Uuid = Uuid::from_u128(0x26901000_0000_4000_8000_0000000000b2);
+const ZERO_SEQ: Uuid = Uuid::from_u128(0x26901000_0000_4000_8000_0000000000b3);
+const BLANK_PROJECT: Uuid = Uuid::from_u128(0x26901000_0000_4000_8000_0000000000a2);
+const BLANK_NAMED: Uuid = Uuid::from_u128(0x26901000_0000_4000_8000_0000000000b4);
 const EXTERNAL: &str = "l9-external";
 
 /// Every frame the lane hands the WebSocket feed.
@@ -129,6 +132,28 @@ async fn seed(pool: &Pool) -> anyhow::Result<()> {
             "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
              VALUES ($1, 'l9-unnumbered', $2, 'claude', $3, 'active')",
             &[&UNNUMBERED, &HUB, &PROJECT],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO sessions
+                 (id, external_id, machine_id, source, project_id, status, seq_num)
+             VALUES ($1, 'l9-zero-seq', $2, 'claude', $3, 'active', 0)",
+            &[&ZERO_SEQ, &HUB, &PROJECT],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, '   ')",
+            &[&BLANK_PROJECT],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO sessions
+                 (id, external_id, machine_id, source, project_id, status, seq_num)
+             VALUES ($1, 'l9-blank-named', $2, 'claude', $3, 'active', 3)",
+            &[&BLANK_NAMED, &HUB, &BLANK_PROJECT],
         )
         .await?;
     Ok(())
@@ -453,6 +478,41 @@ fn a_session_without_a_number_gets_no_reference() -> anyhow::Result<()> {
             Some(&json!(UNNUMBERED.to_string()))
         );
         assert_eq!(response.metadata.get("session_ref"), None);
+        Ok(())
+    })
+}
+
+/// The reference for `session`'s SessionStart, through the lane's observers.
+async fn reference(pool: &Arc<Pool>, session: Uuid) -> anyhow::Result<Option<Value>> {
+    let lane = bind(&handles(Arc::clone(pool), Arc::new(Frames::default())));
+    let mut start = hook(
+        HookEventType::SessionStart,
+        SessionSource::Claude,
+        json!({}),
+    );
+    start
+        .metadata
+        .insert("_platform_session_id".into(), json!(session.to_string()));
+    let mut response = HookResponse::default();
+    lane.observers().enrich(&start, &mut response, &[]).await?;
+    Ok(response.metadata.get("session_ref").cloned())
+}
+
+#[test]
+fn a_zero_sequence_number_gets_no_reference() -> anyhow::Result<()> {
+    run(async |pool| {
+        assert_eq!(reference(&pool, ZERO_SEQ).await?, None, "zero is no number");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_blank_project_name_falls_back_to_the_project_id() -> anyhow::Result<()> {
+    run(async |pool| {
+        assert_eq!(
+            reference(&pool, BLANK_NAMED).await?,
+            Some(json!(format!("{BLANK_PROJECT}#3")))
+        );
         Ok(())
     })
 }
