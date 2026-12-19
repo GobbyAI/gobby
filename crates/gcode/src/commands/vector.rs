@@ -310,6 +310,14 @@ pub(crate) fn clear_with_mode(
 /// happens with `full`, when every file is already synced, or when the
 /// collection is missing (its synced flags then describe nothing).
 pub fn rebuild(ctx: &Context, full: bool, format: Format) -> anyhow::Result<()> {
+    print_payload(&rebuild_payload(ctx, full)?, format)
+}
+
+/// [`rebuild`] without printing: the payload it would print.
+pub(crate) fn rebuild_payload(
+    ctx: &Context,
+    full: bool,
+) -> anyhow::Result<VectorLifecycleJsonPayload> {
     index_lock::with_exclusive_project_lock(ctx, || {
         let mut lifecycle = lifecycle_from_context(ctx)?;
         let mut conn = db::connect_readwrite(&ctx.database_url)?;
@@ -350,7 +358,7 @@ pub fn rebuild(ctx: &Context, full: bool, format: Format) -> anyhow::Result<()> 
             ));
         }
         let report = ProjectionSyncReport::ok(files_synced.min(file_paths.len()), output.symbols);
-        print_lifecycle_output(&output, report, format)
+        Ok(lifecycle_json_payload(&output, report))
     })
 }
 
@@ -464,10 +472,13 @@ fn print_lifecycle_output(
     report: ProjectionSyncReport,
     format: Format,
 ) -> anyhow::Result<()> {
-    let payload = lifecycle_json_payload(output, report);
+    print_payload(&lifecycle_json_payload(output, report), format)
+}
+
+fn print_payload(payload: &VectorLifecycleJsonPayload, format: Format) -> anyhow::Result<()> {
     match format {
-        Format::Json => output::print_json(&payload),
-        Format::Text => output::print_text(&serde_json::to_string(&payload)?),
+        Format::Json => output::print_json(payload),
+        Format::Text => output::print_text(&serde_json::to_string(payload)?),
     }
 }
 
