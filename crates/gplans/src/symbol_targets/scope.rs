@@ -58,6 +58,13 @@ pub struct ProjectContext {
 #[error("{0}")]
 pub struct IndexReadError(pub String);
 
+/// The fields of a project's index statistics that symbol validation reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedProject {
+    /// The checkout the index was built from; `None` when the record has none.
+    pub root_path: Option<String>,
+}
+
 /// The fields of an indexed file record that symbol validation reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedFile {
@@ -75,6 +82,10 @@ pub struct IndexedSymbol {
 
 /// The code-index reads symbol validation needs (Python's `SymbolIndexStorage`).
 pub trait SymbolIndexStorage {
+    /// This machine's index record for the project; `None` when it has no index.
+    fn get_project_stats(&self, project_id: &str)
+    -> Result<Option<IndexedProject>, IndexReadError>;
+
     /// The project's own record for the file; `None` when it has none or a local state
     /// records the file as deleted.
     fn get_file(

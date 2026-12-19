@@ -13,9 +13,9 @@ use std::{
 };
 
 use gobby_plans::symbol_targets::{
-    IndexReadError, IndexedFile, IndexedSymbol, SYMBOL_TARGET_ISSUE_CODES, SymbolIndexStorage,
-    SymbolTarget, SymbolValidationIssue, SymbolValidationScope, consumer_coverage_skip_reason,
-    consumer_coverage_skipped, validate_consumer_coverage,
+    IndexReadError, IndexedFile, IndexedProject, IndexedSymbol, SYMBOL_TARGET_ISSUE_CODES,
+    SymbolIndexStorage, SymbolTarget, SymbolValidationIssue, SymbolValidationScope,
+    consumer_coverage_skip_reason, consumer_coverage_skipped, validate_consumer_coverage,
 };
 
 const P1: &str = "p1";
@@ -80,6 +80,13 @@ impl Fake<'_> {
 }
 
 impl SymbolIndexStorage for Fake<'_> {
+    fn get_project_stats(
+        &self,
+        _project_id: &str,
+    ) -> Result<Option<IndexedProject>, IndexReadError> {
+        panic!("consumer coverage reads no project stats")
+    }
+
     fn get_file(
         &self,
         project_id: &str,
