@@ -145,10 +145,28 @@ struct Inner {
     state: Mutex<State>,
 }
 
+/// A connected channel: its configuration at activation and its adapter.
+#[derive(Clone)]
+pub struct ActiveChannel {
+    pub config: ChannelConfig,
+    pub adapter: Arc<dyn ChannelAdapter>,
+}
+
+/// Finds connected channels by name (Python's `_adapters` and `_channel_by_name`).
+pub trait ActiveChannels: Send + Sync {
+    fn active_channel(&self, name: &str) -> Option<ActiveChannel>;
+}
+
 /// The channels' adapter connections and their runtime state. Clones share one runtime.
 #[derive(Clone)]
 pub struct ChannelRuntime {
     inner: Arc<Inner>,
+}
+
+impl ActiveChannels for ChannelRuntime {
+    fn active_channel(&self, _name: &str) -> Option<ActiveChannel> {
+        None
+    }
 }
 
 impl ChannelRuntime {

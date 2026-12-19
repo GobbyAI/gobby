@@ -37,3 +37,4 @@ pub mod telegram_proxy;
 pub mod telegram_questions;
 mod telegram_stickers;
 pub mod webhook;
+pub mod webhook_ingress;
