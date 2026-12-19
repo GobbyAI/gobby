@@ -168,7 +168,8 @@ async fn serial_db_refused_publish_leaves_the_tool_held() -> Result<()> {
     Ok(())
 }
 
-/// Row 5: a store failure is an error for the lane, never an answer, and publishes nothing.
+/// Row 5: a store failure is an error for the lane, never an answer, and publishes nothing. The
+/// whole error chain is fixed text, with no database cause.
 #[tokio::test]
 async fn serial_db_store_failure_is_an_error_and_publishes_nothing() -> Result<()> {
     let db = Fixture::new().await?;
@@ -177,8 +178,16 @@ async fn serial_db_store_failure_is_an_error_and_publishes_nothing() -> Result<(
         .await?;
     let connections = Connections::new(false);
     let interactions = interactions(&db, &connections);
-    assert!(hold_tool(&interactions).await?.is_err());
-    assert!(interactions.pending_count(SESSION).await.is_err());
+    let held = hold_tool(&interactions).await?;
+    assert_eq!(
+        held.map_err(|error| format!("{error:#}")),
+        Err("pending interaction could not be stored".into())
+    );
+    let count = interactions.pending_count(SESSION).await;
+    assert_eq!(
+        count.map_err(|error| format!("{error:#}")),
+        Err("pending interactions could not be counted".into())
+    );
     assert_eq!(connections.published(), Vec::new());
     Ok(())
 }
