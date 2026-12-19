@@ -3475,6 +3475,7 @@ dependencies = [
  "gobby-ai",
  "gobby-core",
  "gobby-runtime",
+ "gobby-sessions",
  "gobby-tasks",
  "gobby-test-support",
  "hdbscan",

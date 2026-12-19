@@ -703,3 +703,148 @@ async fn review_task_memories_answers_a_search_fault_without_store_text() {
         }))
     );
 }
+
+/// One session's stored review queue and review records, as JSON text.
+async fn review_state(db: &gobby_test_support::database::RunDatabase, session: &str) -> String {
+    let (url, session) = (db.url().to_owned(), session.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let mut connection =
+            connect_readwrite_without_grant(&url).expect("open private test database");
+        connection
+            .query_one(
+                "SELECT jsonb_build_object(
+                     'pending', variables->'_memory_pending_task_reviews',
+                     'records', COALESCE(variables->'_memory_task_review_records', '[]'::jsonb),
+                     'delivered', variables->'_memory_review_stop_delivered'
+                 )::text
+                 FROM session_variables WHERE session_id = $1::text::uuid",
+                &[&session],
+            )
+            .expect("review state")
+            .get::<_, String>(0)
+    })
+    .await
+    .expect("read review state")
+}
+
+/// Regression witness: the closure is matched exactly, so a session queued on the same task
+/// under another `closed_at` keeps its entry and gets no record, while one queued on this
+/// closure is acknowledged.
+#[tokio::test]
+async fn review_task_memories_releases_only_the_exact_closure() {
+    let db = database(true).await;
+    identities(&db).await;
+    let (project, reviewer, task) = (uuid(0x171), uuid(0x271), uuid(0x371));
+    let (same, earlier) = (uuid(0x272), uuid(0x273));
+    let closure = format!("{task}:{CLOSED_AT}");
+    let stale = format!("{task}:2026-01-01T00:01:00+00:00");
+    execute(
+        &db,
+        Case {
+            project: &project,
+            sessions: &[(&reviewer, None), (&same, None), (&earlier, None)],
+            task: &task,
+            title: "Exact closure",
+            closed_by: Some(&reviewer),
+        }
+        .sql(),
+    )
+    .await;
+    execute(
+        &db,
+        format!(
+            "INSERT INTO session_variables (session_id, variables) VALUES
+                ('{same}', jsonb_build_object('_memory_pending_task_reviews', jsonb_build_array(
+                    jsonb_build_object('closure_id', '{closure}', 'task_id', '{task}',
+                                       'task_ref', '#1')))),
+                ('{earlier}', jsonb_build_object('_memory_pending_task_reviews', jsonb_build_array(
+                    jsonb_build_object('closure_id', '{stale}', 'task_id', '{task}',
+                                       'task_ref', '#1'))));"
+        ),
+    )
+    .await;
+    let family = started(&db).await;
+
+    let reply = review(
+        &family,
+        &caller(&project, &reviewer),
+        "#1",
+        SUMMARY,
+        &reviewer,
+    )
+    .await;
+    assert_eq!(
+        reply.as_ref().map(|reply| &reply["success"]),
+        Some(&json!(true))
+    );
+    let same_state: Value = serde_json::from_str(&review_state(&db, &same).await).expect("json");
+    assert_eq!(
+        same_state["records"]
+            .as_array()
+            .map(|records| records.iter().map(|r| r["closure_id"].clone()).collect()),
+        Some(vec![json!(closure)])
+    );
+    // Its queue is fully reviewed, which releases its post-close gate.
+    assert_eq!(same_state["delivered"], json!(true));
+    let earlier_state: Value =
+        serde_json::from_str(&review_state(&db, &earlier).await).expect("json");
+    assert_eq!(
+        earlier_state,
+        json!({
+            "pending": [{"closure_id": stale, "task_id": task, "task_ref": "#1"}],
+            "records": [],
+            "delivered": null
+        })
+    );
+}
+
+/// Regression witness: search reaches the caller's project and global memories only. A
+/// matching memory of another project is no candidate; the same text in the project, or
+/// global from elsewhere, is.
+#[tokio::test]
+async fn review_task_memories_searches_the_project_and_global_memories_only() {
+    let db = database(true).await;
+    identities(&db).await;
+    let (project, elsewhere) = (uuid(0x181), uuid(0x182));
+    let (session, task) = (uuid(0x281), uuid(0x381));
+    let [own, shared, foreign] = [0x481, 0x482, 0x483].map(uuid);
+    execute(
+        &db,
+        Case {
+            project: &project,
+            sessions: &[(&session, None)],
+            task: &task,
+            title: "Osprey tally",
+            closed_by: Some(&session),
+        }
+        .sql(),
+    )
+    .await;
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES ('{elsewhere}', 'review elsewhere');
+             INSERT INTO memories (id, project_id, is_global, memory_type, content, tags) VALUES
+                ('{own}', '{project}', false, 'fact', 'Osprey tally recount.', '[]'::jsonb),
+                ('{shared}', '{elsewhere}', true, 'fact', 'Osprey tally method.', '[]'::jsonb),
+                ('{foreign}', '{elsewhere}', false, 'fact', 'Osprey tally notes.', '[]'::jsonb);"
+        ),
+    )
+    .await;
+    let family = started(&db).await;
+
+    let reply = review(
+        &family,
+        &caller(&project, &session),
+        "#1",
+        "Osprey tally recount.",
+        &session,
+    )
+    .await;
+    let mut found: Vec<String> = candidates(reply.as_ref())
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    found.sort();
+    assert_eq!(found, vec![own, shared]);
+}

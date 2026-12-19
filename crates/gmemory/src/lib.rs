@@ -294,6 +294,12 @@ impl MemoryFamily {
             let store = self.state().get().filter(|_| self.records_bound)?;
             return Some(mcp::surface::surface_memories(store, context, &arguments).await);
         }
+        if tool == mcp::review_closure::REVIEW_TASK_MEMORIES {
+            let store = self.state().get().filter(|_| self.records_bound)?;
+            return Some(
+                mcp::review_closure::review_task_memories(store, context, &arguments).await,
+            );
+        }
         if self.records_bound
             && let Some(tool) = mcp::backup_tools::BackupTool::from_name(tool)
         {
