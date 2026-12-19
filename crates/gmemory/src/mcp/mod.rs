@@ -14,5 +14,6 @@ pub mod review_record;
 pub mod review_retire;
 pub mod review_tools;
 pub(crate) mod scope;
+pub(crate) mod surface;
 mod write_requests;
 pub(crate) mod write_tools;

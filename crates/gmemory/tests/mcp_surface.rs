@@ -47,7 +47,7 @@ const LESSON: &str = "00000000-0000-4000-8000-00000000e503";
 const ELSEWHERE: &str = "00000000-0000-4000-8000-00000000e504";
 const SIX_WORDS: &str = "Where is the lighthouse lamp kept";
 const FIVE_WORDS: &str = "Where is the lighthouse kept";
-/// Six words, and a lifecycle instruction under twelve words: not substantive, so the turn
+/// Seven words, over the six-word floor, and a lifecycle instruction under twelve words: not substantive, so the turn
 /// searches the session's last assistant message instead (prompt_triage.py:75-93).
 const LIFECYCLE: &str = "please close the task for this session";
 
