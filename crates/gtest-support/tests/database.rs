@@ -833,6 +833,34 @@ fn a_template_for_another_assets_hash_is_not_version_checked() {
     run.teardown().expect("teardown");
 }
 
+/// The replacement is checked before the stale template is touched, so a refused rebuild
+/// changes nothing, and it is not tried again.
+#[test]
+fn a_refused_rebuild_keeps_the_existing_template() {
+    let Some(url) = test_hub_url() else {
+        return;
+    };
+    let admin = maintenance_url(&url);
+    let guard = strict_guard(&url);
+    let (hash, expected) = pinned_schema();
+    let template = PrivateTemplate::new(&admin, &hash);
+    let planted = template.plant(&guard, expected - 1);
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let error = start_migrated_run_database(
+        &guard,
+        template.protocol,
+        &hash,
+        initializer(expected - 2, &calls),
+    )
+    .map(|run| run.name().map(str::to_owned))
+    .expect_err("a rebuild at the wrong version is refused");
+
+    assert!(matches!(error, DatabaseError::Template(_)), "{error}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(template.oid(), Some(planted));
+}
+
 #[test]
 fn an_initializer_at_another_schema_version_publishes_nothing() {
     let Some(url) = test_hub_url() else {
