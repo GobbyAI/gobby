@@ -2,6 +2,8 @@
 //! Dormant: no periodic step registers a job until the family is activated.
 
 pub mod breaker;
+pub mod child;
+pub mod maintenance;
 mod run;
 pub mod sync;
 pub mod sync_hub;
