@@ -29,6 +29,10 @@ pub enum AdapterError {
     /// (`src/gobby/communications/lifecycle.py:49-66`).
     #[error("platform unavailable: {0}")]
     Transient(String),
+    /// A verified push whose payload cannot be read (the `ValueError` of Python's
+    /// `parse_webhook`). The platform need not send it again.
+    #[error("malformed webhook payload")]
+    Malformed,
     /// The adapter does not offer this operation (Python's `NotImplementedError`).
     #[error("operation not supported by this adapter")]
     Unsupported,
