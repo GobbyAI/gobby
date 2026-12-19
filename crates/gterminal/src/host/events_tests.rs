@@ -163,6 +163,126 @@ mod handover {
         let (ack, _) = legacy.subscribe(Some(1)).await;
         assert_eq!(ack["composer_floor"], 2);
     }
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Restores `value` and returns every line the restore logged.
+    fn restore_logged(epoch: &str, generation: u64, value: Value) -> Vec<String> {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_target(false)
+            .without_time()
+            .finish();
+        let carried: CarriedEvents = serde_json::from_value(value).unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            HostEvents::restore(epoch.into(), 1024 * 1024, generation, carried).unwrap()
+        });
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    const CANARY: &str = "pane-secret";
+
+    fn secret_input() -> InputActivity {
+        InputActivity {
+            terminal_id: CANARY.into(),
+            host_terminal_id: CANARY.into(),
+            ..activity()
+        }
+    }
+
+    /// Requires exactly `expected` (level, message, every field) and no carried id.
+    fn assert_logged(lines: &[String], expected: &[String]) {
+        let trimmed: Vec<_> = lines.iter().map(|line| line.trim_start()).collect();
+        assert_eq!(trimmed, expected, "{lines:?}");
+        assert!(lines.iter().all(|line| !line.contains(CANARY)), "{lines:?}");
+    }
+
+    fn restored_line(generation: u64, cursor: u64, floor: u64, checkpoint: &str) -> String {
+        format!(
+            "INFO event log restored epoch=e generation={generation} cursor={cursor} \
+             composer_floor={floor} resume_gap={} checkpoint={checkpoint}",
+            floor > cursor
+        )
+    }
+
+    #[tokio::test]
+    async fn composer_restore_logs_its_resume_inputs_once() {
+        let events = HostEvents::new("e".into(), 1024 * 1024);
+        events
+            .emit_input_activity(secret_input(), || Ok(()))
+            .await
+            .unwrap();
+        let lines = restore_logged("e", 2, capture(events).await);
+        assert_logged(&lines, &[restored_line(2, 1, 0, "checkpoint")]);
+
+        let write = json!({
+            "event": "control_write", "terminal_id": CANARY, "host_terminal_id": CANARY,
+            "epoch": "e", "seq": 5, "connection_id": "e:1:7"
+        });
+        let exit = json!({
+            "event": "terminal_exited", "epoch": "e", "seq": 6, "terminal_id": CANARY
+        });
+        let lines = restore_logged("e", 2, json!({"cursor": 6, "ring": [write, exit]}));
+        assert_logged(&lines, &[restored_line(2, 6, 5, "anchor")]);
+    }
+
+    #[tokio::test]
+    async fn composer_restore_fallback_logs_one_fixed_reason() {
+        let events = HostEvents::new("e".into(), 1024 * 1024);
+        events
+            .emit_input_activity(secret_input(), || Ok(()))
+            .await
+            .unwrap();
+        let saved = capture(events).await;
+        let damaged = |field: &str, value: Value| {
+            let mut damaged = saved.clone();
+            damaged["composer_history"]["changes"][field] = value;
+            damaged
+        };
+        let mut foreign = saved.clone();
+        foreign["ring"][0]["epoch"] = json!("other");
+        let cases = [
+            ("ring_invalid", 2, foreign),
+            (
+                "checkpoint_unreadable",
+                2,
+                damaged("last", json!({CANARY: -1})),
+            ),
+            (
+                "checkpoint_out_of_bounds",
+                2,
+                damaged("last", json!({CANARY: 2})),
+            ),
+            ("checksum_miss", 3, saved.clone()),
+            ("anchor_miss", 2, json!({"cursor": 1, "ring": []})),
+        ];
+        for (reason, generation, value) in cases {
+            let lines = restore_logged("e", generation, value);
+            assert_logged(
+                &lines,
+                &[
+                    format!("WARN composer history fallback reason={reason}"),
+                    restored_line(generation, 1, 2, "fallback"),
+                ],
+            );
+        }
+    }
 }
 
 #[tokio::test]

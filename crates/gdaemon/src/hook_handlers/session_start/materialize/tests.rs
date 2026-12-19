@@ -827,7 +827,13 @@ async fn ineligible_resume_refuses_before_read_or_activation() {
         &script,
     )
     .await;
-    assert!(matches!(result, Ok(MaterializedStart::Refuse(_))));
+    // S21: Python's rebind returning nothing raises this text, and the start blocks with it
+    // (src/gobby/hooks/event_handlers/_session_start/handoff.py:248, flow.py:374-376).
+    let expected = format!("Session {SESSION} is ineligible for explicit resume");
+    assert!(
+        matches!(&result, Ok(MaterializedStart::Refuse(reason)) if *reason == expected),
+        "{result:?}"
+    );
     script.assert_exhausted();
 }
 
@@ -944,7 +950,49 @@ async fn absent_compact_write_target_blocks_before_activation() {
         &script,
     )
     .await;
-    assert!(matches!(result, Ok(MaterializedStart::Refuse(_))));
+    // S22: Python blocks a compact start whose reactivation returned no session id
+    // (src/gobby/hooks/event_handlers/_session_start/flow.py:412-416), with this text.
+    assert!(
+        matches!(
+            &result,
+            Ok(MaterializedStart::Refuse(reason))
+                if reason == "Compact reactivation did not return a session ID."
+        ),
+        "{result:?}"
+    );
+    script.assert_exhausted();
+}
+
+/// Parity (operator Q1, lead 5909dc81): when the compact identity lookup fails, Python keeps
+/// source compact with no session (handoff.py:89-90, :113-119) and registers a new session
+/// (flow.py:382-401). Native must allow and register; it must not refuse as unverified.
+#[tokio::test]
+async fn compact_without_a_selected_row_registers_a_new_session() {
+    let source = SessionSource::Claude;
+    let mut event = start(source, EXTERNAL, "compact");
+    let mut calls = vec![
+        derive(EXTERNAL, None),
+        Call::Register {
+            prior: None,
+            predecessor: None,
+        },
+        Call::Read(SESSION),
+    ];
+    calls.extend(common_effects(false, false, false));
+    let script = Script::new(calls, materialized(EXTERNAL, source));
+
+    let result = materialize_session_start(
+        &mut event,
+        &scope(),
+        select(StartMode::Compact, None, None),
+        &script,
+    )
+    .await;
+
+    assert_eq!(
+        result,
+        Ok(ready(EXTERNAL, source, StartMode::Compact, false))
+    );
     script.assert_exhausted();
 }
 
