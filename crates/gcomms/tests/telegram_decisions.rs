@@ -247,6 +247,15 @@ impl FakeComms {
         row.metadata_json[key] = value;
     }
 
+    fn remove_meta(&self, id: Uuid, key: &str) {
+        let mut state = self.state();
+        let row = state.rows.get_mut(&id).expect("stored row");
+        row.metadata_json
+            .as_object_mut()
+            .expect("object metadata")
+            .remove(key);
+    }
+
     fn answers(&self) -> Vec<CommsMessage> {
         let state = self.state();
         state
@@ -2412,15 +2421,11 @@ async fn settle_with(
     (routed, message)
 }
 
-/// Asserts that settlement only classified the click: it did no lookup, read no stored
-/// message, left the click's metadata as built, and published nothing.
+/// Asserts that settlement only classified the click: it made no store or ledger call at all
+/// (no lookup, read or write), left the click's metadata as built, and published nothing.
 fn assert_untouched(fx: &Fixture, before: &Value, after: &CommsMessage) {
     let ops = fx.comms.ops();
-    assert!(
-        !ops.iter()
-            .any(|op| op.starts_with("lookup") || op.starts_with("get_message")),
-        "settle read stored state: {ops:?}"
-    );
+    assert!(ops.is_empty(), "settle touched stored state: {ops:?}");
     assert_eq!(&after.metadata_json, before);
     assert!(after.metadata_json.get("callback_decision_id").is_none());
     assert!(fx.publisher.published().is_empty());
@@ -2469,27 +2474,35 @@ async fn click_without_telegram_only_reports_whether_it_is_ok() {
 // status, advances no generation and marks nothing shown (static gobby#23407 vector c).
 #[tokio::test]
 async fn answer_without_a_chat_id_shows_no_status() {
-    let fx = fixture();
-    let answer_id = fx.answered_with("failed").await;
-    fx.comms.set_meta(answer_id, "chat_id", json!(""));
-    let published = fx.publisher.published().len();
-    let generation = fx.generation_of(SOURCE_ID);
-    fx.comms.clear_ops();
+    // The stored answer's chat_id is absent, or present and empty.
+    for absent in [true, false] {
+        let fx = fixture();
+        let answer_id = fx.answered_with("failed").await;
+        if absent {
+            fx.comms.remove_meta(answer_id, "chat_id");
+        } else {
+            fx.comms.set_meta(answer_id, "chat_id", json!(""));
+        }
+        let published = fx.publisher.published().len();
+        let generation = fx.generation_of(SOURCE_ID);
+        fx.comms.clear_ops();
 
-    fx.show_status(answer_id).await.expect("status");
+        fx.show_status(answer_id).await.expect("status");
 
-    assert_eq!(fx.publisher.published().len(), published);
-    assert_eq!(fx.generation_of(SOURCE_ID), generation);
-    assert!(
-        fx.comms
-            .meta(answer_id)
-            .get("answer_status_shown")
-            .is_none()
-    );
-    let ops = fx.comms.ops();
-    assert!(
-        !ops.iter()
-            .any(|op| op.starts_with("advance") || op.starts_with("shown")),
-        "status advanced or marked: {ops:?}"
-    );
+        assert_eq!(fx.publisher.published().len(), published, "absent {absent}");
+        assert_eq!(fx.generation_of(SOURCE_ID), generation, "absent {absent}");
+        assert!(
+            fx.comms
+                .meta(answer_id)
+                .get("answer_status_shown")
+                .is_none(),
+            "absent {absent}"
+        );
+        let ops = fx.comms.ops();
+        assert!(
+            !ops.iter()
+                .any(|op| op.starts_with("advance") || op.starts_with("shown")),
+            "status advanced or marked (absent {absent}): {ops:?}"
+        );
+    }
 }
