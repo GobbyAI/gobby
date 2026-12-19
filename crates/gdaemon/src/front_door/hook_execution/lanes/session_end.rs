@@ -1,5 +1,6 @@
-//! The session-end lane: the session processor slot and the end services. Unbound: no
-//! processor, as the door has none today, and every end service refuses as unbound.
+//! The session-end lane: the session processor slot and the end services. The lane builds the
+//! processor over its own host; building it starts no poll loop and registers no session.
+//! Every end service still refuses as unbound.
 
 use std::sync::Arc;
 
@@ -13,9 +14,27 @@ use crate::hook_handlers::composer::end_ports::{EndRun, EndServices};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::session_end::{SessionEndStep, SessionEndTerminal};
 use crate::hook_session_end::SessionEndTermination;
+use crate::lifecycle::worker_handshake::WorkerChannel;
+use crate::lifecycle::worker_ops::WorkerOps;
 
-pub(super) fn processor(_handles: &LaneHandles) -> Option<Arc<Processor>> {
-    None
+mod host;
+#[cfg(test)]
+mod tests;
+
+pub(super) fn processor(handles: &LaneHandles) -> Option<Arc<Processor>> {
+    processor_with(handles, WorkerOps::clone(&handles.worker_ops))
+}
+
+/// The processor whose transcript mirror reaches the worker through `ops`.
+fn processor_with<C: WorkerChannel + Send + Sync + 'static>(
+    handles: &LaneHandles,
+    ops: WorkerOps<C>,
+) -> Option<Arc<Processor>> {
+    // The transcript-processing job's index cache (sessions_jobs.rs); the processor keeps its
+    // own indexes below it.
+    let cache_dir = handles.home.join("cache").join("transcript-indexes");
+    let host = host::EndProcessorHost::new(handles, ops);
+    Some(Arc::new(Processor::new(Arc::new(host), cache_dir)))
 }
 
 pub(super) fn end_services(_handles: &LaneHandles) -> Arc<dyn EndServices + Send + Sync> {
