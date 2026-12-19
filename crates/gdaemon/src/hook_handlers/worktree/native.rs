@@ -248,11 +248,24 @@ impl<'a, R: Registry> LocalWorktrees<'a, R> {
         } else if path_exists(request.path)? {
             return Err(refusal("Cannot roll back an unverified checkout"));
         }
-        self.drop_new_branch(request, &reference)
+        if request.mode == BranchMode::Create && branch_tip(repo, &reference)?.is_some() {
+            self.scope.check_repo(repo)?;
+            if registrations(repo)?
+                .iter()
+                .any(|entry| entry.branch.as_deref() == Some(reference.as_str()))
+            {
+                return Err(refusal("Checkout branch is still in use"));
+            }
+            checked_git(
+                repo,
+                &["update-ref", "--no-deref", "-d", &reference, commit],
+            )?;
+        }
+        Ok(())
     }
 
     /// Python's plain removal of a checkout whose create failed its own check
-    /// (`_lifecycle.py:178-191`), also when its branch has moved. The caller holds the lock.
+    /// (`_lifecycle.py:178-191`). The branch stays, moved or not. The caller holds the lock.
     fn undo_add(&self, request: &CreateCheckout<'_>, reference: &str) -> Effect<()> {
         let repo = self.scope.repository;
         if let Some(entry) = registration(repo, request.path)? {
@@ -263,25 +276,6 @@ impl<'a, R: Registry> LocalWorktrees<'a, R> {
             remove_registration(repo, request.path, ROLLBACK_REMOVE_DEADLINE)?;
         } else if path_exists(request.path)? {
             return Err(refusal("Cannot roll back an unverified checkout"));
-        }
-        self.drop_new_branch(request, reference)
-    }
-
-    /// Delete the branch this create made. One that has moved holds new commits and stays.
-    fn drop_new_branch(&self, request: &CreateCheckout<'_>, reference: &str) -> Effect<()> {
-        let repo = self.scope.repository;
-        let commit = request.base.commit.as_str();
-        if request.mode == BranchMode::Create
-            && branch_tip(repo, reference)?.as_deref() == Some(commit)
-        {
-            self.scope.check_repo(repo)?;
-            if registrations(repo)?
-                .iter()
-                .any(|entry| entry.branch.as_deref() == Some(reference))
-            {
-                return Err(refusal("Checkout branch is still in use"));
-            }
-            checked_git(repo, &["update-ref", "--no-deref", "-d", reference, commit])?;
         }
         Ok(())
     }
@@ -517,7 +511,12 @@ fn run_git_child(
     let (status, capture) = match run_blocking(spec, Instant::now() + deadline) {
         RunOutcome::Exited { code, capture, .. } => (GitExit::Code(code), capture),
         RunOutcome::Signaled { capture, .. } => (GitExit::Signaled, capture),
-        RunOutcome::TimedOut { .. } => return Err(refusal("Git command timed out")),
+        RunOutcome::TimedOut { .. } => {
+            return Err(WorktreeFailure(format!(
+                "Git command timed out after {}s",
+                deadline.as_secs()
+            )));
+        }
         _ => return Err(refusal("Git command could not run")),
     };
     Ok((

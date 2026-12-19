@@ -366,6 +366,48 @@ fn missing_checkout_outside_the_root_is_replaced_while_a_session_is_bound_to_it(
 }
 
 #[test]
+fn clearing_a_branch_leaves_another_missing_checkout_registered() {
+    let fixture = Fixture::new();
+    fixture.add();
+    let other = fixture.root.join("other");
+    git(
+        &fixture.project.repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "other",
+            other.to_str().expect("fixture path"),
+            &fixture.base.commit,
+        ],
+    );
+    for checkout in [&fixture.checkout, &other] {
+        fs::remove_dir_all(checkout).expect("remove disposable fixture directory");
+    }
+    let registry = Records::default();
+    fixture
+        .adapter(&registry)
+        .clear_missing_branch("other", &fixture.base.commit)
+        .expect("clear the named branch only");
+    assert!(fixture.listed());
+    let listed = git(&fixture.project.repo, &["worktree", "list", "--porcelain"]);
+    assert!(!listed.contains("refs/heads/other"), "{listed}");
+}
+
+#[test]
+fn a_git_call_past_its_deadline_names_the_seconds() {
+    let fixture = Fixture::new();
+    let error = run_git_child(
+        &fixture.project.repo,
+        &["-c", "alias.wait=!sleep 30", "wait"],
+        Duration::from_secs(1),
+        git_environment(),
+    )
+    .expect_err("the call outlives its deadline");
+    assert_eq!(error.0, "Git command timed out after 1s");
+}
+
+#[test]
 fn clearing_a_branch_preserves_a_present_linked_or_moved_checkout() {
     let fixture = Fixture::new();
     fixture.add();
@@ -614,7 +656,6 @@ fn failed_post_add_verification_rolls_back_and_answers_as_python() {
                 &["branch", BRANCH, &fixture.base.commit],
             );
         }
-        let prior_tip = fixture.branch();
         let request = fixture.create(mode);
 
         let error = adapter
@@ -626,10 +667,10 @@ fn failed_post_add_verification_rolls_back_and_answers_as_python() {
         assert_eq!(error.0, "Destination branch moved after fork selection");
         assert!(!fixture.listed());
         assert!(!fixture.checkout.exists());
-        assert_eq!(fixture.branch(), prior_tip);
-        adapter
-            .rollback_checkout(&request)
-            .expect("a later rollback finds nothing left to undo");
+        assert_eq!(
+            fixture.branch().as_deref(),
+            Some(fixture.base.commit.as_str())
+        );
     }
 }
 
@@ -723,7 +764,10 @@ fn completed_add_with_capture_error_rolls_back() {
     assert!(error.0.contains("Git command output unavailable"));
     assert!(!fixture.listed());
     assert!(!fixture.checkout.exists());
-    assert_eq!(fixture.branch(), None);
+    assert_eq!(
+        fixture.branch().as_deref(),
+        Some(fixture.base.commit.as_str())
+    );
 }
 
 #[test]
