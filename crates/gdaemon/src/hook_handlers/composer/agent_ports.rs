@@ -245,18 +245,20 @@ impl AgentTurns for NativeAgent<'_> {
     }
 }
 
-/// The subagent counter after `action`, from its stored value. A reset gives 0.
+/// The subagent counter after `action`, from its stored value: a non-integer stored value
+/// counts as 0, the delta applies first, and the result clamps at 0, as Python's
+/// `max(0, stored + delta)` does. A reset gives 0.
 pub(crate) fn subagent_count(stored: Option<&Value>, action: &AgentSessionAction<'_>) -> i64 {
-    let prior = stored.and_then(Value::as_i64).unwrap_or(0).max(0);
-    match action {
-        AgentSessionAction::AdjustSubagents(SubagentAdjustment::Increment) => {
-            prior.saturating_add(1)
-        }
-        AgentSessionAction::AdjustSubagents(SubagentAdjustment::Decrement) => {
-            prior.saturating_sub(1).max(0)
-        }
-        _ => 0,
-    }
+    let delta = match action {
+        AgentSessionAction::AdjustSubagents(SubagentAdjustment::Increment) => 1,
+        AgentSessionAction::AdjustSubagents(SubagentAdjustment::Decrement) => -1,
+        _ => return 0,
+    };
+    stored
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .saturating_add(delta)
+        .max(0)
 }
 
 fn unavailable() -> HandlerError {

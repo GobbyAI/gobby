@@ -9,7 +9,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
-use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -86,6 +86,10 @@ fn pool(url: &str) -> Result<Arc<Pool>> {
 async fn database() -> Result<(RunDatabase, Arc<Pool>)> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    anyhow::ensure!(
+        guard.mode == GuardMode::TestHub,
+        "use the isolated test hub"
+    );
     let database = tokio::task::spawn_blocking(move || {
         let identity = schema_identity();
         start_migrated_run_database(
