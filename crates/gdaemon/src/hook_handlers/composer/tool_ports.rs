@@ -23,8 +23,11 @@ use uuid::Uuid;
 
 use super::provider_recovery::{WakeBinding, still_admitted};
 use crate::{
-    front_door::hook_runtime::git_operation_ownership::{
-        GitOperationError, GitOperationOwnership, GitOperationScope,
+    front_door::{
+        hook_execution::lanes::TurnComposer,
+        hook_runtime::git_operation_ownership::{
+            GitOperationError, GitOperationOwnership, GitOperationScope,
+        },
     },
     hook_edit_owners::{EditReservationError, HookEditOwner, HookEditScope, is_named_edit},
     hook_handlers::{
@@ -63,6 +66,7 @@ pub trait ToolServices: Sync {
 pub struct NativeTools<'a, B, L> {
     pub pool: &'a Pool,
     pub status: &'a StatusSink,
+    pub turns: &'a dyn TurnComposer,
     pub edits: &'a HookEditOwner<'a, B>,
     /// `None` records no shell receipts, so shell writes go unattributed, until the tool
     /// attribution lane supplies an owner.
@@ -159,7 +163,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
         transition: BeforeToolTurn,
     ) -> BoxFut<'a, Result<(), HandlerError>> {
         Box::pin(async move {
-            self.admitted(session).await?;
+            let owner = self.admitted(session).await?;
             let event = self.correlated(event);
             let evidence = project_turn_evidence(&event).map_err(|_| unavailable())?;
             match transition {
@@ -190,14 +194,11 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
                     .await
                 }
                 BeforeToolTurn::Finish => {
-                    resumed_work(
-                        self.pool,
-                        session,
-                        evidence,
-                        Some(ResumedTool::Finish),
-                        self.status.clone(),
-                    )
-                    .await
+                    return self
+                        .turns
+                        .resume(owner, evidence, Some(ResumedTool::Finish))
+                        .await
+                        .map_err(|_| unavailable());
                 }
             }
             .map_err(|_| unavailable())?;

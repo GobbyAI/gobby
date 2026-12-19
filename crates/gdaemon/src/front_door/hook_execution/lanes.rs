@@ -73,6 +73,8 @@ mod worktree;
 pub use observation::ObservationLane;
 pub use tool::LaneToolServices;
 pub use tool_attribution::LaneShellLedger;
+#[cfg(test)]
+pub(crate) use turns::composer_without_worker;
 pub use worktree::WorktreeLane;
 
 /// The handles serve hands every lane, inserted once by the hook door's install and cloned

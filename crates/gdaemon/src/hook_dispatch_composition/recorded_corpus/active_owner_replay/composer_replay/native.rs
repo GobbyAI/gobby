@@ -1,7 +1,10 @@
 use super::{ports::*, *};
 use crate::{
-    front_door::hook_runtime::git_operation_ownership::{
-        GitOperationOwnership, GitOperationScope, HubGitOperationHost,
+    front_door::{
+        hook_execution::lanes::composer_without_worker,
+        hook_runtime::git_operation_ownership::{
+            GitOperationOwnership, GitOperationScope, HubGitOperationHost,
+        },
     },
     hook_cli_claim_store::HookCliClaimStore,
     hook_edit_owners::HookEditOwner,
@@ -283,9 +286,11 @@ impl ReplayNative<'_> {
             },
             self.deadline,
         );
+        let turns = composer_without_worker(Arc::clone(pool), status.clone());
         let tools = NativeTools {
             pool,
             status: &status,
+            turns: &turns,
             edits: &edits,
             receipts: Some(&receipts),
             git: GitOperationOwnership::new(&git_host),
