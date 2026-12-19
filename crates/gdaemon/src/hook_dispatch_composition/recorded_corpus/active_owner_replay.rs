@@ -356,6 +356,7 @@ fn replay_inner(
                         archive_dir: checkout.join("archives"),
                         transcript_permits: Arc::new(Semaphore::new(1)),
                         config: config.clone(),
+                        native_failures: Default::default(),
                     },
                 )),
                 pulse: ActivityPulse::default(),
