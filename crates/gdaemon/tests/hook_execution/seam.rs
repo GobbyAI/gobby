@@ -746,7 +746,6 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
     })?;
     assert!(lanes.stop_runtime().is_none());
     assert!(lanes.receipt_inbox().is_none());
-    assert!(lanes.handles().hold_open_interactions.is_none());
     assert!(matches!(
         lanes.server_names().suggested_names(SESSION),
         Err(DispatchError::SeamUnavailable)

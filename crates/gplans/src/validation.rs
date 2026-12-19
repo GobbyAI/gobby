@@ -4,9 +4,10 @@ use regex::Regex;
 
 use crate::document::{
     PlanArtifactKind, PlanDecodingError, PlanIdentityError, PlanKind, PlanManifestError,
-    PlanManifestInvariantError, PlanOutlineError, PlanSectionDetailError, PlanSectionDetails,
-    PlanSectionKind, collect_draft_manifest, collect_section_details, collect_section_outline,
-    compute_fence_mask, decode_plan, resolve_plan_identity, validate_manifest_invariants,
+    PlanManifestInvariantError, PlanOutlineError, PlanSection, PlanSectionDetailError,
+    PlanSectionDetails, PlanSectionKind, collect_draft_manifest, collect_section_details,
+    collect_section_outline, compute_fence_mask, decode_plan, resolve_plan_identity,
+    validate_manifest_invariants,
 };
 
 static CATEGORY_ANNOTATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -27,6 +28,10 @@ pub struct PlanStructure<'a> {
     pub deliverable_count: usize,
     /// Acceptance details of the accepted deliverable sections.
     pub details: PlanSectionDetails<'a>,
+    /// The decoded plan lines, the input to semantic lint.
+    pub lines: Vec<&'a str>,
+    /// Every outlined section in document order, the input to semantic lint.
+    pub sections: Vec<PlanSection<'a>>,
 }
 
 #[derive(Debug)]
@@ -137,6 +142,8 @@ pub fn validate_implementation_structure<'a>(
         phases,
         deliverable_count,
         details,
+        lines: source.lines,
+        sections: outline.sections,
     })
 }
 

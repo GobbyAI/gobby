@@ -17,6 +17,7 @@ mod endpoint_evidence;
 mod grant;
 mod handshake;
 pub mod json;
+pub mod maintenance_grant;
 pub mod managed;
 pub mod notice;
 mod presentation;
