@@ -26,6 +26,7 @@ pub mod start_authority;
 pub mod stop_ports;
 pub mod tool_ports;
 pub mod worker_compact;
+pub mod worker_handoff;
 pub mod worktree_ports;
 
 /// A single admitted delivery's native lane adapters.

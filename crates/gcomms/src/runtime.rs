@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use gobby_core::postgres_pool::{Pool, PoolError};
+use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use gobby_core::redaction::redact_and_bound;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
@@ -505,23 +505,31 @@ fn activation_transient(error: &ActivationError) -> bool {
 /// A hub outage, which the retry outlasts (Python's `is_pool_unavailable`).
 fn store_outage(error: &StoreError) -> bool {
     match error {
-        StoreError::Pool(pool) => matches!(
-            pool,
-            PoolError::AcquireTimeout
-                | PoolError::Unavailable { .. }
-                | PoolError::RuntimeRoleUnavailable { .. }
-        ),
-        StoreError::Read(error) => match error.code() {
-            Some(state) => {
-                let code = state.code();
-                ["08", "40", "53"]
-                    .iter()
-                    .any(|class| code.starts_with(class))
-                    || OUTAGE_SQLSTATES.contains(&code)
+        StoreError::Pool(pool) | StoreError::Transaction(TransactionError::Pool(pool)) => {
+            matches!(
+                pool,
+                PoolError::AcquireTimeout
+                    | PoolError::Unavailable { .. }
+                    | PoolError::RuntimeRoleUnavailable { .. }
+            )
+        }
+        StoreError::Read(error) | StoreError::Transaction(TransactionError::Server(error)) => {
+            match error.code() {
+                Some(state) => {
+                    let code = state.code();
+                    ["08", "40", "53"]
+                        .iter()
+                        .any(|class| code.starts_with(class))
+                        || OUTAGE_SQLSTATES.contains(&code)
+                }
+                None => error.is_closed(),
             }
-            None => error.is_closed(),
-        },
-        StoreError::Direction => false,
+        }
+        StoreError::Transaction(_)
+        | StoreError::Direction
+        | StoreError::Insert
+        | StoreError::Generation(_)
+        | StoreError::MailboxConflict => false,
     }
 }
 
@@ -550,4 +558,39 @@ fn python_repr(text: &str) -> String {
     }
     repr.push(quote);
     repr
+}
+
+#[cfg(test)]
+mod tests {
+    use gobby_core::postgres_pool::{PoolError, TransactionError};
+    use uuid::Uuid;
+
+    use super::store_outage;
+    use crate::store::StoreError;
+
+    /// A pool outage stays an outage, a closed pool and a bad row stay final, a transaction
+    /// is an outage only when its pool was, and the decision store's own failures are final.
+    #[test]
+    fn store_outage_classifies_each_kind() {
+        let cases = [
+            (StoreError::Pool(PoolError::AcquireTimeout), true),
+            (StoreError::Pool(PoolError::Closed), false),
+            (StoreError::Direction, false),
+            (
+                StoreError::Transaction(TransactionError::Pool(PoolError::AcquireTimeout)),
+                true,
+            ),
+            (
+                StoreError::Transaction(TransactionError::Pool(PoolError::Closed)),
+                false,
+            ),
+            (StoreError::Transaction(TransactionError::Aborted), false),
+            (StoreError::Insert, false),
+            (StoreError::Generation(Uuid::nil()), false),
+            (StoreError::MailboxConflict, false),
+        ];
+        for (error, outage) in cases {
+            assert_eq!(store_outage(&error), outage, "{error:?}");
+        }
+    }
 }

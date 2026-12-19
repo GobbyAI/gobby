@@ -64,6 +64,8 @@ pub(in crate::front_door::hook_execution::lanes) fn handles(
         recovery: Arc::new(RecoveryJobs::new()),
         drain: None,
         coordinator: Arc::new(SessionCoordinator::default()),
+        hold_open_interactions: None,
+        broker: BroadcastBroker::default(),
     }
 }
 
