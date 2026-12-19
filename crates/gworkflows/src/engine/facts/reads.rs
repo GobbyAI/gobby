@@ -8,6 +8,7 @@ use gobby_runtime::classifier::ValidationDetectionConfig;
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
+use super::CheckoutChanges;
 use crate::engine::observers::Read;
 use crate::evidence::{TranscriptEvidenceReads, TranscriptScope};
 use crate::seams::PathKind;
@@ -123,6 +124,21 @@ pub trait FactReads: Send + Sync {
         cwd: &'a str,
         args: &'a [&'a str],
         timeout: Duration,
+    ) -> BoxFut<'a, Result<GitOutput, GitChildError>>;
+
+    /// The files that changed in the checkout holding `cwd`, with the outcomes of `git` and a
+    /// limit of ten seconds. A checkout that cannot be read is never an empty success.
+    fn changed_paths<'a>(
+        &'a self,
+        cwd: &'a str,
+        changes: CheckoutChanges<'a>,
+    ) -> BoxFut<'a, Result<GitOutput, GitChildError>>;
+
+    /// The NUL-terminated names of the paths a Git operation left conflicted in the checkout at
+    /// `root`, with the outcomes and the limit of `changed_paths`.
+    fn conflicted_paths<'a>(
+        &'a self,
+        root: &'a str,
     ) -> BoxFut<'a, Result<GitOutput, GitChildError>>;
 
     /// Missing means no registered target. Unavailable means its lookup failed.

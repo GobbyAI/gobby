@@ -25,8 +25,9 @@ use gobby_tasks::session_refs::{found_work_task_links, unclaimed_found_work_cand
 use gobby_templates::{DefinitionUnread, enabled_definition};
 use gobby_workflows::engine::observers::Read;
 use gobby_workflows::engine::{
-    ClaimedTaskCarriers, FactReads, FoundWorkAssistantRow, FoundWorkLinkedTask, OwnershipReadError,
-    PathOwners, StopSessionRow, UnclaimedFoundWorkRow,
+    CheckoutChanges, ClaimedTaskCarriers, FactReads, FoundWorkAssistantRow, FoundWorkLinkedTask,
+    OwnershipReadError, PathOwners, StopSessionRow, UnclaimedFoundWorkRow, git_changed_paths,
+    git_conflicted_paths,
 };
 use gobby_workflows::evidence::{TranscriptEvidenceReads, TranscriptScope};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout, NodeCheckoutBackend, PathKind};
@@ -224,6 +225,21 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
             })
             .await?
         })
+    }
+
+    fn changed_paths<'a>(
+        &'a self,
+        cwd: &'a str,
+        changes: CheckoutChanges<'a>,
+    ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
+        Box::pin(git_changed_paths(self, cwd, changes))
+    }
+
+    fn conflicted_paths<'a>(
+        &'a self,
+        root: &'a str,
+    ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
+        Box::pin(git_conflicted_paths(self, root))
     }
 
     fn main_checkout_target<'a>(

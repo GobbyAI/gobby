@@ -252,6 +252,28 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
         }
     }
 
+    /// What differs from HEAD among the tracked paths of the checkout at `root`, with the outcomes
+    /// of [`Self::run_git`]. No output means nothing differs.
+    pub fn tracked_changes(
+        &mut self,
+        root: &Path,
+        timeout: Duration,
+    ) -> Result<Result<GitOutput, GitChildError>, CheckoutReadError> {
+        let args = ["status", "--porcelain", "--untracked-files=no"];
+        self.run_git(root, &args.map(OsString::from), None, timeout)
+    }
+
+    /// The NUL-terminated names of the paths a merge left conflicted in the checkout at `root`,
+    /// with the outcomes of [`Self::run_git`].
+    pub fn conflicted_paths(
+        &mut self,
+        root: &Path,
+        timeout: Duration,
+    ) -> Result<Result<GitOutput, GitChildError>, CheckoutReadError> {
+        let args = ["diff", "-z", "--name-only", "--diff-filter=U"];
+        self.run_git(root, &args.map(OsString::from), None, timeout)
+    }
+
     /// Whether any of `paths` exists under `cwd` on the hub; a node path is never probed here.
     pub fn local_path_exists(&self, cwd: &Path, paths: &[PathBuf]) -> LocalProof<bool> {
         match &self.checkout {
