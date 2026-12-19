@@ -538,6 +538,25 @@ fn a_failed_or_refused_op_warns_once_without_ids_and_succeeds() -> Result<()> {
     Ok(())
 }
 
+/// The worker answers a close false when the seat has no open dialog, which is the usual case,
+/// and Python logs nothing then.
+#[test]
+fn a_close_with_no_open_dialog_is_silent() -> Result<()> {
+    let hub = Hub::new()?;
+    let runtime = runtime()?;
+    let worker = worker(&runtime, vec![Answer::Reply(json!(false))]);
+    let composer = composer(&hub, &worker);
+    let (warnings, _guard) = Warnings::capture();
+    runtime.block_on(async {
+        composer
+            .close_wait(binding()?, WaitResolution::Resumed)
+            .await
+    })?;
+    assert_eq!(worker.worker.frames(), [close("resumed")]);
+    assert_eq!(warnings.taken(), warned(OP_FAILED, 0));
+    Ok(())
+}
+
 /// _base.py:122-212: a reducer failure is logged and swallowed, and the composer half runs as
 /// if the write had applied. A stored generation past i64 fails every reducer write.
 #[test]
