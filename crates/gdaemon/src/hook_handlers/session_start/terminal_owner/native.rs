@@ -21,6 +21,7 @@ use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use super::{LocalCliProof, ProcessObservation, StartRow, TerminalBindOutcome, TerminalStore};
+use crate::front_door::hook_execution::lanes::TurnComposer;
 
 /// Database and composer services for the dormant, local SessionStart owner.
 pub struct NativeTerminalStore {
@@ -33,21 +34,20 @@ pub struct NativeTerminalStore {
 }
 
 impl NativeTerminalStore {
-    /// Share the store across requests. The host reader signals `input_changed`
-    /// after recording input in `ledger`.
+    /// Share the store across requests. A clear submit that passes the bound-row recheck
+    /// goes to `turns` once.
     pub fn new(
         pool: Arc<Pool>,
         machine: Uuid,
         status: StatusSink,
-        ledger: Arc<Mutex<ComposerLedger>>,
-        input_changed: Arc<Notify>,
+        _turns: Arc<dyn TurnComposer>,
     ) -> Self {
         Self {
             pool,
             machine,
             status,
-            ledger,
-            input_changed,
+            ledger: Arc::default(),
+            input_changed: Arc::default(),
             workspaces: None,
         }
     }
@@ -735,4 +735,4 @@ where
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

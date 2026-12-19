@@ -53,7 +53,6 @@ use gobby_sessions::{
     mutate::StatusSink,
     processor::Processor,
 };
-use gobby_terminals::composer_ledger::ComposerLedger;
 
 pub(in super::super) struct ReplayNative<'a> {
     pub composition: &'a HookDispatchComposition<'a>,
@@ -186,8 +185,9 @@ impl ReplayNative<'_> {
                 Arc::clone(pool),
                 machine,
                 status.clone(),
-                Arc::new(tokio::sync::Mutex::new(ComposerLedger::default())),
-                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(
+                    crate::hook_handlers::session_start::terminal_owner::native::tests::RecordingTurns::default(),
+                ),
             ),
             authority.cli(),
         );

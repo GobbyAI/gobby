@@ -38,6 +38,8 @@ use uuid::Uuid;
 
 use crate::front_door::hook_runtime::policy::SessionActivation;
 
+pub mod agent_activation;
+
 pub use gobby_agents::session_port::{AgentRunLookup, LookupFailure, RecoveredAgentRun};
 
 /// Finds the agent run of `session_id` on `machine_id`.
