@@ -54,7 +54,39 @@ pub enum StartFact {
     RestoreFoundWork,
 }
 
+/// What a compact start did to the canonical row it names. Every outcome but `Activated`
+/// leaves the row as it was.
+#[derive(Debug)]
+pub enum CompactRefresh {
+    Activated(Box<SessionRow>),
+    /// No row answers for the target any more.
+    NotFound,
+    Deleted,
+    /// Another session on the same CLI did work of its own.
+    Conflict,
+    /// An expired row that no compaction marked.
+    Unreconciled,
+}
+
 impl HookRows<'_> {
+    /// Brings back the canonical row of a compacted session, or says why it stays as it is.
+    pub async fn refresh_compact_start(
+        &self,
+        target: HookStartTarget<'_>,
+        accepted_transcript_path: Option<&str>,
+    ) -> Result<CompactRefresh, DomainError> {
+        let row = self
+            .refresh_session_start(HookStartRefresh {
+                target,
+                accepted_transcript_path,
+                kind: StartRefreshKind::CanonicalCompact,
+            })
+            .await?;
+        Ok(row.map_or(CompactRefresh::Unreconciled, |row| {
+            CompactRefresh::Activated(Box::new(row))
+        }))
+    }
+
     pub fn is_local_session_start(&self, machine: Uuid) -> bool {
         machine == self.local_machine
     }

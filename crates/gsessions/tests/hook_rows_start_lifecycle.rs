@@ -13,7 +13,7 @@ use gobby_sessions::clear_lineage::{
 };
 use gobby_sessions::hook_rows::{
     HookMutationScope, HookRows, HookStartRefresh, StartRefreshKind,
-    start_refresh::{HookStartTarget, StartFact},
+    start_refresh::{CompactRefresh, HookStartTarget, StartFact},
 };
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
@@ -209,6 +209,42 @@ fn canonical_start_refresh_preserves_every_mismatched_owner() -> Result<()> {
         assert_eq!(after["session"]["external_id"], EXTERNAL);
         assert!(after["variables"].get("handoff_source").is_none());
         assert_eq!(after["variables"]["keep"], true);
+        Ok(())
+    })
+}
+
+/// R4 (S20): the row can go between its lookup and this write, which no hook can time.
+#[test]
+fn a_compact_start_names_a_row_that_is_gone_or_deleted() -> Result<()> {
+    with_session("deleted", async |pool| {
+        set_up_terminal(&pool).await?;
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, MACHINE);
+        let mut gone = start_target(TARGET);
+        gone.session_id = SUCCESSOR;
+        let before = snapshot(&pool).await?;
+        let missing = rows.refresh_compact_start(gone, None).await?;
+        assert_eq!(snapshot(&pool).await?, before, "the missing target");
+        let created: bool = pool
+            .transaction(None, async |tx| -> Result<_, TransactionError> {
+                let row = tx
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1)
+                             OR EXISTS (SELECT 1 FROM session_variables WHERE session_id = $1)",
+                        &[&SUCCESSOR],
+                    )
+                    .await?;
+                Ok(row.try_get(0)?)
+            })
+            .await?;
+        assert!(!created, "the missing target stays absent");
+        assert!(matches!(missing, CompactRefresh::NotFound), "{missing:?}");
+
+        let deleted = rows
+            .refresh_compact_start(start_target(TARGET), None)
+            .await?;
+        assert_eq!(snapshot(&pool).await?, before, "the deleted target");
+        assert!(matches!(deleted, CompactRefresh::Deleted), "{deleted:?}");
         Ok(())
     })
 }
