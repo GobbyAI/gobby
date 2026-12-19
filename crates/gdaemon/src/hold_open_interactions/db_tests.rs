@@ -296,6 +296,20 @@ async fn serial_db_resolve_stops_the_timeout() -> Result<()> {
     Ok(())
 }
 
+/// A cancelled wait (its client went away) leaves no waiter behind once its row settles. Python
+/// pops the waiter at the cancel itself, in wait()'s `finally`.
+#[tokio::test]
+async fn serial_db_cancelled_wait_leaves_no_waiter_once_settled() -> Result<()> {
+    let db = Fixture::new().await?;
+    let id = db.create(SESSION, "tool", 300).await?;
+    let waiter = spawn_waiter(&db.store, id).await;
+    waiter.abort();
+    assert!(waiter.await.is_err_and(|error| error.is_cancelled()));
+    db.store.expire(id).await?;
+    assert_eq!(db.store.waiter_count(), 0);
+    Ok(())
+}
+
 /// A log sink the test reads back.
 #[derive(Clone, Default)]
 struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);

@@ -81,18 +81,23 @@ struct Live {
 }
 
 impl Live {
-    /// Stops the interaction's timeout task and sends its waiter `answer`. The waiter stays
-    /// until its wait takes the answer, as Python's resolved future does.
+    /// Stops the interaction's timeout task and sends its waiter `answer`. A waiter nobody has
+    /// waited on yet stays until its wait takes the answer, as Python's resolved future does.
+    /// One whose wait already holds the receiver is dropped here, which is what clears a
+    /// cancelled wait. Python pops it at the cancel; here it goes when its row settles through
+    /// this store, normally at its timeout, or else at cleanup.
     fn settle(&mut self, id: Uuid, answer: Value) {
         if let Some(timeout) = self.timeouts.remove(&id) {
             timeout.abort();
         }
-        if let Some(wake) = self
-            .waiters
-            .get_mut(&id)
-            .and_then(|waiter| waiter.wake.take())
-        {
+        let Some(waiter) = self.waiters.get_mut(&id) else {
+            return;
+        };
+        if let Some(wake) = waiter.wake.take() {
             let _ = wake.send(answer);
+        }
+        if waiter.answer.is_none() {
+            self.waiters.remove(&id);
         }
     }
 
@@ -151,6 +156,11 @@ impl PendingInteractionStore {
     /// Never held across an await.
     fn live(&self) -> MutexGuard<'_, Live> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiter_count(&self) -> usize {
+        self.live().waiters.len()
     }
 
     /// Expires every pending row of the same session and kind, inserts the new row as
