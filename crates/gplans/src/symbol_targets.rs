@@ -1,9 +1,19 @@
 //! Symbol-scoped target parsing for plan Targets blocks, ported from Python's
 //! `gobby.plans.symbol_targets`. This module holds the pure-text half: target references,
-//! issue codes and the result envelope. Scope resolution, index reads and consumer coverage
-//! are later stages.
+//! issue codes and the result envelope. `scope` resolves the validation scope and declares the
+//! index reads; `file_targets` checks one file's targets against them. Consumer coverage and
+//! the composer are later stages.
+
+mod file_targets;
+mod scope;
 
 use std::{collections::HashMap, sync::LazyLock};
+
+pub use file_targets::validate_file_targets;
+pub use scope::{
+    ContextValue, IndexReadError, IndexedFile, IndexedSymbol, ProjectContext, SymbolIndexStorage,
+    SymbolValidationScope, resolve_validation_scope, visible_indexed_file,
+};
 
 use regex::Regex;
 

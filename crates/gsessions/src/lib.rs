@@ -91,5 +91,6 @@ pub mod variables;
 
 pub use family::{
     SESSIONS, SessionServices, SessionsFamily, SessionsHost, StatusWorker, status_sink,
+    status_sink_from,
 };
 pub use operator::{fingerprint, git_blob_sha1};

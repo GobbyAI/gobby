@@ -207,9 +207,14 @@ async fn settle(
 
     let job_tree = if bash {
         let tree = ports.receipt_job_tree(event, session_id).await?;
-        ports
+        // edit_attribution.py:268-269: the session id alone, never the error, command or paths.
+        if ports
             .record_worktree_shell_writes(event, session_id, tree.as_deref())
-            .await?;
+            .await
+            .is_err()
+        {
+            tracing::warn!(session_id, "Failed to attribute worktree shell writes");
+        }
         tree
     } else {
         None
@@ -223,9 +228,14 @@ async fn settle(
         );
     }
     if bash {
-        ports
+        // edit_attribution.py:176-177: the session id alone, never the error, command or paths.
+        if ports
             .adopt_shell_writes(event, session_id, job_tree.as_deref())
-            .await?;
+            .await
+            .is_err()
+        {
+            tracing::warn!(session_id, "Failed to adopt shell writes to claimed tasks");
+        }
     } else if edit {
         ports.release_worktree_edit_calls(event, session_id).await?;
     }

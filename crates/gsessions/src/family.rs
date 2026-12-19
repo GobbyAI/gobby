@@ -39,14 +39,22 @@ pub struct StatusWorker(pub Arc<dyn Fn(&'static str, Value) + Send + Sync>);
 /// Where the daemon's status changes go: each effect is published as a session event and,
 /// when the daemon bound a [`StatusWorker`], a transition is handed to the worker as well.
 pub fn status_sink(ctx: &FamilyContext) -> StatusSink {
-    let publisher = ctx.publisher();
+    status_sink_from(ctx.publisher(), ctx.extension(), ctx.extension())
+}
+
+/// [`status_sink`] over its parts: the publisher, the bound worker and the activity pulse.
+pub fn status_sink_from(
+    publisher: Arc<dyn FramePublisher>,
+    worker: Option<Arc<StatusWorker>>,
+    pulse: Option<Arc<ActivityPulse>>,
+) -> StatusSink {
     let publish: StatusSink =
         Arc::new(move |effects| publish_session_event(publisher.as_ref(), &effects));
-    let sink = match ctx.extension::<StatusWorker>() {
+    let sink = match worker {
         Some(worker) => status_effect_sink(publish, move |op, params| (worker.0)(op, params)),
         None => publish,
     };
-    let Some(pulse) = ctx.extension::<ActivityPulse>() else {
+    let Some(pulse) = pulse else {
         return sink;
     };
     Arc::new(move |effects| {
