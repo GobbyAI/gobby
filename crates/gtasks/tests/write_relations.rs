@@ -4,10 +4,14 @@ mod support;
 mod http_delete;
 #[path = "write_relations/http_lifecycle.rs"]
 mod http_lifecycle;
+#[path = "write_relations/http_recordings.rs"]
+mod http_recordings;
 #[path = "write_relations/http_update.rs"]
 mod http_update;
 #[path = "write_relations/http_validation.rs"]
 mod http_validation;
+#[path = "support/recorded_delta.rs"]
+mod recorded_delta;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
