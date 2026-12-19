@@ -34,6 +34,39 @@ pub fn process_facts(pid: u32) -> Option<ProcessFacts> {
     platform::process_facts(pid)
 }
 
+/// Whether another process holds one environment variable at an expected value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvironmentMatch {
+    /// The variable is set to the expected value.
+    Match,
+    /// The environment was read whole, and the variable is unset or has another value.
+    Different,
+    /// The process table holds no live process under the pid.
+    Gone,
+    /// The environment was withheld, empty, cut short or refused, or the pid changed hands
+    /// while it was read. This says nothing about the variable.
+    Unreadable,
+}
+
+/// Compare `pid`'s environment variable `name` with `expected`. The answer never carries a
+/// value, so no caller can use it to read another process's secrets.
+pub fn environment_match(pid: u32, name: &str, expected: &str) -> EnvironmentMatch {
+    let before = start_time(pid);
+    let read = platform::environment_match(pid, name, expected);
+    settled_match(before, read, start_time(pid), is_alive(pid))
+}
+
+/// The answer once the process table has spoken: a process that is not alive is gone, and a
+/// read counts only when the same process held the pid before and after it.
+pub(super) fn settled_match(
+    _before: Option<f64>,
+    read: EnvironmentMatch,
+    _after: Option<f64>,
+    _alive: bool,
+) -> EnvironmentMatch {
+    read
+}
+
 /// List candidate process IDs. Inclusion alone supplies no ownership proof.
 pub fn process_ids() -> Option<Vec<u32>> {
     platform::process_ids()

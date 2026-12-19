@@ -92,6 +92,7 @@ pub mod termination_authority;
 pub mod termination_execution;
 pub mod termination_requests;
 pub mod turn;
+pub mod unhealthy;
 pub mod workspaces;
 
 pub use checkout_create::{Base, Failure, checkout_dir_name, select_base};

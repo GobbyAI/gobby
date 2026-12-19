@@ -15,6 +15,8 @@ mod code_index_registration;
 mod cron_ownership;
 #[path = "periodic_tests/skills_retention.rs"]
 mod skills_retention;
+#[path = "periodic_tests/unhealthy_runs.rs"]
+mod unhealthy_runs;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

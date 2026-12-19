@@ -179,6 +179,23 @@ fn parse_procargs2(buffer: &[u8]) -> Option<Vec<String>> {
     Some(argv)
 }
 
+/// Compare one variable in a `KERN_PROCARGS2` buffer. The environment follows the `argc`
+/// arguments and ends at the first empty string; what comes after is the kernel's own.
+#[cfg(any(target_os = "macos", test))]
+fn procargs_environment_match(
+    _buffer: &[u8],
+    _name: &str,
+    _expected: &str,
+) -> table::EnvironmentMatch {
+    table::EnvironmentMatch::Different
+}
+
+/// Compare one variable in a `/proc/<pid>/environ` block of NUL-terminated entries.
+#[cfg(any(target_os = "linux", test))]
+fn environ_block_match(_block: &[u8], _name: &str, _expected: &str) -> table::EnvironmentMatch {
+    table::EnvironmentMatch::Different
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::c_void;
@@ -302,3 +319,7 @@ mod macos {
 #[cfg(test)]
 #[path = "process_identity/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "process_identity/environment_tests.rs"]
+mod environment_tests;

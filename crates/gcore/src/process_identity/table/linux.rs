@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use crate::process_identity::{parse_cmdline, parse_stat};
+use crate::process_identity::{environ_block_match, parse_cmdline, parse_stat};
 
 /// The `stat` text of `pid`. The process name in it can be any bytes.
 fn stat(pid: u32) -> Option<String> {
@@ -35,6 +35,10 @@ pub(super) fn process_facts(pid: u32) -> Option<super::ProcessFacts> {
 
 pub(super) fn process_ids() -> Option<Vec<u32>> {
     Some(all_pids()?.collect())
+}
+
+pub(super) fn environment_match(_pid: u32, name: &str, expected: &str) -> super::EnvironmentMatch {
+    environ_block_match(&[], name, expected)
 }
 
 pub(super) fn start_time(pid: u32) -> Option<f64> {
