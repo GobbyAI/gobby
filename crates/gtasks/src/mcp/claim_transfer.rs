@@ -61,13 +61,24 @@ enum Transfer {
     HandOff,
 }
 
-/// The verified calling session and its project, or Python's `session_required` answer.
-fn verified_caller(context: &ToolContext, tool: &str) -> Result<Option<(Uuid, String)>, ToolError> {
-    let Some(ToolCaller::Session {
-        session_id,
-        project_id,
-        ..
-    }) = &context.caller
+/// The verified session or agent caller's own session and its project. `None`, from any other
+/// caller, is Python's missing session; each tool words that answer itself.
+pub(super) fn verified_caller(
+    context: &ToolContext,
+    tool: &str,
+) -> Result<Option<(Uuid, String)>, ToolError> {
+    let Some(
+        ToolCaller::Session {
+            session_id,
+            project_id,
+            ..
+        }
+        | ToolCaller::Agent {
+            session_id,
+            project_id,
+            ..
+        },
+    ) = &context.caller
     else {
         return Ok(None);
     };
