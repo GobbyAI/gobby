@@ -36,8 +36,9 @@ pub enum CompletedSectionsError {
 }
 
 /// Read the owners of every covering label, classify the sections, then prove a landed commit
-/// once per awaiting owner task. With no `roots`, nothing is proven. A failed lookup is an
-/// error; a failed Git read proves nothing. The returned `awaiting_proof` is empty.
+/// once per awaiting owner task. With no `roots`, or with an empty one, nothing is proven. A
+/// failed lookup is an error; a failed Git read proves nothing. The returned `awaiting_proof` is
+/// empty.
 pub async fn completed_plan_sections<'a>(
     pool: &Pool,
     project_id: Uuid,
@@ -90,7 +91,9 @@ pub async fn completed_plan_sections<'a>(
         .map_err(CompletedSectionsError::Identity)?;
 
     let awaiting = std::mem::take(&mut result.awaiting_proof);
-    let Some(roots) = roots else {
+    let is_empty = |root: &Path| root.as_os_str().is_empty();
+    let Some(roots) = roots.filter(|roots| !is_empty(roots.shared) && !is_empty(roots.validated))
+    else {
         return Ok(result);
     };
     let by_task: HashMap<&str, _> = task_ids.iter().map(String::as_str).zip(&records).collect();
