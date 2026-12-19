@@ -187,7 +187,14 @@ async fn seed_terminal_seat(pool: &Pool) -> Result<()> {
             &[&HUB.to_string(), &SEAT_THREAD],
         )
         .await?;
-    client
+    drop(client);
+    seed_deployment(pool).await
+}
+
+/// The deployment row the write fence's prelude checks for an armed fixture pool.
+async fn seed_deployment(pool: &Pool) -> Result<()> {
+    pool.get()
+        .await?
         .execute(
             "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
              VALUES ($1, 1, 'synthetic')",
@@ -195,6 +202,10 @@ async fn seed_terminal_seat(pool: &Pool) -> Result<()> {
         )
         .await?;
     Ok(())
+}
+
+fn armed_pool(database: &RunDatabase, application_name: &str) -> Result<Pool> {
+    Ok(fixture_pool(database, application_name)?.with_fence(WriteFence::new(DEPLOYMENT, 1)))
 }
 
 async fn marks(pool: &Pool, thread: &str) -> Result<i64> {
@@ -242,8 +253,7 @@ fn startup_mark_writes_refuse_an_unarmed_pool() -> Result<()> {
         );
         assert_eq!(recorded, Err(DispatchError::SeamUnavailable));
 
-        let armed = fixture_pool(&database, "gobby-gdaemon-flip-armed-test")?
-            .with_fence(WriteFence::new(DEPLOYMENT, 1));
+        let armed = armed_pool(&database, "gobby-gdaemon-flip-armed-test")?;
         let rows = HookRows::new(&armed, &status, None, HUB);
         let owner = HookStartupRegistration::new(&armed, &rows);
         owner.delete_mark(key(SEAT_THREAD)).await?;
@@ -351,49 +361,156 @@ fn session_start(session: Uuid, transcript: &Path) -> HookEvent {
     event
 }
 
-#[test]
-fn session_activation_rechecks_the_matched_transcript_once() -> Result<()> {
-    let database = database()?;
-    let home = tempfile::tempdir()?;
-    // A Codex reported transcript is accepted only under the configured Codex root.
-    let folders = gobby_sessions::transcripts::paths::TranscriptFolders::new(home.path(), None);
-    let codex_root = home.path().join(".codex/sessions");
-    std::fs::create_dir_all(&codex_root)?;
-    let transcript = |session: Uuid| -> Result<std::path::PathBuf> {
-        let path = codex_root.join(format!("rollout-{session}.jsonl"));
+/// A Codex home whose reported transcripts sit under the configured Codex root, the only
+/// root the SessionStart recheck accepts.
+struct CodexHome {
+    home: tempfile::TempDir,
+}
+
+impl CodexHome {
+    fn new() -> Result<Self> {
+        let home = tempfile::tempdir()?;
+        std::fs::create_dir_all(home.path().join(".codex/sessions"))?;
+        Ok(Self { home })
+    }
+
+    fn folders(&self) -> gobby_sessions::transcripts::paths::TranscriptFolders {
+        gobby_sessions::transcripts::paths::TranscriptFolders::new(self.home.path(), None)
+    }
+
+    fn transcript(&self, session: Uuid) -> Result<std::path::PathBuf> {
+        let path = self
+            .home
+            .path()
+            .join(".codex/sessions")
+            .join(format!("rollout-{session}.jsonl"));
         std::fs::write(
             &path,
             json!({"type": "session_meta", "payload": {"id": session, "originator": "codex-tui"}})
                 .to_string(),
         )?;
         Ok(path)
-    };
+    }
+}
+
+/// The production activation built through the composition, with recording body seams.
+fn codex_activation(
+    pool: &Arc<Pool>,
+    codex: &CodexHome,
+) -> (
+    crate::hook_activation_reconcile::ActivationReconcile,
+    Arc<BodySeams>,
+) {
+    let seams = Arc::new(BodySeams {
+        pool: Arc::clone(pool),
+        activated: Mutex::default(),
+    });
+    let transcript_activation = SessionStartTranscriptActivation::new(
+        Arc::clone(pool),
+        Arc::new(|_| {}),
+        Arc::new(SessionCoordinator::default()),
+        HUB,
+        Some(codex.folders()),
+    );
+    let activation = HookDispatchComposition::session_activation(
+        Arc::clone(pool),
+        HUB,
+        transcript_activation,
+        seams.clone(),
+        seams.clone(),
+        seams.clone(),
+    );
+    (activation, seams)
+}
+
+async fn variable_rows(pool: &Pool, session: Uuid) -> Result<i64> {
+    Ok(pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT count(*) FROM session_variables WHERE session_id = $1",
+            &[&session],
+        )
+        .await?
+        .get(0))
+}
+
+/// Pin 9774(e), the activation half: session activation built from a pool that was never
+/// armed refuses before any of its steps writes, so the transcript recheck, the reconcile
+/// body's agent activation and its variable markers all leave the session untouched. The same
+/// build from an armed pool activates.
+#[test]
+fn session_activation_refuses_an_unarmed_pool() -> Result<()> {
+    let database = database()?;
+    let codex = CodexHome::new()?;
     runtime()?.block_on(async {
-        let pool = Arc::new(fixture_pool(
+        let unarmed = Arc::new(fixture_pool(
             &database,
-            "gobby-gdaemon-flip-activation-test",
+            "gobby-gdaemon-flip-activation-unarmed-test",
         )?);
+        seed(&unarmed).await?;
+        seed_codex_rows(&unarmed).await?;
+        seed_deployment(&unarmed).await?;
+        let path = codex.transcript(MATCHED)?;
+        let event = session_start(MATCHED, &path);
+
+        let (activation, seams) = codex_activation(&unarmed, &codex);
+        let outcome = activation
+            .reconcile(&event, MATCHED, Some(PROJECT), Some(EpochScope::Local))
+            .await;
+        assert!(
+            matches!(outcome, Err(DriverError::SeamUnavailable)),
+            "an unarmed pool refuses session activation: {outcome:?}"
+        );
+        assert_eq!(
+            stored_transcript(&unarmed, MATCHED).await?,
+            None,
+            "an unarmed pool records no transcript path"
+        );
+        assert!(
+            seams.activated.lock().unwrap().is_empty(),
+            "an unarmed pool reaches no agent activation"
+        );
+        assert_eq!(
+            variable_rows(&unarmed, MATCHED).await?,
+            0,
+            "an unarmed pool writes no reconcile variables"
+        );
+
+        let armed = Arc::new(armed_pool(
+            &database,
+            "gobby-gdaemon-flip-activation-armed-test",
+        )?);
+        let (activation, seams) = codex_activation(&armed, &codex);
+        let outcome = activation
+            .reconcile(&event, MATCHED, Some(PROJECT), Some(EpochScope::Local))
+            .await;
+        assert!(outcome.is_ok(), "an armed pool activates: {outcome:?}");
+        assert_eq!(
+            stored_transcript(&armed, MATCHED).await?,
+            Some(path.to_string_lossy().into_owned()),
+            "an armed pool records the reported transcript"
+        );
+        assert_eq!(
+            seams.activated.lock().unwrap().len(),
+            1,
+            "an armed pool reaches the agent activation once"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn session_activation_rechecks_the_matched_transcript_once() -> Result<()> {
+    let database = database()?;
+    let codex = CodexHome::new()?;
+    let transcript = |session: Uuid| codex.transcript(session);
+    runtime()?.block_on(async {
+        let pool = Arc::new(armed_pool(&database, "gobby-gdaemon-flip-activation-test")?);
         seed(&pool).await?;
         seed_codex_rows(&pool).await?;
-        let seams = Arc::new(BodySeams {
-            pool: Arc::clone(&pool),
-            activated: Mutex::default(),
-        });
-        let transcript_activation = SessionStartTranscriptActivation::new(
-            Arc::clone(&pool),
-            Arc::new(|_| {}),
-            Arc::new(SessionCoordinator::default()),
-            HUB,
-            Some(folders),
-        );
-        let activation = HookDispatchComposition::session_activation(
-            Arc::clone(&pool),
-            HUB,
-            transcript_activation,
-            seams.clone(),
-            seams.clone(),
-            seams.clone(),
-        );
+        seed_deployment(&pool).await?;
+        let (activation, seams) = codex_activation(&pool, &codex);
 
         // A row on another machine or in another project is outside the admitted scope. The
         // recheck refuses it, so either step may answer with an error; only the row matters.

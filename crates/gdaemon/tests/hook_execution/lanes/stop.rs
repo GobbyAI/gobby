@@ -15,7 +15,7 @@ use gobby_core::family::{ConfigEpoch, FamilyContext, config_channel};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::recovery_step::{NativeRecoveryStep, StepInput};
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::front_door::hook_execution::lanes::{LaneHandles, Lanes};
+use gobby_daemon::front_door::hook_execution::lanes::{LaneHandles, Lanes, SweepMode};
 use gobby_daemon::hook_handlers::composer::provider_recovery::RecoveryJobs;
 use gobby_daemon::hook_inbox_drain::{
     DispatchOutcome, HubInboxDrain, ReplayBinding, ReplayDispatch,
@@ -54,6 +54,8 @@ fn handles(hub: &Hub, drain: Option<Arc<HubInboxDrain>>) -> Result<LaneHandles> 
         recovery: Arc::new(RecoveryJobs::new()),
         drain,
         coordinator: Arc::new(SessionCoordinator::default()),
+        broker: BroadcastBroker::default(),
+        hold_open_interactions: None,
     })
 }
 
@@ -179,7 +181,11 @@ fn sweep_logged(
         .with_writer(move || writer.clone())
         .finish();
     let outcome = tracing::subscriber::with_default(subscriber, || {
-        runtime.block_on(lanes.receipt_sweep().sweep(&EpochScope::Local))
+        runtime.block_on(
+            lanes
+                .receipt_sweep()
+                .sweep(&EpochScope::Local, SweepMode::Live),
+        )
     });
     Ok((outcome, logs))
 }

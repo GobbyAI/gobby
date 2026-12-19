@@ -1,17 +1,18 @@
 //! The stop and receipts lane: the pending delivery-receipt sweep a non-decision hook runs
-//! before its handler (py routes/mcp/hooks.py:458-462). With no hub inbox drain bound it sweeps
-//! nothing, as the door does today.
+//! before its handler (py routes/mcp/hooks.py:458-462), the stop runtime and the receipt inbox.
+//! With no hub inbox drain bound it sweeps nothing; there is no stop runtime and no inbox, as the
+//! door does today.
 //!
-//! Dormant difference: the port carries no replay signal until A19, so every sweep settles with
-//! `AckWait::Live`. Chain point 2 is wired only by S-b, which carries A19; the change that lands
-//! A19 maps `SweepMode::Replay` to `AckWait::Replay` here.
+//! Dormant difference: every sweep settles with `AckWait::Live`, whatever its `SweepMode`.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 
-use super::{LaneHandles, PendingReceiptSweep};
+use super::{LaneHandles, PendingReceiptSweep, SweepMode};
+use crate::hook_handlers::composer::stop_ports::StopRuntime;
 use crate::hook_inbox_drain::{AckWait, HubInboxDrain};
 
 /// Python's warning for a failed sweep. It names no session, path, receipt or error.
@@ -24,10 +25,22 @@ pub(super) fn receipt_sweep(handles: &LaneHandles) -> Arc<dyn PendingReceiptSwee
     }
 }
 
+pub(super) fn runtime(_handles: &LaneHandles) -> Option<Arc<StopRuntime>> {
+    None
+}
+
+pub(super) fn receipt_inbox(_handles: &LaneHandles) -> Option<PathBuf> {
+    None
+}
+
 struct UnboundReceiptSweep;
 
 impl PendingReceiptSweep for UnboundReceiptSweep {
-    fn sweep<'a>(&'a self, _scope: &'a EpochScope) -> BoxFut<'a, anyhow::Result<()>> {
+    fn sweep<'a>(
+        &'a self,
+        _scope: &'a EpochScope,
+        _mode: SweepMode,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -36,7 +49,11 @@ impl PendingReceiptSweep for UnboundReceiptSweep {
 struct DrainSweep(Arc<HubInboxDrain>);
 
 impl PendingReceiptSweep for DrainSweep {
-    fn sweep<'a>(&'a self, _scope: &'a EpochScope) -> BoxFut<'a, anyhow::Result<()>> {
+    fn sweep<'a>(
+        &'a self,
+        _scope: &'a EpochScope,
+        _mode: SweepMode,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move {
             if self.0.settle_acks(AckWait::Live).await.is_err() {
                 tracing::warn!(target: "gobby.hooks", "{SWEEP_FAILED}");
