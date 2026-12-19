@@ -11,6 +11,7 @@ use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_ingress::handlers::skill_interceptor::{
     InstalledSkill, SkillInterceptionError, SkillMetadataSource,
 };
+use gobby_ingress::handlers::turns::project_turn_evidence;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::composer_ledger::BlockReason;
@@ -23,7 +24,7 @@ use gobby_workflows::seams::memory::ScriptedCheckout;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
-use super::super::TurnComposer;
+use super::super::{TurnComposer, composer_without_worker};
 use super::*;
 use crate::front_door::hook_runtime::git_operation_ownership::{
     GitOperationOwnership, GitOperationScope, HubGitOperationHost,
@@ -582,7 +583,7 @@ impl TurnComposer for RecordedTurns {
 /// Run `case` over the tool ports with no receipt owner.
 async fn with_tools<T>(
     pool: &Arc<Pool>,
-    turns: &RecordedTurns,
+    turns: &dyn TurnComposer,
     binding: Option<WakeBinding<'_>>,
     execution_id: Option<&str>,
     case: impl AsyncFnOnce(&NativeTools<'_, ScriptedCheckout, NoLedger>) -> T,
@@ -695,15 +696,23 @@ fn absent_receipt_owner_still_requires_the_admitted_session() -> anyhow::Result<
     })
 }
 
+/// A tool call whose wait token is its own, apart from the execution id.
+fn waiting_event(wait_token: Option<&str>) -> HookEvent {
+    let mut event = tool_event(HookEventType::BeforeTool, json!({"tool_name": "Read"}));
+    event.lifecycle.wait_token = wait_token.map(str::to_owned);
+    event
+}
+
 /// Ask for one turn transition: its answer, and the composer calls it made.
 async fn transition(
     pool: &Arc<Pool>,
     turns: &RecordedTurns,
     binding: Option<WakeBinding<'_>>,
     execution_id: Option<&str>,
+    wait_token: Option<&str>,
     turn: BeforeToolTurn,
 ) -> (Result<(), HandlerError>, Vec<TurnCall>) {
-    let event = tool_event(HookEventType::BeforeTool, json!({"tool_name": "Read"}));
+    let event = waiting_event(wait_token);
     let answer = with_tools(pool, turns, binding, execution_id, async |tools| {
         tools.transition_turn(&event, SESSION, turn).await
     })
@@ -715,7 +724,15 @@ async fn transition(
 fn reaches_the_composer_once(turn: BeforeToolTurn, step: TurnStep) -> anyhow::Result<()> {
     with_pool(json!({}), async |pool| {
         let turns = RecordedTurns::default();
-        let (answer, calls) = transition(pool, &turns, Some(owner()), Some("call"), turn).await;
+        let (answer, calls) = transition(
+            pool,
+            &turns,
+            Some(owner()),
+            Some("call"),
+            Some("wait"),
+            turn,
+        )
+        .await;
         assert_eq!(
             calls,
             [TurnCall {
@@ -740,8 +757,55 @@ fn reaches_the_composer_once(turn: BeforeToolTurn, step: TurnStep) -> anyhow::Re
 fn a_tool_wait_opens_through_the_turn_composer() -> anyhow::Result<()> {
     reaches_the_composer_once(
         BeforeToolTurn::EnterWait(WaitKind::Approval),
-        TurnStep::Enter(WaitKind::Approval, "call".into()),
+        TurnStep::Enter(WaitKind::Approval, "wait".into()),
     )
+}
+
+async fn session_status(pool: &Pool) -> anyhow::Result<String> {
+    let row = pool
+        .get()
+        .await?
+        .query_one("SELECT status FROM sessions WHERE id = $1", &[&SESSION])
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
+#[test]
+fn a_tool_wait_closes_with_the_token_its_answer_carries() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        let turns = composer_without_worker(Arc::clone(pool), Arc::new(|_| {}));
+        let event = waiting_event(Some("wait"));
+        let wait = BeforeToolTurn::EnterWait(WaitKind::Approval);
+        let answer = with_tools(pool, &turns, Some(owner()), Some("call"), async |tools| {
+            tools.transition_turn(&event, SESSION, wait).await
+        })
+        .await;
+        assert_eq!(answer, Ok(()));
+        assert_eq!(session_status(pool).await?, "awaiting_approval");
+
+        let evidence = project_turn_evidence(&event).expect("turn evidence");
+        turns
+            .resolve(owner(), "wait", WaitResolution::Resumed, evidence)
+            .await?;
+        assert_eq!(session_status(pool).await?, "active");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_tool_wait_without_its_token_never_reaches_the_composer() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        let turns = RecordedTurns::default();
+        let wait = BeforeToolTurn::EnterWait(WaitKind::Approval);
+        let (answer, calls) =
+            transition(pool, &turns, Some(owner()), Some("call"), None, wait).await;
+        assert!(
+            matches!(answer, Err(HandlerError::SeamUnavailable { .. })),
+            "{answer:?}"
+        );
+        assert_eq!(calls, []);
+        Ok(())
+    })
 }
 
 #[test]
@@ -772,7 +836,15 @@ fn a_refusing_turn_composer_fails_each_tool_turn_without_its_error() -> anyhow::
             BeforeToolTurn::Start,
             BeforeToolTurn::EnterWait(WaitKind::Input),
         ] {
-            let (answer, _) = transition(pool, &turns, Some(owner()), Some("call"), turn).await;
+            let (answer, _) = transition(
+                pool,
+                &turns,
+                Some(owner()),
+                Some("call"),
+                Some("wait"),
+                turn,
+            )
+            .await;
             let Err(HandlerError::SeamUnavailable { message }) = answer else {
                 anyhow::bail!("{turn:?}: expected a refusal, got {answer:?}");
             };
@@ -793,7 +865,8 @@ fn a_tool_turn_without_its_admission_never_reaches_the_composer() -> anyhow::Res
             (None, Some("call"), wait),
             (Some(owner()), None, wait),
         ] {
-            let (answer, calls) = transition(pool, &turns, binding, execution_id, turn).await;
+            let (answer, calls) =
+                transition(pool, &turns, binding, execution_id, Some("wait"), turn).await;
             assert!(
                 matches!(answer, Err(HandlerError::SeamUnavailable { .. })),
                 "{turn:?}: {answer:?}"
