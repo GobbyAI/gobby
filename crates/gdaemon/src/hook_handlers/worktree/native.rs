@@ -10,7 +10,10 @@ use std::{
 };
 
 use gobby_core::{
-    child::{Capture, ChildSpec, EnvPolicy, LeaderExit, RunOutcome, RunSpec, run_blocking},
+    child::{
+        Capture, ChildSpec, EnvPolicy, LeaderExit, ProviderEnvironment, RunOutcome, RunSpec,
+        run_blocking,
+    },
     git_child::{GitExit, GitOutput},
 };
 use uuid::Uuid;
@@ -434,7 +437,40 @@ fn checkout_lock(path: &Path) -> Effect<RemovalLock> {
         .ok_or_else(|| refusal("Checkout operation already in progress"))
 }
 
+/// Python bounds `git worktree add` at 60 s (`worktrees/git/_lifecycle.py:179`).
+const ADD_DEADLINE: Duration = Duration::from_secs(10);
+/// Python bounds `git worktree remove --force` at 240 s (`_lifecycle.py:508`).
+const REMOVE_DEADLINE: Duration = Duration::from_secs(10);
+/// Python bounds commit and checkout reads at 30 s (`_lifecycle.py:139, :151, :181`).
+const READ_DEADLINE: Duration = Duration::from_secs(10);
+/// Python bounds every other worktree Git call at 10 s or less.
+const GIT_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The deadline Python gives the same Git call.
+fn deadline_for(args: &[&str]) -> Duration {
+    match args {
+        ["worktree", "add", ..] => ADD_DEADLINE,
+        ["worktree", "remove", "--force", ..] => REMOVE_DEADLINE,
+        ["rev-parse", "--verify", ..] | ["cat-file", "-e", ..] => READ_DEADLINE,
+        _ => GIT_DEADLINE,
+    }
+}
+
 fn launch_git(repo: &Path, args: &[&str]) -> Effect<(GitOutput, bool)> {
+    run_git_child(
+        repo,
+        args,
+        deadline_for(args),
+        std::env::vars_os().collect(),
+    )
+}
+
+fn run_git_child(
+    repo: &Path,
+    args: &[&str],
+    deadline: Duration,
+    environment: ProviderEnvironment,
+) -> Effect<(GitOutput, bool)> {
     const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let hooks = format!("core.hooksPath={NULL_DEVICE}");
     let config = [
@@ -471,10 +507,7 @@ fn launch_git(repo: &Path, args: &[&str]) -> Effect<(GitOutput, bool)> {
                 .chain(args.iter().copied())
                 .map(OsString::from),
         )
-        .env(
-            std::env::vars_os().collect(),
-            EnvPolicy::Clear { allow, overlay },
-        );
+        .env(environment, EnvPolicy::Clear { allow, overlay });
     let spec = RunSpec {
         child,
         stdin: None,
@@ -482,7 +515,7 @@ fn launch_git(repo: &Path, args: &[&str]) -> Effect<(GitOutput, bool)> {
         stderr: Capture::Uncapped,
         leader_exit: LeaderExit::AwaitEof,
     };
-    let (status, capture) = match run_blocking(spec, Instant::now() + Duration::from_secs(10)) {
+    let (status, capture) = match run_blocking(spec, Instant::now() + deadline) {
         RunOutcome::Exited { code, capture, .. } => (GitExit::Code(code), capture),
         RunOutcome::Signaled { capture, .. } => (GitExit::Signaled, capture),
         RunOutcome::TimedOut { .. } => return Err(refusal("Git command timed out")),

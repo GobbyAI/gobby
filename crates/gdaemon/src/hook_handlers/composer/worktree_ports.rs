@@ -43,12 +43,23 @@ pub trait WorktreeServices: Registry + Sync {
     ) -> BoxFut<'a, Effect<bool>>;
 }
 
+/// Pins a new checkout into its parent's code index, reading whether indexing runs per call.
+pub trait CheckoutPin: Sync {
+    fn pin<'a>(&'a self, path: &'a Path) -> BoxFut<'a, Effect<()>>;
+}
+
+impl CheckoutPin for IndexPin {
+    fn pin<'a>(&'a self, path: &'a Path) -> BoxFut<'a, Effect<()>> {
+        Box::pin(IndexPin::pin(self, path))
+    }
+}
+
 pub struct NativeWorktrees<'a, R, I> {
     pub scope: Option<LocalScope<'a>>,
     pub registry_enabled: bool,
     pub registry: &'a R,
     pub hooks: &'a ProviderHookSetup<I>,
-    pub index: &'a IndexPin,
+    pub index: &'a dyn CheckoutPin,
 }
 
 impl<R: WorktreeServices, I> NativeWorktrees<'_, R, I> {

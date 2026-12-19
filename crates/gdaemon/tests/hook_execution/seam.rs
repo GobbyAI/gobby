@@ -220,6 +220,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "trait TurnComposer",
         "struct WebhookPorts",
         "trait WorkerHandoff",
+        "use WorktreeLane",
     ]
     .map(str::to_owned)
     .to_vec();

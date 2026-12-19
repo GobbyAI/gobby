@@ -62,6 +62,7 @@ mod worker_handoff;
 mod worktree;
 
 pub use tool_attribution::LaneShellLedger;
+pub use worktree::WorktreeLane;
 
 /// The handles serve hands every lane, inserted once by the hook door's install and cloned
 /// once into [`Lanes::build`]. Each comes from serve's own handles; none is re-read from disk.

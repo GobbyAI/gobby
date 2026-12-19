@@ -439,7 +439,7 @@ fn rollback_reuse_preserves_preexisting_branch() {
 }
 
 #[test]
-fn failed_post_add_verification_allows_scoped_rollback() {
+fn failed_post_add_verification_rolls_back_and_answers_as_python() {
     for mode in [BranchMode::Create, BranchMode::Reuse] {
         let fixture = Fixture::new();
         let registry = Records::default();
@@ -459,19 +459,18 @@ fn failed_post_add_verification_allows_scoped_rollback() {
                 Err(refusal("Verification timed out"))
             })
             .expect_err("verification failure must reach the caller");
-        assert!(error.0.contains("Verification timed out"));
-        adapter
-            .rollback_checkout(&request)
-            .expect("roll back the checkout");
-
+        assert_eq!(error.0, "Destination branch moved after fork selection");
         assert!(!fixture.listed());
         assert!(!fixture.checkout.exists());
         assert_eq!(fixture.branch(), prior_tip);
+        adapter
+            .rollback_checkout(&request)
+            .expect("a later rollback finds nothing left to undo");
     }
 }
 
 #[test]
-fn completed_add_with_capture_error_allows_rollback() {
+fn completed_add_with_capture_error_rolls_back() {
     let fixture = Fixture::new();
     let registry = Records::default();
     let adapter = fixture.adapter(&registry);
@@ -490,10 +489,6 @@ fn completed_add_with_capture_error_allows_rollback() {
         )
         .expect_err("capture error must reach the caller");
     assert!(error.0.contains("Git command output unavailable"));
-    assert!(fixture.listed());
-    adapter
-        .rollback_checkout(&request)
-        .expect("roll back the checkout");
     assert!(!fixture.listed());
     assert!(!fixture.checkout.exists());
     assert_eq!(fixture.branch(), None);
@@ -559,21 +554,21 @@ fn partial_rollback_retries_without_discarding_current_branch_tip() {
 }
 
 #[test]
-fn unregistered_local_checkout_removes_only_itself_and_preserves_branch() {
+fn removal_without_a_record_preserves_the_checkout_as_python_does() {
     let fixture = Fixture::new();
     fixture.add();
     let registry = Records::default();
-    fixture
+    let error = fixture
         .adapter(&registry)
         .remove_checkout(&fixture.remove())
-        .expect("verified local same-repo checkout");
-    assert!(!fixture.checkout.exists());
-    assert!(!fixture.listed());
+        .expect_err("Python refuses branch deletion without a stored base");
+    assert!(error.0.contains("no base_branch was provided"), "{error}");
+    assert!(fixture.checkout.is_dir());
+    assert!(fixture.listed());
     assert_eq!(
         fixture.branch().as_deref(),
         Some(fixture.base.commit.as_str())
     );
-    assert!(fixture.project.repo.exists());
 }
 
 #[test]
@@ -653,4 +648,263 @@ fn removal_of_already_absent_checkout_is_a_verified_noop() {
     assert!(!fixture.listed());
     assert!(!fixture.checkout.exists());
     assert_eq!(registry.trace.borrow().as_slice(), [("acquire", OWNER)]);
+}
+
+impl Fixture {
+    /// The temp folder outside the managed root, for markers and isolated homes.
+    fn scratch(&self) -> &Path {
+        self.project
+            .repo
+            .parent()
+            .expect("fixture repository parent")
+    }
+
+    fn commit_in(&self, folder: &Path, message: &str) -> String {
+        git(
+            folder,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                message,
+            ],
+        );
+        git(folder, &["rev-parse", "HEAD"])
+    }
+
+    fn remove_recorded<'a>(&'a self, record: &'a Record) -> RemoveCheckout<'a> {
+        RemoveCheckout {
+            record: Some(record),
+            ..self.remove()
+        }
+    }
+}
+
+#[test]
+fn every_git_call_gets_the_deadline_python_gives_it() {
+    let path = "/managed/topic";
+    let calls: [(&[&str], u64); 10] = [
+        (&["worktree", "add", "-b", BRANCH, "--", path, "abc"], 60),
+        (&["worktree", "add", "--", path, BRANCH], 60),
+        (&["worktree", "remove", "--force", "--", path], 240),
+        (&["worktree", "remove", "--", path], 10),
+        (&["rev-parse", "--verify", "HEAD"], 30),
+        (
+            &["rev-parse", "--verify", "--quiet", "refs/heads/topic"],
+            30,
+        ),
+        (&["cat-file", "-e", "abc^{commit}"], 30),
+        (
+            &[
+                "merge-base",
+                "--is-ancestor",
+                "refs/heads/topic",
+                "refs/heads/main",
+            ],
+            10,
+        ),
+        (&["branch", "-D", BRANCH], 10),
+        (&["worktree", "list", "--porcelain", "-z"], 10),
+    ];
+    for (args, seconds) in calls {
+        assert_eq!(deadline_for(args), Duration::from_secs(seconds), "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn repository_hooks_run_with_terminal_prompts_off() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let marker = fixture.scratch().join("hook-ran");
+    let hook = fixture.project.repo.join(".git/hooks/post-checkout");
+    fs::create_dir_all(hook.parent().expect("hooks folder")).expect("hooks folder");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$GIT_TERMINAL_PROMPT\" > '{}'\n",
+            marker.display()
+        ),
+    )
+    .expect("repository hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("executable hook");
+    let registry = Records::default();
+
+    fixture
+        .adapter(&registry)
+        .create_checkout(&fixture.create(BranchMode::Create))
+        .expect("checkout created");
+
+    assert_eq!(
+        fs::read_to_string(&marker).expect("the repository hook ran, as under Python"),
+        "0"
+    );
+}
+
+#[test]
+fn global_config_filters_run_as_under_python() {
+    let fixture = Fixture::new();
+    let repo = &fixture.project.repo;
+    let home = fixture.scratch().join("home");
+    fs::create_dir_all(home.join("xdg")).expect("isolated home");
+    fs::write(
+        home.join(".gitconfig"),
+        "[filter \"upper\"]\n\tsmudge = tr a-z A-Z\n\tclean = cat\n",
+    )
+    .expect("isolated global config");
+    fs::write(repo.join(".gitattributes"), "*.txt filter=upper\n").expect("attributes");
+    fs::write(repo.join("note.txt"), "hello\n").expect("tracked file");
+    git(repo, &["add", ".gitattributes", "note.txt"]);
+    let commit = fixture.commit_in(repo, "filtered");
+    let mut environment = ProviderEnvironment::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        environment.insert("PATH".into(), path);
+    }
+    environment.insert("HOME".into(), home.clone().into());
+    environment.insert("XDG_CONFIG_HOME".into(), home.join("xdg").into());
+    let checkout = fixture.checkout.to_str().expect("fixture path");
+
+    let (output, _) = run_git_child(
+        repo,
+        &["worktree", "add", "-b", BRANCH, "--", checkout, &commit],
+        ADD_DEADLINE,
+        environment,
+    )
+    .expect("Git runs");
+
+    assert_eq!(output.status, GitExit::Code(0));
+    assert_eq!(
+        fs::read_to_string(fixture.checkout.join("note.txt")).expect("checked-out file"),
+        "HELLO\n"
+    );
+}
+
+#[test]
+fn first_checkout_for_a_repository_creates_its_parent_folder() {
+    let fixture = Fixture::new();
+    let checkout = fixture.root.join("repo").join(BRANCH);
+    let request = CreateCheckout {
+        path: &checkout,
+        ..fixture.create(BranchMode::Create)
+    };
+    let registry = Records::default();
+
+    fixture
+        .adapter(&registry)
+        .create_checkout(&request)
+        .expect("Python makes the parent folder before it adds the worktree");
+
+    assert!(checkout.is_dir());
+}
+
+#[test]
+fn removal_forces_a_dirty_checkout_and_deletes_its_merged_branch() {
+    let fixture = Fixture::new();
+    fixture.add();
+    fs::write(fixture.checkout.join("scratch.txt"), "untracked").expect("dirty checkout");
+    let record = fixture.record();
+    let registry = Records::default();
+
+    fixture
+        .adapter(&registry)
+        .remove_checkout(&fixture.remove_recorded(&record))
+        .expect("Python removes with --force and deletes the merged branch");
+
+    assert!(!fixture.checkout.exists());
+    assert!(!fixture.listed());
+    assert_eq!(fixture.branch(), None);
+}
+
+#[test]
+fn removal_preserves_an_unmerged_branch_and_its_checkout() {
+    let fixture = Fixture::new();
+    fixture.add();
+    let tip = fixture.commit_in(&fixture.checkout, "unmerged work");
+    let record = fixture.record();
+    let registry = Records::default();
+
+    let error = fixture
+        .adapter(&registry)
+        .remove_checkout(&fixture.remove_recorded(&record))
+        .expect_err("Python refuses to delete an unmerged branch");
+
+    assert!(error.0.contains("it is not merged into 'main'"), "{error}");
+    assert!(fixture.checkout.is_dir());
+    assert!(fixture.listed());
+    assert_eq!(fixture.branch().as_deref(), Some(tip.as_str()));
+}
+
+#[test]
+fn removal_preserves_a_detached_checkout_without_a_record() {
+    let fixture = Fixture::new();
+    fixture.add_detached();
+    let registry = Records::default();
+
+    let error = fixture
+        .adapter(&registry)
+        .remove_checkout(&fixture.remove())
+        .expect_err("Python preserves a detached checkout");
+
+    assert!(
+        error.0.contains("detached; worktree was preserved"),
+        "{error}"
+    );
+    assert!(fixture.checkout.is_dir());
+    assert!(fixture.listed());
+}
+
+#[test]
+fn removal_refuses_a_remote_style_base() {
+    let fixture = Fixture::new();
+    fixture.add();
+    let record = Record {
+        base_branch: "origin/main".into(),
+        ..fixture.record()
+    };
+    let registry = Records::default();
+
+    let error = fixture
+        .adapter(&registry)
+        .remove_checkout(&fixture.remove_recorded(&record))
+        .expect_err("a remote-style base cannot prove local merge state");
+
+    assert!(error.0.contains("remote-style base branch"), "{error}");
+    assert!(fixture.checkout.is_dir());
+    assert!(fixture.listed());
+}
+
+#[test]
+fn failed_forced_removal_falls_back_as_python_does() {
+    let fixture = Fixture::new();
+    fixture.add();
+    git(
+        &fixture.project.repo,
+        &[
+            "worktree",
+            "lock",
+            fixture.checkout.to_str().expect("fixture path"),
+        ],
+    );
+    let record = fixture.record();
+    let registry = Records::default();
+
+    fixture
+        .adapter(&registry)
+        .remove_checkout(&fixture.remove_recorded(&record))
+        .expect_err("a locked registration survives the fallback");
+
+    assert!(
+        !fixture.checkout.exists(),
+        "Python deletes the folder itself"
+    );
+    assert!(fixture.listed(), "the locked registration stays");
+    assert_eq!(
+        fixture.branch().as_deref(),
+        Some(fixture.base.commit.as_str())
+    );
 }
