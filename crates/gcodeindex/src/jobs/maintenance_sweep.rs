@@ -16,8 +16,10 @@
 //!
 //! Not ported: Python's pending projection cleanup retries (maintenance.py:485-569), a
 //! deliberate difference of the code-index family plan (.gobby/plans/code-index-family.md
-//! :4203-4207, :4256-4258; P9's migration 470 drops the table), and the maintenance log file
-//! (`log_gcode_maintenance_exception`).
+//! :4203-4207, :4256-4258; P9's migration 470 drops the table).
+//!
+//! A failed orphan launch, clear or purge is also recorded in the maintenance log file when
+//! one is attached ([`MaintenanceSweep::with_log`], [`super::maintenance_log`]).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -38,6 +40,7 @@ use super::child::{
     STDERR_CAP, STDOUT_CAP, classify, deadline, final_error_block, redact, typed_error,
 };
 use super::maintenance::MaintenanceLaunch;
+use super::maintenance_log::MaintenanceLog;
 use super::sync::{FailureKind, ProjectionFailure, SharedBreaker, StoreError};
 use super::sync_hub::store_error;
 
@@ -387,6 +390,7 @@ pub struct MaintenanceSweep {
     commands: Option<Arc<dyn SweepCommands>>,
     stores: StoresReader,
     lister: Option<NamespaceLister>,
+    log: Option<Arc<MaintenanceLog>>,
 }
 
 impl MaintenanceSweep {
@@ -403,7 +407,15 @@ impl MaintenanceSweep {
             commands,
             stores,
             lister,
+            log: None,
         }
+    }
+
+    /// Records each failed orphan launch, clear and purge in `log` (maintenance.py:434-438,
+    /// :455-460).
+    pub fn with_log(mut self, log: Arc<MaintenanceLog>) -> Self {
+        self.log = Some(log);
+        self
     }
 
     /// Start of a pass (maintenance.py:116, :130-133): read the enabled stores and sweep the
@@ -444,7 +456,7 @@ impl MaintenanceSweep {
         }
         let (mut purged, mut failed) = (0_usize, 0_usize);
         for project_id in self.store.orphans()? {
-            let Ok(env) = launch.open(&project_id, LAUNCH_TIMEOUT) else {
+            let Ok(lease) = launch.open(&project_id, LAUNCH_TIMEOUT) else {
                 log::warn!(
                     "Orphaned code-index project {project_id} projection cleanup failed: its \
                      launch could not be opened; retaining for retry"
@@ -455,12 +467,12 @@ impl MaintenanceSweep {
             };
             let mut outcome = ClearOutcome::Cleared;
             if stores.graph {
-                outcome = commands.graph_clear_orphan(&project_id, &env);
+                outcome = commands.graph_clear_orphan(&project_id, lease.env());
             }
             if stores.embedding && outcome == ClearOutcome::Cleared {
-                outcome = commands.vector_clear_orphan(&project_id, &env);
+                outcome = commands.vector_clear_orphan(&project_id, lease.env());
             }
-            drop(env);
+            drop(lease);
             match outcome {
                 ClearOutcome::Cleared => {}
                 ClearOutcome::NoLongerOrphaned => {
@@ -619,13 +631,13 @@ impl MaintenanceSweep {
             if !gate().should_attempt() {
                 break;
             }
-            let Ok(env) = launch.open(&project_id, LAUNCH_TIMEOUT) else {
+            let Ok(lease) = launch.open(&project_id, LAUNCH_TIMEOUT) else {
                 gate().record_inconclusive();
                 log::warn!("Graph namespace listing launch failed for {project_id}");
                 continue;
             };
             return Ok(
-                match commands.graph_projects(ListTarget::ProjectId(&project_id), &env) {
+                match commands.graph_projects(ListTarget::ProjectId(&project_id), lease.env()) {
                     Ok(ids) => {
                         gate().record_success();
                         ids

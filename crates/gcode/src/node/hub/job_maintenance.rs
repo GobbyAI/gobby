@@ -12,9 +12,12 @@
 //! the orphan predicate again in its own transaction, the rootless graph-listing targets and
 //! the adoption of unknown graph namespaces (`_storage/projects.py:99-260`).
 
+use std::path::PathBuf;
+
+use gobby_core::config::{FalkorConfig, QdrantConfig};
 use postgres::Client;
 
-use crate::config::Context;
+use crate::config::{Context, ProjectIndexScope};
 use crate::db;
 use crate::index_lock::with_exclusive_project_lock;
 use crate::node::hub::job_sync;
@@ -236,5 +239,98 @@ pub fn clear_projections(ctx: &Context) -> anyhow::Result<()> {
     })
 }
 
+/// The installed hub identity and the published projection stores a scheduled clear
+/// reaches, the clear's counterpart of `PruneHub`. Its `Debug` names no credential.
+#[derive(Clone)]
+pub struct ProjectionTargets {
+    pub machine_id: String,
+    pub falkor: Option<FalkorConfig>,
+    pub qdrant: Option<QdrantConfig>,
+}
+
+impl std::fmt::Debug for ProjectionTargets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectionTargets")
+            .field("machine_id", &self.machine_id)
+            .field("falkor", &self.falkor.is_some())
+            .field("qdrant", &self.qdrant.is_some())
+            .finish()
+    }
+}
+
+impl ProjectionTargets {
+    /// The clear's context for `project_id`. The vector clear resolves its embedding from
+    /// the hub, as the launched `gcode vector clear` did.
+    fn context(&self, database_url: &str, project_id: &str) -> Context {
+        Context::for_machine(
+            database_url,
+            &self.machine_id,
+            project_id,
+            PathBuf::new(),
+            ProjectIndexScope::Single,
+        )
+    }
+}
+
+/// [`clear_projections`] for `project_id` against `targets`, the scheduled maintenance
+/// clear.
+pub fn clear_project_projections(
+    database_url: &str,
+    targets: &ProjectionTargets,
+    project_id: &str,
+) -> anyhow::Result<()> {
+    clear_projections(&targets.context(database_url, project_id))
+}
+
 #[cfg(all(test, gcode_postgres_tests))]
 mod tests;
+
+#[cfg(test)]
+mod projection_targets_tests {
+    use super::{FalkorConfig, ProjectionTargets, QdrantConfig};
+    use crate::config::FALKORDB_GRAPH_NAME;
+
+    fn targets() -> ProjectionTargets {
+        ProjectionTargets {
+            machine_id: "machine-1".to_owned(),
+            falkor: Some(FalkorConfig {
+                host: "falkor.internal".to_owned(),
+                port: 6380,
+                password: Some("falkor-pass-7731".to_owned()),
+            }),
+            qdrant: Some(QdrantConfig {
+                url: Some("http://qdrant.internal:6333".to_owned()),
+                api_key: Some("qdrant-key-7731".to_owned()),
+            }),
+        }
+    }
+
+    #[test]
+    fn clear_context_reaches_both_projection_stores() {
+        let ctx = targets().context("postgresql://hub/db", "project-1");
+
+        assert_eq!(
+            (ctx.machine_id.as_str(), ctx.project_id.as_str()),
+            ("machine-1", "project-1")
+        );
+        assert_eq!(
+            ctx.falkordb,
+            Some(crate::config::FalkorConfig {
+                host: "falkor.internal".to_owned(),
+                port: 6380,
+                password: Some("falkor-pass-7731".to_owned()),
+                graph_name: FALKORDB_GRAPH_NAME.to_owned(),
+            })
+        );
+        assert_eq!(ctx.qdrant, targets().qdrant);
+    }
+
+    #[test]
+    fn targets_debug_names_no_credential() {
+        let rendered = format!("{:?}", targets());
+
+        assert!(rendered.contains("machine-1"));
+        assert!(!rendered.contains("falkor-pass-7731"));
+        assert!(!rendered.contains("qdrant-key-7731"));
+    }
+}

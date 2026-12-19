@@ -19,6 +19,7 @@ use gobby_codeindex::jobs::maintenance::{
     MaintenanceError, MaintenanceJob, MaintenanceLaunch, MaintenanceSettings, MaintenanceStore,
     PassReport, Reindex, Reindexer,
 };
+use gobby_codeindex::jobs::maintenance_launch::LaunchLease;
 use gobby_codeindex::jobs::maintenance_sweep::{
     ClearOutcome, GRAPH_TIMEOUT, GcodeCliSweepCommands, LAUNCH_TIMEOUT, ListTarget,
     MaintenanceSweep, NamespaceLister, ProjectionStores, PurgeCounts, StoresReader, SweepCommands,
@@ -138,7 +139,7 @@ struct FakeLaunch {
 }
 
 impl MaintenanceLaunch for FakeLaunch {
-    fn open(&self, project_id: &str, timeout: Duration) -> Result<ProviderEnvironment, String> {
+    fn open(&self, project_id: &str, timeout: Duration) -> Result<LaunchLease, String> {
         appended(
             &self.log,
             format!("launch {project_id} {}s", timeout.as_secs()),
@@ -152,10 +153,10 @@ impl MaintenanceLaunch for FakeLaunch {
         {
             return Err(format!("grant refused: {SECRET}"));
         }
-        Ok(ProviderEnvironment::from([(
-            OsString::from("GRANT"),
-            OsString::from(project_id),
-        )]))
+        Ok(
+            ProviderEnvironment::from([(OsString::from("GRANT"), OsString::from(project_id))])
+                .into(),
+        )
     }
 }
 

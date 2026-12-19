@@ -29,6 +29,7 @@ use serde_json::Value;
 
 use super::breaker::SyncCircuitBreaker;
 use super::child::{STDERR_CAP, STDOUT_CAP, classify, deadline, final_error_block, redact};
+use super::maintenance_launch::LaunchLease;
 use super::maintenance_sweep::{MaintenanceSweep, SweepPass, SweepReport};
 use super::sync::{FailureKind, IndexedProject, ProjectionFailure, SharedBreaker, StoreError};
 use super::sync_hub::{expand_root, store_error};
@@ -134,11 +135,12 @@ pub trait MaintenanceStore: Send + Sync {
     fn purge_missing_project(&self, project_id: &str) -> Result<(), StoreError>;
 }
 
-/// Opens a project's managed launch: the environment its `gcode` child runs under. The
-/// grant-issuing implementation is wired with the job's registration. The environment
-/// carries grant material: it goes to the child only and is never logged.
+/// Opens a project's managed launch: the lease whose environment its `gcode` child runs under.
+/// The grant-issuing implementation is [`super::maintenance_launch::ManagedMaintenanceLaunch`].
+/// The environment carries grant material: it goes to the child only and is never logged. The
+/// caller releases the lease once the child has exited.
 pub trait MaintenanceLaunch: Send + Sync {
-    fn open(&self, project_id: &str, timeout: Duration) -> Result<ProviderEnvironment, String>;
+    fn open(&self, project_id: &str, timeout: Duration) -> Result<LaunchLease, String>;
 }
 
 /// How one reindex ended.
@@ -461,8 +463,9 @@ impl MaintenanceJob {
             return Ok(());
         }
         let outcome = match launch.open(&project_id, settings.index_timeout) {
-            Ok(env) => {
-                let outcome = reindexer.reindex(root, &env, settings.index_timeout);
+            Ok(lease) => {
+                let env = lease.env();
+                let outcome = reindexer.reindex(root, env, settings.index_timeout);
                 let ran = !matches!(
                     &outcome,
                     Reindex::Failed(failure) if matches!(
@@ -474,7 +477,7 @@ impl MaintenanceJob {
                     && ran
                     && pass.listing_pending
                 {
-                    sweep.list_through_root(pass, root, &env);
+                    sweep.list_through_root(pass, root, env);
                 }
                 outcome
             }
