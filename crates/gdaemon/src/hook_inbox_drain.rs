@@ -15,7 +15,11 @@
 //! read is retained, where Python quarantines it; the drain moves a file only through an
 //! open handle.
 
+mod acks;
 mod barrier;
+mod registration;
+
+pub use acks::AckWait;
 
 use crate::{
     hook_receipt_ack::{ReceiptAck, ReceiptAckOutcome},
