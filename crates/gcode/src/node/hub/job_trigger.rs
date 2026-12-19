@@ -17,7 +17,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use gobby_core::config::IndexingConfig;
+use gobby_core::config::{FalkorConfig, IndexingConfig};
 use gobby_core::degradation::redact_terminal_output;
 
 use crate::cli_error::CliError;
@@ -59,6 +59,7 @@ pub fn index_files(
     root: &Path,
     files: &[PathBuf],
     indexing: &IndexingConfig,
+    _falkor: Option<&FalkorConfig>,
 ) -> Result<Vec<PathBuf>, TriggerError> {
     index_batch(database_url, hub_machine, root, files, indexing)
         .map_err(|error| trigger_error(&error, database_url))

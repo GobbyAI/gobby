@@ -219,11 +219,7 @@ impl EditTrigger {
     pub fn finish_at(&self, now: Instant, batch: Batch, result: RunResult) {
         let Batch { root, files } = batch;
         if let Err(error) = &result {
-            log::warn!(
-                "Code index edit batch at {}: {}",
-                root.display(),
-                redact(&error.to_string())
-            );
+            log::warn!("{}", batch_warning(&root, error));
         }
         let mut roots = self.roots();
         let state = roots.entry(root.clone()).or_default();
@@ -270,6 +266,15 @@ impl EditTrigger {
         });
         threads
     }
+}
+
+/// The warning a batch at `root` that indexed nothing logs, without credentials.
+pub(super) fn batch_warning(root: &Path, error: &TriggerError) -> String {
+    format!(
+        "Code index edit batch at {}: {}",
+        root.display(),
+        redact(&error.to_string())
+    )
 }
 
 /// A started batch. Dropped without an outcome, by a panic or a thread that never started,

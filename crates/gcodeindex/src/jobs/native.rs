@@ -65,6 +65,9 @@ pub const MAINTENANCE_STEP: &str = "code-index-maintenance";
 /// The group the sync worker declares, and its one step.
 pub const SYNC_GROUP: &str = "code-index-sync-worker";
 pub const SYNC_STEP: &str = "code-index-sync-worker";
+/// The group the edit trigger declares, and its one step.
+pub const TRIGGER_GROUP: &str = "code-index-edit-trigger";
+pub const TRIGGER_STEP: &str = "code-index-edit-trigger";
 
 /// The sync pass and the setting its per-file timeout comes from.
 const SYNC: JobSpec = JobSpec {
@@ -115,6 +118,20 @@ pub fn maintenance_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn Nativ
         slot: JobSlot::default(),
         gateway: gateway_breaker(),
     }))))
+}
+
+/// Builds the edit trigger's tick from the lease's context. Unwritten: it starts nothing.
+pub fn trigger_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    Hub::new(context, "code-index edit trigger")?;
+    Ok(Arc::new(EditTick))
+}
+
+struct EditTick;
+
+impl NativeStep for EditTick {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        Box::pin(async { skipped(None) })
+    }
 }
 
 /// Builds the projection sync worker from the lease's context.

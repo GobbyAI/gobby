@@ -4,13 +4,19 @@ use std::time::Duration;
 
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::falkor_store::isolated_falkor;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use postgres::Client;
 use uuid::Uuid;
 
 use super::*;
 use crate::config::{Context, ProjectIndexScope};
+use crate::graph::code_graph::with_code_graph;
 use crate::index_lock::{IndexLockPolicy, ProjectFileLockSet, lock_project_files};
+use crate::index_pending;
+use crate::models::ImportRelation;
+use crate::node::hub::job_maintenance::{ProjectionTargets, clear_project_projections};
+use crate::test_env::{captured_logs, clear_captured_logs};
 
 const MACHINE: &str = "6f0b7a52-3c1e-4c55-9d1e-2b8f1c7d4a01";
 const OTHER_MACHINE: &str = "0c9e2d41-8a7b-4f3c-b1d2-5e6f7a8b9c02";
@@ -167,20 +173,293 @@ fn git(dir: &Path, hooks: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-/// [`super::index_files`] under the default indexing settings.
+/// [`super::index_files`] under the default indexing settings, with no graph store and an
+/// empty queue of earlier runs' work.
 fn index_files(
     database_url: &str,
     machine: &str,
     root: &Path,
     files: &[PathBuf],
 ) -> Result<Vec<PathBuf>, TriggerError> {
-    super::index_files(
-        database_url,
-        machine,
+    in_gobby_home(|| {
+        super::index_files(
+            database_url,
+            machine,
+            root,
+            files,
+            &IndexingConfig::default(),
+            None,
+        )
+    })
+}
+
+/// Runs `body` with `GOBBY_HOME` at a new directory, so a batch looks for queued work there
+/// and never under the installed home.
+fn in_gobby_home<T>(body: impl FnOnce() -> T) -> T {
+    let home = tempfile::tempdir().expect("gobby home");
+    temp_env::with_var("GOBBY_HOME", Some(home.path()), body)
+}
+
+/// An isolated overlay worktree of a registered parent checkout.
+struct Overlay {
+    root: PathBuf,
+    id: String,
+    _base: tempfile::TempDir,
+}
+
+/// Creates a parent checkout registered as [`PARENT`] and a worktree of it, marked as its
+/// overlay, whose `src/lib.rs` differs from the parent's.
+fn overlay(conn: &mut Client) -> Overlay {
+    let base = tempfile::tempdir().expect("overlay base");
+    let base_root = canonical(&base);
+    let hooks = base_root.join("hooks");
+    std::fs::create_dir_all(&hooks).expect("hooks dir");
+    let parent_root = base_root.join("parent");
+    let root = base_root.join("overlay");
+    write(&parent_root, "src/lib.rs", "pub fn parent_only() {}\n");
+    git(&parent_root, &hooks, &["init", "-q"]);
+    git(&parent_root, &hooks, &["add", "."]);
+    git(&parent_root, &hooks, &["commit", "-q", "-m", "seed"]);
+    let root_text = root.to_str().expect("utf-8 overlay path");
+    git(
+        &parent_root,
+        &hooks,
+        &["worktree", "add", "-q", "-b", "wt", root_text],
+    );
+    write(&root, "src/lib.rs", "pub fn overlay_only() {}\n");
+    git(&root, &hooks, &["commit", "-q", "-am", "overlay change"]);
+    let base_commit = git(&root, &hooks, &["rev-parse", "HEAD~1"]);
+    let parent_text = parent_root.to_str().expect("utf-8 parent path");
+    write(
+        &root,
+        ".gobby/isolation.json",
+        &serde_json::json!({
+            "parent_project_path": parent_text,
+            "parent_project_id": PARENT,
+            "base_commit": base_commit,
+            "ancestor_checkout_path": parent_text,
+            "ancestor_checkout_identity": PARENT,
+        })
+        .to_string(),
+    );
+    register(conn, MACHINE, PARENT, &parent_root);
+    let id = crate::project::code_index_id_for_root(&root);
+    Overlay {
         root,
-        files,
-        &IndexingConfig::default(),
-    )
+        id,
+        _base: base,
+    }
+}
+
+/// Paths an earlier timed-out run queued for an overlay are indexed by its next edit batch,
+/// as Python's `gcode index` child drained them.
+#[test]
+fn an_overlay_batch_drains_its_queued_paths() {
+    let (run, mut conn) = database();
+    let overlay = overlay(&mut conn);
+    write(&overlay.root, "src/queued.rs", "pub fn queued() {}\n");
+
+    let left = in_gobby_home(|| {
+        let queue = index_pending::pending_dir(&overlay.id).expect("queue dir");
+        index_pending::persist(&queue, &paths(&["src/queued.rs"])).expect("queue a path");
+        super::index_files(
+            run.url(),
+            MACHINE,
+            &overlay.root,
+            &paths(&["src/lib.rs"]),
+            &IndexingConfig::default(),
+            None,
+        )
+        .expect("the batch indexes");
+        index_pending::take(&queue).expect("read the queue").len()
+    });
+
+    assert_eq!(
+        selected(&mut conn, MACHINE, &overlay.id),
+        vec!["src/lib.rs", "src/queued.rs"],
+        "the batch indexes the edit and the queued path"
+    );
+    assert_eq!(left, 0, "an indexed queue entry is settled");
+}
+
+/// A whole-tree run an earlier timeout queued for an overlay runs with its next edit batch.
+#[test]
+fn an_overlay_batch_drains_a_queued_whole_tree_run() {
+    let (run, mut conn) = database();
+    let overlay = overlay(&mut conn);
+    write(&overlay.root, "src/unnamed.rs", "pub fn unnamed() {}\n");
+
+    let left = in_gobby_home(|| {
+        let queue = index_pending::pending_dir(&overlay.id).expect("queue dir");
+        index_pending::persist_whole_tree(&queue, None, false).expect("queue a whole-tree run");
+        super::index_files(
+            run.url(),
+            MACHINE,
+            &overlay.root,
+            &paths(&["src/lib.rs"]),
+            &IndexingConfig::default(),
+            None,
+        )
+        .expect("the batch indexes");
+        index_pending::take(&queue).expect("read the queue").len()
+    });
+
+    let indexed = selected(&mut conn, MACHINE, &overlay.id);
+    for file in ["src/lib.rs", "src/unnamed.rs"] {
+        assert!(
+            indexed.contains(&file.to_string()),
+            "{file} is indexed, whether the edit or the whole-tree run names it: {indexed:?}"
+        );
+    }
+    assert_eq!(left, 0, "a finished whole-tree run is settled");
+}
+
+/// Clears one project's nodes from the shared code graph when the test ends.
+struct GraphNamespace {
+    database_url: String,
+    targets: ProjectionTargets,
+    project_id: String,
+}
+
+impl Drop for GraphNamespace {
+    fn drop(&mut self) {
+        if let Err(error) =
+            clear_project_projections(&self.database_url, &self.targets, &self.project_id)
+        {
+            eprintln!("could not clear the overlay's graph namespace: {error:#}");
+        }
+    }
+}
+
+/// No later sync visits a path whose selector is gone, so the batch that drops a deleted
+/// overlay file also deletes its graph versions.
+#[test]
+fn a_deleted_overlay_file_leaves_the_graph() {
+    let store = isolated_falkor()
+        .expect("graph store guard")
+        .expect("graph retirement needs the isolated graph store: set GOBBY_TEST_FALKOR_PASSWORD");
+    let falkor = FalkorConfig {
+        host: store.host,
+        port: store.port,
+        password: Some(store.password),
+    };
+    let (run, mut conn) = database();
+    let overlay = overlay(&mut conn);
+    let source = "pub fn gone() {}\n";
+    write(&overlay.root, "src/gone.rs", source);
+    index_files(run.url(), MACHINE, &overlay.root, &paths(&["src/gone.rs"]))
+        .expect("the file indexes");
+
+    let identity = resolve_project_identity(&overlay.root).expect("overlay identity");
+    let mut ctx = Context::for_machine(
+        run.url(),
+        MACHINE,
+        &identity.project_id,
+        identity.root,
+        identity.index_scope,
+    );
+    ctx.falkordb = Some(crate::config::FalkorConfig {
+        host: falkor.host.clone(),
+        port: falkor.port,
+        password: falkor.password.clone(),
+        graph_name: crate::config::FALKORDB_GRAPH_NAME.to_owned(),
+    });
+    let _namespace = GraphNamespace {
+        database_url: run.url().to_owned(),
+        targets: ProjectionTargets {
+            machine_id: MACHINE.to_owned(),
+            falkor: Some(falkor.clone()),
+            qdrant: None,
+        },
+        project_id: overlay.id.clone(),
+    };
+    let hash = crate::index::hasher::content_hash(source.as_bytes());
+    let versions = |ctx: &Context| {
+        with_code_graph(ctx, |graph| graph.path_version_hashes("src/gone.rs"))
+            .expect("graph versions")
+    };
+    with_code_graph(&ctx, |graph| {
+        let import = ImportRelation {
+            file_path: "src/gone.rs".to_owned(),
+            module_name: "crate::dep".to_owned(),
+        };
+        graph.sync_file("src/gone.rs", &hash, &[import], &[], &[], &[], false)
+    })
+    .expect("project the file");
+    assert_eq!(
+        versions(&ctx),
+        vec![hash],
+        "the file's version is in the graph"
+    );
+
+    std::fs::remove_file(overlay.root.join("src/gone.rs")).expect("delete the file");
+    in_gobby_home(|| {
+        super::index_files(
+            run.url(),
+            MACHINE,
+            &overlay.root,
+            &paths(&["src/gone.rs"]),
+            &IndexingConfig::default(),
+            Some(&falkor),
+        )
+    })
+    .expect("the deletion indexes");
+    assert!(
+        selected(&mut conn, MACHINE, &overlay.id).is_empty(),
+        "the deleted file leaves the overlay's index"
+    );
+    assert_eq!(
+        versions(&ctx),
+        Vec::<String>::new(),
+        "the deleted file's versions leave the graph"
+    );
+}
+
+/// Nothing listens on port 1. The index keeps the deletion, and the cleanup that could not run
+/// is one warning that carries no credential.
+#[test]
+fn a_failed_graph_cleanup_is_one_warning_and_keeps_the_index() {
+    let (run, mut conn) = database();
+    let overlay = overlay(&mut conn);
+    write(&overlay.root, "src/gone.rs", "pub fn gone() {}\n");
+    index_files(run.url(), MACHINE, &overlay.root, &paths(&["src/gone.rs"]))
+        .expect("the file indexes");
+    std::fs::remove_file(overlay.root.join("src/gone.rs")).expect("delete the file");
+
+    clear_captured_logs();
+    in_gobby_home(|| {
+        super::index_files(
+            run.url(),
+            MACHINE,
+            &overlay.root,
+            &paths(&["src/gone.rs"]),
+            &IndexingConfig::default(),
+            Some(&FalkorConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 1,
+                password: Some("falkor-pass-5087".to_owned()),
+            }),
+        )
+    })
+    .expect("a failed graph cleanup does not fail the batch");
+    let warnings: Vec<String> = captured_logs(log::Level::Warn)
+        .into_iter()
+        .filter(|line| line.contains("graph cleanup"))
+        .collect();
+
+    assert!(
+        selected(&mut conn, MACHINE, &overlay.id).is_empty(),
+        "the deleted file leaves the overlay's index"
+    );
+    let [warning] = warnings.as_slice() else {
+        panic!("expected one cleanup warning: {warnings:?}");
+    };
+    assert!(
+        warning.contains(&overlay.root.display().to_string()),
+        "the warning names the checkout: {warning}"
+    );
+    assert_eq!(warning.lines().count(), 1, "{warning}");
+    assert!(!warning.contains("falkor-pass-5087"), "{warning}");
 }
 
 #[test]
@@ -193,16 +472,19 @@ fn index_files_applies_the_configured_excludes() {
     write(&root, "src/kept.rs", "pub fn kept() {}\n");
     write(&root, "private/hidden.rs", "pub fn hidden() {}\n");
 
-    let busy = super::index_files(
-        run.url(),
-        MACHINE,
-        &root,
-        &paths(&["private/hidden.rs", "src/kept.rs"]),
-        &IndexingConfig {
-            extra_excludes: vec!["private".to_string()],
-            ..IndexingConfig::default()
-        },
-    )
+    let busy = in_gobby_home(|| {
+        super::index_files(
+            run.url(),
+            MACHINE,
+            &root,
+            &paths(&["private/hidden.rs", "src/kept.rs"]),
+            &IndexingConfig {
+                extra_excludes: vec!["private".to_string()],
+                ..IndexingConfig::default()
+            },
+            None,
+        )
+    })
     .expect("the batch indexes");
     assert!(busy.is_empty(), "no file was busy: {busy:?}");
     assert_eq!(
@@ -332,21 +614,82 @@ fn index_files_indexes_named_files_and_returns_busy_ones() {
     );
 }
 
+/// Writes `src/ok.rs` under `root`, and two ways out of it to files in `out`: the file link
+/// `src/leak.rs` and the directory link `link`, which holds `x.rs`.
+fn link_outside(root: &Path, out: &Path) {
+    write(root, "src/ok.rs", "pub fn inside_ok() {}\n");
+    write(out, "secret.rs", "pub fn outside_secret() {}\n");
+    write(out, "x.rs", "pub fn outside_secret_dir() {}\n");
+    std::os::unix::fs::symlink(out.join("secret.rs"), root.join("src/leak.rs"))
+        .expect("file link out");
+    std::os::unix::fs::symlink(out, root.join("link")).expect("dir link out");
+}
+
+/// The rows that carry the paths or the content of [`link_outside`]'s outside files.
+fn leaked(conn: &mut Client) -> i64 {
+    conn.query_one(
+        "SELECT (SELECT count(*) FROM code_indexed_files
+                 WHERE file_path IN ('src/leak.rs', 'link/x.rs', 'link/secret.rs'))
+              + (SELECT count(*) FROM code_symbols WHERE name LIKE 'outside_secret%')
+              + (SELECT count(*) FROM code_content_chunks WHERE content LIKE '%outside_secret%')",
+        &[],
+    )
+    .expect("leak probe")
+    .get(0)
+}
+
+/// The queue is a second source of paths, and its own guard reads only a path's text. Queued
+/// work is held to the same root as the batch's files: a path that a link leads outside is
+/// never read, whether it is named alone or as a whole-tree run's filter.
+#[test]
+fn queued_work_never_reads_a_link_resolving_outside_the_root() {
+    let (run, mut conn) = database();
+    let dir = tempfile::tempdir().expect("checkout");
+    let outside = tempfile::tempdir().expect("outside");
+    let root = canonical(&dir);
+    mark_project(&root, PROJECT);
+    register(&mut conn, MACHINE, PROJECT, &root);
+    link_outside(&root, &canonical(&outside));
+    write(&root, "src/edited.rs", "pub fn edited() {}\n");
+
+    in_gobby_home(|| {
+        let queue = index_pending::pending_dir(PROJECT).expect("queue dir");
+        index_pending::persist(&queue, &paths(&["src/leak.rs", "link/x.rs", "src/ok.rs"]))
+            .expect("queue paths");
+        index_pending::persist_whole_tree(&queue, Some(Path::new("link")), false)
+            .expect("queue a filtered whole-tree run");
+        super::index_files(
+            run.url(),
+            MACHINE,
+            &root,
+            &paths(&["src/edited.rs"]),
+            &IndexingConfig::default(),
+            None,
+        )
+    })
+    .expect("the batch indexes");
+
+    assert_eq!(
+        selected(&mut conn, MACHINE, PROJECT),
+        vec!["src/edited.rs", "src/ok.rs"],
+        "only the edit and the queued file inside the root are indexed"
+    );
+    assert_eq!(
+        leaked(&mut conn),
+        0,
+        "no row carries the outside files or their content"
+    );
+}
+
 #[test]
 fn index_files_never_reads_a_link_resolving_outside_the_root() {
     let (run, mut conn) = database();
     let dir = tempfile::tempdir().expect("checkout");
     let outside = tempfile::tempdir().expect("outside");
     let root = canonical(&dir);
-    let out = canonical(&outside);
     mark_project(&root, PROJECT);
     register(&mut conn, MACHINE, PROJECT, &root);
-    write(&root, "src/ok.rs", "pub fn inside_ok() {}\n");
-    write(&out, "secret.rs", "pub fn outside_secret() {}\n");
-    write(&out, "x.rs", "pub fn outside_secret_dir() {}\n");
-    std::os::unix::fs::symlink(out.join("secret.rs"), root.join("src/leak.rs"))
-        .expect("file link out");
-    std::os::unix::fs::symlink(&out, root.join("link")).expect("dir link out");
+    link_outside(&root, &canonical(&outside));
 
     let busy = index_files(
         run.url(),
@@ -364,18 +707,9 @@ fn index_files_never_reads_a_link_resolving_outside_the_root() {
         vec!["src/ok.rs"],
         "links resolving outside the root are dropped and only the inside file is indexed"
     );
-    let leaked: i64 = conn
-        .query_one(
-            "SELECT (SELECT count(*) FROM code_indexed_files
-                     WHERE file_path IN ('src/leak.rs', 'link/x.rs'))
-                  + (SELECT count(*) FROM code_symbols WHERE name LIKE 'outside_secret%')
-                  + (SELECT count(*) FROM code_content_chunks WHERE content LIKE '%outside_secret%')",
-            &[],
-        )
-        .expect("leak probe")
-        .get(0);
     assert_eq!(
-        leaked, 0,
+        leaked(&mut conn),
+        0,
         "no row carries the outside files or their content"
     );
 }
@@ -417,54 +751,10 @@ fn checkout_refusals_are_typed_and_overlays_index() {
         "a refused batch indexes nothing"
     );
 
-    let base = tempfile::tempdir().expect("overlay base");
-    let base_root = canonical(&base);
-    let hooks = base_root.join("hooks");
-    std::fs::create_dir_all(&hooks).expect("hooks dir");
-    let parent_root = base_root.join("parent");
-    let overlay_root = base_root.join("overlay");
-    write(&parent_root, "src/lib.rs", "pub fn parent_only() {}\n");
-    git(&parent_root, &hooks, &["init", "-q"]);
-    git(&parent_root, &hooks, &["add", "."]);
-    git(&parent_root, &hooks, &["commit", "-q", "-m", "seed"]);
-    git(
-        &parent_root,
-        &hooks,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "wt",
-            overlay_root.to_str().expect("utf-8 overlay path"),
-        ],
-    );
-    write(&overlay_root, "src/lib.rs", "pub fn overlay_only() {}\n");
-    git(
-        &overlay_root,
-        &hooks,
-        &["commit", "-q", "-am", "overlay change"],
-    );
-    let base_commit = git(&overlay_root, &hooks, &["rev-parse", "HEAD~1"]);
-    let parent_text = parent_root.to_str().expect("utf-8 parent path");
-    write(
-        &overlay_root,
-        ".gobby/isolation.json",
-        &serde_json::json!({
-            "parent_project_path": parent_text,
-            "parent_project_id": PARENT,
-            "base_commit": base_commit,
-            "ancestor_checkout_path": parent_text,
-            "ancestor_checkout_identity": PARENT,
-        })
-        .to_string(),
-    );
-    register(&mut conn, MACHINE, PARENT, &parent_root);
-    let overlay_id = crate::project::code_index_id_for_root(&overlay_root);
-
+    let overlay = overlay(&mut conn);
     assert_eq!(
-        overlay_project_id(&overlay_root),
-        Some(overlay_id.clone()),
+        overlay_project_id(&overlay.root),
+        Some(overlay.id.clone()),
         "an isolated overlay's id comes from its marker"
     );
     assert_eq!(
@@ -473,11 +763,11 @@ fn checkout_refusals_are_typed_and_overlays_index() {
         "a root that is not an overlay has no overlay id"
     );
 
-    let busy = index_files(run.url(), MACHINE, &overlay_root, &paths(&["src/lib.rs"]))
+    let busy = index_files(run.url(), MACHINE, &overlay.root, &paths(&["src/lib.rs"]))
         .expect("an isolated overlay's batch indexes");
     assert!(busy.is_empty(), "no overlay file was busy: {busy:?}");
     assert_eq!(
-        selected(&mut conn, MACHINE, &overlay_id),
+        selected(&mut conn, MACHINE, &overlay.id),
         vec!["src/lib.rs"],
         "the overlay's file is indexed under the overlay id"
     );
