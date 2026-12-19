@@ -22,7 +22,7 @@ pub struct DeleteLinesProof {
 /// A `delete-lines` proof that does not parse; the text is Python's exception message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
-pub struct DeleteLinesProofError(String);
+pub struct DeleteLinesProofError(pub(super) String);
 
 /// Python's `\s` is `str.isspace()`, which adds U+001C..U+001F to Unicode `White_Space`.
 /// Python's `$` also matches before one final newline, which `.` never consumes.
@@ -116,7 +116,7 @@ pub fn parse_delete_lines_proof(line: &str) -> Result<DeleteLinesProof, DeleteLi
 }
 
 /// Compare two ASCII decimals with no leading zero by value.
-fn decimal_cmp(left: &str, right: &str) -> Ordering {
+pub(super) fn decimal_cmp(left: &str, right: &str) -> Ordering {
     left.len().cmp(&right.len()).then_with(|| left.cmp(right))
 }
 

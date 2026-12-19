@@ -5,6 +5,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableMutation;
 use gobby_ingress::maintenance::HOOK_RECEIPT_RETENTION;
 use gobby_ingress::receipt_settlement::acknowledge_locked;
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// The durable outcome of a machine-scoped delivery receipt acknowledgment.
@@ -35,18 +36,19 @@ pub trait ReceiptAck: Send + Sync {
     ) -> BoxFut<'a, ReceiptAckOutcome>;
 }
 
-/// The dormant hub implementation of receipt acknowledgment.
-pub struct HubReceiptAck<'a> {
-    pool: &'a Pool,
+/// The dormant hub implementation of receipt acknowledgment. It owns its pool, so the drain can
+/// hold it for the daemon's lifetime.
+pub struct HubReceiptAck {
+    pool: Arc<Pool>,
 }
 
-impl<'a> HubReceiptAck<'a> {
-    pub fn new(pool: &'a Pool) -> Self {
+impl HubReceiptAck {
+    pub fn new(pool: Arc<Pool>) -> Self {
         Self { pool }
     }
 }
 
-impl ReceiptAck for HubReceiptAck<'_> {
+impl ReceiptAck for HubReceiptAck {
     fn acknowledge<'a>(
         &'a self,
         hub_machine_id: Uuid,

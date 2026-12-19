@@ -58,6 +58,10 @@ mod handshake_maintenance;
 #[cfg(unix)]
 mod handshake_managed;
 
+#[path = "maintenance_grant.rs"]
+#[cfg(unix)]
+mod maintenance_grant;
+
 #[path = "managed_credential.rs"]
 #[cfg(unix)]
 mod managed_credential;

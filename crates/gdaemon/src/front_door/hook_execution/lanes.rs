@@ -7,7 +7,7 @@
 //! replaces the body of its own constructor in `lanes/<lane>.rs`; no lane imports another's file.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -20,11 +20,15 @@ use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapters::help_routing::HelpRouting;
 use gobby_ingress::handlers::skill_interceptor::SkillMetadataSource;
 use gobby_ingress::pipeline::DispatchError;
+use gobby_ingress::pipeline::compaction::CompactionReader;
 use gobby_ingress::pipeline::ordering::Webhooks;
 use gobby_ingress::seams::HandlerError;
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
+use gobby_ingress::sessions::lookup::BoundSession;
+use gobby_ingress::sessions::preparation::PreparationOwner;
 use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
+use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::processor::Processor;
 use gobby_sessions::transcript_service::TranscriptHost;
@@ -34,14 +38,19 @@ use serde_json::{Map, Value};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::hook_deferred_activation::{AgentInstructions, StartupClaimCommit};
 use crate::hook_edit_owners::IndexNotification;
+use crate::hook_handlers::compaction::CompactionPorts;
+use crate::hook_handlers::composer::end_ports::EndServices;
 use crate::hook_handlers::composer::provider_recovery::{RecoveryJobs, WakeBinding};
+use crate::hook_handlers::composer::stop_ports::StopRuntime;
 use crate::hook_handlers::shell_receipts::ShellReceiptOwner;
 use crate::hook_inbox_drain::HubInboxDrain;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::registry_hook::NativeToolsSlot;
+use crate::websocket::broker::BroadcastBroker;
 
 mod agent;
 mod compaction;
@@ -61,8 +70,10 @@ mod webhooks;
 mod worker_handoff;
 mod worktree;
 
+pub use observation::ObservationLane;
 pub use prompt::effects::{PromptEffects, effects};
 pub use tool_attribution::LaneShellLedger;
+pub use worktree::WorktreeLane;
 
 /// The handles serve hands every lane, inserted once by the hook door's install and cloned
 /// once into [`Lanes::build`]. Each comes from serve's own handles; none is re-read from disk.
@@ -98,6 +109,10 @@ pub struct LaneHandles {
     pub drain: Option<Arc<HubInboxDrain>>,
     /// The daemon's one hook session coordinator.
     pub coordinator: Arc<SessionCoordinator>,
+    /// The pending interactions store; `None` until the hold-open interactions bind it.
+    pub hold_open_interactions: Option<Arc<dyn Interactions>>,
+    /// The WebSocket broadcast broker.
+    pub broker: BroadcastBroker,
 }
 
 /// The turn reducer and composer ledger half of each turn transition. Every write takes the
@@ -180,12 +195,71 @@ pub trait RuleBypass: Send + Sync {
 
 /// The delivery-receipt acknowledgement sweep a non-decision hook runs before its handler.
 pub trait PendingReceiptSweep: Send + Sync {
-    fn sweep<'a>(&'a self, scope: &'a EpochScope) -> BoxFut<'a, anyhow::Result<()>>;
+    fn sweep<'a>(
+        &'a self,
+        scope: &'a EpochScope,
+        mode: SweepMode,
+    ) -> BoxFut<'a, anyhow::Result<()>>;
 }
 
-/// Publishes a handled hook and its exported response to the WebSocket feed.
+/// Whether a receipt sweep runs for a live delivery or a replayed one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SweepMode {
+    Live,
+    Replay,
+}
+
+/// Publishes a handled hook and its exported response to the WebSocket feed, within the
+/// delivery's admission. The owner logs its own failures.
 pub trait HookBroadcast: Send + Sync {
-    fn broadcast<'a>(&'a self, event: &'a HookEvent, exported: &'a HookResponse) -> BoxFut<'a, ()>;
+    fn broadcast<'a>(
+        &'a self,
+        scope: &'a EpochScope,
+        admission: Option<(&'a BoundSession, &'a SessionRow)>,
+        event: &'a HookEvent,
+        exported: &'a HookResponse,
+    ) -> BoxFut<'a, ()>;
+}
+
+/// The pending interactions a held answer resolves through.
+pub trait Interactions: Send + Sync {
+    fn pending_count(&self, session: Uuid) -> BoxFut<'_, anyhow::Result<usize>>;
+    fn resolve<'a>(
+        &'a self,
+        session: Uuid,
+        source: &'a str,
+        interaction: Interaction<'a>,
+    ) -> BoxFut<'a, anyhow::Result<Value>>;
+    fn terminal_question<'a>(
+        &'a self,
+        session: Uuid,
+        hook: Hook,
+        call_id: &'a str,
+        arguments: &'a Map<String, Value>,
+    ) -> BoxFut<'a, anyhow::Result<Option<Value>>>;
+}
+
+/// The compaction owners, built once. Each delivery builds its own owners and ports.
+pub trait CompactionPart: Send + Sync {
+    fn delivery<'a>(
+        &'a self,
+        bound: Option<&'a BoundSession>,
+        scope: HookMutationScope,
+        shutting_down: bool,
+        now: DateTime<Utc>,
+    ) -> Box<dyn CompactionDelivery + 'a>;
+    fn transcript(&self) -> Arc<dyn CompactionReader>;
+}
+
+/// One delivery's compaction owners.
+pub trait CompactionDelivery: Send + Sync {
+    fn ports(&self) -> CompactionPorts<'_>;
+}
+
+/// Loads the help routing for one delivery. A failed read answers routing that leaves every
+/// prompt as sent.
+pub trait HelpRoutingSource: Send + Sync {
+    fn load(&self) -> BoxFut<'_, Arc<dyn HelpRouting + Send + Sync>>;
 }
 
 /// One translated hook answer the hold-open owner may hold for an interactive decision.
@@ -208,12 +282,16 @@ pub trait HoldOpen: Send + Sync {
 }
 
 /// Tool attribution services, with the signatures of the composer's `ToolServices`.
-pub trait ToolAttribution: Sync {
+pub trait ToolAttribution: SkillMetadataSource + Sync {
     fn resolve_project<'a>(
         &'a self,
         cwd: Option<&'a str>,
     ) -> BoxFut<'a, Result<Option<Uuid>, HandlerError>>;
-    fn normalize<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), HandlerError>>;
+    fn normalize<'a>(
+        &'a self,
+        scope: EpochScope,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<(), HandlerError>>;
     fn schedule_handoff<'a>(
         &'a self,
         owner: WakeBinding<'a>,
@@ -277,13 +355,31 @@ pub trait LaneOverrides: Send + Sync {
     fn worker_handoff(&self) -> Option<Arc<dyn WorkerHandoff>> {
         None
     }
-    fn help_routing(&self) -> Option<Arc<dyn HelpRouting + Send + Sync>> {
+    fn help_routing(&self) -> Option<Arc<dyn HelpRoutingSource>> {
         None
     }
     fn startup_claim_commit(&self) -> Option<Arc<dyn StartupClaimCommit>> {
         None
     }
     fn processor(&self) -> Option<Arc<Processor>> {
+        None
+    }
+    fn remaining_preparation(&self) -> Option<Arc<dyn PreparationOwner + Send + Sync>> {
+        None
+    }
+    fn observation(&self) -> Option<ObservationLane> {
+        None
+    }
+    fn end_services(&self) -> Option<Arc<dyn EndServices + Send + Sync>> {
+        None
+    }
+    fn compaction(&self) -> Option<Arc<dyn CompactionPart>> {
+        None
+    }
+    fn stop_runtime(&self) -> Option<Arc<StopRuntime>> {
+        None
+    }
+    fn receipt_inbox(&self) -> Option<PathBuf> {
         None
     }
 }
@@ -299,9 +395,16 @@ pub struct Lanes {
     hold_open: Arc<dyn HoldOpen>,
     attribution: Arc<dyn ToolAttribution + Send>,
     worker_handoff: Arc<dyn WorkerHandoff>,
-    help_routing: Arc<dyn HelpRouting + Send + Sync>,
+    help_routing: Arc<dyn HelpRoutingSource>,
     startup_claim_commit: Arc<dyn StartupClaimCommit>,
     processor: Option<Arc<Processor>>,
+    remaining_preparation: Arc<dyn PreparationOwner + Send + Sync>,
+    observation: ObservationLane,
+    end_services: Arc<dyn EndServices + Send + Sync>,
+    compaction: Arc<dyn CompactionPart>,
+    stop_runtime: Option<Arc<StopRuntime>>,
+    receipt_inbox: Option<PathBuf>,
+    worktree: WorktreeLane,
 }
 
 impl Lanes {
@@ -310,10 +413,12 @@ impl Lanes {
         let swap = overrides.as_deref();
         tool::bind(&handles);
         session_start::bind(&handles);
-        worktree::bind(&handles);
+        let worktree = worktree::bind(&handles);
         continuation::bind(&handles);
-        preparation::bind(&handles);
-        observation::bind(&handles);
+        // Attribution schedules its handoffs through this lane's worker handoff.
+        let worker_handoff = swap
+            .and_then(LaneOverrides::worker_handoff)
+            .unwrap_or_else(|| worker_handoff::worker_handoff(&handles));
         Self {
             turns: swap
                 .and_then(LaneOverrides::turns)
@@ -335,10 +440,10 @@ impl Lanes {
                 .unwrap_or_else(|| hold_open::hold_open(&handles)),
             attribution: swap
                 .and_then(LaneOverrides::attribution)
-                .unwrap_or_else(|| tool_attribution::services(&handles)),
-            worker_handoff: swap
-                .and_then(LaneOverrides::worker_handoff)
-                .unwrap_or_else(|| worker_handoff::worker_handoff(&handles)),
+                .unwrap_or_else(|| {
+                    tool_attribution::services(&handles, Arc::clone(&worker_handoff))
+                }),
+            worker_handoff,
             help_routing: swap
                 .and_then(LaneOverrides::help_routing)
                 .unwrap_or_else(|| compaction::help_routing(&handles)),
@@ -348,6 +453,25 @@ impl Lanes {
             processor: swap
                 .and_then(LaneOverrides::processor)
                 .or_else(|| session_end::processor(&handles)),
+            remaining_preparation: swap
+                .and_then(LaneOverrides::remaining_preparation)
+                .unwrap_or_else(|| preparation::bind(&handles)),
+            observation: swap
+                .and_then(LaneOverrides::observation)
+                .unwrap_or_else(|| observation::bind(&handles)),
+            end_services: swap
+                .and_then(LaneOverrides::end_services)
+                .unwrap_or_else(|| session_end::end_services(&handles)),
+            compaction: swap
+                .and_then(LaneOverrides::compaction)
+                .unwrap_or_else(|| compaction::part(&handles)),
+            stop_runtime: swap
+                .and_then(LaneOverrides::stop_runtime)
+                .or_else(|| stop::runtime(&handles)),
+            receipt_inbox: swap
+                .and_then(LaneOverrides::receipt_inbox)
+                .or_else(|| stop::receipt_inbox(&handles)),
+            worktree,
             handles,
         }
     }
@@ -358,6 +482,11 @@ impl Lanes {
 
     pub fn turns(&self) -> &dyn TurnComposer {
         &*self.turns
+    }
+
+    /// The turn composer, shared with an owner that keeps it.
+    pub fn turns_arc(&self) -> Arc<dyn TurnComposer> {
+        Arc::clone(&self.turns)
     }
 
     pub fn background_waits(&self) -> &dyn BackgroundWaits {
@@ -392,17 +521,18 @@ impl Lanes {
         &*self.hold_open
     }
 
-    /// The tool attribution owners for one delivery.
-    pub fn tool_attribution(&self) -> AttributionBundle<'_> {
-        tool_attribution::bundle(&self.handles, &*self.attribution)
+    /// The tool attribution owners for one delivery, within its mutation scope.
+    pub fn tool_attribution(&self, scope: HookMutationScope) -> AttributionBundle<'_> {
+        tool_attribution::bundle(&self.handles, &*self.attribution, scope)
     }
 
     pub fn worker_handoff(&self) -> &dyn WorkerHandoff {
         &*self.worker_handoff
     }
 
-    pub fn help_routing(&self) -> Arc<dyn HelpRouting + Send + Sync> {
-        Arc::clone(&self.help_routing)
+    /// The help routing for one delivery, read fresh each time.
+    pub fn help_routing(&self) -> BoxFut<'_, Arc<dyn HelpRouting + Send + Sync>> {
+        self.help_routing.load()
     }
 
     pub fn startup_claim_commit(&self) -> Arc<dyn StartupClaimCommit> {
@@ -416,5 +546,35 @@ impl Lanes {
     /// The session processor, once the end lane fills it.
     pub fn processor(&self) -> Option<&Arc<Processor>> {
         self.processor.as_ref()
+    }
+
+    pub fn remaining_preparation(&self) -> &(dyn PreparationOwner + Send + Sync) {
+        &*self.remaining_preparation
+    }
+
+    pub fn observation(&self) -> &ObservationLane {
+        &self.observation
+    }
+
+    pub fn end_services(&self) -> &(dyn EndServices + Send + Sync) {
+        &*self.end_services
+    }
+
+    pub fn compaction(&self) -> &dyn CompactionPart {
+        &*self.compaction
+    }
+
+    /// The stop runtime, once the stop lane binds it.
+    pub fn stop_runtime(&self) -> Option<&Arc<StopRuntime>> {
+        self.stop_runtime.as_ref()
+    }
+
+    /// The trusted receipt inbox, once the stop lane binds it.
+    pub fn receipt_inbox(&self) -> Option<&Path> {
+        self.receipt_inbox.as_deref()
+    }
+
+    pub fn worktree(&self) -> &WorktreeLane {
+        &self.worktree
     }
 }
