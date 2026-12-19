@@ -89,9 +89,11 @@ pub(crate) async fn authorize_task_commit(
         Verified::Session { session, project } => (
             Some(session),
             project,
-            session_provenance(client, ctx, session, project, current, tool).await?,
+            session_provenance(client, ctx, session, project, tool).await?,
         ),
-        Verified::Operator { project, machine } => (None, project, machine.to_owned()),
+        Verified::Operator { project, machine } | Verified::Anonymous { project, machine } => {
+            (None, project, machine.to_owned())
+        }
     };
     // `_get_task_and_repo_path`: the task, then its checkout.
     let task = named_task(

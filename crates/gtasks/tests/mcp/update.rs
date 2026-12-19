@@ -9,6 +9,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use gobby_core::mcp::ToolError;
 use gobby_tasks::mcp::update_candidate_fragment;
 
 use super::*;
@@ -524,6 +525,38 @@ fn update_task_applies_the_policy_to_the_new_parent() -> Result<()> {
                 .await?,
             json!({})
         );
+        Ok(())
+    })
+}
+
+/// Python raises when it cannot read the caller's definition. Native raises a fixed text, never
+/// the storage error's.
+#[test]
+fn update_task_raises_a_fixed_text_when_the_definition_cannot_be_read() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        client
+            .batch_execute("ALTER TABLE session_variables RENAME TO session_variables_away")
+            .await?;
+        let before = titles(&client).await?;
+        let raised = update_registry(&url, &Vacated::new(true))?
+            .call(
+                TASKS,
+                "update_task",
+                session_context(LINK_OWNER, LINK_PROJECT),
+                json!({"task_id": "#1", "title": "Synthetic new title"}),
+            )
+            .await;
+        assert!(
+            matches!(
+                &raised,
+                Err(ToolError::Failed { code, message })
+                    if code == "EXECUTION_ERROR"
+                        && message == "The caller's definition could not be read"
+            ),
+            "{raised:?}"
+        );
+        assert_eq!(titles(&client).await?, before);
         Ok(())
     })
 }

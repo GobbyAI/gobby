@@ -142,9 +142,9 @@ async fn change(
             &LabelRefusal::claim(refusal, task_ref),
         )),
         Err(ClaimedWriteError::Write(WriteError::NotFound(_))) => missing(),
-        Err(ClaimedWriteError::Write(
-            error @ (WriteError::Invalid(_) | WriteError::PolicyUnavailable(_)),
-        )) => Ok(json!({"error": error.to_string()})),
+        Err(ClaimedWriteError::Write(error @ WriteError::Invalid(_))) => {
+            Ok(json!({"error": error.to_string()}))
+        }
         Err(ClaimedWriteError::Write(error)) => Err(write_failure(error)),
     }
 }

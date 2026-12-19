@@ -25,6 +25,7 @@ use crate::git::{
     CheckoutScope, ProjectCheckoutScope, RepoPathRefusal, resolve_project_repo_path,
     resolve_task_repo_path,
 };
+use crate::targets::CheckoutRefusal;
 
 /// `TaskToolErrorCode.SESSION_REQUIRED`.
 pub(crate) const SESSION_REQUIRED: &str = "SESSION_REQUIRED";
@@ -106,9 +107,30 @@ fn refused(code: &'static str, message: impl Into<String>) -> CommitError {
     }
 }
 
-fn path_refusal(refusal: RepoPathRefusal) -> CommitError {
+/// `MachineOwnershipMismatchError` for `project`'s checkout, with its whole `to_dict` answer as
+/// the details.
+fn machine_mismatch(project: &str, owner: &str, current: &str) -> CommitError {
+    let refusal = CheckoutRefusal::MachineMismatch {
+        project: project.to_owned(),
+        owner: owner.to_owned(),
+        current: current.to_owned(),
+    };
+    CommitError::Refused {
+        code: MACHINE_MISMATCH,
+        message: refusal.to_string(),
+        details: Some(refusal.answer()),
+    }
+}
+
+/// A refused checkout of `project`, asked for from `caller_machine`.
+fn path_refusal(
+    refusal: RepoPathRefusal,
+    project: &str,
+    caller_machine: &str,
+    current: &str,
+) -> CommitError {
     match refusal {
-        RepoPathRefusal::MachineMismatch(message) => refused(MACHINE_MISMATCH, message),
+        RepoPathRefusal::MachineMismatch(_) => machine_mismatch(project, caller_machine, current),
         RepoPathRefusal::Path(message) => refused(REPO_PATH, message),
     }
 }
@@ -194,14 +216,18 @@ fn display_ref(id: &str, seq: Option<i32>) -> String {
     seq.map_or_else(|| id.to_owned(), |seq| format!("#{seq}"))
 }
 
-/// The verified identity an external call acts with. A verified caller with neither a
-/// verified session nor Operator standing has no provenance and is refused outright.
+/// The identity an external call acts with.
 #[derive(Clone, Copy)]
 enum Verified<'a> {
-    /// A session principal: the gateway-verified session and its project.
+    /// A session principal: the gateway-verified session, or the session an operator key or
+    /// browser cookie names, with the project the call acts in. [`session_provenance`] checks
+    /// it against the stored session before it gets any standing.
     Session { session: &'a str, project: &'a str },
     /// A sessionless operator key or browser cookie, scoped by its dispatcher.
     Operator { project: &'a str, machine: &'a str },
+    /// No verified caller, scoped by its dispatcher. Python answers such a call without a
+    /// session, so a session the call names gives it nothing.
+    Anonymous { project: &'a str, machine: &'a str },
 }
 
 /// The Rust-only refusal for a call without verified provenance, under the tool's name.
@@ -209,9 +235,22 @@ fn caller_missing(tool: &str) -> CommitError {
     refused(CALLER_REQUIRED, format!("{tool} needs a verified caller."))
 }
 
+/// The dispatcher's project and machine, the scope of a call without a session; without them
+/// the call has no proven scope.
+fn dispatched_scope<'a>(
+    ctx: &'a ToolContext,
+    tool: &str,
+) -> Result<(&'a str, &'a str), CommitError> {
+    match (&ctx.project_id, &ctx.machine_id) {
+        (Some(project), Some(machine)) => Ok((project, machine)),
+        _ => Err(caller_missing(tool)),
+    }
+}
+
 fn verified<'a>(ctx: &'a ToolContext, tool: &str) -> Result<Verified<'a>, CommitError> {
     let Some(caller) = &ctx.caller else {
-        return Err(caller_missing(tool));
+        let (project, machine) = dispatched_scope(ctx, tool)?;
+        return Ok(Verified::Anonymous { project, machine });
     };
     Ok(match caller {
         ToolCaller::Session {
@@ -228,33 +267,27 @@ fn verified<'a>(ctx: &'a ToolContext, tool: &str) -> Result<Verified<'a>, Commit
             project: project_id.as_str(),
         },
         // A call carrying a session is a Session principal, never Operator (tasks-family
-        // "Principals"); a key or cookie call's session is unverified, so it has no standing.
-        ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. } if ctx.session_id.is_none() => {
-            // The dispatcher's project and machine are the Operator's scope; without them
-            // the call has no proven scope.
-            let (Some(project), Some(machine)) = (&ctx.project_id, &ctx.machine_id) else {
-                return Err(caller_missing(tool));
-            };
-            Verified::Operator {
-                project: project.as_str(),
-                machine: machine.as_str(),
+        // "Principals"). Python lets an operator speak for the session it names
+        // (`_speaks_for_caller`), with that session's standing and no more.
+        ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. } => {
+            let (project, machine) = dispatched_scope(ctx, tool)?;
+            match &ctx.session_id {
+                Some(session) => Verified::Session { session, project },
+                None => Verified::Operator { project, machine },
             }
         }
-        ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. } | ToolCaller::DaemonOwned { .. } => {
-            return Err(caller_missing(tool));
-        }
+        ToolCaller::DaemonOwned { .. } => return Err(caller_missing(tool)),
     })
 }
 
-/// A Session or Agent principal's provenance: the dispatcher's session, project and machine
-/// and the persisted session all agree with the verified session, and the session runs on
-/// this machine. Returns the session's machine.
+/// A Session principal's provenance: the dispatcher's session, project and machine and the
+/// persisted session all agree with the verified session. Returns the session's machine, which
+/// the checkout must also be on: Python judges that after the task reference.
 async fn session_provenance(
     client: &Client,
     ctx: &ToolContext,
     session: &str,
     project: &str,
-    current: &str,
     tool: &str,
 ) -> Result<String, CommitError> {
     let (Some(dispatched_session), Some(dispatched_project), Some(dispatched_machine)) =
@@ -295,16 +328,6 @@ async fn session_provenance(
             format!(
                 "Dispatched machine {dispatched_machine} is not session {session}'s machine \
                  {machine}."
-            ),
-        ));
-    }
-    // `require_local_machine_id`, before any lane.
-    if machine != current {
-        return Err(refused(
-            MACHINE_MISMATCH,
-            format!(
-                "Project_checkout {project} belongs to machine {machine}, not current machine \
-                 {current}"
             ),
         ));
     }
@@ -363,8 +386,9 @@ pub(crate) async fn authorize_auto_link(
     let principal = verified(ctx, AUTO_LINK)?;
     let (session, verified_project) = match principal {
         Verified::Session { session, project } => (Some(session), project),
-        Verified::Operator { project, .. } => (None, project),
+        Verified::Operator { project, .. } | Verified::Anonymous { project, .. } => (None, project),
     };
+    let operator = matches!(principal, Verified::Operator { .. });
     if let Some(session) = session
         && session != request.session_id
     {
@@ -385,12 +409,17 @@ pub(crate) async fn authorize_auto_link(
     // Provenance holds before any lane, for every operation.
     let caller_machine = match principal {
         Verified::Session { session, project } => {
-            session_provenance(client, ctx, session, project, current, AUTO_LINK).await?
+            session_provenance(client, ctx, session, project, AUTO_LINK).await?
         }
-        Verified::Operator { machine, .. } => machine.to_owned(),
+        Verified::Operator { machine, .. } | Verified::Anonymous { machine, .. } => {
+            machine.to_owned()
+        }
     };
     let Some(reference) = request.task_id else {
-        if session.is_some() {
+        if caller_machine != current {
+            return Err(machine_mismatch(project, &caller_machine, current));
+        }
+        if !operator {
             return Err(refused(COORDINATOR_LANE, COORDINATOR_ONLY));
         }
         return project_scan(
@@ -413,14 +442,20 @@ pub(crate) async fn authorize_auto_link(
         "Invalid task_id: ",
     )
     .await?;
-    let claim_actor = caller_claim(client, &task, session, AUTO_LINK).await?;
+    let claim_actor = if operator {
+        ClaimActor::Operator
+    } else {
+        caller_claim(client, &task, session, AUTO_LINK).await?
+    };
     let mut accepted_refs: BTreeSet<String> = [reference.to_owned(), task.id.clone()].into();
     if let Some(seq) = task.seq {
         accepted_refs.insert(format!("#{seq}"));
         accepted_refs.insert(seq.to_string());
     }
     Ok(AuthorizedAutoLink {
-        project_id: project.to_owned(),
+        // Python resolves `#N` in the task's project, and keeps the tags that carry the
+        // caller's project name.
+        project_id: task.project,
         project_name: project_name(client, project).await?,
         task: Some(AuthorizedTask {
             id: task.id,
@@ -432,10 +467,12 @@ pub(crate) async fn authorize_auto_link(
     })
 }
 
-/// A task a verified caller named, inside its verified project, with its validated checkout.
+/// A task a caller named, with the validated checkout of the task's own project.
 #[derive(Debug)]
 struct NamedTask {
     id: String,
+    /// The task's project: a UUID names a task in any project.
+    project: String,
     seq: Option<i32>,
     display_ref: String,
     owner: Option<String>,
@@ -473,12 +510,6 @@ async fn named_task(
         ));
     };
     let task_project: String = row.try_get(0)?;
-    if task_project != project {
-        return Err(refused(
-            SCOPE_MISMATCH,
-            format!("Task {reference} belongs to another project."),
-        ));
-    }
     let seq: Option<i32> = row.try_get(1)?;
     let owner: Option<String> = row.try_get(2)?;
     let scope = CheckoutScope {
@@ -490,37 +521,36 @@ async fn named_task(
     };
     let checkout = resolve_task_repo_path(client, &scope)
         .await?
-        .map_err(path_refusal)?;
+        .map_err(|refusal| path_refusal(refusal, &task_project, caller_machine, current))?;
     Ok(NamedTask {
         display_ref: display_ref(&id, seq),
         id,
+        project: task_project,
         seq,
         owner,
         checkout,
     })
 }
 
-/// The caller's claim standing on `task` for `tool`: an Operator holds every task in its
-/// project; a session needs the claim, no claim, or a delegation from the holder.
+/// The caller's claim standing on `task` for `tool`: a session needs the claim, no claim, or a
+/// delegation from the holder; a call without a session needs no claim. The service rechecks
+/// the returned actor under the task row lock.
 async fn caller_claim(
     client: &Client,
     task: &NamedTask,
     session: Option<&str>,
     tool: &str,
 ) -> Result<ClaimActor, CommitError> {
-    let Some(session) = session else {
-        return Ok(ClaimActor::Operator);
-    };
     let owner = task.owner.as_deref();
-    let delegated = match owner {
-        Some(owner) if owner != session => client
+    let delegated = match (owner, session) {
+        (Some(owner), Some(session)) if owner != session => client
             .query_opt(DELEGATED, &[&task.id, &session, &owner])
             .await?
             .is_some(),
         _ => false,
     };
-    claim_decision(tool, &task.display_ref, owner, Some(session), delegated)?;
-    Ok(ClaimActor::Caller(Some(session.to_owned())))
+    claim_decision(tool, &task.display_ref, owner, session, delegated)?;
+    Ok(ClaimActor::Caller(session.map(str::to_owned)))
 }
 
 /// Admit a project-wide scan in the project's validated checkout.
@@ -538,10 +568,13 @@ async fn project_scan(
         current_machine: current,
         caller_machine: Some(caller_machine),
         project_path: cwd,
+        // The tool's scan takes a path under any registered root, as Python's does; the
+        // session-end lane stays in its own project.
+        any_registered_root: claim_actor == ClaimActor::Operator,
     };
     let checkout = resolve_project_repo_path(client, &scope)
         .await?
-        .map_err(path_refusal)?;
+        .map_err(|refusal| path_refusal(refusal, project, caller_machine, current))?;
     Ok(AuthorizedAutoLink {
         project_id: project.to_owned(),
         project_name: name,
