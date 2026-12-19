@@ -254,10 +254,10 @@ impl PendingInteractionStore {
         };
         // This task is ending; a later settle must not abort it mid-expire.
         store.live().timeouts.remove(&id);
-        if let Err(error) = store.expire(id).await {
+        if store.expire(id).await.is_err() {
+            // The error is left out: its text can name the hub's address.
             tracing::warn!(
                 interaction_id = %id,
-                error = %format!("{error:#}"),
                 "pending interaction timeout could not expire its row"
             );
             store.live().settle(id, timeout_answer());

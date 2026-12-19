@@ -12,7 +12,7 @@ async fn served(home: &Path) -> ServedDoor {
         Pool::build(
             "postgresql://test@127.0.0.1:1/test",
             PoolSettings {
-                max_size: 1,
+                max_size: 2,
                 application_name: "gobby-gdaemon-hook-door-test".into(),
                 acquire_timeout: Duration::from_secs(1),
             },

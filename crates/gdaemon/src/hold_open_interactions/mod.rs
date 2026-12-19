@@ -2,8 +2,15 @@
 //! `tool_status` frame a held tool publishes, ports of `src/gobby/servers/pending_interactions.py`
 //! and the web-chat branch of `src/gobby/servers/routes/mcp/hook_hold_open.py`.
 //!
-//! Dormant: nothing builds the store yet. The hook door's `interactions()` builds it once on the
-//! bound path, and the hold-open lane and the web decision host share that one instance.
+//! Dormant: nothing calls [`bind`], which builds the store once for the hold-open lane and the
+//! web decision host to share. The hook door's `interactions()` stays `None` until the chat
+//! runtime supplies a production [`ConversationLookup`].
+//!
+//! What the chat runtime and the delivery that waits must keep:
+//! - B1: the lookup answers `Some("")` for a client bound to an empty conversation id, never
+//!   `None`, because `None` receives every session's frame.
+//! - B2: the delivery resolves its turn wait from the answer it gets back; `timeout` covers both
+//!   an expired and a superseded interaction.
 //!
 //! Named differences from Python:
 //! - N2: the delivery that waits enters and resolves the session's turn wait through the turn
@@ -14,13 +21,22 @@
 //!   [`ConversationLookup`] is bound nothing is published, and there is never a wider fallback.
 //! - N4: no Telegram question is asked until COMMS-2 activates, because the Python worker owns
 //!   every live channel and every inbound answer until then.
+//! - A second wait on an interaction already being waited on is denied as `unknown_interaction`;
+//!   Python's waits share one future.
+//! - The broker's `publish_where` skips a client that is not yet ready for broadcasts.
+//! - `rebroadcast` leaves out the keys of a payload that is not an object; every payload stored
+//!   here is one.
 
+pub mod binding;
 pub mod publish;
 pub mod store;
 
+pub use binding::{Bound, NativeInteractions, bind};
 pub use publish::{ConnectionFrames, ConversationLookup, PendingToolFrames, pending_tool_frame};
 pub use store::{NewInteraction, PendingContext, PendingInteractionStore};
 
+#[cfg(test)]
+mod binding_tests;
 #[cfg(test)]
 mod db_tests;
 #[cfg(test)]
