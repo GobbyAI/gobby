@@ -277,13 +277,7 @@ impl Registry {
         id: Uuid,
         request: SkillUpdate,
     ) -> Result<Value, DomainError> {
-        let mut changes = changes(request)?;
-        // The Python HTTP model passes None for omitted nullable fields.
-        changes.version.get_or_insert(None);
-        changes.license.get_or_insert(None);
-        changes.compatibility.get_or_insert(None);
-        changes.allowed_tools.get_or_insert(None);
-        changes.metadata.get_or_insert(None);
+        let changes = changes(request)?;
         let skill = self.pool.transaction(None, async |tx| -> Result<_, Failure> {
             if !repo::update(tx, id, &changes).await? {
                 return Err(missing(id));
