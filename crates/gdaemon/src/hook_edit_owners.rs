@@ -24,6 +24,8 @@ use uuid::Uuid;
 use crate::hook_fact_reads::HookFactReads;
 use ledger::{CALLS, EDIT_KEYS};
 
+pub(crate) use ledger::edit_call_key;
+
 mod ledger;
 
 const SEQUENCER_REFUSAL: &str = "Sequencer recovery outside the seat's own checkout is blocked.";

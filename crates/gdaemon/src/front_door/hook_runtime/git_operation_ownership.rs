@@ -19,6 +19,8 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::hook_edit_owners::edit_call_key;
+
 #[cfg(test)]
 mod tests;
 
@@ -601,8 +603,8 @@ pub async fn settle_hub_denied_call(
     .await
 }
 
-/// Removes the call's Bash entry, keyed by its id, and its edit entries, keyed
-/// `edit:<id>:<root>` as the edit owner writes them.
+/// Removes the call's Bash entry, keyed by its id, and its edit entries, keyed by
+/// [`edit_call_key`].
 fn remove_worktree_calls(variables: &mut Map<String, Value>, call_id: &str) -> bool {
     let Some(calls) = variables
         .get_mut(CALLS_VARIABLE)
@@ -615,7 +617,7 @@ fn remove_worktree_calls(variables: &mut Map<String, Value>, call_id: &str) -> b
         let edit = call
             .get("root")
             .and_then(Value::as_str)
-            .is_some_and(|root| *key == format!("edit:{call_id}:{root}"));
+            .is_some_and(|root| *key == edit_call_key(call_id, root));
         key != call_id && !edit
     });
     calls.len() != held
