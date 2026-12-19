@@ -270,9 +270,11 @@ pub(crate) async fn stop_recorded(
             Ok(Held::OtherAttempt) => return Err(StopFailure::OtherAttempt),
             Err(failure) => (failure_note(&failure.code), true),
         };
-        let present = is_present(terminal, bound).await?;
-        // A capture stored earlier outlives a later failure to read a terminal that is gone.
-        if !failed || present || state.capture_id.is_none() {
+        // The output of an attempt that was replaced meanwhile is not stored.
+        is_present(terminal, bound).await?;
+        // A capture stored earlier outlives a later failure to read the terminal. Python keeps
+        // it only once the terminal is gone (`src/gobby/agents/capture.py`).
+        if !failed || state.capture_id.is_none() {
             let capture = TerminalCapture {
                 text: &output.text,
                 truncated: output.truncated,

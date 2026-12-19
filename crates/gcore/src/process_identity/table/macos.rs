@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
 
-use crate::process_identity::macos::{argv, basic_info, pid_info};
+use crate::process_identity::macos::{argv, basic_info, pid_info, procargs};
 use crate::process_identity::procargs_environment_match;
 
 pub(super) fn process_facts(pid: u32) -> Option<super::ProcessFacts> {
@@ -34,8 +34,10 @@ pub(super) fn cmdline(pid: u32) -> Option<Vec<String>> {
     argv(pid)
 }
 
-pub(super) fn environment_match(_pid: u32, name: &str, expected: &str) -> super::EnvironmentMatch {
-    procargs_environment_match(&[], name, expected)
+pub(super) fn environment_match(pid: u32, name: &str, expected: &str) -> super::EnvironmentMatch {
+    procargs(pid).map_or(super::EnvironmentMatch::Unreadable, |buffer| {
+        procargs_environment_match(&buffer, name, expected)
+    })
 }
 
 pub(super) fn cwd(pid: u32) -> Option<PathBuf> {

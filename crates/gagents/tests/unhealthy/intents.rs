@@ -318,3 +318,31 @@ fn a_takeover_that_loses_to_the_owner_gives_one_ending_and_no_stop() {
         assert_eq!(pane.stops(), 0);
     });
 }
+
+/// Python keeps the request time when it stores another action, so the time does not prove
+/// that the action is the one selected. The stored one is read again under the run's lock.
+#[test]
+fn a_takeover_carries_out_the_action_stored_when_it_locks_the_run() {
+    fixture(async |world| {
+        let run = world.run(1, expired()).await;
+        world.terminal(run, Pane::new(Presence::Here)).await;
+        intend(world, run, Some("fail")).await;
+        let mut sweep = UnhealthySweep::default();
+
+        world.pass(&mut sweep).await;
+        let change = format!(
+            "UPDATE agent_runs
+             SET pending_terminal_action = 'cancel', pending_terminal_reason = 'the newer reason'
+             WHERE id = '{run}'"
+        );
+        let (second, waited) = world.pass_against(&mut sweep, run, change).await;
+
+        assert!(waited);
+        assert_eq!(second.ended, vec![run]);
+        let stored = world.stored(run).await;
+        assert_eq!(
+            (stored.status.as_str(), stored.terminal_reason.as_deref()),
+            ("cancelled", Some("the newer reason"))
+        );
+    });
+}

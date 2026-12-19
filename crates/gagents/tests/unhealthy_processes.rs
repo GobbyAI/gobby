@@ -209,3 +209,23 @@ fn a_process_that_ignores_sigterm_ends_only_when_forced() {
     // SIGKILL, so the earlier SIGTERM did not end it.
     assert_eq!(status.signal(), Some(9));
 }
+
+/// Nothing about these pids is read, so nothing about them is known. Read, this process would
+/// be [`ProcessIdentity::Mismatched`], which ends a run behind a live terminal.
+#[test]
+fn reserved_pids_and_our_own_are_not_even_read() {
+    let own = i32::try_from(std::process::id()).expect("a pid");
+
+    for pid in [-1, 0, 1, own] {
+        let process = AgentProcess {
+            pid,
+            provider: "a-provider-in-no-arguments",
+            session: Some(SESSION),
+        };
+        assert_eq!(
+            SystemProcesses.inspect(&process),
+            ProcessIdentity::Unverifiable,
+            "{pid}"
+        );
+    }
+}

@@ -59,12 +59,18 @@ pub fn environment_match(pid: u32, name: &str, expected: &str) -> EnvironmentMat
 /// The answer once the process table has spoken: a process that is not alive is gone, and a
 /// read counts only when the same process held the pid before and after it.
 pub(super) fn settled_match(
-    _before: Option<f64>,
+    before: Option<f64>,
     read: EnvironmentMatch,
-    _after: Option<f64>,
-    _alive: bool,
+    after: Option<f64>,
+    alive: bool,
 ) -> EnvironmentMatch {
-    read
+    if !alive {
+        EnvironmentMatch::Gone
+    } else if before.is_some() && before == after {
+        read
+    } else {
+        EnvironmentMatch::Unreadable
+    }
 }
 
 /// List candidate process IDs. Inclusion alone supplies no ownership proof.

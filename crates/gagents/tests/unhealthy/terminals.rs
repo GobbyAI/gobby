@@ -470,3 +470,58 @@ fn a_run_that_changes_before_it_is_locked_is_not_stopped() {
         }
     });
 }
+
+/// The child session names the process and its counters, so another child is another run.
+#[test]
+fn a_run_whose_child_changes_before_it_is_locked_is_not_stopped() {
+    fixture(async |world| {
+        let control = world.control().await;
+        let run = world.run(1, expired()).await;
+        let change = format!(
+            "UPDATE agent_runs SET child_session_id = '{}' WHERE id = '{run}'",
+            child_of(control)
+        );
+        let pane = Pane::new(Presence::Here).meanwhile(change);
+        let pane = world.terminal(run, pane).await;
+
+        let pass = world.pass(&mut UnhealthySweep::default()).await;
+
+        assert_eq!(pass.ended, vec![control]);
+        let stored = world.stored(run).await;
+        assert_eq!((stored.status.as_str(), stored.action), ("running", None));
+        assert_eq!(pane.effects(), ["capture"]);
+    });
+}
+
+/// The database quotes the row it refuses, and the run's error begins with the sweep's reason
+/// and then the terminal's output. The caller logs what the pass answers.
+#[test]
+fn a_failed_ending_reports_no_terminal_output() {
+    const SHOWN: &str = "LEAK9";
+    fixture(async |world| {
+        let run = world.run(1, expired()).await;
+        let pane = Pane::new(Presence::Here).showing(Some(SHOWN));
+        world.terminal(run, pane).await;
+        // The pool runs as the runtime role; a schema change needs the owning login role.
+        let url = world.processes.url.clone();
+        tokio::task::spawn_blocking(move || {
+            connect_readwrite_without_grant(&url)
+                .expect("owner connection")
+                .batch_execute(
+                    "ALTER TABLE agent_runs
+                     ADD CONSTRAINT synthetic_refusal CHECK (status <> 'timeout')",
+                )
+                .expect("the refusing constraint");
+        })
+        .await
+        .expect("owner thread");
+
+        let pass = world.pass(&mut UnhealthySweep::default()).await;
+
+        assert!(pass.ended.is_empty());
+        let failed: Vec<Uuid> = pass.failed.iter().map(|(run, _)| *run).collect();
+        assert_eq!(failed, vec![run]);
+        let reported = format!("{:?}", pass.failed);
+        assert!(!reported.contains(SHOWN), "{reported}");
+    });
+}

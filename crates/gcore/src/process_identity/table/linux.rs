@@ -37,8 +37,10 @@ pub(super) fn process_ids() -> Option<Vec<u32>> {
     Some(all_pids()?.collect())
 }
 
-pub(super) fn environment_match(_pid: u32, name: &str, expected: &str) -> super::EnvironmentMatch {
-    environ_block_match(&[], name, expected)
+pub(super) fn environment_match(pid: u32, name: &str, expected: &str) -> super::EnvironmentMatch {
+    fs::read(format!("/proc/{pid}/environ")).map_or(super::EnvironmentMatch::Unreadable, |block| {
+        environ_block_match(&block, name, expected)
+    })
 }
 
 pub(super) fn start_time(pid: u32) -> Option<f64> {

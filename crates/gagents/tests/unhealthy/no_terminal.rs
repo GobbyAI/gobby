@@ -204,3 +204,21 @@ fn a_run_ended_while_the_sweep_waits_for_it_is_not_signalled() {
         assert!(world.processes.signals().is_empty());
     });
 }
+
+#[test]
+fn a_run_with_nothing_but_an_exited_process_is_left_alone() {
+    fixture(async |world| {
+        let control = world.control().await;
+        let seed = Seed {
+            pid: Some(PID),
+            ..healthy()
+        };
+        let run = world.run(1, seed).await;
+
+        let pass = world.pass(&mut UnhealthySweep::default()).await;
+
+        assert_eq!(pass.ended, vec![control]);
+        let stored = world.stored(run).await;
+        assert_eq!((stored.status.as_str(), stored.action), ("running", None));
+    });
+}
