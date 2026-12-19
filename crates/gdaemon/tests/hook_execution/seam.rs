@@ -756,7 +756,7 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         ));
         anyhow::Ok(())
     })?;
-    assert!(lanes.stop_runtime().is_none());
+    assert!(lanes.stop_runtime().is_some());
     assert!(lanes.receipt_inbox().is_none());
     assert!(matches!(
         lanes.server_names().suggested_names(SESSION),

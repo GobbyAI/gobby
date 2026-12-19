@@ -50,7 +50,7 @@ enum Step {
     Resolve(Effect<Option<CreateProject>>),
     Select(Effect<PinnedBase>),
     Registry(bool),
-    FindBranch(Option<Record>),
+    FindBranch(Effect<Option<Record>>),
     Exists(bool),
     Head(Effect<Option<String>>),
     Cargo(&'static str, Effect<()>),
@@ -123,7 +123,7 @@ impl WorktreePorts for Recording {
         step!(self, Step::Select(result) => result)
     }
 
-    async fn find_branch(&self, project_id: Uuid, name: &str) -> Option<Record> {
+    async fn find_branch(&self, project_id: Uuid, name: &str) -> Effect<Option<Record>> {
         assert_eq!((project_id, name), (PROJECT, NAME));
         step!(self, Step::FindBranch(result) => result)
     }
@@ -334,7 +334,7 @@ fn create_prefix(project_id: Option<Uuid>, registry: bool) -> Vec<Step> {
         Step::Registry(registry),
     ];
     if registry && project_id.is_some() {
-        steps.push(Step::FindBranch(None));
+        steps.push(Step::FindBranch(Ok(None)));
     }
     steps
 }
@@ -344,7 +344,7 @@ fn create_stale() -> Vec<Step> {
         Step::Resolve(Ok(Some(project(Some(PROJECT))))),
         Step::Select(Ok(base())),
         Step::Registry(true),
-        Step::FindBranch(Some(record(OLD))),
+        Step::FindBranch(Ok(Some(record(OLD)))),
         Step::Exists(false),
     ]
 }
@@ -410,7 +410,7 @@ fn existing_head(result: Effect<Option<String>>) -> Vec<Step> {
         Step::Resolve(Ok(Some(project(Some(PROJECT))))),
         Step::Select(Ok(base())),
         Step::Registry(true),
-        Step::FindBranch(Some(record(OLD))),
+        Step::FindBranch(Ok(Some(record(OLD)))),
         Step::Exists(true),
         Step::Head(result),
     ]
@@ -454,6 +454,32 @@ async fn create_preserves_stale_record_when_cargo_cleanup_fails() {
     );
 }
 
+#[tokio::test]
+async fn create_stops_when_the_branch_lookup_fails() {
+    let steps = vec![
+        Step::Resolve(Ok(Some(project(Some(PROJECT))))),
+        Step::Select(Ok(base())),
+        Step::Registry(true),
+        Step::FindBranch(fault("registry unavailable")),
+    ];
+    let ports = Recording {
+        scope: LOCAL,
+        script: Mutex::new(steps.into()),
+    };
+    let mut input = input(
+        HookEventType::WorktreeCreate,
+        json!({"name": NAME}),
+        Some(REPO),
+    );
+    let error = worktree_create(&mut input, &ports)
+        .await
+        .expect_err("a failed lookup is no answer");
+    assert!(
+        matches!(&error, HandlerError::Handler { message } if message == "registry unavailable"),
+        "{error:?}"
+    );
+    assert!(ports.script.into_inner().expect("script lock").is_empty());
+}
 #[tokio::test]
 async fn create_rejects_branch_at_a_different_commit() {
     let steps = {
