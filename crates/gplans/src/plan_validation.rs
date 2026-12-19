@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::{
     completed_sections::{CompletedSectionsError, LandingRoots, completed_plan_sections},
     completion::SectionCompletion,
+    semantic_lint::SemanticLintResult,
     validation::{PlanStructure, PlanStructureError, validate_implementation_structure},
 };
 
@@ -19,6 +20,14 @@ pub struct ReadyForLint<'a> {
     pub structure: PlanStructure<'a>,
     pub completed: BTreeSet<&'a str>,
     pub executed: BTreeSet<&'a str>,
+}
+
+impl ReadyForLint<'_> {
+    /// Python `validate_plan_file`'s semantic lint stage.
+    #[must_use]
+    pub fn semantic_lint(&self, _project_root: Option<&Path>) -> SemanticLintResult {
+        SemanticLintResult::default()
+    }
 }
 
 #[derive(Debug)]

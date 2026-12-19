@@ -5,6 +5,7 @@
 //! consumers-unchanged inventory check, and the production-size growth lint, which reads
 //! target files under the project root.
 
+mod compose;
 mod consumers;
 mod coverage;
 mod delete_lines;
@@ -13,6 +14,7 @@ mod inventory;
 mod ordering;
 mod production_size;
 
+pub use compose::lint_plan_document;
 pub use consumers::collect_unchanged_consumers;
 pub use coverage::{lint_table_row_decomposition, lint_target_coverage};
 pub use delete_lines::{DeleteLinesProof, DeleteLinesProofError, parse_delete_lines_proof};

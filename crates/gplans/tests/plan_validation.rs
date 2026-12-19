@@ -54,6 +54,41 @@ fn a_ready_plan_carries_its_structure_and_completed_sections() -> Result<()> {
     })
 }
 
+/// PLAN with each deliverable targeting a file near the production ceiling.
+const GROWTH_PLAN: &str = "## P1 Build\nkind: framing\n\
+    ### A1 Deliver one\nkind: deliverable\nTargets:\n- `src/one.py::item`\n\n\
+    **Acceptance:**\n- A1.1 - file: src/one.py\n\
+    ### A2 Deliver two\nkind: deliverable\nTargets:\n- `src/two.py::item`\n\n\
+    **Acceptance:**\n- A2.1 - file: src/two.py\n";
+
+/// Python 3.14.3 `lint_plan_document` on GROWTH_PLAN with A1 executed reports growth for A2
+/// alone: semantic lint exempts the executed sections from the growth check.
+#[test]
+fn a_ready_plan_lints_with_its_executed_sections_exempt() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let root = base.path().join("repo");
+    std::fs::create_dir_all(root.join("src"))?;
+    for name in ["src/one.py", "src/two.py"] {
+        std::fs::write(root.join(name), "x = 1\n".repeat(900))?;
+    }
+    with_tasks(SEED, async |pool| {
+        let ready = match validate(&pool, GROWTH_PLAN.as_bytes()).await {
+            PlanCompletionOutcome::Ready(ready) => ready,
+            other => panic!("plan is ready for lint: {other:?}"),
+        };
+        assert_eq!(ready.executed, BTreeSet::from(["A1"]));
+        let result = ready.semantic_lint(Some(&root));
+        let found: Vec<(&str, &str)> = result
+            .issues
+            .iter()
+            .map(|issue| (issue.code, issue.section_id.as_str()))
+            .collect();
+        assert_eq!(found, [("production-size-growth", "A2")]);
+        assert!(result.warnings.is_empty());
+        Ok(())
+    })
+}
+
 #[test]
 fn a_structural_failure_reads_nothing() -> Result<()> {
     with_tasks(&format!("{SEED}{HIDE_TASKS}"), async |pool| {
