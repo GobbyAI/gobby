@@ -3,13 +3,18 @@
 //! (wake_notifications.py:70) before its live wake.
 
 use gobby_core::domain_error::DomainError;
+use gobby_core::postgres_pool::TransactionError;
+use serde_json::json;
 use uuid::Uuid;
 
-use super::Mailbox;
+use super::{Mailbox, insert_in, queued_self_message};
+
+const MESSAGE_TYPE: &str = "provider_error_resume";
 
 /// One provider-error resume: the failed turn's generation, the attempt it retries, the
-/// provider error type and the exact resume prompt.
-#[derive(Clone, Copy, Debug)]
+/// provider error type and the exact resume prompt. It derives no `Debug`, so neither the
+/// prompt nor the error type can reach a log through it.
+#[derive(Clone, Copy)]
 pub struct ProviderErrorResume<'a> {
     pub session_id: Uuid,
     pub generation: i64,
@@ -22,11 +27,65 @@ impl Mailbox {
     /// Queues the resume prompt as a self-origin `provider_error_resume` row, once per
     /// (session, generation, attempts). Returns the new row's id, the existing row's id on a
     /// replay, or `None` when the session does not exist. It dispatches no wake.
+    ///
+    /// One transaction checks the session, then runs Python's `has_completion_notification`
+    /// dedup (completion_id, run_id or execution_id, delivered rows included), then inserts.
+    /// A per-session transaction lock serialises concurrent writers between check and insert.
     pub async fn write_provider_error_resume(
         &self,
-        _resume: ProviderErrorResume<'_>,
+        resume: ProviderErrorResume<'_>,
     ) -> Result<Option<Uuid>, DomainError> {
-        Ok(None)
+        let completion_id = format!("provider-error:{}:{}", resume.generation, resume.attempts);
+        let row = queued_self_message(
+            resume.session_id,
+            resume.prompt,
+            MESSAGE_TYPE,
+            Some(json!({
+                "message_type": MESSAGE_TYPE,
+                "completion_id": completion_id,
+                "error_type": resume.error_type,
+                "completion_message": resume.prompt,
+            })),
+        );
+        let session = resume.session_id.to_string();
+        self.pool
+            .transaction(None, async |tx| {
+                let present = tx
+                    .query_opt(
+                        "SELECT id FROM sessions WHERE id = $1 FOR KEY SHARE",
+                        &[&resume.session_id],
+                    )
+                    .await?;
+                if present.is_none() {
+                    return Ok::<_, TransactionError>(None);
+                }
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('provider_error_resume:' || $1, 0))",
+                    &[&session],
+                )
+                .await?;
+                let existing = tx
+                    .query_opt(
+                        "SELECT id FROM inter_session_messages
+                         WHERE to_session = $1
+                           AND message_type = $2
+                           AND metadata_json IS NOT NULL
+                           AND (metadata_json::jsonb ->> 'completion_id' = $3
+                                OR metadata_json::jsonb ->> 'run_id' = $3
+                                OR metadata_json::jsonb ->> 'execution_id' = $3)
+                         ORDER BY sent_at, id
+                         LIMIT 1",
+                        &[&resume.session_id, &MESSAGE_TYPE, &completion_id],
+                    )
+                    .await?;
+                if let Some(existing) = existing {
+                    return Ok(Some(existing.try_get::<_, Uuid>(0)?));
+                }
+                insert_in(tx, &row).await?;
+                Ok(Some(row.id))
+            })
+            .await
+            .map_err(DomainError::internal)
     }
 }
 
