@@ -9,7 +9,7 @@
 //! a confirmation from the same fixture.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -26,6 +26,7 @@ use uuid::Uuid;
 const PROJECT: Uuid = Uuid::from_u128(0x10000000_0000_4000_8000_000000026962);
 const OTHER_PROJECT: Uuid = Uuid::from_u128(0x10000000_0000_4000_8000_000000026963);
 const MACHINE: Uuid = Uuid::from_u128(0x20000000_0000_4000_8000_000000026962);
+const OTHER_MACHINE: Uuid = Uuid::from_u128(0x20000000_0000_4000_8000_000000026963);
 const FENCE: &str = "task-session-activity-test";
 const APPLICATION: &str = "gobby-gdaemon-session-activity-test";
 
@@ -53,7 +54,9 @@ impl Fixture {
                 VALUES (gen_random_uuid(), 'activity@example.invalid', 'activity', 'unused')
                 RETURNING id
              )
-             INSERT INTO machines (id, owner_user_id) SELECT '{MACHINE}', id FROM owner;
+             INSERT INTO machines (id, owner_user_id)
+             SELECT machine::uuid, id
+             FROM owner, (VALUES ('{MACHINE}'), ('{OTHER_MACHINE}')) m(machine);
              INSERT INTO projects (id, name)
              VALUES ('{PROJECT}', 'session-activity'), ('{OTHER_PROJECT}', 'elsewhere')"
         ))?;
@@ -75,6 +78,17 @@ impl Fixture {
 
     /// A terminal session of `PROJECT`, last written `age_hours` ago.
     async fn session(&self, status: &str, age_hours: i32) -> Result<Uuid> {
+        self.session_of(MACHINE, "terminal", status, age_hours)
+            .await
+    }
+
+    async fn session_of(
+        &self,
+        machine: Uuid,
+        session_type: &str,
+        status: &str,
+        age_hours: i32,
+    ) -> Result<Uuid> {
         let id = Uuid::new_v4();
         self.pool
             .get()
@@ -84,15 +98,16 @@ impl Fixture {
                                        session_type, status, transcript_processed,
                                        updated_at, last_activity)
                  VALUES ($1, $2, $3, 'test', $4, (SELECT count(*) + 1 FROM sessions),
-                         'terminal', $5, TRUE,
+                         $7, $5, TRUE,
                          now() - make_interval(hours => $6), now() - make_interval(hours => $6))",
                 &[
                     &id,
                     &id.to_string(),
-                    &MACHINE,
+                    &machine,
                     &PROJECT,
                     &status,
                     &age_hours,
+                    &session_type,
                 ],
             )
             .await?;
@@ -140,6 +155,28 @@ fn fenced_pool(database: &RunDatabase, epoch: i64) -> Result<Arc<Pool>> {
         )?
         .with_fence(WriteFence::new(FENCE, epoch)),
     ))
+}
+
+/// Whether a pooled statement waits on a lock within ten seconds. Read on a direct connection:
+/// the pool's role may not see another backend's wait.
+fn waits_on_a_lock(url: &str) -> Result<bool> {
+    let mut observer = connect_readwrite_without_grant(url)?;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(10) {
+        let waiting = observer
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND application_name = $1
+                   AND wait_event_type = 'Lock')",
+                &[&APPLICATION],
+            )?
+            .try_get(0)?;
+        if waiting {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(false)
 }
 
 /// The answer follows the commit: a connection outside the pool already reads the write.
@@ -209,6 +246,22 @@ async fn a_session_past_the_revival_horizon_is_refused() -> Result<()> {
     Ok(())
 }
 
+/// Python has no machine check, and its horizon covers terminal sessions only.
+#[tokio::test]
+async fn another_machine_or_an_old_web_chat_is_confirmed() -> Result<()> {
+    let hub = Fixture::open().await?;
+    let elsewhere = hub
+        .session_of(OTHER_MACHINE, "terminal", "paused", 1)
+        .await?;
+    let web_chat = hub.session_of(MACHINE, "web_chat", "expired", 25).await?;
+
+    for (kind, session) in [("another machine", elsewhere), ("web chat", web_chat)] {
+        assert!(hub.activity.confirm(session, PROJECT).await, "{kind}");
+        assert_eq!(hub.row(session).await?["status"], "active", "{kind}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_session_of_another_project_is_refused() -> Result<()> {
     let hub = Fixture::open().await?;
@@ -250,28 +303,9 @@ async fn a_session_moved_while_the_confirmation_waits_is_refused() -> Result<()>
         .await?;
     let activity = Arc::clone(&hub.activity);
     let confirmation = tokio::spawn(async move { activity.confirm(session, PROJECT).await });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let waiting: bool = hub
-                .pool
-                .get()
-                .await?
-                .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                     WHERE datname = current_database() AND application_name = $1
-                       AND wait_event_type = 'Lock')",
-                    &[&APPLICATION],
-                )
-                .await?
-                .try_get(0)?;
-            if waiting {
-                return anyhow::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .context("the confirmation never waited for the row lock")??;
+    let url = hub.database.url().to_owned();
+    let waited = tokio::task::spawn_blocking(move || waits_on_a_lock(&url)).await??;
+    assert!(waited, "the confirmation never waited for the row lock");
     moving.commit().await?;
     drop(mover);
 
