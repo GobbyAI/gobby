@@ -24,6 +24,7 @@ use crate::hook_inbox_drain::HubInboxDrain;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::dispatch::PreDispatch;
 use crate::mcp::registry_hook::NativeToolsSlot;
+use crate::websocket::broker::BroadcastBroker;
 
 const TARGET: &str = "gobby.hooks";
 
@@ -124,6 +125,8 @@ fn lane_handles(
         recovery: Arc::new(RecoveryJobs::new()),
         drain: None,
         coordinator: Arc::new(SessionCoordinator::default()),
+        hold_open_interactions: None,
+        broker: BroadcastBroker::clone(&*ctx.extension::<BroadcastBroker>()?),
     })
 }
 
