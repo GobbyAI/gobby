@@ -13,7 +13,6 @@ use gobby_ingress::handlers::skill_interceptor::{
 };
 use gobby_ingress::handlers::turns::project_turn_evidence;
 use gobby_sessions::hook_rows::HookMutationScope;
-use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::composer_ledger::BlockReason;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
@@ -589,7 +588,6 @@ async fn with_tools<T>(
     case: impl AsyncFnOnce(&NativeTools<'_, ScriptedCheckout, NoLedger>) -> T,
 ) -> T {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let status: StatusSink = Arc::new(|_| {});
     let edits = HookEditOwner::new(Arc::clone(pool), ScriptedCheckout::default, None);
     let reads = HookFactReads::new(
         Arc::clone(pool),
@@ -612,7 +610,6 @@ async fn with_tools<T>(
     let services = services(pool, HUB);
     let tools = NativeTools {
         pool,
-        status: &status,
         turns,
         edits: &edits,
         receipts: None,

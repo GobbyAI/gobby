@@ -286,7 +286,6 @@ impl ReplayNative<'_> {
         let turns = composer_without_worker(Arc::clone(pool), status.clone());
         let tools = NativeTools {
             pool,
-            status: &status,
             turns: &turns,
             edits: &edits,
             receipts: Some(&receipts),
