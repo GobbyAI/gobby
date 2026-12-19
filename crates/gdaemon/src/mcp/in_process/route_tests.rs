@@ -1305,14 +1305,19 @@ async fn production_memory_tools_refuse_when_selected_native_while_unbound() {
 
     for descriptor in descriptors() {
         let tool = descriptor.name;
-        // Every required Memory argument is a string.
+        // Every required Memory argument is a string, and one is an enum: the call must pass the
+        // gateway's argument check to reach the handler.
         let arguments = descriptor.input_schema["required"]
             .as_array()
             .expect("required arguments")
             .iter()
             .map(|name| {
                 let name = name.as_str().expect("argument name").to_owned();
-                (name, json!("00000000-0000-4000-8000-000000000001"))
+                let value = descriptor.input_schema["properties"][&name]["enum"]
+                    .get(0)
+                    .cloned()
+                    .unwrap_or_else(|| json!("00000000-0000-4000-8000-000000000001"));
+                (name, value)
             })
             .collect();
         let answer = call_registry_entry(
