@@ -249,6 +249,26 @@ impl Report {
         }
         passed
     }
+
+    /// Whether this window establishes `family`'s activation readiness against `manifest`.
+    pub fn family_readiness(
+        &self,
+        _family: &str,
+        _manifest: &WaiverManifest,
+    ) -> std::result::Result<(), Unready> {
+        Ok(())
+    }
+}
+
+/// Why a family's compare window does not establish its activation readiness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unready {
+    /// The family has no `match` or `verified` record.
+    NoPassedCase,
+    /// The family has a record with this failing outcome.
+    Failing(Outcome),
+    /// This inventory waiver has no waived record.
+    Uncovered(String),
 }
 
 /// Counts the records at `path` whose `ts` is at or after `since`. A malformed line

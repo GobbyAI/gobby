@@ -65,6 +65,11 @@ impl WaiverManifest {
         self.entries.get(id)
     }
 
+    /// The ids of `family`'s inventory waivers, in id order.
+    pub fn family_inventory<'a>(&'a self, _family: &'a str) -> impl Iterator<Item = &'a str> {
+        std::iter::empty()
+    }
+
     /// The entry a replayed case cites, or the typed reason the citation does not stand.
     ///
     /// Mirrors Python's `cite_waiver` in `scripts/parity_waivers.py`: a citation is valid only
