@@ -86,8 +86,8 @@ pub trait SymbolIndexStorage {
     fn get_project_stats(&self, project_id: &str)
     -> Result<Option<IndexedProject>, IndexReadError>;
 
-    /// The project's own record for the file; `None` when it has none or a local state
-    /// records the file as deleted.
+    /// The record of the file version this machine selects; `None` when it selects none. A file
+    /// recorded as deleted has a marker record, whose hash matches no content.
     fn get_file(
         &self,
         project_id: &str,

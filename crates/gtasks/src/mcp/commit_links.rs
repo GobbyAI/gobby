@@ -141,9 +141,10 @@ fn given<'a, R>(arguments: &'a Arguments<R>, key: &str) -> Option<&'a str> {
     arguments.str(key).filter(|value| !value.is_empty())
 }
 
-/// Only a claim refusal carries details, and only it answers Python's `task_error` envelope.
-/// Every other refusal and Git failure is the flat `{"error"}`. A storage failure can name the
-/// hub's endpoint, so neither its answer nor its log line quotes it.
+/// A claim refusal's details complete Python's `task_error` envelope; a machine ownership
+/// refusal's are its whole answer, with their own `success`. Every other refusal and Git failure
+/// is the flat `{"error"}`, except an unreadable history, which Python raises. A storage failure
+/// can name the hub's endpoint, so neither its answer nor its log line quotes it.
 fn answer(result: Result<Value, CommitError>) -> Result<Value, ToolError> {
     match result {
         Ok(value) => Ok(value),
@@ -151,6 +152,11 @@ fn answer(result: Result<Value, CommitError>) -> Result<Value, ToolError> {
             tracing::warn!(target: "gobby.tasks", "commit link storage failed");
             Err(raised("Task storage is temporarily unavailable."))
         }
+        Err(CommitError::History(message)) => Err(raised(message)),
+        Err(CommitError::Refused {
+            details: Some(Value::Object(details)),
+            ..
+        }) if details.contains_key("success") => Ok(Value::Object(details)),
         Err(CommitError::Refused {
             code,
             message,
