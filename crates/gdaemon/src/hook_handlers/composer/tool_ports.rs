@@ -64,7 +64,8 @@ pub struct NativeTools<'a, B, L> {
     pub pool: &'a Pool,
     pub status: &'a StatusSink,
     pub edits: &'a HookEditOwner<'a, B>,
-    pub receipts: &'a ShellReceiptOwner<L>,
+    /// `None` until the tool attribution lane supplies an owner.
+    pub receipts: Option<&'a ShellReceiptOwner<L>>,
     pub git: GitOperationOwnership<'a>,
     pub services: &'a dyn ToolServices,
     pub skills: &'a dyn SkillMetadataSource,
@@ -363,6 +364,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
         Box::pin(async move {
             self.admitted(session).await?;
             self.receipts
+                .ok_or_else(unavailable)?
                 .begin(&self.correlated(event), &session)
                 .await
                 .map_err(|_| unavailable())
@@ -430,6 +432,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
     ) -> Result<Option<String>, HandlerError> {
         let owner = self.after_owner(session).await?;
         self.receipts
+            .ok_or_else(unavailable)?
             .receipt_job_tree(&self.correlated(event), &owner.session)
             .await
             .map_err(|_| unavailable())?
@@ -449,6 +452,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
             .transpose()
             .map_err(|_| unavailable())?;
         self.receipts
+            .ok_or_else(unavailable)?
             .record_worktree_shell_writes(&self.correlated(event), &owner.session, tree.as_ref())
             .await
             .map_err(|_| unavailable())
@@ -479,6 +483,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
             .transpose()
             .map_err(|_| unavailable())?;
         self.receipts
+            .ok_or_else(unavailable)?
             .adopt_shell_writes(&self.correlated(event), &owner.session, tree.as_ref())
             .await
             .map_err(|_| unavailable())
