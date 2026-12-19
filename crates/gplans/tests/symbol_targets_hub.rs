@@ -180,7 +180,7 @@ const CASES: &[Case] = &[
     ("stats only on the other machine", M1, Stats(BARE), &["none"]),
     ("stats absent", M1, Stats("20000000-0000-0000-0000-000000000063"), &["none"]),
     ("stats with an empty root", M1, Stats(MODULES), &["root="]),
-    ("stats uppercase project", M1, Stats(MAIN), &["root=/work/main"]),
+    ("stats uppercase project", M1, Stats("2ABCDEF0-0000-0000-0000-000000000005"), &["root=/work/hex"]),
     ("stats braced project", M1, Stats("{20000000-0000-0000-0000-000000000001}"), &["root=/work/main"]),
     ("stats project not a uuid", M1, Stats("p1"), &["error: the code index query failed (SQLSTATE 22P02)"]),
     ("stats empty project", M1, Stats(""), &["error: the code index query failed (SQLSTATE 22P02)"]),
@@ -310,13 +310,15 @@ INSERT INTO code_indexed_projects (id) VALUES
   ('20000000-0000-0000-0000-000000000001'),
   ('20000000-0000-0000-0000-000000000002'),
   ('20000000-0000-0000-0000-000000000003'),
-  ('20000000-0000-0000-0000-000000000004');
+  ('20000000-0000-0000-0000-000000000004'),
+  ('2abcdef0-0000-0000-0000-000000000005');
 INSERT INTO code_indexed_project_states (machine_id, project_id, root_path) VALUES
   ('10000000-0000-0000-0000-000000000001', '20000000-0000-0000-0000-000000000001', '/work/main'),
   ('10000000-0000-0000-0000-000000000001', '20000000-0000-0000-0000-000000000002', '/work/parent'),
   ('10000000-0000-0000-0000-000000000001', '20000000-0000-0000-0000-000000000004', ''),
   ('10000000-0000-0000-0000-000000000002', '20000000-0000-0000-0000-000000000001', '/other/main'),
-  ('10000000-0000-0000-0000-000000000002', '20000000-0000-0000-0000-000000000003', '/other/bare');
+  ('10000000-0000-0000-0000-000000000002', '20000000-0000-0000-0000-000000000003', '/other/bare'),
+  ('10000000-0000-0000-0000-000000000001', '2abcdef0-0000-0000-0000-000000000005', '/work/hex');
 INSERT INTO code_indexed_files (id, project_id, file_path, content_hash, symbol_count, language) VALUES
   ('30000000-0000-0000-0000-000000000001', '20000000-0000-0000-0000-000000000001', 'src/a.py', 'h1', 1, 'python'),
   ('30000000-0000-0000-0000-000000000002', '20000000-0000-0000-0000-000000000001', 'src/a.py', 'h2', 3, 'python'),
