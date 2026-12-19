@@ -3,8 +3,9 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, de::IgnoredAny};
 
 use super::{
-    PlanKind, PlanOutline, PlanSectionDetails, PlanSectionKind, Scalar, YamlShape,
-    collect_section_outline, find_yaml_block, is_plan_whitespace,
+    PlanKind, PlanOutline, PlanSectionDetails, PlanSectionKind, collect_section_outline,
+    find_yaml_block, is_plan_whitespace,
+    yaml_shape::{Scalar, YamlShape},
 };
 use PlanManifestErrorKind as Error;
 use PlanManifestField as Field;
@@ -39,6 +40,25 @@ pub enum PlanManifestField {
     SourceSection,
 }
 
+impl PlanManifestField {
+    /// The field's YAML key.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Category => "category",
+            Self::TaskType => "task_type",
+            Self::DependsOn => "depends_on",
+            Self::ValidationCriteria => "validation_criteria",
+            Self::Labels => "labels",
+            Self::AssignedAgent => "assigned_agent",
+            Self::ImplementationDomain => "implementation_domain",
+            Self::Tdd => "tdd",
+            Self::SourceSection => "source_section",
+        }
+    }
+}
+
+/// What is wrong with the manifest. The strings are untrusted plan text.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlanManifestErrorKind {
     StrategyManifest,
@@ -48,13 +68,15 @@ pub enum PlanManifestErrorKind {
     InvalidYaml,
     ExpectedNonemptyList,
     EntryNotMapping,
-    RequiredText(PlanManifestField),
+    /// Required text fields that are absent, empty or of another type.
+    MissingFields(Vec<PlanManifestField>),
     InvalidField(PlanManifestField),
-    UnsupportedTaskType,
-    UnsupportedCategory,
-    TddNotAllowed,
+    UnsupportedTaskType(String),
+    UnsupportedCategory(String),
+    /// Holds the category, which does not allow TDD.
+    TddNotAllowed(String),
     MissingImplementationDomain,
-    UnsupportedImplementationDomain,
+    UnsupportedImplementationDomain(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,6 +95,7 @@ pub struct PlanManifest {
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlanManifestInvariantErrorKind {
     OrphanEntry {
+        title: String,
         section_id: String,
     },
     MissingEntry {
@@ -93,6 +116,7 @@ pub enum PlanManifestInvariantErrorKind {
         sections: Vec<String>,
     },
     UnexpectedCoverageLabel {
+        title: String,
         section_id: String,
         label: String,
     },
@@ -133,6 +157,7 @@ pub fn validate_manifest_invariants(
             errors.push(PlanManifestInvariantError {
                 line: entry.source_line,
                 kind: Invariant::OrphanEntry {
+                    title: entry.title.clone(),
                     section_id: entry.source_section.clone(),
                 },
             });
@@ -285,6 +310,7 @@ fn check_coverage(
             errors.push(PlanManifestInvariantError {
                 line: entry.source_line,
                 kind: Invariant::UnexpectedCoverageLabel {
+                    title: entry.title.clone(),
                     section_id: entry.source_section.clone(),
                     label: label.clone(),
                 },
@@ -385,10 +411,11 @@ fn empty_list() -> StringList {
 fn read_manifest_rows(block: &str) -> Result<Vec<ManifestRow>, Error> {
     // As for deferrals, decode typed fields from the caller's local plan; the pinned
     // decoder limits nesting and alias traversal, and rows stay inert data.
-    let yaml: YamlShape<IgnoredAny, Vec<ManifestRow>> =
+    // A blank block decodes to None.
+    let yaml: Option<YamlShape<IgnoredAny, Vec<ManifestRow>>> =
         serde_yaml::from_str(block).map_err(|_| Error::InvalidYaml)?;
     match yaml {
-        YamlShape::Sequence(rows) if !rows.is_empty() => Ok(rows),
+        Some(YamlShape::Sequence(rows)) if !rows.is_empty() => Ok(rows),
         _ => Err(Error::ExpectedNonemptyList),
     }
 }
@@ -397,29 +424,41 @@ fn manifest_entry(row: ManifestRow, source_line: usize) -> Result<PlanManifestEn
     let YamlShape::Mapping(row) = row else {
         return Err(Error::EntryNotMapping);
     };
-    let title = required_text(row.title, Field::Title)?;
-    let category = required_text(row.category, Field::Category)?;
-    let task_type = required_text(row.task_type, Field::TaskType)?;
-    let validation_criteria = required_text(row.validation_criteria, Field::ValidationCriteria)?;
-    let source_section = required_text(row.source_section, Field::SourceSection)?;
+    let mut missing = Vec::new();
+    let mut required = |value, field| match value {
+        Some(YamlShape::Text(text)) if !text.is_empty() => text,
+        _ => {
+            missing.push(field);
+            String::new()
+        }
+    };
+    let title = required(row.title, Field::Title);
+    let category = required(row.category, Field::Category);
+    let task_type = required(row.task_type, Field::TaskType);
+    let validation_criteria = required(row.validation_criteria, Field::ValidationCriteria);
+    let source_section = required(row.source_section, Field::SourceSection);
+    if !missing.is_empty() {
+        return Err(Error::MissingFields(missing));
+    }
     let tdd = manifest_tdd(row.tdd)?;
     let task_type = normalize_task_type(&task_type)?;
     if !matches!(
         category.as_str(),
         "code" | "config" | "docs" | "refactor" | "test"
     ) {
-        return Err(Error::UnsupportedCategory);
+        return Err(Error::UnsupportedCategory(category));
     }
     if tdd && !matches!(category.as_str(), "code" | "config") {
-        return Err(Error::TddNotAllowed);
+        return Err(Error::TddNotAllowed(category));
     }
     let implementation_domain =
         optional_text(row.implementation_domain, Field::ImplementationDomain)?;
-    match implementation_domain.as_deref() {
-        Some("backend" | "frontend" | "fullstack") => {}
-        Some(_) => return Err(Error::UnsupportedImplementationDomain),
+    match &implementation_domain {
+        Some(domain) if !matches!(domain.as_str(), "backend" | "frontend" | "fullstack") => {
+            return Err(Error::UnsupportedImplementationDomain(domain.clone()));
+        }
         None if category == "code" => return Err(Error::MissingImplementationDomain),
-        None => {}
+        _ => {}
     }
     let assigned_agent = optional_text(row.assigned_agent, Field::AssignedAgent)?;
     let depends_on = text_list(row.depends_on, Field::DependsOn)?;
@@ -437,13 +476,6 @@ fn manifest_entry(row: ManifestRow, source_line: usize) -> Result<PlanManifestEn
         source_section,
         source_line,
     })
-}
-
-fn required_text(value: Option<Scalar>, field: Field) -> Result<String, Error> {
-    match value {
-        Some(YamlShape::Text(text)) if !text.is_empty() => Ok(text),
-        _ => Err(Error::RequiredText(field)),
-    }
 }
 
 fn manifest_tdd(value: Option<Scalar>) -> Result<bool, Error> {
@@ -490,7 +522,7 @@ fn normalize_task_type(value: &str) -> Result<String, Error> {
         "research" => "research_spike",
         "task" | "bug" | "feature" | "epic" | "chore" | "refactor" | "simple_fix"
         | "research_spike" | "architecture_doc" | "prd_doc" => return Ok(task_type),
-        _ => return Err(Error::UnsupportedTaskType),
+        _ => return Err(Error::UnsupportedTaskType(value.to_owned())),
     };
     Ok(alias.to_owned())
 }

@@ -121,6 +121,11 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         self.generation
     }
 
+    /// The frame now on this generation's link, if any.
+    pub(crate) fn frame_in_flight(&self) -> Option<u64> {
+        self.client.frame_in_flight()
+    }
+
     /// This generation's stop flag.
     pub fn stop_flag(&self) -> &StopFlag {
         &self.stop

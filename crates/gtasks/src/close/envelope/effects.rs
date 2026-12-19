@@ -3,12 +3,11 @@
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 mod plan;
 
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
-pub(super) use plan::archive_terminal_plan;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use gobby_core::admission::py_strip;
-use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -23,6 +22,31 @@ async fn lock_committed_close(
         "SELECT id FROM tasks WHERE id = $1::text::uuid AND closed_at = $2::text::timestamptz FOR SHARE",
         &[&task, &stamp],
     ).await?.is_some())
+}
+
+/// Archive the plan of each epic among `tasks`, all closed by one close at `stamp`. Every
+/// failure is logged and changes nothing for the caller or the next task.
+///
+/// The work runs in its own task: a caller that goes away can neither stop it between two
+/// plans nor, while a plan's row commits, make the file move back. It carries the request's
+/// write fence, so it never writes under a later lease.
+pub(crate) async fn archive_closed_plans(
+    pool: Arc<Pool>,
+    tasks: Vec<String>,
+    stamp: String,
+    machine: String,
+) {
+    let archive = tokio::spawn(FenceCapture::carry(async move {
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        for task in &tasks {
+            plan::archive_terminal_plan(&pool, task, &stamp, &machine).await;
+        }
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        drop((pool, tasks, stamp, machine));
+    }));
+    if archive.await.is_err() {
+        tracing::warn!(target: "gobby.tasks", "the plan archive stopped early");
+    }
 }
 
 pub(super) async fn link_closing_session(pool: &Pool, task: &str, stamp: &str, session: Uuid) {
