@@ -1,8 +1,11 @@
 //! Rows for the prompt lane through the production lanes context (RED-A): the help-prompt rule
-//! bypass body (H24) and the exported agent instructions (A15-A17). Door rows join in RED-B.
+//! bypass body (H24) and the exported agent instructions (A15-A17). RED-B adds the door rows:
+//! each delivery runs through the production hook door with the production lanes.
 //!
 //! Rule-16 exemption (operator, scope named): the literals `/gobby` and `$gobby` in the
-//! help-prompt check. Every other name here is synthetic.
+//! help-prompt check, and the router skill's name with its relative path `catalog.json`, the
+//! help catalog the prompt lane reads from the installed skills registry. Every other name here
+//! is synthetic.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -31,7 +34,10 @@ use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookRespons
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::hook_execution::{EXTERNAL, HUB, Hub, PROJECT, Recorder, Released, SESSION, deny, uuid};
+use crate::hook_execution::{
+    Built, DENY_REASON, Delivery, EXTERNAL, HUB, Hub, PROJECT, Parts, Recorder, Released, Reply,
+    SESSION, allow, binding, codex_port, deny, run, uuid,
+};
 
 const EFFECTS: &str = "_gobby_staged_effects";
 
@@ -65,8 +71,14 @@ fn handles(hub: &Hub) -> Result<LaneHandles> {
 
 /// A hub with one Claude session holding `variables`, after `turns` prior turns.
 fn fixture(variables: Value, turns: i32) -> Result<Hub> {
+    seeded("claude", variables, turns)
+}
+
+/// A hub with one `source` session holding `variables`, after `turns` prior turns, and the
+/// synthetic agent definition.
+fn seeded(source: &str, variables: Value, turns: i32) -> Result<Hub> {
     let hub = Hub::new(Some(HUB))?;
-    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(SESSION, EXTERNAL, HUB, source, PROJECT)?;
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     admin.execute(
         "UPDATE sessions SET turn_count = $1 WHERE id = $2::text::uuid",
@@ -396,5 +408,381 @@ fn the_exported_instructions_mark_a_resumed_session_injected() -> Result<()> {
         variables(&hub)?.get("_agent_context_injected"),
         Some(&json!(true))
     );
+    Ok(())
+}
+
+// RED-B: door rows. Each delivery runs through the production hook door with the production
+// lanes; a recording rule pass stands in for a synthetic session rule.
+
+/// The router skill's name (rule-16 exemption).
+const ROUTER: &str = "gobby";
+const TASK: &str = "4a5f0000-0000-4000-8000-000000000006";
+const CATALOG: &str = r#"{"version": 1, "capabilities": [{"name": "fixture-index", "description": "Index rows. Second sentence.", "when": "When indexing", "overview": "references/fixture/overview.md", "topics": []}]}"#;
+const HELP_HEAD: &str = "Display this help immediately and finish. Make zero tool calls.\n\n";
+const CAPABILITIES_SLASH: &str =
+    "# Gobby\n\nCapabilities:\n\n- `/gobby fixture-index` — Index rows.\n\n";
+const CAPABILITIES_DOLLAR: &str =
+    "# Gobby\n\nCapabilities:\n\n- `$gobby fixture-index` — Index rows.\n\n";
+
+/// Installs a global skill and answers its id.
+fn skill(hub: &Hub, name: &str, description: &str, metadata: &Value) -> Result<Uuid> {
+    let id = Uuid::new_v4();
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "INSERT INTO skills (id, name, description, content, source_type, enabled, metadata)
+         VALUES ($1, $2, $3, 'fixture body', 'local', TRUE, $4::text::jsonb)",
+        &[&id, &name, &description, &metadata.to_string()],
+    )?;
+    Ok(id)
+}
+
+/// Installs the router skill as bundled sync records it, with the synthetic help catalog, and
+/// one listed skill.
+fn help_skills(hub: &Hub) -> Result<()> {
+    let router = skill(hub, ROUTER, "Router fixture.", &json!({}))?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "UPDATE skills SET source_type = 'filesystem', source_path = $2 WHERE id = $1",
+        &[
+            &router,
+            &format!("gobby/install/shared/skills/{ROUTER}/SKILL.md"),
+        ],
+    )?;
+    admin.execute(
+        "INSERT INTO skill_files (id, skill_id, path, file_type, content, content_hash, size_bytes)
+         VALUES (gen_random_uuid(), $1, 'catalog.json', 'resource', $2,
+                 encode(sha256(convert_to($2, 'UTF8')), 'hex'), octet_length($2))",
+        &[&router, &CATALOG],
+    )?;
+    skill(hub, "fixture-alpha", "Alpha skill.", &json!({}))?;
+    Ok(())
+}
+
+/// One door answer, and whether the recording rule pass saw the delivery.
+struct Answer {
+    response: Map<String, Value>,
+    seen: bool,
+}
+
+impl Answer {
+    fn context(&self) -> &str {
+        self.response
+            .get("hookSpecificOutput")
+            .and_then(|output| output.get("additionalContext"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+
+    fn denied(&self) -> bool {
+        Value::Object(self.response.clone())
+            .to_string()
+            .contains(DENY_REASON)
+    }
+}
+
+/// Delivers one bound `source` hook to the production door, its rule pass answering `reply`.
+fn deliver(
+    hub: &Hub,
+    reply: Reply,
+    source: &'static str,
+    hook_type: &'static str,
+    event_name: &str,
+    fields: Value,
+) -> Result<Answer> {
+    let pass = Recorder::new(reply);
+    let mut input = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": event_name,
+    });
+    if let (Some(input), Value::Object(fields)) = (input.as_object_mut(), fields) {
+        input.extend(fields);
+    }
+    let delivery = Delivery::claude(hook_type, EpochScope::Local, input)
+        .source(source)
+        .header(SESSION);
+    let parts = Parts {
+        codex: Some(codex_port(&Built::default())),
+        ..Parts::with(&pass)
+    };
+    let outcome = run(&binding(hub, parts), &delivery)?
+        .map_err(|error| anyhow::anyhow!("door refused: {error:?}"))?;
+    Ok(Answer {
+        response: outcome.response,
+        seen: pass.seen().is_some(),
+    })
+}
+
+fn claude_prompt(hub: &Hub, reply: Reply, text: &str) -> Result<Answer> {
+    deliver(
+        hub,
+        reply,
+        "claude",
+        "user-prompt-submit",
+        "UserPromptSubmit",
+        json!({"prompt": text}),
+    )
+}
+
+// H24 pin 1 and A11 at the door: a help prompt skips a blocking session rule, answers the help
+// as Claude context with the `/gobby` prefix, and records the prompt.
+#[test]
+fn a_help_prompt_at_the_door_skips_the_rule_pass_and_answers_help() -> Result<()> {
+    let hub = seeded("claude", json!({"_agent_context_injected": true}), 2)?;
+    help_skills(&hub)?;
+    let answer = claude_prompt(&hub, deny, "/gobby help")?;
+    assert!(!answer.seen, "the rule pass ran on a help prompt");
+    assert!(!answer.denied(), "{:?}", answer.response);
+    assert!(
+        answer
+            .context()
+            .contains(&format!("{HELP_HEAD}{CAPABILITIES_SLASH}")),
+        "{:?}",
+        answer.response
+    );
+    assert!(
+        answer
+            .context()
+            .contains("- `/gobby fixture-alpha` — Alpha skill."),
+        "{:?}",
+        answer.response
+    );
+    assert_eq!(
+        variables(&hub)?.get("_current_user_prompt"),
+        Some(&json!("/gobby help"))
+    );
+    Ok(())
+}
+
+// H24 pin 1 control at the door: a work prompt runs the same blocking rule.
+#[test]
+fn a_work_prompt_at_the_door_runs_the_rule_pass() -> Result<()> {
+    let hub = seeded("claude", json!({"_agent_context_injected": true}), 2)?;
+    let answer = claude_prompt(&hub, deny, "fix the synthetic bug")?;
+    assert!(answer.seen);
+    assert!(answer.denied(), "{:?}", answer.response);
+    Ok(())
+}
+
+// H24 pin 1 at the door: the Stop ending a help turn skips a blocking rule; a work turn's Stop
+// runs it.
+#[test]
+fn the_stop_ending_a_help_turn_skips_the_rule_pass_at_the_door() -> Result<()> {
+    let stop = |hub: &Hub| deliver(hub, deny, "claude", "stop", "Stop", json!({}));
+    let hub = seeded(
+        "claude",
+        json!({"_agent_context_injected": true, "_current_user_prompt": "/gobby help"}),
+        2,
+    )?;
+    let answer = stop(&hub)?;
+    assert!(!answer.seen, "the rule pass ran on a help turn's Stop");
+    assert!(!answer.denied(), "{:?}", answer.response);
+
+    let hub = seeded(
+        "claude",
+        json!({"_agent_context_injected": true, "_current_user_prompt": "fix the synthetic bug"}),
+        2,
+    )?;
+    let answer = stop(&hub)?;
+    assert!(answer.seen);
+    assert!(answer.denied(), "{:?}", answer.response);
+    Ok(())
+}
+
+// A12 at the door: Codex help carries the `$gobby` prefix.
+#[test]
+fn codex_help_at_the_door_uses_the_dollar_prefix() -> Result<()> {
+    let hub = seeded("codex", json!({"_agent_context_injected": true}), 2)?;
+    help_skills(&hub)?;
+    let answer = deliver(
+        &hub,
+        allow,
+        "codex",
+        "UserPromptSubmit",
+        "UserPromptSubmit",
+        json!({"prompt": "$gobby"}),
+    )?;
+    assert!(
+        answer
+            .context()
+            .contains(&format!("{HELP_HEAD}{CAPABILITIES_DOLLAR}")),
+        "{:?}",
+        answer.response
+    );
+    assert!(
+        answer
+            .context()
+            .contains("- `$gobby fixture-alpha` — Alpha skill."),
+        "{:?}",
+        answer.response
+    );
+    Ok(())
+}
+
+// A12 at the door: Grok help blocks the prompt with the help body, without its instruction line,
+// as the reason.
+#[test]
+fn grok_help_at_the_door_blocks_with_the_help_body() -> Result<()> {
+    let hub = seeded("grok", json!({"_agent_context_injected": true}), 2)?;
+    help_skills(&hub)?;
+    let answer = deliver(
+        &hub,
+        allow,
+        "grok",
+        "user_prompt_submit",
+        "user_prompt_submit",
+        json!({"prompt": "/gobby help"}),
+    )?;
+    assert_eq!(
+        answer.response.get("decision"),
+        Some(&json!("block")),
+        "{:?}",
+        answer.response
+    );
+    let reason = answer
+        .response
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(reason.starts_with(CAPABILITIES_SLASH), "{reason:?}");
+    assert!(
+        reason.contains("- `/gobby fixture-alpha` — Alpha skill."),
+        "{reason:?}"
+    );
+    Ok(())
+}
+
+// A13 at the door: a skill command for an installed skill loads it; an unknown one answers the
+// not-found text with its close matches.
+#[test]
+fn a_skill_command_at_the_door_loads_or_suggests_the_skill() -> Result<()> {
+    let hub = seeded("claude", json!({"_agent_context_injected": true}), 2)?;
+    help_skills(&hub)?;
+    let answer = claude_prompt(&hub, allow, "/gobby fixture-alpha")?;
+    assert!(
+        answer.context().contains(
+            "Load and fully read the skill in its own outer tool result: \
+             call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"fixture-alpha\"}). \
+             Then continue."
+        ),
+        "{:?}",
+        answer.response
+    );
+
+    let answer = claude_prompt(&hub, allow, "/gobby fixture")?;
+    assert!(
+        answer.context().contains("Skill 'fixture' not found."),
+        "{:?}",
+        answer.response
+    );
+    assert!(
+        answer.context().contains("  - `/gobby fixture-alpha`\n"),
+        "{:?}",
+        answer.response
+    );
+    Ok(())
+}
+
+// A14 at the door: a plain prompt that matches an installed skill's triggers gets the hint.
+#[test]
+fn a_plain_prompt_at_the_door_gets_the_matching_skill_hint() -> Result<()> {
+    let hub = seeded("claude", json!({"_agent_context_injected": true}), 2)?;
+    skill(
+        &hub,
+        "fixture-quarantine",
+        "Quarantine skill.",
+        &json!({"gobby": {"triggers": "quarantine synthetic widgets"}}),
+    )?;
+    let answer = claude_prompt(&hub, allow, "quarantine synthetic widgets today")?;
+    assert!(
+        answer.context().contains("fixture-quarantine"),
+        "{:?}",
+        answer.response
+    );
+    Ok(())
+}
+
+// A15 at the door: a spawned session's first prompt carries its role preamble and writes nothing
+// immediately. Given the flags a committed receipt leaves (seeded here; the lane row
+// `the_exported_instructions_give_a_spawned_session_its_preamble` checks the staged receipt),
+// the next prompt carries none.
+#[test]
+fn a_spawned_session_gets_its_role_preamble_once_at_the_door() -> Result<()> {
+    let initial = json!({"is_spawned_agent": true, "_agent_type": "fixture-agent"});
+    let hub = seeded("claude", initial, 0)?;
+    let first = claude_prompt(&hub, allow, "work")?;
+    assert!(
+        first.context().contains("Synthetic role preamble"),
+        "{:?}",
+        first.response
+    );
+    assert_eq!(variables(&hub)?.get("_agent_context_injected"), None);
+
+    hub.variables(
+        SESSION,
+        &json!({
+            "is_spawned_agent": true,
+            "_agent_type": "fixture-agent",
+            "_agent_context_injected": true,
+            "_agent_identity_reinject": false,
+            "_agent_context_rehydrate_pending": false
+        }),
+    )?;
+    let second = claude_prompt(&hub, allow, "more work")?;
+    assert!(
+        !second.context().contains("Synthetic role preamble"),
+        "{:?}",
+        second.response
+    );
+    Ok(())
+}
+
+fn codex_turn(hub: &Hub, reply: Reply) -> Result<Answer> {
+    deliver(
+        hub,
+        reply,
+        "codex",
+        "UserPromptSubmit",
+        "UserPromptSubmit",
+        json!({"prompt": "work", "turn_id": "turn-1"}),
+    )
+}
+
+fn codex_selected() -> Value {
+    json!({
+        "_agent_context_injected": true,
+        "task_selection_history": [{"epoch": "2025-12-30T00:00:00+00:00", "task_id": TASK}]
+    })
+}
+
+// A5 call site at the door: an admitted Codex prompt with a turn id opens the session's task
+// tool turn.
+#[test]
+fn an_admitted_codex_prompt_at_the_door_opens_the_task_tool_turn() -> Result<()> {
+    let hub = seeded("codex", codex_selected(), 2)?;
+    let answer = codex_turn(&hub, allow)?;
+    assert!(!answer.denied(), "{:?}", answer.response);
+    let variables = variables(&hub)?;
+    let turn = variables.get("task_tool_turn").and_then(Value::as_object);
+    assert!(turn.is_some(), "no task_tool_turn object in {variables:?}");
+    assert_eq!(
+        turn.and_then(|turn| turn.get("turn_id")),
+        Some(&json!("turn-1"))
+    );
+    assert_eq!(
+        turn.and_then(|turn| turn.get("selection_count")),
+        Some(&json!(1))
+    );
+    Ok(())
+}
+
+// A5 call site at the door: a prompt the rule pass blocks opens no task tool turn.
+#[test]
+fn a_blocked_codex_prompt_at_the_door_opens_no_task_tool_turn() -> Result<()> {
+    let hub = seeded("codex", codex_selected(), 2)?;
+    let answer = codex_turn(&hub, deny)?;
+    assert!(answer.seen);
+    assert!(answer.denied(), "{:?}", answer.response);
+    assert_eq!(variables(&hub)?.get("task_tool_turn"), None);
     Ok(())
 }
