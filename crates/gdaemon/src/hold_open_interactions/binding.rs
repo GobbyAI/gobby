@@ -31,8 +31,7 @@ const TIMEOUT_SECONDS: u32 = 300;
 /// An error is fixed text. The store's cause stays out of it, because the lane's caller may
 /// log or return it.
 ///
-/// Named difference from the lane's `Host::resolve` contract, which fails when an interaction
-/// cannot be published: as in Python, a refused publish leaves the tool held until it is
+/// Publishing is best effort, as in Python: a refused publish leaves the tool held until it is
 /// answered or times out.
 pub struct NativeInteractions {
     pub(super) store: Arc<PendingInteractionStore>,
