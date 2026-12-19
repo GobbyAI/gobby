@@ -30,7 +30,7 @@
 //! - Every failure detail and store error passes [`redact`].
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gobby_code::node::hub::job_sync::{self, HubError, Pending, SyncFile, SyncHub};
 use gobby_core::child::{
@@ -40,15 +40,12 @@ use gobby_core::child::{
 use gobby_core::installed_set::{native_bin_dir, native_bin_name};
 use serde_json::Value;
 
+pub use super::child::{STDERR_CAP, STDOUT_CAP, classify, redact};
+use super::child::{deadline, final_error_block};
 use super::sync::{
     FailureKind, IndexedFile, IndexedProject, PendingQuery, PinnedFile, ProjectionFailure,
     Projector, StoreError, SyncStore,
 };
-
-/// The stdout bytes kept from one child; its JSON result is a few hundred bytes.
-pub const STDOUT_CAP: usize = 1 << 20;
-/// The stderr bytes kept from one child, from its end, where the final error block is.
-pub const STDERR_CAP: usize = 64 << 10;
 
 /// The machine's sync rows on the hub.
 pub struct HubSyncStore {
@@ -64,7 +61,7 @@ impl HubSyncStore {
 }
 
 /// A hub failure as the worker reads it: an unreachable hub skips the pass quietly.
-fn store_error(error: HubError) -> StoreError {
+pub(super) fn store_error(error: HubError) -> StoreError {
     match error {
         HubError::Connect(error) => {
             StoreError::PoolUnavailable(redact(&format!("code index hub unavailable: {error:#}")))
@@ -199,15 +196,40 @@ impl SyncStore for HubSyncStore {
 }
 
 /// Python's `Path(root).expanduser()` (sync_worker.py:395-398): a leading `~` component
-/// becomes `home`; any other root, and a `~` with no home, is kept as written. No resolve.
+/// becomes `home`, and a leading `~name` that account's passwd home. Any other root, a `~`
+/// with no home, and a `~name` with no passwd entry are kept as written; Python 3.13 raises
+/// on the last, which would abort the pass. No resolve.
 pub fn expand_root(root_path: &str, home: Option<&Path>) -> PathBuf {
-    match (home, root_path.strip_prefix('~')) {
-        (Some(home), Some("")) => home.to_path_buf(),
-        (Some(home), Some(rest)) if rest.starts_with('/') => {
-            home.join(rest.trim_start_matches('/'))
+    let Some(rest) = root_path.strip_prefix('~') else {
+        return PathBuf::from(root_path);
+    };
+    let (user, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    let base = if user.is_empty() {
+        home.map(Path::to_path_buf)
+    } else {
+        named_home(user)
+    };
+    match base {
+        Some(base) => {
+            let tail = tail.trim_start_matches('/');
+            if tail.is_empty() {
+                base
+            } else {
+                base.join(tail)
+            }
         }
-        _ => PathBuf::from(root_path),
+        None => PathBuf::from(root_path),
     }
+}
+
+#[cfg(unix)]
+fn named_home(user: &str) -> Option<PathBuf> {
+    gobby_core::files_home::named_account_home(user)
+}
+
+#[cfg(not(unix))]
+fn named_home(_user: &str) -> Option<PathBuf> {
+    None
 }
 
 /// Runs the installed `gcode` per file under the projection timeout.
@@ -355,18 +377,6 @@ impl Projector for GcodeCliProjector {
     }
 }
 
-/// `timeout` from now, halved until it fits the clock.
-fn deadline(timeout: Duration) -> Instant {
-    let now = Instant::now();
-    let mut budget = timeout;
-    loop {
-        if let Some(deadline) = now.checked_add(budget) {
-            return deadline;
-        }
-        budget /= 2;
-    }
-}
-
 /// Why `file_path` may not reach `gcode` (gcode_errors.py:202-209), or `None`.
 fn refused_file_path(file_path: &str) -> Option<&'static str> {
     let bytes = file_path.as_bytes();
@@ -381,155 +391,6 @@ fn refused_file_path(file_path: &str) -> Option<&'static str> {
         return Some("value must not contain '..' segments");
     }
     None
-}
-
-const CONFIG_UNAVAILABLE: &str =
-    "daemon effective config request failed: daemon could not be reached";
-const CONFIG_TIMEOUT: &str = "daemon could not be reached (timeout)";
-const EMBEDDING_CONFIG_UNAVAILABLE: &str =
-    "embedding config is required for vector lifecycle commands";
-const HUB_HANDSHAKE_TIMEOUT: &str = "did not answer the startup handshake";
-const EMBEDDING_TRANSPORT: [&str; 2] = ["ai transport failed", "embedding response was invalid"];
-const FALKOR_TRANSPORT: [&str; 5] = [
-    "os error 35",
-    "resource temporarily unavailable",
-    "would block",
-    "query timed out",
-    "max execution time",
-];
-const CHECKOUT_ERRORS: [&str; 2] = ["checkout_required", "checkout_mismatch"];
-
-/// The final error block of trimmed stderr: from the last line that starts with `Error: ` to
-/// the end, else the last non-empty line.
-fn final_error_block(stderr: &str) -> &str {
-    let mut start = None;
-    let mut offset = 0;
-    for line in stderr.split_inclusive('\n') {
-        if line.starts_with("Error: ") {
-            start = Some(offset);
-        }
-        offset += line.len();
-    }
-    match start {
-        Some(start) => &stderr[start..],
-        None => stderr
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or(""),
-    }
-}
-
-/// Python's `_INDEXED_FILE_NOT_FOUND_PATTERN`:
-/// ``indexed file `([^`]+)` was not found for project (\S+)``.
-fn indexed_file_not_found(text: &str) -> Option<(String, String)> {
-    const HEAD: &str = "indexed file `";
-    const MIDDLE: &str = "` was not found for project ";
-    let mut rest = text;
-    while let Some(at) = rest.find(HEAD) {
-        rest = &rest[at + HEAD.len()..];
-        let end = rest.find('`')?;
-        let (file_path, tail) = rest.split_at(end);
-        if file_path.is_empty() {
-            continue;
-        }
-        if let Some(tail) = tail.strip_prefix(MIDDLE) {
-            let project: String = tail.chars().take_while(|c| !c.is_whitespace()).collect();
-            if !project.is_empty() {
-                return Some((project, file_path.to_string()));
-            }
-        }
-    }
-    None
-}
-
-/// Python's `_PROJECT_NOT_FOUND_PATTERN`: `Project '([^']+)' not found`.
-fn names_missing_project(text: &str) -> bool {
-    text.match_indices("Project '").any(|(at, head)| {
-        let rest = &text[at + head.len()..];
-        rest.find('\'')
-            .is_some_and(|end| end > 0 && rest[end..].starts_with("' not found"))
-    })
-}
-
-/// Python's `_typed_gcode_error`: the last line that is a JSON object with a string `error`.
-fn typed_error(text: &str) -> Option<String> {
-    text.lines().rev().find_map(|line| {
-        let line = line.trim();
-        if !line.starts_with('{') {
-            return None;
-        }
-        match serde_json::from_str::<Value>(line).ok()? {
-            Value::Object(payload) => payload.get("error")?.as_str().map(str::to_owned),
-            _ => None,
-        }
-    })
-}
-
-/// Python's busy test (gcode_errors.py:229-241): busy files, all strings, and nothing
-/// completed.
-fn is_busy(stdout: &str) -> bool {
-    let Ok(Value::Object(payload)) = serde_json::from_str::<Value>(stdout.trim()) else {
-        return false;
-    };
-    let busy = payload.get("busy_files").and_then(Value::as_array);
-    let completed = payload.get("completed_files").and_then(Value::as_array);
-    matches!(
-        (busy, completed),
-        (Some(busy), Some(completed))
-            if !busy.is_empty() && busy.iter().all(Value::is_string) && completed.is_empty()
-    )
-}
-
-/// The failure a non-zero `gcode` exit reports (gcode_errors.py:223-293), with
-/// `transient_text` set as sync_worker.py:85-95 reads it.
-pub fn classify(exit_code: i32, stdout: &str, stderr: &str) -> ProjectionFailure {
-    let block = final_error_block(stderr.trim());
-    let lowered = block.to_lowercase();
-    let shown = if block.is_empty() {
-        "<no stderr>"
-    } else {
-        block
-    };
-    let detail = redact(&format!("gcode exited {exit_code}: {shown}"));
-    let kind = if exit_code == 3 && is_busy(stdout) {
-        FailureKind::Busy
-    } else if lowered.contains(CONFIG_UNAVAILABLE) {
-        FailureKind::ConfigUnavailable
-    } else if let Some((project_id, file_path)) = indexed_file_not_found(block) {
-        FailureKind::IndexedFileNotFound {
-            project_id,
-            file_path,
-        }
-    } else if names_missing_project(block) {
-        FailureKind::ProjectNotFound
-    } else {
-        match typed_error(block).as_deref() {
-            Some("code_project_no_longer_orphaned") => FailureKind::Command,
-            Some("timeout") => FailureKind::Timeout,
-            Some(code) if CHECKOUT_ERRORS.contains(&code) => FailureKind::ProjectNotFound,
-            _ if EMBEDDING_TRANSPORT.iter().any(|sig| lowered.contains(sig)) => {
-                FailureKind::EmbeddingTransport
-            }
-            _ if FALKOR_TRANSPORT.iter().any(|sig| lowered.contains(sig)) => {
-                FailureKind::FalkorTransport
-            }
-            _ => FailureKind::Command,
-        }
-    };
-    let failure = ProjectionFailure::new(kind, detail);
-    if [
-        EMBEDDING_CONFIG_UNAVAILABLE,
-        CONFIG_TIMEOUT,
-        HUB_HANDSHAKE_TIMEOUT,
-    ]
-    .iter()
-    .any(|text| lowered.contains(text))
-    {
-        failure.with_transient_text()
-    } else {
-        failure
-    }
 }
 
 /// Python truthiness of a JSON value.
@@ -573,123 +434,84 @@ pub fn check_success(store: &str, stdout: &str) -> Result<(), ProjectionFailure>
             .filter(|value| truthy(value))
             .map(|value| match value {
                 Value::String(text) => text.clone(),
-                other => other.to_string(),
+                other => python_repr(other),
             })
     };
     let detail = shown("error")
         .or_else(|| shown("status"))
         .unwrap_or_else(|| "degraded projection".to_string());
-    Err(incomplete(&detail))
+    Err(incomplete(&cap_detail(detail)))
 }
 
-/// Key fragments whose `key=value` value is a credential.
-const CREDENTIAL_KEYS: [&str; 9] = [
-    "password",
-    "passwd",
-    "secret",
-    "token",
-    "api_key",
-    "apikey",
-    "api-key",
-    "authorization",
-    "credential",
-];
+/// The most bytes of a degraded result's detail kept, a Rust-only bound: Python never capped
+/// it, but the detail is logged and stored once per file.
+const DETAIL_CAP: usize = 1024;
 
-/// Ends a URL, a credential value or a bearer token.
-fn ends_value(c: char) -> bool {
-    c.is_whitespace()
-        || matches!(
-            c,
-            '"' | '\'' | '`' | '<' | '>' | ')' | ']' | '}' | ',' | ';'
-        )
-}
-
-/// Text safe for logs and reports: URL userinfo and queries, the values of credential-named
-/// `key=value` pairs, and `Bearer` tokens are replaced with `***`.
-pub fn redact(text: &str) -> String {
-    redact_bearer(&redact_pairs(&redact_urls(text)))
-}
-
-fn redact_urls(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("://") {
-        let (head, tail) = rest.split_at(at + 3);
-        out.push_str(head);
-        let end = tail.find(ends_value).unwrap_or(tail.len());
-        let (url, after) = tail.split_at(end);
-        let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
-        let (authority, path) = url.split_at(authority_end);
-        match authority.rfind('@') {
-            Some(at) => {
-                out.push_str("***");
-                out.push_str(&authority[at..]);
-            }
-            None => out.push_str(authority),
+/// `detail` cut to [`DETAIL_CAP`] bytes on a character boundary, marked when cut.
+fn cap_detail(mut detail: String) -> String {
+    if detail.len() > DETAIL_CAP {
+        let mut end = DETAIL_CAP;
+        while !detail.is_char_boundary(end) {
+            end -= 1;
         }
-        match path.find('?') {
-            Some(query) => {
-                out.push_str(&path[..query]);
-                out.push_str("?***");
-            }
-            None => out.push_str(path),
-        }
-        rest = after;
+        detail.truncate(end);
+        detail.push_str(" [truncated]");
     }
-    out.push_str(rest);
-    out
+    detail
 }
 
-fn redact_pairs(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('=') {
-        let (head, tail) = rest.split_at(at);
-        out.push_str(head);
-        out.push('=');
-        let tail = &tail[1..];
-        let key_start = head
-            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            .len();
-        let key = head[key_start..].to_ascii_lowercase();
-        if CREDENTIAL_KEYS
-            .iter()
-            .any(|fragment| key.contains(fragment))
-        {
-            let end = tail
-                .find(|c: char| ends_value(c) || c == '&')
-                .unwrap_or(tail.len());
-            if end > 0 {
-                out.push_str("***");
-            }
-            rest = &tail[end..];
-        } else {
-            rest = tail;
+/// Python's `repr()` of a decoded JSON value, which `str()` matches for every non-string.
+fn python_repr(value: &Value) -> String {
+    match value {
+        Value::Null => "None".to_string(),
+        Value::Bool(true) => "True".to_string(),
+        Value::Bool(false) => "False".to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => python_str_repr(text),
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(python_repr).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Value::Object(fields) => {
+            let fields: Vec<String> = fields
+                .iter()
+                .map(|(key, value)| format!("{}: {}", python_str_repr(key), python_repr(value)))
+                .collect();
+            format!("{{{}}}", fields.join(", "))
         }
     }
-    out.push_str(rest);
-    out
 }
 
-fn redact_bearer(text: &str) -> String {
-    const BEARER: &str = "bearer ";
-    let lowered = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
-    for (at, _) in lowered.match_indices(BEARER) {
-        let start = at + BEARER.len();
-        if start < copied {
-            continue;
-        }
-        let end = text[start..]
-            .find(ends_value)
-            .map_or(text.len(), |len| start + len);
-        if end > start {
-            out.push_str(&text[copied..start]);
-            out.push_str("***");
-            copied = end;
+/// Python's `repr()` of a `str`: single quotes unless the text holds `'` and no `"`.
+fn python_str_repr(text: &str) -> String {
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push(quote);
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() => {
+                let code = u32::from(c);
+                if code <= 0xff {
+                    out.push_str(&format!("\\x{code:02x}"));
+                } else {
+                    out.push_str(&format!("\\u{code:04x}"));
+                }
+            }
+            c => out.push(c),
         }
     }
-    out.push_str(&text[copied..]);
+    out.push(quote);
     out
 }
