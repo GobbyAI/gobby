@@ -6,7 +6,8 @@
 //! dispatched after a stop began writes a frame. A call already dispatched when the stop begins
 //! is the stop's in-flight call; the stop drains it. A call's own deadline never cancels a write
 //! in progress: a call that began and missed its deadline asks the supervisor to replace the
-//! worker. The exchange alone bounds unadmitted calls, read-only calls and notice wakes.
+//! worker. The exchange alone bounds unadmitted calls, read-only calls, notice wakes and
+//! composer ops.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -153,13 +154,18 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         self.call(op, params, deadline, Admission::NoticeWake).await
     }
 
+    /// Invokes a composer op, answering by `deadline`. A call whose frame was written and that
+    /// misses `deadline` answers [`OpError::Deadline`] and retires nothing: the late op still
+    /// reaches the ledger. The exchange holds the frame to
+    /// [`UNADMITTED_BOUND`](super::worker_exchange::UNADMITTED_BOUND) and retires the generation
+    /// if it is still unanswered then.
     pub(crate) async fn invoke_composer(
         &self,
         op: ComposerOp,
         params: Value,
         deadline: Instant,
     ) -> Result<Value, OpError> {
-        self.call(op.name(), params, deadline, Admission::Admitted)
+        self.call(op.name(), params, deadline, Admission::Composer)
             .await
     }
 
@@ -223,7 +229,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
                     perform_recovery_invoke(channel, session, &sent_op, params).await
                 })
             });
-            if admission == Admission::Unadmitted {
+            if matches!(admission, Admission::Unadmitted | Admission::Composer) {
                 Request::Unadmitted(Unadmitted(sequence))
             } else {
                 Request::Lend(sequence)
@@ -266,11 +272,12 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
     }
 }
 
-/// Whether a call's caller holds a proven credential.
+/// Whether a call's caller holds a proven credential. A notice wake's and a composer op's do.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Admission {
     Admitted,
     NoticeWake,
+    Composer,
     Unadmitted,
     ReadOnly,
 }
@@ -297,9 +304,9 @@ impl Dispatch {
     }
 }
 
-/// A lent sequence sent for a caller whose credential is not yet proven. Only
-/// [`WorkerOpClient::invoke_unadmitted`] builds one, so only it reaches the exchange's
-/// unadmitted bound.
+/// A lent sequence held to the exchange's unadmitted bound. Only
+/// [`WorkerOpClient::invoke_unadmitted`], whose caller's credential is not yet proven, and
+/// [`WorkerOpClient::invoke_composer`], whose caller is admitted, build one.
 pub struct Unadmitted<C>(Lend<C>);
 
 impl<C> Unadmitted<C> {

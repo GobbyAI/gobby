@@ -768,6 +768,54 @@ async fn an_unanswered_unadmitted_frame_retires_nothing_before_60_s() {
     assert_eq!(written.elapsed(), Duration::from_secs(60));
 }
 
+/// An unanswered composer op holds the link 60 s: nothing retires at 59 s, and the exchange
+/// cuts it and retires the generation at 60 s.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_composer_op_retires_the_worker_at_60_s() {
+    let mut rig = rig([Answer::Wedged]);
+    let written = Instant::now();
+    let reply = rig
+        .ops
+        .invoke_composer(ComposerOp::OpenWait, json!({}), written + NEAR)
+        .await;
+    assert_eq!(reply, Err(OpError::Deadline));
+    tokio::time::sleep_until(written + Duration::from_secs(59)).await;
+    settle().await;
+    assert!(
+        rig.retires.try_recv().is_err(),
+        "nothing retires before 60 s"
+    );
+    assert_eq!(
+        rig.retires.recv().await,
+        Some(Retire {
+            generation: GENERATION
+        })
+    );
+    assert_eq!(written.elapsed(), Duration::from_secs(60));
+}
+
+/// A composer op answered after its caller gave up but inside 60 s keeps its worker serving.
+#[tokio::test(start_paused = true)]
+async fn a_late_composer_reply_keeps_the_generation_serving() {
+    let mut rig = rig([Answer::Held(json!(true)), Answer::Reply(json!("next"))]);
+    let written = Instant::now();
+    let reply = rig
+        .ops
+        .invoke_composer(ComposerOp::OpenWait, json!({}), written + NEAR)
+        .await;
+    assert_eq!(reply, Err(OpError::Deadline));
+    tokio::time::sleep_until(written + Duration::from_secs(59)).await;
+    rig.worker.release();
+    let next = rig
+        .ops
+        .invoke(PROBE_OP, json!({}), Instant::now() + FAR)
+        .await;
+    assert_eq!(next, Ok(json!("next")));
+    tokio::time::sleep_until(written + Duration::from_secs(61)).await;
+    settle().await;
+    assert!(rig.retires.try_recv().is_err(), "the worker is kept");
+}
+
 const READ_ONLY_OP: &str = "probe.read_only";
 
 fn read_only_rig(answers: impl IntoIterator<Item = Answer>) -> Rig {

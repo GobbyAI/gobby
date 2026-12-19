@@ -1157,3 +1157,100 @@ fn a_written_hold_that_fails_keeps_the_generic_warning() -> Result<()> {
     assert_eq!(logged, warned(OP_FAILED, 1));
     Ok(())
 }
+
+/// Real dialogs open through `enter`, so it owes the next resume a close as `open_wait` does.
+#[test]
+fn an_entered_wait_owes_another_close() -> Result<()> {
+    let hub = Hub::new()?;
+    let runtime = runtime()?;
+    let worker = worker(&runtime, vec![Answer::Reply(json!(true)); 3]);
+    let composer = composer(&hub, &worker);
+    runtime.block_on(async {
+        composer
+            .resume(binding()?, evidence("prompt-1", 10), None)
+            .await?;
+        composer
+            .enter(
+                binding()?,
+                WaitKind::Approval,
+                "wait-1",
+                evidence("prompt-1", 11),
+            )
+            .await?;
+        composer
+            .resume(binding()?, evidence("prompt-1", 12), None)
+            .await
+    })?;
+    assert_eq!(
+        worker.worker.ops(),
+        [
+            "composer.close_wait",
+            "composer.open_wait",
+            "composer.close_wait"
+        ]
+    );
+    Ok(())
+}
+
+/// A close sent and answered while an open waits for room on the link says nothing about that
+/// open's wait.
+#[test]
+fn an_open_overtaken_by_a_close_owes_another() -> Result<()> {
+    let hub = Hub::new()?;
+    let runtime = runtime()?;
+    let mut answers = vec![Answer::Held(Value::Null)];
+    answers.extend(vec![Answer::Reply(json!(true)); PROBES + 2]);
+    let worker = worker(&runtime, answers);
+    let composer = composer(&hub, &worker);
+    runtime.block_on(async {
+        fill_link(&worker).await;
+        let mut open = composer.open_wait(binding()?);
+        // One poll has the full link refuse the open, which is not polled again until the
+        // close is answered.
+        tokio::select! {
+            biased;
+            done = &mut open => done?,
+            () = std::future::ready(()) => {}
+        }
+        worker.worker.release();
+        while worker.worker.ops().len() < PROBES {
+            tokio::task::yield_now().await;
+        }
+        composer
+            .resume(binding()?, evidence("prompt-1", 10), None)
+            .await?;
+        open.await?;
+        composer
+            .resume(binding()?, evidence("prompt-1", 11), None)
+            .await
+    })?;
+    assert_eq!(
+        after_probes(&worker),
+        [
+            "composer.close_wait",
+            "composer.open_wait",
+            "composer.close_wait"
+        ]
+    );
+    Ok(())
+}
+
+/// A hold the worker never answers, or refuses as not ready, was written, so it is never sent
+/// again and its warning does not call it unsent.
+#[test]
+fn a_written_hold_is_sent_once() -> Result<()> {
+    let hub = Hub::new()?;
+    for (case, answer) in [
+        ("unanswered", Answer::Wedged),
+        ("refused", Answer::Error("not_ready", "worker is not ready")),
+    ] {
+        let runtime = paused_runtime()?;
+        let worker = worker(&runtime, vec![answer, Answer::Reply(json!(true))]);
+        let composer = composer(&hub, &worker);
+        let (warnings, _guard) = Warnings::capture();
+        runtime.block_on(async { composer.hold(binding()?, BlockReason::ProviderLimit).await })?;
+        assert_eq!(worker.worker.ops(), ["composer.block"], "{case}");
+        assert_eq!(warnings.taken(), warned(OP_FAILED, 1), "{case}");
+    }
+    Ok(())
+}
