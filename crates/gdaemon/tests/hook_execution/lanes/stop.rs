@@ -1,16 +1,19 @@
 //! Rows for the stop lane; its lane pair adds them.
 //!
 //! Group A (lane level, through `Lanes::build(..).receipt_sweep()`): the pending delivery-receipt
-//! sweep a non-decision hook runs before its handler (py routes/mcp/hooks.py:458-462). The
-//! settling rows stay RED until C4's drain settle lands; the no-drain row pins the Unbound answer.
+//! sweep a non-decision hook runs before its handler (py routes/mcp/hooks.py:458-462). The drain
+//! settles only once armed, so the settling rows arm it through its recovery step first, as the
+//! driver does when the hooks family owns the slot; the no-drain row pins the Unbound answer.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
-use gobby_core::family::{ConfigEpoch, config_channel};
+use gobby_core::family::lifecycle::SpawnKind;
+use gobby_core::family::{ConfigEpoch, FamilyContext, config_channel};
 use gobby_core::hook_ledger::EpochScope;
+use gobby_core::recovery_step::{NativeRecoveryStep, StepInput};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneHandles, Lanes};
 use gobby_daemon::hook_handlers::composer::provider_recovery::RecoveryJobs;
@@ -114,7 +117,7 @@ impl ReceiptAck for Acks {
     }
 }
 
-/// A hub inbox drain over `inbox`, whose home names the hub machine.
+/// An armed hub inbox drain over `inbox`, whose home names the hub machine.
 struct Drain {
     _home: tempfile::TempDir,
     drain: Arc<HubInboxDrain>,
@@ -123,7 +126,8 @@ struct Drain {
 }
 
 impl Drain {
-    fn over(hub: &Hub, inbox: PathBuf) -> Result<Self> {
+    /// Builds the drain and runs its recovery step once on `runtime`, which arms it.
+    fn armed(runtime: &tokio::runtime::Runtime, hub: &Hub, inbox: PathBuf) -> Result<Self> {
         let home = tempfile::tempdir()?;
         std::fs::write(home.path().join("machine_id"), HUB)?;
         let replays = Arc::new(NoReplays::default());
@@ -135,6 +139,17 @@ impl Drain {
             replays.clone(),
             acks.clone(),
         ));
+        let input = StepInput {
+            spawn: SpawnKind::FirstStart,
+            restart_horizon_ms: 0,
+            drain: None,
+            outcome: None,
+            barrier: None,
+            barrier_complete: None,
+        };
+        runtime
+            .block_on(drain.run(&FamilyContext::unconfigured(), input))
+            .map_err(|error| anyhow::anyhow!("arming the receipt drain failed: {error:?}"))?;
         Ok(Self {
             _home: home,
             drain,
@@ -144,8 +159,17 @@ impl Drain {
     }
 }
 
-/// Runs one sweep for a live hook under a captured log stream.
-fn sweep_logged(lanes: &Lanes) -> Result<(anyhow::Result<()>, Logs)> {
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?)
+}
+
+/// Runs one sweep for a live hook on `runtime` under a captured log stream.
+fn sweep_logged(
+    runtime: &tokio::runtime::Runtime,
+    lanes: &Lanes,
+) -> Result<(anyhow::Result<()>, Logs)> {
     let logs = Logs::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -154,9 +178,6 @@ fn sweep_logged(lanes: &Lanes) -> Result<(anyhow::Result<()>, Logs)> {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(move || writer.clone())
         .finish();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     let outcome = tracing::subscriber::with_default(subscriber, || {
         runtime.block_on(lanes.receipt_sweep().sweep(&EpochScope::Local))
     });
@@ -176,19 +197,21 @@ fn failures(logs: &Logs) -> Vec<String> {
 fn a_sweep_without_a_drain_does_nothing() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let lanes = Lanes::build(handles(&hub, None)?, None);
-    let (outcome, logs) = sweep_logged(&lanes)?;
+    let (outcome, logs) = sweep_logged(&runtime()?, &lanes)?;
     outcome?;
     assert!(failures(&logs).is_empty(), "{:?}", logs.lines());
     Ok(())
 }
 
-/// A4 / R4 (RED until C4): a live non-decision hook settles every pending delivery-receipt
+/// A4 / R4: a live non-decision hook settles every pending delivery-receipt
 /// acknowledgement in the hub inbox, for any session, before its handler, and replays no hook
 /// envelope (py hooks/inbox.py consume_pending_delivery_receipts).
 #[test]
 fn a_live_sweep_settles_every_pending_receipt_ack() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
+    let runtime = runtime()?;
     let inbox = tempfile::tempdir()?;
+    let drain = Drain::armed(&runtime, &hub, inbox.path().to_owned())?;
     let ack_id = "n-1767225660001-sweep-ack";
     std::fs::write(
         inbox.path().join(format!("{ack_id}.json")),
@@ -200,10 +223,9 @@ fn a_live_sweep_settles_every_pending_receipt_ack() -> Result<()> {
             "delivery_generation": 1,
         }))?,
     )?;
-    let drain = Drain::over(&hub, inbox.path().to_owned())?;
     let lanes = Lanes::build(handles(&hub, Some(Arc::clone(&drain.drain)))?, None);
 
-    let (outcome, logs) = sweep_logged(&lanes)?;
+    let (outcome, logs) = sweep_logged(&runtime, &lanes)?;
     outcome?;
     assert_eq!(
         drain.acks.calls(),
@@ -220,18 +242,21 @@ fn a_live_sweep_settles_every_pending_receipt_ack() -> Result<()> {
     Ok(())
 }
 
-/// A4 (RED until C4): a sweep that fails only logs Python's warning, once, and the hook goes on
-/// (py hooks.py:459-462). Here the inbox path is a regular file, so listing it fails.
+/// A4: a sweep that fails only logs Python's warning, once, with no content, and the hook goes
+/// on (py hooks.py:459-462). The inbox becomes a regular file after arming, so settling fails.
 #[test]
 fn a_failed_sweep_only_logs() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
+    let runtime = runtime()?;
     let scratch = tempfile::tempdir()?;
     let inbox = scratch.path().join("inbox");
+    std::fs::create_dir(&inbox)?;
+    let drain = Drain::armed(&runtime, &hub, inbox.clone())?;
+    std::fs::remove_dir_all(&inbox)?;
     std::fs::write(&inbox, b"not a directory")?;
-    let drain = Drain::over(&hub, inbox)?;
     let lanes = Lanes::build(handles(&hub, Some(Arc::clone(&drain.drain)))?, None);
 
-    let (outcome, logs) = sweep_logged(&lanes)?;
+    let (outcome, logs) = sweep_logged(&runtime, &lanes)?;
     outcome?;
     let warned = failures(&logs);
     assert_eq!(warned.len(), 1, "{:?}", logs.lines());
