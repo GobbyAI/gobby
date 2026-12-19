@@ -2,8 +2,6 @@
 //! before its handler (py routes/mcp/hooks.py:458-462), the stop runtime and the receipt inbox.
 //! With no hub inbox drain bound it sweeps nothing; there is no stop runtime and no inbox, as the
 //! door does today.
-//!
-//! Dormant difference: every sweep settles with `AckWait::Live`, whatever its `SweepMode`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -45,17 +43,23 @@ impl PendingReceiptSweep for UnboundReceiptSweep {
     }
 }
 
-/// Settles every pending acknowledgement through the gated hub drain; a failure only logs.
+/// Settles every pending acknowledgement through the gated hub drain; a failure only logs. A
+/// replayed hook runs inside a drain pass, so it settles with one lock try and never waits on
+/// its own pass.
 struct DrainSweep(Arc<HubInboxDrain>);
 
 impl PendingReceiptSweep for DrainSweep {
     fn sweep<'a>(
         &'a self,
         _scope: &'a EpochScope,
-        _mode: SweepMode,
+        mode: SweepMode,
     ) -> BoxFut<'a, anyhow::Result<()>> {
+        let wait = match mode {
+            SweepMode::Live => AckWait::Live,
+            SweepMode::Replay => AckWait::Replay,
+        };
         Box::pin(async move {
-            if self.0.settle_acks(AckWait::Live).await.is_err() {
+            if self.0.settle_acks(wait).await.is_err() {
                 tracing::warn!(target: "gobby.hooks", "{SWEEP_FAILED}");
             }
             Ok(())
