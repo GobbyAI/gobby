@@ -12,7 +12,8 @@ use gobby_codeindex::jobs::sync::{
     FailureKind, ProjectionFailure, Projector, StoreError, SyncStore,
 };
 use gobby_codeindex::jobs::sync_hub::{
-    GcodeCliProjector, HubSyncStore, check_success, classify, expand_root, redact,
+    GcodeCliProjector, HubSyncStore, STDERR_CAP, STDOUT_CAP, check_success, classify, expand_root,
+    redact,
 };
 use gobby_core::child::ProviderEnvironment;
 use gobby_core::installed_set::{native_bin_dir, native_bin_name};
@@ -249,17 +250,21 @@ fn any_other_failure_is_a_command_failure_with_its_exit_and_error_block() {
     assert_eq!(silent.detail, "gcode exited 7: <no stderr>");
 }
 
-// Zero exits (sync_worker.py:756-766, gcode_gateway.py:590-597).
+// Zero exits (sync_worker.py:756-766 and :780-781, :806-807; both stores call _run_json,
+// gcode_gateway.py:562-578 from :216 and :378).
 
 #[test]
-fn a_clean_skipped_or_non_json_zero_exit_succeeds() {
+fn a_clean_or_skipped_zero_exit_succeeds_and_non_json_output_fails() {
     for stdout in [
         r#"{"success":true,"status":"ok","synced_files":1}"#,
         r#"{"success":true,"status":"skipped","reason":"source_missing"}"#,
-        "synced",
-        "",
     ] {
         assert_eq!(check_success("vector", stdout), Ok(()), "{stdout}");
+    }
+    for stdout in ["synced", ""] {
+        let failure = check_success("vector", stdout).expect_err(stdout);
+
+        assert_eq!(kind(&failure), command(), "{stdout:?}");
     }
 }
 
@@ -322,6 +327,32 @@ fn redact_strips_url_userinfo_and_query_and_credential_values() {
     assert_no_secret(&redacted);
     assert!(redacted.contains("127.0.0.1:1/gobby"), "{redacted}");
     assert!(redacted.contains("port=5432"), "{redacted}");
+}
+
+#[test]
+fn redact_strips_token_secret_and_bearer_values() {
+    let text =
+        "token=fixture-token-a secret=fixture-secret-b Authorization: Bearer fixture-bearer-c done";
+
+    let redacted = redact(text);
+
+    for secret in ["fixture-token-a", "fixture-secret-b", "fixture-bearer-c"] {
+        assert!(
+            !redacted.contains(secret),
+            "{secret} leaked into {redacted:?}"
+        );
+    }
+    assert!(redacted.ends_with(" done"), "{redacted}");
+}
+
+#[test]
+fn redact_handles_a_multi_byte_char_before_a_key() {
+    assert_eq!(redact("é=1"), "é=1");
+
+    let redacted = redact("ütoken=fixture-token-d done");
+
+    assert!(!redacted.contains("fixture-token-d"), "{redacted}");
+    assert!(redacted.ends_with(" done"), "{redacted}");
 }
 
 #[test]
@@ -498,6 +529,8 @@ fn an_absolute_or_parent_escaping_file_path_is_refused_before_any_child_runs() {
         r"\\host\share\x",
         "../x",
         "a/../../x",
+        "a/../b",
+        r"a\..\b",
     ] {
         for (store, outcome) in [
             (
@@ -592,6 +625,98 @@ fn a_child_past_its_timeout_is_stopped_as_a_timeout() {
         "{:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn a_timed_out_childs_tree_is_stopped_with_a_grandchild_holding_its_output() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = tempfile::tempdir().expect("root");
+    let projector = GcodeCliProjector::new(
+        fake_gcode(dir.path(), "sleep 30 &\nwait"),
+        ProviderEnvironment::new(),
+    );
+    let started = Instant::now();
+
+    let failure = projector
+        .sync_vector(root.path(), "src/a.rs", Duration::from_millis(300))
+        .expect_err("timed out tree");
+
+    assert_eq!(failure.kind, FailureKind::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_dotted_file_name_is_not_a_parent_segment() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = tempfile::tempdir().expect("root");
+    let projector =
+        GcodeCliProjector::new(fake_gcode(dir.path(), RECORDING_OK), overlay(dir.path()));
+
+    let outcome = projector.sync_vector(root.path(), "a..b.rs", Duration::from_secs(10));
+
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(record(dir.path())[2], "--file=a..b.rs");
+}
+
+#[test]
+fn a_zero_exit_past_the_stdout_cap_is_a_command_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = tempfile::tempdir().expect("root");
+    let body = format!("head -c {} /dev/zero | tr '\\0' 'x'", STDOUT_CAP + 1);
+    let projector =
+        GcodeCliProjector::new(fake_gcode(dir.path(), &body), ProviderEnvironment::new());
+
+    let failure = projector
+        .sync_vector(root.path(), "src/a.rs", Duration::from_secs(10))
+        .expect_err("overflowed stdout");
+
+    assert_eq!(kind(&failure), command());
+    assert!(failure.detail.len() < 200, "{}", failure.detail);
+}
+
+#[test]
+fn a_failed_childs_stderr_is_kept_only_to_its_cap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = tempfile::tempdir().expect("root");
+    let body = format!(
+        "echo 'Error: long' >&2\nhead -c {} /dev/zero | tr '\\0' 'y' >&2\nexit 1",
+        STDERR_CAP * 4
+    );
+    let projector =
+        GcodeCliProjector::new(fake_gcode(dir.path(), &body), ProviderEnvironment::new());
+
+    let failure = projector
+        .sync_graph(root.path(), "src/a.rs", Duration::from_secs(10))
+        .expect_err("failing child");
+
+    assert_eq!(failure.kind, FailureKind::Command);
+    assert!(
+        failure.detail.len() <= STDERR_CAP + 64,
+        "{}",
+        failure.detail.len()
+    );
+}
+
+/// Python's `returncode` is negative for a signal death; the classification keeps it.
+#[test]
+fn a_signal_killed_child_is_classified_with_its_negative_signal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = tempfile::tempdir().expect("root");
+    let projector = GcodeCliProjector::new(
+        fake_gcode(dir.path(), "echo 'Error: stopping' >&2\nkill -TERM $$"),
+        ProviderEnvironment::new(),
+    );
+
+    let failure = projector
+        .sync_graph(root.path(), "src/a.rs", Duration::from_secs(10))
+        .expect_err("signalled child");
+
+    assert_eq!(failure.kind, FailureKind::Command);
+    assert_eq!(failure.detail, "gcode exited -15: Error: stopping");
 }
 
 #[test]
