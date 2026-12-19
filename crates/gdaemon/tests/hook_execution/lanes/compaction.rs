@@ -82,7 +82,7 @@ async fn install_router(hub: &Hub) -> Result<()> {
     let pool = Pool::build(
         hub.database.url(),
         PoolSettings {
-            max_size: 1,
+            max_size: 2,
             application_name: "gobby-gdaemon-compaction-lane-test".to_owned(),
             acquire_timeout: Duration::from_secs(5),
         },
@@ -639,13 +639,13 @@ mod compaction_ports {
         Ok(())
     }
 
-    /// M10. RED: no sessions owner, so the usage fields keep their measured values.
+    /// M10. RED: no sessions owner, so the usage fields keep their reported values.
     #[test]
     fn post_compact_resets_context_usage_to_window_only() -> Result<()> {
         let lane = Lane::new()?;
         let mut admin = connect_readwrite_without_grant(lane.hub.database.url())?;
         admin.execute(
-            "UPDATE sessions SET context_used_tokens = 5000, context_usage_confidence = 'measured',
+            "UPDATE sessions SET context_used_tokens = 5000, context_usage_confidence = 'reported',
                     context_window = 200000 WHERE id = $1::text::uuid",
             &[&CLAUDE],
         )?;
@@ -773,7 +773,7 @@ mod compaction_ports {
         let lane = Lane::new()?;
         let mut admin = connect_readwrite_without_grant(lane.hub.database.url())?;
         admin.execute(
-            "UPDATE sessions SET context_used_tokens = 5000, context_usage_confidence = 'measured',
+            "UPDATE sessions SET context_used_tokens = 5000, context_usage_confidence = 'reported',
                     context_window = 200000 WHERE id = $1::text::uuid",
             &[&CODEX],
         )?;
@@ -788,7 +788,7 @@ mod compaction_ports {
         assert_eq!(lane.calls.boundaries.load(Ordering::Relaxed), 0);
         assert_eq!(
             lane.context_usage(CODEX)?,
-            (Some("measured".to_owned()), Some(5000))
+            (Some("reported".to_owned()), Some(5000))
         );
         no_frame_names(&lane, CODEX);
         Ok(())
