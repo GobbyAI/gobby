@@ -2361,6 +2361,42 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 1048576,
+      "description": "Largest webhook body, in bytes, that the native webhook route reads",
+      "key": "communications.webhook_max_body_bytes",
+      "machineExport": false,
+      "namespace": "communications",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 16,
+      "description": "Webhook signature checks the native webhook route runs at once",
+      "key": "communications.webhook_max_verifications",
+      "machineExport": false,
+      "namespace": "communications",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 10,
+      "description": "Seconds a webhook body may take to reach the native webhook route",
+      "key": "communications.webhook_read_timeout_seconds",
+      "machineExport": false,
+      "namespace": "communications",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 225000,
       "description": "Tool-block threshold for standard and unknown context windows",
       "key": "context_handoff.block_tokens",

@@ -230,6 +230,7 @@ pub(super) fn class(fault: &StoreError) -> &'static str {
         StoreError::Transaction(_) => "Transaction",
         StoreError::Generation(_) => "Generation",
         StoreError::Projection(_) => "Projection",
+        StoreError::Variables(_) => "Variables",
         StoreError::NotFound => "NotFound",
         StoreError::Rejected(_) => "Rejected",
     }
