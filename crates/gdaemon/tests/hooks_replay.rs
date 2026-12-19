@@ -671,7 +671,7 @@ fn stop_by_provider_id(hub: &Hub, external_id: &str) -> Value {
 /// so the fence lets the replay run.
 #[test]
 fn replay_fence_finds_the_nodes_session_behind_a_newer_foreign_row() {
-    let Some(mut hub) = hub() else { return };
+    let mut hub = hub().expect("DATABASE_URL names the isolated test hub");
     hub.client
         .batch_execute(&format!(
             "INSERT INTO projects (id, name) VALUES ('{COLLIDING_PROJECT}', 'colliding-synthetic'); \
@@ -693,7 +693,7 @@ fn replay_fence_finds_the_nodes_session_behind_a_newer_foreign_row() {
 /// Control: another machine's expired session does not fence the node's replay.
 #[test]
 fn replay_fence_ignores_an_expired_session_of_another_machine() {
-    let Some(mut hub) = hub() else { return };
+    let mut hub = hub().expect("DATABASE_URL names the isolated test hub");
     hub.client
         .batch_execute(&format!(
             "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) \

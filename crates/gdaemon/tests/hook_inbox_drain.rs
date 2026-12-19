@@ -1502,7 +1502,7 @@ fn hook_by_provider_id(external_id: &str) -> Value {
 /// envelope is retained as foreign.
 #[test]
 fn provider_id_binds_the_hubs_session_behind_a_newer_foreign_row() {
-    let Some(hub) = hub() else { return };
+    let hub = hub().expect("DATABASE_URL names the isolated test hub");
     let runtime = runtime();
     runtime
         .block_on(async {
@@ -1550,7 +1550,7 @@ fn provider_id_binds_the_hubs_session_behind_a_newer_foreign_row() {
 /// machine's row, the envelope is still retained as foreign and never replayed unbound.
 #[test]
 fn provider_id_of_another_machines_session_is_retained_before_the_seam() {
-    let Some(hub) = hub() else { return };
+    let hub = hub().expect("DATABASE_URL names the isolated test hub");
     let runtime = runtime();
     let inbox = Inbox::new();
     let id = residue_id("away-provider-id");
