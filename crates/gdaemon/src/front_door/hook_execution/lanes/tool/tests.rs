@@ -333,9 +333,12 @@ impl io::Write for LogOutput {
 /// Break the variables store, run one binding call and hold its log to one value-safe line.
 fn store_failure_warns_once(kind: HookEventType, start: bool) -> anyhow::Result<()> {
     with_pool(json!({}), async |pool| {
+        // Only the login role owns the table; the pool discards a session left outside its role.
         pool.get()
             .await?
-            .batch_execute("DROP TABLE session_variables CASCADE")
+            .batch_execute(
+                "RESET ROLE; DROP TABLE session_variables CASCADE; SET ROLE gobby_daemon_runtime",
+            )
             .await?;
         let event = tool_event(
             kind,
