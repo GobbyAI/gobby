@@ -3,6 +3,7 @@
 //! `fixtures/approval_policy.json` holds 369 outputs captured from that module and
 //! `chat_session_helpers._BASH_WRITE_PATTERNS` with literal inputs only (no daemon, database or
 //! file). Every case is asserted, and an unknown case fails, so no case can be skipped silently.
+//! Native is stricter than Python in one ruled way: `STRICTER_THAN_PYTHON`.
 
 use std::collections::BTreeSet;
 
@@ -55,6 +56,26 @@ fn constant(name: &str) -> Vec<String> {
         .find(|case| case["const"] == name)
         .unwrap_or_else(|| panic!("no oracle row for {name}"));
     strings(&case["out"])
+}
+
+/// COORD-26908-N1: the captured commands Python exempts and native sends to the human.
+const STRICTER_THAN_PYTHON: [&str; 3] = [
+    "/usr/local/bin/gcode grep -w x",
+    "env A=1 B=2 gcode search x",
+    "gcode search x 2>/dev/null",
+];
+
+/// Python's answer, or `false` for a command of the ruled difference, which joins `ruled`.
+fn ruled_exemption(case: &Value, input: &Map<String, Value>, ruled: &mut Vec<String>) -> bool {
+    let python = case["out"] == json!(true);
+    match input.get("command").and_then(Value::as_str) {
+        Some(command) if STRICTER_THAN_PYTHON.contains(&command) => {
+            assert!(python, "Python does not exempt {case}");
+            ruled.push(command.to_owned());
+            false
+        }
+        _ => python,
+    }
 }
 
 fn sorted(values: &[&str]) -> Vec<String> {
@@ -184,31 +205,129 @@ fn bash_write_pattern_matches_python() {
 }
 
 #[test]
-fn gcode_shell_detection_matches_python() {
+fn gcode_shell_detection_matches_python_but_for_the_ruled_difference() {
+    let mut ruled = Vec::new();
     for case in named("is_gcode_shell_command") {
         let input = object(&case["args"][0]);
-        assert_eq!(
-            is_gcode_shell_command(input),
-            case["out"] == json!(true),
-            "{case}"
-        );
+        let expected = ruled_exemption(&case, input, &mut ruled);
+        assert_eq!(is_gcode_shell_command(input), expected, "{case}");
     }
+    assert_eq!(ruled, STRICTER_THAN_PYTHON);
+    ruled.clear();
     for case in named("is_auto_exempt_shell_command") {
         let input = object(&case["args"][0]);
-        assert_eq!(
-            is_auto_exempt_shell_command(input),
-            case["out"] == json!(true),
-            "{case}"
-        );
+        let expected = ruled_exemption(&case, input, &mut ruled);
+        assert_eq!(is_auto_exempt_shell_command(input), expected, "{case}");
     }
+    assert_eq!(ruled, STRICTER_THAN_PYTHON);
 }
 
 #[test]
-fn builtin_exemptions_match_python() {
+fn builtin_exemptions_match_python_but_for_the_ruled_difference() {
+    let mut ruled = Vec::new();
     for case in named("is_builtin_auto_exempt") {
-        let exempt = is_builtin_auto_exempt(text(&case["args"][0]), object(&case["args"][1]));
-        assert_eq!(exempt, case["out"] == json!(true), "{case}");
+        let input = object(&case["args"][1]);
+        let expected = ruled_exemption(&case, input, &mut ruled);
+        let exempt = is_builtin_auto_exempt(text(&case["args"][0]), input);
+        assert_eq!(exempt, expected, "{case}");
     }
+    // Each command was captured under two shell tool names.
+    ruled.dedup();
+    assert_eq!(ruled, STRICTER_THAN_PYTHON);
+}
+
+/// The commands that are exempt as a plain `Bash` call.
+fn exempt<'a>(commands: &[&'a str]) -> Vec<&'a str> {
+    commands
+        .iter()
+        .copied()
+        .filter(|command| is_builtin_auto_exempt("Bash", object(&json!({"command": command}))))
+        .collect()
+}
+
+/// COORD-26908-N1: the shell would expand, redirect or run something else, so a human decides.
+#[test]
+fn a_gcode_command_the_shell_would_change_goes_to_the_human() {
+    let commands = [
+        // Substitution and expansion, bare or inside double quotes.
+        "gcode search $(id)",
+        r#"gcode search "$(id)""#,
+        "gcode search `id`",
+        r#"gcode search "`id`""#,
+        "gcode search $HOME",
+        r#"gcode search "$HOME""#,
+        // Single quotes that quote nothing: inside double quotes, closed, or escaped.
+        r#"gcode search "it's $HOME""#,
+        r#"gcode search "'$HOME'""#,
+        "gcode search 'a'$HOME",
+        r"gcode search \'$HOME\'",
+        r#"gcode search "\$HOME""#,
+        // A backslash is literal in single quotes, and in double quotes it escapes `"` and `\`.
+        r"gcode search 'a\'$HOME",
+        r#"gcode search "a\"'$HOME'""#,
+        r#"gcode search "a\\" "'$HOME'""#,
+        // The first word is not written exactly `gcode`.
+        "/usr/local/bin/gcode search x",
+        "./gcode search x",
+        "'gcode' search x",
+        r#""gcode" search x"#,
+        r"\gcode search x",
+        "g'code' search x",
+        "gcode\rsearch x",
+        "\rgcode search x",
+        "env gcode search x",
+        "env A=1 gcode search x",
+        // Redirections the write patterns let through.
+        "gcode search x 2>/dev/null",
+        "gcode search x 2> err",
+        "gcode search x <in",
+        "gcode search x <<<word",
+        "gcode search <(id)",
+        // zsh runs the command in both.
+        "gcode search =(id)",
+        "gcode search *(e:id:)",
+    ];
+    assert_eq!(exempt(&commands), [""; 0]);
+}
+
+/// Python sends these to the human too. The write patterns also match a quoted `>` that
+/// follows a letter.
+#[test]
+fn a_gcode_command_python_already_refuses_goes_to_the_human() {
+    let commands = [
+        "A=1 gcode search x",
+        "gcode search x > out",
+        "gcode search x >> log",
+        "gcode grep '<T>'",
+    ];
+    assert_eq!(exempt(&commands), [""; 0]);
+}
+
+#[test]
+fn a_plain_gcode_command_stays_exempt() {
+    let commands = [
+        "gcode",
+        "gcode search foo",
+        "  gcode\toutline src/a.py",
+        "gcode grep '$HOME'",
+        "gcode grep '$(id)'",
+        "gcode grep '`id`'",
+        "gcode grep '<T'",
+        r#"gcode grep "<T""#,
+        "gcode grep '2>x'",
+        "gcode grep 'f(x)'",
+        r#"gcode grep "f(x)""#,
+        // These change only the arguments, and any argument is exempt.
+        "gcode outline src/*.py",
+        "gcode outline src/a?.py",
+        "gcode outline src/[ab].py",
+        "gcode outline ~/a.py",
+        "gcode outline src/{a,b}.py",
+        // An apostrophe in double quotes and an escaped quote open no quotation.
+        r#"gcode grep "it's" '$HOME'"#,
+        r#"gcode grep \" '$HOME'"#,
+    ];
+    assert_eq!(exempt(&commands), commands);
 }
 
 #[test]

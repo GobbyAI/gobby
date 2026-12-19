@@ -7,7 +7,6 @@ use std::sync::LazyLock;
 
 use gobby_core::json::Json;
 use gobby_core::tool_results::envelope::fnmatch::fnmatchcase;
-use gobby_runtime::classifier::shlex;
 use gobby_runtime::pystr::{str_of, strip};
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -238,20 +237,38 @@ pub fn matches_bash_write_pattern(command: &str) -> bool {
     BASH_WRITE_PATTERNS.is_match(command)
 }
 
-/// Whether the command's program, after an `env` prefix and its assignments, is `gcode`
-/// (`_shell_command_tokens`, tool_approvals.py:198-212, and the basename check).
-fn runs_gcode(command: &str) -> bool {
-    let Ok(words) = shlex::split(command) else {
+/// Whether the shell runs `gcode` with the words as written: the first word is exactly `gcode`,
+/// no `$` or backquote stands outside single quotes, nothing is redirected, and every quote and
+/// escape is complete. Globs, `~` and braces stay allowed: they only change `gcode`'s arguments.
+fn is_plain_gcode(command: &str) -> bool {
+    // The shell's blanks. It takes any other space, such as a carriage return, into the word.
+    const BLANKS: [char; 2] = [' ', '\t'];
+    if command.trim_start_matches(BLANKS).split(BLANKS).next() != Some("gcode") {
         return false;
-    };
-    let program = match words.split_first() {
-        Some((first, rest)) if first == "env" => rest.iter().find(|word| !word.contains('=')),
-        _ => words.first(),
-    };
-    program.is_some_and(|program| program.rsplit('/').next() == Some("gcode"))
+    }
+    let mut quote = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => {}
+            (_, '$' | '`') => return false,
+            (_, '\\') => {
+                if matches!(chars.next(), None | Some('$' | '`')) {
+                    return false;
+                }
+            }
+            (None, '\'' | '"') => quote = Some(c),
+            // zsh also runs the command in `=(command)` and `*(e:command:)`.
+            (None, '<' | '>' | '(') => return false,
+            _ => {}
+        }
+    }
+    quote.is_none()
 }
 
-/// `is_gcode_shell_command` (tool_approvals.py:215-227).
+/// `is_gcode_shell_command` (tool_approvals.py:215-227), but stricter by ruling COORD-26908-N1:
+/// Python also exempts an `env` prefix, a path to `gcode`, expansions and some redirections.
 pub fn is_gcode_shell_command(input: &Map<String, Value>) -> bool {
     let Some(command) = input.get("command").and_then(Value::as_str) else {
         return false;
@@ -259,7 +276,7 @@ pub fn is_gcode_shell_command(input: &Map<String, Value>) -> bool {
     // Every `_GCODE_SHELL_SEPARATORS` entry holds one of these characters.
     !matches_bash_write_pattern(command)
         && !command.contains([';', '&', '|', '\n'])
-        && runs_gcode(command)
+        && is_plain_gcode(command)
 }
 
 /// `is_auto_exempt_shell_command` (tool_approvals.py:230-241): `gcode` is the only exempt
