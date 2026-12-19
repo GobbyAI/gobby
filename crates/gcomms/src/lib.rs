@@ -5,6 +5,7 @@
 //! until its route lands.
 
 pub mod adapter;
+pub mod attachments;
 pub mod commands;
 pub mod family;
 mod http;
@@ -14,12 +15,16 @@ pub mod model;
 pub mod polling;
 mod query;
 pub mod rate_limiter;
+pub mod retention;
 pub mod runtime;
+pub mod send;
 pub mod store;
 pub mod teams_webhook;
+pub mod telegram_actions;
 pub mod telegram_adapter;
 mod telegram_attachments;
 pub mod telegram_callbacks;
+pub mod telegram_decisions;
 pub mod telegram_formatting;
 pub mod telegram_http;
 pub mod telegram_inbound;

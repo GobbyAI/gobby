@@ -2,6 +2,7 @@
 
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::seams::HandlerError;
+use gobby_sessions::hook_rows::resume::ResumeOwner;
 use gobby_workflows::event::{HookEvent, SessionSource};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -17,8 +18,22 @@ pub struct LifecycleScope {
     pub machine: Uuid,
     pub project: Uuid,
     pub verified_precreated: Option<Uuid>,
-    pub verified_resume: Option<Uuid>,
+    pub verified_resume: Option<VerifiedResume>,
     pub verified_compact: Option<CompactWitness>,
+}
+
+/// A resume proof: the row it verified and the stored owner it saw there.
+#[derive(Clone, Copy)]
+pub struct VerifiedResume {
+    pub session_id: Uuid,
+    pub owner: ResumeOwner,
+}
+
+impl LifecycleScope {
+    fn resumes(&self, row: Uuid) -> bool {
+        self.verified_resume
+            .is_some_and(|resume| resume.session_id == row)
+    }
 }
 
 pub struct CompactWitness {
@@ -159,8 +174,7 @@ pub async fn materialize_session_start(
     let observed = event.session_id.trim();
     if observed.is_empty()
         || selected.as_ref().is_some_and(|row| {
-            let row_project = if scope.verified_resume == Some(row.id) && mode == StartMode::Resume
-            {
+            let row_project = if scope.resumes(row.id) && mode == StartMode::Resume {
                 row.project_id
             } else {
                 project
@@ -281,9 +295,8 @@ fn select_write<'a>(
     }
     match mode {
         StartMode::Resume if selected.is_some() => {
-            let row = selected.filter(|row| {
-                scope.verified_resume == Some(row.id) && row.external_id == observed
-            })?;
+            let row =
+                selected.filter(|row| scope.resumes(row.id) && row.external_id == observed)?;
             Some((SessionStartWrite::Resume(row), observed, Some(row)))
         }
         StartMode::Compact => {

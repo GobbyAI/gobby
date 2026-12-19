@@ -8,6 +8,7 @@ pub mod dream;
 mod dream_http;
 pub mod graph;
 mod http;
+pub mod mark_due;
 pub mod mcp;
 mod model;
 mod projection_repair;
@@ -284,6 +285,14 @@ impl MemoryFamily {
         if tool == mcp::review_record::RECORD_LESSON {
             let store = self.state().get().filter(|_| self.records_bound)?;
             return Some(mcp::review_record::record_lesson(store, context, &arguments).await);
+        }
+        if tool == mcp::review_retire::RETIRE_LESSON {
+            let store = self.state().get().filter(|_| self.records_bound)?;
+            return Some(mcp::review_retire::retire_lesson(store, context, &arguments).await);
+        }
+        if tool == mcp::surface::SURFACE_MEMORIES {
+            let store = self.state().get().filter(|_| self.records_bound)?;
+            return Some(mcp::surface::surface_memories(store, context, &arguments).await);
         }
         if self.records_bound
             && let Some(tool) = mcp::backup_tools::BackupTool::from_name(tool)

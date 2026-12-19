@@ -37,7 +37,7 @@ def init_terminal_wiring(runner: GobbyRunner, config: DaemonConfig) -> None:
     from gobby.storage.agents import LocalAgentRunManager
     from gobby.storage.terminals import TerminalManager
     from gobby.storage.workspaces import WorkspaceManager
-    from gobby.terminals import TerminalRuntimeRegistry
+    from gobby.terminals import TerminalRuntimeRegistry, host_launchd
     from gobby.terminals.composer_ledger import (
         bind_composer_ledger,
         composer_ledger_path,
@@ -95,6 +95,7 @@ def init_terminal_wiring(runner: GobbyRunner, config: DaemonConfig) -> None:
         terminal_manager=runner.terminal_manager,
         run_manager=LocalAgentRunManager(runner.database),
         attach_history_lines=config.terminals.attach_history_lines,
+        launchctl_runner=host_launchd.runner_for(host_config),
     )
     # One composer ledger: host input, daemon writes, and spawns all feed it.
     ledger_file = composer_ledger_path()

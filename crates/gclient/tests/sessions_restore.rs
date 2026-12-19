@@ -1,12 +1,11 @@
 //! `gobby sessions restore`, ported dormant from `src/gobby/cli/sessions.py`.
 //!
 //! The reference resolves through the daemon's session lookup and the restore runs on the
-//! native restore-transcript route. `--path` and `--all` are owed features, refused before any
-//! request, so the three recorded goldens (all of which pass `--path`) stay open rows. Every
-//! session and daemon here is synthetic; nothing reaches a live daemon.
+//! native restore-transcript route. `--all` is an owed feature, refused before any request;
+//! `--path` and its three recorded goldens live in `sessions_restore_path.rs`. Every session
+//! and daemon here is synthetic; nothing reaches a live daemon.
 
 use super::mock_daemon::MockDaemon;
-use super::sessions_verbs::cli_golden::CliGolden;
 use gobby_client::command::{
     operator::{OperatorClient, OperatorOutput},
     sessions,
@@ -84,33 +83,6 @@ fn assert_lookup(daemon: &MockDaemon, reference: &str, total: usize) {
 }
 
 #[tokio::test]
-async fn restore_goldens_refuse_the_owed_path_option_before_any_request() {
-    for name in [
-        "cli_v3_sessions_restore_archived",
-        "cli_v3_sessions_restore_missing_archive",
-        "cli_v3_sessions_restore_unknown_session",
-    ] {
-        let case = CliGolden::load(name).expect("recorded restore command");
-        assert_eq!(case.invocation.argv[..2], ["sessions", "restore"]);
-        assert!(case.invocation.argv.iter().any(|arg| arg == "--path"));
-        let daemon = MockDaemon::start("operator").await;
-        let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
-        let cwd = project_dir();
-        let output = sessions::run(&case.invocation.argv[1..], cwd.path(), &client).await;
-        assert_eq!(
-            (output.exit, output.stdout.as_str(), output.stderr.as_str()),
-            (
-                2,
-                "",
-                usage_error("Option '--path' is not yet supported.").as_str()
-            ),
-            "{name}"
-        );
-        assert!(daemon.requests().is_empty(), "{name} sent a request");
-    }
-}
-
-#[tokio::test]
 async fn restore_refuses_all_before_any_request_and_names_it_first() {
     let daemon = MockDaemon::start("operator").await;
     for args in [
@@ -127,23 +99,11 @@ async fn restore_refuses_all_before_any_request_and_names_it_first() {
         );
         assert_eq!(output.stdout, "");
     }
-    for args in [
-        &["-pX", SESSION][..],
-        &[SESSION, "--path=X"],
-        &["-p", "X", SESSION],
-    ] {
-        let output = restore(args, &daemon).await;
-        assert_eq!(
-            (output.exit, output.stderr),
-            (2, usage_error("Option '--path' is not yet supported.")),
-            "{args:?}"
-        );
-    }
     assert!(daemon.requests().is_empty(), "refusals sent no request");
 }
 
 #[tokio::test]
-async fn restore_without_reference_asks_for_one_before_refusing_path() {
+async fn restore_without_reference_asks_for_one_before_any_request() {
     let daemon = MockDaemon::start("operator").await;
     for args in [&[][..], &["--json"], &["--path", TRANSCRIPT]] {
         let output = restore(args, &daemon).await;

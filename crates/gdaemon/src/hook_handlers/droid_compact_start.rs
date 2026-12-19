@@ -8,6 +8,7 @@ use gobby_ingress::seams::HandlerError;
 use gobby_sessions::hook_rows::{
     HookLaunchRotation, HookLaunchRowKind, HookMutationScope, HookRows,
 };
+use gobby_sessions::mutate::SessionLock;
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use serde_json::Value;
 use uuid::Uuid;
@@ -53,9 +54,18 @@ pub async fn droid_compact_start(
     let session_id = witness.session_id;
     let scope = input.scope;
     let source = SessionSource::Droid.as_str();
-    let lock = SessionVariableMutation { session_id };
+    // The rotation moves the row onto the observed thread, so it takes that thread's
+    // registration lock (priority 600) before the variable lock (950): gcore refuses a
+    // lower-priority lock after a higher one. The rotation's own acquire is then a no-op.
+    let registration = SessionLock::Registration {
+        external_id: observed,
+        source,
+        session_type: "terminal",
+    };
     let refresh = pool
-        .transaction(Some(&lock), async |tx| {
+        .transaction(Some(&registration), async |tx| {
+            tx.acquire_lock(&SessionVariableMutation { session_id })
+                .await?;
             let Some(refresh) = rows
                 .rotate_launch_in(
                     tx,

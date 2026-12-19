@@ -44,11 +44,19 @@ pub struct PolicySeams {
     pub hub_paths: Option<HubPathFacts>,
     pub proxies: Arc<dyn ProxyHooks>,
     pub observer_host: ObserverHost,
-    pub registrations: Arc<dyn ToolRegistrations>,
+    pub registrations: Arc<dyn RegisteredTools>,
     pub helpers: Arc<dyn HelperHost>,
     pub runs: Arc<dyn RunTermination>,
     pub pending_tool_contexts: Arc<dyn PendingToolContexts>,
     pub activation: Arc<dyn SessionActivation>,
+}
+
+/// The gateway's tool registrations as a rule pass reads them: each tool's `read_only` flag, and
+/// the operator class its `terminal_control` flag declares. One handle answers both, so the two
+/// classifications come from the same registry.
+pub trait RegisteredTools: ToolRegistrations {
+    /// The operator tools registered now.
+    fn tool_classes(&self) -> ToolClassPolicy;
 }
 
 /// The repair of a session's durable activation state that runs ahead of its rule pass
@@ -78,6 +86,55 @@ impl SessionActivation for UnboundActivation {
         _hook_scope: Option<EpochScope>,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+/// The most runs `UnboundRunTermination` remembers having logged before it starts over.
+const UNBOUND_RUNS_LOGGED: usize = 1024;
+
+/// The run ender until TERM-HOST binds one (#26036). It fails closed: the refusal stands and is
+/// stored, the run stays active, and each run gets one fixed log line that names only the run.
+#[derive(Default)]
+pub struct UnboundRunTermination {
+    logged: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl RunTermination for UnboundRunTermination {
+    fn fail<'a>(&'a self, run_id: &'a str, _error: &'a str) -> BoxFut<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            let first = match self.logged.lock() {
+                Ok(mut logged) => {
+                    if logged.len() >= UNBOUND_RUNS_LOGGED {
+                        logged.clear();
+                    }
+                    logged.insert(run_id.to_owned())
+                }
+                Err(_) => false,
+            };
+            if first {
+                tracing::warn!(
+                    target: "gobby.hooks",
+                    run_id,
+                    "agent run termination is not bound; the refusal stands"
+                );
+            }
+            Err(DriverError::SeamUnavailable)
+        })
+    }
+}
+
+/// The pending tool contexts until the MCP gateway binds its reader. Only the gateway's
+/// pre-dispatch policy asks, and every answer fails closed.
+pub struct UnboundPendingContexts;
+
+impl PendingToolContexts for UnboundPendingContexts {
+    fn has_pending<'a>(
+        &'a self,
+        _source: SessionSource,
+        _session_id: Uuid,
+        _data: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<bool, DriverError>> {
+        Box::pin(async { Err(DriverError::SeamUnavailable) })
     }
 }
 
@@ -160,7 +217,7 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     let enforcement = HubToolEnforcement::new(
         Arc::clone(&pool),
         helpers,
-        registrations,
+        registrations.clone(),
         Arc::clone(&definitions),
         runs,
     )
@@ -206,12 +263,11 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         },
         audit: allow_audit.clone(),
     });
-    let tool_classes = ToolClassPolicy::default();
     RulePasses {
         allow_audit,
         gateway: Arc::new(GatewayPolicy {
             driver: Arc::clone(&driver),
-            tool_classes: tool_classes.clone(),
+            tools: Arc::clone(&registrations),
             pending: pending_tool_contexts,
             provider_contexts: pending,
             activation: Arc::clone(&activation),
@@ -220,7 +276,7 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         }),
         hook: RulePass {
             driver,
-            tool_classes,
+            tools: registrations,
             activation,
         },
     }

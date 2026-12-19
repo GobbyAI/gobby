@@ -265,7 +265,7 @@ fn send(
     body: Vec<u8>,
 ) -> Value {
     let (status, body) = runtime.block_on(receipts(
-        &hub.pool,
+        Some(hub.pool.as_ref()),
         uuid(HUB),
         caller.map(uuid),
         Body::from(body),

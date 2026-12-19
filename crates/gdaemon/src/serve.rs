@@ -472,14 +472,6 @@ where
             Arc::clone(&pool),
             home.to_owned(),
         ));
-        extensions.insert(
-            crate::front_door::hook_execution::session_codex_observations(
-                std::env::home_dir().as_deref(),
-            ),
-        );
-        extensions.insert(crate::front_door::hook_execution::claude_projects_root(
-            std::env::home_dir().as_deref(),
-        ));
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         extensions.insert(gobby_core::bootstrap::DaemonPort(bootstrap.daemon_port));
         extensions.insert(diagnostics.clone());
@@ -669,6 +661,7 @@ where
             let backend = state.backend.clone();
             async move { native_ws.retire_on_backend_change(backend).await }
         });
+        let hook_door = started.as_ref().ok().and_then(|started| hook_door::bind(&started.ctx));
         if let Ok(started) = started.as_ref() {
             supervisor = supervisor.with_native_families(&started.ctx, &started.activation);
             supervisor = supervisor.with_worker_owners(&started.ctx, &started.activation)?;
@@ -744,7 +737,9 @@ where
         let signal = signal_stop(shutdown_signal(runner), stop_control.clone());
         let served = async {
             let tasks = tasks.into_iter().flatten().collect();
-            let signalled = serve_owned(owner, doors, tasks, signal).await?;
+            let signalled = serve_owned(owner, doors, tasks, signal).await;
+            hook_door::shutdown(hook_door).await;
+            let signalled = signalled?;
             Ok(ServeExit::of(stop_control.as_ref(), signalled))
         };
         ending::by_teardown(stop_control.as_ref(), served).await
@@ -788,6 +783,7 @@ pub(crate) async fn install_mcp_runtime(
     }
     gobby_workflows::registry::bind_export_home(&ctx);
     mcp::registry_hook::fill_native_tools(&ctx);
+    hook_door::install(&ctx, &mut parts).await;
     if let Some(host) = ctx.extension::<McpBindHost>()
         && host.1 == GatewayMount::Native
     {
@@ -980,6 +976,8 @@ mod doors;
 #[cfg(unix)]
 pub(crate) mod ending;
 mod entry;
+#[cfg(unix)]
+mod hook_door;
 pub mod native_reload;
 #[cfg(unix)]
 mod native_templates;

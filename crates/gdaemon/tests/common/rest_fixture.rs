@@ -43,6 +43,7 @@ use gobby_daemon::mcp::intercept::NativeTools;
 use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
 use gobby_daemon::mcp::preflight::{Preflight, WorkerHandle};
 use gobby_daemon::mcp::registry_hook::{NativeToolsSlot, fill_native_tools};
+use gobby_daemon::mcp::resolve::AliasTable;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::mcp::{serve_completion, serve_proxy};
@@ -69,6 +70,8 @@ use crate::mcp_runtime::{ContextHandles, no_node_name};
 /// The Native fixture server and the Proxy fixture server, which has no entry.
 pub(crate) const NATIVE: &str = "fixture-rest-native";
 pub(crate) const REMOTE: &str = "fixture-rest-remote";
+/// A synthetic alias of [`NATIVE`] in the fixture's alias table.
+pub(crate) const NATIVE_ALIAS: &str = "fixture-rest-native-alias";
 /// Python's brief of each Native fixture tool: its one-sentence description.
 pub(crate) const NATIVE_BRIEF: &str = "A REST fixture tool";
 const KEY: &str = "fixture-rest-key";
@@ -937,7 +940,11 @@ impl Fixture {
         );
         let policy = Arc::new(Preflight::new(WorkerHandle::new(current.clone())));
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
-            .expect("Native entries build with the preflight bound");
+            .expect("Native entries build with the preflight bound")
+            .with_aliases(
+                AliasTable::new([(NATIVE_ALIAS.into(), NATIVE.into())])
+                    .expect("a single-hop alias table"),
+            );
         let script = Arc::new(Script::default());
         let address = python(Arc::clone(&log), Arc::clone(&script)).await;
         let secret = AuthState::new("compat-boot-secret".into(), None, Default::default())

@@ -8,6 +8,12 @@
 //! envelope. An envelope is admitted only when it names that machine exactly.
 //! Hook envelopes run through an injected [`ReplayDispatch`] and delivery receipts through
 //! the injected [`ReceiptAck`]; this module makes no HTTP call.
+//!
+//! A per-file error Python lets propagate, from the ledger or an inbox file step, ends the
+//! pass with an error that names only the file and the error's kind (record.md T-4). Other
+//! per-file errors warn and retain the file. Named difference: a hook file the drain cannot
+//! read is retained, where Python quarantines it; the drain moves a file only through an
+//! open handle.
 
 mod barrier;
 
@@ -46,6 +52,49 @@ use uuid::Uuid;
 
 /// Python `drain_restart_hook_inbox(timeout_seconds=5.0)`: the startup barrier's budget.
 pub const BARRIER_BUDGET: Duration = Duration::from_secs(5);
+/// The barrier's absolute bound from its start, which no renewal passes. Python has none; a
+/// hard timeout only fences the residue, and the periodic pass reruns the barrier.
+pub const BARRIER_HARD_LIMIT: Duration = Duration::from_secs(60);
+/// Marks a per-file error that Python lets propagate, from the ledger or an inbox file
+/// step: it ends the pass, so the barrier fails (record.md T-4). Any other per-file error
+/// warns and retains the file. Read by downcast only.
+#[derive(Debug)]
+struct PassFault;
+
+impl std::fmt::Display for PassFault {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("pass-ending drain error")
+    }
+}
+
+trait Fatal<T> {
+    /// Marks this step's error as a [`PassFault`].
+    fn fatal(self) -> Result<T>;
+}
+
+impl<T, E: Into<anyhow::Error>> Fatal<T> for std::result::Result<T, E> {
+    fn fatal(self) -> Result<T> {
+        self.map_err(|error| error.into().context(PassFault))
+    }
+}
+
+/// What a log line or a degraded cause says of a per-file error: the file's name and the
+/// error's kind, never a path, file content or envelope field.
+fn fault_text(path: &Path, error: &anyhow::Error) -> String {
+    let name = path.file_name().map_or_else(
+        || "<unnamed>".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let kind = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<io::Error>())
+        .map_or_else(
+            || "non-io error".to_owned(),
+            |error| format!("{:?}", error.kind()),
+        );
+    format!("{name}: {kind}")
+}
+
 /// Python's barrier poll between passes.
 pub const BARRIER_POLL: Duration = Duration::from_millis(50);
 
@@ -116,7 +165,9 @@ impl ReplayBinding {
 /// Contract: the dispatcher holds every effect for a bound session to
 /// [`ReplayBinding::mutation_scope`] through the hook mutation fence, which locks the session
 /// row and compares its machine and project. A row that no longer matches answers
-/// [`DispatchOutcome::BindingChanged`] before any effect.
+/// [`DispatchOutcome::BindingChanged`] before any effect. [`DispatchOutcome::Settled`] means
+/// the dispatcher finalized the envelope's marker, so a pass that fails after it never
+/// dispatches the hook again.
 pub trait ReplayDispatch: Send + Sync {
     fn dispatch<'a>(
         &'a self,
@@ -249,10 +300,15 @@ impl Core {
                     own.fetch_add(settled, Ordering::Relaxed);
                     self.settled(tokio::time::Instant::now());
                 }
+                Err(error) if error.downcast_ref::<PassFault>().is_some() => {
+                    let text = fault_text(&path, &error);
+                    tracing::warn!(target: "gobby.hooks", "hub hook drain pass failed at {text}");
+                    return Err(ordinary(format!("pass failed at {text}")));
+                }
                 Err(error) => tracing::warn!(
                     target: "gobby.hooks",
-                    "hub hook drain retaining {}: {error:#}",
-                    path.display()
+                    "hub hook drain retaining {}",
+                    fault_text(&path, &error)
                 ),
             }
         }
@@ -318,7 +374,7 @@ impl Core {
     }
 
     /// One file; answers how many hooks it settled or refused for good. Any error retains
-    /// the file for the next pass.
+    /// the file for the next pass; a [`PassFault`] error also ends the current pass.
     async fn drain_file(
         &self,
         hub: &Hub,
@@ -360,8 +416,8 @@ impl Core {
         if session.is_some_and(|session| timed_out.contains(session)) {
             return Ok(0);
         }
-        let live = self.ledger.is_active(id, None).await?;
-        let processed = self.ledger.is_processed(id).await?;
+        let live = self.ledger.is_active(id, None).await.fatal()?;
+        let processed = self.ledger.is_processed(id).await.fatal()?;
         let disposition = self.decide(hub, id, map, age, processed, live).await;
         if disposition != "execute" {
             return self.apply(id, path, disposition, &identity).await;
@@ -377,26 +433,30 @@ impl Core {
         let Some(binding) = self.binding_on_hub(hub, map).await else {
             return Ok(0);
         };
-        self.ledger.clear_stale(id, None).await?;
+        self.ledger.clear_stale(id, None).await.fatal()?;
         match self.dispatch.dispatch(id, &envelope, binding).await {
             DispatchOutcome::Settled => {
-                // The hook ran, so it counts whatever follows; a producer's replacement is
-                // kept by identity. A failed mark or unlink retains the file.
-                let settled = async {
-                    self.ledger
-                        .mark_processed(id, None, text(map.get("hook_type")))
-                        .await?;
-                    let disposition = self.decide(hub, id, map, age, true, false).await;
-                    self.apply(id, path, disposition, &identity).await
-                };
-                if let Err(error) = settled.await {
-                    tracing::warn!(
-                        target: "gobby.hooks",
-                        "hub hook drain retaining settled {}: {error:#}",
-                        path.display()
-                    );
+                // The dispatcher finalized the hook's marker, so a later pass finds it
+                // processed. A producer's replacement is kept by identity. A failed mark or
+                // unlink keeps the file and ends the pass, as Python's raise does
+                // (`inbox.py:659`, `:673`).
+                self.ledger
+                    .mark_processed(id, None, text(map.get("hook_type")))
+                    .await
+                    .fatal()?;
+                let disposition = self.decide(hub, id, map, age, true, false).await;
+                match self.apply(id, path, disposition, &identity).await {
+                    Err(error) if error.downcast_ref::<PassFault>().is_some() => Err(error),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "gobby.hooks",
+                            "hub hook drain retaining settled {}",
+                            fault_text(path, &error)
+                        );
+                        Ok(1)
+                    }
+                    Ok(_) => Ok(1),
                 }
-                Ok(1)
             }
             DispatchOutcome::Duplicate
             | DispatchOutcome::Failed
@@ -410,13 +470,14 @@ impl Core {
             DispatchOutcome::AuthRejected => {
                 // Python order: quarantine, then release the processing claim by id once the
                 // file has moved; a file the dispatcher replaced keeps both.
-                let expected = self.ledger.marker(id).await?;
+                let expected = self.ledger.marker(id).await.fatal()?;
                 if !quarantine(path, "replay_auth_rejected", &identity).await? {
                     return Ok(0);
                 }
                 self.ledger
                     .remove_spool_marker(id, expected, true, || Ok(true))
-                    .await?;
+                    .await
+                    .fatal()?;
                 Ok(1)
             }
             DispatchOutcome::MachineMismatch => {
@@ -462,12 +523,12 @@ impl Core {
     ) -> Result<u64> {
         match disposition {
             "unlink" => {
-                unlink(path, identity).await?;
+                unlink(path, identity).await.fatal()?;
                 Ok(0)
             }
             "requeued" => {
-                let expected = self.ledger.marker(id).await?;
-                if unlink(path, identity).await? {
+                let expected = self.ledger.marker(id).await.fatal()?;
+                if unlink(path, identity).await.fatal()? {
                     let path = path.to_owned();
                     self.ledger
                         .remove_spool_marker(
@@ -480,7 +541,8 @@ impl Core {
                                 Err(error) => Err(error),
                             },
                         )
-                        .await?;
+                        .await
+                        .fatal()?;
                 }
                 Ok(0)
             }
@@ -495,11 +557,12 @@ impl Core {
     }
 
     async fn release_claim(&self, id: &str, path: &Path, identity: &SpoolIdentity) -> Result<()> {
-        let expected = self.ledger.marker(id).await?;
+        let expected = self.ledger.marker(id).await.fatal()?;
         let (path, identity) = (path.to_owned(), identity.clone());
         self.ledger
             .remove_spool_marker(id, expected, true, move || identity.matches(&path))
-            .await?;
+            .await
+            .fatal()?;
         Ok(())
     }
 
@@ -515,71 +578,91 @@ impl Core {
         hub: &Hub,
         envelope: &Map<String, Value>,
     ) -> Option<ReplayBinding> {
-        let unbound = ReplayBinding {
-            hub_machine: hub.id,
-            session: None,
-        };
-        let checked = async {
-            if let Some(session) =
-                named_session(envelope).and_then(|named| Uuid::try_parse(named).ok())
-            {
-                return Ok::<_, anyhow::Error>(match self.owner_of(session).await? {
-                    Some(owner) => Self::bind(hub, session, owner),
-                    None => Some(unbound),
-                });
+        match replay_target(&self.pool, hub.id, envelope).await {
+            Ok(Some(target)) => Self::bind(hub, target),
+            Ok(None) => Some(ReplayBinding {
+                hub_machine: hub.id,
+                session: None,
+            }),
+            Err(error) => {
+                tracing::warn!(target: "gobby.hooks", "cannot recheck hook session: {error:#}");
+                None
             }
-            let (Some(external_id), Some(source)) = (
-                provider_session_id(envelope.get("input_data")),
-                text(envelope.get("source")),
-            ) else {
-                return Ok(Some(unbound));
-            };
-            let status: StatusSink = Arc::new(|_| {});
-            let rows = HookRows::new(&self.pool, &status, None, hub.id);
-            let Some(session) = rows
-                .find_by_external_id_any_project(external_id, source, Some(TERMINAL_SESSION_TYPE))
-                .await?
-            else {
-                return Ok(Some(unbound));
-            };
-            Ok(match self.owner_of(session.id).await? {
-                Some(owner) => Self::bind(hub, session.id, owner),
-                None => Some(unbound),
-            })
-        };
-        checked.await.unwrap_or_else(|error| {
-            tracing::warn!(target: "gobby.hooks", "cannot recheck hook session: {error:#}");
-            None
-        })
+        }
     }
 
     /// A binding for a session row on the hub; another machine's row has none.
-    fn bind(hub: &Hub, id: Uuid, (machine, project_id): (Uuid, Uuid)) -> Option<ReplayBinding> {
-        (machine == hub.id).then_some(ReplayBinding {
+    fn bind(hub: &Hub, target: ReplayTarget) -> Option<ReplayBinding> {
+        (target.machine_id == hub.id).then_some(ReplayBinding {
             hub_machine: hub.id,
-            session: Some(CheckedSession { id, project_id }),
+            session: Some(CheckedSession {
+                id: target.id,
+                project_id: target.project_id,
+            }),
         })
     }
+}
 
-    /// The session row's machine and project, read under a row lock.
-    async fn owner_of(&self, session: Uuid) -> Result<Option<(Uuid, Uuid)>> {
-        Ok(self
-            .pool
-            .transaction::<_, TransactionError, _>(None, async |tx| {
-                match tx
-                    .query_opt(
-                        "SELECT machine_id, project_id FROM sessions WHERE id = $1 FOR SHARE",
-                        &[&session],
-                    )
-                    .await?
-                {
-                    Some(row) => Ok(Some((row.try_get(0)?, row.try_get(1)?))),
-                    None => Ok(None),
-                }
-            })
-            .await?)
+/// The session row an envelope's replay targets, as its row stood at the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReplayTarget {
+    pub(crate) id: Uuid,
+    pub(crate) machine_id: Uuid,
+    pub(crate) project_id: Uuid,
+}
+
+/// The replay fence's session for `envelope` and its row's machine and project, read by id
+/// under a row lock: the named session, else the provider id's terminal session. `None` when
+/// no row answers; a named session with no row never falls back to its provider id, which
+/// could find a different row.
+pub(crate) async fn replay_target(
+    pool: &Arc<Pool>,
+    hub: Uuid,
+    envelope: &Map<String, Value>,
+) -> Result<Option<ReplayTarget>> {
+    if let Some(session) = named_session(envelope).and_then(|named| Uuid::try_parse(named).ok()) {
+        return owner_of(pool, session).await;
     }
+    let (Some(external_id), Some(source)) = (
+        provider_session_id(envelope.get("input_data")),
+        text(envelope.get("source")),
+    ) else {
+        return Ok(None);
+    };
+    let status: StatusSink = Arc::new(|_| {});
+    let rows = HookRows::new(pool, &status, None, hub);
+    let Some(session) = rows
+        .find_by_external_id_any_project(external_id, source, Some(TERMINAL_SESSION_TYPE))
+        .await?
+    else {
+        return Ok(None);
+    };
+    owner_of(pool, session.id).await
+}
 
+/// The session row's machine and project, read under a row lock.
+async fn owner_of(pool: &Pool, session: Uuid) -> Result<Option<ReplayTarget>> {
+    Ok(pool
+        .transaction::<_, TransactionError, _>(None, async |tx| {
+            match tx
+                .query_opt(
+                    "SELECT machine_id, project_id FROM sessions WHERE id = $1 FOR SHARE",
+                    &[&session],
+                )
+                .await?
+            {
+                Some(row) => Ok(Some(ReplayTarget {
+                    id: session,
+                    machine_id: row.try_get(0)?,
+                    project_id: row.try_get(1)?,
+                })),
+                None => Ok(None),
+            }
+        })
+        .await?)
+}
+
+impl Core {
     /// Ruling 682211bb. A receipt id that is not a UUID, or a generation past `i32`, is
     /// not definitively settled: the file stays, with no acknowledgment.
     async fn settle_receipt(
@@ -597,8 +680,9 @@ impl Core {
             return Ok(());
         };
         let (owned, claimed) = (path.to_owned(), identity.clone());
-        let Some(claim) =
-            tokio::task::spawn_blocking(move || DrainClaim::take(&owned, &claimed)).await??
+        let Some(claim) = tokio::task::spawn_blocking(move || DrainClaim::take(&owned, &claimed))
+            .await?
+            .fatal()?
         else {
             return Ok(());
         };
@@ -619,7 +703,11 @@ impl Core {
             }
         };
         let marked = match carriers {
-            Some(carriers) => self.mark_acknowledged(&carriers, id).await.map(|()| true),
+            Some(carriers) => self
+                .mark_acknowledged(&carriers, id)
+                .await
+                .fatal()
+                .map(|()| true),
             None => Ok(false),
         };
         let consume = matches!(marked, Ok(true));
@@ -633,7 +721,8 @@ impl Core {
             drop(claim);
             Ok::<_, anyhow::Error>(())
         })
-        .await??;
+        .await?
+        .fatal()?;
         marked.map(|_| ())
     }
 
@@ -653,9 +742,14 @@ impl NativeRecoveryStep for HubInboxDrain {
         input: StepInput<'a>,
     ) -> BoxFut<'a, Result<StepOutput, HookError>> {
         Box::pin(async move {
-            self.barrier(input.restart_horizon_ms, BARRIER_BUDGET, BARRIER_POLL)
-                .await
-                .map(StepOutput::Drain)
+            self.barrier(
+                input.restart_horizon_ms,
+                BARRIER_BUDGET,
+                BARRIER_HARD_LIMIT,
+                BARRIER_POLL,
+            )
+            .await
+            .map(StepOutput::Drain)
         })
     }
 }

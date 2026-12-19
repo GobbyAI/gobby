@@ -13,6 +13,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use gobby_workflows::engine::driver::AdmissionRelease;
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use crate::envelope::{AdapterDelivery, Envelope};
 
@@ -30,6 +31,10 @@ pub struct AdmittedDelivery {
     /// The origin admission accepted. Every read the binding makes binds this machine,
     /// never a machine the payload names.
     pub scope: EpochScope,
+    /// The hub machine id admission compared the envelope with, parsed. `None` when the
+    /// hub's machine id file was missing, unreadable or not a UUID. Execution binds this
+    /// one identity and never reads the file again.
+    pub hub: Option<Uuid>,
     /// The caller's adapter deadline, which the rule pass must finish before.
     pub deadline: Instant,
     /// The session's admission, for the rule pass to give up before an external wait
@@ -48,6 +53,7 @@ impl fmt::Debug for AdmittedDelivery {
             .field("platform_session_id", &self.platform_session_id)
             .field("verified_agent", &self.verified_agent)
             .field("scope", &self.scope)
+            .field("hub", &self.hub)
             .field("deadline", &self.deadline)
             .finish_non_exhaustive()
     }

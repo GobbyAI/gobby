@@ -156,6 +156,19 @@ impl MemoryStore {
         crate::serve_handles::serving_slot(&self.context)
     }
 
+    /// Write mark-due for the row a write just stored, read before projection changes the
+    /// record, when the family carries a handle. A record that cannot name its anchor and
+    /// scope wakes nothing.
+    pub(crate) fn mark_due_wake(
+        &self,
+        record: &Value,
+        outcome: Option<crate::mark_due::Outcome>,
+    ) -> Option<crate::mark_due::Scheduled> {
+        let handle = self.context.extension::<crate::mark_due::MarkDue>()?;
+        let wake = crate::mark_due::Wake::from_record(record, outcome?)?;
+        Some(crate::mark_due::Scheduled { handle, wake })
+    }
+
     /// Whether the memory exists and, with an owner, belongs to it.
     pub(crate) async fn is_owned_by(&self, id: Uuid, owner: Option<Uuid>) -> Result<bool> {
         let row = self

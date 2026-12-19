@@ -1677,10 +1677,19 @@ fn production_text(source: &str) -> &str {
 
 #[test]
 fn serve_builds_families_through_the_registry_and_shares_the_pool() {
-    let serve = production_text(include_str!("../src/serve.rs"));
+    // serve.rs builds the shared pool and runs the families' before_bind; serve/ai.rs builds
+    // the registry's selectable families from that pool.
+    let serve = [
+        production_text(include_str!("../src/serve.rs")),
+        production_text(include_str!("../src/serve/ai.rs")),
+    ]
+    .concat();
 
     for call in ["build_serve_pool(", "before_bind(", "selectable("] {
-        assert!(serve.contains(call), "serve.rs does not call {call}");
+        assert!(
+            serve.contains(call),
+            "serve.rs and serve/ai.rs do not call {call}"
+        );
     }
     let diagnostics = production_text(include_str!("../src/startup/diagnostics.rs"));
     assert!(
@@ -1705,12 +1714,23 @@ fn serve_builds_families_through_the_registry_and_shares_the_pool() {
     }
 }
 
-/// A source check: no test can read the context a running serve builds.
+/// A source check: no test can read the context a running serve builds. Serve binds the
+/// observations once, through the hook door's one composition.
 #[test]
 fn serve_binds_the_production_codex_observations_once() {
     let serve = production_text(include_str!("../src/serve.rs"));
+    let door = production_text(include_str!("../src/serve/hook_door.rs"));
+    let composition = production_text(include_str!(
+        "../src/front_door/hook_runtime/hook_extensions.rs"
+    ));
 
-    assert_eq!(serve.matches("session_codex_observations(").count(), 1);
+    assert_eq!(serve.matches("session_codex_observations(").count(), 0);
+    assert_eq!(serve.matches("hook_door::install(").count(), 1);
+    assert_eq!(door.matches("hook_extensions(").count(), 1);
+    assert_eq!(
+        composition.matches("session_codex_observations(").count(),
+        1
+    );
 }
 
 #[test]

@@ -12,6 +12,7 @@ from urllib.request import Request
 
 from gobby.agents.cargo_target import cargo_release_dir
 from gobby.cli.install_setup_versions import managed_version_satisfies_pin
+from gobby.config.codesign import UNRESOLVED, IdentityChoice
 from gobby.install.bin_freshness_locks import try_acquire_native_bin_lock
 from gobby.install.bin_freshness_models import compare_versions
 from gobby.install.bin_freshness_promotion import (
@@ -247,12 +248,14 @@ def promote_gterm_workspace_artifact(
     *,
     prepare_staged: Callable[[Path], None] | None = None,
     after_swap: Callable[[], None] | None = None,
+    identity: IdentityChoice = UNRESOLVED,
 ) -> str | None:
     """Promote a built gterm through a signed new inode; None when another update holds it.
 
     Running hosts keep the inode they exec'd, so live terminals are untouched. `prepare_staged`
     runs on the staged copy after codesigning, before the swap. `after_swap` runs under the
-    store lock with the source-hash stamp, so it should only write sidecars.
+    store lock with the source-hash stamp, so it should only write sidecars. The copy is
+    signed with `identity`, read from bootstrap.yaml at signing when unresolved.
     """
     dest = bin_dir / module._GTERM_BIN_NAME
     if workspace_binary_is_current(bin_dir, "gterm", src_bin, dest, workspace_root=workspace_root):
@@ -264,7 +267,7 @@ def promote_gterm_workspace_artifact(
     digest = file_sha256(src_bin)
 
     def prepare(staged: Path) -> None:
-        _codesign_workspace_binary(staged)
+        _codesign_workspace_binary(staged, identity)
         if prepare_staged is not None:
             prepare_staged(staged)
 

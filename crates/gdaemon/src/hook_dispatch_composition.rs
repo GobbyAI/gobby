@@ -2,7 +2,7 @@
 
 mod worktree_create;
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use gobby_agents::runs::store::HubRuns;
 use gobby_core::{
@@ -21,6 +21,7 @@ use gobby_ingress::{
         project::ProjectReads,
         rules::HookDiscovery,
     },
+    receipt_store::HubReceiptPreparation,
     seams::HookHandlers,
     sessions::{
         activation::DeferredMaterialization,
@@ -45,7 +46,10 @@ use uuid::Uuid;
 
 use crate::{
     front_door::hook_runtime::policy::{SessionActivation, reconcile_ahead},
-    hook_preparation::HookPreparationOwner,
+    hook_activation_reconcile::{
+        ActivationReconcile, AgentRunRecovery, DefaultAgentActivation, TerminalPickupBackfill,
+    },
+    hook_preparation::{HookPreparationOwner, SessionStartTranscriptActivation},
     hook_preparation_composition::ComposedPreparationOwner,
     hook_resume_finalize::ManagedResumeOwner,
     lifecycle::worker_ops::WorkerOps,
@@ -444,6 +448,37 @@ impl TranscriptRegistration for HubTranscriptRegistration<'_> {
                 .await
                 .map_err(|_| DispatchError::SeamUnavailable)
         })
+    }
+}
+
+/// Dormant owners the flip composes; nothing calls them outside tests until activation.
+impl HookDispatchComposition<'_> {
+    /// The hook manager with the hub's single receipt preparation.
+    pub fn receipt_manager(pool: Arc<Pool>) -> HookManager {
+        HookManager::default().with_receipt_preparation(Arc::new(HubReceiptPreparation::new(
+            pool,
+            Arc::new(chrono::Utc::now),
+        )))
+    }
+
+    /// The SessionStart transcript recheck, then the reconcile body, as one activation.
+    /// `transcript` must be built for the same pool and hub machine.
+    pub fn session_activation(
+        pool: Arc<Pool>,
+        hub_machine: Uuid,
+        transcript: SessionStartTranscriptActivation,
+        runs: Arc<dyn AgentRunRecovery>,
+        pickup: Arc<dyn TerminalPickupBackfill>,
+        agents: Arc<dyn DefaultAgentActivation>,
+    ) -> ActivationReconcile {
+        ActivationReconcile::new(
+            pool,
+            hub_machine,
+            Arc::new(transcript),
+            runs,
+            pickup,
+            agents,
+        )
     }
 }
 

@@ -103,6 +103,11 @@ pub(crate) async fn dispatch(
     {
         return result;
     }
+    if let Some(result) =
+        crate::checkout_merge::mcp(context, project, caller, server, tool, arguments).await
+    {
+        return result;
+    }
     let kind = match (server, tool) {
         ("gobby-worktrees", "delete_worktree") => Kind::Worktree,
         ("gobby-clones", "delete_clone") => Kind::Clone,

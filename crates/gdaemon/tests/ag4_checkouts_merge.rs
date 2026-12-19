@@ -1,0 +1,655 @@
+//! `merge_worktree` part A and `push_branch` on the native checkout family (#26878).
+//!
+//! Part A is Python's `_merge_worktree_impl` up to the checkout mutation lock
+//! (`worktrees/_sync.py:151-375`): resolution, the refusals, and the reconciled answer for a
+//! merged row with its schema-identity cutover advisory. A call that passes every refusal
+//! and is not reconciled still fails closed as unavailable until part B. `push_branch` is
+//! `_sync.py:889-949`, with the caller's remote and branch names refused before Git runs
+//! (named difference: Python passes them raw, which allows option and transport injection).
+//! The recorded rows replay through the shared sync fixture, which repeats the recorder's
+//! Git topology.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use gobby_core::domain_error::{DomainError, DomainErrorClass, mcp::error_result};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::ag4_checkouts_sync::{
+    BASE, Base, Fixture, PROJECT, WORKTREE, api_key, git, recorded_git,
+};
+
+const MERGE: &str = include_str!(
+    "../../../tests/fixtures/port/ag4-checkouts/cases/mcp-gobby-worktrees-merge-worktree.json"
+);
+const PUSH: &str = include_str!(
+    "../../../tests/fixtures/port/ag4-checkouts/cases/mcp-gobby-worktrees-push-branch.json"
+);
+const SCHEMA_IDENTITY_PATH: &str = "src/gobby/storage/schema_expected_identity.json";
+const CUTOVER_COMMAND: &str = "uv run gobby cutover --path .";
+/// The one refusal a hostile push remote or branch gets; it never echoes the value.
+const PUSH_REFUSAL: &str = "Invalid push remote or branch name";
+const TASK: Uuid = uuid::uuid!("3f6c2a71-5d84-4e0b-9c1a-7b2e8d4f6a10");
+
+impl Fixture {
+    fn checkout(&self) -> std::path::PathBuf {
+        self.root.join("checkout")
+    }
+
+    fn text(path: &Path) -> Result<String> {
+        Ok(path.to_str().context("fixture path")?.to_owned())
+    }
+
+    async fn merge(&self, arguments: Value) -> Value {
+        self.mcp(&api_key(), "gobby-worktrees", "merge_worktree", &arguments)
+            .await
+    }
+
+    async fn push(&self, arguments: Value) -> Value {
+        self.mcp(&api_key(), "gobby-worktrees", "push_branch", &arguments)
+            .await
+    }
+
+    /// The worktree row's status columns.
+    async fn status(&self) -> Result<Value> {
+        let row = self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT jsonb_build_object('status', status, 'merged', merged_at IS NOT NULL, \
+                 'cleanup', cleanup_after IS NOT NULL) FROM worktrees WHERE id = $1",
+                &[&WORKTREE],
+            )
+            .await?;
+        Ok(row.try_get(0)?)
+    }
+
+    /// Mark the row merged without the times `mark_merged` writes, so a reconcile shows them.
+    async fn merged_without_times(&self) -> Result<()> {
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE worktrees SET status = 'merged', merged_at = NULL, cleanup_after = NULL \
+                 WHERE id = $1",
+                &[&WORKTREE],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// A task for the worktree row, with an artifact row naming `base` as its fork.
+    async fn task_with_base(&self, base: &str) -> Result<()> {
+        let conn = self.pool.get().await?;
+        conn.execute(
+            "INSERT INTO tasks(id, project_id, title, validation_criteria) \
+             VALUES ($1, $2, 'Checkout merge fixture', 'Merge the worktree')",
+            &[&TASK, &PROJECT],
+        )
+        .await?;
+        conn.execute(
+            "UPDATE worktrees SET task_id = $1 WHERE id = $2",
+            &[&TASK, &WORKTREE],
+        )
+        .await?;
+        let path = Self::text(&self.worktree)?;
+        conn.execute(
+            "INSERT INTO task_artifacts(task_id, worktree_id, worktree_path, base_commit_sha) \
+             VALUES ($1, $2, $3, $4)",
+            &[&TASK, &WORKTREE, &path, &base],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// A landing receipt for `commit` naming `integration_base`, recorded at `at`.
+    async fn receipt(&self, commit: &str, integration_base: &str, at: &str) -> Result<()> {
+        let body = json!({
+            "kind": "landing",
+            "commit_sha": commit,
+            "facts": {"integration_base": integration_base},
+        })
+        .to_string();
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO task_comments(id, task_id, author, author_type, body, created_at) \
+                 VALUES ($1, $2, 'landing-session', 'close_receipt', $3, $4::text::timestamptz)",
+                &[&Uuid::new_v4(), &TASK, &body, &at],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Commit a schema identity change on the worktree branch and return its SHA.
+    fn change_schema_identity(&self) -> Result<String> {
+        let file = self.worktree.join(SCHEMA_IDENTITY_PATH);
+        std::fs::create_dir_all(file.parent().context("schema identity parent")?)?;
+        std::fs::write(&file, b"{\"identity\": \"changed\"}\n")?;
+        git(&self.worktree, &["add", SCHEMA_IDENTITY_PATH])?;
+        git(&self.worktree, &["commit", "-m", "Change schema identity"])?;
+        Ok(git(&self.worktree, &["rev-parse", "HEAD"])?
+            .trim()
+            .to_owned())
+    }
+
+    /// Land the worktree branch on `main` by fast-forward and return the new tip.
+    fn fast_forward(&self) -> Result<String> {
+        git(
+            &self.checkout(),
+            &["merge", "--ff-only", "existing-worktree"],
+        )?;
+        Ok(git(&self.checkout(), &["rev-parse", "main"])?
+            .trim()
+            .to_owned())
+    }
+
+    /// Land the worktree branch on an advanced `main` with a merge and return the merge.
+    fn landing_merge(&self) -> Result<String> {
+        std::fs::write(self.checkout().join("other.txt"), b"main moved on\n")?;
+        git(&self.checkout(), &["add", "other.txt"])?;
+        git(&self.checkout(), &["commit", "-m", "Advance main"])?;
+        git(
+            &self.checkout(),
+            &[
+                "merge",
+                "--no-ff",
+                "-m",
+                "Land worktree",
+                "existing-worktree",
+            ],
+        )?;
+        Ok(git(&self.checkout(), &["rev-parse", "main"])?
+            .trim()
+            .to_owned())
+    }
+
+    /// Python's reconciled answer for the default source and target.
+    fn reconciled(&self, sha: &str, cutover_required: bool) -> Result<Value> {
+        let checkout = Self::text(&self.checkout())?;
+        let mut answer = json!({
+            "message": "existing-worktree is already merged into local main; reconciled completed merge",
+            "worktree_path": Self::text(&self.worktree)?,
+            "project_path": checkout,
+            "target_worktree_path": checkout,
+            "source_branch": "existing-worktree",
+            "target_branch": "main",
+            "merged": true,
+            "reconciled": true,
+            "pushed": false,
+            "merge_sha": sha,
+            "target_head_sha": sha,
+            "commit_sha": sha,
+            "cutover_required": cutover_required,
+        });
+        if cutover_required {
+            answer["changed_schema_identity_path"] = json!(SCHEMA_IDENTITY_PATH);
+            answer["cutover_command"] = json!(CUTOVER_COMMAND);
+        }
+        Ok(json!({ "result": answer }))
+    }
+}
+
+fn failure(error: impl Into<String>) -> Value {
+    json!({"result": {"success": false, "error": error.into()}})
+}
+
+/// Replay one recorded variant: the answer, Git after and the rows after. With
+/// `recorded_start` the fixture must also start where the recording did and end where it
+/// ended; without it (a variant recorded on another topology whose answer names no commit),
+/// Git must end as the fixture built it.
+async fn replay(shard: &str, variant: &str, recorded_start: bool) -> Result<()> {
+    let shard: Value = serde_json::from_str(shard)?;
+    let case = shard["cases"]
+        .as_array()
+        .context("recorded cases")?
+        .iter()
+        .find(|case| case["variant"] == variant)
+        .context("recorded variant")?;
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    let before = tokio::task::block_in_place(|| fixture.git_state())?;
+    let after = if recorded_start {
+        assert_eq!(
+            before,
+            recorded_git(&case["git"]["before"]),
+            "{variant}: fixture Git does not match the recorded starting state"
+        );
+        recorded_git(&case["git"]["after"])
+    } else {
+        before
+    };
+    let (rows_before, _) = fixture.rows().await?;
+    let arguments = fixture.materialize(&case["arguments"])?;
+    let identity = shard["identity"].as_str().context("identity")?;
+    let tool = identity.rsplit(':').next().context("tool")?;
+    let answer = fixture
+        .mcp(&api_key(), "gobby-worktrees", tool, &arguments)
+        .await;
+    assert_eq!(answer, fixture.materialize(&case["envelope"])?, "{variant}");
+    assert_eq!(
+        tokio::task::block_in_place(|| fixture.git_state())?,
+        after,
+        "{variant}: Git after"
+    );
+    let (rows_after, _) = fixture.rows().await?;
+    assert_eq!(rows_after, rows_before, "{variant}: rows");
+    Ok(())
+}
+
+/// The recorded push of the worktree branch to `origin` under its own name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recorded_push_branch() -> Result<()> {
+    replay(PUSH, "default", true).await
+}
+
+/// A target branch the checkout does not have is refused with the resolved paths and names.
+/// The variant was recorded on another Git topology; its answer names no commit, so it
+/// replays on the shared fixture with Git left as built. The recorded `null` variant is the
+/// schema check's answer, pinned by `ag4_checkouts_descriptors`; the merge variants are
+/// part B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recorded_merge_missing_target() -> Result<()> {
+    replay(MERGE, "missing-target", false).await
+}
+
+/// Each refusal before any merge, in Python's order, leaves Git and the row alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_refusals_match_python() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    let git_before = tokio::task::block_in_place(|| fixture.git_state())?;
+    let (rows_before, _) = fixture.rows().await?;
+    let id = WORKTREE.to_string();
+    let unknown = Uuid::new_v4().to_string();
+
+    assert_eq!(
+        fixture.merge(json!({"worktree_id": unknown})).await,
+        failure(format!("Worktree '{unknown}' not found"))
+    );
+    assert_eq!(
+        fixture
+            .merge(json!({"worktree_id": id, "push": true}))
+            .await,
+        failure(
+            "merge_worktree is local-only and never pushes to remote. Use the explicit PR \
+             delivery flow for remote publication."
+        )
+    );
+    assert_eq!(
+        fixture
+            .merge(json!({"worktree_id": id, "prefer_remote": true}))
+            .await,
+        failure(
+            "merge_worktree merges into the local target branch; remote target refs are only \
+             valid in the PR delivery flow."
+        )
+    );
+    assert_eq!(
+        fixture
+            .merge(json!({"worktree_id": id, "target_branch": "origin/main"}))
+            .await,
+        failure("merge_worktree requires a local target branch, got remote ref 'origin/main'")
+    );
+    let worktree = Fixture::text(&fixture.worktree)?;
+    let checkout = Fixture::text(&fixture.checkout())?;
+    assert_eq!(
+        fixture
+            .merge(json!({"worktree_id": id, "source_branch": "absent"}))
+            .await,
+        json!({"result": {
+            "success": false,
+            "error": "Local source branch 'absent' not found",
+            "worktree_path": worktree,
+            "project_path": checkout,
+            "source_branch": "absent",
+            "target_branch": "main",
+        }})
+    );
+    // A detached row is refused before the push and remote options are read.
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE worktrees SET branch_name = NULL WHERE id = $1",
+            &[&WORKTREE],
+        )
+        .await?;
+    assert_eq!(
+        fixture
+            .merge(json!({"worktree_id": id, "push": true, "prefer_remote": true}))
+            .await,
+        failure(format!("Detached worktree '{id}' cannot be merged"))
+    );
+
+    assert_eq!(
+        tokio::task::block_in_place(|| fixture.git_state())?,
+        git_before
+    );
+    let (mut rows_after, _) = fixture.rows().await?;
+    rows_after["worktrees"][0]["branch_name"] = json!("existing-worktree");
+    assert_eq!(rows_after, rows_before);
+    Ok(())
+}
+
+/// A row that passes every refusal and is not yet merged needs part B: it fails closed as
+/// unavailable and moves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreconciled_merge_fails_closed() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    let git_before = tokio::task::block_in_place(|| fixture.git_state())?;
+    let (rows_before, _) = fixture.rows().await?;
+    let unavailable = error_result(&DomainError::new(
+        DomainErrorClass::Unavailable,
+        "Checkout tools are not active",
+    ));
+    assert_eq!(
+        fixture
+            .merge(json!({"worktree_id": WORKTREE.to_string()}))
+            .await,
+        json!({ "result": unavailable })
+    );
+    assert_eq!(
+        tokio::task::block_in_place(|| fixture.git_state())?,
+        git_before
+    );
+    assert_eq!(fixture.rows().await?.0, rows_before);
+    Ok(())
+}
+
+/// A merged row whose branch `main` already holds is reconciled: the target tip is the
+/// answer and the row gets `mark_merged`'s times. A fast-forward with no task has no fork to
+/// read, so no cutover is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merged_row_on_target_is_reconciled() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    tokio::task::block_in_place(|| fixture.change_schema_identity())?;
+    let tip = tokio::task::block_in_place(|| fixture.fast_forward())?;
+    fixture.merged_without_times().await?;
+    let git_before = tokio::task::block_in_place(|| fixture.git_state())?;
+    assert_eq!(
+        fixture
+            .merge(json!({"worktree_id": WORKTREE.to_string()}))
+            .await,
+        fixture.reconciled(&tip, false)?
+    );
+    assert_eq!(
+        fixture.status().await?,
+        json!({"status": "merged", "merged": true, "cleanup": true})
+    );
+    assert_eq!(
+        tokio::task::block_in_place(|| fixture.git_state())?,
+        git_before
+    );
+    Ok(())
+}
+
+/// A row still marked active is not reconciled even when `main` holds its branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn active_row_on_target_is_not_reconciled() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    tokio::task::block_in_place(|| fixture.fast_forward())?;
+    let answer = fixture
+        .merge(json!({"worktree_id": WORKTREE.to_string()}))
+        .await;
+    assert_eq!(
+        answer,
+        json!({ "result": error_result(&DomainError::new(
+            DomainErrorClass::Unavailable,
+            "Checkout tools are not active",
+        )) })
+    );
+    assert_eq!(
+        fixture.status().await?,
+        json!({"status": "active", "merged": false, "cleanup": false})
+    );
+    Ok(())
+}
+
+/// A landing merge keeps the pre-landing target as its first parent, so the fork is read
+/// from it, and a schema identity change since that fork asks for a cutover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconciled_landing_merge_reports_cutover() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    tokio::task::block_in_place(|| fixture.change_schema_identity())?;
+    let merge = tokio::task::block_in_place(|| fixture.landing_merge())?;
+    fixture.merged_without_times().await?;
+    assert_eq!(
+        fixture
+            .merge(json!({"worktree_id": WORKTREE.to_string()}))
+            .await,
+        fixture.reconciled(&merge, true)?
+    );
+    Ok(())
+}
+
+/// A fast-forward landing leaves no merge; the task's recorded fork decides the cutover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconciled_fast_forward_reads_the_task_fork() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    tokio::task::block_in_place(|| fixture.change_schema_identity())?;
+    let tip = tokio::task::block_in_place(|| fixture.fast_forward())?;
+    fixture.merged_without_times().await?;
+    fixture.task_with_base(BASE).await?;
+    assert_eq!(
+        fixture
+            .merge(json!({"worktree_id": WORKTREE.to_string()}))
+            .await,
+        fixture.reconciled(&tip, true)?
+    );
+    Ok(())
+}
+
+/// The newest landing receipt for the landed tip names the fork ahead of the task's recorded
+/// one: here it names the tip itself, so nothing changed and no cutover is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconciled_fast_forward_prefers_the_newest_receipt() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    tokio::task::block_in_place(|| fixture.change_schema_identity())?;
+    let tip = tokio::task::block_in_place(|| fixture.fast_forward())?;
+    fixture.merged_without_times().await?;
+    fixture.task_with_base(BASE).await?;
+    fixture
+        .receipt(&tip, BASE, "2026-01-01T00:00:00+00:00")
+        .await?;
+    fixture
+        .receipt(&tip, &tip, "2026-01-02T00:00:00+00:00")
+        .await?;
+    assert_eq!(
+        fixture
+            .merge(json!({"worktree_id": WORKTREE.to_string()}))
+            .await,
+        fixture.reconciled(&tip, false)?
+    );
+    Ok(())
+}
+
+/// A fork Git cannot read leaves the advisory off; the reconcile still answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_fork_reports_no_cutover() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    tokio::task::block_in_place(|| fixture.change_schema_identity())?;
+    let tip = tokio::task::block_in_place(|| fixture.fast_forward())?;
+    fixture.merged_without_times().await?;
+    fixture
+        .task_with_base("0123456789abcdef0123456789abcdef01234567")
+        .await?;
+    assert_eq!(
+        fixture
+            .merge(json!({"worktree_id": WORKTREE.to_string()}))
+            .await,
+        fixture.reconciled(&tip, false)?
+    );
+    Ok(())
+}
+
+/// A recorded fork that starts with '-' stays a revision (#26888): Git never reads it as a
+/// diff option, so no `--output` file appears, and as an unreadable fork it leaves the
+/// advisory off. A valid fork keeps its outcome (`reconciled_fast_forward_reads_the_task_fork`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn option_shaped_fork_is_never_a_git_option() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    tokio::task::block_in_place(|| fixture.change_schema_identity())?;
+    let tip = tokio::task::block_in_place(|| fixture.fast_forward())?;
+    fixture.merged_without_times().await?;
+    let planted = fixture.root.join("fork-option-output");
+    fixture
+        .task_with_base(&format!("--output={}", Fixture::text(&planted)?))
+        .await?;
+    let answer = fixture
+        .merge(json!({"worktree_id": WORKTREE.to_string()}))
+        .await;
+    assert!(
+        !planted.exists(),
+        "the recorded fork was read as a git diff option"
+    );
+    assert_eq!(answer, fixture.reconciled(&tip, false)?);
+    Ok(())
+}
+
+/// Push refusals: an unknown row, a detached row, and a remote Git cannot reach, whose
+/// error is Git's own report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_refusals_and_failure_match_python() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    let id = WORKTREE.to_string();
+    let unknown = Uuid::new_v4().to_string();
+    assert_eq!(
+        fixture.push(json!({"worktree_id": unknown})).await,
+        failure(format!("Worktree '{unknown}' not found"))
+    );
+
+    let answer = fixture
+        .push(json!({"worktree_id": id, "remote": "missing"}))
+        .await;
+    let result = &answer["result"];
+    let stderr = result["stderr"].as_str().context("push stderr")?;
+    assert!(
+        stderr.contains("'missing' does not appear to be a git repository"),
+        "{answer}"
+    );
+    assert_eq!(
+        answer,
+        json!({"result": {
+            "success": false,
+            "worktree_id": id,
+            "worktree_path": Fixture::text(&fixture.worktree)?,
+            "branch": "existing-worktree",
+            "remote": "missing",
+            "target_branch": "existing-worktree",
+            "force_with_lease": false,
+            "stdout": "",
+            "stderr": stderr,
+            "error": stderr.trim(),
+        }})
+    );
+
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE worktrees SET branch_name = NULL WHERE id = $1",
+            &[&WORKTREE],
+        )
+        .await?;
+    assert_eq!(
+        fixture.push(json!({"worktree_id": id})).await,
+        failure(format!("Detached worktree '{id}' cannot be pushed"))
+    );
+    Ok(())
+}
+
+/// An explicit target branch and `force_with_lease` reach Git as Python sends them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_to_a_named_target_with_lease() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    let id = WORKTREE.to_string();
+    let answer = fixture
+        .push(json!({
+            "worktree_id": id,
+            "target_branch": "published",
+            "force_with_lease": true,
+        }))
+        .await;
+    let result = &answer["result"];
+    assert_eq!(result.get("success"), None, "{answer}");
+    assert_eq!(result["target_branch"], "published", "{answer}");
+    assert_eq!(result["force_with_lease"], true, "{answer}");
+    assert_eq!(result["error"], Value::Null, "{answer}");
+    let head = git(&fixture.worktree, &["rev-parse", "HEAD"])?;
+    let published = git(
+        &fixture.root.join("remote.git"),
+        &["rev-parse", "refs/heads/published"],
+    )?;
+    assert_eq!(published.trim(), head.trim());
+    Ok(())
+}
+
+/// Remote and branch text Git would read as an option, a transport, a refspec or a forced
+/// update is refused before any Git runs, with one fixed answer that does not echo it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_refuses_hostile_remote_and_branch_names() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    let id = WORKTREE.to_string();
+    let bare = fixture.root.join("remote.git");
+    let refs_before = git(&bare, &["for-each-ref"])?;
+    for (key, hostile) in [
+        ("remote", "--receive-pack=touch injected"),
+        ("remote", "ext::sh -c touch% injected"),
+        ("remote", "origin\n"),
+        ("branch", "-x"),
+        ("branch", "+existing-worktree"),
+        ("branch", "existing-worktree:refs/heads/main"),
+        ("target_branch", "+main"),
+        ("target_branch", "refs/heads/main:x"),
+        ("target_branch", "main\u{7}"),
+    ] {
+        let mut arguments = json!({"worktree_id": id});
+        arguments[key] = json!(hostile);
+        assert_eq!(
+            fixture.push(arguments).await,
+            failure(PUSH_REFUSAL),
+            "{key} {hostile:?}"
+        );
+    }
+    assert_eq!(git(&bare, &["for-each-ref"])?, refs_before);
+    for directory in [
+        fixture.root.clone(),
+        fixture.checkout(),
+        fixture.worktree.clone(),
+    ] {
+        assert!(!directory.join("injected").exists(), "no command ran");
+    }
+    Ok(())
+}
+
+/// A configured remote whose URL names a command transport is not run: push allows only the
+/// file, ssh and https transports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_runs_only_allowed_transports() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    git(
+        &fixture.checkout(),
+        &["config", "protocol.ext.allow", "always"],
+    )?;
+    git(
+        &fixture.checkout(),
+        &["remote", "add", "smuggled", "ext::sh -c touch% injected"],
+    )?;
+    let answer = fixture
+        .push(json!({"worktree_id": WORKTREE.to_string(), "remote": "smuggled"}))
+        .await;
+    assert_eq!(answer["result"]["success"], false, "{answer}");
+    assert_eq!(answer["result"]["remote"], "smuggled", "{answer}");
+    for directory in [
+        fixture.root.clone(),
+        fixture.checkout(),
+        fixture.worktree.clone(),
+    ] {
+        assert!(!directory.join("injected").exists(), "no command ran");
+    }
+    Ok(())
+}

@@ -3100,7 +3100,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.164"
+version = "0.1.165"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3132,7 +3132,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.141"
+version = "1.9.142"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3261,6 +3261,7 @@ dependencies = [
  "ignore",
  "jsonschema",
  "libc",
+ "libyaml-rs",
  "log",
  "openssl",
  "postgres",
@@ -3320,7 +3321,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.193"
+version = "0.4.194"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3401,7 +3402,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.104"
+version = "0.9.105"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3448,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.68"
+version = "0.1.69"
 dependencies = [
  "anyhow",
  "clap",
@@ -3475,10 +3476,12 @@ dependencies = [
  "gobby-ai",
  "gobby-core",
  "gobby-runtime",
+ "gobby-tasks",
  "gobby-test-support",
  "hdbscan",
  "icu_casemap",
  "log",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -3500,6 +3503,7 @@ dependencies = [
  "gobby-core",
  "serde_json",
  "sha2 0.11.0",
+ "tokio",
  "tokio-postgres",
  "uuid",
 ]
@@ -3765,12 +3769,13 @@ dependencies = [
 
 [[package]]
 name = "gobby-terminal"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "base64 0.22.1",
  "bincode",
  "bytes",
  "crossterm",
+ "gobby-test-support",
  "interprocess",
  "libc",
  "png",
