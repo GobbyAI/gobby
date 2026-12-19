@@ -8,10 +8,16 @@ and arbitrary application tables.
 
 from __future__ import annotations
 
+import contextlib
+import re
 import uuid
-from typing import Any
+from collections.abc import Iterator
+from typing import TYPE_CHECKING, Any
 
 import pytest
+
+if TYPE_CHECKING:
+    import psycopg
 
 pytestmark = pytest.mark.integration
 
@@ -45,20 +51,41 @@ def test_cloned_databases_preserve_template_metadata(postgres_database_url: str)
                 assert actual == expected, f"clone {layout} lost database privileges or settings"
 
 
-def test_template_is_not_published_from_another_schema_version(
-    postgres_database_url: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A gdaemon at another schema version never fills a template named for this checkout."""
+@contextlib.contextmanager
+def _private_template(url: str, template: str) -> Iterator[psycopg.Connection[Any]]:
+    """An admin connection to the hub; drops the test's own template when the test ends."""
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import make_conninfo
 
+    with psycopg.connect(make_conninfo(url, dbname="postgres"), autocommit=True) as admin:
+        try:
+            yield admin
+        finally:
+            admin.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(template))
+            )
+
+
+def _template_exists(admin: psycopg.Connection[Any], template: str) -> bool:
+    row = admin.execute("SELECT 1 FROM pg_database WHERE datname = %s", (template,)).fetchone()
+    return row is not None
+
+
+@pytest.mark.parametrize("field", ["latest_version", "assets_root_hash"])
+def test_template_is_not_published_from_another_schema_identity(
+    postgres_database_url: str, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    """A gdaemon with other schema assets never fills a template named for this checkout."""
     from gobby.storage import schema_contract
     from tests.fixtures import postgres as postgres_fixtures
 
     expected = schema_contract.expected_schema_identity()
-    expected_version = int(expected["latest_version"])
-    installed = {**expected, "latest_version": expected_version - 1, "assets_root_hash": "0" * 64}
+    other = {
+        "latest_version": int(expected["latest_version"]) - 1,
+        "assets_root_hash": "0" * 64,
+    }
+    installed = {**expected, field: other[field]}
     applied: list[str | None] = []
 
     def record_apply(_database_url: str, *, schema: str | None = None) -> None:
@@ -67,26 +94,61 @@ def test_template_is_not_published_from_another_schema_version(
     monkeypatch.setattr(schema_contract, "installed_schema_identity", lambda: installed)
     monkeypatch.setattr(postgres_fixtures, "apply_schema", record_apply)
     template = f"gobby_tpl_refused_{uuid.uuid4().hex}"
-    admin_url = make_conninfo(postgres_database_url, dbname="postgres")
-    with psycopg.connect(admin_url, autocommit=True) as admin:
-        try:
-            with pytest.raises(RuntimeError, match="gobby install") as raised:
-                postgres_fixtures._publish_template(
-                    admin, postgres_database_url, template, "public"
+    with _private_template(postgres_database_url, template) as admin:
+        with pytest.raises(RuntimeError, match="GOBBY_NATIVE_BIN_DIR") as raised:
+            postgres_fixtures._publish_template(admin, postgres_database_url, template, "public")
+        assert not _template_exists(admin, template)
+
+    named = set(re.findall(r"\w+", str(raised.value)))
+    assert {str(expected[field]), str(installed[field])} <= named
+    assert applied == [], "the schema was applied before the refusal"
+
+
+@pytest.mark.parametrize("layout", ["p", "w"])
+def test_clone_of_a_template_at_another_schema_version_is_refused(
+    postgres_database_url: str, monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    """An existing template is checked too; Python refuses it and leaves it in place."""
+    import psycopg
+    from psycopg import sql
+
+    from gobby.storage import schema_contract
+    from tests.fixtures import postgres as postgres_fixtures
+
+    schema = "public" if layout == "p" else postgres_fixtures._WORKER_SCHEMA
+    # A random protocol gives a template name that no other test or run uses.
+    protocol = 2**31 + uuid.uuid4().int % 2**31
+    expected = {**schema_contract.expected_schema_identity(), "runner_protocol": protocol}
+    expected_version = int(expected["latest_version"])
+    monkeypatch.setattr(schema_contract, "expected_schema_identity", lambda: expected)
+    template = f"gobby_tpl_{layout}{protocol}_{str(expected['assets_root_hash'])[:40]}"
+    receipts = sql.Identifier(schema, "schema_migrations")
+
+    with _private_template(postgres_database_url, template) as admin:
+        with postgres_fixtures.isolated_test_database(postgres_database_url) as planted_url:
+            with psycopg.connect(planted_url) as conn:
+                conn.execute(
+                    sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema))
                 )
-            published = admin.execute(
-                "SELECT 1 FROM pg_database WHERE datname = %s", (template,)
-            ).fetchone()
-        finally:
+                conn.execute(sql.SQL("CREATE TABLE {} (version integer NOT NULL)").format(receipts))
+                conn.execute(
+                    sql.SQL("INSERT INTO {} VALUES (%s)").format(receipts), (expected_version - 1,)
+                )
+                planted = sql.Identifier(conn.info.dbname)
+            admin.execute(sql.SQL("ALTER DATABASE {} WITH ALLOW_CONNECTIONS false").format(planted))
             admin.execute(
-                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(template))
+                sql.SQL("ALTER DATABASE {} RENAME TO {}").format(planted, sql.Identifier(template))
             )
 
-    message = str(raised.value)
-    assert str(expected_version) in message
-    assert str(expected_version - 1) in message
-    assert published is None
-    assert applied == [], "the schema was applied before the refusal"
+        with (
+            pytest.raises(RuntimeError) as raised,
+            postgres_fixtures._isolated_template_clone(postgres_database_url, schema),
+        ):
+            pass
+        assert _template_exists(admin, template)
+
+    named = set(re.findall(r"\w+", str(raised.value)))
+    assert {str(expected_version), str(expected_version - 1)} <= named
 
 
 def test_isolated_test_schema_reclaims_each_completed_schema(
