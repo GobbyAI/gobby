@@ -9,6 +9,7 @@ mod http_update;
 #[path = "write_relations/http_validation.rs"]
 mod http_validation;
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -150,6 +151,16 @@ async fn bound_router(
     publisher: Arc<RecordingPublisher>,
     evaluator: Option<Arc<dyn ClosureEvaluator>>,
 ) -> Result<Router> {
+    homed_router(pool, publisher, evaluator, PathBuf::new()).await
+}
+
+/// [`bound_router`] with the daemon's home directory, for a route that reads the machine id.
+async fn homed_router(
+    pool: Pool,
+    publisher: Arc<RecordingPublisher>,
+    evaluator: Option<Arc<dyn ClosureEvaluator>>,
+    home: PathBuf,
+) -> Result<Router> {
     let mut extensions = Extensions::new();
     if let Some(evaluator) = evaluator {
         extensions.insert(ClosureEvaluatorPort(evaluator));
@@ -162,7 +173,7 @@ async fn bound_router(
         budget: None,
         serve_pool: Some(Arc::new(pool)),
         config,
-        home: Default::default(),
+        home,
         degraded: DegradedServices::default(),
         config_publisher,
         startup: None,

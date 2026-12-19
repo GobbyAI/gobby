@@ -242,7 +242,7 @@ async fn git_run(
 }
 
 /// `normalize_commit_sha`: a commit object, named by Git's canonical unique short SHA.
-async fn normalize_commit_sha(
+pub(crate) async fn normalize_commit_sha(
     git: &DaemonGit,
     root: &Path,
     given: &str,

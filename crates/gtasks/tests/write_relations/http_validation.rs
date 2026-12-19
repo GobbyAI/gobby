@@ -381,6 +381,7 @@ fn validation_waivers_stay_a_fixture_copy() -> Result<()> {
                 "HTTP POST /api/tasks/{task_id}/escalate",
                 "HTTP POST /api/tasks/{task_id}/de-escalate",
                 "HTTP POST /api/tasks/{task_id}/reopen",
+                "HTTP POST /api/tasks/{task_id}/close",
                 "HTTP GET /api/tasks",
                 "HTTP POST /api/tasks",
                 "HTTP PATCH /api/tasks/{task_id}",

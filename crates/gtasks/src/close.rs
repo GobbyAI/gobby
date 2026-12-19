@@ -20,6 +20,7 @@ mod definition;
 pub mod envelope;
 mod envelope_git;
 mod inflight;
+pub(crate) mod plain;
 pub(crate) mod repair;
 mod rules;
 mod version_receipts;
@@ -226,6 +227,33 @@ async fn commit_close(
     evidence: Option<&envelope::GitEvidence>,
     recheck: impl AsyncFnOnce() -> Result<(), CloseRefusal>,
 ) -> Result<Option<(Closed, String)>, CloseRefusal> {
+    let terms = Terms {
+        evidence,
+        commit: None,
+        check_protections: true,
+    };
+    commit_close_on(pool, request, evaluator, terms, recheck).await
+}
+
+/// What an explicit close holds apart from its request and the policy facts.
+#[derive(Clone, Copy)]
+struct Terms<'a> {
+    evidence: Option<&'a envelope::GitEvidence>,
+    /// The closing commit, stored without showing it to the policy. Without one, the
+    /// `candidate_commit_sha` fact is stored.
+    commit: Option<&'a str>,
+    /// Refuse a protected task to a caller bound by task protections, at the first capture
+    /// and at the recheck.
+    check_protections: bool,
+}
+
+async fn commit_close_on(
+    pool: &Pool,
+    request: &CloseRequest,
+    evaluator: &dyn ClosureEvaluator,
+    terms: Terms<'_>,
+    recheck: impl AsyncFnOnce() -> Result<(), CloseRefusal>,
+) -> Result<Option<(Closed, String)>, CloseRefusal> {
     let task = validate(request)?;
     let pool_identity = std::ptr::from_ref(pool).addr();
     let Some(_claim) = inflight::CLOSING.claim(pool_identity, task) else {
@@ -244,8 +272,8 @@ async fn commit_close(
             let capture = capture::Capture {
                 request,
                 facts: &facts,
-                check_protections: true,
-                evidence,
+                check_protections: terms.check_protections,
+                evidence: terms.evidence,
                 fence: false,
             };
             let prepared = capture::capture(tx, &capture).await?;
@@ -275,7 +303,9 @@ async fn commit_close(
             request: request.clone(),
             facts,
             explicit: true,
-            evidence: evidence.cloned(),
+            check_protections: terms.check_protections,
+            commit: terms.commit.map(str::to_owned),
+            evidence: terms.evidence.cloned(),
             prepared,
         }],
     };
@@ -330,6 +360,8 @@ struct Level {
     request: CloseRequest,
     facts: Map<String, Value>,
     explicit: bool,
+    check_protections: bool,
+    commit: Option<String>,
     evidence: Option<envelope::GitEvidence>,
     prepared: PreparedClosure,
 }
@@ -339,7 +371,7 @@ impl Level {
         capture::Capture {
             request: &self.request,
             facts: &self.facts,
-            check_protections: self.explicit,
+            check_protections: self.check_protections,
             evidence: self.evidence.as_ref(),
             fence: false,
         }
@@ -393,6 +425,8 @@ impl Walk {
                 request: ancestor,
                 facts,
                 explicit: false,
+                check_protections: false,
+                commit: None,
                 evidence: None,
                 prepared,
             });
@@ -435,7 +469,7 @@ impl Walk {
                 }
                 return Ok(index);
             }
-            write_close(tx, &level.request, &self.session, &mut self.stamp).await?;
+            write_close(tx, level, &self.session, &mut self.stamp).await?;
         }
         Ok(self.levels.len())
     }
@@ -555,18 +589,21 @@ async fn is_open(tx: &Transaction<'_>, task_id: &str) -> Result<Option<bool>, Cl
 /// first write, when no time is fixed yet, fixes it as its transaction's `now()`.
 async fn write_close(
     tx: &Transaction<'_>,
-    request: &CloseRequest,
+    level: &Level,
     session: &Option<String>,
     stamp: &mut Option<String>,
 ) -> Result<(), CloseRefusal> {
+    let request = &level.request;
     let commits = request
         .prospective_commits
         .as_ref()
         .map(|commits| json!(commits));
-    let candidate = request
-        .facts
-        .get("candidate_commit_sha")
-        .and_then(Value::as_str);
+    let candidate = level.commit.as_deref().or_else(|| {
+        request
+            .facts
+            .get("candidate_commit_sha")
+            .and_then(Value::as_str)
+    });
     let closed_at = tx
         .query_opt(
             "UPDATE tasks

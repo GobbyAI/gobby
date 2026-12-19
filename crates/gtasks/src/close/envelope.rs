@@ -561,7 +561,9 @@ async fn hydrate(
     })
 }
 
-async fn extend_linked(
+/// `close_task_with_commit`'s proposed links: `full` is appended, or moved to the tip when it
+/// descends from every other link.
+pub(super) async fn extend_linked(
     repo: &Git<'_>,
     linked: &mut Vec<String>,
     full: &str,
