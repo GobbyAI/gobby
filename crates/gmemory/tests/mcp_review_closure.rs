@@ -4,8 +4,8 @@
 //! project whose one closed task is `#1`, so the task reference resolves in the caller's
 //! project as Python's does. Named native differences: a search fault answers a fixed tail,
 //! never the store's text; a caller that is not a session bearer has no session identity; a
-//! task of another project is not found, where Python admits one a descendant owns or an
-//! operator coordinator reviews.
+//! task of another project is not found unless the caller's own descendant owns it, where
+//! Python also admits one an operator coordinator reviews.
 
 use gobby_core::{postgres::connect_readwrite_without_grant, route_family::RouteFamily};
 use gobby_memory::MemoryFamily;
@@ -289,6 +289,77 @@ async fn review_task_memories_refuses_foreign_closures() {
             Some(recorded_reply(recording)),
             "{session}"
         );
+    }
+}
+
+/// Python admits another project's task that the caller's own descendant closed
+/// (lifecycle_access.py:92-158), then reviews it in the task's project (memory_review.py:225).
+#[tokio::test]
+async fn review_task_memories_admits_a_foreign_closure_its_descendant_owns() {
+    let db = database(true).await;
+    identities(&db).await;
+    let (project, foreign) = (uuid(0x161), uuid(0x162));
+    let (reviewer, child, stranger) = (uuid(0x261), uuid(0x262), uuid(0x263));
+    let (own, by_child, by_stranger) = (uuid(0x361), uuid(0x362), uuid(0x363));
+    execute(
+        &db,
+        Case {
+            project: &project,
+            sessions: &[(&reviewer, None)],
+            task: &own,
+            title: "Own",
+            closed_by: Some(&reviewer),
+        }
+        .sql(),
+    )
+    .await;
+    execute(
+        &db,
+        Case {
+            project: &foreign,
+            sessions: &[(&child, Some(&reviewer)), (&stranger, None)],
+            task: &by_child,
+            title: "Closed by the child",
+            closed_by: Some(&child),
+        }
+        .sql(),
+    )
+    .await;
+    execute(
+        &db,
+        format!(
+            "INSERT INTO tasks (id, project_id, title, priority, task_type, review_status,
+                                category, review_fail_count, seq_num, path_cache, closed_reason,
+                                closed_at, closed_in_session_id, created_at, updated_at)
+                VALUES ('{by_stranger}', '{foreign}', 'Closed by a stranger', 2, 'task', 'valid',
+                        'code', 0, 2, '2', 'done', '2026-01-01T00:05:00Z', '{stranger}',
+                        '2026-01-01T00:00:00Z', '2026-01-01T00:05:00Z');"
+        ),
+    )
+    .await;
+    let family = started(&db).await;
+    let context = gobby_core::mcp::ToolContext {
+        machine_id: Some(MACHINE.into()),
+        ..caller(&project, &reviewer)
+    };
+
+    assert_eq!(
+        review(&family, &context, &by_stranger, SUMMARY, &reviewer).await,
+        Some(json!({
+            "success": false,
+            "error": "task_not_found",
+            "message": format!(
+                "Could not resolve task '{by_stranger}' in the calling session's project."
+            ),
+        }))
+    );
+    for task in [by_child.clone(), format!("review {foreign}#1")] {
+        let reply = review(&family, &context, &task, SUMMARY, &reviewer)
+            .await
+            .expect("reply");
+        assert_eq!(reply["success"], true, "{task}: {reply}");
+        assert_eq!(reply["task_id"], by_child.as_str(), "{task}: {reply}");
+        assert_eq!(reply["task_ref"], "#1", "{task}: {reply}");
     }
 }
 

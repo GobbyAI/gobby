@@ -92,7 +92,7 @@ fn candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
     close_candidate_fragments(pool, candidate_services())
 }
 
-async fn call_close_tool(
+pub(super) async fn call_close_tool(
     registry: &ToolRegistry,
     name: &str,
     caller: &str,
@@ -475,7 +475,7 @@ fn preview_and_stale_close_leave_no_post_close_effects() -> Result<()> {
     })
 }
 
-async fn close_effects_registry(client: &Client, url: &str) -> Result<ToolRegistry> {
+pub(super) async fn close_effects_registry(client: &Client, url: &str) -> Result<ToolRegistry> {
     Ok(registry(candidate_fragments(
         close_effects_pool(client, url).await?,
     ))?)
