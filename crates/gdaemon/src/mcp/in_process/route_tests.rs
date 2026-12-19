@@ -27,7 +27,7 @@ use crate::mcp::cancel::{
     CallEntry, EntryCall, InProcessCall, Registry as CancelRegistry, Upstream,
 };
 use crate::mcp::dispatch::ToolScopeEvaluation;
-use crate::mcp::in_process::memory::MemoryWriteFamily;
+use crate::mcp::in_process::memory::{MemoryToolsFamily, MemoryWriteFamily};
 use crate::mcp::in_process::review_learning::ReviewLearningFamily;
 use crate::mcp::in_process::{
     DecisionsFamily, VerifiedScopeCaller, bind_daemon_owned_step, bind_native_dispatch, dispatch,
@@ -1361,6 +1361,32 @@ async fn stored_memory(hub: &Hub, memory_id: &Value) -> Option<Value> {
         .await
         .expect("read isolated memory row")
         .map(|row| row.get(0))
+}
+
+#[tokio::test]
+async fn native_memory_gateway_answers_the_recorded_get_memory() {
+    const RECORDED_PROJECT: &str = "104d557a-790e-509b-9c4d-7123a700d558";
+    let hub = Hub::open().await.expect("isolated test hub");
+    let (memory, _pool) = memory_gateway_store(&hub).await;
+    // The registered family borrows its Memory for the life of the daemon.
+    let memory: &'static Arc<MemoryFamily> = Box::leak(Box::new(memory));
+    hub.client
+        .batch_execute(&memory_seed!("get_memory_ok").replace(RECORDED_PROJECT, PROJECT))
+        .await
+        .expect("seed the recorded Memory row under the admitted project");
+    let (mut call, expected) = recorded_memory_call(
+        &memory_recording!("get_memory_ok").replace(RECORDED_PROJECT, PROJECT),
+    );
+    call.arguments.insert("session_id".into(), json!(SESSION));
+    let id = call.arguments["memory_id"].clone();
+    let registry = ToolRegistry::new(vec![Box::new(MemoryToolsFamily::new(memory))])
+        .expect("construct the Memory tools registry");
+
+    let answer =
+        call_registry_entry(registry, call, Backend::Native, Arc::new(UnusedUpstream)).await;
+    assert_eq!(answer, expected["result"]);
+    let row = stored_memory(&hub, &id).await.expect("stored row");
+    assert_eq!(row["access_count"], 1);
 }
 
 #[tokio::test]

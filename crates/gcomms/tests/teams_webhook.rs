@@ -309,6 +309,22 @@ async fn a_failed_search_for_an_unknown_key_is_not_repeated_for_30_seconds() {
     assert_eq!(keys.fetches(), 3);
 }
 
+/// The token's times are read again after the wait for the keys. The token expires at
+/// 1766003300.
+#[tokio::test(start_paused = true)]
+async fn a_token_that_expires_during_the_key_fetch_is_refused() {
+    let request = Request::named("valid");
+    let almost = SystemTime::UNIX_EPOCH + Duration::from_secs(1_766_003_298);
+    for (wait, accepted) in [(1, true), (3, false)] {
+        let keys = Keys::delayed([key_set(&["main"])], Duration::from_secs(wait));
+        let answer = verifier(&keys)
+            .verify(&request.body, &request.headers, almost)
+            .await;
+        assert_eq!(answer, accepted, "after a fetch of {wait} s");
+        assert_eq!(keys.fetches(), 1);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_fetch_over_5_seconds_is_given_up() {
     assert_eq!(TEAMS_KEYS_TIMEOUT, Duration::from_secs(5));

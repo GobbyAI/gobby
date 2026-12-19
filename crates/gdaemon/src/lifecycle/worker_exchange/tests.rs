@@ -615,6 +615,8 @@ async fn an_item_that_lands_after_the_stop_is_answered_closed_and_never_written(
             state: Arc::clone(&state),
             retire,
             fence: StopFlag::new(),
+            frames: 0,
+            in_flight: Arc::default(),
         },
     };
     let task = tokio::spawn(task.run());

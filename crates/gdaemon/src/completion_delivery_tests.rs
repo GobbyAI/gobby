@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{
-    COMPOSED_OP, EXISTING_OP, PendingRead, RereadFailed, completion_delivery, hub_pending,
+    COMPOSED_OP, EXISTING_OP, HubPorts, RereadFailed, completion_delivery, hub_pending,
     serve_completion,
 };
 use crate::lifecycle::worker_ops::WorkerOps;
@@ -24,6 +24,11 @@ use tokio::sync::watch;
 use tokio::time::sleep;
 use uuid::Uuid;
 
+#[path = "completion_delivery_tests/revoke.rs"]
+mod revoke;
+#[path = "completion_delivery_tests/revoke_hub.rs"]
+mod revoke_hub;
+
 const RUN: Uuid = Uuid::from_u128(0x5101);
 const OTHER_RUN: Uuid = Uuid::from_u128(0x5102);
 
@@ -41,16 +46,20 @@ impl Rereads {
         rereads
     }
 
-    fn read(&self) -> PendingRead {
+    /// The scripted reread, beside a revoke that succeeds.
+    fn read(&self) -> HubPorts {
         let rereads = self.clone();
-        Arc::new(move |run_id| {
-            let rereads = rereads.clone();
-            Box::pin(async move {
-                rereads.calls.lock().unwrap().push(run_id);
-                let answer = rereads.answers.lock().unwrap().pop_front();
-                answer.unwrap_or(Ok(0))
-            })
-        })
+        HubPorts {
+            pending: Arc::new(move |run_id| {
+                let rereads = rereads.clone();
+                Box::pin(async move {
+                    rereads.calls.lock().unwrap().push(run_id);
+                    let answer = rereads.answers.lock().unwrap().pop_front();
+                    answer.unwrap_or(Ok(0))
+                })
+            }),
+            revoke: Arc::new(|_| Box::pin(async { Ok(()) })),
+        }
     }
 
     fn calls(&self) -> Vec<Uuid> {
