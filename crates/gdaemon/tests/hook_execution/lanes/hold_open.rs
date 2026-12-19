@@ -1,30 +1,27 @@
 //! Rows for the hold-open lane (L10, #26908), through `Lanes::build(..).hold_open()`.
 //!
 //! Python: src/gobby/servers/routes/mcp/hooks.py:607-646, hook_hold_open.py:29-209,
-//! hook_responses.py:193-251 and tool_approvals.py. These rows run with the Interactions handle
-//! absent, which is Python's missing `pending_interaction_manager`: a web-chat delivery then
-//! keeps its translated answer before any auto-allow (hook_hold_open.py:113-115), so no rule
-//! approves and nothing errors. The policy itself is pinned in gsessions `approval_policy`.
+//! hook_responses.py:193-251 and tool_approvals.py. The policy itself is pinned in gsessions
+//! `approval_policy`; these rows pin what the lane feeds it and what it does with the answer.
 //!
-//! Blocked on S-b #26897, whose A12 brings `trait Interactions` and
-//! `LaneHandles.hold_open_interactions`, these rows freeze in batch 2 on a bound double:
-//! session, project, global and built-in auto-allow, answered without calling the double;
-//! published `[]` + Read and `["tool:Wr*"]` + Read reach the double (is_err on a double that
-//! refuses); an unpublished or non-list value + Read approves; held and answered; approve_always
-//! persistence (hook_hold_open.py:191-197); the cap of 3 (:181-182); AskUserQuestion answers;
-//! and the terminal-session Telegram AskUserQuestion branch (:57-75). That branch is owned by
-//! seat 2 (gobby#23317), whose Interactions carries communications (A8); this lane routes it.
-//! The earlier note that an unbound lane approves before it needs a human (C2) is moot here:
-//! unbound, the lane never approves.
+//! With no Interactions bound (Python's missing `pending_interaction_manager`), a web-chat
+//! delivery keeps its translated answer before any auto-allow (hook_hold_open.py:114-116), so no
+//! rule approves and nothing errors. The bound rows use a double that records every call. The
+//! store, the browser frame and the Telegram question behind the real Interactions are pinned
+//! with their owner, `crate::hold_open_interactions`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_daemon::front_door::hook_execution::lanes::{HoldInput, LaneHandles, Lanes};
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::hook_execution::lanes::{
+    HoldInput, Interactions, LaneHandles, Lanes,
+};
+use gobby_daemon::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use gobby_daemon::hook_handlers::composer::provider_recovery::RecoveryJobs;
 use gobby_daemon::lifecycle::worker_ops::WorkerOps;
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
@@ -43,7 +40,11 @@ use super::super::{EXTERNAL, HUB, Hub, PROJECT, SESSION, uuid};
 
 const GLOBAL_RULES_KEY: &str = "tool_approvals.global_rules";
 
-fn handles(hub: &Hub, config: ConfigEpoch) -> Result<LaneHandles> {
+fn handles(
+    hub: &Hub,
+    config: ConfigEpoch,
+    hold_open_interactions: Option<Arc<dyn Interactions>>,
+) -> Result<LaneHandles> {
     let (_publisher, config) = config_channel(config);
     let broker = BroadcastBroker::default();
     Ok(LaneHandles {
@@ -62,7 +63,7 @@ fn handles(hub: &Hub, config: ConfigEpoch) -> Result<LaneHandles> {
         recovery: Arc::new(RecoveryJobs::new()),
         drain: None,
         coordinator: Arc::new(SessionCoordinator::default()),
-        hold_open_interactions: None,
+        hold_open_interactions,
         broker,
     })
 }
@@ -158,6 +159,7 @@ struct Call<'a> {
     scope: EpochScope,
     session: Option<&'a SessionRow>,
     hook_type: &'a str,
+    source: &'a str,
     payload: Value,
     result: Map<String, Value>,
 }
@@ -167,19 +169,30 @@ fn web_tool<'a>(row: &'a SessionRow, name: &str, arguments: Value) -> Call<'a> {
         scope: EpochScope::Local,
         session: Some(row),
         hook_type: "PreToolUse",
+        source: "claude",
         payload: json!({"input_data": {"tool_name": name, "arguments": arguments}}),
         result: translated_allow(),
     }
 }
 
-/// The lane's answer, or its error, for one call.
+/// The lane's answer, or its error, for one call with no Interactions bound.
 fn hold(hub: &Hub, config: ConfigEpoch, call: Call<'_>) -> Result<Result<Option<Value>>> {
-    let lanes = Lanes::build(handles(hub, config)?, None);
+    hold_with(hub, config, None, call)
+}
+
+/// The lane's answer, or its error, for one call.
+fn hold_with(
+    hub: &Hub,
+    config: ConfigEpoch,
+    interactions: Option<Arc<dyn Interactions>>,
+    call: Call<'_>,
+) -> Result<Result<Option<Value>>> {
+    let lanes = Lanes::build(handles(hub, config, interactions)?, None);
     let held = runtime()?.block_on(lanes.hold_open().hold(HoldInput {
         scope: &call.scope,
         session: call.session,
         hook_type: call.hook_type,
-        source: "claude",
+        source: call.source,
         payload: &call.payload,
         result: &call.result,
         translate: &translate,
@@ -345,6 +358,470 @@ fn deliveries_outside_the_hold_keep_their_answer() -> Result<()> {
         };
         let held = hold(&hub, ConfigEpoch::unpublished(), call)??;
         assert_eq!(held, None, "{hook_type}");
+    }
+    Ok(())
+}
+
+/// A bound Interactions that records every call and answers as scripted.
+#[derive(Default)]
+struct Scripted {
+    pending: usize,
+    /// The answered row, or `None` to refuse the interaction.
+    answer: Option<Value>,
+    /// The terminal question's hook answer, `Null` for no answer, or `None` to fail.
+    terminal: Option<Value>,
+    calls: Mutex<Vec<Value>>,
+}
+
+impl Scripted {
+    fn answering(answer: Value) -> Arc<Self> {
+        Arc::new(Self {
+            answer: Some(answer),
+            ..Self::default()
+        })
+    }
+
+    fn record(&self, call: Value) {
+        self.calls.lock().expect("calls lock").push(call);
+    }
+
+    fn take(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.calls.lock().expect("calls lock"))
+    }
+}
+
+impl Interactions for Scripted {
+    fn pending_count(&self, session: Uuid) -> BoxFut<'_, Result<usize>> {
+        self.record(json!(["count", session]));
+        Box::pin(async { Ok(self.pending) })
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        session: Uuid,
+        source: &'a str,
+        interaction: Interaction<'a>,
+    ) -> BoxFut<'a, Result<Value>> {
+        self.record(match interaction {
+            Interaction::Tool { name, arguments } => {
+                json!(["tool", session, source, name, arguments])
+            }
+            Interaction::Question { question } => json!(["question", session, source, question]),
+        });
+        Box::pin(async {
+            self.answer
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("scripted refusal"))
+        })
+    }
+
+    fn terminal_question<'a>(
+        &'a self,
+        session: Uuid,
+        hook: Hook,
+        call_id: &'a str,
+        arguments: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<Option<Value>>> {
+        self.record(json!([
+            "terminal",
+            session,
+            format!("{hook:?}"),
+            call_id,
+            arguments
+        ]));
+        Box::pin(async {
+            let answer = self
+                .terminal
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("scripted refusal"))?;
+            Ok((!answer.is_null()).then_some(answer))
+        })
+    }
+}
+
+/// `translated_allow` with the approval merged one level into `hookSpecificOutput`.
+fn approved() -> Value {
+    json!({
+        "continue": true,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": "kept",
+            "permissionDecision": "allow",
+        },
+    })
+}
+
+/// Guard: with Interactions bound and willing to approve, a denial still never reaches them
+/// (hooks.py:620-622).
+#[test]
+fn a_denial_never_reaches_bound_interactions() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let row = session(&hub, "web_chat", Some(json!(["tool:Edit"])))?;
+    let double = Scripted::answering(json!({"decision": "approve"}));
+    for hook_type in ["PreToolUse", "PermissionRequest", "AskUserQuestion"] {
+        let call = Call {
+            result: object(json!({"decision": "block"})),
+            hook_type,
+            ..web_tool(&row, "Edit", json!({"file_path": "/x"}))
+        };
+        let held = hold_with(&hub, ConfigEpoch::unpublished(), Some(double.clone()), call)??;
+        assert_eq!(held, None, "{hook_type}");
+        assert_eq!(double.take(), Vec::<Value>::new(), "{hook_type}");
+    }
+    Ok(())
+}
+
+/// Session rules (a legacy key is normalized), project rules at the trusted hub checkout (never
+/// the payload cwd), published and default global rules, and the built-in exemptions approve
+/// without an interaction, merged into the translated answer (hook_hold_open.py:147-170,
+/// tool_approvals.py:244-297,393-410, hook_responses.py:200-226).
+#[test]
+fn an_auto_allowed_tool_is_approved_without_an_interaction() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    project_rules(&hub, &["tool:Ed*"])?;
+    session(&hub, "web_chat", None)?;
+    let unpublished = ConfigEpoch::unpublished;
+    let cases: [(Option<Value>, ConfigEpoch, &str, Value); 9] = [
+        (Some(json!(["Task"])), unpublished(), "Task", json!({})),
+        (None, unpublished(), "Edit", json!({"file_path": "/x"})),
+        (None, global_rules(json!(["tool:Wr*"])), "Write", json!({})),
+        (None, unpublished(), "Read", json!({})),
+        (None, global_rules(json!("tool:Wr*")), "Read", json!({})),
+        (None, global_rules(json!({"a": 1})), "Read", json!({})),
+        (
+            None,
+            unpublished(),
+            "mcp__gobby__call_tool",
+            json!({"server_name": "gobby-tasks", "tool_name": "list_tasks"}),
+        ),
+        (None, unpublished(), "mcp__gobby__list_tools", json!({})),
+        (
+            None,
+            unpublished(),
+            "Bash",
+            json!({"command": "gcode search hold"}),
+        ),
+    ];
+    for (rules, config, name, arguments) in cases {
+        let row = restyle(&hub, "web_chat", rules)?;
+        let mut call = web_tool(&row, name, arguments);
+        call.payload["cwd"] = json!("/somewhere/else");
+        let double = Arc::new(Scripted::default());
+        let held = hold_with(&hub, config, Some(double.clone()), call)??;
+        assert_eq!(held, Some(approved()), "{name}");
+        assert_eq!(double.take(), Vec::<Value>::new(), "{name}");
+    }
+    Ok(())
+}
+
+/// A published list replaces the default global rules (tool_approvals.py:263-270), so Read then
+/// needs a human. A refused interaction is an error, never a silent allow.
+#[test]
+fn published_global_rules_replace_the_defaults_and_a_refusal_is_an_error() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let row = session(&hub, "web_chat", None)?;
+    let id = uuid(SESSION)?;
+    for rules in [json!([]), json!(["tool:Wr*"])] {
+        let double = Arc::new(Scripted::default());
+        let held = hold_with(
+            &hub,
+            global_rules(rules.clone()),
+            Some(double.clone()),
+            web_tool(&row, "Read", json!({})),
+        )?;
+        assert!(held.is_err(), "{rules}: got {held:?}");
+        assert_eq!(
+            double.take(),
+            [
+                json!(["count", id]),
+                json!(["tool", id, "claude", "Read", {}])
+            ],
+            "{rules}"
+        );
+    }
+    Ok(())
+}
+
+/// A held tool takes the human's answer: an approval merges into the translated answer, and
+/// anything else is the provider's denial alone (hook_hold_open.py:172-195,
+/// hook_responses.py:200-226). Every spelling of the hook type holds (hook_responses.py:15-24).
+#[test]
+fn a_held_tool_takes_the_human_answer() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let row = session(&hub, "web_chat", None)?;
+    let id = uuid(SESSION)?;
+    let denied = json!({"hookSpecificOutput": {"permissionDecision": "deny"}});
+    for (answer, expected) in [
+        (json!({"decision": "approve"}), approved()),
+        (json!({"decision": "deny"}), denied.clone()),
+        (json!({"decision": "expired"}), denied.clone()),
+        (json!({}), denied),
+    ] {
+        for hook_type in ["PreToolUse", "pre-tool-use", "BeforeTool"] {
+            let double = Scripted::answering(answer.clone());
+            let call = Call {
+                hook_type,
+                ..web_tool(&row, "Write", json!({"file_path": "/x"}))
+            };
+            let held = hold_with(&hub, ConfigEpoch::unpublished(), Some(double.clone()), call)??;
+            assert_eq!(held.as_ref(), Some(&expected), "{hook_type} {answer}");
+            assert_eq!(
+                double.take(),
+                [
+                    json!(["count", id]),
+                    json!(["tool", id, "claude", "Write", {"file_path": "/x"}]),
+                ],
+                "{hook_type} {answer}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `approve_always` approves and unions the tool's key into the session's normalized stored
+/// rules; a plain approval stores nothing (hook_hold_open.py:186-194).
+#[test]
+fn approve_always_is_remembered_and_approve_is_not() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let row = session(&hub, "web_chat", Some(json!(["Task", " tool:Edit "])))?;
+    for (decision, stored) in [
+        ("approve", json!(["Task", " tool:Edit "])),
+        (
+            "approve_always",
+            json!(["tool:Edit", "tool:Task", "tool:Write"]),
+        ),
+    ] {
+        let held = hold_with(
+            &hub,
+            ConfigEpoch::unpublished(),
+            Some(Scripted::answering(json!({"decision": decision}))),
+            web_tool(&row, "Write", json!({"file_path": "/x"})),
+        )??;
+        assert_eq!(held, Some(approved()), "{decision}");
+        let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+        let saved: Option<Value> = admin
+            .query_one(
+                "SELECT approved_tools_json FROM sessions WHERE id = $1::text::uuid",
+                &[&SESSION],
+            )?
+            .try_get(0)?;
+        assert_eq!(saved, Some(stored), "{decision}");
+    }
+    Ok(())
+}
+
+/// Three pending interactions deny the next tool without creating one
+/// (hook_hold_open.py:172-174); two still hold.
+#[test]
+fn the_fourth_pending_tool_is_denied() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let row = session(&hub, "web_chat", None)?;
+    let too_many = json!({"hookSpecificOutput": {
+        "permissionDecision": "deny",
+        "permissionDecisionReason": "too_many_pending",
+    }});
+    for (pending, expected, calls) in [(2, approved(), 2), (3, too_many, 1)] {
+        let double = Arc::new(Scripted {
+            pending,
+            answer: Some(json!({"decision": "approve"})),
+            ..Scripted::default()
+        });
+        let held = hold_with(
+            &hub,
+            ConfigEpoch::unpublished(),
+            Some(double.clone()),
+            web_tool(&row, "Write", json!({})),
+        )??;
+        assert_eq!(held, Some(expected), "{pending} pending");
+        assert_eq!(double.take().len(), calls, "{pending} pending");
+    }
+    Ok(())
+}
+
+/// A web-chat question is held, and its answers join the translated answer as
+/// `additionalContext` (hook_hold_open.py:197-207, hook_responses.py:217-226).
+#[test]
+fn a_web_chat_question_returns_its_answers() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let row = session(&hub, "web_chat", None)?;
+    let id = uuid(SESSION)?;
+    for (input, asked, answer, answers) in [
+        (
+            json!({"question": "Proceed?"}),
+            "Proceed?",
+            json!({"decision": "answer", "response": {"answers": {"Proceed?": "yes"}}}),
+            json!({"Proceed?": "yes"}),
+        ),
+        (json!({}), "", json!({}), json!({})),
+    ] {
+        let double = Scripted::answering(answer);
+        let call = Call {
+            hook_type: "AskUserQuestion",
+            payload: json!({"input_data": input}),
+            ..web_tool(&row, "AskUserQuestion", json!({}))
+        };
+        let held = hold_with(&hub, ConfigEpoch::unpublished(), Some(double.clone()), call)??;
+        let mut expected = translated_allow();
+        expected.insert("additionalContext".to_owned(), answers);
+        assert_eq!(held, Some(Value::Object(expected)), "{asked:?}");
+        assert_eq!(
+            double.take(),
+            [json!(["question", id, "claude", asked])],
+            "{asked:?}"
+        );
+    }
+    Ok(())
+}
+
+fn terminal_question<'a>(row: &'a SessionRow, hook_type: &'a str) -> Call<'a> {
+    Call {
+        hook_type,
+        payload: json!({"input_data": {
+            "tool_name": "AskUserQuestion",
+            "tool_use_id": "t1",
+            "tool_input": {"questions": []},
+        }}),
+        ..web_tool(row, "AskUserQuestion", json!({}))
+    }
+}
+
+/// A terminal session's question is offered through Interactions. Its answer merges into the
+/// translated answer, no answer keeps it, and a failure is an error (hook_hold_open.py:71-90,
+/// telegram_questions.py:107-115).
+#[test]
+fn a_terminal_question_takes_the_attached_answer() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let row = session(&hub, "terminal", None)?;
+    let asked = json!(["terminal", uuid(SESSION)?, "Permission", "t1", {"questions": []}]);
+    let decision = json!({"behavior": "allow", "updatedInput": {"answers": {"Q": "A"}}});
+    let answer = json!({"hookSpecificOutput": {
+        "hookEventName": "PermissionRequest", "decision": decision,
+    }});
+    let merged = json!({"continue": true, "hookSpecificOutput": {
+        "hookEventName": "PermissionRequest", "additionalContext": "kept", "decision": decision,
+    }});
+    for hook_type in ["PermissionRequest", "permission-request"] {
+        for (scripted, expected) in [
+            (Some(answer.clone()), Some(Some(merged.clone()))),
+            (Some(Value::Null), Some(None)),
+            (None, None),
+        ] {
+            let double = Arc::new(Scripted {
+                terminal: scripted,
+                ..Scripted::default()
+            });
+            let held = hold_with(
+                &hub,
+                ConfigEpoch::unpublished(),
+                Some(double.clone()),
+                terminal_question(&row, hook_type),
+            )?;
+            assert_eq!(held.ok(), expected, "{hook_type}");
+            assert_eq!(double.take(), std::slice::from_ref(&asked), "{hook_type}");
+        }
+    }
+    Ok(())
+}
+
+/// A completed terminal question settles first, even when the translated answer denies, and
+/// neither its result nor its failure changes that answer (hooks.py:608-615).
+#[test]
+fn a_completed_terminal_question_settles_even_when_denied() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let row = session(&hub, "terminal", None)?;
+    let settled = json!(["terminal", uuid(SESSION)?, "AfterTool", "t1", {"questions": []}]);
+    for hook_type in ["PostToolUse", "post-tool-use"] {
+        for result in [translated_allow(), object(json!({"decision": "block"}))] {
+            for terminal in [Some(Value::Null), None] {
+                let double = Arc::new(Scripted {
+                    terminal,
+                    ..Scripted::default()
+                });
+                let call = Call {
+                    result: result.clone(),
+                    ..terminal_question(&row, hook_type)
+                };
+                let held =
+                    hold_with(&hub, ConfigEpoch::unpublished(), Some(double.clone()), call)??;
+                assert_eq!(held, None, "{hook_type}");
+                assert_eq!(double.take(), std::slice::from_ref(&settled), "{hook_type}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rust-only hardening on a bound, approving double: a remote held kind is refused before
+/// Interactions are asked (hold_open.rs apply).
+#[test]
+fn a_remote_hold_never_reaches_bound_interactions() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let row = session(&hub, "web_chat", Some(json!(["tool:Edit"])))?;
+    let double = Scripted::answering(json!({"decision": "approve"}));
+    for hook_type in ["PreToolUse", "AskUserQuestion"] {
+        let call = Call {
+            scope: EpochScope::Remote(Uuid::from_u128(0x10)),
+            hook_type,
+            ..web_tool(&row, "Edit", json!({"file_path": "/x"}))
+        };
+        let held = hold_with(&hub, ConfigEpoch::unpublished(), Some(double.clone()), call)?;
+        assert!(held.is_err(), "{hook_type} must be refused, got {held:?}");
+        assert_eq!(double.take(), Vec::<Value>::new(), "{hook_type}");
+    }
+    Ok(())
+}
+
+/// Guard: what the hold leaves alone never reaches a bound, approving double: no session,
+/// unmapped and web-chat after-tool kinds, a terminal session's tool, a terminal question from
+/// another source or a remote epoch, and a terminal PermissionRequest or PostToolUse for another
+/// tool (hook_hold_open.py:39-42,71-77).
+#[test]
+fn deliveries_outside_the_hold_never_reach_bound_interactions() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let terminal = session(&hub, "terminal", None)?;
+    let web = SessionRow {
+        session_type: "web_chat".to_owned(),
+        ..terminal.clone()
+    };
+    let edit = |row, hook_type| Call {
+        hook_type,
+        ..web_tool(row, "Edit", json!({"file_path": "/x"}))
+    };
+    let mut calls = vec![
+        Call {
+            session: None,
+            ..edit(&web, "PreToolUse")
+        },
+        edit(&terminal, "PreToolUse"),
+    ];
+    for hook_type in ["SessionStart", "Stop", "PermissionRequest", "PostToolUse"] {
+        calls.push(edit(&web, hook_type));
+    }
+    for hook_type in ["PermissionRequest", "PostToolUse"] {
+        calls.push(edit(&terminal, hook_type));
+        calls.push(Call {
+            source: "codex",
+            ..terminal_question(&terminal, hook_type)
+        });
+        calls.push(Call {
+            scope: EpochScope::Remote(Uuid::from_u128(0x10)),
+            ..terminal_question(&terminal, hook_type)
+        });
+    }
+    let double = Arc::new(Scripted {
+        answer: Some(json!({"decision": "approve"})),
+        terminal: Some(json!({"decision": "approve"})),
+        ..Scripted::default()
+    });
+    for (index, call) in calls.into_iter().enumerate() {
+        let hook_type = call.hook_type;
+        let held = hold_with(&hub, ConfigEpoch::unpublished(), Some(double.clone()), call)??;
+        assert_eq!(held, None, "case {index} {hook_type}");
+        assert_eq!(
+            double.take(),
+            Vec::<Value>::new(),
+            "case {index} {hook_type}"
+        );
     }
     Ok(())
 }
