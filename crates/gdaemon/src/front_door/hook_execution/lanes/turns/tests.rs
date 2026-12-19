@@ -39,6 +39,9 @@ use crate::lifecycle::worker_ops::{ComposerOp, WorkerOps};
 use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
+#[path = "tests/hung_worker.rs"]
+mod hung_worker;
+
 const OWNER: &str = "0b5c6d7e-8f90-4a1b-8c2d-3e4f5a6b7c8d";
 const MACHINE: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
 const PROJECT: &str = "5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
@@ -747,7 +750,9 @@ fn a_second_resume_sends_no_close() -> Result<()> {
     Ok(())
 }
 
-/// A close that failed closed nothing, so the next tool event sends it again.
+/// A close that failed closed nothing, so the next tool event sends it again. A person may have
+/// typed into the wait it left open, so the retry says "ambiguous" and the ledger keeps that text.
+/// Python says "resumed" again and drops it.
 #[test]
 fn a_failed_close_is_sent_again() -> Result<()> {
     let hub = Hub::new()?;
@@ -771,7 +776,7 @@ fn a_failed_close_is_sent_again() -> Result<()> {
     })?;
     assert_eq!(
         worker.worker.frames(),
-        [close("resumed"), close("resumed")],
+        [close("resumed"), close("ambiguous")],
         "the failed close, then the one that was answered"
     );
     assert_eq!(warnings.taken(), warned(OP_FAILED, 1));
