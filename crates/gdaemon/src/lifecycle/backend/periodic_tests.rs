@@ -9,6 +9,8 @@
 //! group whose step counts its runs, and op groups named for the slot that gates them. The
 //! startup row is the process's shared row; nextest runs each test in its own process.
 
+#[path = "periodic_tests/code_index_registration.rs"]
+mod code_index_registration;
 #[path = "periodic_tests/cron_ownership.rs"]
 mod cron_ownership;
 #[path = "periodic_tests/skills_retention.rs"]

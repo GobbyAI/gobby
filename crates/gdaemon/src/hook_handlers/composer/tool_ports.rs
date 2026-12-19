@@ -53,14 +53,20 @@ pub trait ToolServices: Sync {
         owner: WakeBinding<'a>,
         event: &'a HookEvent,
     ) -> BoxFut<'a, Result<(), HandlerError>>;
-    fn normalize<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), HandlerError>>;
+    fn normalize<'a>(
+        &'a self,
+        scope: EpochScope,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<(), HandlerError>>;
 }
 
 pub struct NativeTools<'a, B, L> {
     pub pool: &'a Pool,
     pub status: &'a StatusSink,
     pub edits: &'a HookEditOwner<'a, B>,
-    pub receipts: &'a ShellReceiptOwner<L>,
+    /// `None` records no shell receipts, so shell writes go unattributed, until the tool
+    /// attribution lane supplies an owner.
+    pub receipts: Option<&'a ShellReceiptOwner<L>>,
     pub git: GitOperationOwnership<'a>,
     pub services: &'a dyn ToolServices,
     pub skills: &'a dyn SkillMetadataSource,
@@ -358,7 +364,10 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
     ) -> BoxFut<'a, Result<(), HandlerError>> {
         Box::pin(async move {
             self.admitted(session).await?;
-            self.receipts
+            let Some(receipts) = self.receipts else {
+                return Ok(());
+            };
+            receipts
                 .begin(&self.correlated(event), &session)
                 .await
                 .map_err(|_| unavailable())
@@ -412,7 +421,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
     }
 
     async fn normalize_tool_fields(&self, event: &mut HookEvent) -> Result<(), HandlerError> {
-        self.services.normalize(event).await
+        self.services.normalize(self.epoch, event).await
     }
 
     fn is_edit_tool(&self, name: &str) -> bool {
@@ -425,7 +434,10 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         session: &str,
     ) -> Result<Option<String>, HandlerError> {
         let owner = self.after_owner(session).await?;
-        self.receipts
+        let Some(receipts) = self.receipts else {
+            return Ok(None);
+        };
+        receipts
             .receipt_job_tree(&self.correlated(event), &owner.session)
             .await
             .map_err(|_| unavailable())?
@@ -440,11 +452,14 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         tree: Option<&str>,
     ) -> Result<(), HandlerError> {
         let owner = self.after_owner(session).await?;
+        let Some(receipts) = self.receipts else {
+            return Ok(());
+        };
         let tree = tree
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| unavailable())?;
-        self.receipts
+        receipts
             .record_worktree_shell_writes(&self.correlated(event), &owner.session, tree.as_ref())
             .await
             .map_err(|_| unavailable())
@@ -470,11 +485,14 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         tree: Option<&str>,
     ) -> Result<(), HandlerError> {
         let owner = self.after_owner(session).await?;
+        let Some(receipts) = self.receipts else {
+            return Ok(());
+        };
         let tree = tree
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| unavailable())?;
-        self.receipts
+        receipts
             .adopt_shell_writes(&self.correlated(event), &owner.session, tree.as_ref())
             .await
             .map_err(|_| unavailable())
