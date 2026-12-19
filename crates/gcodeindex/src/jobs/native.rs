@@ -1,14 +1,16 @@
 //! The code-index periodic steps the daemon registers: the hourly maintenance pass with its
-//! orphan sweep, and the projection sync worker. Dormant: each binds only while the
-//! code-index family runs its Native backend and the owner's cut is active, and neither is
-//! active on code defaults.
+//! orphan sweep, the projection sync worker, and the edit trigger's tick. Dormant: each binds
+//! only while the code-index family runs its Native backend and the owner's cut is active, and
+//! neither is active on code defaults.
 //!
-//! Python ran both as daemon tasks (runner_startup_code_index.py:125-160); the maintenance
-//! pass also holds the `code-index-maintenance` worker row.
+//! Python ran the first two as daemon tasks (runner_startup_code_index.py:125-160); the
+//! maintenance pass also holds the `code-index-maintenance` worker row. Its edit trigger
+//! scheduled itself on the daemon's event loop.
 //!
 //! Each attempt reads the published configuration afresh, then runs its pass on the job's own
 //! thread. What must outlive a pass stays in the step: its slot, its breakers, the sync
-//! worker and the grant issuer with its per-project locks.
+//! worker and the grant issuer with its per-project locks. The edit trigger reads nothing
+//! while no edit is due, and its batches run on threads of their own.
 //!
 //! Named differences:
 //! - Each step has its own gateway breaker. Python's maintenance worker and daemon also ran
@@ -19,18 +21,24 @@
 
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gobby_code::node::hub::job_maintenance::{
     ProjectionTargets, clear_project_projections, graph_namespaces,
 };
 use gobby_code::node::hub::job_sync::SyncHub;
+use gobby_code::node::hub::job_trigger::index_files;
 use gobby_core::child::ProviderEnvironment;
+use gobby_core::config::{
+    FalkorConfig, INDEXING_EXTRA_EXCLUDES_KEY, INDEXING_RESPECT_GITIGNORE_KEY, IndexingConfig,
+    resolve_indexing_config_from_source,
+};
 use gobby_core::family::FamilyContext;
 use gobby_core::grant::deployment_token;
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::periodic::{NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop};
 use gobby_core::postgres_pool::{Pool, PoolError};
+use gobby_core::tool_results::config::MapConfigSource;
 use gobby_runtime::config::{ActiveState, active_state};
 use gobby_runtime::maintenance_grant::MaintenanceGrantIssuer;
 use serde_json::{Map, Value};
@@ -52,6 +60,7 @@ use super::sync::{
     Projector, SharedBreaker, SyncSettings, SyncWorker, ThreadSleeper, vector_breaker,
 };
 use super::sync_hub::{GcodeCliProjector, HubSyncStore, expand_root};
+use super::trigger::{Batch, EditTrigger};
 use super::{JobOutcome, JobSlot, JobSpec, run_blocking};
 use crate::family::{active_flag, falkor_config, qdrant_config};
 
@@ -120,17 +129,80 @@ pub fn maintenance_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn Nativ
     }))))
 }
 
-/// Builds the edit trigger's tick from the lease's context. Unwritten: it starts nothing.
+/// Builds the edit trigger's tick from the lease's context. The hook adapter shares the
+/// trigger it notifies through the family context, so a lease without it builds no step.
 pub fn trigger_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
-    Hub::new(context, "code-index edit trigger")?;
-    Ok(Arc::new(EditTick))
+    let hub = Hub::new(context, "code-index edit trigger")?;
+    let trigger = hub.family.extension::<EditTrigger>().ok_or_else(|| {
+        io::Error::other("code-index edit trigger requires the shared edit trigger")
+    })?;
+    Ok(Arc::new(EditTick(Arc::new(EditState { hub, trigger }))))
 }
 
-struct EditTick;
+struct EditTick(Arc<EditState>);
+
+struct EditState {
+    hub: Hub,
+    trigger: Arc<EditTrigger>,
+}
 
 impl NativeStep for EditTick {
-    fn run(&self, _stop: NativeStop) -> NativeFuture {
-        Box::pin(async { skipped(None) })
+    /// Starts each ready root's batch and returns without waiting for it: the trigger takes
+    /// every outcome itself, a panic included. Edits wait while the settings are unreadable.
+    fn run(&self, stop: NativeStop) -> NativeFuture {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            if *stop.0.borrow() || !state.trigger.is_ready(Instant::now()) {
+                return skipped(None);
+            }
+            let settings = match state.settings().await {
+                Ok(settings) => settings,
+                Err(unread) => return failed(unread.text()),
+            };
+            let enabled = settings.enabled;
+            let (url, machine) = (state.hub.database_url.clone(), state.hub.machine_id.clone());
+            state.trigger.tick(
+                enabled,
+                Arc::new(move |batch: &Batch| {
+                    index_files(
+                        &url,
+                        &machine,
+                        &batch.root,
+                        &batch.files,
+                        &settings.indexing,
+                        settings.falkor.as_ref(),
+                    )
+                }),
+            );
+            skipped(None)
+        })
+    }
+}
+
+struct EditSettings {
+    enabled: bool,
+    indexing: IndexingConfig,
+    falkor: Option<FalkorConfig>,
+}
+
+impl EditState {
+    async fn settings(&self) -> Result<EditSettings, Unread> {
+        let active = self.hub.published().await?;
+        let values = &active.document.active_values;
+        let mut source = MapConfigSource::new(
+            [INDEXING_RESPECT_GITIGNORE_KEY, INDEXING_EXTRA_EXCLUDES_KEY]
+                .into_iter()
+                .filter_map(|key| Some((key.to_owned(), values.get(key)?.to_string())))
+                .collect(),
+        );
+        Ok(EditSettings {
+            enabled: active_flag(values, "code_index.enabled")?,
+            indexing: resolve_indexing_config_from_source(&mut source)
+                .map_err(|_| Unread::from("code index file settings could not be read"))?,
+            falkor: falkor_config(&self.hub.family, Arc::clone(&self.hub.pool), &active)
+                .await
+                .map_err(|_| Unread::from("code index graph store could not be resolved"))?,
+        })
     }
 }
 

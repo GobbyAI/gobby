@@ -10,12 +10,12 @@ use postgres::Client;
 use uuid::Uuid;
 
 use super::*;
+use crate::commands::graph::clear_project_graph;
 use crate::config::{Context, ProjectIndexScope};
 use crate::graph::code_graph::with_code_graph;
 use crate::index_lock::{IndexLockPolicy, ProjectFileLockSet, lock_project_files};
 use crate::index_pending;
 use crate::models::ImportRelation;
-use crate::node::hub::job_maintenance::{ProjectionTargets, clear_project_projections};
 use crate::test_env::{captured_logs, clear_captured_logs};
 
 const MACHINE: &str = "6f0b7a52-3c1e-4c55-9d1e-2b8f1c7d4a01";
@@ -314,19 +314,19 @@ fn an_overlay_batch_drains_a_queued_whole_tree_run() {
     assert_eq!(left, 0, "a finished whole-tree run is settled");
 }
 
-/// Clears one project's nodes from the shared code graph when the test ends.
-struct GraphNamespace {
-    database_url: String,
-    targets: ProjectionTargets,
-    project_id: String,
-}
+/// Clears its project's nodes from the shared code graph when the test ends. A clear that fails
+/// fails the test, unless the test is failing already.
+struct GraphNamespace(Context);
 
 impl Drop for GraphNamespace {
     fn drop(&mut self) {
-        if let Err(error) =
-            clear_project_projections(&self.database_url, &self.targets, &self.project_id)
-        {
-            eprintln!("could not clear the overlay's graph namespace: {error:#}");
+        if let Err(error) = clear_project_graph(&self.0) {
+            let text = format!("could not clear the overlay's graph namespace: {error:#}");
+            if std::thread::panicking() {
+                eprintln!("{text}");
+            } else {
+                panic!("{text}");
+            }
         }
     }
 }
@@ -364,21 +364,13 @@ fn a_deleted_overlay_file_leaves_the_graph() {
         password: falkor.password.clone(),
         graph_name: crate::config::FALKORDB_GRAPH_NAME.to_owned(),
     });
-    let _namespace = GraphNamespace {
-        database_url: run.url().to_owned(),
-        targets: ProjectionTargets {
-            machine_id: MACHINE.to_owned(),
-            falkor: Some(falkor.clone()),
-            qdrant: None,
-        },
-        project_id: overlay.id.clone(),
-    };
+    let GraphNamespace(ctx) = &GraphNamespace(ctx);
     let hash = crate::index::hasher::content_hash(source.as_bytes());
     let versions = |ctx: &Context| {
         with_code_graph(ctx, |graph| graph.path_version_hashes("src/gone.rs"))
             .expect("graph versions")
     };
-    with_code_graph(&ctx, |graph| {
+    with_code_graph(ctx, |graph| {
         let import = ImportRelation {
             file_path: "src/gone.rs".to_owned(),
             module_name: "crate::dep".to_owned(),
@@ -387,7 +379,7 @@ fn a_deleted_overlay_file_leaves_the_graph() {
     })
     .expect("project the file");
     assert_eq!(
-        versions(&ctx),
+        versions(ctx),
         vec![hash],
         "the file's version is in the graph"
     );
@@ -409,16 +401,17 @@ fn a_deleted_overlay_file_leaves_the_graph() {
         "the deleted file leaves the overlay's index"
     );
     assert_eq!(
-        versions(&ctx),
+        versions(ctx),
         Vec::<String>::new(),
         "the deleted file's versions leave the graph"
     );
 }
 
-/// Nothing listens on port 1. The index keeps the deletion, and the cleanup that could not run
-/// is one warning that carries no credential.
-#[test]
-fn a_failed_graph_cleanup_is_one_warning_and_keeps_the_index() {
+/// Indexes `src/gone.rs` in a new overlay and deletes it, then runs a batch of `files` with
+/// `queued` on the queue and no graph store: nothing listens on port 1. The index must keep
+/// `kept` alone and the queue nothing, and the cleanup that could not run must be one warning
+/// that carries no credential.
+fn assert_one_cleanup_warning(files: &[&str], queued: &[&str], kept: &[&str]) {
     let (run, mut conn) = database();
     let overlay = overlay(&mut conn);
     write(&overlay.root, "src/gone.rs", "pub fn gone() {}\n");
@@ -427,12 +420,14 @@ fn a_failed_graph_cleanup_is_one_warning_and_keeps_the_index() {
     std::fs::remove_file(overlay.root.join("src/gone.rs")).expect("delete the file");
 
     clear_captured_logs();
-    in_gobby_home(|| {
+    let left = in_gobby_home(|| {
+        let queue = index_pending::pending_dir(&overlay.id).expect("queue dir");
+        index_pending::persist(&queue, &paths(queued)).expect("queue paths");
         super::index_files(
             run.url(),
             MACHINE,
             &overlay.root,
-            &paths(&["src/gone.rs"]),
+            &paths(files),
             &IndexingConfig::default(),
             Some(&FalkorConfig {
                 host: "127.0.0.1".to_owned(),
@@ -440,17 +435,20 @@ fn a_failed_graph_cleanup_is_one_warning_and_keeps_the_index() {
                 password: Some("falkor-pass-5087".to_owned()),
             }),
         )
-    })
-    .expect("a failed graph cleanup does not fail the batch");
+        .expect("a failed graph cleanup does not fail the batch");
+        index_pending::take(&queue).expect("read the queue").len()
+    });
     let warnings: Vec<String> = captured_logs(log::Level::Warn)
         .into_iter()
         .filter(|line| line.contains("graph cleanup"))
         .collect();
 
-    assert!(
-        selected(&mut conn, MACHINE, &overlay.id).is_empty(),
+    assert_eq!(
+        selected(&mut conn, MACHINE, &overlay.id),
+        kept,
         "the deleted file leaves the overlay's index"
     );
+    assert_eq!(left, 0, "the queue is settled");
     let [warning] = warnings.as_slice() else {
         panic!("expected one cleanup warning: {warnings:?}");
     };
@@ -460,6 +458,30 @@ fn a_failed_graph_cleanup_is_one_warning_and_keeps_the_index() {
     );
     assert_eq!(warning.lines().count(), 1, "{warning}");
     assert!(!warning.contains("falkor-pass-5087"), "{warning}");
+}
+
+#[test]
+fn a_failed_graph_cleanup_is_one_warning_and_keeps_the_index() {
+    assert_one_cleanup_warning(&["src/gone.rs"], &[], &[]);
+}
+
+/// The deletion reaches the batch through the queue alone.
+#[test]
+fn a_failed_graph_cleanup_in_a_drain_is_one_warning() {
+    assert_one_cleanup_warning(&["src/lib.rs"], &["src/gone.rs"], &["src/lib.rs"]);
+}
+
+#[test]
+fn a_cleanup_warning_is_one_line_for_any_root() {
+    for broken in ["\n", "\r\n", "\r"] {
+        let root = PathBuf::from(format!("/fixture/ro{broken}WARN forged root"));
+        let warning = cleanup_warning(&root);
+        assert!(!warning.contains(['\n', '\r']), "{warning:?}");
+        assert!(
+            warning.ends_with("graph cleanup failed; deleted files stay in the graph"),
+            "{warning:?}"
+        );
+    }
 }
 
 #[test]
@@ -651,6 +673,8 @@ fn queued_work_never_reads_a_link_resolving_outside_the_root() {
     register(&mut conn, MACHINE, PROJECT, &root);
     link_outside(&root, &canonical(&outside));
     write(&root, "src/edited.rs", "pub fn edited() {}\n");
+    // Nothing names this file, so only a run that lost its filter would index it.
+    write(&root, "src/unnamed.rs", "pub fn unnamed() {}\n");
 
     in_gobby_home(|| {
         let queue = index_pending::pending_dir(PROJECT).expect("queue dir");

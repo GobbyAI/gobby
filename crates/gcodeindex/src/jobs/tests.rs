@@ -78,6 +78,21 @@ fn a_batch_warning_is_one_capped_line() {
     assert!(long.ends_with(" [truncated]"), "a cut error says so");
 }
 
+/// Cut first, a connection string loses the `@` that marks its password, and the half left
+/// would be logged.
+#[test]
+fn a_cut_error_shows_no_part_of_a_credential() {
+    let root = Path::new("/fixture/root");
+    for pad in 900..1_050 {
+        let error = TriggerError::Failed(format!(
+            "{} postgresql://fixture_user:fixture_pw@127.0.0.1:1/fixture_db",
+            "x".repeat(pad)
+        ));
+        let warning = batch_warning(root, &error);
+        assert!(!warning.contains("fixture_u"), "pad {pad}: {warning}");
+    }
+}
+
 #[test]
 fn a_rewrite_that_keeps_size_and_mtime_lifts_the_suspension() {
     let dir = tempfile::tempdir().expect("root");
