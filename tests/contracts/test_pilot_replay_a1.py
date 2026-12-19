@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import copy
+import os
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
+from psycopg.conninfo import conninfo_to_dict
 
 from gobby.storage.schema_contract import expected_schema_identity
 from tests.contracts import pilot_family, pilot_policy, pilot_replay
@@ -22,6 +25,7 @@ NO_CASE = "no_recorded_case"
 MIGRATED_MEMBERS = ("latest_version", "latest_checksum", "assets_root_hash")
 # The port of the recording's hub, as the recorded grant DSNs hold it.
 RECORDED_PORT = " port=60892"
+PORT_REFUSAL = "DATABASE_URL must name exactly one hub port"
 
 
 def _recorded_grant(case: Mapping[str, Any]) -> dict[str, Any]:
@@ -58,9 +62,34 @@ def _with_checkout_identity(case: dict[str, Any]) -> dict[str, Any]:
     return case
 
 
+def _run_hub_port() -> str:
+    """The port of the run's hub. No failure may quote ``DATABASE_URL`` or the parser's message."""
+    try:
+        port = str(conninfo_to_dict(os.environ["DATABASE_URL"]).get("port"))
+    except psycopg.ProgrammingError:
+        port = ""
+    if not port.isdecimal():
+        raise ValueError(PORT_REFUSAL)
+    return port
+
+
+def _with_run_hub_port(case: dict[str, Any]) -> dict[str, Any]:
+    """``case``, expecting the port of the run's hub in the DSN of the grant it records.
+
+    The twin of ``compare`` in crates/gdaemon/tests/a1_native_replay.rs.
+    """
+    before, token, after = (_recorded_dsn(case) or "").partition(RECORDED_PORT)
+    if not os.environ.get("DATABASE_URL") or not token or after[:1] not in ("", " "):
+        return case
+    case = copy.deepcopy(case)
+    postgres = case["response"]["body"]["grant"]["capabilities"]["postgres"]
+    postgres["dsn"] = f"{before} port={_run_hub_port()}{after}"
+    return case
+
+
 def _replay(case: dict[str, Any], daemon: pilot_replay.CaseDaemon) -> None:
     pilot_replay.replay_case(
-        _with_checkout_identity(case),
+        _with_run_hub_port(_with_checkout_identity(case)),
         daemon=daemon,
         after_pass_observation=POLICY["after_pass_observation"],
         response_secret_fields=POLICY["RESPONSE_SECRET_FIELDS"],
@@ -206,3 +235,21 @@ def test_replay_keeps_the_recorded_port_without_a_run_hub(
 ) -> None:
     monkeypatch.delenv("DATABASE_URL", raising=False)
     assert _dsn_refusal(name, RECORDED_PORT, RECORDED_PORT, tmp_path) == ""
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("postgresql://run@127.0.0.1/run", id="no-port"),
+        pytest.param("postgresql://run@127.0.0.1:1,127.0.0.1:2/run", id="two-ports"),
+        pytest.param("run hub", id="unparseable"),
+    ],
+)
+def test_replay_refuses_a_run_url_without_one_port(
+    url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", url)
+    with pytest.raises(ValueError) as raised:
+        _dsn_refusal(DSN_CASES[0], RECORDED_PORT, RECORDED_PORT, tmp_path)
+    assert str(raised.value) == PORT_REFUSAL
+    assert raised.value.__context__ is None, "the parser's message can quote the URL"
