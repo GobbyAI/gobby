@@ -255,6 +255,29 @@ fn task_binding_continuation_requires_a_unique_match_and_stops_a_claude_job() {
     assert_eq!(variables[BINDINGS]["claude:one"]["pending"], false);
 }
 
+#[test]
+fn task_binding_denial_completes_only_its_exact_pending_call() {
+    let seeded = state(json!({"task_tool_bindings": {
+        "claude:denied": {"pending": true, "background": false, "task_id": "leaf"},
+        "claude:running": {"pending": true, "background": true, "aliases": ["claude:aliased"]},
+        "claude:lost": {"pending": true, "abandoned": true},
+        "claude:done": {"pending": false, "background": false},
+        "codex:aliased": {"pending": true},
+        "claude:broken": "denied"
+    }}));
+    for id in ["aliased", "lost", "done", "broken", "absent", ""] {
+        let mut variables = seeded.clone();
+        assert!(!complete_denied(&mut variables, "claude", id), "{id}");
+        assert_eq!(variables, seeded, "{id}");
+    }
+
+    let mut variables = seeded.clone();
+    assert!(complete_denied(&mut variables, "claude", "denied"));
+    let mut expected = seeded;
+    expected[BINDINGS]["claude:denied"]["pending"] = json!(false);
+    assert_eq!(variables, expected);
+}
+
 fn turn_facts() -> CheckoutFacts {
     CheckoutFacts {
         roots: state(json!({"/parent": "parent", "/owned": "owned", "/outside": "other"})),

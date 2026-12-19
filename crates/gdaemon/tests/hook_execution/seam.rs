@@ -9,7 +9,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
-use gobby_agents::turn::TurnEvidence;
+use gobby_agents::turn::{TransitionReason, TurnEvidence};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_daemon::front_door::hook_execution::lanes::{HoldInput, LaneHandles, Lanes, SweepMode};
@@ -720,7 +720,13 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         turns.open_wait(binding).await?;
         turns.close_wait(binding, WaitResolution::Resumed).await?;
         turns.hold(binding, BlockReason::ProviderLimit).await?;
-        assert_eq!(turns.begin(binding, evidence()).await?, None);
+        let begun = turns.begin(binding, evidence()).await?;
+        assert!(
+            begun.is_some_and(
+                |turn| !turn.applied && turn.reason == Some(TransitionReason::SessionNotFound)
+            ),
+            "the turn lane reports a missing session unapplied"
+        );
         turns.resume(binding, evidence(), None).await?;
         turns
             .end(binding, TurnDisposition::Completed, evidence())
@@ -796,10 +802,16 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         let observers = lanes.observation().observers();
         observers.enrich(&event, &mut response, &[]).await?;
         observers.broadcast(&event, &response).await?;
-        assert_eq!(
-            format!("{response:?}"),
-            format!("{:?}", HookResponse::default())
-        );
+        // Bound: without a platform session the response carries the event's identity only.
+        let mut expected = HookResponse::default();
+        for (key, value) in [
+            ("external_id", EXTERNAL),
+            ("machine_id", HUB),
+            ("project_id", PROJECT),
+        ] {
+            expected.metadata.insert(key.into(), json!(value));
+        }
+        assert_eq!(format!("{response:?}"), format!("{expected:?}"));
 
         let end = lanes.end_services();
         assert!(matches!(
@@ -827,7 +839,7 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         ));
         anyhow::Ok(())
     })?;
-    assert!(lanes.stop_runtime().is_none());
+    assert!(lanes.stop_runtime().is_some());
     assert!(lanes.receipt_inbox().is_none());
     assert!(matches!(
         lanes.server_names().suggested_names(SESSION),

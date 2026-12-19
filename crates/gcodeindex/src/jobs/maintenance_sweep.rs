@@ -16,8 +16,10 @@
 //!
 //! Not ported: Python's pending projection cleanup retries (maintenance.py:485-569), a
 //! deliberate difference of the code-index family plan (.gobby/plans/code-index-family.md
-//! :4203-4207, :4256-4258; P9's migration 470 drops the table), and the maintenance log file
-//! (`log_gcode_maintenance_exception`).
+//! :4203-4207, :4256-4258; P9's migration 470 drops the table).
+//!
+//! A failed orphan launch, clear or purge is also recorded in the maintenance log file when
+//! one is attached ([`MaintenanceSweep::with_log`], [`super::maintenance_log`]).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -34,10 +36,12 @@ use gobby_core::child::{
 use gobby_core::installed_set::{native_bin_dir, native_bin_name};
 use serde_json::Value;
 
+use super::JobCtx;
 use super::child::{
     STDERR_CAP, STDOUT_CAP, classify, deadline, final_error_block, redact, typed_error,
 };
-use super::maintenance::MaintenanceLaunch;
+use super::maintenance::{MaintenanceError, MaintenanceLaunch};
+use super::maintenance_log::{LoggedFailure, MaintenanceEvent, MaintenanceLog};
 use super::sync::{FailureKind, ProjectionFailure, SharedBreaker, StoreError};
 use super::sync_hub::store_error;
 
@@ -387,6 +391,7 @@ pub struct MaintenanceSweep {
     commands: Option<Arc<dyn SweepCommands>>,
     stores: StoresReader,
     lister: Option<NamespaceLister>,
+    log: Option<Arc<MaintenanceLog>>,
 }
 
 impl MaintenanceSweep {
@@ -403,6 +408,24 @@ impl MaintenanceSweep {
             commands,
             stores,
             lister,
+            log: None,
+        }
+    }
+
+    /// Records each failed orphan launch, clear and purge in `log` (maintenance.py:434-438,
+    /// :455-460).
+    pub fn with_log(mut self, log: Arc<MaintenanceLog>) -> Self {
+        self.log = Some(log);
+        self
+    }
+
+    /// Records one orphan failure in the attached log. A refused record never stops the sweep.
+    fn record(&self, event: MaintenanceEvent, project_id: &str, kind: &str, message: &str) {
+        if let Some(log) = &self.log
+            && let Err(error) =
+                log.record_failure(event, project_id, LoggedFailure { kind, message })
+        {
+            log::warn!("Orphaned code-index project {project_id}: {error}");
         }
     }
 
@@ -411,15 +434,16 @@ impl MaintenanceSweep {
     /// sweep has a launch and a `gcode`.
     pub(super) fn begin(
         &self,
+        ctx: &JobCtx,
         launch: Option<&dyn MaintenanceLaunch>,
         report: &mut SweepReport,
-    ) -> Result<SweepPass, StoreError> {
+    ) -> Result<SweepPass, MaintenanceError> {
         let (Some(launch), Some(commands)) = (launch, self.commands.as_deref()) else {
             log::debug!("Orphaned code-index sweep skipped: gcode launch path unavailable");
             return Ok(SweepPass::default());
         };
         let stores = (self.stores)();
-        self.sweep_orphans(stores, launch, commands, report)?;
+        self.sweep_orphans(ctx, stores, launch, commands, report)?;
         Ok(SweepPass {
             stores,
             listing_pending: stores.graph,
@@ -430,37 +454,51 @@ impl MaintenanceSweep {
     /// `_sweep_orphaned_index_projects` (maintenance.py:380-482). Each enabled store is
     /// cleared under the orphan's own launch; the hub row goes only after both stores
     /// cleared. A refused launch, a failed clear or a failed purge keeps that orphan for a
-    /// later pass and never stops the sweep. Only the orphan list's own error does.
+    /// later pass and never stops the sweep. Only the orphan list's own error does, and a
+    /// stopped job before its next orphan.
     fn sweep_orphans(
         &self,
+        ctx: &JobCtx,
         stores: ProjectionStores,
         launch: &dyn MaintenanceLaunch,
         commands: &dyn SweepCommands,
         report: &mut SweepReport,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), MaintenanceError> {
         if !stores.graph && !stores.embedding {
             log::debug!("Orphaned code-index sweep skipped: both projection stores are disabled");
             return Ok(());
         }
         let (mut purged, mut failed) = (0_usize, 0_usize);
         for project_id in self.store.orphans()? {
-            let Ok(env) = launch.open(&project_id, LAUNCH_TIMEOUT) else {
-                log::warn!(
-                    "Orphaned code-index project {project_id} projection cleanup failed: its \
-                     launch could not be opened; retaining for retry"
-                );
-                failed += 1;
-                report.failed.push(project_id);
-                continue;
+            ctx.checkpoint().map_err(MaintenanceError::Interrupted)?;
+            let lease = match launch.open(&project_id, LAUNCH_TIMEOUT) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    log::warn!(
+                        "Orphaned code-index project {project_id} projection cleanup failed: its \
+                         launch could not be opened; retaining for retry"
+                    );
+                    self.record(
+                        MaintenanceEvent::OrphanProjectionCleanup,
+                        &project_id,
+                        "LaunchRefused",
+                        &error,
+                    );
+                    failed += 1;
+                    report.failed.push(project_id);
+                    continue;
+                }
             };
             let mut outcome = ClearOutcome::Cleared;
             if stores.graph {
-                outcome = commands.graph_clear_orphan(&project_id, &env);
+                outcome = commands.graph_clear_orphan(&project_id, lease.env());
             }
             if stores.embedding && outcome == ClearOutcome::Cleared {
-                outcome = commands.vector_clear_orphan(&project_id, &env);
+                outcome = commands.vector_clear_orphan(&project_id, lease.env());
             }
-            drop(env);
+            if let Err(error) = lease.release() {
+                log::warn!("Orphaned code-index project {project_id}: {error}");
+            }
             match outcome {
                 ClearOutcome::Cleared => {}
                 ClearOutcome::NoLongerOrphaned => {
@@ -476,6 +514,12 @@ impl MaintenanceSweep {
                          retaining for retry: {}",
                         shown(&failure)
                     );
+                    self.record(
+                        MaintenanceEvent::OrphanProjectionCleanup,
+                        &project_id,
+                        "ProjectionFailure",
+                        &failure.detail,
+                    );
                     failed += 1;
                     report.failed.push(project_id);
                     continue;
@@ -489,9 +533,15 @@ impl MaintenanceSweep {
                 continue;
             }
             match self.store.purge_orphan(&project_id) {
-                Err(_) => {
+                Err(error) => {
                     log::warn!(
                         "Orphaned code-index project {project_id} purge failed; retaining for retry"
+                    );
+                    self.record(
+                        MaintenanceEvent::OrphanPurge,
+                        &project_id,
+                        "StoreError",
+                        &error.to_string(),
                     );
                     failed += 1;
                     report.failed.push(project_id);
@@ -532,13 +582,14 @@ impl MaintenanceSweep {
     /// its last selector may be gone, so sweep again.
     pub(super) fn after_unregistered_reconcile(
         &self,
+        ctx: &JobCtx,
         pass: &SweepPass,
         launch: Option<&dyn MaintenanceLaunch>,
         report: &mut SweepReport,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), MaintenanceError> {
         match (launch, self.commands.as_deref()) {
             (Some(launch), Some(commands)) => {
-                self.sweep_orphans(pass.stores, launch, commands, report)
+                self.sweep_orphans(ctx, pass.stores, launch, commands, report)
             }
             _ => Ok(()),
         }
@@ -572,12 +623,13 @@ impl MaintenanceSweep {
     /// listed ids and sweeps again when any was adopted.
     pub(super) fn finish(
         &self,
+        ctx: &JobCtx,
         pass: SweepPass,
         launch: Option<&dyn MaintenanceLaunch>,
         breaker: &SharedBreaker,
         active_local_ids: &[String],
         report: &mut SweepReport,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), MaintenanceError> {
         let (Some(launch), Some(commands)) = (launch, self.commands.as_deref()) else {
             return Ok(());
         };
@@ -597,7 +649,7 @@ impl MaintenanceSweep {
             adopted.len()
         );
         report.adopted.extend(adopted);
-        self.sweep_orphans(pass.stores, launch, commands, report)
+        self.sweep_orphans(ctx, pass.stores, launch, commands, report)
     }
 
     /// `_list_graph_projects_without_root` (maintenance.py:254-292): the first target whose
@@ -619,32 +671,34 @@ impl MaintenanceSweep {
             if !gate().should_attempt() {
                 break;
             }
-            let Ok(env) = launch.open(&project_id, LAUNCH_TIMEOUT) else {
+            let Ok(lease) = launch.open(&project_id, LAUNCH_TIMEOUT) else {
                 gate().record_inconclusive();
                 log::warn!("Graph namespace listing launch failed for {project_id}");
                 continue;
             };
-            return Ok(
-                match commands.graph_projects(ListTarget::ProjectId(&project_id), &env) {
-                    Ok(ids) => {
-                        gate().record_success();
-                        ids
+            let listed = commands.graph_projects(ListTarget::ProjectId(&project_id), lease.env());
+            if let Err(error) = lease.release() {
+                log::warn!("Graph namespace listing for {project_id}: {error}");
+            }
+            return Ok(match listed {
+                Ok(ids) => {
+                    gate().record_success();
+                    ids
+                }
+                Err(failure) => {
+                    if failure.kind == FailureKind::ConfigUnavailable {
+                        gate().record_failure();
+                    } else {
+                        gate().record_inconclusive();
                     }
-                    Err(failure) => {
-                        if failure.kind == FailureKind::ConfigUnavailable {
-                            gate().record_failure();
-                        } else {
-                            gate().record_inconclusive();
-                        }
-                        log::warn!(
-                            "Listing code-index graph projects failed; adopting none this pass: \
+                    log::warn!(
+                        "Listing code-index graph projects failed; adopting none this pass: \
                              {}",
-                            shown(&failure)
-                        );
-                        Vec::new()
-                    }
-                },
-            );
+                        shown(&failure)
+                    );
+                    Vec::new()
+                }
+            });
         }
         Ok(self.list_in_daemon())
     }

@@ -340,5 +340,25 @@ impl SyncHub {
     }
 }
 
+impl Drop for SyncHub {
+    /// Closes an open connection on a thread of its own. The synchronous client blocks on its
+    /// own runtime as it drops, which panics on a thread already driving one, and the daemon
+    /// drops an idle periodic step there.
+    fn drop(&mut self) {
+        let slot = self
+            .conn
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(conn) = slot.take() {
+            // A thread that cannot start drops its closure here, so the connection leaks then
+            // instead of panicking.
+            let conn = std::mem::ManuallyDrop::new(conn);
+            let _ = std::thread::Builder::new()
+                .name("code-index-hub-close".to_owned())
+                .spawn(move || drop(std::mem::ManuallyDrop::into_inner(conn)));
+        }
+    }
+}
+
 #[cfg(all(test, gcode_postgres_tests))]
 mod tests;

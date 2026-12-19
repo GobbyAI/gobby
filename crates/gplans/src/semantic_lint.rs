@@ -28,6 +28,7 @@ pub use inventory::{
 pub use ordering::{
     lint_dependency_resolution, lint_derived_carriers, lint_shared_target_ordering,
 };
+pub(crate) use production_size::is_hand_written_file;
 pub use production_size::{
     PRODUCTION_SIZE_CEILING, PRODUCTION_SIZE_GROWTH_THRESHOLD, ProjectedDeletion, git_blob_id,
     is_production_source_path, production_line_count, project_delete_lines,
