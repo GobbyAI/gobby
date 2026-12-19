@@ -3,6 +3,7 @@
 pub mod generations;
 pub mod release;
 pub mod restore;
+pub mod signing;
 pub mod stage;
 pub mod stamps;
 pub mod swap;

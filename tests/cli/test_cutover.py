@@ -5,7 +5,9 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tomllib
+import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,6 +30,8 @@ from gobby.cli import (
 )
 from gobby.cli._daemon_protected_runs import ProtectedRunsUnknown
 from gobby.cli.cutover import CutoverOutcome
+from gobby.config import codesign
+from gobby.config.codesign import CodesignIdentity
 from gobby.install import bin_freshness_promotion, bin_set_coherence
 from gobby.install.bin_generations import GenerationStoreError, retain_outgoing
 from gobby.install.bin_release_identity import current_hold_token, release_identity_path
@@ -383,9 +387,17 @@ def _with_client(
     return cutover_module._Build(artifacts, client, companions or {})
 
 
-def _sign_into(monkeypatch: pytest.MonkeyPatch, signed: list[str]) -> None:
-    def sign(binary: Path) -> None:
+def _sign_into(
+    monkeypatch: pytest.MonkeyPatch,
+    signed: list[str],
+    identities: list[tuple[str, str | None]] | None = None,
+) -> None:
+    """Replace every signer with a fake that records the member and the identity it got."""
+
+    def sign(binary: Path, identity: CodesignIdentity | None = None, **_: object) -> None:
         signed.append(binary.name)
+        if identities is not None:
+            identities.append((binary.name, None if identity is None else identity.value))
 
     monkeypatch.setattr(bin_set_coherence, "_codesign_workspace_binary", sign)
     for module in (install_setup_gclient, install_setup_gmcp, install_setup_gterm):
@@ -467,6 +479,124 @@ def test_run_cutover_builds_and_promotes_through_shared_set_path(
     assert restarted == [(bin_dir / "gdaemon").read_bytes()]
 
 
+# Signing identity (#26814): the cutover resolves bootstrap.yaml codesign_identity once, before
+# the stop, and every signer in the cutover, companions included, gets that one value.
+
+_darwin_only = pytest.mark.skipif(sys.platform != "darwin", reason="identity signing is macOS-only")
+_SENTINEL = "SENTINEL-CUTOVER-IDENTITY"
+
+
+def _identity_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str) -> Path:
+    home = tmp_path / "identity-home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("GOBBY_HOME", str(home))
+    path = home / "bootstrap.yaml"
+    _write_identity_bootstrap(path, content)
+    return path
+
+
+def _write_identity_bootstrap(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o600)
+
+
+def _identity_cutover_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, dict[str, Path]]:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    artifacts = _artifacts(root, _identity(420))
+    build = _with_client(root, artifacts)
+    _git(root, "add", "-A")
+    _git(root, "commit", "--no-gpg-sign", "-q", "-m", "initial")
+    old_client = bin_dir / "gclient"
+    _write_stub(old_client, {}, "0.4.0")
+    os.utime(old_client, (1_000_000_000, 1_000_000_000))
+    monkeypatch.setattr(bin_freshness_promotion, "_workspace_crates_root", lambda: root / "crates")
+    monkeypatch.setattr(cutover_module, "_build_artifacts", lambda _root: build)
+    monkeypatch.setattr(cutover_module, "_platform_target", lambda: "test-target")
+    monkeypatch.setattr(
+        cutover_module,
+        "resolve_native_bin",
+        lambda name: str(bin_dir / name) if name == "gdaemon" else None,
+    )
+    return root, bin_dir, artifacts
+
+
+@_darwin_only
+def test_run_cutover_refuses_an_invalid_signing_identity_before_the_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    root, bin_dir, _artifacts_built = _identity_cutover_setup(tmp_path, monkeypatch)
+    _identity_home(tmp_path, monkeypatch, f'codesign_identity: "-{_SENTINEL}"\n')
+    signed: list[str] = []
+    _sign_into(monkeypatch, signed)
+    before = sorted(path.name for path in bin_dir.iterdir())
+    stops: list[str] = []
+
+    def stop() -> bool:
+        stops.append("stop")
+        return True
+
+    with pytest.raises(cutover_module.CutoverError) as raised:
+        cutover_module.run_cutover(
+            root,
+            bin_dir,
+            stop_daemon=stop,
+            start_daemon=pytest.fail,
+            start_refusal=lambda _candidate: None,
+        )
+
+    assert str(raised.value) == (
+        "refusing to promote: bootstrap.yaml codesign_identity refused: leading_dash"
+    )
+    assert stops == []
+    assert signed == []
+    assert sorted(path.name for path in bin_dir.iterdir()) == before
+    rendered = "".join(traceback.format_exception(raised.value))
+    assert _SENTINEL not in rendered
+    assert _SENTINEL not in caplog.text
+
+
+@_darwin_only
+def test_run_cutover_signs_every_member_with_the_identity_read_before_the_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    root, bin_dir, _artifacts_built = _identity_cutover_setup(tmp_path, monkeypatch)
+    path = _identity_home(tmp_path, monkeypatch, f"codesign_identity: {_SENTINEL}-PRE\n")
+    signed: list[str] = []
+    identities: list[tuple[str, str | None]] = []
+    _sign_into(monkeypatch, signed, identities)
+    reads: list[Path] = []
+    real_read = codesign.read_codesign_identity
+
+    def spy(read_path: Path) -> CodesignIdentity | None:
+        reads.append(read_path)
+        return real_read(read_path)
+
+    monkeypatch.setattr(codesign, "read_codesign_identity", spy)
+
+    def stop() -> bool:
+        # The key changes after the preflight read; no signer may see the new value.
+        _write_identity_bootstrap(path, f"codesign_identity: {_SENTINEL}-POST\n")
+        return True
+
+    outcome = cutover_module.run_cutover(
+        root,
+        bin_dir,
+        stop_daemon=stop,
+        start_daemon=lambda: None,
+        start_refusal=lambda _candidate: None,
+    )
+
+    assert outcome == CutoverOutcome()
+    assert identities == [(name, f"{_SENTINEL}-PRE") for name in [*SET_MEMBERS, "gclient"]]
+    assert reads == [path]
+    assert _SENTINEL not in caplog.text
+
+
 def test_run_cutover_fails_closed_when_resolved_gdaemon_differs_from_pin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -480,7 +610,7 @@ def test_run_cutover_fails_closed_when_resolved_gdaemon_differs_from_pin(
     monkeypatch.setattr(cutover_module, "_build_artifacts", lambda _root: _set_only(artifacts))
     monkeypatch.setattr(cutover_module, "_platform_target", lambda: "test-target")
     monkeypatch.setattr(cutover_module, "resolve_native_bin", lambda _name: str(stale_gdaemon))
-    monkeypatch.setattr(bin_set_coherence, "_codesign_workspace_binary", lambda _path: None)
+    _sign_into(monkeypatch, [])
 
     with pytest.raises(cutover_module.CutoverError) as exc_info:
         cutover_module.run_cutover(

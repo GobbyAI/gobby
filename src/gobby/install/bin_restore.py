@@ -20,6 +20,11 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from gobby.config.codesign import (
+    CodesignIdentity,
+    CodesignIdentityError,
+    resolve_codesign_identity,
+)
 from gobby.install import bin_freshness_promotion as promotion
 from gobby.install.bin_generations import (
     GCLIENT_ALIAS,
@@ -120,6 +125,11 @@ def run_restore(
     refusal = restore_refusal(bin_dir, generation, members, hold_token=hold_token, now=moment)
     if refusal is not None:
         raise RestoreError(f"refusing to restore: {refusal}")
+    # Read once, before the stop; the signer gets this value even if the file changes later.
+    try:
+        signing_identity = resolve_codesign_identity()
+    except CodesignIdentityError as exc:
+        raise RestoreError(f"refusing to restore: {exc}") from exc
     staging = _copy_out(generation, members)
     try:
         refusal = _release_refusal(bin_dir, generation, members, staging, hold_token)
@@ -140,6 +150,7 @@ def run_restore(
             start_daemon=start_daemon,
             verify_restart_target=verify_restart_target,
             moment=moment,
+            signing_identity=signing_identity,
         )
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -322,6 +333,7 @@ def _replace_after_stop(
     start_daemon: Callable[[], None],
     verify_restart_target: Callable[[Path], None],
     moment: datetime,
+    signing_identity: CodesignIdentity | None,
 ) -> RestoreOutcome:
     """Replace the members with the copies, verify them, then start the daemon again."""
     replaced: list[str] = []
@@ -330,7 +342,7 @@ def _replace_after_stop(
         moved_aside = _move_aside_unverified(bin_dir, members, moment)
         outgoing = {name: _installed_version(bin_dir, name) for name in members}
         with promotion_hold_token(hold_token):
-            _promote(bin_dir, generation, staging, members, replaced)
+            _promote(bin_dir, generation, staging, members, replaced, signing_identity)
         restored = _verify_members(bin_dir, generation, members)
         burned = _burn_outgoing(bin_dir, generation, restored, outgoing, moment)
         if "gdaemon" in members:
@@ -386,8 +398,11 @@ def _promote(
     staging: Path,
     members: Sequence[str],
     replaced: list[str],
+    signing_identity: CodesignIdentity | None,
 ) -> None:
     """Promote the copies: the stamped-set members together, then each other member alone.
+
+    The stamped-set members are signed with `signing_identity`, read before the stop.
 
     Each promoted member's sidecars are restored as soon as its copy is in place, under the store
     lock, so a capture never pairs the restored bytes with the outgoing sidecars. A member whose
@@ -406,6 +421,7 @@ def _promote(
                 # written for it here. Its own --version writes the stamp beside the install, and
                 # _verify_members runs that after the swap.
                 allow_unstamped_ghook=True,
+                identity=signing_identity,
             )
         except BinarySetCoherenceError as exc:
             # A set that fails part-way has already replaced the members it names, whether or not

@@ -336,7 +336,7 @@ pub(crate) fn run_command(
     }
 }
 
-fn json_report(project_id: &str, collection: &str, report: &Inventory) -> Value {
+pub(crate) fn json_report(project_id: &str, collection: &str, report: &Inventory) -> Value {
     let orphans: serde_json::Map<String, Value> = report
         .orphans
         .iter()
@@ -514,7 +514,7 @@ fn synced_missing_ids(missing: &BTreeMap<MissingClass, MissingGroup>) -> Vec<Str
     .collect()
 }
 
-fn json_apply_report(
+pub(crate) fn json_apply_report(
     project_id: &str,
     collection: &str,
     receipt_path: &Path,

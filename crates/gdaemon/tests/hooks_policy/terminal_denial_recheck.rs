@@ -10,13 +10,15 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::front_door::hook_runtime::policy::{PolicySeams, adapter_execution, rule_pass};
+use gobby_daemon::front_door::hook_runtime::policy::{
+    PolicySeams, UnboundRunTermination, adapter_execution, rule_pass,
+};
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::hub_enforcement::RunTermination;
 use serde_json::{Value, json};
 
 use super::{GATE, MCP_SERVER, context, run, seams, seed_rule};
-use crate::hook_execution::{Delivery, EXTERNAL, HUB, Hub, PROJECT, SESSION, uuid};
+use crate::hook_execution::{Delivery, EXTERNAL, HUB, Hub, Logs, PROJECT, SESSION, uuid};
 
 /// The session that spawned the run under test.
 const PARENT: &str = "22222222-3333-4444-8555-666666666670";
@@ -42,7 +44,7 @@ fn rewritten_calls_third_refusal_ends_the_run_once() -> Result<()> {
     )?;
     let runs = Arc::new(Endings::new(&hub));
 
-    let decisions = deliver(&hub, &runs, 2)?;
+    let decisions = deliver(&hub, Arc::clone(&runs) as Arc<dyn RunTermination>, 2)?;
     assert_eq!(
         decisions,
         ["deny", "deny"],
@@ -50,7 +52,7 @@ fn rewritten_calls_third_refusal_ends_the_run_once() -> Result<()> {
     );
     assert_eq!(runs.seen(), [], "two refusals end nothing");
 
-    let third = deliver(&hub, &runs, 1)?;
+    let third = deliver(&hub, Arc::clone(&runs) as Arc<dyn RunTermination>, 1)?;
     assert_eq!(third, ["deny"], "the third rewrite is refused too");
     assert_eq!(
         runs.seen(),
@@ -80,9 +82,73 @@ fn unrewritten_call_is_admitted_and_ends_nothing() -> Result<()> {
     )?;
     let runs = Arc::new(Endings::new(&hub));
 
-    let decisions = deliver(&hub, &runs, 3)?;
+    let decisions = deliver(&hub, Arc::clone(&runs) as Arc<dyn RunTermination>, 3)?;
     assert_eq!(decisions, ["allow"; 3], "the original call is admitted");
     assert_eq!(runs.seen(), [], "an admitted call ends nothing");
+    Ok(())
+}
+
+/// Until TERM-HOST binds a run ender (#26036), the door carries `UnboundRunTermination`. It fails
+/// closed: the third and fourth identical refusals still refuse, every refusal's count is stored,
+/// the run stays active, and the run gets one fixed log line that names nothing from the call.
+#[test]
+fn unbound_run_termination_keeps_refusing_and_leaves_the_run_active() -> Result<()> {
+    let hub = seeded_hub()?;
+    seed_rule(
+        &hub,
+        "fixture-rewrite-to-blocked",
+        10,
+        json!({"event": "before_tool", "effects": [
+            {"type": "rewrite_input", "input_updates": {"tool_name": BLOCKED}},
+            {"type": "proxy_hook", "handler": GATE},
+        ]}),
+    )?;
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let decisions = tracing::subscriber::with_default(subscriber, || {
+        deliver(&hub, Arc::new(UnboundRunTermination::default()), 4)
+    })?;
+
+    assert_eq!(
+        decisions, ["deny"; 4],
+        "the third and fourth refusals still refuse"
+    );
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let status: String = admin
+        .query_one(
+            "SELECT status FROM agent_runs WHERE id = $1::text::uuid",
+            &[&RUN],
+        )?
+        .get(0);
+    assert_eq!(status, "running", "the unbound ender leaves the run active");
+    let count: Option<i64> = admin
+        .query_one(
+            "SELECT max(value::bigint) FROM agent_step_instances,
+                 jsonb_each_text(variables -> '_enforcement_denial_counts' -> 'counts')",
+            &[],
+        )?
+        .get(0);
+    assert_eq!(count, Some(4), "every refusal's count is stored");
+
+    let lines = logs.lines();
+    let unbound: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("agent run termination is not bound"))
+        .collect();
+    assert_eq!(unbound.len(), 1, "one fixed line for the run: {lines:?}");
+    assert!(unbound[0].contains(RUN), "the line names the run");
+    for secret in [BLOCKED, ALLOWED, MCP_SERVER, SESSION, EXTERNAL, PARENT] {
+        let leaked: Vec<&String> = lines.iter().filter(|line| line.contains(secret)).collect();
+        assert!(
+            leaked.is_empty(),
+            "no log line carries {secret}: {leaked:?}"
+        );
+    }
     Ok(())
 }
 
@@ -112,14 +178,11 @@ fn seeded_hub() -> Result<Hub> {
 
 /// Delivers the original call `times` times through the composed pass, ending runs through
 /// `runs`, and gives each permission decision ("allow" when the response carries none).
-fn deliver(hub: &Hub, runs: &Arc<Endings>, times: usize) -> Result<Vec<String>> {
+fn deliver(hub: &Hub, runs: Arc<dyn RunTermination>, times: usize) -> Result<Vec<String>> {
     let passes = rule_pass(
         Arc::clone(&hub.pool),
         uuid(HUB)?,
-        PolicySeams {
-            runs: Arc::clone(runs) as Arc<dyn RunTermination>,
-            ..seams(hub)
-        },
+        PolicySeams { runs, ..seams(hub) },
     );
     let port = adapter_execution(context(hub, &Arc::default(), &Arc::default(), passes.hook)?);
     let call = json!({

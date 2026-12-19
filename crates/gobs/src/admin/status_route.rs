@@ -22,12 +22,12 @@
 //!   as Python's name-keyed dict does), `mcp_tools_cached` sums their tools, and Python's
 //!   in-process internal registries are absent. If that hub read fails the map is empty
 //!   and the count zero.
-//! - `postgres.preload_libraries` is the reply's (`[]` when absent, not a list, or with no
-//!   reply): the serve pool's runtime role cannot read the superuser-only
-//!   `shared_preload_libraries` setting, and native gains its own read of it before
-//!   CP-WAVE5-CUT (coordinator ruling db3cb7cc).
 //! - `postgres.dsn_host` is the reply's (null with none). A failed postgres read reports
 //!   `DatabaseError`, where Python names the exception class.
+//! - `postgres.preload_libraries` is read through the definer function migration 511
+//!   creates, since the runtime role cannot read that superuser-only setting itself. When
+//!   that call fails the list is the reply's (`[]` when absent, not a list, or with no
+//!   reply), and no error detail reaches the body.
 //! - The hub reads and the Python call run concurrently under one 2.25 s deadline, each
 //!   hub statement bounded to 1.0 s.
 
@@ -79,6 +79,9 @@ struct Hub {
     dsn_db: String,
     extensions: Map<String, Value>,
     indexes: Vec<(String, bool)>,
+    /// The hub's `shared_preload_libraries`, split as Python splits it, or `None` when the
+    /// reader call failed.
+    preload: Option<Vec<String>>,
     /// The backend-down MCP rows, or `None` when that read failed.
     mcp: Option<Vec<McpRow>>,
 }
@@ -135,15 +138,14 @@ pub(crate) async fn serve(state: &AdminState, parts: &Parts, reach: Reach) -> Re
         .and_then(|postgres| postgres.get("dsn_host"))
         .cloned()
         .unwrap_or(Value::Null);
-    // The serve pool's runtime role cannot read `shared_preload_libraries`, so the list
-    // is the reply's until native reads that one setting (ruling db3cb7cc).
-    let preload = reply_postgres
+    // Python's list stands in only when the hub's reader call fails.
+    let reply_preload = reply_postgres
         .and_then(|postgres| postgres.get("preload_libraries"))
         .filter(|preload| preload.is_array())
         .cloned()
         .unwrap_or_else(|| json!([]));
     let postgres = match hub {
-        Ok(hub) => postgres_block(hub, dsn_host, preload, verification),
+        Ok(hub) => postgres_block(hub, dsn_host, reply_preload, verification),
         Err(Miss::TimedOut) => {
             timed_out.push(json!("postgres"));
             json!({"status": "unknown", "available": null, "healthy": null,
@@ -318,6 +320,10 @@ async fn read_hub(pool: Option<&Pool>) -> Result<Hub, Miss> {
     .await?;
     let symbols_present = row.get::<_, Option<String>>(0).is_some();
     let content_present = row.get::<_, Option<String>>(1).is_some();
+    let preload = bounded(client.query_one("SELECT gobby_shared_preload_libraries()", &[]))
+        .await
+        .ok()
+        .map(|row| split_preload(row.get::<_, Option<String>>(0).as_deref()));
     let mcp = bounded(client.query(
         "SELECT s.name, COALESCE(s.enabled, false), s.transport,
                 (SELECT count(*) FROM tools t WHERE t.mcp_server_id = s.id)
@@ -335,13 +341,25 @@ async fn read_hub(pool: Option<&Pool>) -> Result<Hub, Miss> {
         dsn_db,
         extensions,
         indexes: vec![(symbols, symbols_present), (content, content_present)],
+        preload,
         mcp,
     })
 }
 
+/// `_preload_libraries`: split on commas, trim each name, drop empties.
+fn split_preload(setting: Option<&str>) -> Vec<String> {
+    setting
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// `_postgres_status_from_database` with `bm25_index_presence`, then the verification
 /// `_get_postgres_dashboard_status` attaches.
-fn postgres_block(hub: Hub, dsn_host: Value, preload: Value, verification: Value) -> Value {
+fn postgres_block(hub: Hub, dsn_host: Value, reply_preload: Value, verification: Value) -> Value {
     let all_present = hub.indexes.iter().all(|(_, present)| *present);
     // A recorded verification whose `healthy` is falsy marks the code index unhealthy.
     let verified_unhealthy = verification
@@ -360,7 +378,7 @@ fn postgres_block(hub: Hub, dsn_host: Value, preload: Value, verification: Value
         "dsn_db": hub.dsn_db,
         "healthy": true,
         "extensions": hub.extensions,
-        "preload_libraries": preload,
+        "preload_libraries": hub.preload.map_or(reply_preload, |preload| json!(preload)),
         "code_index": {
             "healthy": all_present && !verified_unhealthy,
             "repair_command": "gobby postgres repair-code-index",
