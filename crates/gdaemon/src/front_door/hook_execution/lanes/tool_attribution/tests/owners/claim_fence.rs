@@ -6,7 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio_postgres::IsolationLevel;
+use gobby_core::postgres_pool::TransactionError;
+use tokio_postgres::{IsolationLevel, error::SqlState};
 
 use super::*;
 
@@ -210,5 +211,54 @@ async fn a_harmless_update_during_the_settlement_keeps_the_task() -> anyhow::Res
     );
     assert!(stored["session_unclaimed_edits"].is_null(), "{stored}");
     assert!(tried, "the settlement never tried to hold the task row");
+    Ok(())
+}
+
+/// `SKIP LOCKED` skips a locked row, but still waits for a locked table.
+#[tokio::test]
+async fn a_claim_query_that_cannot_run_ends_the_settlement_and_stores_nothing() -> anyhow::Result<()>
+{
+    let fixture = Fixture::new().await?;
+    let lanes = lanes(&fixture, None);
+    let event = written_call(&fixture, &lanes).await?;
+    let receipts = receipts(&lanes, LOCAL);
+    let had_edits = async || -> anyhow::Result<Option<bool>> {
+        Ok(fixture
+            .pool
+            .get()
+            .await?
+            .query_one("SELECT had_edits FROM sessions WHERE id = $1", &[&OWNER])
+            .await?
+            .get(0))
+    };
+    let before = (fixture.variables(OWNER).await?, had_edits().await?);
+    let mut client = fixture.pool.get().await?;
+    let blocker = client.transaction().await?;
+    blocker
+        .batch_execute("LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE")
+        .await?;
+
+    let error = tokio::time::timeout(
+        HUNG,
+        receipts.record_worktree_shell_writes(&event, &OWNER, None),
+    )
+    .await
+    .context("the settlement waited for the table")?
+    .expect_err("the settlement recorded an edit without reading the claim");
+
+    // The table is still locked here.
+    let after = (fixture.variables(OWNER).await?, had_edits().await?);
+    blocker.rollback().await?;
+    let code = match error.downcast_ref() {
+        Some(TransactionError::Server(error)) => error.code(),
+        _ => None,
+    };
+    assert!(
+        [&SqlState::LOCK_NOT_AVAILABLE, &SqlState::QUERY_CANCELED]
+            .map(Some)
+            .contains(&code),
+        "{error:#}"
+    );
+    assert_eq!(after, before);
     Ok(())
 }
