@@ -18,6 +18,7 @@ use gobby_tasks::mcp::{CloseCandidateServices, close_candidate_fragments};
 use sha2::{Digest, Sha256};
 
 use super::commit_links::UNREACHABLE;
+use super::update::armed_update_registry;
 use super::*;
 
 /// Collects this family's log events on the thread it is the default for.
@@ -599,32 +600,157 @@ fn closing_the_last_child_archives_its_ancestor_epics_plan() -> Result<()> {
     database_url_for_tests()?;
     with_database_url(async |url, client| {
         let registry = close_effects_registry(&client, &url).await?;
-        let plan = ".gobby/plans/fixture.md";
-        let completed = ".gobby/plans/completed/fixture.md";
-        let (checkout, coverage) = epic_plan_checkout(&client, plan).await?;
-        client
-            .execute(
-                "UPDATE tasks SET parent_task_id = $1::text::uuid WHERE id = $2::text::uuid",
-                &[&LINK_TASK, &LINK_OTHER_TASK],
-            )
-            .await?;
+        let (checkout, coverage) = last_child_of_an_epic(&client).await?;
         let request = json!({"task_id": LINK_OTHER_TASK});
         let response = call_close_tool(&registry, "close_task", LINK_CALLER, request).await?;
         assert_eq!(response["closed"], true, "{response}");
-        let row = client
-            .query_one(
-                "SELECT t.closed_at IS NOT NULL, plan.state, plan.plan_path
-                 FROM tasks t JOIN plans plan ON plan.project_id = t.project_id
-                 WHERE t.id = $1::text::uuid AND plan.plan_id = 'fixture'",
-                &[&LINK_TASK],
+        assert_epic_plan_archived(&client, &coverage).await?;
+        assert!(!checkout.0.join(EPIC_PLAN).exists());
+        assert!(checkout.0.join(COMPLETED_EPIC_PLAN).is_file());
+        Ok(())
+    })
+}
+
+const EPIC_PLAN: &str = ".gobby/plans/fixture.md";
+const COMPLETED_EPIC_PLAN: &str = ".gobby/plans/completed/fixture.md";
+
+/// [`epic_plan_checkout`] with the other task as the epic's only child.
+async fn last_child_of_an_epic(client: &Client) -> Result<(CloseCheckout, PathBuf)> {
+    let fixture = epic_plan_checkout(client, EPIC_PLAN).await?;
+    client
+        .execute(
+            "UPDATE tasks SET parent_task_id = $1::text::uuid WHERE id = $2::text::uuid",
+            &[&LINK_TASK, &LINK_OTHER_TASK],
+        )
+        .await?;
+    Ok(fixture)
+}
+
+/// The epic is closed, its plan row archived under `completed/` and its coverage removed.
+async fn assert_epic_plan_archived(client: &Client, coverage: &Path) -> Result<()> {
+    let row = client
+        .query_one(
+            "SELECT t.closed_at IS NOT NULL, plan.state, plan.plan_path,
+                    plan.archived_at IS NOT NULL
+             FROM tasks t JOIN plans plan ON plan.project_id = t.project_id
+             WHERE t.id = $1::text::uuid AND plan.plan_id = 'fixture'",
+            &[&LINK_TASK],
+        )
+        .await?;
+    assert!(row.get::<_, bool>(0), "the epic stayed open");
+    assert_eq!(row.get::<_, String>(1), "archived");
+    assert_eq!(row.get::<_, String>(2), COMPLETED_EPIC_PLAN);
+    assert!(row.get::<_, bool>(3), "the archive has no time");
+    assert!(!coverage.exists(), "the coverage manifest stayed");
+    Ok(())
+}
+
+/// The epic is closed and its plan row, path and coverage are as they were.
+async fn assert_epic_plan_untouched(client: &Client, coverage: &Path) -> Result<()> {
+    let row = client
+        .query_one(
+            "SELECT t.closed_at IS NOT NULL, plan.state, plan.plan_path,
+                    plan.archived_at IS NULL
+             FROM tasks t JOIN plans plan ON plan.project_id = t.project_id
+             WHERE t.id = $1::text::uuid AND plan.plan_id = 'fixture'",
+            &[&LINK_TASK],
+        )
+        .await?;
+    assert!(row.get::<_, bool>(0), "the epic stayed open");
+    assert_eq!(row.get::<_, String>(1), "active");
+    assert_eq!(row.get::<_, String>(2), EPIC_PLAN);
+    assert!(row.get::<_, bool>(3), "the plan has an archive time");
+    assert!(coverage.is_file(), "the coverage manifest was removed");
+    Ok(())
+}
+
+/// Python leaves the plan of a closed epic as it is when the plan file is missing:
+/// `storage/plans.py:301-303` calls `_relative_plan_path`, which raises at `:396-400` before any
+/// change, and `hooks/event_handlers/_plan.py:26-33` catches it.
+#[test]
+fn a_named_epics_plan_without_its_file_is_left_as_it_is() -> Result<()> {
+    database_url_for_tests()?;
+    with_database_url(async |url, client| {
+        let registry = close_effects_registry(&client, &url).await?;
+        let (checkout, coverage) = epic_plan_checkout(&client, EPIC_PLAN).await?;
+        fs::remove_file(checkout.0.join(EPIC_PLAN))?;
+        let request = json!({"task_id": LINK_TASK});
+        let response = call_close_tool(&registry, "close_task", LINK_CALLER, request).await?;
+        assert_eq!(response["closed"], true, "{response}");
+        assert_epic_plan_untouched(&client, &coverage).await?;
+        assert!(!checkout.0.join(EPIC_PLAN).exists());
+        assert!(!checkout.0.join(COMPLETED_EPIC_PLAN).exists());
+        Ok(())
+    })
+}
+
+/// Here the file was moved to `completed/` before the close; it stays there, unchanged.
+#[test]
+fn an_ancestor_epics_plan_whose_file_was_moved_is_left_as_it_is() -> Result<()> {
+    database_url_for_tests()?;
+    with_database_url(async |url, client| {
+        let registry = close_effects_registry(&client, &url).await?;
+        let (checkout, coverage) = last_child_of_an_epic(&client).await?;
+        let completed = checkout.0.join(COMPLETED_EPIC_PLAN);
+        fs::create_dir_all(checkout.0.join(".gobby/plans/completed"))?;
+        fs::rename(checkout.0.join(EPIC_PLAN), &completed)?;
+        let request = json!({"task_id": LINK_OTHER_TASK});
+        let response = call_close_tool(&registry, "close_task", LINK_CALLER, request).await?;
+        assert_eq!(response["closed"], true, "{response}");
+        assert_epic_plan_untouched(&client, &coverage).await?;
+        assert!(!checkout.0.join(EPIC_PLAN).exists());
+        assert_eq!(fs::read_to_string(completed)?, "# Fixture plan\n");
+        Ok(())
+    })
+}
+
+/// Python archives the plan of each epic the delete or reparent of its last open child closes
+/// (`storage/tasks/_close.py::close_eligible_parent_chain`).
+#[test]
+fn deleting_the_last_child_archives_its_ancestor_epics_plan() -> Result<()> {
+    database_url_for_tests()?;
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        let registry = armed_delete_registry(&client, &url, &Vacated::new(true)).await?;
+        let (checkout, coverage) = last_child_of_an_epic(&client).await?;
+        let answer = registry
+            .call(
+                TASKS,
+                "delete_task",
+                session_context(LINK_OWNER, LINK_PROJECT),
+                json!({"task_id": "#2"}),
             )
             .await?;
-        assert!(row.get::<_, bool>(0), "the epic stayed open");
-        assert_eq!(row.get::<_, String>(1), "archived");
-        assert_eq!(row.get::<_, String>(2), completed);
-        assert!(!checkout.0.join(plan).exists());
-        assert!(!coverage.exists());
-        assert!(checkout.0.join(completed).is_file());
+        assert_eq!(
+            answer,
+            json!({"ref": "#2", "deleted_task_id": LINK_OTHER_TASK})
+        );
+        assert_epic_plan_archived(&client, &coverage).await?;
+        assert!(!checkout.0.join(EPIC_PLAN).exists());
+        assert!(checkout.0.join(COMPLETED_EPIC_PLAN).is_file());
+        Ok(())
+    })
+}
+
+#[test]
+fn reparenting_the_last_child_archives_its_ancestor_epics_plan() -> Result<()> {
+    database_url_for_tests()?;
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        let registry = armed_update_registry(&client, &url, &Vacated::new(true)).await?;
+        let (checkout, coverage) = last_child_of_an_epic(&client).await?;
+        let answer = registry
+            .call(
+                TASKS,
+                "update_task",
+                session_context(LINK_OWNER, LINK_PROJECT),
+                json!({"task_id": "#2", "parent_task_id": ""}),
+            )
+            .await?;
+        assert_eq!(answer, json!({}));
+        assert_epic_plan_archived(&client, &coverage).await?;
+        assert!(!checkout.0.join(EPIC_PLAN).exists());
+        assert!(checkout.0.join(COMPLETED_EPIC_PLAN).is_file());
         Ok(())
     })
 }
