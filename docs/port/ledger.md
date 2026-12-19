@@ -29,7 +29,7 @@ Parity waivers in `docs/contracts/parity-waivers.json` cite a changed behaviour 
 row; the row status is unchanged and the note reads `Waived`. `native-extension` rows are
 additive surfaces with no Python counterpart; their readiness comes from native tests alone.
 
-Public surfaces and evidence gates: 1110. Unclassified: 0.
+Public surfaces and evidence gates: 1111. Unclassified: 0.
 
 | Public surface | Rust status | Notes |
 | --- | --- | --- |
@@ -608,6 +608,7 @@ Public surfaces and evidence gates: 1110. Unclassified: 0.
 | `HTTP POST /api/internal/mcp-compat/tools/call` | delegated | Internal leg, not a public surface: gdaemon answers the prefix natively with an empty 404 (`crates/gdaemon/src/front_door/mod.rs`; proof `crates/gdaemon/tests/front_door.rs`). Python `src/gobby/servers/routes/mcp/endpoints/compat.py::create_compat_router` serves only gdaemon's loopback calls behind `CompatGate` (per-boot secret). Owner: #25964 GW-2; deleted with Python at S3-DELETE. |
 | `HTTP POST /api/internal/mcp-compat/tools/context` | delegated | Internal leg, not a public surface: gdaemon answers the prefix natively with an empty 404 (`crates/gdaemon/src/front_door/mod.rs`; proof `crates/gdaemon/tests/front_door.rs`). Python `src/gobby/servers/routes/mcp/endpoints/compat.py::create_compat_router` serves only gdaemon's loopback calls behind `CompatGate` (per-boot secret). Owner: #25964 GW-2; deleted with Python at S3-DELETE. |
 | `HTTP POST /api/internal/mcp-compat/tools/list` | delegated | Internal leg, not a public surface: gdaemon answers the prefix natively with an empty 404 (`crates/gdaemon/src/front_door/mod.rs`; proof `crates/gdaemon/tests/front_door.rs`). Python `src/gobby/servers/routes/mcp/endpoints/compat.py::create_compat_router` serves only gdaemon's loopback calls behind `CompatGate` (per-boot secret). Owner: #25964 GW-2; deleted with Python at S3-DELETE. |
+| `HTTP POST /api/internal/mcp-compat/tools/policy` | delegated | Internal leg, not a public surface: gdaemon answers the prefix natively with an empty 404 (`crates/gdaemon/src/front_door/mod.rs`; proof `crates/gdaemon/tests/front_door.rs`). Python `src/gobby/servers/routes/mcp/endpoints/compat_policy.py::create_policy_router` serves only gdaemon's loopback calls behind `CompatGate` (per-boot secret). Owner: #25964 GW-2; deleted with Python at S3-DELETE. |
 | `HTTP POST /api/internal/mcp-compat/tools/schema` | delegated | Internal leg, not a public surface: gdaemon answers the prefix natively with an empty 404 (`crates/gdaemon/src/front_door/mod.rs`; proof `crates/gdaemon/tests/front_door.rs`). Python `src/gobby/servers/routes/mcp/endpoints/compat.py::create_compat_router` serves only gdaemon's loopback calls behind `CompatGate` (per-boot secret). Owner: #25964 GW-2; deleted with Python at S3-DELETE. |
 | `HTTP POST /api/llm/chat/completions` | proxied | Blocked on #21568 item 8 (AI providers, LLM routing and local models): port Python handler `src/gobby/servers/routes/llm.py:280` to Rust embedding/LLM provider services and HTTP handlers; gdaemon still proxies this route. |
 | `HTTP POST /api/llm/generate` | proxied | Blocked on #21568 item 8 (AI providers, LLM routing and local models): port Python handler `src/gobby/servers/routes/llm.py:221` to Rust embedding/LLM provider services and HTTP handlers; gdaemon still proxies this route. |
