@@ -53,7 +53,7 @@ type SymbolRow = (&'static str, Option<&'static str>);
 
 /// The Python generator's fake index. `errors` names each failing read, and every usages read
 /// is recorded.
-struct Fake {
+struct Fake<'a> {
     /// Project id, path, content hash.
     files: &'static [(&'static str, &'static str, &'static str)],
     /// Project id, path, content hash, symbols.
@@ -64,12 +64,12 @@ struct Fake {
         &'static [SymbolRow],
     )],
     /// Project id, symbol id, consumer files.
-    usages: &'static [(&'static str, &'static str, &'static [&'static str])],
+    usages: &'a [(&'a str, &'a str, &'a [&'a str])],
     errors: &'static [&'static str],
     usage_reads: RefCell<Vec<String>>,
 }
 
-impl Fake {
+impl Fake<'_> {
     fn fail(&self, read: &str, project_id: &str, name: &str) -> Result<(), IndexReadError> {
         let read = format!("{read}:{project_id}:{name}");
         if self.errors.contains(&read.as_str()) {
@@ -79,7 +79,7 @@ impl Fake {
     }
 }
 
-impl SymbolIndexStorage for Fake {
+impl SymbolIndexStorage for Fake<'_> {
     fn get_file(
         &self,
         project_id: &str,
@@ -198,7 +198,7 @@ struct CoverageCase {
     blocking: bool,
     unchanged: &'static [(&'static str, &'static [&'static str])],
     targets: Vec<SymbolTarget>,
-    fake: Fake,
+    fake: Fake<'static>,
     expected: Vec<SymbolValidationIssue>,
     expected_usage_reads: &'static [&'static str],
 }
@@ -1603,6 +1603,34 @@ fn validate_consumer_coverage_matches_python() {
     report("validate_consumer_coverage", all.len(), &failed, &failures);
 }
 
+/// Python refuses an absolute consumer path before it joins it to the root, even when the path
+/// names a file inside the root.
+#[test]
+fn an_absolute_path_inside_the_root_is_not_a_consumer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = build_tree(dir.path()).join("repo");
+    let consumer = root.join("src/c.py");
+    assert!(consumer.is_file());
+    let storage = Fake {
+        files: &[(P1, "src/a.py", "h1")],
+        symbols: &[(P1, "src/a.py", "h1", &[("a", Some("id-a"))])],
+        usages: &[(P1, "id-a", &[&consumer.to_string_lossy()])],
+        errors: &[],
+        usage_reads: RefCell::default(),
+    };
+    let scope = SymbolValidationScope {
+        filesystem_root: root,
+        primary_project_id: P1.to_owned(),
+        parent_project_id: None,
+    };
+    let targets = [target("1.1", "src/a.py", Some("a"), false, "src/a.py::a")];
+    assert_eq!(
+        validate_consumer_coverage(&storage, &scope, &targets, &BTreeMap::new(), false),
+        vec![]
+    );
+    assert_eq!(*storage.usage_reads.borrow(), ["p1:id-a"]);
+}
+
 /// Named difference 2 (COORD-26935-D2), Rust-only: the header check reads at most 64 KiB, so a
 /// generated marker past that prefix is not seen. Python reads all five lines.
 #[test]
@@ -1641,8 +1669,8 @@ fn d2_a_generated_marker_past_the_header_cap_is_not_seen() {
     );
 }
 
-/// Name, indexed root, project root, issue codes, Python's reason. `{base}` is the tree base and
-/// `{home}` the user's home.
+/// Name, indexed root, project root, issue codes, Python's reason. `{base}` is the tree base,
+/// `{home}` the user's home and `{cwd}` the working directory.
 type SkipCase = (
     &'static str,
     Option<&'static str>,
@@ -1656,7 +1684,13 @@ fn consumer_coverage_skip_reason_matches_python() {
     let dir = tempfile::tempdir().expect("tempdir");
     let base = build_tree(dir.path()).to_string_lossy().into_owned();
     let home = std::env::var("HOME").expect("home");
-    let fill = |text: &str| text.replace("{base}", &base).replace("{home}", &home);
+    let cwd = std::env::current_dir().expect("cwd");
+    let cwd = cwd.to_string_lossy();
+    let fill = |text: &str| {
+        text.replace("{base}", &base)
+            .replace("{home}", &home)
+            .replace("{cwd}", &cwd)
+    };
     let mut failures = Vec::new();
     let mut failed = Vec::new();
     for (name, indexed_root, project_root, codes, expected) in SKIP_CASES {
@@ -1826,6 +1860,7 @@ const SKIP_CASES: &[SkipCase] = &[
         &[],
         Some("code index covers  , not plan checkout {base}/repo"),
     ),
+    ("relative_indexed_root", Some("."), "{cwd}", &[], None),
 ];
 
 #[test]
