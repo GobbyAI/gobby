@@ -17,7 +17,97 @@ use gobby_tasks::closure::{
 use gobby_tasks::mcp::{CloseCandidateServices, close_candidate_fragments};
 use sha2::{Digest, Sha256};
 
+use super::commit_links::UNREACHABLE;
 use super::*;
+
+/// Collects this family's log events on the thread it is the default for.
+#[derive(Clone, Default)]
+struct TaskLog(Arc<Mutex<String>>);
+
+impl TaskLog {
+    fn text(&self) -> String {
+        self.0.lock().expect("log").clone()
+    }
+}
+
+impl tracing::Subscriber for TaskLog {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "gobby.tasks"
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                let mut log = self.0.lock().expect("log");
+                log.push_str(&format!("{field}={value:?}\n"));
+            },
+        );
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The pool error names the hub's endpoint, so the log keeps a fixed text only.
+#[test]
+fn an_unreachable_store_is_logged_without_its_error() -> Result<()> {
+    let log = TaskLog::default();
+    let registry = registry(candidate_fragments(pool(UNREACHABLE)?))?;
+    tracing::subscriber::with_default(log.clone(), || -> Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let request = json!({
+                    "task_id": LINK_TASK, "review_id": LINK_TASK,
+                    "expected_closed_commit_sha": "0", "reason": "Synthetic repair of a closed candidate"
+                });
+                let failed =
+                    call_close_tool(&registry, "repair_closed_candidate", LINK_CALLER, request)
+                        .await
+                        .expect_err("the store is unreachable")
+                        .to_string();
+                assert!(
+                    failed.contains("Task storage is temporarily unavailable."),
+                    "{failed}"
+                );
+                Ok(())
+            })
+    })?;
+    assert_eq!(log.text(), "message=task tool storage failed\n");
+    Ok(())
+}
+
+#[test]
+fn a_failed_close_write_is_logged_without_its_error() -> Result<()> {
+    let log = TaskLog::default();
+    tracing::subscriber::with_default(log.clone(), || {
+        with_database_url(async |url, client| {
+            let registry = close_effects_registry(&client, &url).await?;
+            client
+                .batch_execute(
+                    "CREATE FUNCTION fixture_refuse_close() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN RAISE EXCEPTION 'fixture close write refused'; END; $$;
+                     CREATE TRIGGER fixture_refuse_close BEFORE UPDATE ON tasks
+                     FOR EACH ROW EXECUTE FUNCTION fixture_refuse_close();",
+                )
+                .await?;
+            let request = json!({"task_id": LINK_TASK});
+            let refused = call_close_tool(&registry, "close_task", LINK_CALLER, request)
+                .await?
+                .to_string();
+            assert!(
+                refused.contains("Task storage is temporarily unavailable."),
+                "{refused}"
+            );
+            assert_eq!(log.text(), "message=close storage failed\n");
+            Ok(())
+        })
+    })
+}
 
 struct FixtureEvaluator;
 

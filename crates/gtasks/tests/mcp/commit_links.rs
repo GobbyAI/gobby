@@ -18,7 +18,7 @@ use super::*;
 const NAMES: [&str; 3] = ["link_commit", "unlink_commit", "auto_link_commits"];
 const CALLER: &str = "40000000-0000-4000-8000-000000000001";
 const CANDIDATE: &str = "427e27558468e475b080b5455c10a46e38c1733b";
-const UNREACHABLE: &str = "postgresql://test@127.0.0.1:1/test";
+pub(super) const UNREACHABLE: &str = "postgresql://test@127.0.0.1:1/test";
 
 macro_rules! recorded {
     ($name:literal, $project:literal) => {
@@ -54,7 +54,8 @@ struct Checkout(PathBuf);
 
 impl Checkout {
     /// `tests/contracts/recorder_v3_git.py::build_history`.
-    fn build(history: &str) -> Result<Self> {
+    /// A repository with no commit yet.
+    fn empty() -> Result<Self> {
         let root = std::env::temp_dir().join(format!("gobby-links-mcp-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root)?;
         let mut checkout = Self(root);
@@ -62,6 +63,11 @@ impl Checkout {
         checkout.git(&["init", "-q", "-b", "trunk"], 0)?;
         // The scan stores the abbreviation Git prints, which the recorder fixed at 12.
         checkout.git(&["config", "core.abbrev", "12"], 0)?;
+        Ok(checkout)
+    }
+
+    fn build(history: &str) -> Result<Self> {
+        let checkout = Self::empty()?;
         let manifest = parsed(include_str!("../../../../tests/contracts/v3/manifest.json"));
         let history = &manifest["startup"]["tasks_mcp"]["git_histories"][history];
         let mut built = Vec::new();
@@ -511,23 +517,518 @@ fn arguments(tool: &str) -> Value {
     }
 }
 
+const LINK_OWNED_BY: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b7f01";
+const AWAY_MACHINE: &str = "30000000-0000-4000-8000-0000000000a2";
+const AWAY_SESSION: &str = "40000000-0000-4000-8000-0000000000a2";
+const OTHER_PROJECT: &str = "50000000-0000-4000-8000-000000000001";
+const OTHER_SESSION: &str = "40000000-0000-4000-8000-0000000000b1";
+
+/// Task #1 is claimed by [`LINK_OWNED_BY`] and links no commit.
+fn link_claimed() -> Case {
+    recorded!(
+        "tasks_mcp_link_commit_claim_authority_required",
+        "87894430-7053-5655-8cb8-81e4ede78829"
+    )
+}
+
+fn api_key() -> ToolCaller {
+    ToolCaller::ApiKey {
+        user_id: "operator".to_owned(),
+    }
+}
+
+fn browser() -> ToolCaller {
+    ToolCaller::Browser {
+        user_id: "operator".to_owned(),
+    }
+}
+
+/// An operator's call that names no session.
+fn operator(context: &ToolContext) -> ToolContext {
+    ToolContext {
+        session_id: None,
+        caller: Some(api_key()),
+        ..context.clone()
+    }
+}
+
+/// A call with no verified caller. The session it names proves nothing, so it has no standing.
+fn anonymous(context: &ToolContext) -> ToolContext {
+    ToolContext {
+        caller: None,
+        ..context.clone()
+    }
+}
+
+/// Python's claim refusal for a call without session context: no `message` key.
+fn session_required(tool: &str, owner: &str) -> Value {
+    json!({
+        "success": false,
+        "status": "error",
+        "error": format!(
+            "Cannot {tool}: task #1 is claimed by session '{owner}' and no session context is \
+             available."
+        ),
+        "error_code": "SESSION_REQUIRED",
+        "claimed_by": owner,
+    })
+}
+
+fn coordinator_only() -> Value {
+    json!({
+        "error": "Cannot auto_link_commits: a project-wide scan is coordinator-lane only, and no \
+                  verified coordinator capability is available."
+    })
+}
+
+/// The answer that links the autolink history's one commit for `#1`.
+fn auto_linked() -> Value {
+    json!({
+        "linked_tasks": {"#1": ["7457a78350ca"]},
+        "total_linked": 1,
+        "skipped": 0,
+        "skipped_refs": {},
+    })
+}
+
+async fn task_id(client: &Client, case: &Case) -> Result<String> {
+    Ok(client
+        .query_one(
+            "SELECT id::text FROM tasks WHERE project_id = $1::text::uuid AND seq_num = 1",
+            &[&case.project],
+        )
+        .await?
+        .get(0))
+}
+
+/// Enroll a second machine under the first one's owner.
+async fn enroll_away_machine(client: &Client) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO machines (id, hostname, owner_user_id)
+             SELECT $1::text::uuid, 'away', owner_user_id FROM machines
+             WHERE id = $2::text::uuid",
+            &[&AWAY_MACHINE, &MACHINE],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn register_checkout(
+    client: &Client,
+    machine: &str,
+    project: &str,
+    checkout: &Path,
+) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+             VALUES ($1::text::uuid, $2::text::uuid, $3)",
+            &[&machine, &project, &checkout.to_str().expect("UTF-8")],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Register a second project with a checkout and a session on this machine; returns that
+/// session's context.
+async fn seed_other_project(
+    client: &Client,
+    name: &str,
+    checkout: &Path,
+    context: &ToolContext,
+) -> Result<ToolContext> {
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1::text::uuid, $2)",
+            &[&OTHER_PROJECT, &name],
+        )
+        .await?;
+    register_checkout(client, MACHINE, OTHER_PROJECT, checkout).await?;
+    client
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num)
+             VALUES ($1::text::uuid, 'other', $2::text::uuid, 'claude', $3::text::uuid, 'active', 1)",
+            &[&OTHER_SESSION, &MACHINE, &OTHER_PROJECT],
+        )
+        .await?;
+    Ok(ToolContext {
+        session_id: Some(OTHER_SESSION.to_owned()),
+        project_id: Some(OTHER_PROJECT.to_owned()),
+        caller: Some(ToolCaller::Session {
+            session_id: OTHER_SESSION.to_owned(),
+            project_id: OTHER_PROJECT.to_owned(),
+            user_id: None,
+        }),
+        ..context.clone()
+    })
+}
+
+async fn rename_project(client: &Client, project: &str, name: &str) -> Result<()> {
+    client
+        .execute(
+            "UPDATE projects SET name = $2 WHERE id = $1::text::uuid",
+            &[&project, &name],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Python's `require_claim_authority` answers `SESSION_REQUIRED` to any caller without a session,
+/// the operator included.
 #[test]
-fn commit_link_tools_refuse_an_unverified_caller() -> Result<()> {
+fn link_commit_without_a_session_is_refused_on_a_claimed_task() -> Result<()> {
+    let case = link_claimed();
+    with_database_url(async |url, client| {
+        let checkout = Checkout::build("candidate")?;
+        let context = seed(&client, &case, &checkout.0).await?;
+        let registry = candidate(&url)?;
+        for context in [operator(&context), anonymous(&context)] {
+            assert_eq!(
+                answer(&registry, "link_commit", &context, arguments("link_commit")).await?,
+                session_required("link_commit", LINK_OWNED_BY),
+                "{:?}",
+                context.caller
+            );
+            assert_eq!(links(&client, &case).await?, None);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn link_commit_without_a_verified_caller_links_an_unclaimed_task() -> Result<()> {
     let case = link_ok();
     with_database_url(async |url, client| {
         let checkout = Checkout::build("candidate")?;
-        let context = ToolContext {
-            caller: None,
-            ..seed(&client, &case, &checkout.0).await?
+        let context = anonymous(&seed(&client, &case, &checkout.0).await?);
+        let registry = candidate(&url)?;
+        let linked = answer(&registry, "link_commit", &context, arguments("link_commit")).await?;
+        assert_eq!(linked["commits"], json!(["427e27558468"]), "{linked}");
+        assert_eq!(links(&client, &case).await?, Some(json!(["427e27558468"])));
+        Ok(())
+    })
+}
+
+/// The project-wide scan stays refused without a verified caller (COORD-25972-N2).
+#[test]
+fn auto_link_commits_without_a_verified_caller_takes_only_a_named_task() -> Result<()> {
+    let case = auto_link_ok();
+    with_database_url(async |url, client| {
+        let checkout = Checkout::build("autolink")?;
+        let context = anonymous(&seed(&client, &case, &checkout.0).await?);
+        let registry = candidate(&url)?;
+        assert_eq!(
+            answer(&registry, "auto_link_commits", &context, json!({})).await?,
+            coordinator_only()
+        );
+        assert_eq!(links(&client, &case).await?, None);
+        let named = arguments("auto_link_commits");
+        assert_eq!(
+            answer(&registry, "auto_link_commits", &context, named).await?,
+            auto_linked()
+        );
+        assert_eq!(links(&client, &case).await?, Some(json!(["7457a78350ca"])));
+        Ok(())
+    })
+}
+
+/// Auto-link on a claimed task: refused without a verified caller (tasks-family 2.1 and D10),
+/// allowed for the operator, as in Python.
+#[test]
+fn auto_link_commits_on_a_claimed_task_needs_a_verified_caller() -> Result<()> {
+    let case = recorded!(
+        "tasks_mcp_auto_link_commits_without_claim_authority",
+        "1fff3b04-a183-50af-a74e-ef2310411cb8"
+    );
+    with_database_url(async |url, client| {
+        let checkout = Checkout::build("autolink")?;
+        let context = seed(&client, &case, &checkout.0).await?;
+        let registry = candidate(&url)?;
+        let named = arguments("auto_link_commits");
+        let unverified = anonymous(&context);
+        assert_eq!(
+            answer(&registry, "auto_link_commits", &unverified, named.clone()).await?,
+            session_required("auto_link_commits", "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bfa21")
+        );
+        assert_eq!(links(&client, &case).await?, None);
+        let linked = answer(&registry, "auto_link_commits", &operator(&context), named).await?;
+        assert_eq!(linked["linked_tasks"], json!({"#1": ["a079413dfde2"]}));
+        Ok(())
+    })
+}
+
+/// Python checks for a session before the claim, so a claimed task gets the same flat answer.
+#[test]
+fn unlink_commit_without_a_session_changes_nothing() -> Result<()> {
+    for case in [
+        recorded!(
+            "tasks_mcp_unlink_commit_ok",
+            "164dfaaf-d7da-5e70-8831-a5677bfad414"
+        ),
+        recorded!(
+            "tasks_mcp_unlink_commit_claim_authority_required",
+            "e057a916-8092-5414-b12a-b9bd6ec69b9a"
+        ),
+    ] {
+        with_database_url(async |url, client| {
+            let checkout = Checkout::build("candidate")?;
+            let context = seed(&client, &case, &checkout.0).await?;
+            let registry = candidate(&url)?;
+            for context in [operator(&context), anonymous(&context)] {
+                let request = arguments("unlink_commit");
+                assert_eq!(
+                    answer(&registry, "unlink_commit", &context, request).await?,
+                    json!({"error": "Unlinking a commit requires session context."}),
+                    "{} {:?}",
+                    case.name,
+                    context.caller
+                );
+            }
+            assert_eq!(links(&client, &case).await?, Some(json!(["427e27558468"])));
+            assert!(audit(&client, &case).await?.is_empty());
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Python lets an operator act as a session it names (`_speaks_for_caller`), with that session's
+/// standing and no more.
+#[test]
+fn a_key_or_browser_call_has_the_standing_of_the_session_it_names() -> Result<()> {
+    let case = link_claimed();
+    with_database_url(async |url, client| {
+        let checkout = Checkout::build("candidate")?;
+        let context = seed(&client, &case, &checkout.0).await?;
+        let registry = candidate(&url)?;
+        let naming = |caller: ToolCaller, session: &str| ToolContext {
+            session_id: Some(session.to_owned()),
+            caller: Some(caller),
+            ..context.clone()
+        };
+        let unknown = "40000000-0000-4000-8000-0000000000ff";
+        for caller in [api_key(), browser()] {
+            for name in NAMES {
+                let other = naming(caller.clone(), CALLER);
+                assert_eq!(
+                    answer(&registry, name, &other, arguments(name)).await?,
+                    json!({
+                        "success": false,
+                        "status": "error",
+                        "error": format!(
+                            "Cannot {name}: task #1 is claimed by session '{LINK_OWNED_BY}'."
+                        ),
+                        "error_code": "TASK_CLAIM_CONFLICT",
+                        "claimed_by": LINK_OWNED_BY,
+                        "message": "Message the owner via gobby-agents:send_message; claim_task \
+                                    if the claim is stale.",
+                    })
+                );
+                let nobody = naming(caller.clone(), unknown);
+                assert_eq!(
+                    answer(&registry, name, &nobody, arguments(name)).await?,
+                    json!({"error": format!("Session {unknown} not found.")})
+                );
+            }
+            let owner = naming(caller, LINK_OWNED_BY);
+            assert_eq!(
+                answer(&registry, "auto_link_commits", &owner, json!({})).await?,
+                coordinator_only()
+            );
+        }
+        assert_eq!(links(&client, &case).await?, None);
+        let owner = naming(api_key(), LINK_OWNED_BY);
+        let linked = answer(&registry, "link_commit", &owner, arguments("link_commit")).await?;
+        assert_eq!(linked["commits"], json!(["427e27558468"]), "{linked}");
+        let owner = naming(browser(), LINK_OWNED_BY);
+        let unlinked = answer(
+            &registry,
+            "unlink_commit",
+            &owner,
+            arguments("unlink_commit"),
+        )
+        .await?;
+        assert_eq!(unlinked["unlinked"], "427e27558468", "{unlinked}");
+        assert_eq!(links(&client, &case).await?, None);
+        assert_eq!(
+            audit(&client, &case).await?,
+            [[
+                "commit:linked",
+                "commit:unlinked",
+                "Unlinked 427e27558468: moved",
+                LINK_OWNED_BY,
+            ]]
+        );
+        Ok(())
+    })
+}
+
+/// Python's `MachineOwnershipMismatchError.to_dict()`, raised after the task is resolved.
+#[test]
+fn commit_link_tools_answer_another_machines_session_with_the_ownership_envelope() -> Result<()> {
+    let case = link_ok();
+    with_database_url(async |url, client| {
+        let checkout = Checkout::build("candidate")?;
+        let context = seed(&client, &case, &checkout.0).await?;
+        enroll_away_machine(&client).await?;
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status,
+                                       seq_num)
+                 VALUES ($1::text::uuid, 'away', $2::text::uuid, 'claude', $3::text::uuid,
+                         'active', 9)",
+                &[&AWAY_SESSION, &AWAY_MACHINE, &case.project],
+            )
+            .await?;
+        let away = ToolContext {
+            session_id: Some(AWAY_SESSION.to_owned()),
+            machine_id: Some(AWAY_MACHINE.to_owned()),
+            caller: Some(ToolCaller::Session {
+                session_id: AWAY_SESSION.to_owned(),
+                project_id: case.project.to_owned(),
+                user_id: None,
+            }),
+            ..context
         };
         let registry = candidate(&url)?;
         for name in NAMES {
             assert_eq!(
-                answer(&registry, name, &context, arguments(name)).await?,
-                json!({"error": format!("{name} needs a verified caller.")})
+                answer(&registry, name, &away, arguments(name)).await?,
+                json!({
+                    "success": false,
+                    "error": format!(
+                        "Project_checkout {} belongs to machine {AWAY_MACHINE}, not current \
+                         machine {MACHINE}",
+                        case.project
+                    ),
+                    "error_code": "machine_ownership_mismatch",
+                    "resource_kind": "project_checkout",
+                    "resource_id": case.project,
+                    "owner_machine_id": AWAY_MACHINE,
+                    "current_machine_id": MACHINE,
+                }),
+                "{name}"
             );
+            let mut missing = arguments(name);
+            missing["task_id"] = json!("#9");
+            let refused = answer(&registry, name, &away, missing).await?;
+            let error = refused["error"].as_str().unwrap_or_default();
+            assert!(error.starts_with("Invalid task_id: "), "{name}: {refused}");
         }
         assert_eq!(links(&client, &case).await?, None);
+        Ok(())
+    })
+}
+
+/// Python's scan raises when `git log` fails, so the call fails instead of answering.
+#[test]
+fn auto_link_commits_raises_when_the_history_cannot_be_read() -> Result<()> {
+    let case = auto_link_ok();
+    with_database_url(async |url, client| {
+        let checkout = Checkout::empty()?;
+        let context = seed(&client, &case, &checkout.0).await?;
+        let registry = candidate(&url)?;
+        let named = arguments("auto_link_commits");
+        let raised = answer(&registry, "auto_link_commits", &context, named)
+            .await
+            .expect_err("an unreadable history raises")
+            .to_string();
+        assert!(
+            raised.contains(
+                "git log unavailable: fatal: your current branch 'trunk' does not have any \
+                 commits yet"
+            ),
+            "{raised}"
+        );
+        Ok(())
+    })
+}
+
+/// A task UUID resolves in any project, and the task's own project selects the checkout.
+#[test]
+fn link_and_unlink_reach_a_task_of_another_project_by_uuid() -> Result<()> {
+    let case = link_ok();
+    with_database_url(async |url, client| {
+        let checkout = Checkout::build("candidate")?;
+        let elsewhere = Checkout::build("base")?;
+        let context = seed(&client, &case, &checkout.0).await?;
+        let caller = seed_other_project(&client, "caller-side", &elsewhere.0, &context).await?;
+        let task = task_id(&client, &case).await?;
+        let registry = candidate(&url)?;
+        let mut link = arguments("link_commit");
+        link["task_id"] = json!(task);
+        assert_eq!(
+            answer(&registry, "link_commit", &caller, link).await?,
+            json!({"task_id": task, "commits": ["427e27558468"], "declared_candidate": null})
+        );
+        assert_eq!(links(&client, &case).await?, Some(json!(["427e27558468"])));
+        let mut unlink = arguments("unlink_commit");
+        unlink["task_id"] = json!(task);
+        assert_eq!(
+            answer(&registry, "unlink_commit", &caller, unlink).await?,
+            json!({"task_id": task, "commits": [], "unlinked": "427e27558468"})
+        );
+        assert_eq!(links(&client, &case).await?, None);
+        Ok(())
+    })
+}
+
+/// For another project's task, Python reads the task's checkout and resolves `#N` in the task's
+/// project, but keeps only the tags that carry the caller's project name.
+#[test]
+fn auto_link_commits_reads_another_projects_task_under_the_callers_project_name() -> Result<()> {
+    let case = auto_link_ok();
+    with_database_url(async |url, client| {
+        let checkout = Checkout::build("autolink")?;
+        let elsewhere = Checkout::build("base")?;
+        let context = seed(&client, &case, &checkout.0).await?;
+        let caller = seed_other_project(&client, "caller-side", &elsewhere.0, &context).await?;
+        let named = json!({"task_id": task_id(&client, &case).await?});
+        let registry = candidate(&url)?;
+        assert_eq!(
+            answer(&registry, "auto_link_commits", &caller, named.clone()).await?,
+            json!({"linked_tasks": {}, "total_linked": 0, "skipped": 0, "skipped_refs": {}})
+        );
+        assert_eq!(links(&client, &case).await?, None);
+        rename_project(&client, case.project, "task-side").await?;
+        rename_project(&client, OTHER_PROJECT, case.name).await?;
+        assert_eq!(
+            answer(&registry, "auto_link_commits", &caller, named).await?,
+            auto_linked()
+        );
+        assert_eq!(links(&client, &case).await?, Some(json!(["7457a78350ca"])));
+        Ok(())
+    })
+}
+
+/// Python's project scan accepts a path under any project root registered on this machine.
+#[test]
+fn the_operators_scan_accepts_another_registered_projects_checkout() -> Result<()> {
+    let case = auto_link_ok();
+    with_database_url(async |url, client| {
+        let checkout = Checkout::build("base")?;
+        let other = Checkout::build("autolink")?;
+        let away = Checkout::build("autolink")?;
+        let context = seed(&client, &case, &checkout.0).await?;
+        seed_other_project(&client, "other-side", &other.0, &context).await?;
+        enroll_away_machine(&client).await?;
+        register_checkout(&client, AWAY_MACHINE, OTHER_PROJECT, &away.0).await?;
+        let operator = operator(&context);
+        let registry = candidate(&url)?;
+        // A root registered on another machine does not count here.
+        let scan = json!({"project_path": away.0});
+        assert_eq!(
+            answer(&registry, "auto_link_commits", &operator, scan).await?,
+            json!({"error": "project_path is not a registered project repository"})
+        );
+        assert_eq!(links(&client, &case).await?, None);
+        let scan = json!({"project_path": other.0});
+        assert_eq!(
+            answer(&registry, "auto_link_commits", &operator, scan).await?,
+            auto_linked()
+        );
+        assert_eq!(links(&client, &case).await?, Some(json!(["7457a78350ca"])));
         Ok(())
     })
 }

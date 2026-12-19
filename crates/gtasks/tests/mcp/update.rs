@@ -528,6 +528,35 @@ fn update_task_applies_the_policy_to_the_new_parent() -> Result<()> {
     })
 }
 
+/// A failed read of the caller's definition answers a fixed text, never the storage error's.
+#[test]
+fn update_task_hides_the_storage_error_behind_an_unavailable_policy() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        client
+            .batch_execute("ALTER TABLE session_variables RENAME TO session_variables_away")
+            .await?;
+        let before = titles(&client).await?;
+        let refused = update_registry(&url, &Vacated::new(true))?
+            .call(
+                TASKS,
+                "update_task",
+                session_context(LINK_OWNER, LINK_PROJECT),
+                json!({"task_id": "#1", "title": "Synthetic new title"}),
+            )
+            .await?;
+        assert_eq!(
+            refused,
+            json!({
+                "error": "Task protection policy unavailable: the caller's definition could not \
+                          be read"
+            })
+        );
+        assert_eq!(titles(&client).await?, before);
+        Ok(())
+    })
+}
+
 /// `escalation_reason` rewrites the reason of an escalated task only, keeping its escalation
 /// time (`_crud.py:528-531`).
 #[test]
