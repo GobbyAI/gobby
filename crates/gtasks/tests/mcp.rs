@@ -17,6 +17,8 @@ mod claim;
 mod claim_answers;
 #[path = "mcp/closure.rs"]
 mod closure;
+#[path = "mcp/commit_links.rs"]
+mod commit_links;
 #[path = "mcp/create.rs"]
 mod create;
 #[path = "mcp/delegate.rs"]
