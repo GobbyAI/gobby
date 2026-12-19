@@ -11,7 +11,9 @@ use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
-use gobby_sessions::execution_chain::native_exec_failures::NativeFailureReceipts;
+use gobby_sessions::execution_chain::native_exec_failures::{
+    NativeFailureCache, NativeFailureReceipts,
+};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::transcripts::paths::TranscriptFolders;
@@ -223,6 +225,9 @@ pub struct ObserverHost {
     pub archive_dir: PathBuf,
     pub transcript_permits: Arc<Semaphore>,
     pub config: watch::Receiver<ConfigEpoch>,
+    /// Verified rollout prefixes shared by every hook's native failure scan. Its entry lock is
+    /// taken only inside the blocking read, after the cache's map lock is released.
+    pub native_failures: Arc<NativeFailureCache>,
 }
 
 /// Hub-backed observer reads and local transcript access for dormant hooks.

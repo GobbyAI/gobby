@@ -1308,6 +1308,7 @@ fn seams_with_config(hub: &Hub, config: watch::Receiver<ConfigEpoch>) -> PolicyS
             archive_dir: hub.home.join("fixture-transcript-archive"),
             transcript_permits: Arc::clone(hub.transcripts.permits()),
             config,
+            native_failures: Default::default(),
         },
         registrations: Arc::new(NoRegistrations),
         helpers: Arc::new(NoHelpers),
