@@ -180,10 +180,11 @@ async fn a_local_shell_event_is_normalized_with_the_hub_checkout() -> anyhow::Re
     Ok(())
 }
 
-/// The node checkout transport is unbound, so a read for another machine fails. The hub holds
-/// a checkout at the same path, which would answer if the lane read the hub's disk.
+/// The node checkout transport is unbound, so a command that needs a checkout read fails for
+/// another machine. The hub holds a checkout and a patch at the same path, which would answer
+/// if the lane read the hub's disk.
 #[tokio::test]
-async fn a_remote_shell_event_fails_instead_of_reading_the_hub() -> anyhow::Result<()> {
+async fn a_remote_shell_event_never_reads_the_hub() -> anyhow::Result<()> {
     let fixture = Fixture::new().await?;
     register(&fixture, MACHINE).await?;
     fixture.write("change.patch", PATCH)?;
@@ -191,15 +192,28 @@ async fn a_remote_shell_event_fails_instead_of_reading_the_hub() -> anyhow::Resu
     let services = lanes.tool_attribution(REMOTE).services;
     let remote = EpochScope::Remote(FAR_MACHINE);
 
-    let mut shell = event(
+    // The patch of another machine is left unread: a write of unknown scope, never rewritten.
+    let mut apply = event(
         &fixture,
         SessionSource::Claude,
         bash("git apply change.patch"),
     )?;
-    let refused = services.normalize(remote, &mut shell).await;
-    assert!(refused.is_err(), "the hub answered: {:?}", shell.data);
-    assert!(!shell.data.contains_key(REWRITE));
-    assert!(!shell.data.contains_key("canonical_read_file_paths"));
+    services
+        .normalize(remote, &mut apply)
+        .await
+        .expect("an unread patch normalizes");
+    assert_eq!(apply.data.get("canonical_tool_kind"), Some(&json!("write")));
+    assert_eq!(
+        apply.data.get("canonical_repo_mutation"),
+        Some(&json!(true))
+    );
+    assert!(!apply.data.contains_key(REWRITE));
+    assert!(!apply.data.contains_key("canonical_read_file_paths"));
+
+    // A merge names the checkout root it changes, which only the other machine can answer.
+    let mut merge = event(&fixture, SessionSource::Claude, bash("git merge topic"))?;
+    let refused = services.normalize(remote, &mut merge).await;
+    assert!(refused.is_err(), "the hub answered: {:?}", merge.data);
 
     // An event that needs no checkout read still normalizes.
     let mut lookup = event(
