@@ -502,6 +502,30 @@ fn skills_http_replay_selected_recordings() -> Result<()> {
             );
             expected = json!({"detail": "A live skill already occupies this name and scope."});
         }
+        let cleared: Option<&[&str]> = match *name {
+            "http_update_omitted_fields" | "http_update_content" | "http_update_empty_object" => {
+                Some(&[])
+            }
+            "http_update_explicit_null" => Some(&["version", "license", "metadata"]),
+            _ => None,
+        };
+        if let Some(cleared) = cleared {
+            // Named difference ba1e0c20. Python's route nulls every omitted nullable field;
+            // the native route keeps its seeded column and clears only an explicit null.
+            let seeded = json!({
+                "version": "2.0.0",
+                "license": "MIT",
+                "compatibility": "synthetic",
+                "allowed_tools": ["Read"],
+                "metadata": {"category": "synthetic"},
+            });
+            for (field, seed) in seeded.as_object().context("seeded columns")? {
+                assert!(expected[field].is_null(), "{name}: Python nulls {field}");
+                if !cleared.contains(&field.as_str()) {
+                    expected[field] = seed.clone();
+                }
+            }
+        }
         expand_large(&mut expected);
         normalize_response(&mut body, &expected);
         assert_eq!(

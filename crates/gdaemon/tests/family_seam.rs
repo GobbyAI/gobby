@@ -1677,10 +1677,19 @@ fn production_text(source: &str) -> &str {
 
 #[test]
 fn serve_builds_families_through_the_registry_and_shares_the_pool() {
-    let serve = production_text(include_str!("../src/serve.rs"));
+    // serve.rs builds the shared pool and runs the families' before_bind; serve/ai.rs builds
+    // the registry's selectable families from that pool.
+    let serve = [
+        production_text(include_str!("../src/serve.rs")),
+        production_text(include_str!("../src/serve/ai.rs")),
+    ]
+    .concat();
 
     for call in ["build_serve_pool(", "before_bind(", "selectable("] {
-        assert!(serve.contains(call), "serve.rs does not call {call}");
+        assert!(
+            serve.contains(call),
+            "serve.rs and serve/ai.rs do not call {call}"
+        );
     }
     let diagnostics = production_text(include_str!("../src/startup/diagnostics.rs"));
     assert!(

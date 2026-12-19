@@ -14,7 +14,7 @@ use serde_json::{Map, Number, Value};
 const NOT_FINITE: &str = "value is not finite JSON";
 const SURROGATE: &str = "value has an unpaired surrogate";
 const OUT_OF_RANGE: &str = "integer is out of range";
-const TOO_DEEP: &str = "value nests too deeply";
+pub(super) const TOO_DEEP: &str = "value nests too deeply";
 
 /// The value Python's `set_metadata` stores for `text`, or why it is refused.
 pub(super) fn parse_value(text: &str) -> Result<Value, &'static str> {

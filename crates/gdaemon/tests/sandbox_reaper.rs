@@ -6,6 +6,7 @@
 //! `record_sandbox_retention` (:379-402) give the SessionEnd result. Every case runs in
 //! its own temporary home with the socket directory overridden into it.
 
+mod exec_grace;
 mod runner;
 
 use std::collections::BTreeMap;

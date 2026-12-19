@@ -501,9 +501,11 @@ fn node_build_root(raw: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-/// `prepare_sandbox_run_paths` without filesystem writes: the run root, its
-/// subdirectories, and the shared and per-checkout Cargo targets. The caller creates
-/// the directories, and the pre-commit prewarm is the only side effect.
+/// `prepare_sandbox_run_paths`: the run root, its subdirectories, and the shared and
+/// per-checkout Cargo targets. The caller creates the directories. Two side effects: what
+/// an earlier run with the same id left for the exec grace is removed first, without
+/// following links, so the run lays out over nothing kept (Python has no grace; launch files
+/// written after the mark stay); and the pre-commit prewarm.
 pub(super) fn run_layout(
     inputs: &PolicyInputs,
     env: &BTreeMap<String, String>,
@@ -521,6 +523,7 @@ pub(super) fn run_layout(
         Some(root) => root,
         None => secure_policy_directory(gobby, &inputs.run_id)?,
     };
+    super::reaper::remove_kept_root(&root)?;
     let shared_cache = gobby.join("cache").join("sandbox");
     let build_sandbox = build_root.join("sandbox");
     let cargo_target = build_sandbox
