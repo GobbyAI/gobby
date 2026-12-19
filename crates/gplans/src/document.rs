@@ -963,7 +963,7 @@ fn closes_fence(candidate: Option<(u8, usize, &str)>, marker: u8, width: usize) 
     })
 }
 
-fn is_plan_whitespace(character: char) -> bool {
+pub(crate) fn is_plan_whitespace(character: char) -> bool {
     // Python's whitespace includes these four additional control characters.
     character.is_whitespace() || matches!(character, '\u{1c}'..='\u{1f}')
 }
