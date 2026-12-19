@@ -1054,3 +1054,500 @@ fn review_learning_read_fixture_preserves_default_backend() {
         RouteBackend::Proxy
     ));
 }
+
+const RETIRE_SUCCESS: &str =
+    include_str!("../../../tests/contracts/v3/memory_mcp_retire_review_lesson_ok.json");
+const RETIRE_EMPTY_EVIDENCE: &str =
+    include_str!("../../../tests/contracts/v3/memory_mcp_retire_review_lesson_empty_evidence.json");
+const RETIRE_FAULT: &str =
+    include_str!("../../../tests/contracts/v3/memory_mcp_retire_review_lesson_internal_error.json");
+const RETIRE_FAULT_SEED: &str = include_str!(
+    "../../../tests/contracts/v3/seeds/memory_mcp_retire_review_lesson_internal_error.sql"
+);
+const RETIRE: &str = "retire_review_lesson";
+const RETIRE_SESSION: &str = "00000000-0000-4000-8000-00000000d1a1";
+const RETIRE_FAULT_PROJECT: &str = "4f5f2337-60e0-5053-99dc-b5e179a5a380";
+
+/// Python's `_replace_confirmed_with_stale`: confirmed becomes stale in place, a repeated
+/// tag is dropped, and stale is appended when the row had neither.
+fn retagged(tags: &Value) -> Value {
+    let mut retagged: Vec<Value> = Vec::new();
+    for tag in tags.as_array().into_iter().flatten() {
+        let replacement = if tag == "confirmed" {
+            json!("stale")
+        } else {
+            tag.clone()
+        };
+        if !retagged.contains(&replacement) {
+            retagged.push(replacement);
+        }
+    }
+    if !retagged.contains(&json!("stale")) {
+        retagged.push(json!("stale"));
+    }
+    Value::Array(retagged)
+}
+
+/// The users, machine and caller session the retire cases share, in the named project.
+fn retire_principal(project: &str) -> String {
+    format!(
+        "INSERT INTO users (id, email, name, password_hash)
+            VALUES ('{RECORD_USER}', 'lesson@example.test', 'lesson', 'lesson');
+         INSERT INTO machines (id, hostname, owner_user_id)
+            VALUES ('{RECORD_MACHINE}', 'lesson-host', '{RECORD_USER}');
+         INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+            VALUES ('{RETIRE_SESSION}', 'retire-session', '{RECORD_MACHINE}', 'claude', '{project}');"
+    )
+}
+
+/// The lesson a contract's seed recorded, written through the native record tool.
+async fn seed_contract_lesson(family: &MemoryFamily, recording: &Value, project: &str) -> String {
+    let body = recording["seed"]
+        .as_array()
+        .expect("recorded seed")
+        .iter()
+        .find_map(|step| step["http"]["body"].as_object())
+        .expect("recorded record step")
+        .clone();
+    let reply = family
+        .write_tool_fixture(
+            "record_review_lesson",
+            &record_caller(project, RETIRE_SESSION),
+            Value::Object(body),
+        )
+        .await
+        .expect("record answers");
+    reply["lesson_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("seed lesson recorded: {reply}"))
+        .to_owned()
+}
+
+/// The recorded contracts: retiring the seeded lesson, refusing empty evidence, and a
+/// store fault on the retag answered with the redacted message (waiver
+/// memory.mcp-retire-review-lesson.internal-error-redaction) that leaves the lesson confirmed.
+#[tokio::test]
+async fn retire_review_lesson_matches_recorded_contracts() {
+    let db = database(false).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .expect("bind isolated review-learning fixture");
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES
+                ('{RECORD_CLEAN_PROJECT}', 'retire contract'),
+                ('{RETIRE_FAULT_PROJECT}', 'retire fault');
+             {}",
+            retire_principal(RECORD_CLEAN_PROJECT)
+        ),
+    )
+    .await;
+    let mut observations = Vec::new();
+
+    let success: Value = serde_json::from_str(RETIRE_SUCCESS).expect("recorded success");
+    let lesson = seed_contract_lesson(&family, &success, RECORD_CLEAN_PROJECT).await;
+    let before = stored_lesson(&db, &lesson).await["tags"].clone();
+    let mut expected = json!({"success": true});
+    let fields = expected.as_object_mut().expect("reply object");
+    fields.extend(
+        success["response"]["result"]
+            .as_object()
+            .expect("recorded result")
+            .clone(),
+    );
+    // The recorded id was derived in an unrecorded project: the reply names this lesson.
+    fields.insert("affected_memory_ids".into(), json!([lesson]));
+    observations.push((
+        success["name"].clone(),
+        family
+            .write_tool_fixture(
+                RETIRE,
+                &record_caller(RECORD_CLEAN_PROJECT, RETIRE_SESSION),
+                success["invocation"]["arguments"].clone(),
+            )
+            .await,
+        expected,
+    ));
+    observations.push((
+        json!("contract success retagged"),
+        Some(stored_lesson(&db, &lesson).await["tags"].clone()),
+        retagged(&before),
+    ));
+
+    let empty: Value = serde_json::from_str(RETIRE_EMPTY_EVIDENCE).expect("recorded refusal");
+    observations.push((
+        empty["name"].clone(),
+        family
+            .write_tool_fixture(
+                RETIRE,
+                &record_caller(RECORD_CLEAN_PROJECT, RETIRE_SESSION),
+                empty["invocation"]["arguments"].clone(),
+            )
+            .await,
+        empty["response"].clone(),
+    ));
+    observations.push((
+        json!("blank pattern_id"),
+        family
+            .write_tool_fixture(
+                RETIRE,
+                &record_caller(RECORD_CLEAN_PROJECT, RETIRE_SESSION),
+                json!({"pattern_id": "   ", "evidence": {"note": "obsolete"}}),
+            )
+            .await,
+        json!({
+            "success": false,
+            "error": "retire_review_lesson requires a non-empty pattern_id",
+        }),
+    ));
+
+    let fault: Value = serde_json::from_str(RETIRE_FAULT).expect("recorded fault");
+    execute(
+        &db,
+        format!(
+            "UPDATE sessions SET project_id = '{RETIRE_FAULT_PROJECT}' WHERE id = '{RETIRE_SESSION}'"
+        ),
+    )
+    .await;
+    let faulted = seed_contract_lesson(&family, &fault, RETIRE_FAULT_PROJECT).await;
+    let confirmed = stored_lesson(&db, &faulted).await["tags"].clone();
+    execute(&db, RETIRE_FAULT_SEED.to_owned()).await;
+    observations.push((
+        fault["name"].clone(),
+        family
+            .write_tool_fixture(
+                RETIRE,
+                &record_caller(RETIRE_FAULT_PROJECT, RETIRE_SESSION),
+                fault["invocation"]["arguments"].clone(),
+            )
+            .await,
+        json!({"success": false, "error": "Internal server error"}),
+    ));
+    observations.push((
+        json!("faulted lesson stays confirmed"),
+        Some(stored_lesson(&db, &faulted).await["tags"].clone()),
+        confirmed,
+    ));
+
+    let differences: Vec<_> = observations
+        .into_iter()
+        .filter(|(_, actual, expected)| actual.as_ref() != Some(expected))
+        .collect();
+    assert!(
+        differences.is_empty(),
+        "{} retire contract mismatches: {differences:?}",
+        differences.len()
+    );
+}
+
+/// Python's retirement over hand-built rows: only this project's live, non-global,
+/// confirmed review-lesson pattern rows of the derived key are retagged, newest first; the
+/// open tasks labelled with the key are read in hierarchy order and only their
+/// `Guardrail:` titles are reported, by sequence number.
+#[tokio::test]
+async fn retire_review_lesson_retags_the_pattern_and_reports_guardrails() {
+    const OTHER: &str = "00000000-0000-4000-8000-00000000d1b2";
+    let db = database(false).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .expect("bind isolated review-learning fixture");
+    let project = RECORD_CLEAN_PROJECT;
+    let lesson = |id: &str, owner: &str, extra: &str, tags: &str, age: i32| {
+        format!(
+            "INSERT INTO memories (id, project_id, is_global, memory_type, content, tags,
+                                   updated_at, deleted_at)
+                VALUES ('00000000-0000-4000-8000-0000000{id}', '{owner}', {extra},
+                        'lesson {id}', '{tags}', now() - interval '{age} minutes', {});",
+            if id == "0d1c8" { "now()" } else { "NULL" }
+        )
+    };
+    let task =
+        |id: &str, owner: &str, title: &str, seq: i32, labels: &str, prio: i32, closed: bool| {
+            format!(
+                "INSERT INTO tasks (id, project_id, title, seq_num, labels, priority, closed_at,
+                                closed_reason, created_at)
+                VALUES ('00000000-0000-4000-8000-0000000{id}', '{owner}', '{title}', {seq},
+                        '{labels}', {prio}, {}, now() - interval '{seq} minutes');",
+                if closed {
+                    "now(), 'done'"
+                } else {
+                    "NULL, NULL"
+                }
+            )
+        };
+    let key = "pattern:null-check";
+    let mut seed = format!(
+        "INSERT INTO projects (id, name) VALUES ('{project}', 'retire rows'), ('{OTHER}', 'other');
+         {}",
+        retire_principal(project)
+    );
+    for row in [
+        // Retagged: confirmed becomes stale and the repeated stale is dropped.
+        lesson(
+            "0d1c1",
+            project,
+            "FALSE, 'pattern'",
+            &format!("[\"review-lesson\", \"confirmed\", \"{key}\", \"stale\"]"),
+            1,
+        ),
+        // Retagged, older: stale takes confirmed's place among the other tags.
+        lesson(
+            "0d1c2",
+            project,
+            "FALSE, 'pattern'",
+            &format!("[\"{key}\", \"confirmed\", \"review-lesson\", \"lesson-domain:review\"]"),
+            5,
+        ),
+        // Untouched: another pattern key.
+        lesson(
+            "0d1c3",
+            project,
+            "FALSE, 'pattern'",
+            "[\"review-lesson\", \"confirmed\", \"pattern:other-key\"]",
+            2,
+        ),
+        // Untouched: already stale.
+        lesson(
+            "0d1c4",
+            project,
+            "FALSE, 'pattern'",
+            &format!("[\"review-lesson\", \"stale\", \"{key}\"]"),
+            2,
+        ),
+        // Untouched: another project's row, and a global row this project owns (Python's
+        // project-only scope reads `project_id = $1 AND is_global IS FALSE`).
+        lesson(
+            "0d1c5",
+            OTHER,
+            "FALSE, 'pattern'",
+            &format!("[\"review-lesson\", \"confirmed\", \"{key}\"]"),
+            2,
+        ),
+        lesson(
+            "0d1c6",
+            project,
+            "TRUE, 'pattern'",
+            &format!("[\"review-lesson\", \"confirmed\", \"{key}\"]"),
+            2,
+        ),
+        // Untouched: not a pattern memory.
+        lesson(
+            "0d1c7",
+            project,
+            "FALSE, 'fact'",
+            &format!("[\"review-lesson\", \"confirmed\", \"{key}\"]"),
+            2,
+        ),
+        // Untouched: deleted.
+        lesson(
+            "0d1c8",
+            project,
+            "FALSE, 'pattern'",
+            &format!("[\"review-lesson\", \"confirmed\", \"{key}\"]"),
+            2,
+        ),
+        // Untouched: not tagged as a review lesson.
+        lesson(
+            "0d1c9",
+            project,
+            "FALSE, 'pattern'",
+            &format!("[\"confirmed\", \"{key}\"]"),
+            2,
+        ),
+        // Reported in hierarchy order: priority first, then age.
+        task(
+            "0d1d1",
+            project,
+            "Guardrail: later",
+            11,
+            &format!("[\"{key}\"]"),
+            2,
+            false,
+        ),
+        task(
+            "0d1d2",
+            project,
+            "Guardrail: first",
+            12,
+            &format!("[\"{key}\"]"),
+            1,
+            false,
+        ),
+        // Not reported: no Guardrail: title, closed, another label, another project.
+        task(
+            "0d1d3",
+            project,
+            "Fix the null check",
+            13,
+            &format!("[\"{key}\"]"),
+            0,
+            false,
+        ),
+        task(
+            "0d1d4",
+            project,
+            "Guardrail: closed",
+            14,
+            &format!("[\"{key}\"]"),
+            1,
+            true,
+        ),
+        task(
+            "0d1d5",
+            project,
+            "Guardrail: other",
+            15,
+            "[\"pattern:other-key\"]",
+            1,
+            false,
+        ),
+        task(
+            "0d1d6",
+            OTHER,
+            "Guardrail: foreign",
+            16,
+            &format!("[\"{key}\"]"),
+            1,
+            false,
+        ),
+    ] {
+        seed.push_str(&row);
+    }
+    // Reported last, by its id's first eight characters: it has no sequence number.
+    seed.push_str(&format!(
+        "INSERT INTO tasks (id, project_id, title, labels, priority)
+            VALUES ('d1d70000-0000-4000-8000-000000000000', '{project}', 'Guardrail: unnumbered',
+                    '[\"{key}\"]', 3);"
+    ));
+    execute(&db, seed).await;
+    let ids: Vec<String> = (1..=9)
+        .map(|n| format!("00000000-0000-4000-8000-00000000d1c{n}"))
+        .collect();
+    let mut before = Vec::new();
+    for id in &ids {
+        before.push(stored_lesson(&db, id).await["tags"].clone());
+    }
+
+    let reply = family
+        .write_tool_fixture(
+            RETIRE,
+            &record_caller(project, RETIRE_SESSION),
+            json!({"pattern_id": "  Null Check ", "evidence": {"note": "obsolete"}}),
+        )
+        .await;
+    let mut after = Vec::new();
+    for id in &ids {
+        after.push(stored_lesson(&db, id).await["tags"].clone());
+    }
+    let mut expected_after = before.clone();
+    expected_after[0] = json!(["review-lesson", "stale", key]);
+    expected_after[1] = json!([key, "stale", "review-lesson", "lesson-domain:review"]);
+    assert_eq!(
+        (reply, after),
+        (
+            Some(json!({
+                "success": true,
+                "pattern_id": "Null Check",
+                "affected_memory_ids": [ids[0], ids[1]],
+                "guardrail_task_refs": ["#12", "#11", "d1d70000"],
+            })),
+            expected_after
+        )
+    );
+}
+
+/// Python reads at most 50 labelled open tasks and filters their titles afterwards, so a
+/// guardrail ordered after 50 other labelled tasks is not reported.
+#[tokio::test]
+async fn retire_review_lesson_filters_guardrails_after_the_task_limit() {
+    let db = database(false).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .expect("bind isolated review-learning fixture");
+    let project = RECORD_CLEAN_PROJECT;
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES ('{project}', 'retire limit');
+             {}
+             INSERT INTO tasks (id, project_id, title, seq_num, labels, priority)
+                SELECT gen_random_uuid(), '{project}', 'Plain ' || n, n,
+                       '[\"pattern:limit-key\"]', 1
+                FROM generate_series(1, 50) AS n;
+             INSERT INTO tasks (id, project_id, title, seq_num, labels, priority)
+                VALUES (gen_random_uuid(), '{project}', 'Guardrail: beyond the page', 51,
+                        '[\"pattern:limit-key\"]', 2);",
+            retire_principal(project)
+        ),
+    )
+    .await;
+    let reply = family
+        .write_tool_fixture(
+            RETIRE,
+            &record_caller(project, RETIRE_SESSION),
+            json!({"pattern_id": "limit-key", "evidence": {"note": "obsolete"}}),
+        )
+        .await;
+    assert_eq!(
+        reply,
+        Some(json!({
+            "success": true,
+            "pattern_id": "limit-key",
+            "affected_memory_ids": [],
+            "guardrail_task_refs": [],
+        }))
+    );
+}
+
+/// An explicit session_id that names another session of the caller's project is refused
+/// before anything is retagged, as record_review_lesson refuses it.
+#[tokio::test]
+async fn retire_review_lesson_refuses_a_foreign_explicit_session() {
+    const OTHER: &str = "00000000-0000-4000-8000-00000000d1d9";
+    const LESSON: &str = "00000000-0000-4000-8000-00000000d1e1";
+    let db = database(false).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .expect("bind isolated review-learning fixture");
+    let project = RECORD_CLEAN_PROJECT;
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES ('{project}', 'retire witness');
+             {}
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+                VALUES ('{OTHER}', 'other-session', '{RECORD_MACHINE}', 'claude', '{project}');
+             INSERT INTO memories (id, project_id, memory_type, content, tags)
+                VALUES ('{LESSON}', '{project}', 'pattern', 'foreign witness',
+                        '[\"review-lesson\", \"confirmed\", \"pattern:witness\"]');",
+            retire_principal(project)
+        ),
+    )
+    .await;
+    let reply = family
+        .write_tool_fixture(
+            RETIRE,
+            &record_caller(project, RETIRE_SESSION),
+            json!({
+                "pattern_id": "witness",
+                "evidence": {"note": "obsolete"},
+                "session_id": OTHER,
+            }),
+        )
+        .await;
+    assert_eq!(
+        (reply, stored_lesson(&db, LESSON).await["tags"].clone()),
+        (
+            Some(json!({
+                "success": false,
+                "error": "session_id does not name the calling session",
+            })),
+            json!(["review-lesson", "confirmed", "pattern:witness"])
+        )
+    );
+}
