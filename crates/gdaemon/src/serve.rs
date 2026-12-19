@@ -430,6 +430,7 @@ where
             ));
         }
         extensions.insert(gobby_terminals::ws::TerminalHandle::default());
+        extensions.insert(broker.clone());
         crate::workspace_effects::composition::WorkspaceRoutes::default().install_reads(
             &mut extensions,
             Arc::clone(&pool),
