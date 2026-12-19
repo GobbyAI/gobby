@@ -22,6 +22,7 @@ pub mod rate_limiter;
 pub mod retention;
 pub mod runtime;
 pub mod send;
+pub mod slack;
 pub mod store;
 pub mod teams_webhook;
 pub mod telegram_actions;
