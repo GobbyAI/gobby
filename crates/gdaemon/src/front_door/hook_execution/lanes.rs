@@ -43,7 +43,8 @@ use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::hook_deferred_activation::{AgentInstructions, StartupClaimCommit};
 use crate::hook_edit_owners::IndexNotification;
-use crate::hook_handlers::compaction::CompactionPorts;
+use crate::hook_handlers::compaction::{CompactionPorts, CompactionTarget};
+use crate::hook_handlers::composer::agent_ports::AgentHostServices;
 use crate::hook_handlers::composer::end_ports::EndServices;
 use crate::hook_handlers::composer::provider_recovery::{RecoveryJobs, WakeBinding};
 use crate::hook_handlers::composer::stop_ports::StopRuntime;
@@ -55,8 +56,10 @@ use crate::websocket::broker::BroadcastBroker;
 
 mod agent;
 mod compaction;
+mod composition;
 mod continuation;
 mod hold_open;
+mod inline_mcp;
 mod observation;
 mod preparation;
 mod project_reads;
@@ -73,6 +76,9 @@ mod webhooks;
 mod worker_handoff;
 mod worktree;
 
+pub use composition::DeliveryOwners;
+pub use inline_mcp::BoundCallError;
+pub(in crate::front_door) use inline_mcp::InlineMcpPort;
 pub use observation::ObservationLane;
 pub(super) use project_reads::resolve_project;
 pub use rule_driver::DoorRuleDriver;
@@ -265,6 +271,12 @@ pub trait CompactionDelivery: Send + Sync {
     fn ports(&self) -> CompactionPorts<'_>;
 }
 
+/// Starts a session's boundary summaries in the background. An error means none was started; the
+/// caller logs it and the hook goes on (_agent.py:210-216).
+pub trait SummaryScheduler: Send + Sync {
+    fn schedule(&self, target: CompactionTarget) -> Result<(), HandlerError>;
+}
+
 /// Loads the help routing for one delivery. A failed read answers routing that leaves every
 /// prompt as sent.
 pub trait HelpRoutingSource: Send + Sync {
@@ -346,6 +358,9 @@ pub trait LaneOverrides: Send + Sync {
     fn background_waits(&self) -> Option<Arc<dyn BackgroundWaits>> {
         None
     }
+    fn agent_host(&self) -> Option<Arc<dyn AgentHostServices>> {
+        None
+    }
     fn prompt(&self) -> Option<PromptPorts> {
         None
     }
@@ -398,6 +413,7 @@ pub struct Lanes {
     handles: LaneHandles,
     turns: Arc<dyn TurnComposer>,
     background_waits: Arc<dyn BackgroundWaits>,
+    agent_host: Arc<dyn AgentHostServices>,
     prompt: PromptPorts,
     receipt_sweep: Arc<dyn PendingReceiptSweep>,
     webhooks: WebhookPorts,
@@ -447,6 +463,9 @@ impl Lanes {
             background_waits: swap
                 .and_then(LaneOverrides::background_waits)
                 .unwrap_or_else(|| agent::background_waits(&handles)),
+            agent_host: swap.and_then(LaneOverrides::agent_host).unwrap_or_else(|| {
+                agent::agent_host(&handles, compaction::summary_scheduler(&handles))
+            }),
             prompt: swap
                 .and_then(LaneOverrides::prompt)
                 .unwrap_or_else(|| prompt::ports(&handles)),
@@ -509,6 +528,10 @@ impl Lanes {
 
     pub fn background_waits(&self) -> &dyn BackgroundWaits {
         &*self.background_waits
+    }
+
+    pub fn agent_host(&self) -> &dyn AgentHostServices {
+        &*self.agent_host
     }
 
     pub fn rule_bypass(&self) -> &dyn RuleBypass {

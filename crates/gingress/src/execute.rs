@@ -20,11 +20,13 @@ use gobby_core::admission::{self as front_door, Caller};
 use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::machine::read_machine_id_from_home;
+use gobby_core::route_family::BoxFut;
 use gobby_workflows::engine::driver::AdmissionRelease;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use uuid::Uuid;
 
 use crate::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome,
@@ -49,10 +51,57 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const RENEW_INTERVAL: Duration = Duration::from_secs(5);
 const LOG: &str = "gobby.hooks";
 
-/// The door's per-router state: one admission table for the sessions it serves.
+/// The door's state: one admission table for the sessions it serves, live and replayed.
 #[derive(Default)]
 pub struct Door {
     admission: Arc<Admission>,
+}
+
+/// One inbox envelope the hub runs without a request.
+pub struct Replay<'a> {
+    pub ledger: &'a Ledger,
+    pub envelope_id: &'a str,
+    pub envelope: &'a Value,
+    /// This hub, the only machine a replay is local to.
+    pub hub: Uuid,
+    /// The session whose admission the replay waits in, behind that session's live hooks.
+    pub session: Option<Uuid>,
+    /// Bounds admission and execution together, as for a live hook.
+    pub timeout: Duration,
+}
+
+/// How a replay ended, in the terms the inbox drain settles its file by.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplayOutcome {
+    /// The envelope's terminal answer is recorded.
+    Settled,
+    /// Another owner holds the envelope's claim.
+    Duplicate,
+    /// The envelope is not this hub's.
+    MachineMismatch,
+    /// Admission or execution ran out of time; the session's later envelopes wait.
+    AdapterTimeout,
+    /// Nothing is recorded and the envelope stays.
+    Failed,
+}
+
+/// Why a replayed hook that asks for an approval is denied: no one is there to answer it.
+pub const REPLAYED_HOLD_REASON: &str =
+    "Approval was not asked: this hook was replayed from the inbox.";
+
+impl Door {
+    /// Runs one inbox envelope through the claim, admission and settlement of a live hook.
+    /// `run` executes the delivery built for it, which carries no agent, peer or key. Unbound:
+    /// nothing is claimed or run.
+    pub async fn replay<F>(&self, _replay: Replay<'_>, _run: F) -> ReplayOutcome
+    where
+        F: FnOnce(
+                AdmittedDelivery,
+            ) -> BoxFut<'static, Result<AdapterOutcome, AdapterExecutionError>>
+            + Send,
+    {
+        ReplayOutcome::Failed
+    }
 }
 
 /// Answers one hook delivery.
@@ -91,9 +140,12 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     }
     let hub = read_machine_id_from_home(context.home());
     let caller = context.caller(&parts);
-    let verified_agent = match front_door::of(&parts) {
-        front_door::Admission::Admitted(Caller::Agent(claims)) => Some(claims.clone()),
-        _ => None,
+    let (verified_agent, key_machine) = match front_door::of(&parts) {
+        front_door::Admission::Admitted(Caller::Agent(claims)) => (Some(claims.clone()), None),
+        front_door::Admission::Admitted(Caller::ApiKey { machine_id, .. }) => {
+            (None, Some(machine_id.clone()))
+        }
+        _ => (None, None),
     };
     // An agent token carries no key identity, so the scope alone would take its envelope's
     // word for the hub. Only a token minted on the hub delivers here.
@@ -180,6 +232,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         live_decision_id: live.map(str::to_owned),
         platform_session_id: session,
         verified_agent,
+        key_machine,
         agent_run,
         peer,
         scope,

@@ -162,7 +162,7 @@ impl Door {
     ) -> Result<Result<DriverOutcome, DriverError>> {
         let status: StatusSink = Arc::new(|_| {});
         let rows = HookRows::new(&self.hub.pool, &status, None, uuid(HUB)?);
-        let driver = self.lanes.rule_driver(inner, &rows);
+        let driver = self.lanes.rule_driver(inner, &rows, None);
         let mut admission = Released(Arc::new(AtomicUsize::new(0)));
         Ok(self.runtime.block_on(driver.evaluate(DriverInput {
             event: &mut event,

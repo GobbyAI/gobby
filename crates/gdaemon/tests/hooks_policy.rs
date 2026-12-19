@@ -10,6 +10,8 @@ mod flip_lifecycle;
 mod gateway_boundary;
 #[path = "hooks_policy/host_lending.rs"]
 mod host_lending;
+#[path = "hooks_policy/inline_mcp.rs"]
+mod inline_mcp;
 #[path = "hooks_policy/observer_host.rs"]
 mod observer_host;
 #[path = "hooks_policy/proxy_block_audit.rs"]
@@ -59,6 +61,7 @@ use gobby_daemon::mcp::cancel::{CallEntry, EntryCall, Registry, Upstream};
 use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome, PostDispatch};
 use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::preflight::PREFLIGHT_TIMEOUT;
+use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_ingress::adapter_execution::{AdapterExecutionPort, AdapterOutcome};
 use gobby_sessions::StatusWorker;
@@ -1315,6 +1318,7 @@ fn seams_with_config(hub: &Hub, config: watch::Receiver<ConfigEpoch>) -> PolicyS
         runs: Arc::new(NoRuns),
         pending_tool_contexts: Arc::new(NotPending),
         activation: Arc::new(UnboundActivation),
+        inline_tools: NativeToolsSlot::default(),
     }
 }
 

@@ -1,6 +1,6 @@
-//! The compaction lane: help routing and the compaction owners. Unbound: every prompt stays as
-//! sent, as the door's help routing does today; no compaction owner is bound, and the
-//! transcript reader refuses as unbound.
+//! The compaction lane: help routing, the compaction owners and the summary scheduler. Unbound:
+//! every prompt stays as sent, as the door's help routing does today; no compaction owner is
+//! bound, and the transcript reader and the summary scheduler refuse as unbound.
 
 use std::sync::Arc;
 
@@ -8,13 +8,15 @@ use chrono::{DateTime, Utc};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
 use gobby_ingress::pipeline::compaction::{CompactionReader, UnboundCompactionReader};
+use gobby_ingress::seams::HandlerError;
 use gobby_ingress::sessions::lookup::BoundSession;
 use gobby_sessions::hook_rows::HookMutationScope;
 
 use super::{
-    CompactionDelivery, CompactionPart, HelpRoutingSource, LaneHandles, TurnComposer, WorkerHandoff,
+    CompactionDelivery, CompactionPart, HelpRoutingSource, LaneHandles, SummaryScheduler,
+    TurnComposer, WorkerHandoff,
 };
-use crate::hook_handlers::compaction::CompactionPorts;
+use crate::hook_handlers::compaction::{CompactionPorts, CompactionTarget};
 
 /// The part records submits through `turns` and boundaries through `worker_handoff`; unbound,
 /// it calls neither.
@@ -28,6 +30,20 @@ pub(super) fn part(
 
 pub(super) fn help_routing(_handles: &LaneHandles) -> Arc<dyn HelpRoutingSource> {
     Arc::new(UnboundHelp)
+}
+
+pub(super) fn summary_scheduler(_handles: &LaneHandles) -> Arc<dyn SummaryScheduler> {
+    Arc::new(UnboundSummaries)
+}
+
+struct UnboundSummaries;
+
+impl SummaryScheduler for UnboundSummaries {
+    fn schedule(&self, _target: CompactionTarget) -> Result<(), HandlerError> {
+        Err(HandlerError::SeamUnavailable {
+            message: "the compaction lane's summary scheduler is unbound".to_owned(),
+        })
+    }
 }
 
 struct UnboundCompaction;

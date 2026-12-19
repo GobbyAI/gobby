@@ -37,6 +37,9 @@ pub struct SessionBinding {
     pub project_id: Uuid,
     pub source: String,
     pub external_id: String,
+    /// Whether the delivery's verified agent, if any, is this row's own: same session, project
+    /// and machine, and the same run when it names one. Only the door's rule driver sets it true.
+    pub agent_matches: bool,
 }
 
 pub struct DriverInput<'a> {

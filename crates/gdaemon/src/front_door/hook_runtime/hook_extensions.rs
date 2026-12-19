@@ -130,6 +130,7 @@ pub async fn hook_extensions(inputs: HookExtensionInputs, extensions: &mut Exten
                 environment.into_iter().collect(),
             ),
             observer_host: observer,
+            inline_tools: tools.clone(),
             registrations: Arc::new(tools),
             helpers: Arc::new(RuleHelpers::new()),
             runs: Arc::new(UnboundRunTermination::default()),

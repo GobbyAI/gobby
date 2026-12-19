@@ -216,6 +216,8 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "trait BackgroundWaits",
         "trait CompactionDelivery",
         "trait CompactionPart",
+        "use BoundCallError",
+        "use DeliveryOwners",
         "use DoorRuleDriver",
         "trait HelpRoutingSource",
         "struct HoldInput",
@@ -232,6 +234,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "struct PromptPorts",
         "trait RuleBypass",
         "trait ServerNameSuggestions",
+        "trait SummaryScheduler",
         "enum SweepMode",
         "trait ToolAttribution",
         "trait TurnComposer",
@@ -251,6 +254,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         .collect();
     accessors.sort_unstable();
     let mut declared = [
+        "agent_host",
         "agent_instructions",
         "background_waits",
         "broadcast",
@@ -322,8 +326,10 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         [
             "agent",
             "compaction",
+            "composition",
             "continuation",
             "hold_open",
+            "inline_mcp",
             "observation",
             "preparation",
             "project_reads",
@@ -605,7 +611,7 @@ fn serve_routes_its_gateway_policy_through_the_hook_door() -> Result<()> {
     Ok(())
 }
 
-fn handles(hub: &Hub) -> Result<LaneHandles> {
+pub(super) fn handles(hub: &Hub) -> Result<LaneHandles> {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     Ok(LaneHandles {
         pool: Arc::clone(&hub.pool),
@@ -710,6 +716,30 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
                 .await?;
         }
         lanes.background_waits().clear(binding).await?;
+
+        // A hook that carries no report asks nothing (_agent.py:98-100); a dropped request errs.
+        let unbound = |message: &str| {
+            Err(HandlerError::SeamUnavailable {
+                message: message.to_owned(),
+            })
+        };
+        let agent_host = lanes.agent_host();
+        assert_eq!(
+            agent_host.dispatch_summary(binding).await,
+            unbound("the compaction lane's summary scheduler is unbound")
+        );
+        assert_eq!(agent_host.report_attention(binding, &event).await, Ok(()));
+        for (report, answer) in [
+            (json!(null), Ok(())),
+            (
+                json!({"synthetic": "report"}),
+                unbound("the agent lane's attention report is unbound"),
+            ),
+        ] {
+            event.data.insert("attention_metadata".to_owned(), report);
+            assert_eq!(agent_host.report_attention(binding, &event).await, answer);
+        }
+        event.data.remove("attention_metadata");
 
         let turns = lanes.turns();
         turns.submitted(binding).await?;

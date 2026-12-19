@@ -498,6 +498,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         let resolved_path =
             project_path::resolve(&self.store, &mut checkout, checkout_origin, project, root)
                 .await?;
+        let inline_path = resolved_path.clone();
         let prepared = prepare_event(
             &mut checkout,
             event,
@@ -578,9 +579,16 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             inline_mcp: self.open_inline_mcp.as_ref().and_then(|open| {
                 open(InlineMcpDelivery {
                     session_id,
+                    binding: session_binding.clone(),
                     project,
                     checkout_origin,
                     deadline,
+                    prompt: event
+                        .data
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    project_path: inline_path,
                 })
             }),
         };

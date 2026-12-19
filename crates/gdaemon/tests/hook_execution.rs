@@ -14,7 +14,7 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use gobby_core::admission::AgentClaims;
+use gobby_core::admission::{AgentClaims, ProcessStart, VerifiedSocketPeer};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
     config_channel,
@@ -24,7 +24,9 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::front_door::hook_execution::lanes::LaneOverrides;
+use gobby_daemon::front_door::hook_execution::lanes::{
+    Interactions, LaneHandles, LaneOverrides, Lanes,
+};
 use gobby_daemon::front_door::hook_execution::{
     AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsPort, CwdMarkerCheckouts, DroidSessionsRoot,
     GrokSessionsRoot, HookExecution, ReceiptStore, RulePass, UnboundCheckoutBackend, project_error,
@@ -77,6 +79,15 @@ use crate::hooks_ingress::{
 #[path = "hook_execution/seam.rs"]
 mod seam;
 
+#[path = "hook_execution/chain.rs"]
+mod chain;
+
+#[path = "hook_execution/seat_order.rs"]
+mod seat_order;
+
+#[path = "hook_execution/approval_hold.rs"]
+mod approval_hold;
+
 /// Each lane's own rows.
 #[path = "hook_execution/lanes"]
 mod lanes {
@@ -94,14 +105,14 @@ mod lanes {
     mod tool;
     mod tool_attribution;
     mod turns;
-    mod webhooks;
+    pub(super) mod webhooks;
     mod worker_handoff;
     mod worktree;
 }
 
 pub(crate) const HUB: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
 const NODE: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
-const OWNER: &str = "0b5c6d7e-8f90-4a1b-8c2d-3e4f5a6b7c8d";
+pub(crate) const OWNER: &str = "0b5c6d7e-8f90-4a1b-8c2d-3e4f5a6b7c8d";
 pub(crate) const PROJECT: &str = "5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
 pub(crate) const NODE_PROJECT: &str = "6e1d1f5f-2a3b-4c4d-9e5f-6a7b8c9d0e1f";
 pub(crate) const SESSION: &str = "11111111-2222-4333-8444-555555555555";
@@ -502,6 +513,10 @@ struct Parts<D = Recorder> {
     receipts: Option<Arc<dyn ReceiptPreparation>>,
     /// Lane port replacements; `None` builds every lane's own part.
     lanes: Option<Arc<dyn LaneOverrides>>,
+    /// The person's side of a held hook; `None` as in production today.
+    interactions: Option<Arc<dyn Interactions>>,
+    /// The broker the lanes broadcast hook frames on.
+    broker: BroadcastBroker,
 }
 
 impl<D> Parts<D> {
@@ -519,6 +534,8 @@ impl<D> Parts<D> {
             checkouts: Some(Checkouts::new(admitted)),
             receipts: None,
             lanes: None,
+            interactions: None,
+            broker: BroadcastBroker::default(),
         }
     }
 }
@@ -563,10 +580,25 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
     if let Some(receipts) = parts.receipts {
         extensions.insert(ReceiptStore(receipts));
     }
-    if let Some(overrides) = parts.lanes {
-        extensions.insert(overrides);
-    }
     let (config_publisher, config) = config_channel(parts.config);
+    // Serve hands the door its lane handles only over the hub pool and the transcript host.
+    if parts.pool
+        && parts.transcripts
+        && let Ok(handles) = seam::handles(hub)
+    {
+        let handles = LaneHandles {
+            config: config.clone(),
+            publisher: Arc::new(BroadcastBrokerPublisher::new(parts.broker.clone())),
+            broker: parts.broker,
+            hold_open_interactions: parts.interactions,
+            ..handles
+        };
+        // A row that replaces a lane hands the door its built lanes.
+        if let Some(overrides) = parts.lanes {
+            extensions.insert(Lanes::build(handles.clone(), Some(overrides)));
+        }
+        extensions.insert(handles);
+    }
     HookExecution::new(FamilyContext::new(ContextParts {
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
         backend: None,
@@ -590,7 +622,15 @@ pub(crate) struct Delivery {
     /// The hub machine admission compared the envelope with; the fixture hub by default.
     hub: Option<Uuid>,
     header: Option<String>,
-    agent: Option<AgentClaims>,
+    pub(crate) agent: Option<AgentClaims>,
+    /// The machine of the API key the front door verified; only such a caller claims its session.
+    /// A node delivery always has one, because admission takes any other caller for the hub.
+    key_machine: Option<String>,
+    /// Whether an agent-run header came with the delivery; admission does not verify it.
+    agent_run: bool,
+    /// The caller the kernel proved, if any. The daemon's own process by default: its replay
+    /// runs whoever owns the session, and proves and mints nothing (session_claimant.py).
+    peer: Option<VerifiedSocketPeer>,
     envelope: Option<String>,
     live: Option<String>,
     input: Value,
@@ -607,6 +647,16 @@ impl Delivery {
             hub: Uuid::parse_str(HUB).ok(),
             header: None,
             agent: None,
+            key_machine: match scope {
+                EpochScope::Remote(machine) => Some(machine.to_string()),
+                EpochScope::Local => None,
+            },
+            agent_run: false,
+            peer: Some(VerifiedSocketPeer::new(
+                std::process::id(),
+                ProcessStart::from_unix_micros(0),
+                None,
+            )),
             envelope: None,
             live: None,
             input,
@@ -644,6 +694,24 @@ impl Delivery {
         self
     }
 
+    /// This delivery from a caller with the hub's own API key.
+    pub(crate) fn hub_key(mut self) -> Self {
+        self.key_machine = Some(HUB.to_owned());
+        self
+    }
+
+    /// This delivery with an agent-run header.
+    pub(crate) fn agent_run(mut self) -> Self {
+        self.agent_run = true;
+        self
+    }
+
+    /// This delivery from the caller the kernel proved; `None` when it proved none.
+    fn peer(mut self, peer: Option<VerifiedSocketPeer>) -> Self {
+        self.peer = peer;
+        self
+    }
+
     /// The live decision id header admission validated.
     fn live(mut self, live: &str) -> Self {
         self.live = Some(live.to_owned());
@@ -664,8 +732,9 @@ impl Delivery {
             live_decision_id: self.live.clone(),
             platform_session_id: self.header.clone(),
             verified_agent: self.agent.clone(),
-            agent_run: false,
-            peer: None,
+            key_machine: self.key_machine.clone(),
+            agent_run: self.agent_run,
+            peer: self.peer.clone(),
             scope: self.scope,
             hub: self.hub,
             deadline: self.deadline,
@@ -725,6 +794,14 @@ fn unavailable(message: &str) -> Result<AdapterOutcome, AdapterExecutionError> {
     })
 }
 
+/// What a node hook that names a conversation gets: the hub cannot prove the CLI behind it
+/// (session_claim.py `claim_hook`, recorded as a 403 `claimant_unverified`).
+fn unverified<T>() -> Result<T, AdapterExecutionError> {
+    Err(AdapterExecutionError::Forbidden {
+        code: "claimant_unverified",
+    })
+}
+
 #[test]
 fn a_bound_session_runs_the_pass_and_renders_its_deny() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
@@ -746,6 +823,8 @@ fn a_bound_session_runs_the_pass_and_renders_its_deny() -> Result<()> {
                 ..HookResponse::default()
             }),
             evaluated: true,
+            credential: None,
+            hold: None,
         })
     );
     assert_eq!(
@@ -1233,15 +1312,17 @@ mod saved_results {
         Ok(())
     }
 
-    /// A node's path names a file on the node, so the hub never opens it.
+    /// A node's path names a file on the node; the claim refuses its hook before any pass.
     #[test]
-    fn a_node_saved_result_keeps_its_notice() -> Result<()> {
+    fn a_node_saved_result_is_refused_before_the_pass() -> Result<()> {
         let hub = claude_hub()?;
         let (_guard, home) = claude_home()?;
         let saved = save(&home, &own_session(), TEXT)?;
         let delivery = post_tool(node()?, "/srv/node-app", &saved);
-        let parts = parts(&Recorder::new(allow), &home);
-        assert_eq!(response(&hub, parts, &delivery)?, notice(&saved));
+        let pass = Recorder::new(allow);
+        let outcome = run(&binding(&hub, parts(&pass, &home)), &delivery)?;
+        assert_eq!(outcome, unverified());
+        assert_eq!(pass.seen(), None);
         Ok(())
     }
 }
@@ -1453,10 +1534,6 @@ mod grok_overflow {
             ("a session on a node", local(Some(claims(ON_NODE, HUB)))),
             ("another CLI's session", local(Some(claims(CODEX, HUB)))),
             ("another Grok session", local(Some(claims(OTHER, HUB)))),
-            (
-                "a node delivery",
-                post_tool(node()?, "/srv/node-app", &path),
-            ),
         ] {
             let seen = output(&hub, parts(&Recorder::new(allow), &home), &delivery)?;
             if seen != truncated(&path) {
@@ -1464,6 +1541,12 @@ mod grok_overflow {
             }
         }
         assert!(wrong.is_empty(), "(case, observed): {wrong:#?}");
+
+        let pass = Recorder::new(allow);
+        let on_node = post_tool(node()?, "/srv/node-app", &path);
+        let outcome = run(&binding(&hub, parts(&pass, &home)), &on_node)?;
+        assert_eq!(outcome, unverified(), "a node delivery");
+        assert_eq!(pass.seen(), None, "a node delivery");
         Ok(())
     }
 
@@ -1623,6 +1706,8 @@ fn a_deny_without_a_bound_session_still_renders() -> Result<()> {
                 ..HookResponse::default()
             }),
             evaluated: false,
+            credential: None,
+            hold: None,
         })
     );
     Ok(())
@@ -1675,9 +1760,6 @@ fn a_claude_node_tool_with_no_session_row_is_refused_before_the_pass() -> Result
     let mut input = case["payload"].clone();
     input["cwd"] = json!("/srv/node-app");
     input["machine_id"] = json!(NODE);
-    let external_id = case["payload"]["session_id"]
-        .as_str()
-        .context("recorded session id")?;
     let hub = Hub::new(Some(HUB))?;
     let pass = Recorder::new(allow);
     let delivery = Delivery::claude("pre-tool-use", node()?, input);
@@ -1686,19 +1768,15 @@ fn a_claude_node_tool_with_no_session_row_is_refused_before_the_pass() -> Result
 
     assert_eq!(
         outcome,
-        Err(AdapterExecutionError::Failed {
-            message: format!(
-                "Session {external_id} belongs to machine {NODE}, not current machine {HUB}"
-            ),
-        }),
-        "a node session lookup miss refuses before producing provider output"
+        unverified(),
+        "the claim answers before the session lookup can miss"
     );
     assert!(pass.seen().is_none(), "the rule pass must not run");
     Ok(())
 }
 
 #[test]
-fn a_claude_node_tool_with_an_existing_session_reaches_the_pass() -> Result<()> {
+fn a_claude_node_tool_with_an_existing_session_is_refused_before_the_pass() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
     let mut input = hub_tool_call("/srv/node-app");
@@ -1707,16 +1785,13 @@ fn a_claude_node_tool_with_an_existing_session_reaches_the_pass() -> Result<()> 
     let delivery = Delivery::claude("pre-tool-use", node()?, input);
     let binding = binding(&hub, Parts::with(&pass));
 
-    let unbound = run(&binding, &delivery)?;
-    assert_eq!(unbound.map(|outcome| outcome.evaluated), Ok(false));
-    assert_eq!(pass.seen().map(|seen| seen.session_id), Some(None));
-
-    let bound = run(&binding, &delivery.header(SESSION))?;
-    assert_eq!(bound.map(|outcome| outcome.evaluated), Ok(true));
+    assert_eq!(run(&binding, &delivery)?, unverified(), "no header");
     assert_eq!(
-        pass.seen().map(|seen| seen.session_id),
-        Some(Some(uuid(SESSION)?))
+        run(&binding, &delivery.header(SESSION))?,
+        unverified(),
+        "the session header proves no CLI"
     );
+    assert_eq!(pass.seen(), None);
     Ok(())
 }
 
@@ -1734,11 +1809,8 @@ fn a_node_delivery_never_binds_a_hub_owned_session() -> Result<()> {
     });
     let delivery = Delivery::claude("user-prompt-submit", node()?, input).header(SESSION);
     let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
-    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
-    assert_eq!(
-        pass.seen().map(|seen| (seen.session_id, seen.project)),
-        Some((None, PassProject::Project(uuid(NODE_PROJECT)?)))
-    );
+    assert_eq!(outcome, unverified());
+    assert_eq!(pass.seen(), None);
     Ok(())
 }
 
@@ -1783,6 +1855,8 @@ fn a_skipped_project_allows_without_the_pass() -> Result<()> {
         Ok(AdapterOutcome {
             response: claude_render(HookResponse::default()),
             evaluated: false,
+            credential: None,
+            hold: None,
         })
     );
     assert_eq!(pass.seen(), None);
@@ -1827,12 +1901,12 @@ fn a_hub_cwd_without_project_metadata_is_an_invalid_request() -> Result<()> {
     Ok(())
 }
 
+/// The hook names no conversation, so there is nothing to claim and the checkout decides.
 #[test]
 fn a_node_cwd_without_a_checkout_row_is_an_invalid_request() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let pass = Recorder::new(allow);
     let input = json!({
-        "session_id": EXTERNAL,
         "cwd": "/srv/elsewhere",
         "machine_id": NODE,
         "hook_event_name": "UserPromptSubmit",
@@ -2067,6 +2141,8 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
             Ok(AdapterOutcome {
                 response: claude_render_for(hook_type, response),
                 evaluated: bound && matches!(hook_type, "pre-tool-use" | "permission-request"),
+                credential: None,
+                hold: None,
             })
         };
         expected.push(match failing {
@@ -2496,6 +2572,8 @@ fn grok_and_droid_page_context_through_the_session_queue() -> Result<()> {
             Ok(AdapterOutcome {
                 response,
                 evaluated: tool,
+                credential: None,
+                hold: None,
             }),
             vec![asked(session, ENVELOPE, staged, tool)],
         );
@@ -2598,6 +2676,8 @@ fn a_bound_decision_with_staged_effects_carries_its_receipt() -> Result<()> {
             Ok(AdapterOutcome {
                 response: with_receipt(HookResponse::default()),
                 evaluated: true,
+                credential: None,
+                hold: None,
             }),
             vec![asked(
                 SESSION,
@@ -2812,6 +2892,8 @@ fn a_delivery_without_an_envelope_id_prepares_no_receipt() -> Result<()> {
             Ok(AdapterOutcome {
                 response: claude_render(HookResponse::default()),
                 evaluated: true,
+                credential: None,
+                hold: None,
             }),
             Vec::new(),
         )
@@ -2841,6 +2923,8 @@ fn a_receipt_store_error_still_renders_the_decision() -> Result<()> {
             Ok(AdapterOutcome {
                 response: rendered_deny(),
                 evaluated: true,
+                credential: None,
+                hold: None,
             }),
             1,
         )
@@ -2869,6 +2953,8 @@ fn staged_receipt_effects_render_without_a_receipt_while_no_store_is_bound() -> 
         Ok(AdapterOutcome {
             response: rendered_deny(),
             evaluated: true,
+            credential: None,
+            hold: None,
         })
     );
     Ok(())
@@ -2896,6 +2982,8 @@ fn an_unbound_session_prepares_no_receipt() -> Result<()> {
             Ok(AdapterOutcome {
                 response: rendered_deny(),
                 evaluated: false,
+                credential: None,
+                hold: None,
             }),
             Vec::new(),
         )
@@ -2926,6 +3014,8 @@ fn a_live_decision_asks_for_its_receipt_under_the_live_id() -> Result<()> {
             Ok(AdapterOutcome {
                 response: with_receipt(HookResponse::default()),
                 evaluated: true,
+                credential: None,
+                hold: None,
             }),
             vec![asked(
                 SESSION,
@@ -3083,6 +3173,8 @@ fn a_padded_envelope_header_asks_under_the_stripped_id() -> Result<()> {
             Ok(AdapterOutcome {
                 response: with_receipt(HookResponse::default()),
                 evaluated: true,
+                credential: None,
+                hold: None,
             }),
             vec![asked(
                 SESSION,
@@ -3158,13 +3250,12 @@ fn the_pass_holds_the_deliverys_admission() -> Result<()> {
 }
 
 /// A node tool call that needs a checkout read fails closed while the node transport is
-/// unbound (S4-HOOKS).
+/// unbound (S4-HOOKS). It names no conversation, so there is nothing to claim.
 #[test]
 fn a_node_tool_call_fails_closed_on_the_unbound_checkout() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let pass = Recorder::new(allow);
     let input = json!({
-        "session_id": EXTERNAL,
         "cwd": "/srv/node-app",
         "machine_id": NODE,
         "hook_event_name": "PreToolUse",
@@ -3186,7 +3277,7 @@ fn a_node_tool_call_fails_closed_on_the_unbound_checkout() -> Result<()> {
 }
 
 /// Grok and Droid deliveries run the path Claude's do: the pass sees the checked session and
-/// the project, and its answer renders in the CLI's own shape.
+/// the project, and its answer renders in the CLI's own shape. A node's is refused first.
 #[test]
 fn grok_and_droid_run_the_pass_and_render_its_answer() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
@@ -3229,10 +3320,10 @@ fn grok_and_droid_run_the_pass_and_render_its_answer() -> Result<()> {
         ("droid stop", ("droid", "Stop"), local, droid, deny, &block),
         ("droid node", droid_tool, remote, None, deny, &droid_deny),
     ] {
-        let (cwd, machine, project) = if scope == EpochScope::Local {
-            (hub.project_dir.as_str(), HUB, PROJECT)
+        let (cwd, machine) = if scope == EpochScope::Local {
+            (hub.project_dir.as_str(), HUB)
         } else {
-            ("/srv/node-app", NODE, NODE_PROJECT)
+            ("/srv/node-app", NODE)
         };
         let mut input = hub_tool_call(cwd);
         input["hook_event_name"] = json!(hook_type);
@@ -3248,13 +3339,17 @@ fn grok_and_droid_run_the_pass_and_render_its_answer() -> Result<()> {
             pass.seen().map(|seen| (seen.session_id, seen.project)),
         );
         let decides = !hook_type.eq_ignore_ascii_case("stop");
-        let expected = (
-            Ok((want.clone(), decides && session.is_some())),
-            Some((
-                session.map(uuid).transpose()?,
-                PassProject::Project(uuid(project)?),
-            )),
-        );
+        let expected = if scope == EpochScope::Local {
+            (
+                Ok((want.clone(), decides && session.is_some())),
+                Some((
+                    session.map(uuid).transpose()?,
+                    PassProject::Project(uuid(PROJECT)?),
+                )),
+            )
+        } else {
+            (unverified(), None)
+        };
         if observed != expected {
             wrong.push((name, observed, expected));
         }
@@ -3494,7 +3589,8 @@ mod agy {
         carrying(allow(), "Turn context.".to_owned())
     }
 
-    /// Every hook but PreInvocation runs one pass and renders AGY's own shape.
+    /// Every hook but PreInvocation runs one pass and renders AGY's own shape. A node's is
+    /// refused before any pass.
     #[test]
     fn a_hook_with_one_dispatch_runs_one_pass_and_renders_its_answer() -> Result<()> {
         use HookEventType::{AfterAgent, AfterTool, BeforeTool, SessionStart, Stop};
@@ -3579,24 +3675,26 @@ mod agy {
             let mut delivery = agy(&hub, hook_type, read_call());
             delivery.scope = scope;
             delivery.header = session.map(str::to_owned);
-            let mut project = PROJECT;
             if scope != local {
-                project = NODE_PROJECT;
                 delivery.input["workspacePaths"] = json!(["/srv/node-app"]);
                 delivery.input["machine_id"] = json!(NODE);
             }
             let observed = run_passes(&hub, &delivery, (reply, reply), None)?;
-            let expected: Run = (
-                Ok((want.clone(), event == BeforeTool && session.is_some())),
-                vec![Pass {
-                    event,
-                    synthetic: false,
-                    session_id: session.map(uuid).transpose()?,
-                    project: PassProject::Project(uuid(project)?),
-                    released: 0,
-                }],
-                1,
-            );
+            let expected: Run = if scope == local {
+                (
+                    Ok((want.clone(), event == BeforeTool && session.is_some())),
+                    vec![Pass {
+                        event,
+                        synthetic: false,
+                        session_id: session.map(uuid).transpose()?,
+                        project: PassProject::Project(uuid(PROJECT)?),
+                        released: 0,
+                    }],
+                    1,
+                )
+            } else {
+                (unverified(), Vec::new(), 1)
+            };
             if observed != expected {
                 wrong.push((name, observed, expected));
             }
@@ -4269,6 +4367,7 @@ fn other_clis_are_unavailable() -> Result<()> {
 fn a_missing_rule_pass_is_unavailable() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let parts = Parts::<Recorder> {
+        broker: BroadcastBroker::default(),
         pool: true,
         pass: None,
         codex: None,
@@ -4281,6 +4380,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         checkouts: Some(Checkouts::new(admitted)),
         receipts: None,
         lanes: None,
+        interactions: None,
     };
     let delivery = Delivery::claude(
         "pre-tool-use",
@@ -4459,6 +4559,8 @@ fn execution_binds_the_hub_admission_read_when_the_file_changes() -> Result<()> 
         Ok(AdapterOutcome {
             response: rendered_deny(),
             evaluated: true,
+            credential: None,
+            hold: None,
         })
     );
     assert_eq!(
@@ -4509,6 +4611,8 @@ fn an_untranslated_codex_hook_answers_empty_after_building_its_observations() ->
         Ok(AdapterOutcome {
             response: Map::new(),
             evaluated: false,
+            credential: None,
+            hold: None,
         })
     );
     assert_eq!(
@@ -4519,51 +4623,46 @@ fn an_untranslated_codex_hook_answers_empty_after_building_its_observations() ->
 }
 
 /// Translation and rendering each build the observations, and both get the row the pass uses.
+/// A node's hook is refused before either.
 #[test]
 fn codex_observations_are_built_from_the_checked_session_row() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let node_session = "22222222-3333-4444-8555-666666666666";
     hub.session(SESSION, EXTERNAL, HUB, "codex", PROJECT)?;
     hub.session(node_session, EXTERNAL, NODE, "codex", NODE_PROJECT)?;
-    let node_prompt = json!({
-        "session_id": EXTERNAL,
-        "cwd": "/srv/node-app/src",
-        "machine_id": NODE,
-        "hook_event_name": "UserPromptSubmit",
-        "prompt": "hello",
-    });
-    for (hook_type, scope, input, session, machine) in [
-        (
-            "PreToolUse",
-            EpochScope::Local,
-            hub_tool_call(&hub.project_dir),
-            SESSION,
-            HUB,
-        ),
-        ("UserPromptSubmit", node()?, node_prompt, node_session, NODE),
-    ] {
+    let observed = |delivery: Delivery| -> Result<_> {
         let pass = Recorder::new(allow);
         let built: Built = Arc::default();
         let parts = Parts {
             codex: Some(codex_port(&built)),
             ..Parts::with(&pass)
         };
-        let mut delivery = Delivery::claude(hook_type, scope, input).header(session);
-        delivery.source = "codex";
-        let outcome = run(&binding(&hub, parts), &delivery)?;
-        assert!(outcome.is_ok(), "{hook_type}: {outcome:?}");
-        assert_eq!(
-            pass.seen().map(|seen| seen.session_id),
-            Some(Some(uuid(session)?)),
-            "{hook_type}"
-        );
-        let build = (scope, uuid(HUB)?, Some((uuid(session)?, uuid(machine)?)));
-        assert_eq!(
-            built.lock().ok().map(|built| built.clone()),
-            Some(vec![build, build]),
-            "{hook_type}"
-        );
-    }
+        let outcome = run(&binding(&hub, parts), &delivery.source("codex"))?;
+        let built = built.lock().ok().map(|built| built.clone());
+        Ok((outcome, pass.seen().map(|seen| seen.session_id), built))
+    };
+
+    let input = hub_tool_call(&hub.project_dir);
+    let local = Delivery::claude("PreToolUse", EpochScope::Local, input).header(SESSION);
+    let (outcome, session, built) = observed(local)?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(session, Some(Some(uuid(SESSION)?)));
+    let row = Some((uuid(SESSION)?, uuid(HUB)?));
+    let build = (EpochScope::Local, uuid(HUB)?, row);
+    assert_eq!(built, Some(vec![build, build]));
+
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": "/srv/node-app/src",
+        "machine_id": NODE,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "hello",
+    });
+    let on_node = Delivery::claude("UserPromptSubmit", node()?, input).header(node_session);
+    let (outcome, session, built) = observed(on_node)?;
+    assert_eq!(outcome, unverified(), "a node's hook");
+    assert_eq!(session, None, "a node's hook runs no pass");
+    assert_eq!(built, Some(Vec::new()), "a node's hook builds nothing");
     Ok(())
 }
 
@@ -5290,12 +5389,12 @@ fn a_hub_hook_without_a_cwd_never_registers() -> Result<()> {
 }
 
 /// A node delivery whose cwd is the hub's own marker directory: the node's checkout rows
-/// decide, and the hub marker is never read or registered (ruling 2f09cd06, term C).
+/// decide, and the hub marker is never read or registered (ruling 2f09cd06, term C). It names
+/// no conversation, so there is nothing to claim.
 #[test]
 fn a_node_delivery_never_registers() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let input = json!({
-        "session_id": "node-external",
         "cwd": hub.project_dir,
         "machine_id": NODE,
         "hook_event_name": "PreToolUse",
@@ -5623,7 +5722,11 @@ mod transcript_readers {
         delivery.scope = node()?;
         delivery.input["cwd"] = json!("/srv/node-app");
         delivery.input["machine_id"] = json!(NODE);
-        assert_eq!(saw(&hub, &home, &delivery)?, NOT_READ);
+        let watch = Arc::new(Watch::default());
+        let outcome = run(&binding(&hub, parts(&watch, &home)), &delivery)?;
+        assert_eq!(outcome, unverified());
+        let saw = watch.saw.lock().ok().and_then(|mut saw| saw.take());
+        assert_eq!(saw, None, "no pass runs");
         Ok(())
     }
 

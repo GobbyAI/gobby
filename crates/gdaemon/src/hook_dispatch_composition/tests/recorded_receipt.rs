@@ -657,6 +657,7 @@ async fn execute_recorded_after_tool(
             live_decision_id: None,
             platform_session_id: Some(LOCAL_SESSION.to_string()),
             verified_agent: None,
+            key_machine: None,
             agent_run: false,
             peer: None,
             scope: EpochScope::Local,

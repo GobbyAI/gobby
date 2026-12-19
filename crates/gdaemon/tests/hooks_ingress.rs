@@ -50,10 +50,16 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
+#[path = "hooks_ingress/answer_hold.rs"]
+mod answer_hold;
 #[path = "hooks_ingress/delivery_facts.rs"]
 mod delivery_facts;
 #[path = "hooks_ingress/door_composition.rs"]
 mod door_composition;
+#[path = "hooks_ingress/replay.rs"]
+mod replay;
+#[path = "hooks_ingress/session_credential.rs"]
+mod session_credential;
 
 const HOOK_PATH: &str = "/api/hooks/execute";
 const ENVELOPE_HEADER: &str = "x-gobby-envelope-id";
@@ -923,6 +929,8 @@ enum Step {
     ReleaseThenGated(Arc<Gate>),
     /// Answers with this exact outcome, evaluated flag included.
     Outcome(AdapterOutcome),
+    /// Runs as `Gated`, then answers with this exact outcome.
+    GatedOutcome(Arc<Gate>, AdapterOutcome),
 }
 
 /// A worker the test holds open: it answers `{"continue": true}`, or fails when `fails`.
@@ -1006,6 +1014,8 @@ fn continue_answer() -> AdapterOutcome {
     AdapterOutcome {
         response,
         evaluated: true,
+        credential: None,
+        hold: None,
     }
 }
 
@@ -1038,6 +1048,11 @@ impl AdapterExecution for ScriptedAdapter {
                 None => Ok(continue_answer()),
                 Some(Step::Fail(error)) => Err(error),
                 Some(Step::Outcome(outcome)) => Ok(outcome),
+                Some(Step::GatedOutcome(gate, outcome)) => {
+                    gate.started.notify_one();
+                    gate.release.notified().await;
+                    Ok(outcome)
+                }
                 Some(Step::Stall(delay)) => {
                     tokio::time::sleep(delay).await;
                     Ok(continue_answer())
@@ -1070,7 +1085,16 @@ pub(crate) fn scripted_door(
     adapter: Arc<impl AdapterExecution + 'static>,
     values: Value,
 ) -> FrontDoor {
-    let mut extensions = ContextExtensions::new();
+    scripted_door_with(home, adapter, values, ContextExtensions::new())
+}
+
+/// A [`scripted_door`] whose context also carries `extensions`.
+fn scripted_door_with(
+    home: &Path,
+    adapter: Arc<impl AdapterExecution + 'static>,
+    values: Value,
+    mut extensions: ContextExtensions,
+) -> FrontDoor {
     extensions.insert(AdapterExecutionPort(adapter));
     let Value::Object(values) = values else {
         panic!("config values must be an object");
@@ -2034,6 +2058,8 @@ fn outcome(response: Value, evaluated: bool) -> Step {
     Step::Outcome(AdapterOutcome {
         response,
         evaluated,
+        credential: None,
+        hold: None,
     })
 }
 

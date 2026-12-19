@@ -352,7 +352,7 @@ const FOREIGN_SESSION: &str = "22222222-3333-4444-8555-666666666666";
 const LAST: &str = "last";
 
 /// One WebSocket observer on the broker, with the frames its connection was sent.
-struct Observer {
+pub(crate) struct Observer {
     registration: Registration,
     frames: mpsc::UnboundedReceiver<Message>,
 }
@@ -381,7 +381,12 @@ impl Observer {
     }
 
     /// An observer whose cookie is bound to one session of one project.
-    fn confined(broker: &BroadcastBroker, id: u64, project: &str, session: &str) -> Result<Self> {
+    pub(crate) fn confined(
+        broker: &BroadcastBroker,
+        id: u64,
+        project: &str,
+        session: &str,
+    ) -> Result<Self> {
         let observer = Self::register(broker, id, true)?;
         let confinement = Confinement {
             user_id: "fixture-user".to_owned(),
@@ -398,7 +403,7 @@ impl Observer {
     }
 
     /// Every frame sent to this observer so far.
-    async fn received(&mut self, broker: &BroadcastBroker) -> Result<Vec<Value>> {
+    pub(crate) async fn received(&mut self, broker: &BroadcastBroker) -> Result<Vec<Value>> {
         let last = Batch::text(LAST.into()).ok().context("a small batch")?;
         broker.reply(&self.registration, last);
         let mut received = Vec::new();

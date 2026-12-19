@@ -1,5 +1,6 @@
 //! The door's rule driver: the bound rule pass, with the door's own refusals around it.
 
+use gobby_core::admission::AgentClaims;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::execution_chain::{FUNCTIONS_EXEC_NAMES, validate_functions_exec_wrapper};
@@ -27,10 +28,13 @@ pub struct DoorRuleDriver<'a> {
 
 impl Lanes {
     /// The rule driver one delivery dispatches through, over its bound pass and its rows.
+    /// `_agent` is the delivery's verified agent; until it is compared with the bound row, every
+    /// binding keeps `agent_matches` false.
     pub fn rule_driver<'a>(
         &'a self,
         inner: &'a dyn RuleDriver,
         rows: &'a HookRows<'a>,
+        _agent: Option<&'a AgentClaims>,
     ) -> DoorRuleDriver<'a> {
         DoorRuleDriver {
             lanes: self,

@@ -1033,9 +1033,12 @@ mod driver_port {
             *asked.lock().unwrap(),
             vec![InlineMcpDelivery {
                 session_id: Some(SESSION),
+                binding: Some(driver_cases::step_binding(SESSION)),
                 project,
                 checkout_origin: EpochScope::Local,
                 deadline,
+                prompt: None,
+                project_path: None,
             }]
         );
     }

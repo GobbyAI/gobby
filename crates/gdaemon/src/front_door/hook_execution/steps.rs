@@ -50,6 +50,8 @@ pub(in crate::front_door) fn row_binding(row: &SessionRow) -> SessionBinding {
         project_id: row.project_id,
         source: row.source.clone(),
         external_id: row.external_id.clone(),
+        // The delivery's agent is not known here.
+        agent_matches: false,
     }
 }
 

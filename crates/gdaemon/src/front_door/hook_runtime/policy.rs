@@ -31,12 +31,14 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::super::hook_execution::lanes::InlineMcpPort;
 use super::super::hook_execution::{HookExecution, RulePass};
 use super::allow_audit::{AllowAudit, AllowAuditSettings, AuditedDriver};
 use super::gateway::GatewayPolicy;
 use super::observer_host::{ComposedObserverReads, ObserverHost};
 use super::path_host::{HubPathFacts, path_host};
 use crate::mcp::dispatch::PreDispatch;
+use crate::mcp::registry_hook::NativeToolsSlot;
 use lending::LendingDriver;
 
 /// Inputs supplied by the caller when building the dormant rule pass.
@@ -49,6 +51,8 @@ pub struct PolicySeams {
     pub runs: Arc<dyn RunTermination>,
     pub pending_tool_contexts: Arc<dyn PendingToolContexts>,
     pub activation: Arc<dyn SessionActivation>,
+    /// The served tools a rule's inline call runs on. The default, empty slot serves none.
+    pub inline_tools: NativeToolsSlot,
 }
 
 /// The gateway's tool registrations as a rule pass reads them: each tool's `read_only` flag, and
@@ -209,6 +213,7 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         runs,
         pending_tool_contexts,
         activation,
+        inline_tools,
     } = seams;
     let definitions = crate::hook_definition_reads::hook_definition_reads(Arc::clone(&pool));
     // A step handler's `when` reads sessions and tasks in the step check's own transaction,
@@ -247,6 +252,12 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     .with_rule_config({
         let config = config.clone();
         move || RuleConfig::from_values(&config.borrow().active_values)
+    })
+    .with_inline_mcp(move |delivery| {
+        Some(Box::new(InlineMcpPort::new(
+            inline_tools.clone(),
+            &delivery,
+        )))
     });
     let pending = Arc::new(IngressPendingContexts::default());
     let driver: Arc<dyn RuleDriver> = Arc::new(AuditedDriver {

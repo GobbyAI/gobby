@@ -776,6 +776,7 @@ fn preparation_hands_back_the_verified_session_binding() {
         project_id: PROJECT.parse().unwrap(),
         source: "codex".into(),
         external_id: EXTERNAL.into(),
+        agent_matches: false,
     });
     assert_eq!((prepared, activated), (verified.clone(), verified));
 }
@@ -791,6 +792,7 @@ fn start_reconcile_hands_back_the_scope_verified_row() {
         project_id: PROJECT.parse().unwrap(),
         source: "codex".into(),
         external_id: EXTERNAL.into(),
+        agent_matches: false,
     };
     for (scope, machine, external, expected) in [
         (EpochScope::Local, HUB, EXTERNAL, Some(verified(HUB))),

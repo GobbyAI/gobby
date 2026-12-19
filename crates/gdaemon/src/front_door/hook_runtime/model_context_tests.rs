@@ -100,6 +100,7 @@ fn row_binding() -> SessionBinding {
         project_id: PROJECT,
         source: "claude".into(),
         external_id: EXTERNAL.into(),
+        agent_matches: false,
     }
 }
 
@@ -204,6 +205,7 @@ fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
             live_decision_id: None,
             platform_session_id: Some(session.to_string()),
             verified_agent: None,
+            key_machine: None,
             agent_run: false,
             peer: None,
             scope: EpochScope::Local,

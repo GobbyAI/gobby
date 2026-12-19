@@ -215,6 +215,7 @@ impl HookExecution {
             live_decision_id,
             platform_session_id,
             verified_agent,
+            key_machine: _,
             agent_run: _,
             peer: _,
             scope,
@@ -330,6 +331,8 @@ impl HookExecution {
         let empty = AdapterOutcome {
             response: Map::new(),
             evaluated: false,
+            credential: None,
+            hold: None,
         };
         let Some(event) = adapter
             .translate(overflow_permit.or(transcript_permit))
@@ -429,6 +432,8 @@ impl HookExecution {
         Ok(AdapterOutcome {
             response,
             evaluated: tool_decision && session_id.is_some(),
+            credential: None,
+            hold: None,
         })
     }
 

@@ -11,6 +11,7 @@ use std::time::Instant;
 use gobby_core::admission::{AgentClaims, VerifiedSocketPeer};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
+use gobby_core::session_credential::SessionCredential;
 use gobby_workflows::engine::driver::AdmissionRelease;
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -28,6 +29,11 @@ pub struct AdmittedDelivery {
     /// The claims of the agent token the front door verified. `None` for every other
     /// caller, so nothing a header or the payload names stands in for them.
     pub verified_agent: Option<AgentClaims>,
+    /// The machine of the API key the front door verified, for the session claim alone.
+    /// `None` for every other caller, whose hook claims no session, as in Python
+    /// (session_claim.py:46-52). The scope cannot stand in for it: it admits a caller
+    /// without a key as the hub.
+    pub key_machine: Option<String>,
     /// The agent-run header arrived with a value. Nothing verified it: it only skips the
     /// session claim, as Python's presence check does (session_claim.py:40), and never
     /// names a run.
@@ -60,6 +66,7 @@ impl fmt::Debug for AdmittedDelivery {
             .field("live_decision_id", &self.live_decision_id)
             .field("platform_session_id", &self.platform_session_id)
             .field("verified_agent", &self.verified_agent)
+            .field("key_machine", &self.key_machine)
             .field("agent_run", &self.agent_run)
             .field("peer", &self.peer.as_ref().map(|_| "verified"))
             .field("scope", &self.scope)
@@ -137,6 +144,41 @@ pub struct AdapterOutcome {
     /// session (`hook_manager.py:759-760`). The door alone turns its absence into the
     /// `no_verdict` retry and its presence into the evaluated verdict header.
     pub evaluated: bool,
+    /// The session credential minted for this delivery. It stays apart from `response`, so
+    /// the stored envelope never holds it: the door adds it to the live answer only.
+    pub credential: Option<SessionCredential>,
+    /// The interactive hold this answer still waits on. While it is here, `response` is no
+    /// final answer: the door neither sends nor stores it before the hold has answered.
+    pub hold: Option<PendingHold>,
+}
+
+/// An interactive decision that may replace a translated answer (hooks.py:607-646). The door
+/// runs it after the adapter has ended, outside the adapter deadline, while the envelope's
+/// claim still renews.
+pub trait AnswerHold: Send + Sync {
+    /// The answer that replaces `response`, or `None` to keep it. An error is never an
+    /// allow: the door releases the claim and answers a retry.
+    fn hold<'a>(
+        &'a self,
+        response: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<Option<Map<String, Value>>, AdapterExecutionError>>;
+}
+
+/// The hold an outcome carries. The outcome brings the hold itself, so no binding can ask
+/// for one that it cannot run. Two are equal when they are the same hold.
+#[derive(Clone)]
+pub struct PendingHold(pub Arc<dyn AnswerHold>);
+
+impl fmt::Debug for PendingHold {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PendingHold")
+    }
+}
+
+impl PartialEq for PendingHold {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// Runs one admitted delivery through its CLI adapter and returns its outcome.
