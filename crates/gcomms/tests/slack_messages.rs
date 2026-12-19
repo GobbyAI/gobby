@@ -154,6 +154,30 @@ async fn auth_and_lifecycle() {
     assert_requests("auth_http_error", &server.finish());
 }
 
+#[tokio::test]
+async fn auth_resolves_prefixed_bot_token() {
+    let server = FakeHttp::serve(vec![auth_reply(), auth_reply()]);
+    let adapter = SlackAdapter::for_loopback(&format!("{}/api/", server.root()), None).unwrap();
+    let mut config = config();
+    for rejected in ["$secret:", "$secret:missing", "$secret:$secret:fixture-ref"] {
+        config
+            .config_json
+            .insert("bot_token".into(), json!(rejected));
+        assert!(matches!(
+            adapter.connect(&config, &Secrets).await,
+            Err(AdapterError::Config(_))
+        ));
+    }
+    config
+        .config_json
+        .insert("bot_token".into(), json!("$secret:fixture-ref"));
+    adapter
+        .connect(&config, &Secrets)
+        .await
+        .expect("resolve stored name");
+    assert_requests("auth_ok", &server.finish());
+}
+
 #[tokio::test(start_paused = true)]
 async fn auth_deadline_expires_despite_response_progress() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
