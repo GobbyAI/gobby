@@ -483,6 +483,11 @@ impl Lanes {
         &*self.turns
     }
 
+    /// The turn composer, shared with an owner that keeps it.
+    pub fn turns_arc(&self) -> Arc<dyn TurnComposer> {
+        Arc::clone(&self.turns)
+    }
+
     pub fn background_waits(&self) -> &dyn BackgroundWaits {
         &*self.background_waits
     }

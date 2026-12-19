@@ -14,7 +14,7 @@ use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::transcript_service::TranscriptHost;
 
-use crate::front_door::hook_execution::lanes::LaneHandles;
+use crate::front_door::hook_execution::lanes::{Interactions, LaneHandles};
 use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions,
 };
@@ -53,14 +53,15 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
     let handles = lane_handles(ctx, parts, &inputs);
     let door = hook_extensions(inputs, &mut parts.extensions).await;
     let drain = recovery_steps(ctx, parts);
+    let hold_open_interactions = interactions(ctx, parts).await;
     if let Some(handles) = handles {
         parts.extensions.insert(LaneHandles {
             drain: drain.clone(),
+            hold_open_interactions,
             ..handles
         });
     }
     lifecycle_feeds(ctx, parts, &door);
-    interactions(ctx, parts).await;
     parts
         .extensions
         .insert(HookDoorHandoff(Mutex::new(Some(ServedDoor {
@@ -71,9 +72,20 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
 
 /// The composition's inputs from serve's handles, or None when one is missing.
 fn inputs(ctx: &FamilyContext, parts: &ContextParts) -> Option<HookExtensionInputs> {
-    let pool = ctx.serve_pool()?;
-    let transcripts = ctx.extension::<TranscriptHost>()?;
-    let tools = ctx.extension::<NativeToolsSlot>()?;
+    let pool = present(ctx.serve_pool(), DOOR_UNBOUND, "serve pool");
+    let transcripts = present(
+        ctx.extension::<TranscriptHost>(),
+        DOOR_UNBOUND,
+        "TranscriptHost",
+    );
+    let tools = present(
+        ctx.extension::<NativeToolsSlot>(),
+        DOOR_UNBOUND,
+        "NativeToolsSlot",
+    );
+    let (Some(pool), Some(transcripts), Some(tools)) = (pool, transcripts, tools) else {
+        return None;
+    };
     let hub = gobby_core::machine::read_machine_id_from_home(&parts.home)
         .ok()
         .and_then(|id| id.parse().ok());
@@ -103,12 +115,39 @@ fn inputs(ctx: &FamilyContext, parts: &ContextParts) -> Option<HookExtensionInpu
 
 /// The lanes' shared handles from values already in hand: no I/O and no await. The daemon's
 /// one wake dispatcher, recovery owner and session coordinator are built here. None when serve
-/// published no worker operations, activity pulse, transcript host or status worker.
+/// published no worker operations, activity pulse, transcript host, native tools slot, status
+/// worker or broadcast broker; each missing handle is warned by type name.
 fn lane_handles(
     ctx: &FamilyContext,
     parts: &ContextParts,
     inputs: &HookExtensionInputs,
 ) -> Option<LaneHandles> {
+    let worker_ops = present(ctx.extension::<WorkerOps>(), LANES_UNBOUND, "WorkerOps");
+    let activity = present(
+        ctx.extension::<ActivityPulse>(),
+        LANES_UNBOUND,
+        "ActivityPulse",
+    );
+    let transcripts = present(
+        ctx.extension::<TranscriptHost>(),
+        LANES_UNBOUND,
+        "TranscriptHost",
+    );
+    let tools = present(
+        ctx.extension::<NativeToolsSlot>(),
+        LANES_UNBOUND,
+        "NativeToolsSlot",
+    );
+    let status = present(
+        ctx.extension::<StatusWorker>(),
+        LANES_UNBOUND,
+        "StatusWorker",
+    );
+    let broker = present(
+        ctx.extension::<BroadcastBroker>(),
+        LANES_UNBOUND,
+        "BroadcastBroker",
+    );
     Some(LaneHandles {
         pool: Arc::clone(&inputs.pool),
         home: inputs.home.clone(),
@@ -116,18 +155,29 @@ fn lane_handles(
         hub: inputs.hub,
         config: parts.config.clone(),
         publisher: Arc::clone(&parts.publisher),
-        worker_ops: ctx.extension::<WorkerOps>()?,
-        activity: ctx.extension::<ActivityPulse>()?,
-        transcripts: ctx.extension::<TranscriptHost>()?,
-        tools: ctx.extension::<NativeToolsSlot>()?,
-        status: ctx.extension::<StatusWorker>()?,
+        worker_ops: worker_ops?,
+        activity: activity?,
+        transcripts: transcripts?,
+        tools: tools?,
+        status: status?,
         wake: Arc::new(LiveWakeDispatcher::default()),
         recovery: Arc::new(RecoveryJobs::new()),
         drain: None,
         coordinator: Arc::new(SessionCoordinator::default()),
         hold_open_interactions: None,
-        broker: BroadcastBroker::clone(&*ctx.extension::<BroadcastBroker>()?),
+        broker: BroadcastBroker::clone(&*broker?),
     })
+}
+
+const DOOR_UNBOUND: &str = "the hook door needs a serve handle that is missing; it stays unbound";
+const LANES_UNBOUND: &str = "the hook lanes need a serve handle that is missing; they stay unbound";
+
+/// `value`, warning with `unbound` and the handle's type name when it is missing.
+fn present<T>(value: Option<T>, unbound: &str, handle: &str) -> Option<T> {
+    if value.is_none() {
+        tracing::warn!(target: TARGET, handle, "{unbound}");
+    }
+    value
 }
 
 /// The hub's recovery steps on the bound path. Unbound: no inbox drain.
@@ -139,7 +189,12 @@ fn recovery_steps(_ctx: &FamilyContext, _parts: &mut ContextParts) -> Option<Arc
 fn lifecycle_feeds(_ctx: &FamilyContext, _parts: &mut ContextParts, _door: &HookDoor) {}
 
 /// The pending interactions the bound door holds open. Unbound: none.
-async fn interactions(_ctx: &FamilyContext, _parts: &mut ContextParts) {}
+async fn interactions(
+    _ctx: &FamilyContext,
+    _parts: &mut ContextParts,
+) -> Option<Arc<dyn Interactions>> {
+    None
+}
 
 /// The gateway's pre-dispatch policy for the front door's routes. Unbound: the preflight as
 /// given.
