@@ -210,18 +210,31 @@ mod tests {
     }
 
     #[test]
-    fn only_verified_request_callers_get_a_scope() {
-        let scope = WriteScope::of(&agent(PROJECT)).unwrap();
-        assert_eq!(scope.owner(), Some(PROJECT.parse().unwrap()));
-        assert!(scope.may_target(PROJECT));
-        assert!(!scope.may_target("00000000-0000-0000-0000-000000000e2e"));
-        assert!(scope.may_claim_session(Some("own-session")));
-        assert!(!scope.may_claim_session(Some("other-session")));
-
-        assert_eq!(
-            WriteScope::of(&Admission::Admitted(Caller::BreakGlass)),
-            Ok(WriteScope::Unconfined)
-        );
+    fn only_operator_callers_get_a_scope() {
+        // Python's record writes admit the operator classes alone.
+        for operator in [
+            Caller::BreakGlass,
+            Caller::ApiKey {
+                user_id: "user".into(),
+                machine_id: "machine".into(),
+                key_id: "key".into(),
+            },
+            Caller::Browser {
+                user_id: "user".into(),
+            },
+        ] {
+            assert_eq!(
+                WriteScope::of(&Admission::Admitted(operator)),
+                Ok(WriteScope::Unconfined)
+            );
+        }
+        let managed_browser = Caller::BrowserConfined(gobby_core::admission::Confinement {
+            user_id: "user".into(),
+            project_id: PROJECT.into(),
+            session_id: Some("own-session".into()),
+            run_id: None,
+            expires_at: i64::MAX,
+        });
         let internal = Caller::Internal {
             family: "other",
             on_behalf: None,
@@ -230,8 +243,10 @@ mod tests {
             pipeline_execution_id: None,
             launcher: LauncherScope::unbound(),
         };
-        // Both carry this project, so only their caller class refuses them.
+        // Each carries this project, so only its caller class refuses it.
         for refused in [
+            agent(PROJECT),
+            Admission::Admitted(managed_browser),
             Admission::Admitted(internal),
             Admission::Admitted(owned),
             Admission::Admitted(Caller::AgentRenewal(claims(PROJECT))),
