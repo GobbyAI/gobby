@@ -24,6 +24,7 @@ fn valid_draft_reports_phases_and_deliverable_count() {
         phases,
         deliverable_count,
         details,
+        ..
     } = structure;
     assert_eq!(plan_id, "7");
     assert_eq!(
