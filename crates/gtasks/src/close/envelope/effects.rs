@@ -42,8 +42,8 @@ pub(super) async fn link_closing_session(pool: &Pool, task: &str, stamp: &str, s
             Ok(())
         })
         .await;
-    if let Err(error) = result {
-        tracing::debug!(target: "gobby.tasks", %task, %error, "could not link closing session");
+    if result.is_err() {
+        tracing::debug!(target: "gobby.tasks", %task, "could not link closing session");
     }
 }
 
@@ -102,8 +102,8 @@ pub(super) async fn clear_finished_claim(
             Ok(())
         })
         .await;
-    if let Err(error) = result {
-        tracing::warn!(target: "gobby.tasks", %task, %error, "could not clean finished claim");
+    if result.is_err() {
+        tracing::warn!(target: "gobby.tasks", %task, "could not clean finished claim");
     }
 }
 
@@ -207,8 +207,8 @@ pub(super) async fn queue_memory_review(
         Ok(None) => Ok(()),
         Err(error) => Err(error),
     };
-    if let Err(error) = acknowledged {
-        tracing::warn!(target: "gobby.tasks", %task, %error, "could not queue close memory review");
+    if acknowledged.is_err() {
+        tracing::warn!(target: "gobby.tasks", %task, "could not queue close memory review");
     }
 }
 

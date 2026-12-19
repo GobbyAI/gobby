@@ -361,7 +361,7 @@ fn best_effort(step: &'static str, result: Result<(), HandlerError>) {
     }
 }
 
-fn shell_cwd_refusal(node_origin: bool, detail: Option<&str>) -> HookResponse {
+pub(crate) fn shell_cwd_refusal(node_origin: bool, detail: Option<&str>) -> HookResponse {
     let retry = if node_origin {
         "On this node, retry with a command beginning cd '/absolute/task/worktree' && followed by one command, with no additional directory changes or subshells."
     } else {

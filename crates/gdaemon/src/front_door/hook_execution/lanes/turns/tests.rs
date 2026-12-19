@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, TimeZone, Utc};
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_agents::turn::{ResumedTool, TurnEvidence};
 use gobby_core::family::{ConfigEpoch, config_channel};
@@ -658,6 +659,11 @@ fn the_lanes_turns_slot_is_the_worker_composer() -> Result<()> {
         transcripts: Arc::new(TranscriptHost::new(
             Arc::clone(&hub.pool),
             hub.home.path().to_path_buf(),
+        )),
+        attention: Arc::new(AttentionStore::new(
+            Arc::clone(&hub.pool),
+            || (Utc::now(), std::time::Instant::now()),
+            |_| Box::pin(async {}),
         )),
         tools: Arc::new(NativeToolsSlot::default()),
         status: Arc::new(StatusWorker(Arc::new(|_, _| {}))),

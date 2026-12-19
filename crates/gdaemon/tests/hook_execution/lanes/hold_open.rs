@@ -11,8 +11,11 @@
 //! with their owner, `crate::hold_open_interactions`.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::Result;
+use chrono::Utc;
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::hook_ledger::EpochScope;
@@ -57,6 +60,11 @@ fn handles(
         worker_ops: Arc::new(WorkerOps::new(tokio::sync::watch::channel(None).1)),
         activity: Arc::new(ActivityPulse::default()),
         transcripts: Arc::new(hub.transcripts.clone()),
+        attention: Arc::new(AttentionStore::new(
+            Arc::clone(&hub.pool),
+            || (Utc::now(), Instant::now()),
+            |_| Box::pin(async {}),
+        )),
         tools: Arc::new(NativeToolsSlot::default()),
         status: Arc::new(StatusWorker(Arc::new(|_, _| {}))),
         wake: Arc::new(LiveWakeDispatcher::default()),

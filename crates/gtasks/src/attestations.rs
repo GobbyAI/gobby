@@ -160,14 +160,15 @@ impl From<tokio_postgres::Error> for AppendError {
 pub enum AttestationRefusal {
     /// Python's `AttestationError` or `ValueError` text, answered as `{"error": text}`.
     Refused(String),
-    Database(TransactionError),
+    Database,
 }
 
 impl From<AppendError> for AttestationRefusal {
     fn from(error: AppendError) -> Self {
         match error {
-            AppendError::Database(error) => Self::Database(error),
-            AppendError::History(ReadError::Database(error)) => Self::Database(error.into()),
+            AppendError::Database(_) | AppendError::History(ReadError::Database(_)) => {
+                Self::Database
+            }
             refused => Self::Refused(refused.to_string()),
         }
     }

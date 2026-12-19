@@ -152,7 +152,7 @@ async fn session_facts(
 async fn role(tx: &Transaction<'_>, session: Uuid) -> Result<Option<String>, WriteError> {
     Ok(session_role(tx, session)
         .await
-        .map_err(|error| WriteError::PolicyUnavailable(error.to_string()))?
+        .map_err(|_| WriteError::DefinitionUnavailable)?
         .filter(|role| !role.is_empty()))
 }
 
@@ -169,7 +169,7 @@ async fn removal_grant(
             Ok(definition.map(|definition| definition.body.holds(REMOVE_SECURITY_REVIEW)))
         }
         Err(FencedReadError::Invalid) => Ok(None),
-        Err(error) => Err(WriteError::PolicyUnavailable(error.to_string())),
+        Err(_) => Err(WriteError::DefinitionUnavailable),
     }
 }
 

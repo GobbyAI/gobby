@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_agents::turn::{ResumedTool, TurnEvidence, TurnTransition};
 use gobby_core::family::{ConfigEpoch, FramePublisher};
@@ -58,7 +59,9 @@ mod continuation;
 mod hold_open;
 mod observation;
 mod preparation;
+mod project_reads;
 mod prompt;
+mod rule_driver;
 mod session_end;
 mod session_start;
 mod session_start_response;
@@ -71,6 +74,8 @@ mod worker_handoff;
 mod worktree;
 
 pub use observation::ObservationLane;
+pub(super) use project_reads::resolve_project;
+pub use rule_driver::DoorRuleDriver;
 pub use tool::LaneToolServices;
 pub use tool_attribution::LaneShellLedger;
 #[cfg(test)]
@@ -115,6 +120,8 @@ pub struct LaneHandles {
     pub hold_open_interactions: Option<Arc<dyn Interactions>>,
     /// The WebSocket broadcast broker.
     pub broker: BroadcastBroker,
+    /// The daemon's one native attention store, publishing through `publisher`.
+    pub attention: Arc<AttentionStore>,
 }
 
 /// The turn reducer and composer ledger half of each turn transition. Every write takes the
@@ -437,7 +444,6 @@ impl Lanes {
             )
         });
         Self {
-            turns,
             background_waits: swap
                 .and_then(LaneOverrides::background_waits)
                 .unwrap_or_else(|| agent::background_waits(&handles)),
@@ -458,7 +464,6 @@ impl Lanes {
                 .unwrap_or_else(|| {
                     tool_attribution::services(&handles, Arc::clone(&worker_handoff))
                 }),
-            worker_handoff,
             help_routing: swap
                 .and_then(LaneOverrides::help_routing)
                 .unwrap_or_else(|| compaction::help_routing(&handles)),
@@ -475,13 +480,15 @@ impl Lanes {
             end_services: swap
                 .and_then(LaneOverrides::end_services)
                 .unwrap_or_else(|| session_end::end_services(&handles)),
-            compaction: swap
-                .and_then(LaneOverrides::compaction)
-                .unwrap_or_else(|| compaction::part(&handles)),
+            compaction: swap.and_then(LaneOverrides::compaction).unwrap_or_else(|| {
+                compaction::part(&handles, Arc::clone(&turns), Arc::clone(&worker_handoff))
+            }),
             stop_runtime,
             receipt_inbox: swap
                 .and_then(LaneOverrides::receipt_inbox)
                 .or_else(|| stop::receipt_inbox(&handles)),
+            turns,
+            worker_handoff,
             worktree,
             handles,
         }
