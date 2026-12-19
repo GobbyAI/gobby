@@ -13,6 +13,7 @@ use gobby_agents::turn::{ResumedTool, TurnEvidence};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_sessions::StatusWorker;
@@ -26,13 +27,15 @@ use gobby_workflows::event::{TurnDisposition, WaitKind, WaitResolution};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::super::{LaneHandles, Lanes, TurnComposer};
 use super::worker::WorkerTurnComposer;
 use crate::hook_handlers::composer::provider_recovery::{RecoveryJobs, WakeBinding};
-use crate::lifecycle::worker_ops::WorkerOps;
-use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig};
+use crate::lifecycle::worker_exchange::QUEUE_DEPTH;
+use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig, rig_at};
+use crate::lifecycle::worker_ops::{ComposerOp, WorkerOps};
 use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
@@ -675,5 +678,579 @@ fn the_lanes_turns_slot_is_the_worker_composer() -> Result<()> {
     })?;
     assert_eq!((applied, generation), (Some(true), Some(1)));
     assert_eq!(hub.status()?.as_deref(), Some("active"));
+    Ok(())
+}
+
+/// A paused clock, for rows that run an op to its deadline and touch no database.
+fn paused_runtime() -> Result<Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()?)
+}
+
+/// How many probe frames [`fill_link`] sends: one in flight and a full queue.
+const PROBES: usize = QUEUE_DEPTH + 1;
+
+/// Fills the worker's link until the fake's first, held, answer is released.
+async fn fill_link(worker: &Rig) {
+    for _ in 0..PROBES {
+        let ops = worker.ops.clone();
+        tokio::spawn(async move {
+            let far = Instant::now() + Duration::from_secs(100);
+            let _ = ops.invoke("probe.op", json!({}), far).await;
+        });
+        // The driver takes the first call off the queue before the last one needs the room.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// The ops written after [`fill_link`]'s probes.
+fn after_probes(worker: &Rig) -> Vec<String> {
+    worker.worker.ops().into_iter().skip(PROBES).collect()
+}
+
+/// The turn lane's call that sends only `op`.
+fn send<'a>(
+    composer: &'a WorkerTurnComposer<FakeWorker>,
+    binding: WakeBinding<'a>,
+    op: ComposerOp,
+) -> BoxFut<'a, Result<()>> {
+    match op {
+        ComposerOp::RecordSubmit => composer.submitted(binding),
+        ComposerOp::RecordQueuedSubmit => composer.queued_submitted(binding, at(5)),
+        ComposerOp::OpenWait => composer.open_wait(binding),
+        ComposerOp::CloseWait => composer.close_wait(binding, WaitResolution::Resumed),
+        ComposerOp::Block => composer.hold(binding, BlockReason::ProviderLimit),
+    }
+}
+
+/// Once the worker has answered a close, a resume with no open since owes it nothing.
+#[test]
+fn a_second_resume_sends_no_close() -> Result<()> {
+    let hub = Hub::new()?;
+    let runtime = runtime()?;
+    for reply in [true, false] {
+        let worker = worker(&runtime, vec![Answer::Reply(json!(reply)); 2]);
+        let composer = composer(&hub, &worker);
+        runtime.block_on(async {
+            composer.begin(binding()?, evidence("prompt-1", 0)).await?;
+            for second in [10, 11] {
+                composer
+                    .resume(binding()?, evidence("prompt-1", second), None)
+                    .await?;
+            }
+            anyhow::Ok(())
+        })?;
+        assert_eq!(worker.worker.frames(), [close("resumed")], "reply {reply}");
+    }
+    Ok(())
+}
+
+/// A close that failed closed nothing, so the next tool event sends it again.
+#[test]
+fn a_failed_close_is_sent_again() -> Result<()> {
+    let hub = Hub::new()?;
+    let runtime = runtime()?;
+    let worker = worker(
+        &runtime,
+        vec![
+            Answer::Error("op_failed", "composer terminal lookup failed"),
+            Answer::Reply(json!(true)),
+        ],
+    );
+    let composer = composer(&hub, &worker);
+    let (warnings, _guard) = Warnings::capture();
+    runtime.block_on(async {
+        for second in [10, 11, 12] {
+            composer
+                .resume(binding()?, evidence("prompt-1", second), None)
+                .await?;
+        }
+        anyhow::Ok(())
+    })?;
+    assert_eq!(
+        worker.worker.frames(),
+        [close("resumed"), close("resumed")],
+        "the failed close, then the one that was answered"
+    );
+    assert_eq!(warnings.taken(), warned(OP_FAILED, 1));
+    Ok(())
+}
+
+#[test]
+fn closes_are_recorded_per_session() -> Result<()> {
+    let hub = Hub::new()?;
+    let runtime = runtime()?;
+    let worker = worker(&runtime, vec![Answer::Reply(json!(true)); 3]);
+    let composer = composer(&hub, &worker);
+    let other = WakeBinding {
+        session: Uuid::parse_str("99999999-2222-4333-8444-555555555555")?,
+        ..binding()?
+    };
+    runtime.block_on(async {
+        for (second, seat) in [(10, binding()?), (11, binding()?), (12, other)] {
+            composer
+                .resume(seat, evidence("prompt-1", second), None)
+                .await?;
+        }
+        anyhow::Ok(())
+    })?;
+    let seats: Vec<Value> = worker
+        .worker
+        .frames()
+        .into_iter()
+        .map(|(_, params)| params["session_id"].clone())
+        .collect();
+    assert_eq!(seats, [json!(SESSION), json!(other.session.to_string())]);
+    Ok(())
+}
+
+#[test]
+fn an_open_after_a_recorded_close_owes_another() -> Result<()> {
+    let hub = Hub::new()?;
+    let runtime = runtime()?;
+    let worker = worker(&runtime, vec![Answer::Reply(json!(true)); 4]);
+    let composer = composer(&hub, &worker);
+    runtime.block_on(async {
+        composer
+            .resume(binding()?, evidence("prompt-1", 10), None)
+            .await?;
+        composer.open_wait(binding()?).await?;
+        for second in [11, 12] {
+            composer
+                .resume(binding()?, evidence("prompt-1", second), None)
+                .await?;
+        }
+        anyhow::Ok(())
+    })?;
+    assert_eq!(
+        worker.worker.ops(),
+        [
+            "composer.close_wait",
+            "composer.open_wait",
+            "composer.close_wait"
+        ]
+    );
+    Ok(())
+}
+
+/// Only a resume skips. A turn end, a close and a resolve always send theirs.
+#[test]
+fn only_a_resume_skips_a_recorded_close() -> Result<()> {
+    let hub = Hub::new()?;
+    let runtime = runtime()?;
+    let worker = worker(&runtime, vec![Answer::Reply(json!(true)); 5]);
+    let composer = composer(&hub, &worker);
+    runtime.block_on(async {
+        for second in [10, 11] {
+            composer
+                .resume(binding()?, evidence("prompt-1", second), None)
+                .await?;
+        }
+        composer
+            .end(
+                binding()?,
+                TurnDisposition::Completed,
+                evidence("prompt-1", 12),
+            )
+            .await?;
+        composer
+            .close_wait(binding()?, WaitResolution::Abandoned)
+            .await?;
+        composer
+            .resolve(
+                binding()?,
+                "wait-1",
+                WaitResolution::Ambiguous,
+                evidence("prompt-1", 13),
+            )
+            .await
+    })?;
+    assert_eq!(
+        worker.worker.frames(),
+        [
+            close("resumed"),
+            close("resumed"),
+            close("abandoned"),
+            close("ambiguous")
+        ],
+        "one resume, then the end, the close and the resolve"
+    );
+    Ok(())
+}
+
+/// The ledger's open waits outlive its worker, so a new generation is asked once.
+#[test]
+fn a_new_worker_generation_is_sent_one_close() -> Result<()> {
+    let hub = Hub::new()?;
+    let runtime = runtime()?;
+    let first = worker(&runtime, vec![Answer::Reply(json!(true)); 2]);
+    let second = {
+        let _entered = runtime.enter();
+        rig_at(8, vec![Answer::Reply(json!(true)); 2])
+    };
+    let (attached, current) = watch::channel(Some(first.ops.clone()));
+    let composer = WorkerTurnComposer::new(
+        Arc::clone(&hub.pool),
+        WorkerOps::new(current),
+        Arc::new(|_| {}),
+    );
+    runtime.block_on(async {
+        for second in [10, 11] {
+            composer
+                .resume(binding()?, evidence("prompt-1", second), None)
+                .await?;
+        }
+        attached.send_replace(Some(second.ops.clone()));
+        for second in [12, 13] {
+            composer
+                .resume(binding()?, evidence("prompt-1", second), None)
+                .await?;
+        }
+        anyhow::Ok(())
+    })?;
+    assert_eq!(
+        (first.worker.frames(), second.worker.frames()),
+        (vec![close("resumed")], vec![close("resumed")])
+    );
+    Ok(())
+}
+
+/// A close answered after a newer open says nothing about that open's wait.
+#[test]
+fn a_late_close_reply_keeps_a_newer_wait() -> Result<()> {
+    let hub = Hub::new()?;
+    let runtime = runtime()?;
+    let mut answers = vec![Answer::Held(json!(true))];
+    answers.extend(vec![Answer::Reply(json!(true)); 3]);
+    let worker = worker(&runtime, answers);
+    let composer = composer(&hub, &worker);
+    runtime.block_on(async {
+        let closing = composer.resume(binding()?, evidence("prompt-1", 10), None);
+        let opening = async {
+            while worker.worker.frames().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let mut open = composer.open_wait(binding()?);
+            // One poll starts the open while the close is still unanswered.
+            let early = tokio::select! {
+                biased;
+                done = &mut open => Some(done),
+                () = std::future::ready(()) => None,
+            };
+            worker.worker.release();
+            match early {
+                Some(done) => done,
+                None => open.await,
+            }
+        };
+        let (closed, opened) = tokio::join!(closing, opening);
+        closed?;
+        opened?;
+        for second in [11, 12] {
+            composer
+                .resume(binding()?, evidence("prompt-1", second), None)
+                .await?;
+        }
+        anyhow::Ok(())
+    })?;
+    assert_eq!(
+        worker.worker.ops(),
+        [
+            "composer.close_wait",
+            "composer.open_wait",
+            "composer.close_wait"
+        ]
+    );
+    Ok(())
+}
+
+/// Python's in-process call cannot be refused by a busy link, so an op that was never written
+/// is tried again.
+#[test]
+fn an_op_refused_by_a_full_link_is_retried() -> Result<()> {
+    let hub = Hub::new()?;
+    for op in [
+        ComposerOp::RecordSubmit,
+        ComposerOp::RecordQueuedSubmit,
+        ComposerOp::OpenWait,
+        ComposerOp::Block,
+    ] {
+        let runtime = paused_runtime()?;
+        let mut answers = vec![Answer::Held(Value::Null)];
+        answers.extend(vec![Answer::Reply(json!(true)); PROBES]);
+        let worker = worker(&runtime, answers);
+        let composer = composer(&hub, &worker);
+        let (warnings, _guard) = Warnings::capture();
+        runtime.block_on(async {
+            fill_link(&worker).await;
+            let freed = async {
+                tokio::time::advance(Duration::from_millis(120)).await;
+                worker.worker.release();
+            };
+            tokio::join!(send(&composer, binding()?, op), freed).0
+        })?;
+        assert_eq!(after_probes(&worker), [op.name()]);
+        assert_eq!(warnings.taken(), warned(OP_FAILED, 0), "{op:?}");
+    }
+    Ok(())
+}
+
+/// The one warning for a provider-limit hold that was never written (COORD-26902-N1).
+fn hold_dropped() -> Vec<(String, Vec<String>)> {
+    vec![(
+        "Provider limit hold was never sent".to_owned(),
+        vec![
+            format!("session={SESSION}"),
+            "kind=\"provider_limit\"".to_owned(),
+        ],
+    )]
+}
+
+/// A worker restart is when a provider-limit hold is likeliest to be lost, so the hold waits its
+/// 5 s for a worker. Every other op still gives up at once.
+#[test]
+fn a_hold_with_no_worker_waits_for_one() -> Result<()> {
+    let hub = Hub::new()?;
+    for (op, attaches, frames, waits, logged) in [
+        (
+            ComposerOp::Block,
+            true,
+            vec!["composer.block"],
+            false,
+            vec![],
+        ),
+        (ComposerOp::Block, false, vec![], true, hold_dropped()),
+        (
+            ComposerOp::RecordSubmit,
+            true,
+            vec![],
+            false,
+            warned(OP_FAILED, 1),
+        ),
+    ] {
+        let runtime = paused_runtime()?;
+        let worker = worker(&runtime, vec![Answer::Reply(json!(true))]);
+        let (attached, current) = watch::channel(None);
+        let composer = WorkerTurnComposer::new(
+            Arc::clone(&hub.pool),
+            WorkerOps::new(current),
+            Arc::new(|_| {}),
+        );
+        let (warnings, _guard) = Warnings::capture();
+        let waited = runtime.block_on(async {
+            let started = Instant::now();
+            let sending = async {
+                send(&composer, binding()?, op).await?;
+                anyhow::Ok(started.elapsed())
+            };
+            let attaching = async {
+                tokio::time::advance(Duration::from_millis(120)).await;
+                if attaches {
+                    attached.send_replace(Some(worker.ops.clone()));
+                }
+            };
+            tokio::join!(sending, attaching).0
+        })?;
+        let case = format!("{op:?}, a worker attaches: {attaches}, waited {waited:?}");
+        assert_eq!(worker.worker.ops(), frames, "{case}");
+        assert_eq!(warnings.taken(), logged, "{case}");
+        assert_eq!(waited >= Duration::from_millis(4900), waits, "{case}");
+        assert!(waited <= Duration::from_millis(5100), "{case}");
+    }
+    Ok(())
+}
+
+/// A never-written op is dropped when its 5 s are used, with one warning. A close is not
+/// retried, because the next tool event sends it again. A dropped provider-limit hold names its
+/// seat (COORD-26902-N1).
+#[test]
+fn an_op_never_written_is_dropped_at_the_deadline() -> Result<()> {
+    let hub = Hub::new()?;
+    for (op, waits, logged) in [
+        (ComposerOp::RecordSubmit, true, warned(OP_FAILED, 1)),
+        (ComposerOp::CloseWait, false, warned(OP_FAILED, 1)),
+        (ComposerOp::Block, true, hold_dropped()),
+    ] {
+        let runtime = paused_runtime()?;
+        let worker = worker(&runtime, vec![Answer::Held(Value::Null)]);
+        let composer = composer(&hub, &worker);
+        let (warnings, _guard) = Warnings::capture();
+        let waited = runtime.block_on(async {
+            fill_link(&worker).await;
+            let started = Instant::now();
+            send(&composer, binding()?, op).await?;
+            anyhow::Ok(started.elapsed())
+        })?;
+        assert_eq!(
+            waited >= Duration::from_millis(4900),
+            waits,
+            "{op:?} waited {waited:?}"
+        );
+        assert!(waited <= Duration::from_millis(5100), "{op:?} {waited:?}");
+        assert_eq!(worker.worker.ops(), ["probe.op"], "{op:?} wrote no frame");
+        assert_eq!(warnings.taken(), logged, "{op:?}");
+    }
+    Ok(())
+}
+
+/// A written op's outcome is unknown once its deadline passes: it is not sent again, and the
+/// worker stays.
+#[test]
+fn a_slow_op_is_sent_once_and_keeps_the_worker() -> Result<()> {
+    let hub = Hub::new()?;
+    let runtime = paused_runtime()?;
+    let mut worker = worker(&runtime, vec![Answer::Held(json!(true))]);
+    let composer = composer(&hub, &worker);
+    runtime.block_on(async { composer.submitted(binding()?).await })?;
+    assert_eq!(worker.worker.ops(), ["composer.record_submit"]);
+    assert!(
+        worker.retires.try_recv().is_err(),
+        "a late composer op asks for no new worker"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_dropped_hold_is_set_by_the_next_provider_limit() -> Result<()> {
+    let hub = Hub::new()?;
+    let runtime = paused_runtime()?;
+    let mut answers = vec![Answer::Held(Value::Null)];
+    answers.extend(vec![Answer::Reply(json!(true)); PROBES]);
+    let worker = worker(&runtime, answers);
+    let composer = composer(&hub, &worker);
+    let before = runtime.block_on(async {
+        fill_link(&worker).await;
+        composer
+            .hold(binding()?, BlockReason::ProviderLimit)
+            .await?;
+        let before = worker.worker.ops();
+        worker.worker.release();
+        while worker.worker.ops().len() < PROBES {
+            tokio::task::yield_now().await;
+        }
+        composer
+            .hold(binding()?, BlockReason::ProviderLimit)
+            .await?;
+        anyhow::Ok(before)
+    })?;
+    assert_eq!(before, ["probe.op"], "the first hold was dropped");
+    assert_eq!(after_probes(&worker), ["composer.block"]);
+    Ok(())
+}
+
+/// Only a hold that was never written names its seat. No warning carries the worker's text.
+#[test]
+fn a_written_hold_that_fails_keeps_the_generic_warning() -> Result<()> {
+    let hub = Hub::new()?;
+    let runtime = runtime()?;
+    let worker = worker(
+        &runtime,
+        vec![Answer::Error("op_failed", "MARKER-provider-text")],
+    );
+    let composer = composer(&hub, &worker);
+    let (warnings, _guard) = Warnings::capture();
+    runtime.block_on(async { composer.hold(binding()?, BlockReason::ProviderLimit).await })?;
+    let logged = warnings.taken();
+    assert!(!format!("{logged:?}").contains("MARKER"));
+    assert_eq!(logged, warned(OP_FAILED, 1));
+    Ok(())
+}
+
+/// Real dialogs open through `enter`, so it owes the next resume a close as `open_wait` does.
+#[test]
+fn an_entered_wait_owes_another_close() -> Result<()> {
+    let hub = Hub::new()?;
+    let runtime = runtime()?;
+    let worker = worker(&runtime, vec![Answer::Reply(json!(true)); 3]);
+    let composer = composer(&hub, &worker);
+    runtime.block_on(async {
+        composer
+            .resume(binding()?, evidence("prompt-1", 10), None)
+            .await?;
+        composer
+            .enter(
+                binding()?,
+                WaitKind::Approval,
+                "wait-1",
+                evidence("prompt-1", 11),
+            )
+            .await?;
+        composer
+            .resume(binding()?, evidence("prompt-1", 12), None)
+            .await
+    })?;
+    assert_eq!(
+        worker.worker.ops(),
+        [
+            "composer.close_wait",
+            "composer.open_wait",
+            "composer.close_wait"
+        ]
+    );
+    Ok(())
+}
+
+/// A close sent and answered while an open waits for room on the link says nothing about that
+/// open's wait.
+#[test]
+fn an_open_overtaken_by_a_close_owes_another() -> Result<()> {
+    let hub = Hub::new()?;
+    let runtime = runtime()?;
+    let mut answers = vec![Answer::Held(Value::Null)];
+    answers.extend(vec![Answer::Reply(json!(true)); PROBES + 2]);
+    let worker = worker(&runtime, answers);
+    let composer = composer(&hub, &worker);
+    runtime.block_on(async {
+        fill_link(&worker).await;
+        let mut open = composer.open_wait(binding()?);
+        // One poll has the full link refuse the open, which is not polled again until the
+        // close is answered.
+        tokio::select! {
+            biased;
+            done = &mut open => done?,
+            () = std::future::ready(()) => {}
+        }
+        worker.worker.release();
+        while worker.worker.ops().len() < PROBES {
+            tokio::task::yield_now().await;
+        }
+        composer
+            .resume(binding()?, evidence("prompt-1", 10), None)
+            .await?;
+        open.await?;
+        composer
+            .resume(binding()?, evidence("prompt-1", 11), None)
+            .await
+    })?;
+    assert_eq!(
+        after_probes(&worker),
+        [
+            "composer.close_wait",
+            "composer.open_wait",
+            "composer.close_wait"
+        ]
+    );
+    Ok(())
+}
+
+/// A hold the worker never answers, or refuses as not ready, was written, so it is never sent
+/// again and its warning does not call it unsent.
+#[test]
+fn a_written_hold_is_sent_once() -> Result<()> {
+    let hub = Hub::new()?;
+    for (case, answer) in [
+        ("unanswered", Answer::Wedged),
+        ("refused", Answer::Error("not_ready", "worker is not ready")),
+    ] {
+        let runtime = paused_runtime()?;
+        let worker = worker(&runtime, vec![answer, Answer::Reply(json!(true))]);
+        let composer = composer(&hub, &worker);
+        let (warnings, _guard) = Warnings::capture();
+        runtime.block_on(async { composer.hold(binding()?, BlockReason::ProviderLimit).await })?;
+        assert_eq!(worker.worker.ops(), ["composer.block"], "{case}");
+        assert_eq!(warnings.taken(), warned(OP_FAILED, 1), "{case}");
+    }
     Ok(())
 }
