@@ -1,14 +1,16 @@
 //! A Compare-routed Memory mutation through the bound compatibility endpoint: Python applies
 //! the one authoritative effect, the production completion observes it, and the native read
 //! projects it afterwards.
+#![cfg(unix)]
 
+use std::io::{ErrorKind, Read};
 use std::sync::Mutex;
 
 use axum::body::Bytes;
 use axum::routing::post;
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::auth::AuthState;
-use gobby_daemon::front_door::compare::{CompareLog, Outcome, Record, log_path};
+use gobby_daemon::front_door::compare::{CompareLog, Outcome, Record};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::InternalCaller;
 use gobby_daemon::lifecycle::worker_exchange::ExchangeDriver;
@@ -20,6 +22,7 @@ use gobby_daemon::mcp::{serve_completion, serve_proxy};
 use tokio::sync::mpsc;
 
 use super::*;
+use crate::mcp_compare_tools::piped_log;
 
 const SOURCE: &str = "4b000000-0000-4000-8000-0000000000a1";
 const TARGET: &str = "4b000000-0000-4000-8000-0000000000a2";
@@ -240,6 +243,7 @@ async fn compared_crossref_rebuild_projects_after_python_completes() {
         );
         let (_publish, current) = watch::channel(Some(exchange));
         let home = tempfile::tempdir()?;
+        let log_reader = piped_log(home.path());
         let log = Arc::new(CompareLog::open(home.path())?);
         let tools = NativeTools::new(
             registry,
@@ -317,10 +321,11 @@ async fn compared_crossref_rebuild_projects_after_python_completes() {
             (1, 0, 1)
         );
         assert_eq!(crossref_rows(&store).await?, 1, "the read adds no effect");
-        let logged = std::fs::read_to_string(log_path(home.path()))?;
+        let mut chunk = [0; 4096];
+        let unread = log_reader.get_ref().read(&mut chunk);
         assert!(
-            logged.trim().is_empty(),
-            "a write leaves no comparison: {logged}"
+            matches!(&unread, Err(error) if error.kind() == ErrorKind::WouldBlock),
+            "a write leaves no comparison: {unread:?}"
         );
 
         let search = gateway_call(SEARCH_TOOL, json!({"query": "corpus"}));
@@ -330,18 +335,19 @@ async fn compared_crossref_rebuild_projects_after_python_completes() {
         assert_eq!(payload(&search)?["results"], json!([]), "Python answers");
         // Python's reply does not wait for the native read, whose record is written last.
         let logged = tokio::time::timeout(CONNECT_TIMEOUT, async {
-            loop {
-                let logged = std::fs::read_to_string(log_path(home.path()))?;
-                if logged.ends_with('\n') {
-                    return anyhow::Ok(logged);
+            let mut logged = Vec::new();
+            while !logged.ends_with(b"\n") {
+                let mut ready = log_reader.readable().await?;
+                if let Ok(count) = ready.try_io(|log| log.get_ref().read(&mut chunk)) {
+                    logged.extend_from_slice(&chunk[..count?]);
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            anyhow::Ok(logged)
         })
         .await??;
         // Two records on separate lines would not parse as one.
-        let record: Record = serde_json::from_str(&logged)?;
-        assert_eq!(record.outcome, Outcome::Match, "{logged}");
+        let record: Record = serde_json::from_slice(&logged)?;
+        assert_eq!(record.outcome, Outcome::Match, "{record:?}");
         assert_eq!(
             (
                 endpoint_calls.load(Ordering::Relaxed),
