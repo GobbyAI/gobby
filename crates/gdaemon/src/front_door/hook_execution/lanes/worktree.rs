@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gobby_core::deployment::resolve_user_path;
 use gobby_core::postgres_pool::Pool;
 use uuid::Uuid;
 
@@ -27,7 +28,7 @@ mod tests;
 
 /// The worktree lane's owned parts, built once from the lane handles.
 pub struct WorktreeLane {
-    /// The managed checkout root: the canonical Gobby home's `worktrees` folder.
+    /// The managed checkout root: the Gobby home's `worktrees` folder, links resolved.
     root: PathBuf,
     registry: registry::PgWorktreeRegistry,
     hooks: ProviderHookSetup<hooks::ProjectHooks>,
@@ -44,7 +45,7 @@ impl WorktreeLane {
     fn new(pool: Arc<Pool>, home: &Path, hub: Uuid) -> Self {
         let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
         Self {
-            root: home.join("worktrees"),
+            root: resolve_user_path(&home.join("worktrees")),
             registry: registry::PgWorktreeRegistry::new(Arc::clone(&pool), home.clone(), hub),
             hooks: hooks::setup(),
             pin: CheckoutCreateEffects::new(home, pool),

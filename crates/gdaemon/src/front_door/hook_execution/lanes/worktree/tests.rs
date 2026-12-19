@@ -276,13 +276,31 @@ async fn the_workflow_repository_prefers_the_parent_project() {
     fs::create_dir_all(child.join(".gobby")).expect("a child project");
     fs::write(
         child.join(".gobby/project.json"),
+        format!(r#"{{"id": "{PROJECT}"}}"#),
+    )
+    .expect("child metadata");
+    fs::write(
+        child.join(".gobby/isolation.json"),
+        format!(
+            r#"{{"parent_project_path": "{}", "parent_project_id": "{PROJECT}"}}"#,
+            repo.root.display()
+        ),
+    )
+    .expect("child isolation marker");
+    assert_eq!(registry.repo(&child).await, Some(repo.root.clone()));
+
+    // Python drops parent fields from the tracked project.json, so the folder answers itself.
+    let tracked = repo.home.join("tracked");
+    fs::create_dir_all(tracked.join(".gobby")).expect("a tracked project");
+    fs::write(
+        tracked.join(".gobby/project.json"),
         format!(
             r#"{{"id": "{PROJECT}", "parent_project_path": "{}"}}"#,
             repo.root.display()
         ),
     )
-    .expect("child metadata");
-    assert_eq!(registry.repo(&child).await, Some(repo.root.clone()));
+    .expect("tracked metadata");
+    assert_eq!(registry.repo(&tracked).await, Some(tracked.clone()));
     assert_eq!(registry.repo(&repo.home.join("nowhere")).await, None);
 }
 
@@ -540,6 +558,10 @@ fn replace_swaps_the_expected_row_for_python_create_fields() -> anyhow::Result<(
         mode: BranchMode::Create,
     };
     let existing = record(CLAIMED_ROW, &root.join("c"), "feat/c");
+    connect_readwrite_without_grant(database.url())?.execute(
+        "UPDATE sessions SET workspace_path = $1 WHERE id = $2",
+        &[&root.join("c").display().to_string(), &CLAIMANT],
+    )?;
     let id = on_runtime(async {
         let registry = hub_registry(&database, &root).expect("a registry");
         Registry::replace(&registry, OWNER, Some(&existing), &request)
@@ -568,5 +590,11 @@ fn replace_swaps_the_expected_row_for_python_create_fields() -> anyhow::Result<(
     assert_eq!(row.get::<_, String>(7), "active");
     assert_eq!(row.get::<_, String>(8), "task");
     assert!(row.get::<_, bool>(9));
+    let bound = client.query_one(
+        "SELECT workspace_path, workspace_generation FROM sessions WHERE id = $1",
+        &[&CLAIMANT],
+    )?;
+    assert_eq!(bound.get::<_, Option<String>>(0), None);
+    assert_eq!(bound.get::<_, i32>(1), 1);
     Ok(())
 }

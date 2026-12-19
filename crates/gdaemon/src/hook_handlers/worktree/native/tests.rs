@@ -86,6 +86,22 @@ impl Registry for Records {
     }
 }
 
+thread_local! {
+    /// The home every test Git call gets, removed when its test's thread ends.
+    static GIT_HOME: TempDir = tempfile::tempdir().expect("an isolated Git home");
+}
+
+/// The test build's environment for `launch_git`: the operator's Git configuration is never read.
+pub(super) fn git_environment() -> ProviderEnvironment {
+    let mut environment: ProviderEnvironment = std::env::vars_os()
+        .filter(|(name, _)| !name.as_encoded_bytes().starts_with(b"GIT_"))
+        .collect();
+    let home = GIT_HOME.with(|home| home.path().to_owned());
+    environment.insert("XDG_CONFIG_HOME".into(), home.join("xdg").into());
+    environment.insert("HOME".into(), home.into());
+    environment
+}
+
 struct Fixture {
     _temp: TempDir,
     project: CreateProject,
@@ -600,10 +616,8 @@ fn partial_rollback_retries_without_discarding_current_branch_tip() {
     assert_eq!(fixture.branch(), None);
 
     adapter
-        .create_checkout_with(&request, launch_git, |_, _| {
-            Err(refusal("Verification timed out"))
-        })
-        .expect_err("verification failed after creating another checkout");
+        .create_checkout(&request)
+        .expect("create another disposable worktree");
     git(
         &fixture.project.repo,
         &[
@@ -787,7 +801,7 @@ fn every_git_call_gets_the_deadline_python_gives_it() {
             10,
         ),
         (&["branch", "-D", BRANCH], 10),
-        (&["worktree", "list", "--porcelain", "-z"], 10),
+        (&["worktree", "list", "--porcelain", "-z"], 5),
     ];
     for (args, seconds) in calls {
         assert_eq!(deadline_for(args), Duration::from_secs(seconds), "{args:?}");
