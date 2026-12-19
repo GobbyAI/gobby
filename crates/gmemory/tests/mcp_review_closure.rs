@@ -292,6 +292,49 @@ async fn review_task_memories_refuses_foreign_closures() {
     }
 }
 
+/// A task of the caller's own project named by the project's id, `<project-uuid>#N`, resolves
+/// with no descendant check (lifecycle_access.py:109-126). The review then answers as it does
+/// for `#N`: its closer check still runs.
+#[tokio::test]
+async fn review_task_memories_resolves_its_own_project_named_by_id() {
+    let db = database(true).await;
+    identities(&db).await;
+    let (caller_project, unrelated_project) = (uuid(0x171), uuid(0x172));
+    let (closer, lone, other) = (uuid(0x271), uuid(0x272), uuid(0x273));
+    let (by_caller, by_unrelated) = (recorded_task(BY_CALLER), uuid(0x391));
+    for case in [
+        Case {
+            project: &caller_project,
+            sessions: &[(&closer, None)],
+            task: &by_caller,
+            title: "Synthetic closed corpus task",
+            closed_by: Some(&closer),
+        },
+        Case {
+            project: &unrelated_project,
+            sessions: &[(&lone, None), (&other, None)],
+            task: &by_unrelated,
+            title: "Synthetic closed corpus task",
+            closed_by: Some(&other),
+        },
+    ] {
+        execute(&db, case.sql()).await;
+    }
+    let family = started(&db).await;
+
+    for (recording, project, session) in [
+        (BY_CALLER, &caller_project, &closer),
+        (BY_UNRELATED, &unrelated_project, &lone),
+    ] {
+        let task = format!("{project}#1");
+        assert_eq!(
+            review(&family, &caller(project, session), &task, SUMMARY, session).await,
+            Some(recorded_reply(recording)),
+            "{task}"
+        );
+    }
+}
+
 /// Python admits another project's task that the caller's own descendant closed
 /// (lifecycle_access.py:92-158), then reviews it in the task's project (memory_review.py:225).
 /// The caller and the owner must be stored on this machine, the task's project must have a
