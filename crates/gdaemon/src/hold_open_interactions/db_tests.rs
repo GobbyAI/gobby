@@ -296,6 +296,75 @@ async fn serial_db_resolve_stops_the_timeout() -> Result<()> {
     Ok(())
 }
 
+/// A log sink the test reads back.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// H2: a timeout whose expire fails still wakes the waiter with timeout, and its log line
+/// names the interaction id and never the payload.
+#[tokio::test]
+async fn serial_db_failed_timeout_expire_wakes_and_logs_no_payload() -> Result<()> {
+    const SENTINEL: &str = "sentinel-payload-7f3a";
+    let captured = Captured::default();
+    let logger = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer({
+            let captured = captured.clone();
+            move || captured.clone()
+        })
+        .finish();
+    // The current-thread test runtime polls the timeout task on this thread.
+    let _logs = tracing::subscriber::set_default(logger);
+
+    let db = Fixture::new().await?;
+    let payload = json!({"tool_name": "Bash", "arguments": {"command": SENTINEL}});
+    let id = db
+        .store
+        .create(NewInteraction {
+            session_id: SESSION,
+            kind: "tool",
+            provider: "claude",
+            tool_name: Some("Bash"),
+            payload: &payload,
+            timeout_seconds: 1,
+        })
+        .await?;
+    db.admin
+        .batch_execute("DROP TABLE pending_interactions CASCADE")
+        .await?;
+    let answer = tokio::time::timeout(Duration::from_secs(10), db.store.wait(id)).await?;
+    assert_eq!(answer, json!({"decision": "timeout"}));
+
+    let bytes = captured
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let logs = String::from_utf8(bytes)?;
+    assert!(
+        logs.lines()
+            .any(|line| line.contains("WARN") && line.contains(&id.to_string())),
+        "the failed expire is logged with its interaction id"
+    );
+    assert!(!logs.contains(SENTINEL), "no log line carries the payload");
+    Ok(())
+}
+
 /// Row 9, Python :363-401: startup expires every pending row of every session, answers them
 /// oldest first, wakes every in-memory waiter with timeout, and leaves settled rows alone.
 #[tokio::test]

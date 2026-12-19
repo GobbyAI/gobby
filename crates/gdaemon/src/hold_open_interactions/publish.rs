@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gobby_core::family::PublishRefused;
 use gobby_core::family::websocket::WsConnectionId;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 /// The conversation a connected client is bound to, as the chat runtime binds it on chat
@@ -45,7 +45,17 @@ impl PendingToolFrames {
     /// Publishes `frame` for the session's conversation. Best effort, as Python's: a refusal
     /// leaves the hold waiting and is not an error.
     pub fn publish(&self, session_id: Uuid, frame: &Value) {
-        let _ = (&self.connections, &self.lookup, session_id, frame);
+        let Some(lookup) = &self.lookup else {
+            return;
+        };
+        let session = session_id.to_string();
+        let selects = |connection: WsConnectionId| {
+            lookup
+                .conversation(connection)
+                .is_none_or(|conversation| conversation == session)
+        };
+        // Best effort, as Python's per-client send: a refusal is dropped and never retried.
+        let _ = self.connections.publish_where(frame.to_string(), &selects);
     }
 }
 
@@ -58,6 +68,13 @@ pub fn pending_tool_frame(
     tool_name: &str,
     arguments: &Map<String, Value>,
 ) -> Value {
-    let _ = (session_id, interaction_id, tool_name, arguments);
-    Value::Null
+    json!({
+        "type": "tool_status",
+        "conversation_id": session_id.to_string(),
+        "message_id": format!("pending-interaction-{interaction_id}"),
+        "tool_call_id": interaction_id.to_string(),
+        "status": "pending_approval",
+        "tool_name": tool_name,
+        "arguments": arguments,
+    })
 }
