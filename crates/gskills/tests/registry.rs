@@ -9,7 +9,9 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
 use gobby_skills::delivery::{Completion, DeliveryTool};
 use gobby_skills::model::{RegistryEvent, SkillMetadata, SkillUpdate};
-use gobby_skills::registry::{Registry, installed_trigger_metadata, visible_skill_metadata};
+use gobby_skills::registry::{
+    Registry, installed_bundled_body, installed_trigger_metadata, visible_skill_metadata,
+};
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
@@ -409,6 +411,47 @@ async fn visible_skill_metadata_returns_columns() -> Result<()> {
             skill("columns-c", false, None, None),
         ]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn installed_bundled_body_reads_only_the_live_global_synced_row() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let pool = fixture.pool()?;
+    let project = fixture.project("bundled-body-project").await?;
+    let path = |name: &str| format!("synthetic/{name}/SKILL.md");
+    for (name, project, source_type, deleted, expected) in [
+        ("body-live", None, "filesystem", false, true),
+        ("body-project", Some(project), "filesystem", false, false),
+        ("body-deleted", None, "filesystem", true, false),
+        ("body-other-source", None, "github", false, false),
+    ] {
+        let id = fixture.skill(name, project).await?;
+        fixture
+            .client
+            .execute(
+                "UPDATE skills SET content = $2, source_path = $3, source_type = $4,
+                        deleted_at = CASE WHEN $5 THEN now() END
+                  WHERE id = $1",
+                &[
+                    &id,
+                    &format!("Body of {name}"),
+                    &path(name),
+                    &source_type,
+                    &deleted,
+                ],
+            )
+            .await?;
+        assert_eq!(
+            installed_bundled_body(&pool, &path(name)).await?,
+            expected.then(|| format!("Body of {name}")),
+            "{name}"
+        );
+    }
+    let nested = format!("gobby/{}", path("body-live"));
+    assert_eq!(installed_bundled_body(&pool, &nested).await?, None);
     Ok(())
 }
 

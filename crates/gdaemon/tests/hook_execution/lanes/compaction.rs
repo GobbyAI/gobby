@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::Utc;
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::family::{ConfigEpoch, FramePublisher, PublishRefused, config_channel};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -28,6 +30,7 @@ use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_skills::registry::Registry;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::hook_execution::{HUB, Hub, uuid};
 
@@ -49,6 +52,11 @@ impl FramePublisher for Frames {
 
 fn handles(hub: &Hub, frames: Arc<Frames>) -> Result<LaneHandles> {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let attention = Arc::new(AttentionStore::with_frame_publisher(
+        Arc::clone(&hub.pool),
+        || (Utc::now(), Instant::now()),
+        Arc::clone(&frames) as Arc<dyn FramePublisher>,
+    ));
     Ok(LaneHandles {
         pool: Arc::clone(&hub.pool),
         home: hub.home.clone(),
@@ -67,6 +75,7 @@ fn handles(hub: &Hub, frames: Arc<Frames>) -> Result<LaneHandles> {
         coordinator: Arc::new(SessionCoordinator::default()),
         hold_open_interactions: None,
         broker: BroadcastBroker::default(),
+        attention,
     })
 }
 
@@ -256,7 +265,7 @@ fn without_an_installed_router_every_expansion_keeps_the_prompt() -> Result<()> 
 mod compaction_ports {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use chrono::{DateTime, Utc};
+    use chrono::DateTime;
     use gobby_agents::turn::{ResumedTool, TurnEvidence, TurnTransition};
     use gobby_core::hook_ledger::EpochScope;
     use gobby_core::postgres::connect_readwrite_without_grant;
@@ -844,8 +853,9 @@ mod compaction_ports {
         let transcript = folder.join(format!("{}.jsonl", external(CLAUDE)));
         std::fs::write(&transcript, "")?;
         lane.hub.transcript(CLAUDE, &transcript)?;
-        let mut owner = CompactionOwnership::default();
+        let owner = CompactionOwnership::default();
         let reader = lane.lanes.compaction().transcript();
+        assert_eq!(reader.verified_parent_session(), None);
         let route = |kind| {
             let mut delivery = event(CLAUDE, SessionSource::Claude, kind, "auto");
             delivery
@@ -891,6 +901,7 @@ mod compaction_ports {
                 .any(|event| event.event_type == HookEventType::PreCompact),
             "the held PreCompact replays"
         );
+        assert_eq!(reader.verified_parent_session(), Some(uuid(CLAUDE)?));
         Ok(())
     }
 }

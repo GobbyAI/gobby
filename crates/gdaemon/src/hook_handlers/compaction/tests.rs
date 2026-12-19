@@ -85,6 +85,7 @@ enum Call {
     Summary,
     Load,
     Boundary,
+    Stamp,
     Usage,
     Prepare,
     ResetAgent,
@@ -98,6 +99,7 @@ use Call::*;
 const GROK: &[Call] = &[
     Load,
     Boundary,
+    Stamp,
     Usage,
     Prepare,
     ResetAgent,
@@ -214,6 +216,15 @@ impl CompactionSessions for Recorder {
 
     fn prepare_context_loss(&self, target: CompactionTarget) -> CompactionEffect<'_> {
         Box::pin(ready(self.record(Prepare, target)))
+    }
+
+    fn stamp_compact_notification(
+        &self,
+        target: CompactionTarget,
+        at: DateTime<Utc>,
+    ) -> CompactionEffect<'_> {
+        assert_eq!(at, now());
+        Box::pin(ready(self.record(Stamp, target)))
     }
 
     fn reset_agent_context(&self, target: CompactionTarget) -> CompactionEffect<'_> {
@@ -515,7 +526,7 @@ async fn post_grok_continues_without_a_prior_compact_notification_marker() {
 
 #[tokio::test]
 async fn post_grok_terminal_and_usage_failures_leave_other_effects_running() {
-    for failed in [Boundary, Usage, Continue] {
+    for failed in [Boundary, Stamp, Usage, Continue] {
         let mut delivery = post(SessionSource::Grok);
         let binding = bind(&mut delivery);
         let recorder = Recorder {
@@ -531,15 +542,18 @@ async fn post_grok_terminal_and_usage_failures_leave_other_effects_running() {
 #[tokio::test]
 async fn post_grok_context_loss_failure_stops_its_group_and_still_continues() {
     for (failed, expected) in [
-        (Prepare, &[Load, Boundary, Usage, Prepare, Continue][..]),
+        (
+            Prepare,
+            &[Load, Boundary, Stamp, Usage, Prepare, Continue][..],
+        ),
         (
             ResetAgent,
-            &[Load, Boundary, Usage, Prepare, ResetAgent, Continue][..],
+            &[Load, Boundary, Stamp, Usage, Prepare, ResetAgent, Continue][..],
         ),
         (
             ClearQueue,
             &[
-                Load, Boundary, Usage, Prepare, ResetAgent, ClearQueue, Continue,
+                Load, Boundary, Stamp, Usage, Prepare, ResetAgent, ClearQueue, Continue,
             ][..],
         ),
         (RestoreTasks, GROK),

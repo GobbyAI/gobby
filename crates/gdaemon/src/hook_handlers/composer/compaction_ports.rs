@@ -1,9 +1,13 @@
+use std::ops::Deref;
+
+use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::Pool;
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::{
     hook_rows::{HookContextUsage, HookRows},
     model::SessionRow,
 };
+use time::OffsetDateTime;
 
 use super::provider_recovery::WakeBinding;
 use crate::hook_handlers::{
@@ -12,6 +16,7 @@ use crate::hook_handlers::{
         admission::native::start_row,
         response::context_variables::{
             clear_queued_context, prepare_context_loss, reset_agent_context,
+            stamp_compact_notification,
         },
     },
 };
@@ -20,14 +25,15 @@ pub trait CompactTaskContext: Sync {
     fn current_context<'a>(&'a self, row: &'a SessionRow) -> CompactionEffect<'a, Option<String>>;
 }
 
-pub struct NativeCompactionSessions<'a> {
+/// `rows` is borrowed from the delivery, or boxed by an owner that keeps these sessions.
+pub struct NativeCompactionSessions<'a, R> {
     pub pool: &'a Pool,
-    pub rows: &'a HookRows<'a>,
+    pub rows: R,
     pub binding: WakeBinding<'a>,
     pub tasks: &'a dyn CompactTaskContext,
 }
 
-impl NativeCompactionSessions<'_> {
+impl<'a, R: Deref<Target = HookRows<'a>>> NativeCompactionSessions<'a, R> {
     async fn get(&self, target: CompactionTarget) -> Result<Option<SessionRow>, HandlerError> {
         let binding = self.binding;
         if target.id != binding.session
@@ -50,7 +56,9 @@ impl NativeCompactionSessions<'_> {
     }
 }
 
-impl CompactionSessions for NativeCompactionSessions<'_> {
+impl<'a, R: Deref<Target = HookRows<'a>> + Sync> CompactionSessions
+    for NativeCompactionSessions<'a, R>
+{
     fn load(&self, target: CompactionTarget) -> CompactionEffect<'_, Option<CompactionSession>> {
         Box::pin(async move {
             Ok(self.get(target).await?.map(|row| CompactionSession {
@@ -98,6 +106,23 @@ impl CompactionSessions for NativeCompactionSessions<'_> {
         Box::pin(async move {
             if let Some(row) = self.get(target).await?.and_then(start_row) {
                 prepare_context_loss(self.pool, &row).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn stamp_compact_notification(
+        &self,
+        target: CompactionTarget,
+        at: DateTime<Utc>,
+    ) -> CompactionEffect<'_> {
+        Box::pin(async move {
+            let at = OffsetDateTime::from_unix_timestamp_nanos(
+                i128::from(at.timestamp_micros()) * 1_000,
+            )
+            .map_err(|_| unavailable())?;
+            if let Some(row) = self.get(target).await?.and_then(start_row) {
+                stamp_compact_notification(self.pool, &row, at).await?;
             }
             Ok(())
         })
