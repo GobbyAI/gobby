@@ -1,5 +1,4 @@
 use std::sync::Arc;
-#[cfg(unix)]
 use std::time::Duration;
 
 use gobby_agents::messaging::mailbox::{Message, WakeDispatcher, WakeOutcome};
@@ -7,13 +6,10 @@ use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
-#[cfg(unix)]
 use tokio::time::Instant;
 
 use crate::front_door::admission::agent::LIVE_SESSION_STATUSES;
-#[cfg(unix)]
 use crate::lifecycle::worker_handshake::WorkerChannel;
-#[cfg(unix)]
 use crate::lifecycle::worker_ops::{MIN_WRITE_BUDGET, NoticeWakeOp, OpError, WorkerOps};
 
 pub(super) struct WorkerWake {
@@ -105,7 +101,6 @@ impl WorkerWake {
 
 /// Asks the worker behind `worker_ops` to wake `recipients`, then polls for one outcome each, in
 /// order. An error names why no outcome is known; the worker may still have sent the wake.
-#[cfg(unix)]
 pub(crate) async fn dispatch_live_wakes<C: WorkerChannel + Send + 'static>(
     worker_ops: &WorkerOps<C>,
     recipients: &[uuid::Uuid],
@@ -172,7 +167,6 @@ pub(crate) async fn dispatch_live_wakes<C: WorkerChannel + Send + 'static>(
     }
 }
 
-#[cfg(unix)]
 #[derive(serde::Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum WakeSubmission {
@@ -180,7 +174,6 @@ enum WakeSubmission {
     Capacity,
 }
 
-#[cfg(unix)]
 #[derive(serde::Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum WakePoll {
@@ -189,7 +182,6 @@ enum WakePoll {
     Complete { outcomes: Vec<Value> },
 }
 
-#[cfg(unix)]
 fn outcomes_match(outcomes: &[Value], recipients: &[uuid::Uuid]) -> bool {
     outcomes.len() == recipients.len()
         && outcomes.iter().zip(recipients).all(|(outcome, recipient)| {
