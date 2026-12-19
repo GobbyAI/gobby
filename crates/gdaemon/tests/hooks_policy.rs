@@ -6,6 +6,10 @@
 mod allow_audit;
 #[path = "hooks_policy/flip_lifecycle.rs"]
 mod flip_lifecycle;
+#[path = "hooks_policy/gateway_admission.rs"]
+mod gateway_admission;
+#[path = "hooks_policy/gateway_agreement.rs"]
+mod gateway_agreement;
 #[path = "hooks_policy/gateway_boundary.rs"]
 mod gateway_boundary;
 #[path = "hooks_policy/host_lending.rs"]

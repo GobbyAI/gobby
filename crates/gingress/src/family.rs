@@ -19,6 +19,9 @@ use crate::node_hooks::{self, RECEIPTS_PATH, REPLAY_PATH};
 
 const EXECUTE_PATH: &str = "/api/hooks/execute";
 
+/// The hooks family's name: its `front_door.routes` key and its activation plan entry.
+pub const HOOKS_FAMILY: &str = "hooks";
+
 /// A node route: answered after the refusal gate and after authentication, so a refused or
 /// missing credential is answered by admission before the handler runs.
 const fn node_claim(path: &'static str) -> RouteClaim {
@@ -50,7 +53,7 @@ impl<S> HooksFamily<S> {
 
 impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for HooksFamily<S> {
     fn name(&self) -> &'static str {
-        "hooks"
+        HOOKS_FAMILY
     }
 
     fn prefixes(&self) -> &'static [&'static str] {

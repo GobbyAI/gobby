@@ -9,6 +9,7 @@ use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::SessionAdmission;
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
 use gobby_ingress::pending_tool_context::PendingToolContexts as IngressPendingContexts;
 use gobby_sessions::SessionServices;
@@ -194,6 +195,8 @@ pub struct RulePasses {
     pub gateway: Arc<dyn PreDispatch>,
     /// The writer of both passes' allow audit lines. Its owner drains it at shutdown.
     pub allow_audit: AllowAudit,
+    /// The per-session admission the gateway pass takes, shared with the hook door.
+    pub admission: Arc<SessionAdmission>,
 }
 
 /// The rule passes over the hub at `pool`, reading projects as the hub machine `hub` sees
@@ -265,6 +268,7 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     });
     RulePasses {
         allow_audit,
+        admission: Arc::new(SessionAdmission::default()),
         gateway: Arc::new(GatewayPolicy {
             driver: Arc::clone(&driver),
             tools: Arc::clone(&registrations),

@@ -8,7 +8,7 @@ use std::time::Duration;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use tokio::time::Instant;
 
-use super::{Admission, claim_detached};
+use super::{SessionAdmission as Admission, claim_detached};
 
 /// Long enough for a spawned release to land; a claim still active after it was stranded.
 const BOUND: Duration = Duration::from_secs(5);
