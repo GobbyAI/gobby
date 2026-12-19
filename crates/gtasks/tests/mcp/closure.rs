@@ -92,7 +92,7 @@ fn candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
     close_candidate_fragments(pool, candidate_services())
 }
 
-pub(super) async fn call_close_tool(
+async fn call_close_tool(
     registry: &ToolRegistry,
     name: &str,
     caller: &str,
