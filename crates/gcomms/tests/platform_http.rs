@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use gobby_comms::adapter::AdapterError;
 use gobby_comms::platform_http::{
-    Answer, Failure, PlatformHttp, PlatformHttpError, clean_text, with_retries,
+    Answer, Failure, MAX_RETRY_WAIT, PlatformHttp, PlatformHttpError, clean_text, with_retries,
 };
 use reqwest::Method;
 use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
@@ -473,4 +473,109 @@ fn platform_text_is_one_short_line_without_secrets() {
         clean_text(&text, &["token-a"]),
         format!("{}***xx", "é".repeat(495))
     );
+}
+
+#[tokio::test]
+async fn a_request_is_sent_by_the_owned_client_to_the_address_it_named() {
+    let other = FakeHttp::serve(vec![Reply::json(&json!({}))]);
+    let redirect = Reply::Answer(307, vec![("location", other.root())], String::new());
+    let server = FakeHttp::serve(vec![redirect]);
+    let client = client(&format!("{}/api", server.root()));
+    let url = format!("{}/api/call", server.root());
+
+    // A builder from a client that follows redirects is still sent without them.
+    let error = client
+        .send_once(Method::POST, "call", |_| {
+            reqwest::Client::new().post(url.as_str())
+        })
+        .await
+        .expect_err("a redirect");
+    assert_eq!(error, refused(307));
+    // Shaping cannot move the request elsewhere or name another host.
+    for shaped in [
+        reqwest::Client::new().post(other.root()),
+        reqwest::Client::new().post(format!("{}/api/other", server.root())),
+        reqwest::Client::new().post(format!("{url}#part")),
+        reqwest::Client::new()
+            .post(url.as_str())
+            .header("host", "elsewhere.test"),
+    ] {
+        let error = client
+            .send_once(Method::POST, "call", |_| shaped)
+            .await
+            .expect_err("moved");
+        assert_eq!(error, failed(Failure::Path));
+    }
+
+    let requests = server.finish();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/api/call");
+    assert_eq!(other.finish().len(), 0);
+}
+
+#[tokio::test]
+async fn a_queried_root_is_called_exactly() {
+    let server = FakeHttp::serve(vec![Reply::json(&json!({}))]);
+    let upload = PlatformHttp::new(
+        PLATFORM,
+        &format!("{}/upload/v1?ticket=t1", server.root()),
+        None,
+        IDLE,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    for path in ["more", "?ticket=t2", "#part"] {
+        let error = upload
+            .send_once(Method::PUT, path, |request| request)
+            .await
+            .expect_err(path);
+        assert_eq!(error, failed(Failure::Path), "{path}");
+    }
+    let error = upload
+        .send_once(Method::PUT, "", |request| {
+            request.query(&[("ticket", "t2")])
+        })
+        .await
+        .expect_err("query added");
+    assert_eq!(error, failed(Failure::Path));
+    upload
+        .send_once(Method::PUT, "", |request| request.body("file"))
+        .await
+        .expect("answer");
+
+    let requests = server.finish();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/upload/v1?ticket=t1");
+    assert_eq!(requests[0].header("authorization"), None);
+}
+
+#[test]
+fn retry_after_dates_are_read_in_every_http_form() {
+    let wait = |value: &str| {
+        let answer = Answer {
+            status: 429,
+            headers: HeaderMap::from_iter([(
+                RETRY_AFTER,
+                HeaderValue::from_str(value).expect("header"),
+            )]),
+            body: Vec::new(),
+        };
+        match answer.accepted(PLATFORM) {
+            Err(PlatformHttpError {
+                failure: Failure::Status { retry_after, .. },
+                ..
+            }) => retry_after,
+            other => panic!("{value}: {other:?}"),
+        }
+    };
+    // Past dates wait nothing; Python reads a date without a zone as UTC.
+    for past in [
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:37",
+        "Sunday, 06-Nov-94 08:49:37 GMT",
+        "Sun Nov  6 08:49:37 1994",
+    ] {
+        assert_eq!(wait(past), Some(Duration::ZERO), "{past}");
+    }
+    assert_eq!(wait("Fri, 01 Jan 2100 00:00:00"), Some(MAX_RETRY_WAIT));
+    assert_eq!(wait("soon"), None);
 }
