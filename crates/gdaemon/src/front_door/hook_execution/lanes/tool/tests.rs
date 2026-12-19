@@ -3,6 +3,9 @@ use std::time::Duration;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_ingress::handlers::skill_interceptor::{
+    InstalledSkill, SkillInterceptionError, SkillMetadataSource,
+};
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
@@ -21,6 +24,24 @@ const EXTERNAL: &str = "tool-lane-external";
 
 struct NoAttribution;
 
+impl SkillMetadataSource for NoAttribution {
+    fn installed(
+        &self,
+        _project: Option<Uuid>,
+        _require_complete: bool,
+    ) -> BoxFut<'_, Result<Vec<InstalledSkill>, SkillInterceptionError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn exclusions(
+        &self,
+        _session: Uuid,
+        _project: Option<Uuid>,
+    ) -> BoxFut<'_, Result<Vec<String>, HandlerError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
 impl ToolAttribution for NoAttribution {
     fn resolve_project<'a>(
         &'a self,
@@ -29,7 +50,11 @@ impl ToolAttribution for NoAttribution {
         Box::pin(async { Ok(None) })
     }
 
-    fn normalize<'a>(&'a self, _event: &'a mut HookEvent) -> BoxFut<'a, Result<(), HandlerError>> {
+    fn normalize<'a>(
+        &'a self,
+        _scope: EpochScope,
+        _event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -266,8 +291,10 @@ fn task_binding_start_on_another_execution_machine_is_a_handler_error() -> anyho
             .task_binding(owner(), &before, true)
             .await
         {
-            Err(BeforeToolOwnershipError::Handler(_)) => {}
-            other => anyhow::bail!("expected a handler error, got {other:?}"),
+            Err(BeforeToolOwnershipError::Handler(HandlerError::Handler { message })) => {
+                assert_eq!(message, SNAPSHOT_UNAVAILABLE);
+            }
+            other => anyhow::bail!("expected the snapshot handler error, got {other:?}"),
         }
         assert_eq!(variables(pool).await?, json!({}));
         Ok(())
