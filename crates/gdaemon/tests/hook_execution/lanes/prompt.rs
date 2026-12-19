@@ -5,10 +5,14 @@
 //! help-prompt check. Every other name here is synthetic.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::family::{ConfigEpoch, config_channel};
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneHandles, Lanes};
 use gobby_daemon::hook_handlers::composer::provider_recovery::RecoveryJobs;
@@ -21,10 +25,13 @@ use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::hook_rows::HookRows;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
-use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
+use gobby_workflows::engine::driver::{DriverInput, PassProject, RuleDriver};
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
-use crate::hook_execution::{EXTERNAL, HUB, Hub, PROJECT, SESSION, uuid};
+use crate::hook_execution::{EXTERNAL, HUB, Hub, PROJECT, Recorder, Released, SESSION, deny, uuid};
 
 const EFFECTS: &str = "_gobby_staged_effects";
 
@@ -46,6 +53,13 @@ fn handles(hub: &Hub) -> Result<LaneHandles> {
         recovery: Arc::new(RecoveryJobs::new()),
         drain: None,
         coordinator: Arc::new(SessionCoordinator::default()),
+        hold_open_interactions: None,
+        broker: BroadcastBroker::default(),
+        attention: Arc::new(AttentionStore::new(
+            Arc::clone(&hub.pool),
+            || (chrono::Utc::now(), Instant::now()),
+            |_frame| Box::pin(async {}),
+        )),
     })
 }
 
@@ -266,6 +280,64 @@ fn an_unreadable_help_turn_runs_the_rule_pass_without_writes() -> Result<()> {
     assert_eq!(
         Value::Object(variables(&hub)?),
         json!({"_current_user_prompt": "/gobby help"})
+    );
+    Ok(())
+}
+
+/// The decision of a help prompt through the door's rule driver over a pass that denies, and
+/// whether that pass ran.
+fn help_decision(hub: &Hub, session_id: Option<Uuid>) -> Result<(HookDecision, bool)> {
+    let lanes = Lanes::build(handles(hub)?, None);
+    let status: StatusSink = Arc::new(|_| {});
+    let rows = HookRows::new(&hub.pool, &status, None, uuid(HUB)?);
+    let inner = Recorder::new(deny);
+    let driver = lanes.rule_driver(&*inner, &rows);
+    let mut event = prompt(SessionSource::Claude, "/gobby help");
+    let mut admission = Released(Arc::new(AtomicUsize::new(0)));
+    let outcome = runtime()?
+        .block_on(driver.evaluate(DriverInput {
+            event: &mut event,
+            supports_model_context: false,
+            session_id,
+            session_binding: None,
+            project: PassProject::Project(uuid(PROJECT)?),
+            checkout_origin: EpochScope::Local,
+            tool_classes: &ToolClassPolicy::default(),
+            deadline: Instant::now() + Duration::from_secs(30),
+            admission: &mut admission,
+            ownership: None,
+            session_queries: None,
+        }))
+        .map_err(|error| anyhow::anyhow!("the driver failed: {error:?}"))?;
+    Ok((outcome.response.decision, inner.seen().is_some()))
+}
+
+// H24 at the door: a help prompt without a session skips the rule pass.
+#[test]
+fn a_sessionless_help_prompt_skips_the_rule_pass_at_the_door() -> Result<()> {
+    let hub = fixture(json!({}), 0)?;
+    assert_eq!(help_decision(&hub, None)?, (HookDecision::Allow, false));
+    Ok(())
+}
+
+// H24 fails closed at the door: a bound session whose row is gone is no sessionless hook.
+#[test]
+fn a_help_prompt_whose_bound_session_is_gone_runs_the_rule_pass() -> Result<()> {
+    let hub = fixture(json!({}), 0)?;
+    let gone = uuid("4a5f0000-0000-4000-8000-0000000000ff")?;
+    assert_eq!(help_decision(&hub, Some(gone))?, (HookDecision::Deny, true));
+    Ok(())
+}
+
+// H24 fails closed at the door: neither is a bound session whose row cannot be read.
+#[test]
+fn a_help_prompt_whose_bound_session_is_unreadable_runs_the_rule_pass() -> Result<()> {
+    let hub = fixture(json!({}), 0)?;
+    connect_readwrite_without_grant(hub.database.url())?
+        .batch_execute("ALTER TABLE sessions RENAME TO sessions_hidden")?;
+    assert_eq!(
+        help_decision(&hub, Some(uuid(SESSION)?))?,
+        (HookDecision::Deny, true)
     );
     Ok(())
 }

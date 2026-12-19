@@ -404,6 +404,32 @@ fn a_task_turn_that_cannot_bind_writes_nothing_and_continues() -> Result<()> {
     Ok(())
 }
 
+// Stricter than Python: a session that moved to another project of the same machine, or took
+// another identity, after its admission opens no turn.
+#[test]
+fn a_task_turn_whose_session_left_its_admission_writes_nothing() -> Result<()> {
+    for change in [
+        "project_id = '4a5f0000-0000-4000-8000-000000000008'",
+        "source = 'claude'",
+        "external_id = 'another-external'",
+    ] {
+        let fixture = fixture("codex")?;
+        fixture.execute(&format!(
+            "INSERT INTO projects (id, name) VALUES
+                ('4a5f0000-0000-4000-8000-000000000008', 'prompt-lane-destination');
+             UPDATE sessions SET {change} WHERE id = '{SESSION}';"
+        ))?;
+        let ports = Recorder::default();
+        let event = event(
+            SessionSource::Codex,
+            json!({"prompt": "work", "turn_id": "turn-1"}),
+        )?;
+        run(effects(&fixture, &ports).bind_task_turn(binding(HUB, "codex")?, &event))??;
+        assert_eq!(fixture.variables()?.get("task_tool_turn"), None, "{change}");
+    }
+    Ok(())
+}
+
 // A2/B6 delegation: the composer submit goes to the turn reducer lane's port, bound to the
 // admitted session, and nothing else is called.
 #[test]
