@@ -17,20 +17,12 @@ use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::session_start::response::native::SessionStartRuntime;
 
 /// The lane's bound observation services, built once per door.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "S-b #26897 stores the lane in Lanes and reads it")
-)]
 pub struct ObservationLane {
     pool: Arc<Pool>,
     usage: Box<dyn UsageBroadcast + Send>,
     observers: Box<dyn ResponseObservers + Send + Sync>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "S-b #26897 stores the lane in Lanes and reads it")
-)]
 impl ObservationLane {
     /// The observation ports for one admitted delivery, over the pieces the door builds for it.
     pub fn ports<'a>(
