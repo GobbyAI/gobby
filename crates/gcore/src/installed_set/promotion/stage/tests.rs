@@ -351,7 +351,7 @@ fn restore_cannot_bypass_a_runtime_probe_execution_failure() {
 #[test]
 fn rejects_unknown_workspace_members_before_touching_the_destination() {
     let fixture = Fixture::new();
-    let result = stage_candidate(fixture.request("../foreign", false), |_| {
+    let result = stage_candidate(fixture.request("../foreign", false), None, |_| {
         panic!("no preparation for an unknown member")
     });
     assert_eq!(

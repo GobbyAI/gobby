@@ -15,6 +15,9 @@ use super::{
 };
 use crate::installed_set::native_bin_name;
 use crate::installed_set::promotion::release::ReleaseIdentity;
+use crate::installed_set::promotion::signing::{
+    CodesignIdentity, IdentityRefusal, resolve_codesign_identity,
+};
 
 #[cfg(all(test, unix))]
 mod tests;
@@ -64,6 +67,7 @@ pub fn run_restore(
             })
         },
         start_refusal,
+        resolve_codesign_identity,
         stop_daemon,
         |execution| execute_restore(execution, verify_restart_target, start_daemon),
     )
@@ -84,11 +88,16 @@ fn run_with(
         &RestoreStage,
     ) -> Result<BTreeMap<&'static str, ReleaseIdentity>, String>,
     start_refusal: impl FnOnce(Option<&Path>) -> Option<String>,
+    resolve_identity: impl FnOnce() -> Result<Option<CodesignIdentity>, IdentityRefusal>,
     stop_daemon: impl FnOnce() -> bool,
     execute: impl FnOnce(RestoreExecution<'_>) -> io::Result<RestoreOutcome>,
 ) -> io::Result<RestoreOutcome> {
     let refused = |refusal: String| io::Error::other(format!("refusing to restore: {refusal}"));
-    // The stage removes its directory when dropped, on every path out of this function.
+    // Read once, first, so a refused key leaves no stage behind. The execution signs with this
+    // value even if the file changes after the stop.
+    let identity = resolve_identity().map_err(|refusal| refused(refusal.to_string()))?;
+    // A dropped stage removes its directory unless one of its copies has run; a kept stage is
+    // swept after an hour.
     let stage = stage().map_err(refused)?;
     let releases = admit_releases(&stage).map_err(refused)?;
     let candidate = stage
@@ -111,5 +120,6 @@ fn run_with(
         source_commits: plan.source_commits,
         hold_token: plan.hold_token,
         now: plan.now,
+        identity: identity.as_ref(),
     })
 }

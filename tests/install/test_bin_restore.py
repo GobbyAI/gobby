@@ -13,6 +13,8 @@ import json
 import re
 import shutil
 import subprocess
+import sys
+import traceback
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,6 +22,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import pytest
 
+from gobby.config import codesign
+from gobby.config.codesign import CodesignIdentity
 from gobby.install import bin_freshness_promotion as promotion
 from gobby.install.bin_generations import (
     GENERATIONS_DIR,
@@ -1376,3 +1380,135 @@ def test_restore_of_a_stamped_ghook_ends_with_the_stamp_the_restored_binary_prin
     assert (bin_dir / ".ghook-runtime.json").read_bytes() == (
         _stamp_document("1.0.0") + "\n"
     ).encode()
+
+
+# Signing identity (#26814): restore resolves bootstrap.yaml codesign_identity once, before the
+# stop, and passes that one value to the signer. An invalid key refuses before anything changes.
+
+_darwin_only = pytest.mark.skipif(sys.platform != "darwin", reason="identity signing is macOS-only")
+_SENTINEL = "SENTINEL-RESTORE-IDENTITY"
+
+
+def _bootstrap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str | None) -> Path:
+    """Point GOBBY_HOME at a fixture home whose owner-only bootstrap.yaml holds content."""
+    home = tmp_path / "gobby-home"
+    home.mkdir(mode=0o700, exist_ok=True)
+    monkeypatch.setenv("GOBBY_HOME", str(home))
+    path = home / "bootstrap.yaml"
+    if content is not None:
+        _write_bootstrap(path, content)
+    return path
+
+
+def _write_bootstrap(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o600)
+
+
+class _Signer:
+    """A fake signer: records each staged member with the identity value it was handed."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str | None]] = []
+
+    def __call__(self, binary: Path, identity: CodesignIdentity | None = None, **_: Any) -> None:
+        self.calls.append((binary.name, None if identity is None else identity.value))
+
+
+def _fake_signer(monkeypatch: pytest.MonkeyPatch) -> _Signer:
+    from gobby.install import bin_set_coherence
+
+    signer = _Signer()
+    monkeypatch.setattr(bin_set_coherence, "_codesign_workspace_binary", signer)
+    return signer
+
+
+def _count_reads(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    reads: list[Path] = []
+    real = codesign.read_codesign_identity
+
+    def spy(path: Path) -> CodesignIdentity | None:
+        reads.append(path)
+        return real(path)
+
+    monkeypatch.setattr(codesign, "read_codesign_identity", spy)
+    return reads
+
+
+def _set_store(tmp_path: Path) -> tuple[Path, Generation]:
+    """A bin dir whose retained set is 1.0.0 and whose installed set is 1.0.1."""
+    bin_dir = tmp_path / "bin"
+    _write_stamp(bin_dir)
+    for name in STAMPED_SET:
+        _install(bin_dir, name, "1.0.0", marker="old")
+    generation = _retain(bin_dir, list(STAMPED_SET), 0)
+    for name in STAMPED_SET:
+        _install(bin_dir, name, "1.0.1", marker="new")
+    return bin_dir, generation
+
+
+@_darwin_only
+@pytest.mark.parametrize("members", [["gdaemon"], list(STAMPED_SET)], ids=["gdaemon", "set"])
+def test_run_restore_refuses_an_invalid_signing_identity_before_the_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    members: list[str],
+) -> None:
+    from gobby.install.bin_restore import RestoreError
+
+    bin_dir, generation = _set_store(tmp_path)
+    _bootstrap(tmp_path, monkeypatch, f'codesign_identity: "-{_SENTINEL}"\n')
+    signer = _fake_signer(monkeypatch)
+    before = _snapshot(bin_dir)
+    state_before = read_state(bin_dir)
+    daemon = _Daemon()
+
+    with pytest.raises(RestoreError) as raised:
+        _restore(bin_dir, generation, members, daemon)
+
+    assert str(raised.value) == (
+        "refusing to restore: bootstrap.yaml codesign_identity refused: leading_dash"
+    )
+    assert "stop" not in daemon.events
+    assert "start" not in daemon.events
+    assert signer.calls == []
+    # No member replaced, no generation consumed, nothing burned.
+    assert _snapshot(bin_dir) == before
+    assert read_state(bin_dir) == state_before
+    rendered = "".join(traceback.format_exception(raised.value))
+    assert _SENTINEL not in rendered
+    assert _SENTINEL not in caplog.text
+
+
+@_darwin_only
+def test_run_restore_signs_the_set_with_the_identity_read_before_the_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    bin_dir, generation = _set_store(tmp_path)
+    path = _bootstrap(tmp_path, monkeypatch, f"codesign_identity: {_SENTINEL}-PRE\n")
+    signer = _fake_signer(monkeypatch)
+    reads = _count_reads(monkeypatch)
+    # The key changes after the preflight read; the signer must still get the preflight value.
+    daemon = _Daemon(
+        before_stop=lambda: _write_bootstrap(path, f"codesign_identity: {_SENTINEL}-POST\n")
+    )
+
+    _restore(bin_dir, generation, list(STAMPED_SET), daemon)
+
+    assert sorted(signer.calls) == sorted((name, f"{_SENTINEL}-PRE") for name in STAMPED_SET)
+    assert reads == [path]
+    assert _SENTINEL not in caplog.text
+
+
+@_darwin_only
+def test_run_restore_without_the_key_signs_ad_hoc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_dir, generation = _outgoing_store(tmp_path)
+    _bootstrap(tmp_path, monkeypatch, None)
+    signer = _fake_signer(monkeypatch)
+
+    _restore(bin_dir, generation, ["gdaemon"], _Daemon())
+
+    assert signer.calls == [("gdaemon", None)]

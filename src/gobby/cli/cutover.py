@@ -25,6 +25,7 @@ from gobby.cli.daemon_preflight import restart_start_refusal
 from gobby.cli.daemon_start import start
 from gobby.cli.runtime import get_cli_runtime
 from gobby.config.bootstrap import BootstrapConfigError, load_bootstrap, node_daemon_refusal
+from gobby.config.codesign import CodesignIdentity, CodesignIdentityError, resolve_codesign_identity
 from gobby.install.bin_freshness_github import SourceUnavailableError, platform_target
 from gobby.install.bin_freshness_promotion import (
     BinaryStampsNotSettledError,
@@ -369,7 +370,13 @@ def run_cutover(
     pass the same release preflight as the set before anything stops, so a changed
     source under an unbumped version refuses the cutover instead of leaving them stale.
     """
-    # First, so an unusable generation store is named as such before the build.
+    # Read once, before anything else, so a refused key changes nothing. Every signer below gets
+    # this value even if the file changes later.
+    try:
+        identity = resolve_codesign_identity()
+    except CodesignIdentityError as exc:
+        raise CutoverError(f"refusing to promote: {exc}") from exc
+    # Next, so an unusable generation store is named as such before the build.
     if refusal := retention_refusal(bin_dir):
         raise CutoverError(f"refusing to promote: {refusal}")
     try:
@@ -414,6 +421,7 @@ def run_cutover(
                     install_method=_INSTALL_METHOD,
                     target=_platform_target(),
                 ),
+                identity=identity,
             )
             _verify_restart_target(bin_dir)
         start_daemon()
@@ -433,7 +441,7 @@ def run_cutover(
     failures: dict[str, str] = {}
     for name, companion in build.companions.items():
         try:
-            if _promote_companion(root, bin_dir, name, companion) == "promoted":
+            if _promote_companion(root, bin_dir, name, companion, identity) == "promoted":
                 promoted.append(name)
         except _POST_START_ERRORS as exc:
             failures[name] = str(exc)
@@ -441,7 +449,7 @@ def run_cutover(
         failures[_CLIENT_NAME] = build.client
     else:
         try:
-            _promote_client(root, bin_dir, build.client)
+            _promote_client(root, bin_dir, build.client, identity)
         except _POST_START_ERRORS as exc:
             failures[_CLIENT_NAME] = str(exc)
     return CutoverOutcome(tuple(promoted), failures)
@@ -457,8 +465,10 @@ _POST_START_ERRORS = (
 )
 
 
-def _promote_companion(root: Path, bin_dir: Path, name: str, companion: _Client) -> str:
-    """Promote gmcp or gterm when stale; returns "promoted" or "current"."""
+def _promote_companion(
+    root: Path, bin_dir: Path, name: str, companion: _Client, identity: CodesignIdentity | None
+) -> str:
+    """Promote gmcp or gterm when stale, signed with `identity`; returns "promoted" or "current"."""
     from gobby.cli import install_setup
 
     promote, write_stamp = {
@@ -482,7 +492,14 @@ def _promote_companion(root: Path, bin_dir: Path, name: str, companion: _Client)
         if version := probed.get("version"):
             write_stamp(bin_dir, version)
 
-    outcome = promote(companion.artifact, bin_dir, root, prepare_staged=prepare, after_swap=settle)
+    outcome = promote(
+        companion.artifact,
+        bin_dir,
+        root,
+        prepare_staged=prepare,
+        after_swap=settle,
+        identity=identity,
+    )
     if outcome is None:
         raise CutoverError(f"{name}: native binary update is already in progress")
     if outcome == "current":
@@ -493,7 +510,9 @@ def _promote_companion(root: Path, bin_dir: Path, name: str, companion: _Client)
     return outcome
 
 
-def _promote_client(root: Path, bin_dir: Path, client: _Client) -> None:
+def _promote_client(
+    root: Path, bin_dir: Path, client: _Client, identity: CodesignIdentity | None
+) -> None:
     from gobby.cli import install_setup
 
     _require_unchanged_sources(root, {_CLIENT_NAME: client.source})
@@ -508,7 +527,12 @@ def _promote_client(root: Path, bin_dir: Path, client: _Client) -> None:
             install_setup._write_gclient_version_stamp(bin_dir, version)
 
     outcome = install_setup._promote_gclient_workspace_artifact(
-        client.artifact, bin_dir, root, prepare_staged=prepare, after_swap=settle
+        client.artifact,
+        bin_dir,
+        root,
+        prepare_staged=prepare,
+        after_swap=settle,
+        identity=identity,
     )
     if outcome is None:
         raise CutoverError("gclient: native binary update is already in progress")

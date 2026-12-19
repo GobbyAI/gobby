@@ -38,6 +38,10 @@ struct Fixture {
     bin: PathBuf,
     retained: PathBuf,
     manifest: Value,
+    /// The identity the execution carries; `None` signs ad hoc.
+    identity: Option<CodesignIdentity>,
+    /// Each member a stager signed, with the identity value it was handed.
+    signed: RefCell<Vec<(String, Option<String>)>>,
 }
 
 impl Fixture {
@@ -83,6 +87,8 @@ impl Fixture {
             bin,
             retained,
             manifest,
+            identity: None,
+            signed: RefCell::new(Vec::new()),
         };
         fixture.write_manifest();
         fixture
@@ -180,14 +186,22 @@ impl Fixture {
                 (member.name, commit)
             })
             .collect();
+        let record = |member: &str, identity: Option<&CodesignIdentity>| {
+            self.signed.borrow_mut().push((
+                member.to_owned(),
+                identity.map(|identity| identity.as_str().to_owned()),
+            ));
+        };
         let seams = Seams {
-            stage_set: &|request| {
+            stage_set: &|request, identity| {
+                record(request.member, identity);
                 let candidate =
                     stage_with(request, |_| Ok(()), |_| Ok((2, Vec::new())), |_| Ok(()))?;
                 on_stage(stage.directory(), &candidate);
                 Ok(candidate)
             },
-            stage_companion: &|request| {
+            stage_companion: &|request, identity| {
+                record(request.member, identity);
                 let candidate = stage_component_with(request, |_| Ok(()), version)?;
                 on_stage(stage.directory(), &candidate);
                 Ok(candidate)
@@ -202,12 +216,41 @@ impl Fixture {
                 source_commits: &source_commits,
                 hold_token,
                 now: moment(),
+                identity: self.identity.as_ref(),
             },
             &seams,
             verify_restart_target,
             start_daemon,
         )
     }
+}
+
+#[test]
+fn every_staged_member_is_signed_with_the_identity_the_execution_carries() {
+    let mut fixture = Fixture::new(&["gcode", "gdaemon", "ghook", "gterm"]);
+    fixture.identity = Some(CodesignIdentity::for_tests("SENTINEL-EXECUTE"));
+    fixture
+        .restore(&["gcode", "gdaemon", "ghook", "gterm"])
+        .unwrap();
+    let mut signed = fixture.signed.take();
+    signed.sort();
+    let expected: Vec<(String, Option<String>)> = ["gcode", "gdaemon", "ghook", "gterm"]
+        .iter()
+        .map(|name| ((*name).to_owned(), Some("SENTINEL-EXECUTE".to_owned())))
+        .collect();
+    assert_eq!(signed, expected);
+}
+
+#[test]
+fn without_an_identity_every_staged_member_is_signed_ad_hoc() {
+    let fixture = Fixture::new(&["gdaemon", "gterm"]);
+    fixture.restore(&["gdaemon", "gterm"]).unwrap();
+    let mut signed = fixture.signed.take();
+    signed.sort();
+    assert_eq!(
+        signed,
+        vec![("gdaemon".to_owned(), None), ("gterm".to_owned(), None)]
+    );
 }
 
 #[test]
