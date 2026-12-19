@@ -484,6 +484,7 @@ async fn run(case: &Value) -> Value {
                         .as_str()
                         .unwrap_or_default()
                         .to_owned(),
+                    platform_url: None,
                 };
                 match written {
                     Err(reason) => json!({"test_setup_failed": reason}),
@@ -771,6 +772,7 @@ async fn no_attachment_failure_shows_the_token() {
     let attachment = OutboundAttachment {
         filename: "pic.png".to_owned(),
         content_type: "image/png".to_owned(),
+        platform_url: None,
     };
     let message = outbound(&json!({"destination": "123", "content": "hi"}));
     let error = adapter
@@ -1110,6 +1112,7 @@ async fn an_upload_that_keeps_going_has_no_total_limit() {
     let attachment = OutboundAttachment {
         filename: "pic.png".to_owned(),
         content_type: "image/png".to_owned(),
+        platform_url: None,
     };
     let message = outbound(&json!({"destination": "123"}));
     let upload = file.clone();
