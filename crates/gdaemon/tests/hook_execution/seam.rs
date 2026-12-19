@@ -10,17 +10,21 @@ use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_agents::turn::TurnEvidence;
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::hook_ledger::EpochScope;
-use gobby_daemon::front_door::hook_execution::lanes::{HoldInput, LaneHandles, Lanes};
+use gobby_daemon::front_door::hook_execution::lanes::{HoldInput, LaneHandles, Lanes, SweepMode};
 use gobby_daemon::hook_handlers::composer::provider_recovery::{RecoveryJobs, WakeBinding};
 use gobby_daemon::lifecycle::worker_ops::WorkerOps;
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::pipeline::DispatchError;
+use gobby_ingress::pipeline::compaction::BoundaryQuery;
+use gobby_ingress::seams::HandlerError;
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
+use gobby_ingress::sessions::preparation::PreparationEffect;
 use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_terminals::composer_ledger::BlockReason;
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{
     HookEvent, HookEventType, HookResponse, SessionSource, TurnDisposition, WaitKind,
     WaitResolution,
@@ -205,17 +209,23 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
     let mut expected = [
         "struct AttributionBundle",
         "trait BackgroundWaits",
+        "trait CompactionDelivery",
+        "trait CompactionPart",
+        "trait HelpRoutingSource",
         "struct HoldInput",
         "trait HoldOpen",
         "trait HookBroadcast",
+        "trait Interactions",
         "struct LaneHandles",
         "trait LaneOverrides",
         "use LaneShellLedger",
         "struct Lanes",
+        "use ObservationLane",
         "trait PendingReceiptSweep",
         "struct PromptPorts",
         "trait RuleBypass",
         "trait ServerNameSuggestions",
+        "enum SweepMode",
         "trait ToolAttribution",
         "trait TurnComposer",
         "struct WebhookPorts",
@@ -238,22 +248,54 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "background_waits",
         "broadcast",
         "build",
+        "compaction",
+        "end_services",
         "handles",
         "help_routing",
         "hold_open",
+        "observation",
         "processor",
+        "receipt_inbox",
         "receipt_sweep",
         "registered_tools",
+        "remaining_preparation",
         "rule_bypass",
         "server_names",
         "startup_claim_commit",
+        "stop_runtime",
         "tool_attribution",
         "turns",
+        "turns_arc",
         "webhooks",
         "worker_handoff",
+        "worktree",
     ];
     declared.sort_unstable();
     assert_eq!(accessors, declared);
+
+    // Per-delivery inputs are taken per call: the attribution scope and the help routing read.
+    let flat = squeezed(&lanes);
+    for signature in [
+        "pubfntool_attribution(&self,scope:HookMutationScope)->AttributionBundle<'_>",
+        "pubfnhelp_routing(&self)->BoxFut<'_,Arc<dynHelpRouting+Send+Sync>>",
+        "fnsweep<'a>(&'a self,scope:&'aEpochScope,mode:SweepMode)",
+        "pubhold_open_interactions:Option<Arc<dynInteractions>>",
+        "pubbroker:BroadcastBroker",
+        "pubtraitToolAttribution:SkillMetadataSource+Sync{",
+        "fnnormalize<'a>(&'aself,scope:EpochScope,event:&'amutHookEvent)",
+    ] {
+        let signature = signature.replace(' ', "");
+        assert!(flat.contains(&signature), "lanes.rs declares `{signature}`");
+    }
+    // Attribution schedules its handoffs through the one worker handoff built first.
+    let build = squeezed(body(&lanes, "impl Lanes {")?);
+    let first = build
+        .find("letworker_handoff=")
+        .context("build makes the worker handoff first")?;
+    let services = build
+        .find("tool_attribution::services(&handles,Arc::clone(&worker_handoff))")
+        .context("attribution takes the worker handoff")?;
+    assert!(first < services);
 
     let mut lane_files: Vec<&str> = lanes
         .lines()
@@ -357,9 +399,9 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
         "lane_handles(ctx,parts,&inputs)",
         "hook_extensions(inputs,&mutparts.extensions).await",
         "recovery_steps(ctx,parts)",
-        "parts.extensions.insert(LaneHandles{",
+        "lethold_open_interactions=interactions(ctx,parts).await;",
+        "parts.extensions.insert(LaneHandles{drain:drain.clone(),hold_open_interactions,..handles})",
         "lifecycle_feeds(ctx,parts,&door)",
-        "interactions(ctx,parts).await",
         "HookDoorHandoff(Mutex::new(Some(ServedDoor{door,drain})))",
     ] {
         let at = install
@@ -387,7 +429,7 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
     for signature in [
         "fnrecovery_steps(_ctx:&FamilyContext,_parts:&mutContextParts)->Option<Arc<HubInboxDrain>>{None}",
         "fnlifecycle_feeds(_ctx:&FamilyContext,_parts:&mutContextParts,_door:&HookDoor){}",
-        "asyncfninteractions(_ctx:&FamilyContext,_parts:&mutContextParts){}",
+        "asyncfninteractions(_ctx:&FamilyContext,_parts:&mutContextParts)->Option<Arc<dynInteractions>>{None}",
         "asyncfnstop_recovery(_drain:Option<Arc<HubInboxDrain>>){}",
         "pub(super)fnbind(ctx:&FamilyContext)->Option<ServedDoor>",
         "pub(super)asyncfnshutdown(served:Option<ServedDoor>)",
@@ -406,6 +448,67 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
         unnamed(gateway),
         "&BTreeMap<String,RouteBackend>,Option<Arc<dynPreDispatch>>,&mutExtensions)\
          ->Option<Arc<dynPreDispatch>>"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_hook_door_warns_for_each_missing_serve_handle() -> Result<()> {
+    let door = source("src/serve/hook_door.rs")?;
+    let reads: [(&str, &str, &[&str]); 2] = [
+        (
+            "fn inputs(",
+            "DOOR_UNBOUND",
+            &["serve_pool()", "TranscriptHost", "NativeToolsSlot"],
+        ),
+        (
+            "fn lane_handles(",
+            "LANES_UNBOUND",
+            &[
+                "WorkerOps",
+                "ActivityPulse",
+                "TranscriptHost",
+                "NativeToolsSlot",
+                "StatusWorker",
+                "BroadcastBroker",
+            ],
+        ),
+    ];
+    for (step, unbound, handles) in reads {
+        let text = squeezed(body(&door, step)?);
+        for handle in handles {
+            let read = match handle.strip_suffix("()") {
+                Some(method) => format!(
+                    "present(ctx.{handle},{unbound},\"{}\")",
+                    method.replace('_', "")
+                ),
+                None => format!("present(ctx.extension::<{handle}>(),{unbound},\"{handle}\")"),
+            };
+            assert!(
+                text.contains(&read),
+                "{step} reads `{handle}` through `{read}`"
+            );
+        }
+        // Every handle is read before any is refused, so each missing one is warned.
+        assert!(
+            !text.contains("serve_pool()?"),
+            "{step} refuses before warning"
+        );
+        assert!(!text.contains(">()?"), "{step} refuses before warning");
+    }
+    let present = squeezed(body(&door, "fn present<T>(")?);
+    assert!(
+        present.contains("ifvalue.is_none(){tracing::warn!(target:TARGET,handle,\"{unbound}\");}")
+    );
+    Ok(())
+}
+
+#[test]
+fn serve_publishes_its_broadcast_broker_to_the_hook_door() -> Result<()> {
+    let flat = squeezed(&source("src/serve.rs")?);
+    assert_eq!(
+        flat.matches("extensions.insert(broker.clone());").count(),
+        1
     );
     Ok(())
 }
@@ -441,6 +544,8 @@ fn handles(hub: &Hub) -> Result<LaneHandles> {
         recovery: Arc::new(RecoveryJobs::new()),
         drain: None,
         coordinator: Arc::new(SessionCoordinator::default()),
+        hold_open_interactions: None,
+        broker: BroadcastBroker::default(),
     })
 }
 
@@ -510,8 +615,16 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
             })
             .await?;
         assert_eq!(held, None);
-        lanes.broadcast().broadcast(&event, &exported).await;
-        lanes.receipt_sweep().sweep(&EpochScope::Local).await?;
+        lanes
+            .broadcast()
+            .broadcast(&EpochScope::Local, None, &event, &exported)
+            .await;
+        for mode in [SweepMode::Live, SweepMode::Replay] {
+            lanes
+                .receipt_sweep()
+                .sweep(&EpochScope::Local, mode)
+                .await?;
+        }
         lanes.background_waits().clear(binding).await?;
 
         let turns = lanes.turns();
@@ -542,12 +655,15 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         handoff.compact_boundary(binding).await;
         handoff.codex_compact_watch(binding).await;
 
-        let attribution = lanes.tool_attribution();
+        let attribution = lanes.tool_attribution(binding.scope);
         assert_eq!(
             attribution.services.resolve_project(Some("/srv")).await?,
             None
         );
-        attribution.services.normalize(&mut event).await?;
+        attribution
+            .services
+            .normalize(EpochScope::Local, &mut event)
+            .await?;
         attribution
             .services
             .schedule_handoff(binding, &event)
@@ -571,8 +687,64 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
                 .is_none()
         );
         lanes.webhooks().dispatch(&event, &exported).await?;
+
+        assert_eq!(lanes.help_routing().await.help_prefix("/gobby help"), None);
+
+        let preparation = lanes.remaining_preparation();
+        assert!(
+            preparation
+                .effect(
+                    &mut event,
+                    EpochScope::Local,
+                    None,
+                    PreparationEffect::EnrichTaskContext
+                )
+                .await?
+                .is_none()
+        );
+        preparation.reconcile(&mut event).await?;
+        assert_eq!(
+            preparation.tool_classes(&event).await?,
+            ToolClassPolicy::default()
+        );
+
+        let mut response = HookResponse::default();
+        let observers = lanes.observation().observers();
+        observers.enrich(&event, &mut response, &[]).await?;
+        observers.broadcast(&event, &response).await?;
+        assert_eq!(
+            format!("{response:?}"),
+            format!("{:?}", HookResponse::default())
+        );
+
+        let end = lanes.end_services();
+        assert!(matches!(
+            end.attested_turns(binding).await,
+            Err(HandlerError::SeamUnavailable { .. })
+        ));
+        assert!(end.admit_run(binding).await.is_err());
+        assert!(end.workflow_cleanup_available().is_err());
+
+        let compaction = lanes.compaction();
+        let now = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+        let delivery = compaction.delivery(None, binding.scope, false, now);
+        let ports = delivery.ports();
+        assert!(ports.bound.is_none());
+        assert!(ports.attention.is_none());
+        assert!(ports.sessions.is_none());
+        assert!(ports.terminal.is_none());
+        assert!(ports.summaries.is_none());
+        assert!(matches!(
+            compaction
+                .transcript()
+                .scan(&event, BoundaryQuery::Newest)
+                .await,
+            Err(DispatchError::SeamUnavailable)
+        ));
         anyhow::Ok(())
     })?;
+    assert!(lanes.stop_runtime().is_none());
+    assert!(lanes.receipt_inbox().is_none());
     assert!(matches!(
         lanes.server_names().suggested_names(SESSION),
         Err(DispatchError::SeamUnavailable)
@@ -581,7 +753,6 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         lanes.server_names().stage_suggested_names(SESSION, &[]),
         Err(DispatchError::SeamUnavailable)
     ));
-    assert_eq!(lanes.help_routing().help_prefix("/gobby help"), None);
     assert!(lanes.processor().is_none());
     Ok(())
 }

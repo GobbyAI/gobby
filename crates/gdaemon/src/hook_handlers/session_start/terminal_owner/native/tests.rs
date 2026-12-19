@@ -32,6 +32,16 @@ fn with_binding(
     reject_release: bool,
     test: impl AsyncFnOnce(NativeTerminalStore, StartRow, LocalCliProof) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    with_turns(state, holder, reject_release, Arc::default(), test)
+}
+
+fn with_turns(
+    state: State,
+    holder: Option<Uuid>,
+    reject_release: bool,
+    turns: Arc<RecordingTurns>,
+    test: impl AsyncFnOnce(NativeTerminalStore, StartRow, LocalCliProof) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
@@ -80,13 +90,7 @@ fn with_binding(
                     acquire_timeout: Duration::from_secs(10),
                 },
             )?;
-            let store = NativeTerminalStore::new(
-                Arc::new(pool),
-                MACHINE,
-                Arc::new(|_| {}),
-                Arc::new(Mutex::new(ComposerLedger::default())),
-                Arc::new(Notify::new()),
-            );
+            let store = NativeTerminalStore::new(Arc::new(pool), MACHINE, Arc::new(|_| {}), turns);
             let row = StartRow {
                 id: SESSION,
                 external_id: "fixture".into(),
@@ -529,4 +533,188 @@ fn a_committed_rebind_announces_the_cleared_pane_once() -> anyhow::Result<()> {
         );
         Ok(())
     })
+}
+
+/// A turn composer that records each clear submit's binding and answers every other op
+/// with success. The corpus replay uses it as an inert composer.
+#[derive(Default)]
+pub(crate) struct RecordingTurns {
+    clear_submits: std::sync::Mutex<Vec<ClearSubmit>>,
+}
+
+/// A recorded binding: session, machine, project, source, external id.
+type ClearSubmit = (Uuid, Uuid, Uuid, String, String);
+
+impl RecordingTurns {
+    fn clear_submits(&self) -> Vec<ClearSubmit> {
+        self.clear_submits.lock().unwrap().clone()
+    }
+}
+
+mod recording_turns {
+    use chrono::{DateTime, Utc};
+    use gobby_agents::turn::{ResumedTool, TurnEvidence, TurnTransition};
+    use gobby_terminals::composer_ledger::BlockReason;
+    use gobby_workflows::event::{TurnDisposition, WaitKind, WaitResolution};
+
+    use super::{BoxFut, RecordingTurns, TurnComposer};
+    use crate::hook_handlers::composer::provider_recovery::WakeBinding;
+
+    fn done<'a>() -> BoxFut<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    impl TurnComposer for RecordingTurns {
+        fn submitted<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn queued_submitted<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: DateTime<Utc>,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn clear_submit<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+            self.clear_submits.lock().unwrap().push((
+                binding.session,
+                binding.scope.machine_id,
+                binding.scope.project_id,
+                binding.source.to_owned(),
+                binding.external_id.to_owned(),
+            ));
+            done()
+        }
+
+        fn open_wait<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn close_wait<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: WaitResolution,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn hold<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: BlockReason,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn begin<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: TurnEvidence,
+        ) -> BoxFut<'a, anyhow::Result<Option<TurnTransition>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn resume<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: TurnEvidence,
+            _: Option<ResumedTool>,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn end<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: TurnDisposition,
+            _: TurnEvidence,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn enter<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: WaitKind,
+            _: &'a str,
+            _: TurnEvidence,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: &'a str,
+            _: WaitResolution,
+            _: TurnEvidence,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn generation<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<Option<i64>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+}
+
+/// R12a (#26898, SM9): a clear submit that passes the bound-row recheck reaches the turn
+/// composer exactly once, with the admitted row's binding.
+#[test]
+fn clear_submit_reaches_the_turn_composer_once_after_the_recheck() -> anyhow::Result<()> {
+    let turns = Arc::new(RecordingTurns::default());
+    with_turns(
+        State::Pending,
+        Some(SESSION),
+        false,
+        Arc::clone(&turns),
+        async |store, row, _| {
+            store.record_bound_submit(&row).await.expect("clear submit");
+            Ok(())
+        },
+    )?;
+    assert_eq!(
+        turns.clear_submits(),
+        [(
+            SESSION,
+            MACHINE,
+            PROJECT,
+            "codex".to_owned(),
+            "fixture".to_owned()
+        )]
+    );
+    Ok(())
+}
+
+/// R12a (#26898, SM9): a clear submit that fails the recheck never reaches the turn composer:
+/// no live terminal, a terminal that is no longer bindable, or a row that is not admitted.
+#[test]
+fn clear_submit_skips_the_turn_composer_when_the_recheck_fails() -> anyhow::Result<()> {
+    for (state, holder, admitted) in [
+        (State::Pending, None, true),
+        (State::Exited, Some(SESSION), true),
+        (State::Pending, Some(SESSION), false),
+    ] {
+        let turns = Arc::new(RecordingTurns::default());
+        with_turns(
+            state,
+            holder,
+            false,
+            Arc::clone(&turns),
+            async |store, mut row, _| {
+                if !admitted {
+                    row.external_id = "superseded".into();
+                }
+                store.record_bound_submit(&row).await.expect("clear submit");
+                Ok(())
+            },
+        )?;
+        assert!(
+            turns.clear_submits().is_empty(),
+            "{state:?} {holder:?} admitted={admitted}"
+        );
+    }
+    Ok(())
 }

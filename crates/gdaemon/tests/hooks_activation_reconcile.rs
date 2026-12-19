@@ -20,6 +20,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
 use gobby_daemon::front_door::hook_runtime::policy::SessionActivation;
 use gobby_daemon::hook_activation_reconcile::{
     ActivationReconcile, AgentRunLookup, AgentRunRecovery, DefaultAgentActivation, LookupFailure,
@@ -49,6 +50,8 @@ const ABSENT: &str = "00000000-0000-4000-8000-00000000a3ff";
 const RUN: &str = "00000000-0000-4000-8000-00000000a401";
 
 const APPLICATION: &str = "gobby-gdaemon-activation-reconcile-test";
+/// The deployment whose write fence arms the fixture pool: the reconcile writes are fenced.
+const DEPLOYMENT: &str = "activation-reconcile-deployment";
 
 const MARKER_COMPLETED: &str = "_session_activation_completed";
 const MARKER_VERSION: &str = "_session_activation_contract_version";
@@ -85,14 +88,17 @@ fn hub() -> Result<Option<Hub>> {
         return Ok(None);
     };
     let mut client = connect_readwrite_without_grant(run.url())?;
-    let pool = Arc::new(Pool::build(
-        run.url(),
-        PoolSettings {
-            max_size: 2,
-            application_name: APPLICATION.into(),
-            acquire_timeout: Duration::from_secs(5),
-        },
-    )?);
+    let pool = Arc::new(
+        Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: APPLICATION.into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?
+        .with_fence(WriteFence::new(DEPLOYMENT, 1)),
+    );
     let rules: i64 = client
         .query_one("SELECT count(*) FROM rule_definitions", &[])?
         .get(0);
@@ -110,7 +116,9 @@ fn hub() -> Result<Option<Hub>> {
              ('{HUB}', 'synthetic-hub', '{USER}'), \
              ('{NODE}', 'synthetic-node', '{USER}'), \
              ('{FOREIGN}', 'synthetic-foreign', '{USER}'); \
-         INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'activation-reconcile-synthetic');"
+         INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'activation-reconcile-synthetic'); \
+         INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret) \
+             VALUES ('{DEPLOYMENT}', 1, 'synthetic');"
     ))?;
     for (name, tags, enabled, body) in [
         (
