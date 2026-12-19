@@ -16,11 +16,7 @@ pub(super) fn bind(_handles: &LaneHandles) {}
 
 /// The tool services one delivery's ownership ports call. Task bindings belong to this lane;
 /// project resolution, normalization and handoff scheduling go to the tool attribution lane.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "bound by the door composition in S-b")
-)]
-pub(super) struct LaneToolServices<'a> {
+pub struct LaneToolServices<'a> {
     pub(super) pool: &'a Pool,
     /// The trusted machine resolving the session's checkouts: the hub for a local delivery,
     /// the node for a remote one, never the session row's own machine.

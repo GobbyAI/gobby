@@ -219,6 +219,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "struct LaneHandles",
         "trait LaneOverrides",
         "use LaneShellLedger",
+        "use LaneToolServices",
         "struct Lanes",
         "use ObservationLane",
         "trait PendingReceiptSweep",
