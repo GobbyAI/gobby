@@ -564,3 +564,64 @@ fn a_denial_that_names_no_call_of_this_session_keeps_every_entry() -> anyhow::Re
         Ok(())
     })
 }
+
+/// Guard: a denied read of a background job has no binding of its own. The job it names and an
+/// anonymous call of the same tool are still running, so neither may end.
+#[test]
+fn a_denied_job_read_keeps_the_job_and_an_anonymous_call() -> anyhow::Result<()> {
+    let held = json!({"task_tool_bindings": {
+        "claude:toolu_job": {
+            "pending": true, "background": true, "fences_switch": true, "anonymous": false,
+            "source": "claude", "task_id": HELD_TASK, "tool_name": "Bash",
+            "aliases": ["claude:job:job-1", format!("claude:{DENIED}")],
+        },
+        "claude:anonymous:1970-01-01T00:00:00+00:00": {
+            "pending": true, "background": false, "fences_switch": false, "anonymous": true,
+            "source": "claude", "task_id": HELD_TASK, "tool_name": "TaskOutput",
+            "selection_count": 0,
+        },
+    }});
+    let mut event = denial(Some(DENIED), Some(SESSION));
+    event.data.insert("tool_name".into(), json!("TaskOutput"));
+    event
+        .data
+        .insert("tool_input".into(), json!({"task_id": "job-1"}));
+    run(json!({}), async |pool| {
+        store(&pool, SESSION, &held).await?;
+        deny(&pool, event, Some(SESSION)).await?;
+        assert_eq!(stored(&pool, SESSION).await?, held);
+        Ok(())
+    })
+}
+
+/// One denial ends all the call holds and nothing of another call. A part whose stored value
+/// is malformed stays as it is and does not stop the others.
+#[test]
+fn a_denial_settles_every_part_of_its_own_call_only() -> anyhow::Result<()> {
+    let running = json!({"pending": true, "background": false, "fences_switch": true});
+    let ended = json!({"pending": false, "background": false, "fences_switch": true});
+    let [own, other] = [DENIED, NEXT].map(|id| format!("claude:{id}"));
+    let bindings = |denied: &Value| json!({own.clone(): denied, other.clone(): running});
+    let claims = json!({
+        ROOT: pending(DENIED, Value::Null), SHARED: pending(NEXT, Value::Null),
+    });
+    let left = json!({SHARED: pending(NEXT, Value::Null)});
+    run(json!({}), async |pool| {
+        for (before, after) in [(claims, left), (json!("malformed"), json!("malformed"))] {
+            let held = json!({
+                "git_operation_ownership": before,
+                "task_tool_bindings": bindings(&running),
+                "worktree_shell_calls": {DENIED: entry(SHARED), NEXT: entry(SHARED)},
+            });
+            store(&pool, SESSION, &held).await?;
+            deny(&pool, denial(Some(DENIED), Some(SESSION)), Some(SESSION)).await?;
+            let settled = json!({
+                "git_operation_ownership": after,
+                "task_tool_bindings": bindings(&ended),
+                "worktree_shell_calls": {NEXT: entry(SHARED)},
+            });
+            assert_eq!(stored(&pool, SESSION).await?, settled);
+        }
+        Ok(())
+    })
+}

@@ -26,9 +26,8 @@ pub trait ObservationPorts: Sync {
         effect: TurnEffect,
     ) -> impl Future<Output = ()> + Send;
 
-    /// Ends the pending Git-operation claim of a call that will never run.
-    fn cancel_git_operation(&self, session: Uuid, call_id: &str)
-    -> impl Future<Output = ()> + Send;
+    /// Ends everything a call that will never run still holds open.
+    fn settle_denied_call(&self, session: Uuid, call_id: &str) -> impl Future<Output = ()> + Send;
 
     fn resolve_model(
         &self,
@@ -142,7 +141,7 @@ pub async fn permission_denied(
     if let Some(call_id) = call_id.filter(|id| !id.is_empty())
         && let Some(session) = platform_session(event)
     {
-        ports.cancel_git_operation(session, call_id).await;
+        ports.settle_denied_call(session, call_id).await;
     }
     Ok(response)
 }
