@@ -206,6 +206,24 @@ fn review_learning_tools() -> Vec<String> {
     tools
 }
 
+const MEMORY_SERVER: &str = "gobby-memory";
+
+/// The Memory tools in the order Python lists them.
+fn memory_tools() -> Vec<String> {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/memory_mcp_list_tools_memory.json"
+    ))
+    .expect("Memory listing recording");
+    let tools: Vec<String> = recording["response"]["result"]["structuredContent"]["tools"]
+        .as_array()
+        .expect("listed tools")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name").to_owned())
+        .collect();
+    assert_eq!(tools.len(), 26, "the twenty-six Memory ledger tools");
+    tools
+}
+
 #[test]
 fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     let mut services = Extensions::new();
@@ -274,6 +292,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         vec!["patch_config_values".to_owned()],
     ));
     expected.push((REVIEW_LEARNING.to_owned(), review_learning_tools()));
+    expected.push((MEMORY_SERVER.to_owned(), memory_tools()));
     assert_eq!(fragments, expected);
 
     let registry = production_registry(&mut deps).expect("registry");
@@ -344,8 +363,6 @@ fn the_production_hook_registers_review_learning_on_proxy_with_only_the_six_tool
         assert_eq!(tool.input_schema(), &descriptor.input_schema, "{name}");
         assert_eq!(tool.read_only(), read_only.contains(&name), "{name}");
     }
-    // The registration composes no Memory server tool.
-    assert_eq!(registry.tools("gobby-memory").count(), 0);
 
     // On code defaults all six stay on Proxy.
     let six: Vec<ToolKey> = review_learning_tools()
@@ -372,6 +389,80 @@ fn the_production_hook_registers_review_learning_on_proxy_with_only_the_six_tool
             .expect("the harness selects the six review-learning tools");
         for (key, backend) in table.entries() {
             let expected = if key.server == REVIEW_LEARNING {
+                Backend::Native
+            } else {
+                Backend::Proxy
+            };
+            assert_eq!(backend, expected, "{}:{}", key.server, key.tool);
+        }
+    }
+}
+
+#[test]
+fn the_production_hook_registers_the_memory_tools_on_proxy() {
+    let mut services = Extensions::new();
+    let registry = production_registry(&mut serve_deps(&mut services)).expect("registry");
+    let listed: Vec<String> = registry
+        .tools(MEMORY_SERVER)
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    assert_eq!(listed, memory_tools(), "exactly Python's tools, in order");
+    // Python's server description (memory.py).
+    assert_eq!(
+        registry
+            .servers()
+            .find_map(|(server, description)| (server == MEMORY_SERVER).then_some(description)),
+        Some(
+            "Memory management - create_memory, search_memories, review_task_memories, \
+             delete_memory, get_related_memories"
+        )
+    );
+
+    // Each tool carries its native descriptor and Python's read-only flag.
+    let read_only = [
+        "list_memories",
+        "get_related_memories",
+        "memory_stats",
+        "search_knowledge_graph",
+        "memory_dream_status",
+        "memory_dream_decisions",
+    ];
+    for descriptor in gobby_memory::mcp::descriptors::descriptors() {
+        let name = descriptor.name;
+        let tool = registry
+            .tool(MEMORY_SERVER, name)
+            .expect("registered Memory tool");
+        assert_eq!(tool.description(), descriptor.description, "{name}");
+        assert_eq!(tool.brief(), Some(descriptor.brief), "{name}");
+        assert_eq!(tool.input_schema(), &descriptor.input_schema, "{name}");
+        assert_eq!(tool.read_only(), read_only.contains(&name), "{name}");
+    }
+
+    // On code defaults every Memory tool stays on Proxy.
+    let keys: Vec<ToolKey> = memory_tools()
+        .into_iter()
+        .map(|tool| ToolKey::new(MEMORY_SERVER, tool))
+        .collect();
+    let routed: BTreeMap<ToolKey, Backend> = BackendTable::compiled_default(&registry)
+        .entries()
+        .filter(|(key, _)| key.server == MEMORY_SERVER)
+        .map(|(key, backend)| (key.clone(), backend))
+        .collect();
+    let proxied: BTreeMap<ToolKey, Backend> = keys
+        .iter()
+        .map(|key| (key.clone(), Backend::Proxy))
+        .collect();
+    assert_eq!(routed, proxied);
+
+    // A harness selection of the Memory tools turns only those keys Native.
+    #[cfg(unix)]
+    {
+        // Serve binds the gateway policy; a Native selection without one is refused.
+        let policy: Arc<dyn PreDispatch> = Arc::new(AllowAll);
+        let table = gobby_daemon::serve::backend_table(&registry, &keys, Some(policy))
+            .expect("the harness selects the Memory tools");
+        for (key, backend) in table.entries() {
+            let expected = if key.server == MEMORY_SERVER {
                 Backend::Native
             } else {
                 Backend::Proxy
