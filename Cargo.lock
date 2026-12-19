@@ -3480,6 +3480,7 @@ dependencies = [
  "hdbscan",
  "icu_casemap",
  "log",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

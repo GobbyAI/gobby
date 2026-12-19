@@ -177,6 +177,11 @@ impl SearchSettings {
         self.number("memory.access_debounce_seconds", 60.0)
     }
 
+    /// Python's `index_reshow_after_injections`, default 5 (persistence.py:502-503).
+    pub fn index_reshow_after_injections(&self) -> u64 {
+        self.integer("memory.index_reshow_after_injections", 5)
+    }
+
     pub fn rrf_k(&self, graph_active: bool) -> f64 {
         const DEFAULT_RRF_K: f64 = 60.0;
         if graph_active {
