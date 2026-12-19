@@ -421,8 +421,8 @@ impl WorktreeServices for ReplayHost<'_> {
     fn base<'a>(&'a self, _: &'a CreateProject) -> BoxFut<'a, Effect<PinnedBase>> {
         Box::pin(async { Err(registry_unavailable()) })
     }
-    fn branch<'a>(&'a self, _: Uuid, _: &'a str) -> BoxFut<'a, Option<Record>> {
-        Box::pin(async { None })
+    fn branch<'a>(&'a self, _: Uuid, _: &'a str) -> BoxFut<'a, Effect<Option<Record>>> {
+        Box::pin(async { Ok(None) })
     }
     fn checkout_head<'a>(
         &'a self,
