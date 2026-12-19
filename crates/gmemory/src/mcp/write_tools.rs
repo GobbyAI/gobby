@@ -557,7 +557,7 @@ pub(super) async fn resolve_session(
 
 /// memory_write.py:118-127: an explicit `#N` or UUID names a task of the project, and a
 /// miss records none; without one, the session's most recently updated open claim.
-async fn source_task(
+pub(super) async fn source_task(
     store: &MemoryStore,
     reference: Option<&str>,
     session: Option<Uuid>,

@@ -75,6 +75,7 @@ mod worktree;
 
 pub use observation::ObservationLane;
 pub(super) use project_reads::resolve_project;
+pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
 pub use tool::LaneToolServices;
 pub use tool_attribution::LaneShellLedger;

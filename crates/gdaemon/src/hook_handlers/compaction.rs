@@ -59,8 +59,14 @@ pub trait CompactionSessions: Sync {
         usage: HookContextUsage<'a>,
     ) -> CompactionEffect<'a, bool>;
     /// Prepare the in-place epoch and consume its provider compact marker.
-    /// The pipeline owns the compact notification timestamp.
     fn prepare_context_loss(&self, target: CompactionTarget) -> CompactionEffect<'_>;
+    /// Record when the provider reported its compaction. The pipeline stamps a Claude one from
+    /// its verified transcript parent.
+    fn stamp_compact_notification(
+        &self,
+        target: CompactionTarget,
+        at: DateTime<Utc>,
+    ) -> CompactionEffect<'_>;
     fn reset_agent_context(&self, target: CompactionTarget) -> CompactionEffect<'_>;
     fn clear_queued_context(&self, target: CompactionTarget) -> CompactionEffect<'_>;
     fn restore_task_context(&self, target: CompactionTarget) -> CompactionEffect<'_>;
@@ -167,6 +173,14 @@ pub async fn post_compact(
             .is_err()
     {
         tracing::warn!("PostCompact could not notify the terminal boundary");
+    }
+    if event.source != SessionSource::Claude
+        && sessions
+            .stamp_compact_notification(target, ports.now)
+            .await
+            .is_err()
+    {
+        tracing::warn!("PostCompact could not stamp the compact notification");
     }
 
     let usage = HookContextUsage {

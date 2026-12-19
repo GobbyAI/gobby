@@ -72,7 +72,8 @@ pub(crate) enum ClaimActor {
     /// The session-end lane: no claim check, path ownership still applies.
     DaemonLane,
     /// A sessionless call the front door verified with an operator key or an unconfined
-    /// browser cookie (tasks-family Q13b): claim authority over every task in its project.
+    /// browser cookie (tasks-family Q13b): claim authority over the task it names, which a
+    /// UUID can place in any project.
     Operator,
     /// A verified caller, with its session when it has one.
     Caller(Option<String>),
@@ -218,7 +219,7 @@ fn display_ref(id: &str, seq: Option<i32>) -> String {
 
 /// The identity an external call acts with.
 #[derive(Clone, Copy)]
-enum Verified<'a> {
+pub(crate) enum Verified<'a> {
     /// A session principal: the gateway-verified session, or the session an operator key or
     /// browser cookie names, with the project the call acts in. [`session_provenance`] checks
     /// it against the stored session before it gets any standing.
@@ -247,7 +248,7 @@ fn dispatched_scope<'a>(
     }
 }
 
-fn verified<'a>(ctx: &'a ToolContext, tool: &str) -> Result<Verified<'a>, CommitError> {
+pub(crate) fn verified<'a>(ctx: &'a ToolContext, tool: &str) -> Result<Verified<'a>, CommitError> {
     let Some(caller) = &ctx.caller else {
         let (project, machine) = dispatched_scope(ctx, tool)?;
         return Ok(Verified::Anonymous { project, machine });
@@ -283,7 +284,7 @@ fn verified<'a>(ctx: &'a ToolContext, tool: &str) -> Result<Verified<'a>, Commit
 /// A Session principal's provenance: the dispatcher's session, project and machine and the
 /// persisted session all agree with the verified session. Returns the session's machine, which
 /// the checkout must also be on: Python judges that after the task reference.
-async fn session_provenance(
+pub(crate) async fn session_provenance(
     client: &Client,
     ctx: &ToolContext,
     session: &str,

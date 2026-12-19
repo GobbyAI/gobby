@@ -1,7 +1,12 @@
 //! Byte decoding and Markdown structure for plan documents.
 
+mod deferral;
+mod errors;
 mod manifest;
+mod yaml_shape;
 
+pub use deferral::PlanDeferral;
+pub use errors::{PlanSectionDetailError, PlanSectionDetailErrorKind};
 pub use manifest::{
     PlanManifest, PlanManifestEntry, PlanManifestError, PlanManifestErrorKind, PlanManifestField,
     PlanManifestInvariantError, PlanManifestInvariantErrorKind, collect_draft_manifest,
@@ -12,17 +17,10 @@ use std::{collections::HashSet, path::Path, sync::LazyLock};
 
 use regex::Regex;
 
-use std::{fmt, marker::PhantomData};
-
-use serde::{
-    Deserialize, Deserializer,
-    de::{
-        Error, IgnoredAny, MapAccess, SeqAccess, Visitor,
-        value::{MapAccessDeserializer, SeqAccessDeserializer},
-    },
-};
-
 use sha2::{Digest, Sha256};
+
+use PlanSectionDetailErrorKind as DetailError;
+use deferral::parse_deferral;
 
 static CANONICAL_HEADING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -220,6 +218,17 @@ pub enum PlanOutlineError<'a> {
     DuplicateSectionId { line: usize, section_id: &'a str },
 }
 
+impl PlanOutlineError<'_> {
+    /// The line of the rejected heading.
+    pub fn line(&self) -> usize {
+        match self {
+            Self::NoncanonicalHeading { line }
+            | Self::MissingKind { line }
+            | Self::DuplicateSectionId { line, .. } => *line,
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PlanOutline<'a> {
     pub sections: Vec<PlanSection<'a>>,
@@ -242,43 +251,6 @@ pub struct PlanAcceptanceItem<'a> {
     pub artifact_kind: PlanArtifactKind,
     pub artifact_ref: String,
     pub source_line: usize,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct PlanDeferral {
-    pub task_ref: String,
-    pub reason: String,
-    pub owner: String,
-    pub original_acceptance_ids: Vec<String>,
-    pub raw_block: String,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum PlanSectionDetailErrorKind {
-    MissingAcceptance,
-    EmptyAcceptance,
-    UnexpectedAcceptance,
-    MalformedAcceptanceItem,
-    DuplicateAcceptanceId,
-    InvalidAcceptanceId,
-    ForeignAcceptanceId,
-    MissingArtifact,
-    MissingDeferral,
-    InvalidDeferralYaml,
-    InvalidDeferralMapping,
-    InvalidDeferralWrapper,
-    MissingDeferralFields,
-    InvalidDeferralField,
-    InvalidOriginalAcceptanceItems,
-}
-
-use PlanSectionDetailErrorKind as DetailError;
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct PlanSectionDetailError<'a> {
-    pub line: usize,
-    pub section_id: &'a str,
-    pub kind: PlanSectionDetailErrorKind,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -370,7 +342,7 @@ pub fn collect_section_details<'a>(
                 &mut details.errors,
                 section_id,
                 heading_line + marker + 1,
-                DetailError::UnexpectedAcceptance,
+                DetailError::UnexpectedAcceptance { kind: section.kind },
             );
         }
     }
@@ -470,7 +442,7 @@ fn push_detail_error<'a>(
     errors: &mut Vec<PlanSectionDetailError<'a>>,
     section_id: &'a str,
     line: usize,
-    kind: DetailError,
+    kind: DetailError<'a>,
 ) {
     errors.push(PlanSectionDetailError {
         line,
@@ -520,7 +492,9 @@ fn parse_acceptance_items<'a>(
                     errors,
                     section_id,
                     source_line,
-                    DetailError::MalformedAcceptanceItem,
+                    DetailError::MalformedAcceptanceItem {
+                        item_id: item_id.as_str(),
+                    },
                 );
             }
             crossed_blank = false;
@@ -566,14 +540,16 @@ fn finish_acceptance<'a>(
         return;
     };
     let kind = if !seen.insert(item_id) {
-        DetailError::DuplicateAcceptanceId
+        DetailError::DuplicateAcceptanceId { item_id }
     } else if !is_dotted_id(item_id) {
-        DetailError::InvalidAcceptanceId
+        DetailError::InvalidAcceptanceId {
+            item_id: item_id.into(),
+        }
     } else if !item_id
         .strip_prefix(section_id)
         .is_some_and(|suffix| suffix.starts_with('.'))
     {
-        DetailError::ForeignAcceptanceId
+        DetailError::ForeignAcceptanceId { item_id }
     } else if let Some((artifact_kind, artifact_ref)) = first_artifact(&prose) {
         let artifact_ref = artifact_ref.to_owned();
         items.push(PlanAcceptanceItem {
@@ -585,7 +561,7 @@ fn finish_acceptance<'a>(
         });
         return;
     } else {
-        DetailError::MissingArtifact
+        DetailError::MissingArtifact { item_id }
     };
     push_detail_error(errors, section_id, source_line, kind);
 }
@@ -652,176 +628,6 @@ fn find_yaml_block(lines: &[&str]) -> Option<(usize, String)> {
         index = end + 1;
     }
     None
-}
-
-type Scalar = YamlShape<IgnoredAny, IgnoredAny>;
-type OriginalItems = YamlShape<IgnoredAny, Vec<Scalar>>;
-type DeferralMapping = YamlShape<DeferralFields, IgnoredAny>;
-
-#[derive(Deserialize)]
-struct DeferralFields {
-    task_ref: Option<Scalar>,
-    reason: Option<Scalar>,
-    owner: Option<Scalar>,
-    original_acceptance_items: Option<OriginalItems>,
-}
-
-struct DeferralWrapper(Option<DeferralFields>);
-
-impl<'de> Deserialize<'de> for DeferralWrapper {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(WrapperVisitor)
-    }
-}
-
-struct WrapperVisitor;
-
-impl<'de> Visitor<'de> for WrapperVisitor {
-    type Value = DeferralWrapper;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a single deferral mapping")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let Some(key) = map.next_key::<String>()? else {
-            return Ok(DeferralWrapper(None));
-        };
-        let mut fields = if key == "deferral" {
-            match map.next_value::<DeferralMapping>()? {
-                YamlShape::Mapping(fields) => Some(fields),
-                _ => None,
-            }
-        } else {
-            map.next_value::<IgnoredAny>()?;
-            None
-        };
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
-            fields = None;
-        }
-        Ok(DeferralWrapper(fields))
-    }
-}
-
-/// Retain the input shape for diagnostics. Only expected collections get a typed payload.
-enum YamlShape<M, S> {
-    Mapping(M),
-    Sequence(S),
-    Text(String),
-    Boolean(bool),
-    OtherScalar(Option<String>),
-}
-
-impl<'de, M: Deserialize<'de>, S: Deserialize<'de>> Deserialize<'de> for YamlShape<M, S> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(ShapeVisitor(PhantomData))
-    }
-}
-
-struct ShapeVisitor<M, S>(PhantomData<(M, S)>);
-
-impl<'de, M: Deserialize<'de>, S: Deserialize<'de>> Visitor<'de> for ShapeVisitor<M, S> {
-    type Value = YamlShape<M, S>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a deferral value")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-        M::deserialize(MapAccessDeserializer::new(map)).map(YamlShape::Mapping)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-        S::deserialize(SeqAccessDeserializer::new(seq)).map(YamlShape::Sequence)
-    }
-
-    fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(YamlShape::Text(value.to_owned()))
-    }
-
-    fn visit_bool<E: Error>(self, value: bool) -> Result<Self::Value, E> {
-        Ok(YamlShape::Boolean(value))
-    }
-
-    fn visit_i64<E: Error>(self, value: i64) -> Result<Self::Value, E> {
-        Ok(YamlShape::OtherScalar(
-            (value != 0).then(|| value.to_string()),
-        ))
-    }
-
-    fn visit_u64<E: Error>(self, value: u64) -> Result<Self::Value, E> {
-        Ok(YamlShape::OtherScalar(
-            (value != 0).then(|| value.to_string()),
-        ))
-    }
-
-    fn visit_f64<E: Error>(self, value: f64) -> Result<Self::Value, E> {
-        Ok(YamlShape::OtherScalar(
-            (value != 0.0).then(|| value.to_string()),
-        ))
-    }
-
-    fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
-        Ok(YamlShape::OtherScalar(None))
-    }
-}
-
-fn required_scalar(field: Option<Scalar>) -> Result<String, DetailError> {
-    match field {
-        Some(YamlShape::Text(text) | YamlShape::OtherScalar(Some(text))) if !text.is_empty() => {
-            Ok(text)
-        }
-        Some(YamlShape::Boolean(true)) => Ok("True".into()),
-        Some(YamlShape::Mapping(_) | YamlShape::Sequence(_)) => {
-            Err(DetailError::InvalidDeferralField)
-        }
-        _ => Err(DetailError::MissingDeferralFields),
-    }
-}
-
-fn original_ids(field: Option<OriginalItems>) -> Result<Vec<String>, DetailError> {
-    let items = match field {
-        Some(YamlShape::Sequence(items)) if !items.is_empty() => items,
-        Some(YamlShape::Sequence(_) | YamlShape::OtherScalar(None) | YamlShape::Boolean(false))
-        | None => {
-            return Err(DetailError::MissingDeferralFields);
-        }
-        Some(YamlShape::Text(text)) if text.is_empty() => {
-            return Err(DetailError::MissingDeferralFields);
-        }
-        _ => return Err(DetailError::InvalidOriginalAcceptanceItems),
-    };
-    items
-        .into_iter()
-        .map(|value| {
-            if let YamlShape::Text(text) = value {
-                let id = text.trim_matches(is_plan_whitespace);
-                if is_dotted_id(id) {
-                    return Ok(id.to_owned());
-                }
-            }
-            Err(DetailError::InvalidOriginalAcceptanceItems)
-        })
-        .collect()
-}
-
-fn parse_deferral(raw_block: String) -> Result<PlanDeferral, DetailError> {
-    // The caller already holds the local agent-authored plan. Decode only its typed
-    // fields, skipping unused subtrees. This data grants no authority; the pinned
-    // decoder bounds nesting and alias traversals, including aliases in the ID list.
-    let document: YamlShape<DeferralWrapper, IgnoredAny> =
-        serde_yaml::from_str(&raw_block).map_err(|_| DetailError::InvalidDeferralYaml)?;
-    let YamlShape::Mapping(DeferralWrapper(fields)) = document else {
-        return Err(DetailError::InvalidDeferralMapping);
-    };
-    let fields = fields.ok_or(DetailError::InvalidDeferralWrapper)?;
-    Ok(PlanDeferral {
-        task_ref: required_scalar(fields.task_ref)?,
-        reason: required_scalar(fields.reason)?,
-        owner: required_scalar(fields.owner)?,
-        original_acceptance_ids: original_ids(fields.original_acceptance_items)?,
-        raw_block,
-    })
 }
 
 /// Collect headings from decoded source lines outside fences.

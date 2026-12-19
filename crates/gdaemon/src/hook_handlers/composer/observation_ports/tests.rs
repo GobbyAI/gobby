@@ -20,7 +20,7 @@ use gobby_workflows::engine::RuleHelpers;
 use gobby_workflows::engine::compiled::{
     CompiledRuleSource, CompiledRules, RevisionVector, rule_functions,
 };
-use gobby_workflows::engine::observers::task_bindings::{self, BindingStart};
+use gobby_workflows::engine::observers::task_bindings::{self, AdmittedSession, BindingStart};
 use gobby_workflows::engine::pass::{Outcome, PassDriver, PassInput};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEventType, correlate_hook_lifecycle};
@@ -278,6 +278,14 @@ fn a_denied_call_releases_its_claim_so_the_next_git_call_begins() -> anyhow::Res
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("the checkout path is not UTF-8"))?;
     run(json!({}), async |pool| {
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                 VALUES ($1, $2, $3)",
+                &[&HUB, &PROJECT, &root],
+            )
+            .await?;
         let deadline = Instant::now() + Duration::from_secs(30);
         let reads = HookFactReads::new(
             Arc::clone(&pool),
@@ -460,7 +468,14 @@ fn a_denied_bash_call_no_longer_fences_the_next_task_claim() -> anyhow::Result<(
         store(&pool, SESSION, &selected).await?;
         let mut begin = denial(Some(DENIED), Some(SESSION));
         begin.event_type = HookEventType::BeforeTool;
-        let started = task_bindings::start(&pool, SESSION, HUB, &begin).await?;
+        let admitted = AdmittedSession {
+            session_id: SESSION,
+            execution_machine_id: HUB,
+            project_id: PROJECT,
+            source: "claude",
+            external_id: external(SESSION),
+        };
+        let started = task_bindings::start(&pool, admitted, &begin).await?;
         assert_eq!(started, BindingStart::Accepted);
         assert_eq!(
             claim_of_the_other_task(&pool).await?,
