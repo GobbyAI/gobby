@@ -37,6 +37,8 @@ const OVERSIZE: &str =
 const DELIVERY_FAILED_CASE: &str =
     include_str!("../../../tests/contracts/v3/comms_ext_attachment_delivery_failed.json");
 
+const MIB: usize = 1024 * 1024;
+
 struct Reply {
     status: StatusCode,
     body: Value,
@@ -79,11 +81,15 @@ fn route(send: Option<&Arc<FakeSend>>, epoch: ConfigEpoch) -> Router {
 }
 
 async fn post(router: &Router, admission: Admission, body: &Value) -> Result<Reply> {
+    post_body(router, admission, Body::from(body.to_string())).await
+}
+
+async fn post_body(router: &Router, admission: Admission, body: Body) -> Result<Reply> {
     let mut request = Request::builder()
         .method(Method::POST)
         .uri(ATTACHMENT_PATH)
         .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))?;
+        .body(body)?;
     request.extensions_mut().insert(admission);
     let response = router.clone().as_service().call(request).await?;
     let status = response.status();
@@ -233,6 +239,129 @@ async fn the_configured_cap_is_enforced_in_utf8_bytes() -> Result<()> {
     Ok(())
 }
 
+/// The bytes read follow the configured cap: content past 16 MiB sends when the cap allows it,
+/// and content over that cap answers Python's 413.
+#[tokio::test]
+async fn a_larger_configured_cap_admits_a_body_past_sixteen_mib() -> Result<()> {
+    let send = Arc::new(FakeSend::sent());
+    let router = route(Some(&send), configured(32 * MIB as u64));
+    let mut request = body()?;
+    request["content"] = json!(large_body(17 * MIB));
+    let reply = post_as_operator(&router, &request).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    let seen = send.only().context("exactly one send")?;
+    assert_eq!(seen.bytes.as_ref().map(Vec::len), Some(17 * MIB));
+
+    request["content"] = json!(large_body(32 * MIB + 1));
+    let reply = post_as_operator(&router, &request).await?;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        reply.body,
+        json!({"detail": "content exceeds 33554432 bytes"})
+    );
+    assert_eq!(send.seen().len(), 1);
+    Ok(())
+}
+
+/// Content of exactly the cap passes when every byte of it takes six in JSON (`\u0001`).
+#[tokio::test]
+async fn fully_escaped_content_at_the_cap_passes() -> Result<()> {
+    let send = Arc::new(FakeSend::sent());
+    let router = route(Some(&send), configured(MIB as u64));
+    let mut request = body()?;
+    request["content"] = json!("\u{1}".repeat(MIB));
+    assert!(request.to_string().len() > 6 * MIB);
+    let reply = post_as_operator(&router, &request).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    let seen = send.only().context("exactly one send")?;
+    assert_eq!(seen.bytes.as_ref().map(Vec::len), Some(MIB));
+    Ok(())
+}
+
+/// A body over six times the cap plus 1 MiB answers the content 413 without being parsed. For
+/// oversized content that is Python's answer. The other rows are the named divergence
+/// COORD-26923-N3: Python reads the whole body, so it sends small content under a large
+/// caption, and answers 400 for the bad filename.
+#[tokio::test]
+async fn a_body_over_the_read_limit_answers_413() -> Result<()> {
+    let send = Arc::new(FakeSend::sent());
+    let router = route(Some(&send), ConfigEpoch::unpublished());
+    let mut content = body()?;
+    content["content"] = json!(large_body(17 * MIB));
+    let mut caption = body()?;
+    caption["caption"] = json!(large_body(2 * MIB));
+    let mut filename = caption.clone();
+    filename["filename"] = json!("../escape.txt");
+    for (name, request) in [
+        ("content", content),
+        ("caption", caption),
+        ("filename", filename),
+    ] {
+        let reply = post_as_operator(&router, &request).await?;
+        assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE, "{name}");
+        assert_eq!(
+            reply.body,
+            json!({"detail": "content exceeds 65536 bytes"}),
+            "{name}"
+        );
+    }
+    assert!(send.seen().is_empty());
+    Ok(())
+}
+
+/// The read limit is exact: a body of six times the cap plus 1 MiB sends, and one byte more
+/// answers 413.
+#[tokio::test]
+async fn the_read_limit_is_six_caps_and_one_mib() -> Result<()> {
+    let send = Arc::new(FakeSend::sent());
+    let router = route(Some(&send), configured(16));
+    let mut request = body()?;
+    request["content"] = json!("x");
+    request["caption"] = json!("");
+    let room = 6 * 16 + MIB - request.to_string().len();
+    request["caption"] = json!("c".repeat(room));
+    assert_eq!(request.to_string().len(), 6 * 16 + MIB);
+    let reply = post_as_operator(&router, &request).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    request["caption"] = json!("c".repeat(room + 1));
+    let reply = post_as_operator(&router, &request).await?;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(reply.body, json!({"detail": "content exceeds 16 bytes"}));
+    assert_eq!(send.seen().len(), 1);
+    Ok(())
+}
+
+/// A request body whose read fails.
+struct BrokenBody;
+
+impl http_body::Body for BrokenBody {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(Some(Err(std::io::Error::other("synthetic read failure"))))
+    }
+}
+
+/// A failed body read is the 400, never the 413, and names nothing.
+#[tokio::test]
+async fn a_failed_body_read_answers_400() -> Result<()> {
+    let send = Arc::new(FakeSend::sent());
+    let router = route(Some(&send), ConfigEpoch::unpublished());
+    let admission = Admission::Admitted(operator());
+    let reply = post_body(&router, admission, Body::new(BrokenBody)).await?;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        reply.body,
+        json!({"detail": "There was an error parsing the body"})
+    );
+    assert!(send.seen().is_empty());
+    Ok(())
+}
+
 /// The recorded success: 200 with the full rows, the content written under a private
 /// `gobby-comms-*` temp dir as the bare filename, sent as `text/plain` with the caption and no
 /// session or metadata, and the temp dir gone after the answer.
@@ -298,12 +427,18 @@ async fn an_omitted_caption_sends_empty() -> Result<()> {
 }
 
 /// `ChannelNotFoundError` answers 404 with its text; another `ValueError` 400 with its text;
-/// another exception 500.
+/// another exception, and an unknown outcome, 500.
 #[tokio::test]
 async fn manager_refusals_map_to_python_statuses() -> Result<()> {
     let cases = [
         (
             Err(SendError::Raised("synthetic failure".into())),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+        ),
+        // D3: an outcome the owner could not learn answers the global 500, never 502.
+        (
+            Err(SendError::Unknown),
             StatusCode::INTERNAL_SERVER_ERROR,
             None,
         ),

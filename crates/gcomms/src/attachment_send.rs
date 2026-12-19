@@ -11,25 +11,30 @@
 //! not mount the route.
 //!
 //! What this module owns natively is everything Python decides before the manager runs: the
-//! path a caller names, resolved as Python resolves it and confined to the project checkout,
-//! the project's registered worktrees on this machine and the caller's own agent workspace
-//! ([`roots`]); the calling session the send is bound to; the content type; and the operator
-//! gate ([`operator`]).
+//! path a caller names, resolved as Python resolves it ([`expand_requested`],
+//! [`resolve_strict`]) and confined to the project checkout, the project's registered
+//! worktrees on this machine and the caller's own agent workspace ([`roots`]); the calling
+//! session the send is bound to ([`outbound_session`]); the content type
+//! ([`guess_content_type`]); and the operator gate ([`operator`]).
 
 pub mod http;
+mod mime;
 pub mod operator;
+mod paths;
 pub mod roots;
 pub mod tools;
 
-use std::path::{Path, PathBuf};
-
+use gobby_core::config::exact_key_default;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::mcp::ToolContext;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_core::session_ref::{SessionRefError, resolve_reference};
 use serde_json::{Map, Value, json};
+use std::path::PathBuf;
 
 pub use crate::send::SendError;
+pub use paths::{ResolveFailure, caller_failure_text, expand_requested, resolve_strict, within};
 
 /// The config key the route's content cap is read from. Its default comes from the runtime
 /// config contract (`CommunicationsConfig.attachment_max_bytes`), never from a Rust literal.
@@ -52,8 +57,8 @@ pub const SESSION_MISMATCH: &str =
 /// text: a store error's own text can carry driver detail, so it is never answered.
 pub const WORKSPACE_STORE_UNAVAILABLE: &str = "Attachment workspace storage is unavailable";
 
-/// The text RED stubs answer. GREEN removes it.
-pub(crate) const NOT_IMPLEMENTED: &str = "not implemented";
+/// The answer to a session reference whose lookup failed. Fixed text, for the same reason.
+pub const SESSION_STORE_UNAVAILABLE: &str = "Session reference storage is unavailable";
 
 /// One attachment send, as Python's `CommunicationsManager.send_attachment` takes it.
 #[derive(Debug, Clone, PartialEq)]
@@ -96,6 +101,12 @@ pub enum AttachmentOutcome {
 pub type AttachmentCall<'a> = BoxFut<'a, Result<AttachmentOutcome, SendError>>;
 
 /// The owner of attachment sends. Nothing implements it yet.
+///
+/// BLOCKING 4w ACTIVATION CONDITION: before any native registration or mount, the
+/// AttachmentSend implementer binds the final read to the admitted regular file under the
+/// authorized root and consumes a held handle or private snapshot; it never reopens the raw
+/// path for delivery. The 4w RED witness shows that a source identity change fails closed,
+/// with no send and no durable attachment.
 pub trait AttachmentSend: Send + Sync {
     fn send_attachment<'a>(&'a self, request: &'a AttachmentSendRequest) -> AttachmentCall<'a>;
 }
@@ -119,83 +130,62 @@ pub enum PathRefusal {
 impl PathRefusal {
     /// The tool's error text for this refusal of `file_path`, the caller's own argument.
     pub fn error_text(&self, file_path: &str) -> String {
-        let _ = file_path;
-        NOT_IMPLEMENTED.to_owned()
+        match self {
+            Self::Invalid(oserror) => format!("Invalid attachment path: {oserror}"),
+            Self::NotAFile => format!("Attachment path is not a file: {file_path}"),
+            Self::WorkspaceUnavailable => "Attachment workspace is unavailable".to_owned(),
+            Self::OutsideWorkspace => {
+                format!("Attachment path is outside the workspace: {file_path}")
+            }
+            Self::Store => WORKSPACE_STORE_UNAVAILABLE.to_owned(),
+        }
     }
 }
 
 /// The route's content cap in UTF-8 bytes: the active value of [`ATTACHMENT_CAP_KEY`], else
 /// the contract default. `None` when neither is a positive integer.
 pub fn attachment_cap(epoch: &ConfigEpoch) -> Option<u64> {
-    let _ = epoch;
-    None
+    let positive = |value: &Value| value.as_u64().filter(|&cap| cap > 0);
+    epoch
+        .active_values
+        .get(ATTACHMENT_CAP_KEY)
+        .and_then(positive)
+        .or_else(|| exact_key_default(ATTACHMENT_CAP_KEY).and_then(positive))
 }
 
-/// Python's `mimetypes.guess_type(name)[0] or "application/octet-stream"`.
+/// Python's `mimetypes.guess_type(name)[0] or "application/octet-stream"`, over Python's
+/// built-in strict tables (the system `mime.types` files Python also reads are not consulted).
 pub fn guess_content_type(name: &str) -> &'static str {
-    let _ = name;
-    ""
-}
-
-/// Python's `Path(file_path).expanduser().absolute()`: the path normalized as `PurePosixPath`
-/// normalizes it (repeated separators and `.` components dropped, `..` kept), a leading `~`
-/// expanded with `home`, and a relative path joined onto `cwd`.
-pub fn expand_requested(file_path: &str, cwd: &Path, home: Option<&Path>) -> PathBuf {
-    let _ = (file_path, cwd, home);
-    PathBuf::new()
-}
-
-/// Why strict resolution failed: the OS error and where. `depth` counts the `Normal`
-/// components of the requested path through the one whose resolution failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolveFailure {
-    pub errno: i32,
-    /// The C library's message for `errno`, as Python's `OSError.strerror` gives it.
-    pub strerror: String,
-    pub depth: usize,
-}
-
-/// Python's `Path.resolve(strict=True)` of an absolute path: every symlink followed. A failed
-/// component answers its [`ResolveFailure`], which names no path: the public text is built
-/// from the caller's own text by [`caller_failure_text`].
-pub fn resolve_strict(requested: &Path) -> Result<PathBuf, ResolveFailure> {
-    let _ = requested;
-    Err(ResolveFailure {
-        errno: 0,
-        strerror: NOT_IMPLEMENTED.to_owned(),
-        depth: 0,
-    })
-}
-
-/// The OSError text the tool answers for a failed resolution (named divergence D9):
-/// `[Errno N] <strerror>: <repr>`, where the path is the caller's own `file_path` normalized as
-/// `PurePosixPath` normalizes it (repeated separators and `.` dropped, `..` kept, a leading `~`
-/// and a relative path kept as written), cut after the caller component at which resolution
-/// failed. A failure in the base (the working directory or home) before any caller component
-/// names the caller's whole normalized text. It never names a resolved, cwd-joined or
-/// symlink-target path. `repr` quoting is Python's: single quotes, or double quotes when the
-/// text contains `'` and no `"`. For an absolute caller path without symlinks this is
-/// Python's own text.
-pub fn caller_failure_text(file_path: &str, requested: &Path, failure: &ResolveFailure) -> String {
-    let _ = (file_path, requested, failure);
-    NOT_IMPLEMENTED.to_owned()
-}
-
-/// Python's `_is_within`: whether `resolved` lies under `root` once `root` resolves strictly.
-/// A root that does not resolve contains nothing.
-pub fn within(resolved: &Path, root: &Path) -> bool {
-    let _ = (resolved, root);
-    false
+    mime::guess(name).unwrap_or("application/octet-stream")
 }
 
 /// Python's `_outbound_session_id`: the calling session from `context`, which an explicit
 /// `requested` reference must resolve to (in the call's project), or the tool's refusal: a
-/// `ValueError` answer with `error_type`.
+/// `ValueError` answer with `error_type`. A failed lookup answers the fixed
+/// [`SESSION_STORE_UNAVAILABLE`].
 pub async fn outbound_session(
     pool: &Pool,
     context: &ToolContext,
     requested: Option<&str>,
 ) -> Result<Option<String>, Value> {
-    let _ = (pool, context, requested);
-    Err(json!({"success": false, "error": NOT_IMPLEMENTED}))
+    let caller = context.session_id.clone();
+    let Some(reference) = requested else {
+        return Ok(caller);
+    };
+    let client = pool
+        .get()
+        .await
+        .map_err(|_| json!({"success": false, "error": SESSION_STORE_UNAVAILABLE}))?;
+    match resolve_reference(&client, reference, context.project_id.as_deref()).await {
+        Ok(resolved) if caller.as_deref() == Some(resolved.as_str()) => Ok(caller),
+        Ok(_) => Err(value_error(SESSION_MISMATCH)),
+        Err(SessionRefError::Query(_)) => {
+            Err(json!({"success": false, "error": SESSION_STORE_UNAVAILABLE}))
+        }
+        Err(refusal) => Err(value_error(&refusal.to_string())),
+    }
+}
+
+fn value_error(error: &str) -> Value {
+    json!({"success": false, "error": error, "error_type": "ValueError"})
 }

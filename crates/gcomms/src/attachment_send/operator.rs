@@ -18,7 +18,7 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::NOT_IMPLEMENTED;
+use crate::inbound_access::allowed_senders;
 use crate::model::ChannelConfig;
 
 /// Python's refusal of a call with no registered calling session.
@@ -113,6 +113,89 @@ pub async fn operator_destination(
     caller: Option<&str>,
     channel: &str,
 ) -> Result<String, String> {
-    let _ = (directory, caller, channel);
-    Err(NOT_IMPLEMENTED.to_owned())
+    let refuse = |text: &str| Err(text.to_owned());
+    let unavailable = |_: DirectoryError| DIRECTORY_UNAVAILABLE.to_owned();
+    let Some(caller) = caller.filter(|caller| !caller.is_empty()) else {
+        return refuse(REGISTERED_CALLER_REQUIRED);
+    };
+    let Some(project) = directory
+        .caller_project(caller)
+        .await
+        .map_err(unavailable)?
+    else {
+        return refuse(REGISTERED_CALLER_REQUIRED);
+    };
+    let agent_type = directory.agent_type(caller).await.map_err(unavailable)?;
+    let Some(name) = agent_type
+        .as_ref()
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+    else {
+        return refuse(NOT_PERMITTED);
+    };
+    let installed = directory
+        .installed_agent(name, &project)
+        .await
+        .map_err(unavailable)?;
+    let Some(installed) = installed.filter(|installed| installed.enabled) else {
+        return refuse(NOT_PERMITTED);
+    };
+    if !installed.operator_messaging {
+        return refuse(NOT_PERMITTED_ON_CHANNEL);
+    }
+
+    let channels = directory.channels().await.map_err(unavailable)?;
+    let mut permitted = channels.iter().filter(|configured| {
+        configured.enabled
+            && configured.channel_type == "telegram"
+            && configured
+                .config_json
+                .get("operator_project_id")
+                .and_then(Value::as_str)
+                == Some(project.as_str())
+    });
+    let (Some(permitted), None) = (permitted.next(), permitted.next()) else {
+        return refuse(ONE_PROJECT_CHANNEL_REQUIRED);
+    };
+    if channel != permitted.name {
+        return refuse(NOT_PERMITTED_ON_CHANNEL);
+    }
+
+    let active = directory
+        .active_channel(&permitted.name)
+        .await
+        .map_err(unavailable)?;
+    let Some(active) = active.filter(|active| active.channel_type == "telegram") else {
+        return refuse(ACTIVE_TELEGRAM_REQUIRED);
+    };
+    let senders = allowed_senders(&active.config_json);
+    let mut senders = senders.iter();
+    let (Some(sender), None) = (senders.next(), senders.next()) else {
+        return refuse(ONE_ENROLLED_OPERATOR_REQUIRED);
+    };
+    let Some(metadata) = directory
+        .identity_metadata(active.id, sender)
+        .await
+        .map_err(unavailable)?
+    else {
+        return refuse(NO_LINKED_IDENTITY);
+    };
+    let chat_id = match metadata.get("telegram_dm_conversation_id") {
+        Some(Value::Null) | None => metadata
+            .get("conversation_reference")
+            .and_then(Value::as_object)
+            .and_then(|reference| reference.get("conversation_id")),
+        recorded => recorded,
+    };
+    match chat_id.and_then(Value::as_str) {
+        Some(chat_id) if positive_decimal(chat_id) => Ok(chat_id.to_owned()),
+        _ => refuse(NO_RECORDED_DM),
+    }
+}
+
+/// Python's `chat_id.isascii() and chat_id.isdecimal() and int(chat_id) > 0`.
+fn positive_decimal(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && text.bytes().any(|byte| byte != b'0')
 }

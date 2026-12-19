@@ -960,6 +960,34 @@ async fn operator_refusals_and_inner_answers_match_python() -> Result<()> {
         .await?,
         outside(&secret)
     );
+    // The operator tool names the path as Python's `str(Path(file_path))` spells it; the plain
+    // tool echoes it as given.
+    let folder = env.path("outside");
+    let spelled = format!("{folder}//./secret.txt");
+    for (tool, session, channel, shown) in [
+        (OPERATOR, OPERATOR_SEAT, "corpus-telegram", &secret),
+        (SEND, SEAT, "corpus-slack", &spelled),
+    ] {
+        assert_eq!(
+            env.call(
+                tool,
+                session_context(session),
+                json!({"channel": channel, "file_path": spelled}),
+            )
+            .await?,
+            outside(shown),
+            "{tool}"
+        );
+    }
+    assert_eq!(
+        env.call(
+            OPERATOR,
+            session_context(OPERATOR_SEAT),
+            json!({"channel": "corpus-telegram", "file_path": format!("{folder}/./")}),
+        )
+        .await?,
+        refusal(&format!("Attachment path is not a file: {folder}"))
+    );
     assert!(env.send.seen().is_empty());
     // The inner manager's ValueError keeps its error_type.
     env.send.set_outcome(Ok(AttachmentOutcome::Invalid {

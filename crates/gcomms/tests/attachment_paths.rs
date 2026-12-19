@@ -238,10 +238,10 @@ fn failure_texts_name_only_the_callers_own_text() {
             "[Errno 2] No such file or directory: \"//a/it's\"",
         ),
         (
-            "x",
-            "/corpus/cwd/x",
+            "x/y",
+            "/corpus/cwd/x/y",
             missing(1),
-            "[Errno 2] No such file or directory: 'x'",
+            "[Errno 2] No such file or directory: 'x/y'",
         ),
         (
             "/a'b\"c/x",

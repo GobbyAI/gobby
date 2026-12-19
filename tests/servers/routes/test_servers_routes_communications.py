@@ -646,3 +646,34 @@ def test_send_attachment_cap_is_the_configured_attachment_max_bytes(
     )
     assert exact.status_code == 200
     comms_manager.send_attachment.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("cap", "size", "status"),
+    [
+        (32 * 1024 * 1024, 17 * 1024 * 1024, 200),
+        (32 * 1024 * 1024, 32 * 1024 * 1024 + 1, 413),
+        (65536, 17 * 1024 * 1024, 413),
+    ],
+)
+def test_send_attachment_bodies_past_sixteen_mib_follow_the_configured_cap(
+    comms_manager: MagicMock, temp_db: HubDatabase, cap: int, size: int, status: int
+) -> None:
+    """Only the configured cap bounds the content: the native route answers these the same."""
+    config = DaemonConfig()
+    config.communications = CommunicationsConfig.model_validate(
+        {"enabled": True, "attachment_max_bytes": cap}
+    )
+    srv = create_http_server(config=config, database=temp_db)
+    srv.services.communications_manager = comms_manager
+    comms_manager.send_attachment = AsyncMock(return_value=_attachment_pair())
+
+    response = TestClient(srv.app).post(
+        "/api/comms/attachment",
+        json={"channel_name": "gobby-telegram", "filename": "a.txt", "content": "x" * size},
+    )
+
+    assert response.status_code == status
+    if status == 413:
+        assert response.json() == {"detail": f"content exceeds {cap} bytes"}
+    assert comms_manager.send_attachment.await_count == (1 if status == 200 else 0)

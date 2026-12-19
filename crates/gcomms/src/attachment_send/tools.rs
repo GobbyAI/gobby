@@ -19,14 +19,19 @@
 
 use std::sync::Arc;
 
-use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use gobby_core::postgres_pool::Pool;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::operator::OperatorDirectory;
-use super::{AttachmentOutcome, AttachmentSend, NOT_IMPLEMENTED, SendError};
+use super::operator::{DAEMON_RUN_REFUSED, OperatorDirectory, operator_destination};
+use super::paths::path_text;
+use super::roots::{AttachmentScope, admit_attachment_path};
+use super::{
+    AttachmentOutcome, AttachmentSend, AttachmentSendRequest, MANAGER_UNAVAILABLE, OUTCOME_UNKNOWN,
+    SendError, guess_content_type, outbound_session,
+};
 use crate::mcp::{CommsTools, SERVER_DESCRIPTION};
 
 /// Python's `send_attachment` description.
@@ -109,7 +114,7 @@ impl ToolFamily for SendAttachmentTools {
         let send_shared = Arc::clone(&self.shared);
         let send = ToolDefinition::new(
             SEND_ATTACHMENT_TOOL,
-            NOT_IMPLEMENTED,
+            SEND_ATTACHMENT_DESCRIPTION,
             move |context: ToolContext, args: SendAttachmentArgs| {
                 let shared = Arc::clone(&send_shared);
                 async move { Ok::<Value, ToolError>(send_attachment(&shared, &context, args).await) }
@@ -118,7 +123,7 @@ impl ToolFamily for SendAttachmentTools {
         let operator_shared = Arc::clone(&self.shared);
         let operator = ToolDefinition::new(
             SEND_OPERATOR_ATTACHMENT_TOOL,
-            NOT_IMPLEMENTED,
+            SEND_OPERATOR_ATTACHMENT_DESCRIPTION,
             move |context: ToolContext, args: SendOperatorAttachmentArgs| {
                 let shared = Arc::clone(&operator_shared);
                 async move {
@@ -145,17 +150,42 @@ async fn send_attachment(
         content_type,
         metadata,
     } = args;
-    let _ = (
-        context,
-        channel,
-        file_path,
-        caption,
-        session_id,
+    let scope = AttachmentScope {
+        machine_id: &shared.machine_id,
+        project_id: context.project_id.as_deref(),
+        caller: context.session_id.as_deref(),
+    };
+    let file = match admit_attachment_path(&shared.pool, &scope, &file_path).await {
+        Ok(file) => file,
+        Err(refusal) => return failure(&refusal.error_text(&file_path)),
+    };
+    let content_type = match content_type.filter(|chosen| !chosen.is_empty()) {
+        Some(chosen) => chosen,
+        None => {
+            let named = match filename.as_deref().filter(|name| !name.is_empty()) {
+                Some(name) => name.to_owned(),
+                None => file
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            };
+            guess_content_type(&named).to_owned()
+        }
+    };
+    let session_id = match outbound_session(&shared.pool, context, session_id.as_deref()).await {
+        Ok(session_id) => session_id,
+        Err(refusal) => return refusal,
+    };
+    let request = AttachmentSendRequest {
+        channel_name: channel,
+        file,
         filename,
         content_type,
+        caption,
+        session_id,
         metadata,
-    );
-    stub_answer(shared)
+    };
+    send_answer(shared.send.send_attachment(&request).await)
 }
 
 /// Python's `send_operator_attachment`.
@@ -171,8 +201,28 @@ async fn send_operator_attachment(
         filename,
         content_type,
     } = args;
-    let _ = (context, channel, file_path, caption, filename, content_type);
-    stub_answer(shared)
+    if matches!(context.caller, Some(ToolCaller::DaemonOwned { .. })) {
+        return failure(DAEMON_RUN_REFUSED);
+    }
+    let caller = context.session_id.as_deref();
+    let chat_id = match operator_destination(shared.directory.as_ref(), caller, &channel).await {
+        Ok(chat_id) => chat_id,
+        Err(refusal) => return failure(&refusal),
+    };
+    let mut metadata = Map::new();
+    metadata.insert("platform_destination".to_owned(), Value::String(chat_id));
+    metadata.insert("thread_id".to_owned(), Value::Null);
+    let inner = SendAttachmentArgs {
+        channel,
+        // Python hands the inner send `str(Path(file_path))`, which its refusals echo.
+        file_path: path_text(&file_path),
+        caption,
+        session_id: None,
+        filename,
+        content_type,
+        metadata: Some(metadata),
+    };
+    send_attachment(shared, context, inner).await
 }
 
 /// The tool answer to a send the seam answered: Python's projection of the message (`id`,
@@ -182,19 +232,65 @@ async fn send_operator_attachment(
 /// `error_type`; another exception's text alone; and the fixed texts of an unavailable owner
 /// or an unknown outcome.
 pub fn send_answer(outcome: Result<AttachmentOutcome, SendError>) -> Value {
-    let _ = outcome;
-    failure(NOT_IMPLEMENTED)
+    match outcome {
+        Ok(AttachmentOutcome::Sent {
+            message,
+            attachment,
+        }) => json!({
+            "message": project(&message, MESSAGE_FIELDS),
+            "attachment": project(&attachment, ATTACHMENT_FIELDS),
+        }),
+        Ok(AttachmentOutcome::Failed {
+            message,
+            attachment,
+            error: _,
+        }) => json!({
+            "success": false,
+            "message": project(&message, MESSAGE_FIELDS),
+            "attachment": project(&attachment, ATTACHMENT_FIELDS),
+        }),
+        Ok(AttachmentOutcome::NotFound(error)) => json!({
+            "success": false,
+            "error": error,
+            "error_type": "ChannelNotFoundError",
+        }),
+        Ok(AttachmentOutcome::Invalid { error, error_type }) => json!({
+            "success": false,
+            "error": error,
+            "error_type": error_type,
+        }),
+        Err(SendError::Raised(error)) => failure(&error),
+        Err(SendError::Unavailable) => failure(MANAGER_UNAVAILABLE),
+        Err(SendError::Unknown) => failure(OUTCOME_UNKNOWN),
+    }
 }
 
-fn stub_answer(shared: &Shared) -> Value {
-    let Shared {
-        pool,
-        send,
-        directory,
-        machine_id,
-    } = shared;
-    let _ = (pool, send, directory, machine_id);
-    failure(NOT_IMPLEMENTED)
+/// The message fields Python's answer projects.
+const MESSAGE_FIELDS: &[&str] = &["id", "status", "platform_message_id", "content", "error"];
+
+/// The attachment fields Python's answer projects.
+const ATTACHMENT_FIELDS: &[&str] = &[
+    "id",
+    "message_id",
+    "filename",
+    "content_type",
+    "size_bytes",
+    "platform_url",
+];
+
+/// `fields` of `row`, each null when the row lacks it.
+fn project(row: &Map<String, Value>, fields: &[&str]) -> Value {
+    Value::Object(
+        fields
+            .iter()
+            .map(|&field| {
+                (
+                    field.to_owned(),
+                    row.get(field).cloned().unwrap_or(Value::Null),
+                )
+            })
+            .collect(),
+    )
 }
 
 fn failure(error: &str) -> Value {

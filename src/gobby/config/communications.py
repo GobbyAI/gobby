@@ -23,6 +23,11 @@ class CommunicationsConfig(BaseModel):
     channel_defaults: ChannelDefaults = Field(default_factory=ChannelDefaults)
     auto_create_sessions: bool = True
     operator_alert_channel: str = ""
+    attachment_max_bytes: int = Field(
+        default=65536,
+        ge=1,
+        description="Largest content, in UTF-8 bytes, that POST /api/comms/attachment sends",
+    )
 
     @field_validator("webhook_base_url")
     @classmethod
