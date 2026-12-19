@@ -3,21 +3,27 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+use gobby_agents::turn::{ResumedTool, TurnEvidence, TurnTransition};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{PoolSettings, Transaction};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_ingress::handlers::skill_interceptor::{
     InstalledSkill, SkillInterceptionError, SkillMetadataSource,
 };
+use gobby_ingress::handlers::turns::project_turn_evidence;
 use gobby_sessions::hook_rows::HookMutationScope;
-use gobby_sessions::mutate::StatusSink;
+use gobby_terminals::composer_ledger::BlockReason;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
-use gobby_workflows::event::{HookEventType, SessionSource};
+use gobby_workflows::event::{
+    HookEventType, SessionSource, TurnDisposition, WaitKind, WaitResolution,
+};
 use gobby_workflows::seams::memory::ScriptedCheckout;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
+use super::super::{TurnComposer, composer_without_worker};
 use super::*;
 use crate::front_door::hook_runtime::git_operation_ownership::{
     GitOperationOwnership, GitOperationScope, HubGitOperationHost,
@@ -29,7 +35,7 @@ use crate::hook_handlers::composer::tool_ports::NativeTools;
 use crate::hook_handlers::shell_receipts::{
     OwnedPath, ShellCheckout, ShellEdits, ShellWriteLedger,
 };
-use crate::hook_handlers::tool::{BeforeToolAdmission, BeforeToolPorts};
+use crate::hook_handlers::tool::{BeforeToolAdmission, BeforeToolPorts, BeforeToolTurn};
 
 const HUB: Uuid = Uuid::from_u128(0x81f6_1a00_0000_4000_8000_0000_0000_0001);
 const NODE: Uuid = Uuid::from_u128(0x81f6_1a00_0000_4000_8000_0000_0000_0002);
@@ -434,13 +440,154 @@ impl ShellWriteLedger for NoLedger {
     }
 }
 
-/// The answers of the four shell receipt ports, in delivery order, with no receipt owner.
-async fn answers_without_receipts(
+/// A turn composer double: it records each resumed turn and opened wait, and refuses the rest.
+#[derive(Default)]
+struct RecordedTurns {
+    calls: Mutex<Vec<TurnCall>>,
+    refuses: bool,
+}
+
+/// One recorded call: the whole binding, then what the tool hook passed.
+#[derive(Debug, PartialEq)]
+struct TurnCall {
+    binding: (Uuid, Uuid, Uuid, String, String),
+    step: TurnStep,
+    evidence: TurnEvidence,
+}
+
+#[derive(Debug, PartialEq)]
+enum TurnStep {
+    Enter(WaitKind, String),
+    Resume(Option<ResumedTool>),
+}
+
+impl RecordedTurns {
+    fn record(
+        &self,
+        binding: WakeBinding<'_>,
+        step: TurnStep,
+        evidence: TurnEvidence,
+    ) -> BoxFut<'static, anyhow::Result<()>> {
+        self.calls.lock().expect("calls").push(TurnCall {
+            binding: (
+                binding.session,
+                binding.scope.machine_id,
+                binding.scope.project_id,
+                binding.source.into(),
+                binding.external_id.into(),
+            ),
+            step,
+            evidence,
+        });
+        let refuses = self.refuses;
+        Box::pin(async move {
+            anyhow::ensure!(!refuses, "private composer error");
+            Ok(())
+        })
+    }
+
+    fn taken(&self) -> Vec<TurnCall> {
+        std::mem::take(&mut *self.calls.lock().expect("calls"))
+    }
+}
+
+fn unexpected<'a, T: 'a>() -> BoxFut<'a, anyhow::Result<T>> {
+    Box::pin(async { anyhow::bail!("a tool hook only resumes turns and opens waits") })
+}
+
+impl TurnComposer for RecordedTurns {
+    fn submitted<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+        unexpected()
+    }
+
+    fn queued_submitted<'a>(
+        &'a self,
+        _: WakeBinding<'a>,
+        _: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
+        unexpected()
+    }
+
+    fn clear_submit<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+        unexpected()
+    }
+
+    fn open_wait<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+        unexpected()
+    }
+
+    fn close_wait<'a>(
+        &'a self,
+        _: WakeBinding<'a>,
+        _: WaitResolution,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
+        unexpected()
+    }
+
+    fn hold<'a>(&'a self, _: WakeBinding<'a>, _: BlockReason) -> BoxFut<'a, anyhow::Result<()>> {
+        unexpected()
+    }
+
+    fn begin<'a>(
+        &'a self,
+        _: WakeBinding<'a>,
+        _: TurnEvidence,
+    ) -> BoxFut<'a, anyhow::Result<Option<TurnTransition>>> {
+        unexpected()
+    }
+
+    fn resume<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+        evidence: TurnEvidence,
+        tool: Option<ResumedTool>,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
+        self.record(binding, TurnStep::Resume(tool), evidence)
+    }
+
+    fn end<'a>(
+        &'a self,
+        _: WakeBinding<'a>,
+        _: TurnDisposition,
+        _: TurnEvidence,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
+        unexpected()
+    }
+
+    fn enter<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+        kind: WaitKind,
+        token: &'a str,
+        evidence: TurnEvidence,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
+        self.record(binding, TurnStep::Enter(kind, token.into()), evidence)
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        _: WakeBinding<'a>,
+        _: &'a str,
+        _: WaitResolution,
+        _: TurnEvidence,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
+        unexpected()
+    }
+
+    fn generation<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<Option<i64>>> {
+        unexpected()
+    }
+}
+
+/// Run `case` over the tool ports with no receipt owner.
+async fn with_tools<T>(
     pool: &Arc<Pool>,
+    turns: &dyn TurnComposer,
     binding: Option<WakeBinding<'_>>,
-) -> [(&'static str, Result<Option<String>, HandlerError>); 4] {
+    execution_id: Option<&str>,
+    case: impl AsyncFnOnce(&NativeTools<'_, ScriptedCheckout, NoLedger>) -> T,
+) -> T {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let status: StatusSink = Arc::new(|_| {});
     let edits = HookEditOwner::new(Arc::clone(pool), ScriptedCheckout::default, None);
     let reads = HookFactReads::new(
         Arc::clone(pool),
@@ -461,9 +608,9 @@ async fn answers_without_receipts(
         deadline,
     );
     let services = services(pool, HUB);
-    let tools = NativeTools::<_, NoLedger> {
+    let tools = NativeTools {
         pool,
-        status: &status,
+        turns,
         edits: &edits,
         receipts: None,
         git: GitOperationOwnership::new(&git),
@@ -472,41 +619,53 @@ async fn answers_without_receipts(
         catalog: "{}",
         admission: BeforeToolAdmission {
             session_id: Some(SESSION),
-            execution_id: Some("call".into()),
+            execution_id: execution_id.map(str::to_owned),
             ..BeforeToolAdmission::default()
         },
         binding,
         epoch: EpochScope::Local,
         deadline,
     };
+    case(&tools).await
+}
+
+/// The answers of the four shell receipt ports, in delivery order, with no receipt owner.
+async fn answers_without_receipts(
+    pool: &Arc<Pool>,
+    binding: Option<WakeBinding<'_>>,
+) -> [(&'static str, Result<Option<String>, HandlerError>); 4] {
     let data = json!({"tool_name": "Bash", "tool_input": {"command": "true"}});
     let before = tool_event(HookEventType::BeforeTool, data.clone());
     let after = tool_event(HookEventType::AfterTool, data);
     let session = SESSION.to_string();
-    [
-        (
-            "begin",
-            tools
-                .begin_shell_receipt(&before, SESSION)
-                .await
-                .map(|()| None),
-        ),
-        ("job_tree", tools.receipt_job_tree(&after, &session).await),
-        (
-            "record",
-            tools
-                .record_worktree_shell_writes(&after, &session, None)
-                .await
-                .map(|()| None),
-        ),
-        (
-            "adopt",
-            tools
-                .adopt_shell_writes(&after, &session, None)
-                .await
-                .map(|()| None),
-        ),
-    ]
+    let turns = RecordedTurns::default();
+    with_tools(pool, &turns, binding, Some("call"), async |tools| {
+        [
+            (
+                "begin",
+                tools
+                    .begin_shell_receipt(&before, SESSION)
+                    .await
+                    .map(|()| None),
+            ),
+            ("job_tree", tools.receipt_job_tree(&after, &session).await),
+            (
+                "record",
+                tools
+                    .record_worktree_shell_writes(&after, &session, None)
+                    .await
+                    .map(|()| None),
+            ),
+            (
+                "adopt",
+                tools
+                    .adopt_shell_writes(&after, &session, None)
+                    .await
+                    .map(|()| None),
+            ),
+        ]
+    })
+    .await
 }
 
 #[test]
@@ -529,6 +688,187 @@ fn absent_receipt_owner_still_requires_the_admitted_session() -> anyhow::Result<
                 matches!(answer, Err(HandlerError::SeamUnavailable { .. })),
                 "{port}: {answer:?}"
             );
+        }
+        Ok(())
+    })
+}
+
+/// A tool call whose wait token is its own, apart from the execution id.
+fn waiting_event(wait_token: Option<&str>) -> HookEvent {
+    let mut event = tool_event(HookEventType::BeforeTool, json!({"tool_name": "Read"}));
+    event.lifecycle.wait_token = wait_token.map(str::to_owned);
+    event
+}
+
+/// Ask for one turn transition: its answer, and the composer calls it made.
+async fn transition(
+    pool: &Arc<Pool>,
+    turns: &RecordedTurns,
+    binding: Option<WakeBinding<'_>>,
+    execution_id: Option<&str>,
+    wait_token: Option<&str>,
+    turn: BeforeToolTurn,
+) -> (Result<(), HandlerError>, Vec<TurnCall>) {
+    let event = waiting_event(wait_token);
+    let answer = with_tools(pool, turns, binding, execution_id, async |tools| {
+        tools.transition_turn(&event, SESSION, turn).await
+    })
+    .await;
+    (answer, turns.taken())
+}
+
+/// The turn reaches the composer once, with the admitted binding and evidence naming this call.
+fn reaches_the_composer_once(turn: BeforeToolTurn, step: TurnStep) -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        let turns = RecordedTurns::default();
+        let (answer, calls) = transition(
+            pool,
+            &turns,
+            Some(owner()),
+            Some("call"),
+            Some("wait"),
+            turn,
+        )
+        .await;
+        assert_eq!(
+            calls,
+            [TurnCall {
+                binding: (SESSION, HUB, PROJECT, "codex".into(), EXTERNAL.into()),
+                step,
+                evidence: TurnEvidence {
+                    source: "codex".into(),
+                    generation: None,
+                    provider_turn_key: None,
+                    request_id: Some("call".into()),
+                    cursor: None,
+                    event_time: DateTime::UNIX_EPOCH,
+                },
+            }]
+        );
+        assert_eq!(answer, Ok(()));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_tool_wait_opens_through_the_turn_composer() -> anyhow::Result<()> {
+    reaches_the_composer_once(
+        BeforeToolTurn::EnterWait(WaitKind::Approval),
+        TurnStep::Enter(WaitKind::Approval, "wait".into()),
+    )
+}
+
+async fn session_status(pool: &Pool) -> anyhow::Result<String> {
+    let row = pool
+        .get()
+        .await?
+        .query_one("SELECT status FROM sessions WHERE id = $1", &[&SESSION])
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
+#[test]
+fn a_tool_wait_closes_with_the_token_its_answer_carries() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        let turns = composer_without_worker(Arc::clone(pool), Arc::new(|_| {}));
+        let event = waiting_event(Some("wait"));
+        let wait = BeforeToolTurn::EnterWait(WaitKind::Approval);
+        let answer = with_tools(pool, &turns, Some(owner()), Some("call"), async |tools| {
+            tools.transition_turn(&event, SESSION, wait).await
+        })
+        .await;
+        assert_eq!(answer, Ok(()));
+        assert_eq!(session_status(pool).await?, "awaiting_approval");
+
+        let evidence = project_turn_evidence(&event).expect("turn evidence");
+        turns
+            .resolve(owner(), "wait", WaitResolution::Resumed, evidence)
+            .await?;
+        assert_eq!(session_status(pool).await?, "active");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_tool_wait_without_its_token_never_reaches_the_composer() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        let turns = RecordedTurns::default();
+        let wait = BeforeToolTurn::EnterWait(WaitKind::Approval);
+        let (answer, calls) =
+            transition(pool, &turns, Some(owner()), Some("call"), None, wait).await;
+        assert!(
+            matches!(answer, Err(HandlerError::SeamUnavailable { .. })),
+            "{answer:?}"
+        );
+        assert_eq!(calls, []);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_tool_start_resumes_through_the_turn_composer() -> anyhow::Result<()> {
+    reaches_the_composer_once(
+        BeforeToolTurn::Start,
+        TurnStep::Resume(Some(ResumedTool::Start)),
+    )
+}
+
+#[test]
+fn a_tool_finish_resumes_through_the_turn_composer() -> anyhow::Result<()> {
+    reaches_the_composer_once(
+        BeforeToolTurn::Finish,
+        TurnStep::Resume(Some(ResumedTool::Finish)),
+    )
+}
+
+#[test]
+fn a_refusing_turn_composer_fails_each_tool_turn_without_its_error() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        let turns = RecordedTurns {
+            refuses: true,
+            ..RecordedTurns::default()
+        };
+        for turn in [
+            BeforeToolTurn::Finish,
+            BeforeToolTurn::Start,
+            BeforeToolTurn::EnterWait(WaitKind::Input),
+        ] {
+            let (answer, _) = transition(
+                pool,
+                &turns,
+                Some(owner()),
+                Some("call"),
+                Some("wait"),
+                turn,
+            )
+            .await;
+            let Err(HandlerError::SeamUnavailable { message }) = answer else {
+                anyhow::bail!("{turn:?}: expected a refusal, got {answer:?}");
+            };
+            assert_eq!(message, "Scoped tool hook owner unavailable", "{turn:?}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_tool_turn_without_its_admission_never_reaches_the_composer() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        let turns = RecordedTurns::default();
+        let wait = BeforeToolTurn::EnterWait(WaitKind::Approval);
+        for (binding, execution_id, turn) in [
+            (None, Some("call"), BeforeToolTurn::Start),
+            (None, Some("call"), BeforeToolTurn::Finish),
+            (None, Some("call"), wait),
+            (Some(owner()), None, wait),
+        ] {
+            let (answer, calls) =
+                transition(pool, &turns, binding, execution_id, Some("wait"), turn).await;
+            assert!(
+                matches!(answer, Err(HandlerError::SeamUnavailable { .. })),
+                "{turn:?}: {answer:?}"
+            );
+            assert_eq!(calls, [], "{turn:?}");
         }
         Ok(())
     })
