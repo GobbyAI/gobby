@@ -26,6 +26,9 @@ use handover_support::{
     ino, is_zombie, launch, list_rows, mtime_ns, pgid_file, restore, wait_until_host, Bound,
     HelperPane, HelperSpec, StateEdit, BOUND_FILE, WAIT,
 };
+// The shared helper retries the transient capture_busy and capture_invalidated
+// replies a snapshot gets while pane output lands mid-capture.
+use host_support::pane_text as snapshot_text;
 use host_support::{
     connect, recv_json, rpc, temp_socket_dir, CONTROL_SOCKET, FRAMES_SOCKET, PID_FILE,
 };
@@ -62,21 +65,6 @@ fn is_reaped(pid: u32) -> bool {
     // SAFETY: status is a valid out-pointer; WNOHANG never blocks.
     let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
     rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
-}
-
-fn snapshot_text(stream: &mut std::os::unix::net::UnixStream, host_terminal_id: &str) -> String {
-    let snap = rpc(
-        stream,
-        "snapshot",
-        json!({
-            "host_terminal_id": host_terminal_id,
-            "mode": "text",
-            "max_bytes": 65536,
-            "max_lines": 200,
-        }),
-    );
-    assert_eq!(snap["ok"], true, "{snap}");
-    snap["text"].as_str().unwrap_or_default().to_string()
 }
 
 #[tokio::test(flavor = "multi_thread")]
