@@ -459,6 +459,35 @@ fn run_git_overrides_the_repository_file_monitor() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn run_git_overrides_the_repository_signature_display() -> anyhow::Result<()> {
+    let repo = ProgramRepo::new()?;
+    let signer = repo.program(
+        "signer",
+        "cat > /dev/null\nprintf '\\n[GNUPG:] SIG_CREATED \\n' >&2\n\
+         echo '-----BEGIN PGP SIGNATURE-----'",
+    )?;
+    fixture_git(&repo.root, &["config", "gpg.program", &signer])?;
+    fixture_git(&repo.root, &["config", "log.showSignature", "true"])?;
+    let commit = ["commit", "--quiet", "--allow-empty", "-S", "-m", "signed"];
+    fixture_git(&repo.root, &commit)?;
+
+    for args in [
+        ["log", "-1", "--format=%s"],
+        ["show", "--no-patch", "--format=%s"],
+    ] {
+        repo.take_runs()?;
+        fixture_git(&repo.root, &args)?;
+        assert_ne!(repo.take_runs()?, "", "{args:?}: the fixture program works");
+
+        let output = repo.run(&args)?;
+        assert_eq!(output.stdout, b"signed\n", "{args:?}");
+        assert_eq!(repo.take_runs()?, "", "{args:?}");
+    }
+    Ok(())
+}
+
 /// The runners that set a variable of their own keep it.
 #[cfg(unix)]
 #[test]

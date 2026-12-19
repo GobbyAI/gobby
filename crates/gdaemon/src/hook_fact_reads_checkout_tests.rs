@@ -354,6 +354,79 @@ async fn a_moved_submodule_pointer_is_a_change() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_staged_submodule_removal_is_a_change() -> Result<()> {
+    let (fixture, sub) = Fixture::with_submodule()?;
+    fs::remove_dir_all(&sub)?;
+    let deleted = fixture.changes("sub").await?;
+    assert_eq!(deleted, [" D sub|", "sub|", "sub|", "changed"]);
+
+    git(&fixture.root, &["rm", "--quiet", "--cached", "sub"])?;
+    let staged = fixture.changes("sub").await?;
+    assert_eq!(staged, ["D  sub|", "sub|", "", "changed"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_linked_worktree_is_answered_from_its_own_index() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let linked = fixture.base.join("linked");
+    let path = linked.to_string_lossy().into_owned();
+    let add = ["worktree", "add", "--quiet", "-b", "topic", &path];
+    git(&fixture.root, &add)?;
+    fixture.configure_programs(&fixture.root)?;
+    fs::write(linked.join(FILE), "two\n")?;
+    assert_eq!(fixture.changes(FILE).await?, ["", "", "", ""]);
+
+    fixture.root = linked;
+    let runs = fixture.control(Status)?;
+    assert!(runs.contains("filter"), "the fixture filter works: {runs}");
+    let unstaged = fixture.changes(FILE).await?;
+    assert_eq!(
+        unstaged,
+        [" M tracked.txt|", "tracked.txt|", "tracked.txt|", "changed"]
+    );
+    assert_eq!(fixture.take_runs()?, "");
+    Ok(())
+}
+
+/// A partial clone fetches a missing object with a command its own configuration names.
+#[tokio::test]
+async fn a_missing_object_is_not_fetched() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.root;
+    commit(root, "two\n")?;
+    let transport = fixture.program("transport", "exit 1")?;
+    for (name, value) in [
+        ("core.repositoryFormatVersion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.url", "ssh://fixture.invalid/repository"),
+        ("core.sshCommand", &transport),
+    ] {
+        git(root, &["config", name, value])?;
+    }
+    let tree = String::from_utf8(plain_git(root, &["rev-parse", "HEAD^{tree}"])?.stdout)?;
+    let (directory, name) = tree.trim().split_at(2);
+    fs::remove_file(root.join(".git/objects").join(directory).join(name))?;
+
+    let staged = ["diff", "--cached", "--name-only", "-z"];
+    let between = ["diff", "--name-only", "-z", "HEAD~1", "HEAD"];
+    for args in [&staged[..], &between] {
+        fixture.take_runs()?;
+        let control = plain_git(root, args)?;
+        assert!(!control.status.success(), "{args:?}: {control:?}");
+        assert_ne!(fixture.take_runs()?, "", "{args:?}: the transport works");
+
+        let answer = local_reads()?
+            .git(&root.to_string_lossy(), args, BUDGET)
+            .await?;
+        assert_ne!(answer.status, GitExit::Code(0), "{args:?}");
+        assert_eq!(fixture.take_runs()?, "", "{args:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_uninitialized_submodule_is_not_a_change() -> Result<()> {
     let (fixture, sub) = Fixture::with_submodule()?;
     fs::remove_dir_all(&sub)?;
@@ -447,6 +520,8 @@ async fn changed_paths_tell_staged_unstaged_untracked_and_deleted_files_apart() 
         (&[":/edited.txt"], "edited.txt|"),
         (&[":/same.txt"], ""),
         (&[":/", ":(exclude,top)d*"], "edited.txt|"),
+        (&[":(exclude,top)d*"], "edited.txt|"),
+        (&[":!inner.txt"], "deleted.txt|edited.txt|"),
     ] {
         let answer = ask(&reads, &nested, Unstaged, pathspecs).await?;
         assert_eq!(answer, expected, "{pathspecs:?}");

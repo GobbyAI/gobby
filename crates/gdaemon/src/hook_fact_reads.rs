@@ -31,6 +31,7 @@ use gobby_workflows::engine::{
 };
 use gobby_workflows::evidence::{TranscriptEvidenceReads, TranscriptScope};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout, NodeCheckoutBackend, PathKind};
+use gobby_workflows::seams::{local_changed_paths, local_conflicted_paths};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -232,14 +233,20 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
         cwd: &'a str,
         changes: CheckoutChanges<'a>,
     ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
-        Box::pin(git_changed_paths(self, cwd, changes))
+        match self.scope {
+            EpochScope::Local => Box::pin(local_changed_paths(cwd, changes, self.deadline)),
+            EpochScope::Remote(_) => Box::pin(git_changed_paths(self, cwd, changes)),
+        }
     }
 
     fn conflicted_paths<'a>(
         &'a self,
         root: &'a str,
     ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
-        Box::pin(git_conflicted_paths(self, root))
+        match self.scope {
+            EpochScope::Local => Box::pin(local_conflicted_paths(root, self.deadline)),
+            EpochScope::Remote(_) => Box::pin(git_conflicted_paths(self, root)),
+        }
     }
 
     fn main_checkout_target<'a>(

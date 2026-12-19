@@ -386,6 +386,37 @@ async fn git_overrides_a_file_monitor_in_inherited_parameters() {
 }
 
 #[tokio::test]
+async fn git_overrides_the_repository_signature_display() {
+    let repo = MonitorRepo::new();
+    let signer = repo.monitor.with_file_name("signer");
+    let script = format!(
+        "#!/bin/sh\ncat > /dev/null\necho ran >> '{}'\n\
+         printf '\\n[GNUPG:] SIG_CREATED \\n' >&2\n\
+         echo '-----BEGIN PGP SIGNATURE-----'\n",
+        repo.marker.display()
+    );
+    std::fs::write(&signer, script).expect("signer");
+    let executable = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(&signer, executable).expect("chmod");
+    let signer = signer.to_str().expect("UTF-8 path");
+    for (name, value) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.invalid"),
+        ("gpg.program", signer),
+        ("log.showSignature", "true"),
+    ] {
+        repo.plain(&["config", name, value], &[]);
+    }
+    repo.plain(&["commit", "--quiet", "-S", "-m", "signed"], &[]);
+    let log = ["log", "-1", "--format=%s"];
+    let _ = std::fs::remove_file(&repo.marker);
+    repo.plain(&log, &[]);
+    assert!(repo.marker.exists(), "the fixture program works");
+
+    assert_eq!(repo.runs(&log, &[]).await, answered("signed\n"));
+}
+
+#[tokio::test]
 async fn git_replaces_an_invalid_inherited_configuration_count() {
     let repo = MonitorRepo::new();
     let vars = [("GIT_CONFIG_COUNT", "many")];
