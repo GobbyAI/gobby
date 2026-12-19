@@ -777,6 +777,75 @@ mod compaction_ports {
         Ok(())
     }
 
+    /// Delivers a Grok PostCompact over the stored `cache`, with one live claim, and answers the
+    /// claim's id and the variables left behind.
+    fn compact_over_cache(cache: impl Fn(&str) -> Value) -> Result<(String, Value)> {
+        let lane = Lane::new()?;
+        let mut admin = connect_readwrite_without_grant(lane.hub.database.url())?;
+        let live: String = admin
+            .query_one(
+                "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+                 VALUES (gen_random_uuid(), $1::text::uuid, 'Synthetic live claim', 7,
+                         $2::text::uuid)
+                 RETURNING id::text",
+                &[&PROJECT, &GROK],
+            )?
+            .get(0);
+        admin.execute(
+            "INSERT INTO session_variables (session_id, variables)
+             VALUES ($1::text::uuid, $2::text::jsonb)
+             ON CONFLICT (session_id) DO UPDATE SET variables = EXCLUDED.variables",
+            &[&GROK, &cache(&live).to_string()],
+        )?;
+        lane.deliver(
+            GROK,
+            SessionSource::Grok,
+            HookEventType::PostCompact,
+            "auto",
+            PROJECT,
+        )?;
+        let variables = lane.variables(GROK)?;
+        let context = variables["task_context"].as_str().unwrap_or_default();
+        assert!(
+            context.contains("#7 [ready] Synthetic live claim"),
+            "{variables}"
+        );
+        Ok((live, variables))
+    }
+
+    /// Python's claim reconciliation: a cached claim the session no longer owns is pruned.
+    #[test]
+    fn grok_post_compact_prunes_a_stale_cached_claim() -> Result<()> {
+        const STALE: &str = "00000000-0000-4000-8000-00000000dead";
+        let (live, variables) = compact_over_cache(
+            |live| json!({"task_claimed": true, "claimed_tasks": {live: "#7", STALE: "#8"}}),
+        )?;
+        assert_eq!(variables["claimed_tasks"], json!({live: "#7"}));
+        assert_eq!(variables["task_claimed"], true);
+        Ok(())
+    }
+
+    /// Python's database fallback: an empty cache is filled from the live claims.
+    #[test]
+    fn grok_post_compact_fills_an_empty_claim_cache() -> Result<()> {
+        let (live, variables) =
+            compact_over_cache(|_| json!({"task_claimed": false, "claimed_tasks": {}}))?;
+        assert_eq!(variables["claimed_tasks"], json!({live: "#7"}));
+        assert_eq!(variables["task_claimed"], true);
+        Ok(())
+    }
+
+    /// An equal cache is not written: a claim merge that writes always sets `active_task_id`.
+    #[test]
+    fn grok_post_compact_leaves_an_equal_claim_cache_unwritten() -> Result<()> {
+        let (live, variables) = compact_over_cache(
+            |live| json!({"task_claimed": true, "claimed_tasks": {live: "#7"}}),
+        )?;
+        assert_eq!(variables["claimed_tasks"], json!({live: "#7"}));
+        assert_eq!(variables.get("active_task_id"), None, "{variables}");
+        Ok(())
+    }
+
     /// No published frame names session `id`.
     fn no_frame_names(lane: &Lane, id: &str) {
         let frames = lane.frames.0.lock().expect("frames lock").clone();

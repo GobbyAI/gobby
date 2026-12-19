@@ -55,6 +55,7 @@ pub(super) fn part(
         attention: Arc::clone(&handles.attention),
         tasks: task_context::ClaimedTasks {
             pool: Arc::clone(&handles.pool),
+            config: handles.config.clone(),
         },
         terminal: terminal::TerminalOwners {
             turns,

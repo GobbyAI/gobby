@@ -1,22 +1,61 @@
 //! The claimed task context a compacted session gets back.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Pool;
 use gobby_ingress::handlers::responses::{ClaimedTaskInfo, build_claimed_task_context};
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::model::SessionRow;
 use gobby_tasks::query::{ListFilters, list_tasks_snapshot};
+use gobby_workflows::engine::driver::SessionBinding;
+use gobby_workflows::engine::native_driver::{ClaimMerge, DriverStore, HubDriverStore};
+use gobby_workflows::engine::observers::tdd_skill_from_config;
+use serde_json::Map;
+use tokio::sync::watch;
 
 use crate::hook_handlers::compaction::CompactionEffect;
 use crate::hook_handlers::composer::compaction_ports::CompactTaskContext;
 
+/// The hook waits at most this long for the claim cache repair.
+const REPAIR: Duration = Duration::from_secs(2);
+
 pub(super) struct ClaimedTasks {
     pub(super) pool: Arc<Pool>,
+    pub(super) config: watch::Receiver<ConfigEpoch>,
+}
+
+impl ClaimedTasks {
+    /// Rewrites `row`'s cached claims when they differ from its live ones. Best effort.
+    async fn repair_cache(&self, row: &SessionRow) {
+        let tdd_skill = tdd_skill_from_config(&self.config.borrow().active_values);
+        let claims = ClaimMerge {
+            reconcile: true,
+            keep_matching: true,
+            deadline: Some(Instant::now() + REPAIR),
+            tdd_skill,
+            binding: Some(SessionBinding {
+                session_id: row.id,
+                machine_id: row.machine_id,
+                project_id: row.project_id,
+                source: row.source.clone(),
+                external_id: row.external_id.clone(),
+            }),
+            ..ClaimMerge::default()
+        };
+        if HubDriverStore::new(&self.pool)
+            .merge(row.id, &Map::new(), &claims)
+            .await
+            .is_err()
+        {
+            tracing::warn!(session = %row.id, "could not repair the claimed task cache");
+        }
+    }
 }
 
 impl CompactTaskContext for ClaimedTasks {
-    /// The tasks `row` claims now in its own project.
+    /// The tasks `row` claims now in its own project, with its claim cache repaired to match.
     fn current_context<'a>(&'a self, row: &'a SessionRow) -> CompactionEffect<'a, Option<String>> {
         Box::pin(async move {
             let (project, session) = (row.project_id.to_string(), row.id.to_string());
@@ -33,6 +72,8 @@ impl CompactTaskContext for ClaimedTasks {
             )
             .await
             .map_err(|_| unavailable())?;
+            drop(client);
+            self.repair_cache(row).await;
             let tasks: Vec<_> = page
                 .rows
                 .iter()
