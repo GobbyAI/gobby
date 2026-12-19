@@ -975,9 +975,10 @@ fn raw_text_past_ten_thousand_levels_fails_closed_like_event_text_whatever_integ
 /// Bracket-leading text that `serde_json` refuses for its nesting depth is read as Python
 /// reads it wherever a raw result holds it: as the whole result, under a nested field, or
 /// as a wrapper's single text block, typed or not. Each expectation is Python's answer, so
-/// a failure flag inside 130-deep text still fails the result. An explicit top-level
-/// success flag stays authoritative beside such text. Text that is not JSON to Python
-/// either stays a plain string.
+/// a failure flag inside such text still fails the result, in a wrapper's block up to
+/// 10,000 levels. An explicit top-level success flag stays authoritative beside such text.
+/// Text that is not JSON to Python either, unterminated nesting included, stays a plain
+/// string.
 #[test]
 fn raw_container_text_past_the_serde_json_depth_limit_takes_pythons_answer() {
     let outcome = |status: &str, provenance: &str| json!({"status": status, "exit_code": null, "provenance": provenance});
@@ -1004,7 +1005,27 @@ fn raw_container_text_past_the_serde_json_depth_limit_takes_pythons_answer() {
             json!("[INFO] build ok"),
             default_success.clone(),
         ),
+        (
+            "130 levels unterminated",
+            Value::String("[".repeat(130)),
+            default_success.clone(),
+        ),
+        (
+            "10,000 levels unterminated",
+            Value::String("[".repeat(10_000)),
+            default_success.clone(),
+        ),
         ("brace-leading text", json!("{not json"), default_success),
+        (
+            "10,000 levels beside success false in a wrapper's single text block",
+            json!({"isError": false, "content": [{"type": "text", "text": nested_beside_success(false, 9_999)}]}),
+            outcome("failed", "raw_result.wrapped_failure"),
+        ),
+        (
+            "10,000 levels beside success false in a wrapper's untyped single block",
+            json!({"isError": false, "content": [{"text": nested_beside_success(false, 9_999)}]}),
+            outcome("failed", "raw_result.wrapped_failure"),
+        ),
         (
             "130 deep under a nested field",
             json!({"result": deep_failure}),
@@ -1350,22 +1371,32 @@ fn wrapper_body_beside_text_past_ten_thousand_levels_fails_closed_unless_a_struc
     );
 }
 
-/// A Gobby call the provider reported successful is checked against its payload, and a
-/// payload of refused container text fails that check. Python parses the text, reads its
-/// success flag and keeps the provider's success.
+/// A Gobby call the provider reported successful is checked against its payload. The flag
+/// in a payload of container text past `serde_json`'s depth limit decides that check, as in
+/// Python: `success: true` keeps the provider's success and `success: false` fails the call.
 #[test]
-fn refused_container_text_fails_a_gobby_call_the_provider_reported_successful() {
-    let event = json!({
-        "tool_name": "call_tool",
-        "tool_output": nested_beside_success(true, 130),
-    });
-    let got = replay_form(&normalize_tool_outcome(object(&event), Some(true), None).outcome);
+fn deep_payload_flag_decides_a_gobby_call_the_provider_reported_successful() {
+    let outcome = |success: bool| {
+        let event = json!({
+            "tool_name": "call_tool",
+            "tool_output": nested_beside_success(success, 130),
+        });
+        replay_form(&normalize_tool_outcome(object(&event), Some(true), None).outcome)
+    };
     assert_eq!(
-        got,
+        outcome(false),
         json!({
             "status": "failed",
             "exit_code": null,
             "provenance": "adapter.explicit_tool_outcome.mcp_payload_failure",
+        })
+    );
+    assert_eq!(
+        outcome(true),
+        json!({
+            "status": "succeeded",
+            "exit_code": null,
+            "provenance": "adapter.explicit_tool_outcome",
         })
     );
 }
