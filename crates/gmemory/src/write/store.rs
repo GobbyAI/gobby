@@ -276,6 +276,29 @@ impl MemoryStore {
             .await
     }
 
+    /// Changes that commit together or not at all, as [`change_reaching`](Self::change_reaching)
+    /// makes each one, in one transaction that first takes `lock`. `plan` reads under the lock
+    /// which rows to change and how; `after` runs once they are changed, before the commit,
+    /// with the lock still held.
+    pub(crate) async fn change_all_guarded<T>(
+        &self,
+        lock: &dyn LockTarget,
+        reach: Reach,
+        plan: impl AsyncFnOnce(&Transaction<'_>) -> Result<Vec<(Uuid, Change)>>,
+        after: impl AsyncFnOnce() -> Result<T>,
+    ) -> Result<(Vec<Changed>, T)> {
+        let state = EmbeddingGenerationState::new(self.shared_pool());
+        self.pool()
+            .transaction(Some(lock), async |tx| {
+                let mut changed = Vec::new();
+                for (id, change) in plan(tx).await? {
+                    changed.push(change_in(tx, &state, id, reach, &change).await?);
+                }
+                Ok((changed, after().await?))
+            })
+            .await
+    }
+
     /// Delete one memory and return the visibility it had.
     pub(crate) async fn delete(&self, id: Uuid, owner: Option<Uuid>) -> Result<Scope> {
         self.delete_reaching(id, Reach::Owner(owner)).await

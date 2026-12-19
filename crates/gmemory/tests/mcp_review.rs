@@ -8,6 +8,7 @@ use gobby_memory::{
         review_context::recall_context_descriptor,
         review_files::recall_for_files_descriptor,
         review_record::record_lesson_descriptor,
+        review_retire::retire_lesson_descriptor,
         review_tools::{list_check_keys_descriptor, recall_by_class_descriptor},
     },
 };
@@ -1548,6 +1549,95 @@ async fn retire_review_lesson_refuses_a_foreign_explicit_session() {
                 "error": "session_id does not name the calling session",
             })),
             json!(["review-lesson", "confirmed", "pattern:witness"])
+        )
+    );
+}
+
+const RETIRE_DESCRIPTOR: &str =
+    include_str!("../../../tests/contracts/v3/memory_mcp_schema_retire_review_lesson.json");
+
+#[test]
+fn retire_lesson_descriptor_matches_python() {
+    let recording: Value = serde_json::from_str(RETIRE_DESCRIPTOR).expect("recorded schema");
+    let expected = &recording["response"]["result"]["structuredContent"]["tool"];
+    let descriptor = retire_lesson_descriptor();
+    assert_eq!(descriptor.name, expected["name"]);
+    assert_eq!(descriptor.description, expected["description"]);
+    assert_eq!(descriptor.input_schema, expected["inputSchema"]);
+}
+
+/// Native guarantees beyond Python's answers. The pattern tag is matched as an exact jsonb
+/// element, so a key that is a prefix of another retags nothing of the other. A fault on the
+/// second row rolls the first row's retag back. An explicit session that resolves nowhere is
+/// refused before anything is retagged.
+#[tokio::test]
+async fn retire_review_lesson_is_exact_atomic_and_session_checked() {
+    const NEWER: &str = "00000000-0000-4000-8000-00000000d1f1";
+    const OLDER: &str = "00000000-0000-4000-8000-00000000d1f2";
+    const UNKNOWN: &str = "00000000-0000-4000-8000-00000000d1f9";
+    let db = database(false).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .expect("bind isolated review-learning fixture");
+    let project = RECORD_CLEAN_PROJECT;
+    let confirmed = json!(["review-lesson", "confirmed", "pattern:null-check"]);
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES ('{project}', 'retire guarantees');
+             {}
+             INSERT INTO memories (id, project_id, memory_type, content, tags, updated_at) VALUES
+                ('{NEWER}', '{project}', 'pattern', 'newer lesson', '{confirmed}', now()),
+                ('{OLDER}', '{project}', 'pattern', 'older lesson', '{confirmed}',
+                 now() - interval '5 minutes');
+             CREATE FUNCTION refuse_older_retag() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 RAISE EXCEPTION 'older row refuses the retag';
+             END;
+             $$;
+             CREATE TRIGGER refuse_older_retag BEFORE UPDATE ON memories FOR EACH ROW
+                 WHEN (OLD.id = '{OLDER}') EXECUTE FUNCTION refuse_older_retag();",
+            retire_principal(project)
+        ),
+    )
+    .await;
+    let retire = async |arguments: Value| {
+        family
+            .write_tool_fixture(RETIRE, &record_caller(project, RETIRE_SESSION), arguments)
+            .await
+    };
+    let prefix = retire(json!({"pattern_id": "null%", "evidence": {"note": "obsolete"}})).await;
+    let unknown = retire(json!({
+        "pattern_id": "null-check",
+        "evidence": {"note": "obsolete"},
+        "session_id": UNKNOWN,
+    }))
+    .await;
+    let faulted =
+        retire(json!({"pattern_id": "null-check", "evidence": {"note": "obsolete"}})).await;
+    assert_eq!(
+        (
+            prefix,
+            unknown,
+            faulted,
+            stored_lesson(&db, NEWER).await["tags"].clone(),
+            stored_lesson(&db, OLDER).await["tags"].clone(),
+        ),
+        (
+            Some(json!({
+                "success": true,
+                "pattern_id": "null%",
+                "affected_memory_ids": [],
+                "guardrail_task_refs": [],
+            })),
+            Some(json!({
+                "success": false,
+                "error": format!("Review-learning could not resolve explicit session '{UNKNOWN}'"),
+            })),
+            Some(json!({"success": false, "error": "Internal server error"})),
+            confirmed.clone(),
+            confirmed,
         )
     );
 }

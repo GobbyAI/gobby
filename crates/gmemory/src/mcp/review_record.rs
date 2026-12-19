@@ -64,7 +64,7 @@ pub fn record_lesson_descriptor() -> MemoryToolDescriptor {
 }
 
 /// Python's `ReviewLearningPatternMutation`: one pattern's lessons, project-wide.
-struct PatternMutation(String);
+pub(super) struct PatternMutation(String);
 
 impl LockTarget for PatternMutation {
     /// Python's `ReviewLearningPatternMutation.PRIORITY`.
@@ -77,7 +77,7 @@ impl LockTarget for PatternMutation {
     }
 }
 
-enum Failure {
+pub(super) enum Failure {
     Message(String),
     Store(StoreError),
 }
@@ -244,8 +244,29 @@ impl Accepted<'_> {
     }
 }
 
-fn pattern_lock(project: Uuid, pattern_key: &str) -> PatternMutation {
+pub(super) fn pattern_lock(project: Uuid, pattern_key: &str) -> PatternMutation {
     PatternMutation(format!("review_learning_pattern:{project}:{pattern_key}"))
+}
+
+/// The session a review-learning write is attributed to: the verified caller's own. An
+/// explicit `session_id` must resolve, in the caller's project, to that same session; one
+/// that resolves nowhere or to any other session is refused before anything is written.
+pub(super) async fn calling_session(
+    store: &MemoryStore,
+    scope: &ToolScope,
+    explicit: Option<&str>,
+) -> Result<Option<Uuid>, Failure> {
+    let Some(reference) = explicit else {
+        return Ok(scope.session_id);
+    };
+    match resolve_session(store, reference, scope.project()).await? {
+        None => Err(Failure::Message(format!(
+            "Review-learning could not resolve explicit session {}",
+            python_repr(&Value::String(reference.to_owned()))
+        ))),
+        Some(named) if Some(named) == scope.session_id => Ok(Some(named)),
+        Some(_) => Err(Failure::Message(FOREIGN_SESSION.to_owned())),
+    }
 }
 
 async fn record(
@@ -258,19 +279,7 @@ async fn record(
         Opened::Accepted(accepted) => accepted,
     };
     let project = scope.project();
-    let session = match accepted.arguments.session_id {
-        None => scope.session_id,
-        Some(reference) => match resolve_session(store, reference, project).await? {
-            None => {
-                return Err(Failure::Message(format!(
-                    "Review-learning could not resolve explicit session {}",
-                    python_repr(&Value::String(reference.to_owned()))
-                )));
-            }
-            Some(named) if Some(named) == scope.session_id => Some(named),
-            Some(_) => return Err(Failure::Message(FOREIGN_SESSION.to_owned())),
-        },
-    };
+    let session = calling_session(store, scope, accepted.arguments.session_id).await?;
 
     let Draft {
         checked,
