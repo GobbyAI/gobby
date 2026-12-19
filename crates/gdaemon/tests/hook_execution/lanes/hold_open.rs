@@ -45,13 +45,14 @@ const GLOBAL_RULES_KEY: &str = "tool_approvals.global_rules";
 
 fn handles(hub: &Hub, config: ConfigEpoch) -> Result<LaneHandles> {
     let (_publisher, config) = config_channel(config);
+    let broker = BroadcastBroker::default();
     Ok(LaneHandles {
         pool: Arc::clone(&hub.pool),
         home: hub.home.clone(),
         user_home: hub.home.clone(),
         hub: uuid(HUB)?,
         config,
-        publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+        publisher: Arc::new(BroadcastBrokerPublisher::new(broker.clone())),
         worker_ops: Arc::new(WorkerOps::new(tokio::sync::watch::channel(None).1)),
         activity: Arc::new(ActivityPulse::default()),
         transcripts: Arc::new(hub.transcripts.clone()),
@@ -61,6 +62,8 @@ fn handles(hub: &Hub, config: ConfigEpoch) -> Result<LaneHandles> {
         recovery: Arc::new(RecoveryJobs::new()),
         drain: None,
         coordinator: Arc::new(SessionCoordinator::default()),
+        hold_open_interactions: None,
+        broker,
     })
 }
 
