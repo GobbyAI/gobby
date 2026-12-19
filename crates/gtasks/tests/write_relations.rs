@@ -34,6 +34,7 @@ use gobby_tasks::write::annotations::{
     IsolationFamily, append_description_section, clear_isolation_pair, replace_declared_files,
     set_artifacts_atomic,
 };
+use gobby_test_support::hub_guard::database_url_for_tests;
 use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 use tower_service::Service;
@@ -252,6 +253,7 @@ fn python_http_response(case: &Value, actual: (StatusCode, Value)) -> Result<()>
 /// and a UUID must name a task of that project. Adding answers 400, removing 404.
 #[test]
 fn dependency_routes_resolve_blockers_in_the_tasks_project() -> Result<()> {
+    database_url_for_tests()?;
     with_relations(async |_client, pool, url| {
         let mut router = family_router(
             pool,
@@ -319,6 +321,13 @@ fn dependency_routes_resolve_blockers_in_the_tasks_project() -> Result<()> {
                 StatusCode::OK,
                 json!({"removed": true, "task_id": ROOT, "depends_on": BLOCKER}),
             ),
+        );
+        ensure!(
+            edge["created_at"]
+                .as_str()
+                .is_some_and(|time| time.ends_with('Z')),
+            "HTTP created_at is not UTC Z: {}",
+            edge["created_at"]
         );
         Ok(())
     })
