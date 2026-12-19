@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod attachments;
 pub mod commands;
+pub mod decision_store;
 pub mod family;
 mod http;
 pub mod inbound_access;

@@ -194,6 +194,10 @@ fn store_failure_kind(error: &StoreError) -> &'static str {
         StoreError::Pool(_) => "pool",
         StoreError::Read(_) => "query",
         StoreError::Direction => "row",
+        StoreError::Transaction(_) => "transaction",
+        StoreError::Insert => "insert",
+        StoreError::Generation(_) => "generation",
+        StoreError::MailboxConflict => "mailbox",
     }
 }
 
@@ -203,4 +207,33 @@ fn refused(refusal: Refusal) -> Value {
 
 fn failure(error: String) -> Value {
     json!({"success": false, "error": error})
+}
+
+#[cfg(test)]
+mod tests {
+    use gobby_core::postgres_pool::{PoolError, TransactionError};
+    use uuid::Uuid;
+
+    use super::store_failure_kind;
+    use crate::store::StoreError;
+
+    /// The kinds that predate the decision store keep their names, and each later kind has
+    /// its own fixed name.
+    #[test]
+    fn store_failure_kinds_are_fixed_names() {
+        let kinds = [
+            (StoreError::Pool(PoolError::AcquireTimeout), "pool"),
+            (StoreError::Direction, "row"),
+            (
+                StoreError::Transaction(TransactionError::Aborted),
+                "transaction",
+            ),
+            (StoreError::Insert, "insert"),
+            (StoreError::Generation(Uuid::nil()), "generation"),
+            (StoreError::MailboxConflict, "mailbox"),
+        ];
+        for (error, kind) in kinds {
+            assert_eq!(store_failure_kind(&error), kind, "{error:?}");
+        }
+    }
 }
