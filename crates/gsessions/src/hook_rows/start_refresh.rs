@@ -54,15 +54,54 @@ pub enum StartFact {
     RestoreFoundWork,
 }
 
+/// What a compact start did to the canonical row it names. Every outcome but `Activated`
+/// leaves the row as it was.
+#[derive(Debug)]
+pub enum CompactRefresh {
+    Activated(Box<SessionRow>),
+    /// No row answers for the target any more.
+    NotFound,
+    Deleted,
+    /// Another session on the same CLI did work of its own.
+    Conflict,
+    /// An expired row that no compaction marked.
+    Unreconciled,
+}
+
 impl HookRows<'_> {
+    /// Brings back the canonical row of a compacted session, or says why it stays as it is.
+    pub async fn refresh_compact_start(
+        &self,
+        target: HookStartTarget<'_>,
+        accepted_transcript_path: Option<&str>,
+    ) -> Result<CompactRefresh, DomainError> {
+        self.refresh_start(HookStartRefresh {
+            target,
+            accepted_transcript_path,
+            kind: StartRefreshKind::CanonicalCompact,
+        })
+        .await
+    }
+
     pub fn is_local_session_start(&self, machine: Uuid) -> bool {
         machine == self.local_machine
     }
 
     pub async fn refresh_session_start(&self, input: HookStartRefresh<'_>) -> Row {
+        Ok(match self.refresh_start(input).await? {
+            CompactRefresh::Activated(row) => Some(*row),
+            _ => None,
+        })
+    }
+
+    /// Decides and writes the refresh under the row's lock.
+    async fn refresh_start(
+        &self,
+        input: HookStartRefresh<'_>,
+    ) -> Result<CompactRefresh, DomainError> {
         let target = input.target;
         if !self.is_local_session_start(target.scope.machine_id) || target.external_id.is_empty() {
-            return Ok(None);
+            return Ok(CompactRefresh::NotFound);
         }
         let lock = SessionVariableMutation {
             session_id: target.session_id,
@@ -71,7 +110,7 @@ impl HookRows<'_> {
         let refreshed = self.pool
             .transaction(Some(&lock), async |tx| -> Result<_, SessionVariableError> {
                 let Some(row) = locked_row(tx, target.session_id).await?.filter(|row| target.matches(row)) else {
-                    return Ok(None);
+                    return Ok(CompactRefresh::NotFound);
                 };
                 let status = row.status.as_deref();
                 let (patch, compact) = match input.kind {
@@ -92,16 +131,17 @@ impl HookRows<'_> {
                             (marked, marked)
                         }).await?;
                         if status == Some("expired") && !marked {
-                            return Ok(None);
+                            return Ok(CompactRefresh::Unreconciled);
                         }
                         let new_transcript = input.accepted_transcript_path.is_some_and(|path|
                             row.transcript_path.as_deref() != Some(path));
                         if status == Some("active") && !marked && !new_transcript {
-                            return Ok(Some(row));
+                            return Ok(CompactRefresh::Activated(Box::new(row)));
                         }
                         (None, true)
                     }
-                    _ => return Ok(None),
+                    _ if status == Some("deleted") => return Ok(CompactRefresh::Deleted),
+                    _ => return Ok(CompactRefresh::Unreconciled),
                 };
 
                 let now = Utc::now();
@@ -115,11 +155,14 @@ impl HookRows<'_> {
                         updated_at = $5 WHERE id = $1",
                     &[&row.id, &input.accepted_transcript_path, &patch, &compact, &now],
                 ).await?;
-                Ok(self.updated_status_row(tx, &row, Some("active"), now).await?)
+                let updated = self.updated_status_row(tx, &row, Some("active"), now).await?;
+                Ok(updated.map_or(CompactRefresh::NotFound, |row| {
+                    CompactRefresh::Activated(Box::new(row))
+                }))
             })
             .await
             .map_err(DomainError::internal)?;
-        if canonical_compact && let Some(row) = &refreshed {
+        if canonical_compact && let CompactRefresh::Activated(row) = &refreshed {
             self.apply_cache_refresh(HookCacheRefresh::for_row(row))
                 .await;
         }

@@ -1,4 +1,4 @@
-use super::{Pool, PoolError};
+use super::{Pool, PoolError, TransactionError};
 use tokio_postgres::{Error, Row, SimpleQueryMessage, types::ToSql};
 
 /// One verified pool checkout for session-level work.
@@ -15,6 +15,22 @@ impl Pool {
         Ok(DedicatedSession {
             client: Some(self.get().await?),
         })
+    }
+
+    /// Reserve a session holding the session-level advisory lock on `key`, or `None` when
+    /// another session holds it. The refused connection goes back to the pool, so a caller that
+    /// waits between tries holds none.
+    pub async fn try_locked_dedicated_session(
+        &self,
+        key: &str,
+    ) -> Result<Option<DedicatedSession>, TransactionError> {
+        // Dedicated until the server answers: a call dropped before then may have the lock.
+        let mut session = self.dedicated_session().await?;
+        if session.try_session_lock(key).await? {
+            return Ok(Some(session));
+        }
+        drop(session.client.take());
+        Ok(None)
     }
 }
 
@@ -53,7 +69,8 @@ impl DedicatedSession {
             .try_get(0)
     }
 
-    fn client(&self) -> &deadpool_postgres::Client {
+    /// The session's connection, for reads that take a client.
+    pub fn client(&self) -> &tokio_postgres::Client {
         // Only Drop takes the checkout, after all borrows of self have ended.
         self.client
             .as_ref()

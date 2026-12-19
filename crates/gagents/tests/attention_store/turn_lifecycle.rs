@@ -527,6 +527,58 @@ async fn resolve_wait_protects_ambiguous_tokens_and_recomputes_the_remaining_wai
     Ok(())
 }
 
+/// The token is the JSON-RPC id text the Codex app-server annotation gives both events.
+#[tokio::test]
+async fn codex_approval_under_its_json_rpc_id_goes_from_open_to_resolving() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let pool = fixture_pool(fixture.database.url())?;
+    let session = seed_session(&fixture, "idle").await?;
+    begin_turn(&pool, session, evidence("turn", 10), status_sink()).await?;
+
+    let entered = enter_wait(
+        &pool,
+        session,
+        WaitKind::Approval,
+        "7",
+        TurnEvidence {
+            request_id: Some("item".into()),
+            ..evidence("turn", 11)
+        },
+        status_sink(),
+    )
+    .await?;
+    assert!(entered.applied);
+    let (status, payload) = stored_turn(&fixture, session).await?;
+    assert_eq!(status, "awaiting_approval");
+    assert_eq!(
+        payload.expect("persisted turn lifecycle")["turn_lifecycle"]["outstanding_wait_tokens"],
+        json!([{"token": "7", "kind": "approval", "state": "open", "request_id": "item"}])
+    );
+
+    // The notification carries no turn key.
+    let resolved = resolve_wait(
+        &pool,
+        session,
+        "7",
+        WaitResolution::Ambiguous,
+        TurnEvidence {
+            provider_turn_key: None,
+            request_id: Some("7".into()),
+            ..evidence("turn", 12)
+        },
+        status_sink(),
+    )
+    .await?;
+    assert!(resolved.applied);
+    let (status, payload) = stored_turn(&fixture, session).await?;
+    assert_eq!(status, "awaiting_approval");
+    assert_eq!(
+        payload.expect("persisted turn lifecycle")["turn_lifecycle"]["outstanding_wait_tokens"],
+        json!([{"token": "7", "kind": "approval", "state": "resolving", "request_id": "item"}])
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn resolve_wait_ignores_unknown_tokens_and_stale_evidence_and_abandons_exact_waits()
 -> Result<()> {

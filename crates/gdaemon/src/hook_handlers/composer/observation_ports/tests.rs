@@ -278,6 +278,14 @@ fn a_denied_call_releases_its_claim_so_the_next_git_call_begins() -> anyhow::Res
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("the checkout path is not UTF-8"))?;
     run(json!({}), async |pool| {
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                 VALUES ($1, $2, $3)",
+                &[&HUB, &PROJECT, &root],
+            )
+            .await?;
         let deadline = Instant::now() + Duration::from_secs(30);
         let reads = HookFactReads::new(
             Arc::clone(&pool),

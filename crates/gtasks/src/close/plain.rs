@@ -1,0 +1,87 @@
+//! The close without Git evidence or task protections, behind `POST /api/tasks/{id}/close`
+//! (`src/gobby/storage/tasks/_transitions_facade.py:187-285`). The policy decides on the links
+//! the close would leave, and no fact names the commit.
+
+use std::path::Path;
+
+use gobby_core::daemon_git::DaemonGit;
+use gobby_core::postgres_pool::Pool;
+use serde_json::Value;
+
+use super::envelope::extend_linked;
+use super::envelope_git::Git;
+use super::{CloseRefusal, CloseRequest, Terms, commit_close_on, row_error};
+use crate::closure::ClosureEvaluator;
+
+/// The commit a close links, already resolved in the project's checkout.
+pub(crate) struct ClosingCommit<'a> {
+    /// The SHA as the caller gave it, which `closed_commit_sha` keeps.
+    pub given: &'a str,
+    /// Git's canonical short SHA, which the task's links keep.
+    pub short: &'a str,
+    pub root: &'a Path,
+}
+
+/// Close `request`'s task and link `commit` in the same transaction. A closed task is left
+/// as it is.
+pub(crate) async fn close_plain(
+    pool: &Pool,
+    mut request: CloseRequest,
+    commit: Option<ClosingCommit<'_>>,
+    evaluator: &dyn ClosureEvaluator,
+) -> Result<(), CloseRefusal> {
+    let mut before = None;
+    if let Some(commit) = &commit {
+        let Some(linked) = open_links(pool, &request.task_id).await? else {
+            return Ok(());
+        };
+        let backend = DaemonGit::new();
+        let repo = Git {
+            backend: &backend,
+            root: commit.root,
+        };
+        let mut proposed = linked.clone();
+        extend_linked(&repo, &mut proposed, commit.short).await?;
+        request.prospective_commits = Some(proposed);
+        before = Some(linked);
+    }
+    let terms = Terms {
+        evidence: None,
+        commit: commit.as_ref().map(|commit| commit.given),
+        check_protections: false,
+    };
+    // Python holds the row lock from its read of the links to the close. Here a link written
+    // before the first capture shows in this recheck, and a later one in the recapture, which
+    // compares `updated_at`.
+    commit_close_on(pool, &request, evaluator, terms, async || {
+        if before.is_some() && open_links(pool, &request.task_id).await? != before {
+            return Err(CloseRefusal::Stale(request.task_id.clone()));
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+/// The links of an open task; `None` when it is closed.
+async fn open_links(pool: &Pool, task_id: &str) -> Result<Option<Vec<String>>, CloseRefusal> {
+    pool.transaction(None, async |tx| {
+        let row = tx
+            .query_opt(
+                "SELECT closed_at IS NULL, commits FROM tasks WHERE id = $1::text::uuid",
+                &[&task_id],
+            )
+            .await?
+            .ok_or_else(|| CloseRefusal::NotFound(task_id.to_owned()))?;
+        if !row.try_get::<_, bool>(0).map_err(row_error)? {
+            return Ok(None);
+        }
+        row.try_get::<_, Option<Value>>(1)
+            .map_err(row_error)?
+            .filter(|links| !links.is_null())
+            .map_or_else(|| Ok(Vec::new()), serde_json::from_value)
+            .map(Some)
+            .map_err(|_| CloseRefusal::SnapshotUnavailable("invalid linked commit list"))
+    })
+    .await
+}
