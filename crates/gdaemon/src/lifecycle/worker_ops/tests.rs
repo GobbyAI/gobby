@@ -153,7 +153,7 @@ pub(crate) fn rig(answers: impl IntoIterator<Item = Answer>) -> Rig {
     rig_at(GENERATION, answers)
 }
 
-fn rig_at(generation: u64, answers: impl IntoIterator<Item = Answer>) -> Rig {
+pub(crate) fn rig_at(generation: u64, answers: impl IntoIterator<Item = Answer>) -> Rig {
     rig_with_read_only_ops(generation, answers, &[])
 }
 
@@ -325,6 +325,50 @@ async fn a_written_notice_wake_deadline_keeps_the_same_worker() {
                 .await,
             Ok(json!({"next": true})),
             "the pinned generation answers the next op"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_composer_op_past_its_deadline_retires_nothing() {
+    for (op, wire_op) in [
+        (ComposerOp::RecordSubmit, "composer.record_submit"),
+        (
+            ComposerOp::RecordQueuedSubmit,
+            "composer.record_queued_submit",
+        ),
+        (ComposerOp::OpenWait, "composer.open_wait"),
+        (ComposerOp::CloseWait, "composer.close_wait"),
+        (ComposerOp::Block, "composer.block"),
+    ] {
+        let mut rig = rig([Answer::Held(json!(true)), Answer::Wedged]);
+        let reply = rig
+            .ops
+            .invoke_composer(op, json!({}), Instant::now() + NEAR)
+            .await;
+        assert_eq!(reply, Err(OpError::Deadline));
+        assert_eq!(
+            rig.worker.ops(),
+            [wire_op],
+            "the composer frame was written"
+        );
+        assert!(
+            rig.retires.try_recv().is_err(),
+            "a late composer op keeps the worker"
+        );
+
+        rig.worker.release();
+        let reply = rig
+            .ops
+            .invoke(PROBE_OP, json!({}), Instant::now() + NEAR)
+            .await;
+        assert_eq!(reply, Err(OpError::Deadline));
+        assert_eq!(
+            rig.retires.try_recv(),
+            Ok(Retire {
+                generation: GENERATION
+            }),
+            "an ordinary admitted call still retires it"
         );
     }
 }
@@ -722,6 +766,54 @@ async fn an_unanswered_unadmitted_frame_retires_nothing_before_60_s() {
         })
     );
     assert_eq!(written.elapsed(), Duration::from_secs(60));
+}
+
+/// An unanswered composer op holds the link 60 s: nothing retires at 59 s, and the exchange
+/// cuts it and retires the generation at 60 s.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_composer_op_retires_the_worker_at_60_s() {
+    let mut rig = rig([Answer::Wedged]);
+    let written = Instant::now();
+    let reply = rig
+        .ops
+        .invoke_composer(ComposerOp::OpenWait, json!({}), written + NEAR)
+        .await;
+    assert_eq!(reply, Err(OpError::Deadline));
+    tokio::time::sleep_until(written + Duration::from_secs(59)).await;
+    settle().await;
+    assert!(
+        rig.retires.try_recv().is_err(),
+        "nothing retires before 60 s"
+    );
+    assert_eq!(
+        rig.retires.recv().await,
+        Some(Retire {
+            generation: GENERATION
+        })
+    );
+    assert_eq!(written.elapsed(), Duration::from_secs(60));
+}
+
+/// A composer op answered after its caller gave up but inside 60 s keeps its worker serving.
+#[tokio::test(start_paused = true)]
+async fn a_late_composer_reply_keeps_the_generation_serving() {
+    let mut rig = rig([Answer::Held(json!(true)), Answer::Reply(json!("next"))]);
+    let written = Instant::now();
+    let reply = rig
+        .ops
+        .invoke_composer(ComposerOp::OpenWait, json!({}), written + NEAR)
+        .await;
+    assert_eq!(reply, Err(OpError::Deadline));
+    tokio::time::sleep_until(written + Duration::from_secs(59)).await;
+    rig.worker.release();
+    let next = rig
+        .ops
+        .invoke(PROBE_OP, json!({}), Instant::now() + FAR)
+        .await;
+    assert_eq!(next, Ok(json!("next")));
+    tokio::time::sleep_until(written + Duration::from_secs(61)).await;
+    settle().await;
+    assert!(rig.retires.try_recv().is_err(), "the worker is kept");
 }
 
 const READ_ONLY_OP: &str = "probe.read_only";

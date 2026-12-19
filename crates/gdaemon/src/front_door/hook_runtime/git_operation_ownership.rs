@@ -12,7 +12,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
-use gobby_workflows::engine::observers::Read;
+use gobby_workflows::engine::observers::{Read, task_bindings::complete_denied};
 use gobby_workflows::engine::{FactReads, read_status_paths};
 use gobby_workflows::evidence::receipt::BackgroundReceipt;
 use serde_json::{Map, Value, json};
@@ -23,6 +23,8 @@ use uuid::Uuid;
 mod tests;
 
 const OPERATIONS_VARIABLE: &str = "git_operation_ownership";
+const BINDINGS_VARIABLE: &str = "task_tool_bindings";
+const CALLS_VARIABLE: &str = "worktree_shell_calls";
 const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 const STATUS_ARGS: &[&str] = &[
     "-c",
@@ -283,6 +285,31 @@ async fn mutate_hub_entries(
     deadline: Instant,
     change: OperationChange<'_>,
 ) -> Result<(), GitOperationError> {
+    mutate_hub_variables(pool, scope, deadline, &[OPERATIONS_VARIABLE], |variables| {
+        let mut entries = match variables.remove(OPERATIONS_VARIABLE) {
+            Some(Value::Object(entries)) => entries,
+            _ => Map::new(),
+        };
+        match change(&mut entries) {
+            Ok(true) => {
+                variables.insert(OPERATIONS_VARIABLE.to_owned(), Value::Object(entries));
+                (Ok(()), true)
+            }
+            Ok(false) => (Ok(()), false),
+            Err(error) => (Err(error), false),
+        }
+    })
+    .await
+}
+
+/// One locked write of the scope's session variables, and none when `change` reports no change.
+async fn mutate_hub_variables(
+    pool: &Pool,
+    scope: GitOperationScope,
+    deadline: Instant,
+    keys: &[&str],
+    change: impl FnOnce(&mut Map<String, Value>) -> (Result<(), GitOperationError>, bool) + Send,
+) -> Result<(), GitOperationError> {
     let lock = SessionVariableMutation {
         session_id: scope.session_id,
     };
@@ -301,28 +328,7 @@ async fn mutate_hub_entries(
             {
                 return Ok::<_, SessionVariableError>(Err(GitOperationError::Unavailable));
             }
-            mutate_in(
-                tx,
-                scope.session_id,
-                &[OPERATIONS_VARIABLE],
-                false,
-                |variables| {
-                    let mut entries = match variables.remove(OPERATIONS_VARIABLE) {
-                        Some(Value::Object(entries)) => entries,
-                        _ => Map::new(),
-                    };
-                    match change(&mut entries) {
-                        Ok(true) => {
-                            variables
-                                .insert(OPERATIONS_VARIABLE.to_owned(), Value::Object(entries));
-                            (Ok(()), true)
-                        }
-                        Ok(false) => (Ok(()), false),
-                        Err(error) => (Err(error), false),
-                    }
-                },
-            )
-            .await
+            mutate_in(tx, scope.session_id, keys, false, change).await
         }),
     )
     .await
@@ -570,14 +576,49 @@ fn pending_call(entry: &Value, execution_id: &str) -> bool {
     is_pending(entry) && entry.get("call_id").and_then(Value::as_str) == Some(execution_id)
 }
 
-/// Cancels one pending call where no checkout read is needed, such as a call the CLI denied.
-pub async fn cancel_hub_git_operation_call(
+/// Ends everything the session's variables hold open for one call the CLI denied: its Git
+/// claim, its task binding and its shared-worktree entries. One write covers them all, so a
+/// failure keeps them all. No peer is marked overlapped, because the call never ran.
+pub async fn settle_hub_denied_call(
     pool: &Pool,
     scope: GitOperationScope,
     deadline: Instant,
-    execution_id: &str,
+    source: &str,
+    call_id: &str,
 ) -> Result<(), GitOperationError> {
-    mutate_hub_entries(pool, scope, deadline, cancel_call(execution_id)).await
+    let keys = [OPERATIONS_VARIABLE, BINDINGS_VARIABLE, CALLS_VARIABLE];
+    mutate_hub_variables(pool, scope, deadline, &keys, |variables| {
+        let mut changed = variables
+            .get_mut(OPERATIONS_VARIABLE)
+            .and_then(Value::as_object_mut)
+            .is_some_and(|entries| {
+                cancel_entries(entries, |_, entry| pending_call(entry, call_id))
+            });
+        changed |= complete_denied(variables, source, call_id);
+        changed |= remove_worktree_calls(variables, call_id);
+        (Ok(()), changed)
+    })
+    .await
+}
+
+/// Removes the call's Bash entry, keyed by its id, and its edit entries, keyed
+/// `edit:<id>:<root>` as the edit owner writes them.
+fn remove_worktree_calls(variables: &mut Map<String, Value>, call_id: &str) -> bool {
+    let Some(calls) = variables
+        .get_mut(CALLS_VARIABLE)
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    let held = calls.len();
+    calls.retain(|key, call| {
+        let edit = call
+            .get("root")
+            .and_then(Value::as_str)
+            .is_some_and(|root| *key == format!("edit:{call_id}:{root}"));
+        key != call_id && !edit
+    });
+    calls.len() != held
 }
 
 fn cancel_call(execution_id: &str) -> OperationChange<'_> {

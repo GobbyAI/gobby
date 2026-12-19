@@ -1,6 +1,6 @@
 //! Dormant owners for admitted hook edits.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail, ensure};
 use gobby_core::git_child::GitExit;
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::{LockTarget, Pool, Transaction};
+use gobby_core::postgres_pool::{BoundedScope, LockTarget, Pool, Transaction};
 use gobby_core::session_variables::{SessionVariableMutation, SessionVariableTransfer, mutate_in};
 use gobby_sessions::variables::full_layered_variables;
 use gobby_workflows::engine::FactReads;
@@ -28,6 +28,10 @@ mod ledger;
 
 const SEQUENCER_REFUSAL: &str = "Sequencer recovery outside the seat's own checkout is blocked.";
 const GIT_BUDGET: Duration = Duration::from_secs(3);
+/// How long one recording keeps trying to hold its claimed task rows, and the pause between tries.
+/// With less than one pause left the budget is spent.
+const CLAIM_BUDGET: Duration = Duration::from_millis(250);
+const CLAIM_RETRY: Duration = Duration::from_millis(25);
 
 /// The identity and checkout epoch fixed by ingress admission.
 #[derive(Clone, Copy)]
@@ -254,14 +258,14 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
         let lock = SessionVariableMutation {
             session_id: scope.session,
         };
-        self.pool.transaction(Some(&lock), async |tx| -> anyhow::Result<()> {
+        self.pool.transaction_until(scope.deadline.into(), Some(&lock), async |tx| -> anyhow::Result<()> {
             admitted_workspace(tx, scope, event, true).await?;
             let variables = full_layered_variables(tx, scope.session).await?;
             let started = ledger::tool_start(&variables, event);
             if started.is_none() {
                 tracing::warn!(session_id = %scope.session, "edit has no proven tool-start task binding");
             }
-            let mut edits = Vec::new();
+            let mut observed = Vec::new();
             for (root, named) in &targets {
                 let mut paths = named.clone();
                 if !structured {
@@ -269,21 +273,17 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                     paths.retain(|path| !overlap.contains(path.as_str()));
                 }
                 let task = match started.and_then(|time| ledger::checkout_task(&variables, root, time)) {
-                    Some(task) if claim_is_current(tx, scope, task).await? => Some(task),
+                    Some(task) if claim_is_current(tx, scope.session, scope.project, task).await? => Some(task),
                     _ => None,
                 };
+                let mut eligible = Vec::new();
                 if let Some(task) = task {
-                    let mut eligible = Vec::new();
-                    for path in paths {
-                        if ledger::already_attributed(&variables, task, root, &path)
-                            || !committed_after(&reads, root, &path, edited_at).await
+                    for path in &paths {
+                        if ledger::already_attributed(&variables, task, root, path)
+                            || !committed_after(&reads, root, path, edited_at).await
                         {
-                            eligible.push(path);
+                            eligible.push(path.clone());
                         }
-                    }
-                    paths = eligible;
-                    if let Some(reason) = ledger::conflicts(&variables, Some(task), root, &paths) {
-                        bail!("{reason}");
                     }
                 }
                 // Read the content while the same session-variable lock used for persistence is held.
@@ -295,8 +295,30 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                         _ => None,
                     }
                 }).collect::<Map<_, _>>();
-                edits.push((root, named, task, paths, digests));
+                observed.push((root, named, task, paths, eligible, digests));
             }
+            // The write below needs this lock. Waiting for it while holding a task row could
+            // deadlock with a task move, which can hold the table and then wait for that row.
+            tx.execute("LOCK TABLE session_variables IN ROW EXCLUSIVE MODE", &[]).await?;
+            // Hold the claims only now, so that no writer of a task waits for the reads above.
+            let until = scope.deadline.min(Instant::now() + CLAIM_BUDGET);
+            let edits = tx.bounded_scope(until.into(), async |claims| -> anyhow::Result<_> {
+                let mut edits = Vec::new();
+                for (root, named, task, paths, eligible, digests) in observed {
+                    let task = match task {
+                        Some(task) if hold_claim(claims, scope.session, scope.project, task, until).await? => Some(task),
+                        _ => None,
+                    };
+                    let paths = if task.is_some() { eligible } else { paths };
+                    if task.is_some()
+                        && let Some(reason) = ledger::conflicts(&variables, task, root, &paths)
+                    {
+                        bail!("{reason}");
+                    }
+                    edits.push((root, named, task, paths, digests));
+                }
+                Ok(edits)
+            }).await?;
             let now = ledger::epoch(OffsetDateTime::now_utc());
             mutate_in(tx, scope.session, EDIT_KEYS, false, |variables| {
                 let original = variables.clone();
@@ -310,13 +332,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 }
                 ((), *variables != original)
             }).await?;
-            tx.execute(
-                "UPDATE sessions SET had_edits = true WHERE id = $1 AND had_edits IS DISTINCT FROM true
-                 AND EXISTS (SELECT 1 FROM tasks WHERE claimed_by_session_id = $1
-                             AND project_id = $2 AND closed_at IS NULL)",
-                &[&scope.session, &scope.project],
-            ).await?;
-            Ok(())
+            mark_had_edits(tx, scope.session, scope.project).await
         }).await?;
         // The paths came from this checkout epoch. Publish only after the locked
         // admission check and ledger transaction have both succeeded.
@@ -536,18 +552,152 @@ async fn registered_roots(
     Ok(rows.into_iter().map(|row| row.get("root")).collect())
 }
 
+/// The paths a settled shell call changed in one checkout.
+pub(crate) struct SettledEdits<'a> {
+    pub(crate) session: Uuid,
+    pub(crate) project: Uuid,
+    pub(crate) root: &'a str,
+    pub(crate) paths: &'a BTreeSet<String>,
+    /// The content of each readable path, read under the session-variable lock. `None` is a
+    /// deleted path.
+    pub(crate) digests: &'a BTreeMap<String, Option<String>>,
+    pub(crate) started_at: Option<f64>,
+    pub(crate) edited_at: f64,
+}
+
+/// Records settled shell edits for the task selected when the call started, or as unclaimed.
+/// The caller holds the session-variable lock. If another claimed task of the session edits
+/// any of the paths live, nothing is recorded. The task's row stays locked until `tx` ends.
+pub(crate) async fn record_settled_edits(
+    tx: &Transaction<'_>,
+    edits: SettledEdits<'_>,
+) -> anyhow::Result<()> {
+    let SettledEdits {
+        session,
+        project,
+        root,
+        ..
+    } = edits;
+    let variables = full_layered_variables(tx, session).await?;
+    let selected = edits
+        .started_at
+        .and_then(|time| ledger::checkout_task(&variables, root, time));
+    let until = Instant::now() + CLAIM_BUDGET;
+    let task = tx
+        .bounded_scope(until.into(), async |claims| -> anyhow::Result<_> {
+            Ok(match selected {
+                Some(task) if hold_claim(claims, session, project, task, until).await? => {
+                    Some(task)
+                }
+                _ => None,
+            })
+        })
+        .await?;
+    if edits.started_at.is_some() && task.is_none() {
+        tracing::warn!(session_id = %session, "shell edit has no owned task selection at tool start");
+    }
+    let paths: Vec<_> = edits.paths.iter().cloned().collect();
+    if task.is_some() && ledger::conflicts(&variables, task, root, &paths).is_some() {
+        tracing::warn!(session_id = %session, "shell edit belongs to another claimed task; not recorded");
+        return Ok(());
+    }
+    let digests = edits
+        .digests
+        .iter()
+        .map(|(path, digest)| (path.clone(), json!(digest)))
+        .collect();
+    let now = ledger::epoch(OffsetDateTime::now_utc());
+    mutate_in(tx, session, EDIT_KEYS, false, |variables| {
+        ledger::record_paths(
+            variables,
+            task,
+            root,
+            &paths,
+            &digests,
+            edits.edited_at,
+            now,
+        );
+        ((), true)
+    })
+    .await?;
+    mark_had_edits(tx, session, project).await
+}
+
+async fn mark_had_edits(tx: &Transaction<'_>, session: Uuid, project: Uuid) -> anyhow::Result<()> {
+    tx.execute(
+        "UPDATE sessions SET had_edits = true WHERE id = $1 AND had_edits IS DISTINCT FROM true
+         AND EXISTS (SELECT 1 FROM tasks WHERE claimed_by_session_id = $1
+                     AND project_id = $2 AND closed_at IS NULL)",
+        &[&session, &project],
+    )
+    .await?;
+    Ok(())
+}
+
+const CLAIM: &str = "SELECT id FROM tasks WHERE id = $1 AND project_id = $2
+     AND claimed_by_session_id = $3 AND closed_at IS NULL";
+
+/// An unlocked read: the claim can end at any time after it.
 async fn claim_is_current(
     tx: &Transaction<'_>,
-    scope: HookEditScope,
+    session: Uuid,
+    project: Uuid,
     task: &str,
 ) -> anyhow::Result<bool> {
     let Ok(task) = Uuid::parse_str(task) else {
         return Ok(false);
     };
-    Ok(tx.query_opt(
-        "SELECT id FROM tasks WHERE id = $1 AND project_id = $2 AND claimed_by_session_id = $3 AND closed_at IS NULL",
-        &[&task, &scope.project, &scope.session],
-    ).await?.is_some())
+    Ok(tx
+        .query_opt(CLAIM, &[&task, &project, &session])
+        .await?
+        .is_some())
+}
+
+/// Whether `session` claims `task`, its row then locked until `tx` ends. False when the claim is
+/// gone, or when `until` is spent first, for example while another writer holds the row. A spent
+/// `until` sends no query, and a query that outlasts it fails, so `tx` rolls back.
+///
+/// The row lock is never waited for: a claim release locks the task row before the
+/// session-variable lock that the caller holds, so a wait could deadlock. Each try must see
+/// what has committed since the last, so `tx` must be READ COMMITTED. At a stricter level the
+/// claim is refused or the transaction fails.
+async fn hold_claim(
+    claims: &BoundedScope<'_, '_>,
+    session: Uuid,
+    project: Uuid,
+    task: &str,
+    until: Instant,
+) -> anyhow::Result<bool> {
+    let Ok(id) = Uuid::parse_str(task) else {
+        return Ok(false);
+    };
+    let hold = format!("{CLAIM} FOR SHARE SKIP LOCKED");
+    let spent = || until.saturating_duration_since(Instant::now()) < CLAIM_RETRY;
+    while !spent() {
+        if claims
+            .query_opt(&hold, &[&id, &project, &session])
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        if spent() {
+            break;
+        }
+        if claims
+            .query_opt(CLAIM, &[&id, &project, &session])
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        if spent() {
+            break;
+        }
+        tokio::time::sleep(CLAIM_RETRY).await;
+    }
+    tracing::warn!(session_id = %session, task_id = %id, "no time left to hold the claimed task row; recording the edit as unclaimed");
+    Ok(false)
 }
 
 async fn committed_after(reads: &dyn FactReads, root: &str, path: &str, event_time: f64) -> bool {

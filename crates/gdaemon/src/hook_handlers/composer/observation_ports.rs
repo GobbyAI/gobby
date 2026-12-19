@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::provider_recovery::{WakeBinding, still_admitted};
 use crate::{
     front_door::hook_runtime::git_operation_ownership::{
-        GitOperationScope, cancel_hub_git_operation_call,
+        GitOperationScope, settle_hub_denied_call,
     },
     hook_handlers::{
         observation::{ObservationPorts, TurnEffect},
@@ -25,7 +25,7 @@ use crate::{
 mod tests;
 
 /// The longest a denial waits on the pool and the session's variable lock.
-const GIT_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+const DENIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub trait UsageBroadcast: Sync {
     fn publish<'a>(&'a self, binding: WakeBinding<'a>, model: Option<&'a str>) -> BoxFut<'a, ()>;
@@ -107,7 +107,7 @@ impl ObservationPorts for NativeObservation<'_> {
         }
     }
 
-    async fn cancel_git_operation(&self, session: Uuid, call_id: &str) {
+    async fn settle_denied_call(&self, session: Uuid, call_id: &str) {
         let Some(binding) = self.checked_binding(session).await else {
             return;
         };
@@ -115,12 +115,12 @@ impl ObservationPorts for NativeObservation<'_> {
             session_id: binding.session,
             machine_id: binding.scope.machine_id,
         };
-        let deadline = Instant::now() + GIT_CANCEL_TIMEOUT;
-        if cancel_hub_git_operation_call(self.pool, scope, deadline, call_id)
+        let deadline = Instant::now() + DENIAL_TIMEOUT;
+        if settle_hub_denied_call(self.pool, scope, deadline, binding.source, call_id)
             .await
             .is_err()
         {
-            tracing::warn!("Could not cancel the Git operation claim of a denied call");
+            tracing::warn!("Could not settle a denied call");
         }
     }
 

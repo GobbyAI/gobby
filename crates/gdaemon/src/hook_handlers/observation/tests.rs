@@ -12,7 +12,7 @@ const SESSION: &str = "00000000-0000-0000-0000-000000000007";
 enum Call {
     Observe(String, Option<String>, Option<String>),
     Turn(TurnEffect),
-    CancelGit(String),
+    SettleDenied(String),
     ResolveModel(SessionSource, String),
     RecordModel(String),
     Usage(i64, i64, i64, i64, Option<String>),
@@ -65,9 +65,9 @@ impl ObservationPorts for Recorder {
         self.record(Call::Turn(effect));
     }
 
-    async fn cancel_git_operation(&self, session: Uuid, call_id: &str) {
+    async fn settle_denied_call(&self, session: Uuid, call_id: &str) {
         assert_eq!(session, Uuid::from_u128(7));
-        self.record(Call::CancelGit(call_id.into()));
+        self.record(Call::SettleDenied(call_id.into()));
     }
 
     async fn resolve_model(&self, source: SessionSource, name: &str) -> Option<String> {
@@ -232,7 +232,7 @@ async fn recorded_permission_events_dispatch_the_correlated_request() {
         &[
             observation("PERMISSION_DENIED", Some(SESSION), None),
             Call::Turn(TurnEffect::Resolve(WaitResolution::Abandoned)),
-            Call::CancelGit("toolu_03".into()),
+            Call::SettleDenied("toolu_03".into()),
         ],
     );
 }
@@ -259,7 +259,7 @@ async fn permission_denied_cancels_only_the_call_its_own_payload_names() {
         permission_denied(&mut hook, &ports).await,
         &[
             observation("PERMISSION_DENIED", Some(SESSION), None),
-            Call::CancelGit("toolu_03".into()),
+            Call::SettleDenied("toolu_03".into()),
         ],
     );
 }
