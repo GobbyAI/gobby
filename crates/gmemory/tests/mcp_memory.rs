@@ -211,16 +211,16 @@ async fn get_memory_records_access() {
         &db,
         format!(
             "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id, updated_at,
-                                closed_at)
+                                closed_at, closed_reason)
              VALUES
                 ('{older}', '{PROJECT}', 'Older claim', 1, '{SESSION}', '2026-01-01T00:00:00Z',
-                 NULL),
+                 NULL, NULL),
                 ('{newest}', '{ELSEWHERE}', 'Newest claim', 1, '{SESSION}', '2026-01-02T00:00:00Z',
-                 NULL),
+                 NULL, NULL),
                 ('{unrelated}', '{PROJECT}', 'Not theirs', 2, '{OTHER_SESSION}',
-                 '2026-01-03T00:00:00Z', NULL),
+                 '2026-01-03T00:00:00Z', NULL, NULL),
                 ('{closed}', '{PROJECT}', 'Closed claim', 3, '{SESSION}', '2026-01-04T00:00:00Z',
-                 '2026-01-04T00:00:00Z');"
+                 '2026-01-04T00:00:00Z', 'fixture');"
         ),
     )
     .await;
