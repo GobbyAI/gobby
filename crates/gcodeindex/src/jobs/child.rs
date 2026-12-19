@@ -96,7 +96,7 @@ fn names_missing_project(text: &str) -> bool {
 }
 
 /// Python's `_typed_gcode_error`: the last line that is a JSON object with a string `error`.
-fn typed_error(text: &str) -> Option<String> {
+pub(super) fn typed_error(text: &str) -> Option<String> {
     text.lines().rev().find_map(|line| {
         let line = line.trim();
         if !line.starts_with('{') {
