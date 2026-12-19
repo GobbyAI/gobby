@@ -1,8 +1,9 @@
 //! Dormant read-only transcript cursors and turn observation.
 //!
-//! The behavior is Python's `transcript_cursor.py` and `transcript_interrupt.py`. Files
-//! open as regular files only, so a symbolic link is refused where Python follows it. On
-//! platforms without device and inode numbers a replaced file is noticed only when it is
+//! The behavior is Python's `transcript_cursor.py` and `transcript_interrupt.py`. A
+//! transcript opens only inside its source's own folder, which stays held while the cursor
+//! lives, and only as a regular file, so a symbolic link is refused where Python follows it.
+//! On platforms without device and inode numbers a replaced file is noticed only when it is
 //! shorter than the cursor's position.
 
 use std::fs::{File, Metadata};
@@ -12,12 +13,10 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::Value;
 
-use crate::transcript_mirror::{Effect, MirrorError};
 use crate::transcript_service::expand_user;
 use crate::transcripts::index::file_identity;
 use crate::transcripts::paths::TranscriptFolders;
-use crate::transcripts::raw_read::open_regular_io;
-use crate::turn_interrupt::TurnInterruptObserver;
+use crate::transcripts::raw_read::{ConfinedPrimary, TranscriptReferenceError};
 
 const TURN_STATE_TAIL_BYTES: usize = 64 * 1024;
 const PROMPT_TAIL_BYTES: usize = 256 * 1024;
@@ -48,7 +47,10 @@ pub enum CursorError {
 
 /// A fresh-record cursor pinned to one transcript identity.
 pub struct TailCursor {
-    path: PathBuf,
+    /// The transcript, its folder held.
+    transcript: ConfinedPrimary,
+    /// The file read, in the transcript's folder: the transcript itself or a file beside it.
+    file: PathBuf,
     identity: (u64, u64),
     offset: u64,
     buffer: Vec<u8>,
@@ -58,21 +60,45 @@ pub struct TailCursor {
 }
 
 impl TailCursor {
-    /// Opens a cursor at the current end of a readable transcript.
+    /// Opens a cursor at the current end of a readable transcript of `source`.
     pub fn at_eof(
-        _folders: &TranscriptFolders,
-        _source: &str,
+        folders: &TranscriptFolders,
+        source: &str,
         path: Option<&Path>,
     ) -> Result<Self, CursorError> {
         let path = expand_path(given_path(path)?);
-        let (identity, offset, discard_partial) = inspect_end(&path).map_err(CursorError::Open)?;
+        Self::beside(folders, source, &path, path.clone())
+    }
+
+    /// Opens a cursor at the current end of `file`, a file in the folder of `transcript`, a
+    /// transcript of `source`.
+    fn beside(
+        folders: &TranscriptFolders,
+        source: &str,
+        transcript: &Path,
+        file: PathBuf,
+    ) -> Result<Self, CursorError> {
+        let transcript = folders
+            .confine(source, transcript)
+            .map_err(confinement_error)?;
+        let opened = transcript
+            .file()
+            .open_beside(&file)
+            .map_err(CursorError::Open)?;
+        let (identity, offset, discard_partial) = inspect_end(opened).map_err(CursorError::Open)?;
         Ok(Self {
-            path,
+            transcript,
+            file,
             identity,
             offset,
             buffer: Vec::new(),
             discard_partial,
         })
+    }
+
+    /// A new open of the file by name in the held folder.
+    fn open(&self) -> io::Result<File> {
+        self.transcript.file().open_beside(&self.file)
     }
 
     pub fn offset(&self) -> u64 {
@@ -110,12 +136,15 @@ impl TailCursor {
         max_bytes: Option<usize>,
         required_key: Option<&str>,
     ) -> Result<Vec<Value>, CursorError> {
-        read_tail(
-            &self.path,
-            max_bytes.unwrap_or(TURN_STATE_TAIL_BYTES),
-            required_key,
-        )
-        .map_err(CursorError::Read)
+        self.open()
+            .and_then(|file| {
+                read_tail(
+                    file,
+                    max_bytes.unwrap_or(TURN_STATE_TAIL_BYTES),
+                    required_key,
+                )
+            })
+            .map_err(CursorError::Read)
     }
 
     /// Returns the latest Claude prompt when it was consumed from the queue. File order
@@ -162,19 +191,19 @@ impl TailCursor {
             .any(|record| record["type"] == kind))
     }
 
+    /// Reads what was appended. The name is opened afresh in the held folder before and
+    /// after the read, so a file replaced under the same name is noticed.
     fn read_appended(&mut self) -> Result<Vec<u8>, CursorError> {
-        let path_metadata = || std::fs::metadata(&self.path).map_err(CursorError::Read);
-        self.check(&path_metadata()?, self.offset)?;
-        let mut file = open_regular_io(&self.path).map_err(CursorError::Read)?;
-        let handle_metadata = |file: &File| file.metadata().map_err(CursorError::Read);
-        self.check(&handle_metadata(&file)?, self.offset)?;
+        let metadata = |file: &File| file.metadata().map_err(CursorError::Read);
+        let mut file = self.open().map_err(CursorError::Read)?;
+        self.check(&metadata(&file)?, self.offset)?;
         let mut chunk = Vec::new();
         file.seek(SeekFrom::Start(self.offset))
             .and_then(|_| file.read_to_end(&mut chunk))
             .map_err(CursorError::Read)?;
         let end = self.offset + chunk.len() as u64;
-        self.check(&handle_metadata(&file)?, end)?;
-        self.check(&path_metadata()?, end)?;
+        self.check(&metadata(&file)?, end)?;
+        self.check(&metadata(&self.open().map_err(CursorError::Read)?)?, end)?;
         self.offset = end;
         Ok(chunk)
     }
@@ -222,17 +251,17 @@ impl TurnObserver {
         path: Option<&Path>,
         observation: TurnObservation,
     ) -> Result<Option<Self>, CursorError> {
-        let at_eof = |path: Option<&Path>| TailCursor::at_eof(folders, source, path);
         let (provider, cursor) = match source {
-            "claude" => (Provider::Claude, at_eof(path)?),
-            "codex" => (Provider::Codex, at_eof(path)?),
+            "claude" => (Provider::Claude, TailCursor::at_eof(folders, source, path)?),
+            "codex" => (Provider::Codex, TailCursor::at_eof(folders, source, path)?),
             "grok" => {
-                let transcript = given_path(path)?;
+                let transcript = expand_path(given_path(path)?);
                 if transcript.file_name().is_none() {
                     return Err(CursorError::NoPath);
                 }
                 let events = transcript.with_file_name(GROK_EVENTS_FILENAME);
-                (Provider::Grok, at_eof(Some(&events))?)
+                let cursor = TailCursor::beside(folders, source, &transcript, events)?;
+                (Provider::Grok, cursor)
             }
             _ => return Ok(None),
         };
@@ -310,37 +339,21 @@ pub(crate) fn latest_lifecycle_interrupt(source: Option<&str>, lines: &[String])
     }
 }
 
-/// The direct transcript implementation of the existing interrupt port.
-pub struct TranscriptTurnInterrupt;
-
-impl TurnInterruptObserver for TranscriptTurnInterrupt {
-    fn turn_interrupt_initiated<'a>(
-        &'a self,
-        source: Option<&'a str>,
-        transcript_path: Option<&'a Path>,
-    ) -> Effect<'a, bool> {
-        let reduce = match source {
-            Some("claude") => claude_turn_interrupted as fn(&[Value]) -> bool,
-            Some("codex") => codex_turn_interrupted,
-            _ => return Box::pin(async { Ok(false) }),
-        };
-        let path = transcript_path.map(Path::to_path_buf);
-        Box::pin(async move {
-            let Some(path) = path else {
-                return Ok(false);
-            };
-            tokio::task::spawn_blocking(move || {
-                read_tail(&path, PROMPT_TAIL_BYTES, None).is_ok_and(|records| reduce(&records))
-            })
-            .await
-            .map_err(|error| MirrorError::Failed(error.to_string()))
-        })
-    }
-}
-
 fn given_path(path: Option<&Path>) -> Result<&Path, CursorError> {
     path.filter(|path| !path.to_string_lossy().trim().is_empty())
         .ok_or(CursorError::NoPath)
+}
+
+/// A missing or unreadable transcript is unavailable, as before confinement; any other
+/// refusal names no path.
+fn confinement_error(error: TranscriptReferenceError) -> CursorError {
+    match error {
+        TranscriptReferenceError::Missing => CursorError::Open(io::ErrorKind::NotFound.into()),
+        TranscriptReferenceError::Unreadable(error) => CursorError::Open(error),
+        TranscriptReferenceError::NoTranscript
+        | TranscriptReferenceError::OutsideRoots
+        | TranscriptReferenceError::ForeignMachine => CursorError::Refused,
+    }
 }
 
 fn expand_path(path: &Path) -> PathBuf {
@@ -349,8 +362,7 @@ fn expand_path(path: &Path) -> PathBuf {
 }
 
 /// The file's identity, its size, and whether it ends inside a record.
-fn inspect_end(path: &Path) -> io::Result<((u64, u64), u64, bool)> {
-    let mut file = open_regular_io(path)?;
+fn inspect_end(mut file: File) -> io::Result<((u64, u64), u64, bool)> {
     let metadata = file.metadata()?;
     let mut partial = false;
     if metadata.len() > 0 {
@@ -361,8 +373,11 @@ fn inspect_end(path: &Path) -> io::Result<((u64, u64), u64, bool)> {
     Ok((file_identity(&metadata), metadata.len(), partial))
 }
 
-fn read_tail(path: &Path, max_bytes: usize, required_key: Option<&str>) -> io::Result<Vec<Value>> {
-    let mut file = open_regular_io(path)?;
+fn read_tail(
+    mut file: File,
+    max_bytes: usize,
+    required_key: Option<&str>,
+) -> io::Result<Vec<Value>> {
     let start = file
         .seek(SeekFrom::End(0))?
         .saturating_sub(max_bytes as u64);
@@ -479,47 +494,8 @@ fn claude_lifecycle_interrupt(record: &Value) -> Option<bool> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Marker {
-    Assistant,
     Interrupt,
     Prompt,
-    Other,
-}
-
-fn claude_marker(record: &Value) -> Option<Marker> {
-    match record["type"].as_str()? {
-        "assistant" => return Some(Marker::Assistant),
-        "user" => {}
-        _ => return None,
-    }
-    if claude_interrupt(record) {
-        return Some(Marker::Interrupt);
-    }
-    let has_tool_result = record["message"]["content"]
-        .as_array()
-        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"));
-    if has_tool_result {
-        return None;
-    }
-    Some(if claude_texts(record).is_empty() {
-        Marker::Other
-    } else {
-        Marker::Prompt
-    })
-}
-
-/// The newest record that is not the assistant's decides: an interruption, or a prompt
-/// written directly after one.
-fn claude_turn_interrupted(records: &[Value]) -> bool {
-    let mut markers = records
-        .iter()
-        .rev()
-        .filter_map(claude_marker)
-        .skip_while(|marker| *marker == Marker::Assistant);
-    match markers.next() {
-        Some(Marker::Interrupt) => true,
-        Some(Marker::Prompt) => markers.next() == Some(Marker::Interrupt),
-        _ => false,
-    }
 }
 
 fn codex_marker(record: &Value) -> Option<Marker> {
@@ -531,23 +507,4 @@ fn codex_marker(record: &Value) -> Option<Marker> {
         "task_started" => Some(Marker::Prompt),
         _ => None,
     }
-}
-
-/// Whether the latest Codex turn started directly after an aborted one. A rollout
-/// without turn starts uses its user messages as the starts.
-fn codex_turn_interrupted(records: &[Value]) -> bool {
-    let mut markers: Vec<Marker> = records.iter().filter_map(codex_marker).collect();
-    if !markers.contains(&Marker::Prompt) {
-        markers = records
-            .iter()
-            .filter_map(|record| {
-                let payload = &record["payload"];
-                let user_message = record["type"] == "response_item"
-                    && payload["type"] == "message"
-                    && payload["role"] == "user";
-                codex_marker(record).or_else(|| user_message.then_some(Marker::Prompt))
-            })
-            .collect();
-    }
-    markers.ends_with(&[Marker::Interrupt, Marker::Prompt])
 }

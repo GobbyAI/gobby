@@ -240,6 +240,8 @@ struct Session {
     project_id: Option<Uuid>,
     session_type: String,
     terminal_context: Option<Value>,
+    machine_id: Uuid,
+    source: String,
     transcript_path: Option<String>,
 }
 
@@ -255,7 +257,8 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         };
         client
             .query_opt(
-                "SELECT project_id, session_type, terminal_context::text, transcript_path
+                "SELECT project_id, session_type, terminal_context::text, transcript_path,
+                        machine_id, source
                  FROM sessions WHERE id = $1::text::uuid",
                 &[&id],
             )
@@ -271,6 +274,8 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                         .map(serde_json::from_str)
                         .transpose()?,
                     transcript_path: row.try_get(3)?,
+                    machine_id: row.try_get(4)?,
+                    source: row.try_get(5)?,
                 })
             })
             .transpose()
@@ -361,7 +366,11 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             });
         }
         let transcript_error = match transcript::capture(
-            session.as_ref().map(|row| row.transcript_path.as_deref()),
+            session.as_ref().map(|row| transcript::Stored {
+                machine: row.machine_id,
+                source: &row.source,
+                path: row.transcript_path.as_deref(),
+            }),
             args.lines,
             (self.transcripts)(),
         )

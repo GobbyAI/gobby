@@ -544,6 +544,30 @@ fn no_queued_prompt_comes_from_outside_the_claude_folder() -> anyhow::Result<()>
     })
 }
 
+/// The Stop lane reads only the transcript itself, so a subagent folder linked out of every root,
+/// which it never walks, hides no queued prompt.
+#[cfg(unix)]
+#[test]
+fn a_subagent_folder_linked_out_of_the_roots_is_never_walked() -> anyhow::Result<()> {
+    run(PLAIN, async |fixture| {
+        let stop = fixture.stop(&rig([]))?;
+        std::fs::write(&fixture.transcript, queued_record())?;
+        let session = fixture.transcript.with_extension("");
+        std::fs::create_dir_all(&session)?;
+        let elsewhere = fixture.handles.user_home.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere)?;
+        std::fs::write(elsewhere.join("agent-a.jsonl"), queued_record())?;
+        std::os::unix::fs::symlink(&elsewhere, session.join("subagents"))?;
+        let expected = QueuedPromptObservation {
+            provider_turn_key: "queued-prompt".into(),
+            submitted_at: DateTime::from_timestamp(1_767_323_045, 0).context("a fixture time")?,
+        };
+        let prompt = stop.runtime.terminal.queued_prompt(binding()).await?;
+        assert_eq!(prompt, Some(expected));
+        Ok(())
+    })
+}
+
 #[test]
 fn the_queued_prompt_comes_from_the_admitted_session_transcript() -> anyhow::Result<()> {
     run(PLAIN, async |fixture| {

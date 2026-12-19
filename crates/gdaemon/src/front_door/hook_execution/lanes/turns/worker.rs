@@ -387,7 +387,8 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
     }
 
     /// The latest queued prompt in the bound session's transcript, read only for keyed Claude
-    /// evidence. An unreadable transcript has none, as in Python.
+    /// evidence of a session on this hub's machine, and only inside the source's own folder. An
+    /// unreadable or refused transcript has none, as an unreadable one has in Python.
     async fn queued_prompt(
         &self,
         binding: WakeBinding<'_>,
@@ -396,7 +397,8 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
         if evidence.source != "claude" || evidence.provider_turn_key.is_none() {
             return None;
         }
-        let transcripts = (self.transcripts)()?;
+        let transcripts = (self.transcripts)()
+            .filter(|transcripts| transcripts.hub == binding.scope.machine_id)?;
         let path = self.transcript_path(binding).await?;
         let source = binding.source.to_owned();
         let (provider_turn_key, submitted_at) = tokio::task::spawn_blocking(move || {

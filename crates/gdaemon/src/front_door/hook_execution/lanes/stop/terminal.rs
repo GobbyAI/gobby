@@ -1,7 +1,7 @@
 //! The stop runtime's terminal: the lanes' turn composer and worker handoff, and the queued prompt
 //! the admitted session's own transcript holds.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
@@ -15,7 +15,6 @@ use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::tail_cursor::TailCursor;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::transcripts::paths::TranscriptFolders;
-use gobby_sessions::transcripts::raw_read::{TranscriptReference, TranscriptRoots};
 use gobby_terminals::composer_ledger::BlockReason;
 use gobby_workflows::event::{HookEvent, WaitResolution};
 use tokio::sync::watch;
@@ -58,8 +57,8 @@ impl LaneStopTerminal {
 
 impl StopTerminal for LaneStopTerminal {
     /// Reads only Claude transcripts, as Python does (turn_lifecycle.py:629-655). The session row
-    /// proves the admission and names the path, which must resolve inside a transcript folder. No
-    /// error names a path or carries transcript text.
+    /// proves the admission and names the path, which is read only for a row of this hub's machine
+    /// and only inside the Claude folder. No error names a path or carries transcript text.
     fn queued_prompt<'a>(
         &'a self,
         binding: WakeBinding<'a>,
@@ -80,26 +79,21 @@ impl StopTerminal for LaneStopTerminal {
             let Some(row) = row else {
                 return Ok(None);
             };
-            let (folders, archive_dir) = {
+            // Before any file call: only a row of this hub's machine is read.
+            if self.hub.is_nil() || row.machine_id != self.hub {
+                return Err(anyhow!("the session transcript is unavailable"));
+            }
+            let folders = {
                 let config = self.config.borrow();
-                (
-                    TranscriptFolders::new(&self.user_home, Some(&config)),
-                    self.transcripts.archive_root(Some(&config)),
-                )
+                TranscriptFolders::new(&self.user_home, Some(&config))
             };
-            let hub = self.hub;
             let permit = Arc::clone(self.transcripts.permits())
                 .acquire_owned()
                 .await?;
             let prompt = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                let roots = TranscriptRoots {
-                    transcript_roots: &folders.roots(),
-                    archive_dir: &archive_dir,
-                };
-                let transcript = TranscriptReference::from_session_row(&row, hub, &roots)
-                    .map_err(|_| anyhow!("the session transcript is unavailable"))?;
-                TailCursor::at_eof(&folders, &row.source, Some(&transcript.primary))
+                let path = row.transcript_path.as_deref().map(Path::new);
+                TailCursor::at_eof(&folders, &row.source, path)
                     .and_then(|cursor| cursor.latest_queued_prompt())
                     .context("the session transcript could not be read")
             })

@@ -67,6 +67,21 @@ impl HubTranscripts {
             .transcripts()?
             .hub_transcripts(Some(&services.config_epoch()))
     }
+
+    /// Opens `path`, a transcript of `source` stored by a row of `machine`. Another machine's
+    /// row is refused before any file call; otherwise the path must open inside that source's
+    /// own folder.
+    pub fn open(
+        &self,
+        machine: Uuid,
+        source: &str,
+        path: &Path,
+    ) -> Result<fs::File, TranscriptReferenceError> {
+        if machine != self.hub {
+            return Err(TranscriptReferenceError::ForeignMachine);
+        }
+        self.folders.open(source, path)
+    }
 }
 
 /// The one transcript service the HTTP routes and the MCP tools share: the serve pool, the

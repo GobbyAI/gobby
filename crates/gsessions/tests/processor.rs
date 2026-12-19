@@ -36,15 +36,13 @@ use gobby_sessions::processor::{
     SessionFlushResult,
 };
 use gobby_sessions::tail_cursor::{
-    CursorError, TailCursor, TranscriptTurnInterrupt, TurnObservation, TurnObserver,
-    lifecycle_interrupt_from_lines,
+    CursorError, TailCursor, TurnObservation, TurnObserver, lifecycle_interrupt_from_lines,
 };
 use gobby_sessions::transcript_mirror::{Effect, MirrorError, TranscriptMirror};
 use gobby_sessions::transcript_processing::ModelWindows;
 use gobby_sessions::transcripts::index::get_or_build_index;
 use gobby_sessions::transcripts::parser::CliFormat;
 use gobby_sessions::transcripts::paths::TranscriptFolders;
-use gobby_sessions::turn_interrupt::TurnInterruptObserver;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
@@ -1781,33 +1779,6 @@ fn cursor_lifecycle_interrupt_from_lines() {
         assert_eq!(
             json!(actual),
             expected["interrupted"],
-            "{id} query {}",
-            index + 1
-        );
-    }
-}
-
-#[tokio::test]
-async fn cursor_turn_interrupt_initiated() {
-    let id = "cursor_turn_interrupt_initiated";
-    let case = fixture_case(CURSOR, id);
-    let dir = TempDir::new().unwrap();
-    let root = dir.path();
-    prepare_files(root, &case["files"]);
-    let queries = array(&case["queries"]);
-    let answers = array(&case["expect"]["answers"]);
-    assert_eq!(queries.len(), answers.len(), "{id}");
-    for (index, (query, expected)) in queries.iter().zip(answers).enumerate() {
-        assert_eq!(query, &expected["query"], "{id} query {}", index + 1);
-        let path = query["transcript"]
-            .as_str()
-            .map(|name| fixture_path(root, name));
-        let actual = TranscriptTurnInterrupt
-            .turn_interrupt_initiated(query["source"].as_str(), path.as_deref())
-            .await;
-        assert_eq!(
-            actual,
-            Ok(expected["initiated"].as_bool().unwrap()),
             "{id} query {}",
             index + 1
         );

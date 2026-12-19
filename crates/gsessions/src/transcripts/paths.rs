@@ -11,7 +11,9 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::parser::truthy;
-use super::raw_read::{ConfinedPrimary, TranscriptFile, open_regular_io, regular_file_metadata};
+use super::raw_read::{
+    ConfinedPrimary, TranscriptFile, TranscriptReferenceError, regular_file_metadata,
+};
 use crate::transcript_service::{MISSING_TRANSCRIPT_PATH, configured_folder};
 
 /// Each source, the config key that names its transcript folder, and the folder under the user's
@@ -102,6 +104,29 @@ impl TranscriptFolders {
             .find(|(name, _)| *name == source)
             .map(|(_, folder)| folder.as_path())
     }
+
+    /// `path`, a transcript of `source`, with its folder held inside that source's own folder.
+    /// An unknown source, a folder that is missing or is itself a link, and a path that resolves
+    /// outside the folder are refused.
+    pub(crate) fn confine(
+        &self,
+        source: &str,
+        path: &Path,
+    ) -> Result<ConfinedPrimary, TranscriptReferenceError> {
+        let root = self
+            .of(source)
+            .ok_or(TranscriptReferenceError::OutsideRoots)?;
+        ConfinedPrimary::new(path.to_path_buf(), &[root.to_path_buf()])
+    }
+
+    /// Opens `path`, a transcript of `source`, through [`Self::confine`].
+    pub(crate) fn open(
+        &self,
+        source: &str,
+        path: &Path,
+    ) -> Result<fs::File, TranscriptReferenceError> {
+        self.confine(source, path)?.open()
+    }
 }
 
 pub fn find_transcript_on_disk(
@@ -125,7 +150,7 @@ pub fn find_transcript_on_disk(
     };
     if matches!(options.context, DiscoveryContext::Hook) {
         return Ok(hook_candidate(folder, source, external_id, options.cwd)
-            .filter(|path| readable_file(path)));
+            .filter(|path| folders.open(source, path).is_ok()));
     }
 
     let max_age = Duration::from_secs(u64::from(days) * 86_400);
@@ -165,13 +190,15 @@ pub fn find_transcript_on_disk(
     Ok(path)
 }
 
-/// A readable stored transcript needs no discovery or association update.
+/// A stored transcript that opens inside its source's own folder needs no discovery or
+/// association update. Without folders none does.
 pub fn usable_hook_transcript(
-    _folders: Option<&TranscriptFolders>,
-    _source: &str,
+    folders: Option<&TranscriptFolders>,
+    source: &str,
     path: &Path,
 ) -> bool {
-    path != Path::new(MISSING_TRANSCRIPT_PATH) && readable_file(path)
+    path != Path::new(MISSING_TRANSCRIPT_PATH)
+        && folders.is_some_and(|folders| folders.open(source, path).is_ok())
 }
 
 /// Discover a local transcript without walking a provider's recovery history.
@@ -365,10 +392,6 @@ fn newest_codex_days(sessions: &Path) -> impl Iterator<Item = PathBuf> {
         .filter(|path| path.is_dir())
         .flat_map(|month| sorted_children(&month, true))
         .filter(|path| path.is_dir())
-}
-
-fn readable_file(path: &Path) -> bool {
-    open_regular_io(path).is_ok()
 }
 
 pub fn find_supplemental_transcripts(source: &str, path: &Path) -> Vec<PathBuf> {
