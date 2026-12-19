@@ -1,1 +1,244 @@
 //! Rows for the stop lane; its lane pair adds them.
+//!
+//! Group A (lane level, through `Lanes::build(..).receipt_sweep()`): the pending delivery-receipt
+//! sweep a non-decision hook runs before its handler (py routes/mcp/hooks.py:458-462). The
+//! settling rows stay RED until C4's drain settle lands; the no-drain row pins the Unbound answer.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use gobby_agents::messaging::wake::LiveWakeDispatcher;
+use gobby_core::family::{ConfigEpoch, config_channel};
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::hook_execution::lanes::{LaneHandles, Lanes};
+use gobby_daemon::hook_handlers::composer::provider_recovery::RecoveryJobs;
+use gobby_daemon::hook_inbox_drain::{
+    DispatchOutcome, HubInboxDrain, ReplayBinding, ReplayDispatch,
+};
+use gobby_daemon::hook_receipt_ack::{ReceiptAck, ReceiptAckOutcome};
+use gobby_daemon::lifecycle::worker_ops::WorkerOps;
+use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
+use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
+use gobby_ingress::sessions::coordinator::SessionCoordinator;
+use gobby_sessions::StatusWorker;
+use gobby_sessions::activity_pulse::ActivityPulse;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::hook_execution::{HUB, Hub, Logs, uuid};
+
+const RECEIPT: &str = "00000000-0000-4000-8000-00000000f401";
+const SWEEP_FAILED: &str = "Pending delivery-receipt sweep failed";
+
+/// The serve handles, with the hub inbox drain the row chooses.
+fn handles(hub: &Hub, drain: Option<Arc<HubInboxDrain>>) -> Result<LaneHandles> {
+    let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    Ok(LaneHandles {
+        pool: Arc::clone(&hub.pool),
+        home: hub.home.clone(),
+        user_home: hub.home.clone(),
+        hub: uuid(HUB)?,
+        config,
+        publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+        worker_ops: Arc::new(WorkerOps::new(tokio::sync::watch::channel(None).1)),
+        activity: Arc::new(ActivityPulse::default()),
+        transcripts: Arc::new(hub.transcripts.clone()),
+        tools: Arc::new(NativeToolsSlot::default()),
+        status: Arc::new(StatusWorker(Arc::new(|_, _| {}))),
+        wake: Arc::new(LiveWakeDispatcher::default()),
+        recovery: Arc::new(RecoveryJobs::new()),
+        drain,
+        coordinator: Arc::new(SessionCoordinator::default()),
+    })
+}
+
+/// A replay dispatcher the sweep must never call: it settles acknowledgements only.
+#[derive(Default)]
+struct NoReplays(Mutex<Vec<String>>);
+
+impl NoReplays {
+    fn calls(&self) -> Vec<String> {
+        self.0.lock().map(|calls| calls.clone()).unwrap_or_default()
+    }
+}
+
+impl ReplayDispatch for NoReplays {
+    fn dispatch<'a>(
+        &'a self,
+        envelope_id: &'a str,
+        _envelope: &'a Value,
+        _binding: ReplayBinding,
+    ) -> BoxFut<'a, DispatchOutcome> {
+        if let Ok(mut calls) = self.0.lock() {
+            calls.push(envelope_id.to_owned());
+        }
+        Box::pin(async { DispatchOutcome::Settled })
+    }
+}
+
+type AckCall = (Uuid, Uuid, i32, String);
+
+/// Records each acknowledgement and answers Committed.
+#[derive(Default)]
+struct Acks(Mutex<Vec<AckCall>>);
+
+impl Acks {
+    fn calls(&self) -> Vec<AckCall> {
+        self.0.lock().map(|calls| calls.clone()).unwrap_or_default()
+    }
+}
+
+impl ReceiptAck for Acks {
+    fn acknowledge<'a>(
+        &'a self,
+        hub_machine_id: Uuid,
+        receipt_id: Uuid,
+        delivery_generation: i32,
+        ack_envelope_id: &'a str,
+    ) -> BoxFut<'a, ReceiptAckOutcome> {
+        if let Ok(mut calls) = self.0.lock() {
+            calls.push((
+                hub_machine_id,
+                receipt_id,
+                delivery_generation,
+                ack_envelope_id.to_owned(),
+            ));
+        }
+        Box::pin(async {
+            ReceiptAckOutcome::Committed {
+                carrying_envelope_ids: Vec::new(),
+            }
+        })
+    }
+}
+
+/// A hub inbox drain over `inbox`, whose home names the hub machine.
+struct Drain {
+    _home: tempfile::TempDir,
+    drain: Arc<HubInboxDrain>,
+    replays: Arc<NoReplays>,
+    acks: Arc<Acks>,
+}
+
+impl Drain {
+    fn over(hub: &Hub, inbox: PathBuf) -> Result<Self> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join("machine_id"), HUB)?;
+        let replays = Arc::new(NoReplays::default());
+        let acks = Arc::new(Acks::default());
+        let drain = Arc::new(HubInboxDrain::new(
+            Arc::clone(&hub.pool),
+            home.path().to_owned(),
+            inbox,
+            replays.clone(),
+            acks.clone(),
+        ));
+        Ok(Self {
+            _home: home,
+            drain,
+            replays,
+            acks,
+        })
+    }
+}
+
+/// Runs one sweep for a live hook under a captured log stream.
+fn sweep_logged(lanes: &Lanes) -> Result<(anyhow::Result<()>, Logs)> {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || writer.clone())
+        .finish();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let outcome = tracing::subscriber::with_default(subscriber, || {
+        runtime.block_on(lanes.receipt_sweep().sweep(&EpochScope::Local))
+    });
+    Ok((outcome, logs))
+}
+
+fn failures(logs: &Logs) -> Vec<String> {
+    logs.lines()
+        .into_iter()
+        .filter(|line| line.contains(SWEEP_FAILED))
+        .collect()
+}
+
+/// A4 pin: with no drain bound (C4 not landed), the sweep does nothing and logs nothing. This
+/// is the Unbound answer and the door's answer today, so the row passes before and after L3a.
+#[test]
+fn a_sweep_without_a_drain_does_nothing() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let lanes = Lanes::build(handles(&hub, None)?, None);
+    let (outcome, logs) = sweep_logged(&lanes)?;
+    outcome?;
+    assert!(failures(&logs).is_empty(), "{:?}", logs.lines());
+    Ok(())
+}
+
+/// A4 / R4 (RED until C4): a live non-decision hook settles every pending delivery-receipt
+/// acknowledgement in the hub inbox, for any session, before its handler, and replays no hook
+/// envelope (py hooks/inbox.py consume_pending_delivery_receipts).
+#[test]
+fn a_live_sweep_settles_every_pending_receipt_ack() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let inbox = tempfile::tempdir()?;
+    let ack_id = "n-1767225660001-sweep-ack";
+    std::fs::write(
+        inbox.path().join(format!("{ack_id}.json")),
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "kind": "delivery-receipt",
+            "receipt_id": RECEIPT,
+            "original_envelope_id": "n-1767225600000-sweep-original",
+            "delivery_generation": 1,
+        }))?,
+    )?;
+    let drain = Drain::over(&hub, inbox.path().to_owned())?;
+    let lanes = Lanes::build(handles(&hub, Some(Arc::clone(&drain.drain)))?, None);
+
+    let (outcome, logs) = sweep_logged(&lanes)?;
+    outcome?;
+    assert_eq!(
+        drain.acks.calls(),
+        vec![(uuid(HUB)?, uuid(RECEIPT)?, 1, ack_id.to_owned())],
+        "{:?}",
+        logs.lines()
+    );
+    assert!(
+        drain.replays.calls().is_empty(),
+        "{:?}",
+        drain.replays.calls()
+    );
+    assert!(failures(&logs).is_empty(), "{:?}", logs.lines());
+    Ok(())
+}
+
+/// A4 (RED until C4): a sweep that fails only logs Python's warning, once, and the hook goes on
+/// (py hooks.py:459-462). Here the inbox path is a regular file, so listing it fails.
+#[test]
+fn a_failed_sweep_only_logs() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let scratch = tempfile::tempdir()?;
+    let inbox = scratch.path().join("inbox");
+    std::fs::write(&inbox, b"not a directory")?;
+    let drain = Drain::over(&hub, inbox)?;
+    let lanes = Lanes::build(handles(&hub, Some(Arc::clone(&drain.drain)))?, None);
+
+    let (outcome, logs) = sweep_logged(&lanes)?;
+    outcome?;
+    let warned = failures(&logs);
+    assert_eq!(warned.len(), 1, "{:?}", logs.lines());
+    assert!(
+        warned.iter().all(|line| line.contains("WARN")),
+        "{warned:?}"
+    );
+    assert!(drain.acks.calls().is_empty(), "{:?}", drain.acks.calls());
+    Ok(())
+}
