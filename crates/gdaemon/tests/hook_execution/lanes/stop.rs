@@ -5,8 +5,10 @@
 //! settles only once armed, so the settling rows arm it through its recovery step first, as the
 //! driver does when the hooks family owns the slot; the no-drain row pins the Unbound answer.
 
-use std::path::PathBuf;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
@@ -172,6 +174,15 @@ fn sweep_logged(
     runtime: &tokio::runtime::Runtime,
     lanes: &Lanes,
 ) -> Result<(anyhow::Result<()>, Logs)> {
+    sweep_logged_in(runtime, lanes, SweepMode::Live)
+}
+
+/// Runs one sweep in `mode` on `runtime` under a captured log stream.
+fn sweep_logged_in(
+    runtime: &tokio::runtime::Runtime,
+    lanes: &Lanes,
+    mode: SweepMode,
+) -> Result<(anyhow::Result<()>, Logs)> {
     let logs = Logs::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -181,13 +192,39 @@ fn sweep_logged(
         .with_writer(move || writer.clone())
         .finish();
     let outcome = tracing::subscriber::with_default(subscriber, || {
-        runtime.block_on(
-            lanes
-                .receipt_sweep()
-                .sweep(&EpochScope::Local, SweepMode::Live),
-        )
+        runtime.block_on(lanes.receipt_sweep().sweep(&EpochScope::Local, mode))
     });
     Ok((outcome, logs))
+}
+
+/// Writes one pending delivery receipt named `ack_id` into `inbox` and returns its path.
+fn put_receipt(inbox: &Path, ack_id: &str) -> Result<PathBuf> {
+    let path = inbox.join(format!("{ack_id}.json"));
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "kind": "delivery-receipt",
+            "receipt_id": RECEIPT,
+            "original_envelope_id": "n-1767225600000-sweep-original",
+            "delivery_generation": 1,
+        }))?,
+    )?;
+    Ok(path)
+}
+
+/// Holds the drain lock a pass takes, as another pass would, until the file drops.
+fn hold_drain_lock(inbox: &Path) -> Result<std::fs::File> {
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(inbox.join(".drain.lock"))?;
+    // SAFETY: the descriptor is valid for the call; the lock lasts until the file is dropped.
+    let locked = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    anyhow::ensure!(locked == 0, "the test could not take the drain lock");
+    Ok(lock)
 }
 
 fn failures(logs: &Logs) -> Vec<String> {
@@ -219,16 +256,7 @@ fn a_live_sweep_settles_every_pending_receipt_ack() -> Result<()> {
     let inbox = tempfile::tempdir()?;
     let drain = Drain::armed(&runtime, &hub, inbox.path().to_owned())?;
     let ack_id = "n-1767225660001-sweep-ack";
-    std::fs::write(
-        inbox.path().join(format!("{ack_id}.json")),
-        serde_json::to_vec(&json!({
-            "schema_version": 1,
-            "kind": "delivery-receipt",
-            "receipt_id": RECEIPT,
-            "original_envelope_id": "n-1767225600000-sweep-original",
-            "delivery_generation": 1,
-        }))?,
-    )?;
+    put_receipt(inbox.path(), ack_id)?;
     let lanes = Lanes::build(handles(&hub, Some(Arc::clone(&drain.drain)))?, None);
 
     let (outcome, logs) = sweep_logged(&runtime, &lanes)?;
@@ -271,5 +299,47 @@ fn a_failed_sweep_only_logs() -> Result<()> {
         "{warned:?}"
     );
     assert!(drain.acks.calls().is_empty(), "{:?}", drain.acks.calls());
+    Ok(())
+}
+
+/// A4: the sweep mode picks the drain's lock wait. A replayed hook runs inside a pass, so under
+/// a held drain lock its sweep tries once, returns at once, settles nothing and logs nothing. A
+/// live hook's sweep waits for the lock and settles once the holder lets go.
+#[test]
+fn a_replay_sweep_never_waits_on_a_held_drain_lock() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let runtime = runtime()?;
+    let inbox = tempfile::tempdir()?;
+    let drain = Drain::armed(&runtime, &hub, inbox.path().to_owned())?;
+    let ack_id = "n-1767225660002-sweep-ack";
+    let receipt = put_receipt(inbox.path(), ack_id)?;
+    let lanes = Lanes::build(handles(&hub, Some(Arc::clone(&drain.drain)))?, None);
+    let lock = hold_drain_lock(inbox.path())?;
+
+    let started = Instant::now();
+    let (outcome, logs) = sweep_logged_in(&runtime, &lanes, SweepMode::Replay)?;
+    outcome?;
+    assert!(started.elapsed() < Duration::from_secs(1), "one try only");
+    assert!(logs.lines().is_empty(), "{:?}", logs.lines());
+    assert!(drain.acks.calls().is_empty(), "{:?}", drain.acks.calls());
+    assert!(receipt.exists());
+
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(lock);
+    });
+    let (outcome, logs) = sweep_logged(&runtime, &lanes)?;
+    outcome?;
+    release
+        .join()
+        .map_err(|_| anyhow::anyhow!("the lock holder panicked"))?;
+    // One try under the held lock would settle nothing, so this ack shows the sweep waited.
+    assert_eq!(
+        drain.acks.calls(),
+        vec![(uuid(HUB)?, uuid(RECEIPT)?, 1, ack_id.to_owned())],
+        "{:?}",
+        logs.lines()
+    );
+    assert!(!receipt.exists());
     Ok(())
 }
