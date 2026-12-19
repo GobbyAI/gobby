@@ -17,6 +17,7 @@ pub(crate) mod test_support;
 
 pub(crate) use authority::normalize_checkout_root;
 pub(crate) use authority::task_commit::normalize_commit_sha;
+pub(crate) use authority::{Verified, session_provenance, verified};
 pub use authority::{auto_link_commits, auto_link_session_commits};
 pub use service::{link_task_commit, unlink_task_commit};
 

@@ -19,6 +19,7 @@ mod descriptors;
 mod evidence;
 mod isoformat;
 mod labels;
+mod landing;
 mod listing;
 mod observed_files;
 mod ops;
@@ -444,11 +445,11 @@ pub fn reindex_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
 /// The dormant `set_landing_freeze` candidate on `gobby-tasks-ops`, separate from the production
 /// registry until activation.
 pub fn landing_freeze_candidate_fragments(
-    _pool: Arc<Pool>,
-    _git: Arc<DaemonGit>,
-    _current_machine: String,
+    pool: Arc<Pool>,
+    git: Arc<DaemonGit>,
+    current_machine: String,
 ) -> Vec<Fragment> {
-    Vec::new()
+    vec![landing::fragment(pool, git, current_machine)]
 }
 
 /// Dormant close and evidence writes for explicit candidate composition.
