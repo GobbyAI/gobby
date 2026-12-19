@@ -16,13 +16,14 @@ use crate::{
             end_ports::{EndRun, EndServices},
             observation_ports::UsageBroadcast,
             provider_recovery::WakeBinding,
-            stop_ports::StopTerminal,
+            stop_ports::{ProviderResumeWake, StopTerminal},
             tool_ports::ToolServices,
             worktree_ports::WorktreeServices,
         },
         session_end::{SessionEndStep, SessionEndTerminal},
         session_start::response::{StartEffect, context_variables::UserProfileReader},
         shell_receipts::{OwnedPath, ShellCheckout, ShellEdits, ShellWriteLedger},
+        stop::WakeOutcome,
         tool::BeforeToolOwnershipError,
         worktree::{
             CreateCheckout, CreateProject, Effect, PinnedBase, Record, WorktreeFailure,
@@ -36,12 +37,10 @@ use crate::{
     hook_session_end::SessionEndTermination,
 };
 use gobby_agents::{
-    host::{AttentionHost, NodeComposer, WakeEffect, WakeState, WakeTerminal},
-    messaging::wake::WebChatWake,
-    termination::EndedRunAction,
+    messaging::mailbox::provider_resume::ProviderErrorResume, termination::EndedRunAction,
     turn::QueuedPromptObservation,
 };
-use gobby_core::{domain_error::DomainError, postgres_pool::Transaction};
+use gobby_core::postgres_pool::Transaction;
 use gobby_ingress::{
     handlers::skill_interceptor::{InstalledSkill, SkillInterceptionError, SkillMetadataSource},
     sessions::lookup::BoundSession,
@@ -353,27 +352,9 @@ impl StopTerminal for ReplayTerminal {
     }
 }
 
-impl AttentionHost for ReplayTerminal {
-    fn wake_state(&self, _: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>> {
-        Box::pin(async { Ok(None) })
-    }
-    fn lock_terminal<'a>(&'a self, _: &'a str) -> BoxFut<'a, Option<Box<dyn WakeTerminal + 'a>>> {
-        Box::pin(async { None })
-    }
-    fn node_composer<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFut<'a, NodeComposer> {
-        Box::pin(async { NodeComposer::Unknown })
-    }
-    fn wake_sdk<'a>(&'a self, _: Uuid, _: &'a str) -> BoxFut<'a, WakeEffect> {
-        Box::pin(async { WakeEffect::Refused("No replay SDK") })
-    }
-    fn record_wake(&self, _: Uuid, _: DateTime<Utc>) -> BoxFut<'_, ()> {
-        Box::pin(async {})
-    }
-}
-
-impl WebChatWake for ReplayTerminal {
-    fn wake_web_chat(&self, _: Uuid) -> BoxFut<'_, WakeEffect> {
-        Box::pin(async { WakeEffect::Refused("No replay web chat") })
+impl ProviderResumeWake for ReplayTerminal {
+    fn resume<'a>(&'a self, _: ProviderErrorResume<'a>) -> BoxFut<'a, WakeOutcome> {
+        Box::pin(async { WakeOutcome::Failed }) // no worker wakes a recorded seat
     }
 }
 

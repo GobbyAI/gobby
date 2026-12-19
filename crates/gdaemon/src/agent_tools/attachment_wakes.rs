@@ -1,17 +1,25 @@
 use std::sync::Arc;
+#[cfg(unix)]
+use std::time::Duration;
 
 use gobby_agents::messaging::mailbox::{Message, WakeDispatcher, WakeOutcome};
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
+#[cfg(unix)]
+use tokio::time::Instant;
 
 use crate::front_door::admission::agent::LIVE_SESSION_STATUSES;
+#[cfg(unix)]
+use crate::lifecycle::worker_handshake::WorkerChannel;
+#[cfg(unix)]
+use crate::lifecycle::worker_ops::{MIN_WRITE_BUDGET, NoticeWakeOp, OpError, WorkerOps};
 
 pub(super) struct WorkerWake {
     pub(super) pool: Arc<Pool>,
     #[cfg(unix)]
-    pub(super) worker_ops: crate::lifecycle::worker_ops::WorkerOps,
+    pub(super) worker_ops: WorkerOps,
     #[cfg(unix)]
     pub(super) notice: bool,
 }
@@ -88,82 +96,79 @@ impl WorkerWake {
         }
         #[cfg(unix)]
         {
-            use std::time::Duration;
-            use tokio::time::Instant;
-
-            use crate::lifecycle::worker_ops::{MIN_WRITE_BUDGET, NoticeWakeOp, OpError};
-
-            const RPC_BUDGET: Duration = Duration::from_secs(1);
-            const COMPLETION_BUDGET: Duration = Duration::from_secs(5);
-            const POLL_INTERVAL: Duration = Duration::from_millis(200);
-            const UNKNOWN: &str = "wake_completion_unknown";
-
-            let client = self
-                .worker_ops
-                .current()
-                .ok_or("wake_dispatch_unavailable")?;
-            let start = Instant::now();
-            let params = json!({"session_ids": recipients});
-            let deadline = start + RPC_BUDGET;
-            let submission = if self.notice {
-                client
-                    .invoke_notice_wake(NoticeWakeOp::Submit, params, deadline)
-                    .await
-            } else {
-                client.invoke("submit_live_wakes", params, deadline).await
-            };
-            let result = submission.map_err(|error| match error {
-                OpError::Unwritten | OpError::NotServing | OpError::UnknownCommand => {
-                    "wake_dispatch_unavailable"
-                }
-                _ => UNKNOWN,
-            })?;
-            let job_id =
-                match serde_json::from_value::<WakeSubmission>(result).map_err(|_| UNKNOWN)? {
-                    WakeSubmission::Submitted { job_id } => job_id,
-                    WakeSubmission::Capacity => return Err("wake_dispatch_capacity"),
-                };
-            // The dispatcher runs on the Python owner loop outside the exchange. A ticket
-            // belongs to that generation, so a lost reply or generation change ends polling.
-            let deadline = start + COMPLETION_BUDGET;
-            loop {
-                if self
-                    .worker_ops
-                    .current()
-                    .map(|current| current.generation())
-                    != Some(client.generation())
-                {
-                    return Err(UNKNOWN);
-                }
-                let now = Instant::now();
-                if deadline.saturating_duration_since(now) < MIN_WRITE_BUDGET {
-                    return Err("wake_completion_pending");
-                }
-                let params = json!({"job_id": job_id});
-                let poll_deadline = (now + RPC_BUDGET).min(deadline);
-                let reply = if self.notice {
-                    client
-                        .invoke_notice_wake(NoticeWakeOp::Poll, params, poll_deadline)
-                        .await
-                } else {
-                    client
-                        .invoke("poll_live_wakes", params, poll_deadline)
-                        .await
-                }
-                .map_err(|_| UNKNOWN)?;
-                match serde_json::from_value::<WakePoll>(reply).map_err(|_| UNKNOWN)? {
-                    WakePoll::Pending => {
-                        tokio::time::sleep_until((now + POLL_INTERVAL).min(deadline)).await;
-                    }
-                    WakePoll::Complete { outcomes } if outcomes_match(&outcomes, recipients) => {
-                        return Ok(outcomes);
-                    }
-                    _ => return Err(UNKNOWN),
-                }
-            }
+            dispatch_live_wakes(&self.worker_ops, recipients, self.notice).await
         }
         #[cfg(not(unix))]
         Err("wake_dispatch_unavailable")
+    }
+}
+
+/// Asks the worker behind `worker_ops` to wake `recipients`, then polls for one outcome each, in
+/// order. An error names why no outcome is known; the worker may still have sent the wake.
+#[cfg(unix)]
+pub(crate) async fn dispatch_live_wakes<C: WorkerChannel + Send + 'static>(
+    worker_ops: &WorkerOps<C>,
+    recipients: &[uuid::Uuid],
+    notice: bool,
+) -> Result<Vec<Value>, &'static str> {
+    const RPC_BUDGET: Duration = Duration::from_secs(1);
+    const COMPLETION_BUDGET: Duration = Duration::from_secs(5);
+    const POLL_INTERVAL: Duration = Duration::from_millis(200);
+    const UNKNOWN: &str = "wake_completion_unknown";
+
+    let client = worker_ops.current().ok_or("wake_dispatch_unavailable")?;
+    let start = Instant::now();
+    let params = json!({"session_ids": recipients});
+    let deadline = start + RPC_BUDGET;
+    let submission = if notice {
+        client
+            .invoke_notice_wake(NoticeWakeOp::Submit, params, deadline)
+            .await
+    } else {
+        client.invoke("submit_live_wakes", params, deadline).await
+    };
+    let result = submission.map_err(|error| match error {
+        OpError::Unwritten | OpError::NotServing | OpError::UnknownCommand => {
+            "wake_dispatch_unavailable"
+        }
+        _ => UNKNOWN,
+    })?;
+    let job_id = match serde_json::from_value::<WakeSubmission>(result).map_err(|_| UNKNOWN)? {
+        WakeSubmission::Submitted { job_id } => job_id,
+        WakeSubmission::Capacity => return Err("wake_dispatch_capacity"),
+    };
+    // The dispatcher runs on the Python owner loop outside the exchange. A ticket
+    // belongs to that generation, so a lost reply or generation change ends polling.
+    let deadline = start + COMPLETION_BUDGET;
+    loop {
+        if worker_ops.current().map(|current| current.generation()) != Some(client.generation()) {
+            return Err(UNKNOWN);
+        }
+        let now = Instant::now();
+        if deadline.saturating_duration_since(now) < MIN_WRITE_BUDGET {
+            return Err("wake_completion_pending");
+        }
+        let params = json!({"job_id": job_id});
+        let poll_deadline = (now + RPC_BUDGET).min(deadline);
+        let reply = if notice {
+            client
+                .invoke_notice_wake(NoticeWakeOp::Poll, params, poll_deadline)
+                .await
+        } else {
+            client
+                .invoke("poll_live_wakes", params, poll_deadline)
+                .await
+        }
+        .map_err(|_| UNKNOWN)?;
+        match serde_json::from_value::<WakePoll>(reply).map_err(|_| UNKNOWN)? {
+            WakePoll::Pending => {
+                tokio::time::sleep_until((now + POLL_INTERVAL).min(deadline)).await;
+            }
+            WakePoll::Complete { outcomes } if outcomes_match(&outcomes, recipients) => {
+                return Ok(outcomes);
+            }
+            _ => return Err(UNKNOWN),
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-//! RED rows for the stop runtime the lane builds: its terminal over the turn composer, the worker
+//! The stop runtime the lane builds: its terminal over the turn composer, the worker
 //! handoff and the session's transcript, and the provider resume it queues before it asks the
 //! worker to wake the seat.
 
@@ -314,6 +314,13 @@ impl Fixture {
 
     /// The Stop ports over the runtime the lane builds with `rig` as its worker.
     fn stop(&self, rig: &Rig) -> anyhow::Result<NativeStop> {
+        self.stop_with(WorkerOps::new(watch::channel(Some(rig.ops.clone())).1))
+    }
+
+    fn stop_with<C: WorkerChannel + Send + Sync + 'static>(
+        &self,
+        ops: WorkerOps<C>,
+    ) -> anyhow::Result<NativeStop> {
         let processor = Lanes::build(self.handles.clone(), None)
             .processor()
             .cloned();
@@ -322,7 +329,7 @@ impl Fixture {
             Arc::clone(&self.recorder) as Arc<dyn TurnComposer>,
             Arc::clone(&self.recorder) as Arc<dyn WorkerHandoff>,
             processor,
-            WorkerOps::new(watch::channel(Some(rig.ops.clone())).1),
+            ops,
         )
         .context("the stop lane builds its runtime")?;
         Ok(ports(runtime, EXTERNAL))
@@ -668,6 +675,65 @@ fn a_wake_that_proves_no_delivery_raises_the_block() -> anyhow::Result<()> {
                 "{name} keeps its queued row"
             );
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_resume_with_no_worker_attached_keeps_its_row_and_raises_the_block() -> anyhow::Result<()> {
+    run(PLAIN, async |fixture| {
+        let stop = fixture.stop_with(WorkerOps::clone(&fixture.handles.worker_ops))?;
+        let attempt = fixture.fail_turn(1).await?;
+
+        let outcome = stop
+            .wake_provider_recovery(attempt, "server_error", PROMPT)
+            .await?;
+        assert_eq!(outcome, WakeOutcome::Failed);
+        assert!(resume_provider_failure(attempt, &stop).await.is_ok());
+        assert!(fixture.blocked().await?, "no worker raises the block");
+        assert_eq!(fixture.queued().await?, ["provider-error:8:1"]);
+        Ok(())
+    })
+}
+
+/// The check just before the persist: a reopened turn or an unreadable failure stops the resume.
+#[test]
+fn a_resume_whose_failure_no_longer_stands_queues_nothing() -> anyhow::Result<()> {
+    run(PLAIN, async |fixture| {
+        let rig = rig([]);
+        let stop = fixture.stop(&rig)?;
+        let attempt = fixture.fail_turn(1).await?;
+        let patch = async |path: &str, value: Value| -> anyhow::Result<()> {
+            let updated = fixture
+                .pool()
+                .get()
+                .await?
+                .execute(
+                    "UPDATE attention_states
+                     SET payload = jsonb_set(payload, string_to_array($2, '.'), $3)
+                     WHERE entry_id = $1",
+                    &[&format!("session:{SESSION}"), &path, &value],
+                )
+                .await?;
+            anyhow::ensure!(updated == 1, "the fixture failure is stored");
+            Ok(())
+        };
+
+        patch("turn_lifecycle.turn_state", json!("open")).await?;
+        let reopened = stop
+            .wake_provider_recovery(attempt, "server_error", PROMPT)
+            .await?;
+        assert_eq!(reopened, WakeOutcome::ScopeChanged);
+
+        patch("turn_lifecycle.turn_state", json!("terminal")).await?;
+        patch("turn_lifecycle.provider_error.attempts", json!(-1)).await?;
+        let unreadable = stop
+            .wake_provider_recovery(attempt, "server_error", PROMPT)
+            .await;
+        assert!(unreadable.is_err(), "an unreadable failure is an error");
+
+        assert!(fixture.queued().await?.is_empty());
+        assert!(rig.worker.frames().is_empty());
         Ok(())
     })
 }
