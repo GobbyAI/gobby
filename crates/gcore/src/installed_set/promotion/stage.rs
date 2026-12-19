@@ -19,6 +19,7 @@ use super::release::file_digest as signed_stage_digest;
 #[cfg(unix)]
 use super::release::staged_file_digest as signed_stage_digest;
 use super::release::{ReleaseIdentity, file_digest, native::probe_native_version};
+use super::signing::{CodesignIdentity, sign_with};
 use super::trust::trusted_bin_dir;
 
 #[cfg(test)]
@@ -255,18 +256,26 @@ impl Drop for StagingDirectory {
 ///
 /// This runs subprocesses before the generation lock and prepares a copy under
 /// the destination directory. The caller owns release admission and the swap.
+/// `identity` signs the copy; `None` signs it ad hoc.
 pub fn stage_candidate(
     request: StageRequest<'_>,
+    identity: Option<&CodesignIdentity>,
     prepare: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<StagedCandidate, String> {
-    stage_with(request, ad_hoc_sign, probe_runtime_stamp, prepare)
+    stage_with(
+        request,
+        |path| sign(path, identity),
+        probe_runtime_stamp,
+        prepare,
+    )
 }
 
-/// Prepare one companion component in an owning private directory.
+/// Prepare one companion component in an owning private directory, signed with `identity`.
 pub fn stage_component_candidate(
     request: ComponentStageRequest<'_>,
+    identity: Option<&CodesignIdentity>,
 ) -> Result<StagedCandidate, String> {
-    stage_component_with(request, ad_hoc_sign, probe_native_version)
+    stage_component_with(request, |path| sign(path, identity), probe_native_version)
 }
 
 pub(super) fn stage_component_with(
@@ -399,28 +408,14 @@ fn copy_executable(source: &Path, destination: &Path) -> io::Result<()> {
     output.sync_all()
 }
 
-#[cfg(target_os = "macos")]
-fn ad_hoc_sign(path: &Path) -> Result<(), String> {
-    let mut command = Command::new("/usr/bin/codesign");
-    command.args(["-f", "-s", "-"]).arg(path);
-    match capture_probe(command, Duration::from_secs(30)) {
-        Ok(output) if output.status.success() => Ok(()),
-        Ok(output) => Err(format!(
-            "ad-hoc signing failed (exit {})",
-            exit_code(output.status)
-        )),
-        Err(ProbeError::Launch(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(ProbeError::Launch(error)) => Err(format!("ad-hoc signing could not start: {error}")),
-        Err(ProbeError::Wait(error)) => Err(format!("ad-hoc signing wait failed: {error}")),
-        Err(ProbeError::TimedOut | ProbeError::OutputTimedOut) => {
-            Err("ad-hoc signing timed out after 30 seconds".into())
-        }
+/// Sign a staged copy on macOS; elsewhere nothing is signed.
+fn sign(path: &Path, identity: Option<&CodesignIdentity>) -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Ok(());
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn ad_hoc_sign(_: &Path) -> Result<(), String> {
-    Ok(())
+    sign_with(path, identity, |command| {
+        capture_probe(command, Duration::from_secs(30))
+    })
 }
 
 fn probe_runtime_stamp(path: &Path) -> Result<(i32, Vec<u8>), String> {

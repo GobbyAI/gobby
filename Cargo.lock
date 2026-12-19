@@ -3261,6 +3261,7 @@ dependencies = [
  "ignore",
  "jsonschema",
  "libc",
+ "libyaml-rs",
  "log",
  "openssl",
  "postgres",

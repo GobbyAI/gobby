@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,7 +16,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from gobby.config.codesign import CodesignIdentity
+from gobby.config.codesign import (
+    UNRESOLVED,
+    CodesignIdentity,
+    CodesignIdentityError,
+    IdentityChoice,
+    chosen_identity,
+)
 from gobby.install import bin_freshness_promotion
 from gobby.install.bin_freshness_locks import try_acquire_native_bin_lock
 from gobby.install.bin_freshness_models import managed_bin_specs
@@ -128,8 +135,12 @@ def promote_workspace_binary_set(
     settle: Callable[[str], None] | None = None,
     after_swap: Callable[[], None] | None = None,
     allow_unstamped_ghook: bool = False,
+    identity: IdentityChoice = UNRESOLVED,
 ) -> None:
     """Promote a coherent partial or complete workspace binary set.
+
+    Every member is signed with `identity`; left unresolved, bootstrap.yaml's codesign_identity
+    is read once, before anything is staged.
 
     Each promoted member records its commit from `source_commits` when named there, and the
     workspace's checked-out commit otherwise.
@@ -148,6 +159,7 @@ def promote_workspace_binary_set(
     With `allow_unstamped_ghook`, such a copy is promoted and no stamp is written for it.
     """
     ordered = _validate_candidates(candidates)
+    signing_identity = signing_identity_for(identity)
     identities = {
         member: probe_set_member_identity(candidates[member], member) for member in ordered
     }
@@ -201,6 +213,7 @@ def promote_workspace_binary_set(
                                 releases=releases,
                                 runtime_stamps=runtime_stamps,
                                 allow_unstamped_ghook=allow_unstamped_ghook,
+                                identity=signing_identity,
                             ),
                         )
                     )
@@ -279,6 +292,7 @@ def _member_preparer(
     releases: Mapping[str, BinaryReleaseIdentity],
     runtime_stamps: dict[str, bytes],
     allow_unstamped_ghook: bool,
+    identity: CodesignIdentity | None,
 ) -> Callable[[Path], None]:
     """Codesign a member's staged copy, capture a ghook's stamp, then run the caller's hook.
 
@@ -287,7 +301,7 @@ def _member_preparer(
     caller_hook = prepare_staged.get(member) if prepare_staged is not None else None
 
     def prepare(staged: Path) -> None:
-        _codesign_workspace_binary(staged)
+        _codesign_workspace_binary(staged, identity)
         if member == GHOOK:
             try:
                 runtime_stamps[member] = _capture_runtime_stamp(
@@ -408,16 +422,36 @@ def _head_commit(workspace_root: Path | None) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def signing_identity_for(choice: IdentityChoice) -> CodesignIdentity | None:
+    """The identity to sign with; a refused bootstrap.yaml key refuses the promotion."""
+    try:
+        return chosen_identity(choice)
+    except CodesignIdentityError as exc:
+        # The refusal names only the key and a fixed kind, never the value.
+        raise BinarySetCoherenceError(str(exc)) from exc
+
+
 def _codesign_workspace_binary(
     binary: Path,
-    identity: CodesignIdentity | None = None,
+    identity: IdentityChoice = UNRESOLVED,
     *,
     run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> None:
-    """Ad-hoc sign a staged workspace binary before inode promotion on macOS."""
-    # RED: #26814 signs with `identity` when one is given.
+    """Sign a staged workspace binary before inode promotion on macOS.
+
+    No identity signs ad hoc, as before. An identity signs with it, through the absolute
+    codesign path, and a failure names the member and the exit code only: codesign's output
+    may echo the identity, so it is captured and dropped. Left unresolved, the identity is
+    read from bootstrap.yaml now.
+    """
     runner = spawn.run if run is None else run
-    if sys.platform != "darwin" or shutil.which("codesign") is None:
+    if sys.platform != "darwin":
+        return
+    signing_identity = signing_identity_for(identity)
+    if signing_identity is not None:
+        _identity_sign(binary, signing_identity, runner)
+        return
+    if shutil.which("codesign") is None:
         return
     try:
         result = runner(
@@ -438,6 +472,39 @@ def _codesign_workspace_binary(
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
         raise BinarySetCoherenceError(f"{binary.name} ad-hoc signing failed: {detail}")
+
+
+_CODESIGN = "/usr/bin/codesign"
+_MEMBER_NAME = re.compile(r"[a-z0-9-]+")
+
+
+def _identity_sign(
+    binary: Path,
+    identity: CodesignIdentity,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    """Sign with the identity once; no retry and no ad-hoc fallback."""
+    member = binary.name
+    managed = {spec.name for spec in managed_bin_specs()}
+    if member not in managed or _MEMBER_NAME.fullmatch(member) is None:
+        raise BinarySetCoherenceError("identity signing refused: unknown_member")
+    argv = [_CODESIGN, "-f", "-s", identity.value, "-i", f"com.gobby.{member}", str(binary)]
+    refusal: str | None = None
+    try:
+        result = runner(argv, check=False, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        refusal = "timeout"
+    except FileNotFoundError:
+        refusal = "codesign_unavailable"
+    except OSError:
+        refusal = "launch_failed"
+    # Raised outside the handlers, so no chained exception carries the argv and its identity.
+    if refusal is not None:
+        raise BinarySetCoherenceError(f"{member}: identity signing refused: {refusal}")
+    if result.returncode != 0:
+        raise BinarySetCoherenceError(
+            f"{member}: identity signing failed (exit {result.returncode})"
+        )
 
 
 def _settle_promoted(

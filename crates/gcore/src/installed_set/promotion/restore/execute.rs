@@ -63,23 +63,25 @@ pub fn execute_restore(
     verify_restart_target: impl FnOnce(&Path) -> io::Result<()>,
     start_daemon: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<RestoreOutcome> {
-    // RED: #26814 signs with the identity each stager is handed.
     let seams = Seams {
-        stage_set: &|request, _identity| stage_candidate(request, |_| Ok(())),
-        stage_companion: &|request, _identity| stage_component_candidate(request),
+        stage_set: &|request, identity| stage_candidate(request, identity, |_| Ok(())),
+        stage_companion: &stage_component_candidate,
         probe_version: &probe_native_version,
     };
     execute_with(request, &seams, verify_restart_target, start_daemon)
 }
 
+/// Stage a set member, signed with the identity, or ad hoc for `None`.
+type SetStager<'s> =
+    dyn Fn(StageRequest<'_>, Option<&CodesignIdentity>) -> Result<StagedCandidate, String> + 's;
+/// Stage a companion, signed with the identity, or ad hoc for `None`.
+type CompanionStager<'s> = dyn Fn(ComponentStageRequest<'_>, Option<&CodesignIdentity>) -> Result<StagedCandidate, String>
+    + 's;
+
 /// The steps that sign or execute a binary, injected so tests run no real binary.
 pub(super) struct Seams<'s> {
-    pub(super) stage_set:
-        &'s dyn Fn(StageRequest<'_>, Option<&CodesignIdentity>) -> Result<StagedCandidate, String>,
-    pub(super) stage_companion: &'s dyn Fn(
-        ComponentStageRequest<'_>,
-        Option<&CodesignIdentity>,
-    ) -> Result<StagedCandidate, String>,
+    pub(super) stage_set: &'s SetStager<'s>,
+    pub(super) stage_companion: &'s CompanionStager<'s>,
     pub(super) probe_version: &'s dyn Fn(&Path) -> Option<String>,
 }
 
@@ -276,7 +278,7 @@ fn promote(
                     version: &member.version,
                     allow_unstamped_ghook: true,
                 },
-                None,
+                request.identity,
             )
             .map_err(io::Error::other)?;
             staged.push(candidate);
@@ -313,7 +315,7 @@ fn promote(
                 bin_dir,
                 identity: release(member.name)?,
             },
-            None,
+            request.identity,
         )
         .map_err(io::Error::other)?;
         let report = swap_component_settled(

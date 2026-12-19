@@ -18,6 +18,7 @@ from typing import Any
 import click
 
 from gobby.config.bootstrap import DEFAULT_DAEMON_BIND_HOST, DEFAULT_WEBSOCKET_PORT
+from gobby.config.codesign import UNRESOLVED, IdentityChoice
 from gobby.config.postgres_pool import DEFAULT_POSTGRES_POOL_CONFIG
 from gobby.install.distribution import (
     HomebrewDistributionError,
@@ -526,6 +527,7 @@ def _promote_gterm_workspace_artifact(
     *,
     prepare_staged: Callable[[Path], None] | None = None,
     after_swap: Callable[[], None] | None = None,
+    identity: IdentityChoice = UNRESOLVED,
 ) -> str | None:
     return _gterm_impl.promote_gterm_workspace_artifact(
         _module(),
@@ -534,6 +536,7 @@ def _promote_gterm_workspace_artifact(
         workspace_root,
         prepare_staged=prepare_staged,
         after_swap=after_swap,
+        identity=identity,
     )
 
 
@@ -632,6 +635,7 @@ def _promote_gclient_workspace_artifact(
     *,
     prepare_staged: Callable[[Path], None] | None = None,
     after_swap: Callable[[], None] | None = None,
+    identity: IdentityChoice = UNRESOLVED,
 ) -> str | None:
     return _gclient_impl.promote_gclient_workspace_artifact(
         _module(),
@@ -640,6 +644,7 @@ def _promote_gclient_workspace_artifact(
         workspace_root,
         prepare_staged=prepare_staged,
         after_swap=after_swap,
+        identity=identity,
     )
 
 
@@ -700,6 +705,7 @@ def _promote_gmcp_workspace_artifact(
     *,
     prepare_staged: Callable[[Path], None] | None = None,
     after_swap: Callable[[], None] | None = None,
+    identity: IdentityChoice = UNRESOLVED,
 ) -> str | None:
     return _gmcp_impl.promote_gmcp_workspace_artifact(
         _module(),
@@ -708,6 +714,7 @@ def _promote_gmcp_workspace_artifact(
         workspace_root,
         prepare_staged=prepare_staged,
         after_swap=after_swap,
+        identity=identity,
     )
 
 

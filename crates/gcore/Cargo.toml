@@ -58,6 +58,9 @@ serde_json = { version = "1", features = ["raw_value"] }
 schemars = "1.2"
 jsonschema = { version = "0.17", default-features = false }
 serde_yaml = { package = "yaml_serde", version = "0.10.4" }
+# The YAML event stream (scalar style, tag, anchor) for bootstrap.yaml's codesign_identity,
+# which serde hides; the version yaml_serde already locks.
+libyaml-rs = "0.3.0"
 regex = "1"
 toml = "1"
 thiserror = "2"
