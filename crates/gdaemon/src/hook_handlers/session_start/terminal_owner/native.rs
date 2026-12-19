@@ -1,4 +1,3 @@
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,45 +8,42 @@ use gobby_core::route_family::BoxFut;
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::context_reuse::{self, Candidate, Scope, VerifiedContext};
 use gobby_sessions::events::StatusEffects;
+use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::ports::recorded_cli_runs;
 use gobby_terminals::WorkspaceRead;
-use gobby_terminals::composer_ledger::ComposerLedger;
-use gobby_terminals::repository::{self, Backend, State, Terminal, session_binding};
+use gobby_terminals::repository::{self, State, Terminal, session_binding};
 use serde_json::Value;
-use tokio::sync::{Mutex, Notify};
-use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use super::{LocalCliProof, ProcessObservation, StartRow, TerminalBindOutcome, TerminalStore};
+use crate::front_door::hook_execution::lanes::TurnComposer;
+use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 
 /// Database and composer services for the dormant, local SessionStart owner.
 pub struct NativeTerminalStore {
     pool: Arc<Pool>,
     machine: Uuid,
     status: StatusSink,
-    ledger: Arc<Mutex<ComposerLedger>>,
-    input_changed: Arc<Notify>,
+    turns: Arc<dyn TurnComposer>,
     workspaces: Option<Arc<WorkspaceRead>>,
 }
 
 impl NativeTerminalStore {
-    /// Share the store across requests. The host reader signals `input_changed`
-    /// after recording input in `ledger`.
+    /// Share the store across requests. A clear submit that passes the bound-row recheck
+    /// goes to `turns` once.
     pub fn new(
         pool: Arc<Pool>,
         machine: Uuid,
         status: StatusSink,
-        ledger: Arc<Mutex<ComposerLedger>>,
-        input_changed: Arc<Notify>,
+        turns: Arc<dyn TurnComposer>,
     ) -> Self {
         Self {
             pool,
             machine,
             status,
-            ledger,
-            input_changed,
+            turns,
             workspaces: None,
         }
     }
@@ -296,63 +292,34 @@ impl TerminalStore for NativeTerminalStore {
             if row.machine_id != self.machine {
                 return Ok(());
             }
-            let terminal = self
-                .pool
-                .transaction(None, async |tx| -> anyhow::Result<_> {
+            // The submit runs while the admitted row and its bound terminal stay locked, so
+            // the binding it names is the one the recheck found.
+            self.pool
+                .transaction(None, async |tx| -> anyhow::Result<()> {
                     if lock_admitted(tx, row, false).await?.is_none() {
-                        return Ok(None);
+                        return Ok(());
                     }
                     let Some(terminal) = session_binding::live_for_session(tx, row.id).await?
                     else {
-                        return Ok(None);
+                        return Ok(());
                     };
-                    bound_terminal(tx, row, terminal).await
-                })
-                .await
-                .map_err(handler_error)?;
-            let Some(terminal) = terminal else {
-                return Ok(());
-            };
-            let composer = BoundComposer {
-                id: terminal.id,
-                native: terminal.backend == Backend::Native,
-            };
-            let composer_id = terminal.id.to_string();
-            clear_submit(
-                &self.ledger,
-                &self.input_changed,
-                Some(composer),
-                async |step| {
-                    self.pool
-                        .transaction(None, async |tx| -> anyhow::Result<_> {
-                            if lock_admitted(tx, row, false).await?.is_none() {
-                                return Ok(false);
-                            }
-                            let Some(current) = bound_terminal(tx, row, terminal.id).await? else {
-                                return Ok(false);
-                            };
-                            if current.host_epoch != terminal.host_epoch
-                                || current.attempt_generation != terminal.attempt_generation
-                            {
-                                return Ok(false);
-                            }
-                            let mut ledger = self.ledger.lock().await;
-                            match step {
-                                SubmitStep::Adopt
-                                    if ledger.has_pending_submit(&composer_id).is_none() =>
-                                {
-                                    ledger.record_submit(&composer_id, true);
-                                }
-                                SubmitStep::Adopt => {}
-                                SubmitStep::Record => ledger.record_submit(&composer_id, false),
-                            }
-                            Ok(true)
+                    if bound_terminal(tx, row, terminal).await?.is_none() {
+                        return Ok(());
+                    }
+                    self.turns
+                        .clear_submit(WakeBinding {
+                            session: row.id,
+                            scope: HookMutationScope {
+                                machine_id: row.machine_id,
+                                project_id: row.project_id,
+                            },
+                            source: row.source.as_str(),
+                            external_id: &row.external_id,
                         })
                         .await
-                        .map_err(handler_error)
-                },
-            )
-            .await
+                })
+                .await
+                .map_err(handler_error)
         })
     }
 }
@@ -682,57 +649,5 @@ pub fn shares_controlling_tty(cli: &ProcessObservation, shell: &ProcessObservati
         .is_some_and(|tty| !tty.is_empty() && shell.tty.as_ref() == Some(tty))
 }
 
-#[derive(Clone, Copy)]
-pub struct BoundComposer {
-    pub id: Uuid,
-    pub native: bool,
-}
-
-#[derive(Clone, Copy)]
-pub enum SubmitStep {
-    Adopt,
-    Record,
-}
-
-/// `record` rechecks the bound row and performs the requested ledger mutation
-/// while that binding is locked. Returns false if the binding is gone.
-pub async fn clear_submit<F>(
-    ledger: &Mutex<ComposerLedger>,
-    input_changed: &Notify,
-    terminal: Option<BoundComposer>,
-    record: impl Fn(SubmitStep) -> F + Send,
-) -> Result<(), HandlerError>
-where
-    F: Future<Output = Result<bool, HandlerError>> + Send,
-{
-    let Some(terminal) = terminal else {
-        return Ok(());
-    };
-    if terminal.native {
-        let id = terminal.id.to_string();
-        let untracked = ledger.lock().await.has_pending_submit(&id).is_none();
-        if untracked && !record(SubmitStep::Adopt).await? {
-            return Ok(());
-        }
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            let changed = input_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let pending = ledger.lock().await.has_pending_submit(&id);
-            match pending {
-                None => return Ok(()),
-                Some(true) => break,
-                Some(false) => {}
-            }
-            if timeout_at(deadline, changed).await.is_err() {
-                break;
-            }
-        }
-    }
-    record(SubmitStep::Record).await?;
-    Ok(())
-}
-
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
