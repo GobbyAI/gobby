@@ -233,9 +233,9 @@ fn a_closed_task_keeps_its_run_unless_the_run_is_interactive() {
         execute(
             world.pool,
             &format!(
-                "INSERT INTO tasks (id, project_id, title, seq_num, closed_at) VALUES
-                   ('{closed}', '{PROJECT}', 'Synthetic closed task', 1, now()),
-                   ('{open}', '{PROJECT}', 'Synthetic open task', 2, NULL)"
+                "INSERT INTO tasks (id, project_id, title, seq_num, closed_at, closed_reason) VALUES
+                   ('{closed}', '{PROJECT}', 'Synthetic closed task', 1, now(), 'synthetic'),
+                   ('{open}', '{PROJECT}', 'Synthetic open task', 2, NULL, NULL)"
             ),
         )
         .await;
