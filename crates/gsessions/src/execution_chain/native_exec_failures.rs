@@ -130,7 +130,7 @@ impl NativeFailureReceipts {
 /// `native_exec_failures.py:72-74`, an `lru_cache` of per-path readers).
 ///
 /// Lock order: the map lock is held only to find, insert or evict an entry and is released
-/// before the entry's own lock is taken; the entry lock is taken only inside the caller's
+/// before the entry's own lock is taken; a scan holds the entry lock only inside the caller's
 /// blocking task and never across an await. An evicted entry that is still in use stays
 /// alive through its `Arc`. A poisoned entry lock is treated as a fresh entry and rescans
 /// from byte 0. The cache holds memory only: it never logs a path, content or receipt.
@@ -155,16 +155,32 @@ impl NativeFailureCache {
         reader: &mut (impl Read + Seek),
         candidates: &BTreeSet<String>,
     ) -> Option<BTreeSet<String>> {
-        let _entry = self.entry(path);
-        // RED scaffold: every scan starts from a fresh entry.
-        NativeFailureReceipts::default().try_failed_native_outer_calls(reader, candidates)
+        if candidates.is_empty() {
+            return Some(BTreeSet::new());
+        }
+        let entry = self.entry(path);
+        let mut receipts = entry.lock().unwrap_or_else(|poisoned| {
+            let mut receipts = poisoned.into_inner();
+            *receipts = NativeFailureReceipts::default();
+            entry.clear_poison();
+            receipts
+        });
+        receipts.try_failed_native_outer_calls(reader, candidates)
     }
 
-    /// Length of the prefix verified for `path`, without refreshing its recency.
+    /// Length of the prefix verified for `path`, without refreshing its recency. It releases
+    /// the map lock before taking the entry lock, which it holds briefly with no I/O and no
+    /// await. Only tests call it.
     pub fn verified_len(&self, path: &str) -> Option<u64> {
-        let _ = path;
-        // RED scaffold: nothing is retained.
-        None
+        let entry = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map
+            .get(path)
+            .map(|(_, entry)| Arc::clone(entry))?;
+        let receipts = entry.lock().ok()?;
+        receipts.prefix.as_ref().map(|prefix| prefix.bytes.size)
     }
 
     fn entry(&self, path: &str) -> Arc<Mutex<NativeFailureReceipts>> {
