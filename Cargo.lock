@@ -3647,6 +3647,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "gobby-core",
+ "gobby-runtime",
  "gobby-tasks",
  "gobby-templates",
  "gobby-test-support",

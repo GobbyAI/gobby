@@ -137,7 +137,7 @@ pub(super) async fn graph_project(
     Ok((hub, scope))
 }
 
-pub(super) async fn falkor_config(
+pub(crate) async fn falkor_config(
     context: &FamilyContext,
     pool: Arc<Pool>,
     active: &ActiveState,

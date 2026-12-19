@@ -21,7 +21,7 @@ use crate::websocket::broker::BroadcastBroker;
 
 mod assignment;
 mod attachment_facts;
-mod attachment_wakes;
+pub(crate) mod attachment_wakes;
 mod attachments;
 #[cfg(unix)]
 pub(crate) mod daemon_notices;

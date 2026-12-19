@@ -885,6 +885,31 @@ def _waiver_map(module_name: str = WAIVER_MAP_MODULE) -> Mapping[str, Any]:
     return mapping
 
 
+MANIFEST_PATH = pilot_family.REPO_ROOT / "docs" / "contracts" / "parity-waivers.json"
+_INVENTORY_OWNER = re.compile(r"^\| `(memory\.[a-z0-9-]+\.[a-z-]+)` \| `[^`]+` \| ([0-9.]+) \|$")
+
+
+def test_parity_manifest_holds_exactly_the_recorded_memory_waivers() -> None:
+    """The manifest's memory entries are the waiver map's ids: one source of truth for readiness.
+
+    Each entry names its inventory surface and cites its owning plan leaf as its decision.
+    """
+    manifest = json.loads(MANIFEST_PATH.read_text())
+    entries = {
+        entry["id"]: entry for entry in manifest["waivers"] if entry["id"].startswith("memory.")
+    }
+    assert sorted(entries) == sorted(_waiver_map()), "manifest memory ids differ from the map"
+    surfaces = {behaviour.waiver_id: behaviour.surface for behaviour in _inventory()}
+    owners = {
+        match.group(1): match.group(2)
+        for line in PLAN_PATH.read_text().splitlines()
+        if (match := _INVENTORY_OWNER.match(line))
+    }
+    for waiver_id, entry in entries.items():
+        assert entry["surface"] == surfaces[waiver_id], waiver_id
+        assert entry["decision"] == f".gobby/plans/memory-family.md#{owners[waiver_id]}", waiver_id
+
+
 def test_waiver_map_reports_an_absent_map_module(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

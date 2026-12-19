@@ -514,13 +514,24 @@ impl BroadcastBroker {
         });
     }
 
+    /// Queues `batch` for every connection whose id `selects` keeps, whatever its
+    /// subscriptions. The one caller is the hold-open pending-tool frame, which Python sends
+    /// to every client of the session's conversation.
+    pub fn publish_where(&self, batch: &Batch, selects: &dyn Fn(WsConnectionId) -> bool) {
+        self.publish_selected_by(batch, |id, _| selects(WsConnectionId::new(id.get())));
+    }
+
     fn publish_selected(&self, batch: &Batch, selects: impl Fn(&Entry) -> bool) {
+        self.publish_selected_by(batch, |_, entry| selects(entry));
+    }
+
+    fn publish_selected_by(&self, batch: &Batch, selects: impl Fn(ConnectionId, &Entry) -> bool) {
         let mut entries = self.entries();
         let overflowed: Vec<ConnectionId> = entries
             .iter()
-            .filter(|(_, entry)| {
+            .filter(|(id, entry)| {
                 entry.broadcast_ready
-                    && selects(entry)
+                    && selects(**id, entry)
                     && entry.link.push(batch.clone(), None).is_err()
             })
             .map(|(id, _)| *id)
@@ -774,6 +785,18 @@ impl FramePublisher for BroadcastBrokerPublisher {
     ) -> Result<(), PublishRefused> {
         self.broker
             .subscribe(ConnectionId::new(connection.get()), events)
+    }
+}
+
+impl crate::hold_open_interactions::ConnectionFrames for BroadcastBrokerPublisher {
+    fn publish_where(
+        &self,
+        frame: String,
+        selects: &dyn Fn(WsConnectionId) -> bool,
+    ) -> Result<(), PublishRefused> {
+        let batch = Batch::new(vec![frame]).map_err(|BatchTooLarge| PublishRefused)?;
+        self.broker.publish_where(&batch, selects);
+        Ok(())
     }
 }
 

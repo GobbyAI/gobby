@@ -5,8 +5,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use gobby_agents::{
-    host::AttentionHost,
-    messaging::wake::{LiveWake, LiveWakeDispatcher, WebChatWake},
+    messaging::mailbox::provider_resume::ProviderErrorResume,
     turn::{
         QueuedPromptObservation, TurnEvidence,
         end_turn::end_turn,
@@ -21,9 +20,7 @@ use gobby_workflows::event::{
 };
 use uuid::Uuid;
 
-use super::provider_recovery::{
-    RecoveryJobs, WakeBinding, still_admitted, wake_after_binding_check,
-};
+use super::provider_recovery::{RecoveryJobs, WakeBinding, recovery_admitted, still_admitted};
 use crate::hook_handlers::stop::{
     EndTurn, FailureState, FailureTransition, MirrorTargets, RecoveryAttempt, StopPorts,
     WakeOutcome, resume_provider_failure,
@@ -52,14 +49,17 @@ pub trait StopTerminal: Send + Sync {
     fn hold_composer<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>>;
 }
 
+/// Queues an admitted provider-error resume for its own seat, then wakes the seat.
+pub trait ProviderResumeWake: Send + Sync {
+    fn resume<'a>(&'a self, resume: ProviderErrorResume<'a>) -> BoxFut<'a, WakeOutcome>;
+}
+
 pub struct StopRuntime {
     pub pool: Arc<Pool>,
     pub status: StatusSink,
     pub processor: Arc<Processor>,
     pub terminal: Arc<dyn StopTerminal>,
-    pub wake_dispatcher: Arc<LiveWakeDispatcher>,
-    pub attention: Arc<dyn AttentionHost>,
-    pub web_chat: Arc<dyn WebChatWake>,
+    pub resume_wake: Arc<dyn ProviderResumeWake>,
 }
 
 #[derive(Clone)]
@@ -345,29 +345,24 @@ impl StopPorts for NativeStop {
     fn wake_provider_recovery<'a>(
         &'a self,
         attempt: RecoveryAttempt,
-        _error_type: &'a str,
+        error_type: &'a str,
         prompt: &'a str,
     ) -> BoxFut<'a, anyhow::Result<WakeOutcome>> {
         Box::pin(async move {
             let Some(binding) = self.binding(attempt.session) else {
                 return Ok(WakeOutcome::ScopeChanged);
             };
-            let wake = wake_after_binding_check(
-                &self.runtime.pool,
-                binding,
-                self.runtime.wake_dispatcher.as_ref(),
-                self.runtime.attention.as_ref(),
-                self.runtime.web_chat.as_ref(),
+            if !recovery_admitted(&self.runtime.pool, binding, attempt).await? {
+                return Ok(WakeOutcome::ScopeChanged);
+            }
+            let resume = ProviderErrorResume {
+                session_id: attempt.session,
+                generation: attempt.generation,
+                attempts: attempt.attempts,
+                error_type,
                 prompt,
-                attempt,
-            )
-            .await?;
-            Ok(match wake {
-                None => WakeOutcome::ScopeChanged,
-                Some(LiveWake::Delivered(_)) => WakeOutcome::Delivered,
-                Some(LiveWake::Deferred(_, "session_active")) => WakeOutcome::SessionActive,
-                Some(_) => WakeOutcome::Failed,
-            })
+            };
+            Ok(self.runtime.resume_wake.resume(resume).await)
         })
     }
 

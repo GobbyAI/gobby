@@ -18,8 +18,8 @@ use uuid::Uuid;
 use super::super::claimed_tasks::isoformat_utc;
 use super::super::normalize_task_checkout_root;
 use super::{
-    BINDINGS, HookEvent, SELECTIONS, SessionSource, continuation_alias, execution_id, is_true,
-    matching_binding, py_str, truthy,
+    BINDINGS, HookEvent, SELECTIONS, SessionSource, TURN, continuation_alias, execution_id,
+    is_true, matching_binding, py_str, truthy,
 };
 use crate::evidence::receipt::background_job_receipt;
 
@@ -60,25 +60,14 @@ pub async fn start(
     event: &HookEvent,
 ) -> Result<BindingStart, SessionVariableError> {
     pool.transaction(None, async |txn| {
-        txn.acquire_lock(&SessionVariableMutation { session_id })
-            .await?;
-        // Keep the admitted project stable through binding publication, including a project move.
-        let scope = txn
-            .query_one(
-                "SELECT project_id, machine_id FROM sessions WHERE id = $1 FOR SHARE",
-                &[&session_id],
-            )
-            .await?;
-        if scope.get::<_, Uuid>(1) != execution_machine_id {
+        let Some(project_id) = admitted_project(txn, session_id, execution_machine_id).await?
+        else {
             return Ok(BindingStart::CheckoutSnapshotUnavailable);
-        }
-        let project_id = scope.get::<_, Option<Uuid>>(0);
+        };
         let request = mutate_in(txn, session_id, &[BINDINGS, CLAIMED], false, |variables| {
             let plan = plan_start(variables, event);
             if matches!(plan, StartPlan::Insert { .. }) {
-                let selected = selection_at(variables, event.timestamp)
-                    .filter(|task| is_claimed(variables, task))
-                    .map(str::to_owned);
+                let selected = claimed_selection(variables, event.timestamp);
                 (StartRequest::Snapshot(selected), false)
             } else {
                 let (outcome, changed) =
@@ -93,16 +82,11 @@ pub async fn start(
         };
         // The first scoped mutation keeps the session-variable lock through checkout lookup
         // and insertion. A concurrent task selection cannot change the snapshot in between.
-        let facts = match project_id {
-            Some(project_id) => {
-                match checkout_facts(txn, project_id, execution_machine_id, selected.as_deref())
-                    .await?
-                {
-                    Ok(facts) => facts,
-                    Err(outcome) => return Ok(outcome),
-                }
-            }
-            None => CheckoutFacts::default(),
+        let facts = match project_facts(txn, project_id, execution_machine_id, selected.as_deref())
+            .await?
+        {
+            Ok(facts) => facts,
+            Err(outcome) => return Ok(outcome),
         };
         mutate_in(txn, session_id, &[BINDINGS, CLAIMED], false, |variables| {
             start_in(variables, event, &facts)
@@ -110,6 +94,75 @@ pub async fn start(
         .await
     })
     .await
+}
+
+/// Record a Codex turn's task selection and checkout snapshot for the admitted session
+/// (task_tool_bindings.py:234-249). Any other event writes nothing. The caller supplies
+/// `execution_machine_id` from trusted local configuration, as for [`start`].
+pub async fn begin_turn(
+    pool: &Pool,
+    session_id: Uuid,
+    execution_machine_id: Uuid,
+    event: &HookEvent,
+) -> Result<BindingStart, SessionVariableError> {
+    if turn_id(event).is_none() {
+        return Ok(BindingStart::Accepted);
+    }
+    pool.transaction(None, async |txn| {
+        let Some(project_id) = admitted_project(txn, session_id, execution_machine_id).await?
+        else {
+            return Ok(BindingStart::CheckoutSnapshotUnavailable);
+        };
+        let selected = mutate_in(txn, session_id, &[TURN, CLAIMED], false, |variables| {
+            (claimed_selection(variables, event.timestamp), false)
+        })
+        .await?;
+        let facts = match project_facts(txn, project_id, execution_machine_id, selected.as_deref())
+            .await?
+        {
+            Ok(facts) => facts,
+            Err(outcome) => return Ok(outcome),
+        };
+        mutate_in(txn, session_id, &[TURN, CLAIMED], false, |variables| {
+            (
+                BindingStart::Accepted,
+                begin_turn_in(variables, event, &facts),
+            )
+        })
+        .await
+    })
+    .await
+}
+
+/// Lock the session's variables and keep its admitted project stable through publication,
+/// including a project move. `None` when the session's checkouts resolve on another machine.
+async fn admitted_project(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+    execution_machine_id: Uuid,
+) -> Result<Option<Option<Uuid>>, SessionVariableError> {
+    txn.acquire_lock(&SessionVariableMutation { session_id })
+        .await?;
+    let scope = txn
+        .query_one(
+            "SELECT project_id, machine_id FROM sessions WHERE id = $1 FOR SHARE",
+            &[&session_id],
+        )
+        .await?;
+    Ok((scope.get::<_, Uuid>(1) == execution_machine_id).then(|| scope.get(0)))
+}
+
+/// The checkout snapshot for a session's project; a session without one has no checkouts.
+async fn project_facts(
+    txn: &Transaction<'_>,
+    project_id: Option<Uuid>,
+    execution_machine_id: Uuid,
+    selected: Option<&str>,
+) -> Result<Result<CheckoutFacts, BindingStart>, SessionVariableError> {
+    match project_id {
+        Some(project_id) => checkout_facts(txn, project_id, execution_machine_id, selected).await,
+        None => Ok(Ok(CheckoutFacts::default())),
+    }
 }
 
 /// Complete a binding for the admitted session, including a before-tool refusal.
@@ -134,6 +187,75 @@ pub(super) fn start_in(
 ) -> (BindingStart, bool) {
     let plan = plan_start(variables, event);
     apply_start(variables, event, plan, facts)
+}
+
+/// Record a Codex turn's task selection (task_tool_bindings.py:234-249). Returns whether the
+/// variables changed.
+pub(super) fn begin_turn_in(
+    variables: &mut Map<String, Value>,
+    event: &HookEvent,
+    facts: &CheckoutFacts,
+) -> bool {
+    let Some(turn) = turn_id(event) else {
+        return false;
+    };
+    let selected = selection_at(variables, event.timestamp);
+    let turn = json!({
+        "turn_id": turn,
+        "started_at": epoch_seconds(event.timestamp),
+        "selection_count": selection_count(variables),
+        "checkout_tasks": checkout_tasks(variables, selected, facts)
+    });
+    variables.insert(TURN.into(), turn);
+    true
+}
+
+/// The turn id of a Codex turn; any other provider's turn records nothing.
+fn turn_id(event: &HookEvent) -> Option<&Value> {
+    (event.source == SessionSource::Codex)
+        .then(|| event.data.get("turn_id"))
+        .flatten()
+        .filter(|turn| truthy(turn))
+}
+
+fn claimed_selection(variables: &Map<String, Value>, at: OffsetDateTime) -> Option<String> {
+    selection_at(variables, at)
+        .filter(|task| is_claimed(variables, task))
+        .map(str::to_owned)
+}
+
+fn epoch_seconds(at: OffsetDateTime) -> f64 {
+    at.unix_timestamp() as f64 + f64::from(at.nanosecond()) / 1e9
+}
+
+fn selection_count(variables: &Map<String, Value>) -> usize {
+    variables
+        .get(SELECTIONS)
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+}
+
+/// Freeze owned checkouts, and the selected task for checkouts of its lineage
+/// (checkout_task_attribution.py:32-56).
+fn checkout_tasks(
+    variables: &Map<String, Value>,
+    selected: Option<&str>,
+    facts: &CheckoutFacts,
+) -> Map<String, Value> {
+    facts
+        .roots
+        .iter()
+        .map(|(root, owner)| {
+            let task = owner.as_str().and_then(|task| {
+                if facts.selected_lineage.contains(task) {
+                    selected
+                } else {
+                    is_claimed(variables, task).then_some(task)
+                }
+            });
+            (root.clone(), json!(task))
+        })
+        .collect()
 }
 
 fn plan_start(variables: &Map<String, Value>, event: &HookEvent) -> StartPlan {
@@ -220,22 +342,9 @@ fn apply_start(
         StartPlan::Insert { key, anonymous } => (key, anonymous),
     };
     let selected = selection_at(variables, event.timestamp);
-    let checkout_tasks: Map<String, Value> = facts
-        .roots
-        .iter()
-        .map(|(root, owner)| {
-            let task = owner.as_str().and_then(|task| {
-                if facts.selected_lineage.contains(task) {
-                    selected
-                } else {
-                    is_claimed(variables, task).then_some(task)
-                }
-            });
-            (root.clone(), json!(task))
-        })
-        .collect();
+    let checkout_tasks = checkout_tasks(variables, selected, facts);
     let mut call = json!({
-        "started_at": event.timestamp.unix_timestamp() as f64 + f64::from(event.timestamp.nanosecond()) / 1e9,
+        "started_at": epoch_seconds(event.timestamp),
         "task_id": selected,
         "tool_name": event.data.get("tool_name").map_or_else(String::new, py_str),
         "pending": true,
@@ -255,12 +364,7 @@ fn apply_start(
         call["native_outer_call_id"] = json!(outer);
     }
     if anonymous {
-        call["selection_count"] = json!(
-            variables
-                .get(SELECTIONS)
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len)
-        );
+        call["selection_count"] = json!(selection_count(variables));
     }
     let mut calls = bindings(variables);
     calls.insert(key, call);
@@ -299,6 +403,23 @@ pub(super) fn complete_in(variables: &mut Map<String, Value>, event: &HookEvent)
     call.insert("pending".into(), json!(pending));
     call.insert("background".into(), json!(pending));
     variables.insert(BINDINGS.into(), Value::Object(calls));
+    true
+}
+
+/// Completes the binding of a call the CLI denied, as a failure that returned nothing.
+/// Only the exact `source:call_id` key counts. An alias or an anonymous match could end a
+/// different call that is still running.
+pub fn complete_denied(variables: &mut Map<String, Value>, source: &str, call_id: &str) -> bool {
+    let Some(call) = variables
+        .get_mut(BINDINGS)
+        .and_then(|calls| calls.get_mut(format!("{source}:{call_id}")))
+        .filter(|call| is_true(call, "pending") && !is_true(call, "abandoned"))
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    call.insert("pending".into(), json!(false));
+    call.insert("background".into(), json!(false));
     true
 }
 

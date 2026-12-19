@@ -5,33 +5,41 @@
 
 use std::sync::Arc;
 
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::handlers::skill_interceptor::{
     InstalledSkill, SkillInterceptionError, SkillMetadataSource,
 };
 use gobby_ingress::seams::HandlerError;
+use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::event::HookEvent;
 use uuid::Uuid;
 
-use super::{AttributionBundle, LaneHandles, ToolAttribution};
+use super::{AttributionBundle, LaneHandles, ToolAttribution, WorkerHandoff};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 
 /// The task edit ledger the lane's shell receipt owner writes through.
 pub struct LaneShellLedger;
 
-pub(super) fn services(_handles: &LaneHandles) -> Arc<dyn ToolAttribution + Send> {
+/// Handoffs are scheduled through `worker_handoff`; unbound, none is scheduled.
+pub(super) fn services(
+    _handles: &LaneHandles,
+    _worker_handoff: Arc<dyn WorkerHandoff>,
+) -> Arc<dyn ToolAttribution + Send> {
     Arc::new(UnboundAttribution)
 }
 
+/// The owners for one delivery; `scope` is that delivery's, never cached.
 pub(super) fn bundle<'a>(
     _handles: &'a LaneHandles,
     services: &'a dyn ToolAttribution,
+    _scope: HookMutationScope,
 ) -> AttributionBundle<'a> {
     AttributionBundle {
         services,
         receipts: None,
         notify_index: None,
-        skills: &UnboundAttribution,
+        skills: services,
     }
 }
 
@@ -45,7 +53,11 @@ impl ToolAttribution for UnboundAttribution {
         Box::pin(async { Ok(None) })
     }
 
-    fn normalize<'a>(&'a self, _event: &'a mut HookEvent) -> BoxFut<'a, Result<(), HandlerError>> {
+    fn normalize<'a>(
+        &'a self,
+        _scope: EpochScope,
+        _event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
         Box::pin(async { Ok(()) })
     }
 

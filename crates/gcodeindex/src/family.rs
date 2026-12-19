@@ -22,6 +22,10 @@ mod path;
 mod prune;
 mod search;
 
+pub(crate) use graph::falkor_config;
+pub(crate) use prune::qdrant_config;
+pub(crate) use search::active_flag;
+
 const SEARCH_PATH: &str = "/api/code-index/graph/search";
 const GRAPH_PATH: &str = "/api/code-index/graph";
 const FILE_PATH: &str = "/api/code-index/graph/file";

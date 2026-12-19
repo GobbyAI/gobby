@@ -4,8 +4,8 @@
 //! project whose one closed task is `#1`, so the task reference resolves in the caller's
 //! project as Python's does. Named native differences: a search fault answers a fixed tail,
 //! never the store's text; a caller that is not a session bearer has no session identity; a
-//! task of another project is not found, where Python admits one a descendant owns or an
-//! operator coordinator reviews.
+//! task of another project is not found unless the caller's own descendant owns it, where
+//! Python also admits one an operator coordinator reviews.
 
 use gobby_core::{postgres::connect_readwrite_without_grant, route_family::RouteFamily};
 use gobby_memory::MemoryFamily;
@@ -288,6 +288,223 @@ async fn review_task_memories_refuses_foreign_closures() {
             review(&family, &caller(project, session), "#1", SUMMARY, session).await,
             Some(recorded_reply(recording)),
             "{session}"
+        );
+    }
+}
+
+/// A task of the caller's own project named by the project's id, `<project-uuid>#N`, resolves
+/// with no descendant check (lifecycle_access.py:109-126). The review then answers as it does
+/// for `#N`: its closer check still runs.
+#[tokio::test]
+async fn review_task_memories_resolves_its_own_project_named_by_id() {
+    let db = database(true).await;
+    identities(&db).await;
+    let (caller_project, unrelated_project) = (uuid(0x171), uuid(0x172));
+    let (closer, lone, other) = (uuid(0x271), uuid(0x272), uuid(0x273));
+    let (by_caller, by_unrelated) = (recorded_task(BY_CALLER), uuid(0x391));
+    for case in [
+        Case {
+            project: &caller_project,
+            sessions: &[(&closer, None)],
+            task: &by_caller,
+            title: "Synthetic closed corpus task",
+            closed_by: Some(&closer),
+        },
+        Case {
+            project: &unrelated_project,
+            sessions: &[(&lone, None), (&other, None)],
+            task: &by_unrelated,
+            title: "Synthetic closed corpus task",
+            closed_by: Some(&other),
+        },
+    ] {
+        execute(&db, case.sql()).await;
+    }
+    let family = started(&db).await;
+
+    for (recording, project, session) in [
+        (BY_CALLER, &caller_project, &closer),
+        (BY_UNRELATED, &unrelated_project, &lone),
+    ] {
+        let task = format!("{project}#1");
+        assert_eq!(
+            review(&family, &caller(project, session), &task, SUMMARY, session).await,
+            Some(recorded_reply(recording)),
+            "{task}"
+        );
+    }
+}
+
+/// Python admits another project's task that the caller's own descendant closed
+/// (lifecycle_access.py:92-158), then reviews it in the task's project (memory_review.py:225).
+/// The caller and the owner must be stored on this machine, the task's project must have a
+/// session here, the caller's claims must name its stored project, and the owner must descend
+/// from the caller. Without all of these the task is not found.
+#[tokio::test]
+async fn review_task_memories_admits_a_foreign_closure_its_descendant_owns() {
+    let db = database(true).await;
+    identities(&db).await;
+    let (project, foreign, quiet) = (uuid(0x161), uuid(0x162), uuid(0x163));
+    let (reviewer, child, stranger) = (uuid(0x261), uuid(0x262), uuid(0x263));
+    let (grandchild, remote_child, ancestor) = (uuid(0x264), uuid(0x265), uuid(0x266));
+    let (cycle_a, cycle_b) = (uuid(0x267), uuid(0x268));
+    let (remote_reviewer, remote_reviewers_child) = (uuid(0x269), uuid(0x26a));
+    // A child in the reviewer's own project, and the quiet project's only session.
+    let (local_child, quiet_remote) = (uuid(0x26b), uuid(0x26c));
+    let (own, by_child) = (uuid(0x361), uuid(0x362));
+    let remote = uuid(0x461);
+    execute(
+        &db,
+        Case {
+            project: &project,
+            sessions: &[(&reviewer, None)],
+            task: &own,
+            title: "Own",
+            closed_by: Some(&reviewer),
+        }
+        .sql(),
+    )
+    .await;
+    execute(
+        &db,
+        Case {
+            project: &foreign,
+            sessions: &[(&child, Some(&reviewer)), (&stranger, None)],
+            task: &by_child,
+            title: "Closed by the child",
+            closed_by: Some(&child),
+        }
+        .sql(),
+    )
+    .await;
+    let sessions: Vec<String> = [
+        (&grandchild, MACHINE, &foreign, Some(&child)),
+        (&remote_child, &remote, &foreign, Some(&reviewer)),
+        (&ancestor, MACHINE, &foreign, None),
+        (&cycle_a, MACHINE, &foreign, None),
+        (&cycle_b, MACHINE, &foreign, Some(&cycle_a)),
+        (&remote_reviewer, &remote, &project, None),
+        (
+            &remote_reviewers_child,
+            MACHINE,
+            &foreign,
+            Some(&remote_reviewer),
+        ),
+        (&local_child, MACHINE, &project, Some(&reviewer)),
+        (&quiet_remote, &remote, &quiet, None),
+    ]
+    .into_iter()
+    .map(|(id, machine, project, parent)| {
+        let parent = parent.map_or_else(|| "NULL".to_owned(), |parent| format!("'{parent}'"));
+        format!("('{id}', 'review-{id}', '{machine}', 'claude', '{project}', {parent})")
+    })
+    .collect();
+    // Each task's number, project, closer, and the column that names the child as its owner.
+    let seeded = [
+        (2, &foreign, &stranger, None),
+        (3, &foreign, &remote_child, None),
+        (4, &foreign, &reviewer, None),
+        (5, &foreign, &ancestor, None),
+        (6, &foreign, &cycle_a, None),
+        (7, &foreign, &remote_reviewers_child, None),
+        (8, &foreign, &grandchild, None),
+        (9, &foreign, &stranger, Some("claimed_by_session_id")),
+        (10, &foreign, &stranger, Some("created_in_session_id")),
+        (11, &foreign, &stranger, Some("delegated_by_session_id")),
+        (12, &quiet, &local_child, None),
+    ];
+    let task_id = |number: u32| uuid(0x370 + number);
+    let tasks: String = seeded
+        .into_iter()
+        .map(|(number, project, closer, owner)| {
+            let id = task_id(number);
+            let owned = owner.map_or_else(String::new, |column| {
+                format!("UPDATE tasks SET {column} = '{child}' WHERE id = '{id}';")
+            });
+            format!(
+                "INSERT INTO tasks (id, project_id, title, priority, task_type, review_status,
+                                    category, review_fail_count, seq_num, path_cache,
+                                    closed_reason, closed_at, closed_in_session_id, created_at,
+                                    updated_at)
+                    VALUES ('{id}', '{project}', 'Foreign', 2, 'task', 'valid', 'code', 0,
+                            {number}, '{number}', 'done', '2026-01-01T00:05:00Z', '{closer}',
+                            '2026-01-01T00:00:00Z', '2026-01-01T00:05:00Z');
+                 {owned}"
+            )
+        })
+        .collect();
+    execute(
+        &db,
+        format!(
+            "INSERT INTO machines (id, hostname, owner_user_id)
+                VALUES ('{remote}', 'review-remote', '{USER}');
+             INSERT INTO projects (id, name) VALUES ('{quiet}', 'review {quiet}');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id,
+                                   parent_session_id)
+                VALUES {sessions};
+             UPDATE sessions SET parent_session_id = '{cycle_b}' WHERE id = '{cycle_a}';
+             UPDATE sessions SET parent_session_id = '{ancestor}' WHERE id = '{reviewer}';
+             {tasks}",
+            sessions = sessions.join(", "),
+        ),
+    )
+    .await;
+    let family = started(&db).await;
+    let calls_from = |project: &str, session: &str| gobby_core::mcp::ToolContext {
+        machine_id: Some(MACHINE.into()),
+        ..caller(project, session)
+    };
+    let context = calls_from(&project, &reviewer);
+
+    // The last row's claims name a project other than the reviewer's stored one.
+    for (context, session, task) in [
+        (&context, &reviewer, task_id(2)),
+        (&context, &reviewer, format!("{foreign}#2")),
+        (&context, &reviewer, task_id(3)),
+        (&context, &reviewer, task_id(4)),
+        (&context, &reviewer, task_id(5)),
+        (&context, &reviewer, task_id(6)),
+        (&context, &reviewer, task_id(12)),
+        (
+            &calls_from(&project, &remote_reviewer),
+            &remote_reviewer,
+            task_id(7),
+        ),
+        (&calls_from(&quiet, &reviewer), &reviewer, by_child.clone()),
+    ] {
+        assert_eq!(
+            review(&family, context, &task, SUMMARY, session).await,
+            Some(json!({
+                "success": false,
+                "error": "task_not_found",
+                "message": format!(
+                    "Could not resolve task '{task}' in the calling session's project."
+                ),
+            })),
+            "{task}"
+        );
+    }
+    for (task, id, task_ref) in [
+        (by_child.clone(), by_child.clone(), "#1"),
+        (format!("review {foreign}#1"), by_child.clone(), "#1"),
+        (task_id(8), task_id(8), "#8"),
+    ] {
+        let reply = review(&family, &context, &task, SUMMARY, &reviewer)
+            .await
+            .expect("reply");
+        assert_eq!(reply["success"], true, "{task}: {reply}");
+        assert_eq!(reply["task_id"], id.as_str(), "{task}: {reply}");
+        assert_eq!(reply["task_ref"], task_ref, "{task}: {reply}");
+    }
+    // Claiming, creating and delegating owners admit the task too, and the review's own
+    // lineage check then refuses its closer (memory_review.py:203-223).
+    for number in 9..=11 {
+        let reply = review(&family, &context, &task_id(number), SUMMARY, &reviewer)
+            .await
+            .expect("reply");
+        assert_eq!(
+            reply["error"], "foreign_session_closure",
+            "#{number}: {reply}"
         );
     }
 }

@@ -17,12 +17,16 @@ mod claim;
 mod claim_answers;
 #[path = "mcp/closure.rs"]
 mod closure;
+#[path = "mcp/commit_links.rs"]
+mod commit_links;
 #[path = "mcp/create.rs"]
 mod create;
 #[path = "mcp/delegate.rs"]
 mod delegate;
 #[path = "mcp/delete_claims.rs"]
 mod delete_claims;
+#[path = "mcp/foreign_lineage.rs"]
+mod foreign_lineage;
 #[path = "mcp/foreign_uuids.rs"]
 mod foreign_uuids;
 #[path = "mcp/labels.rs"]
