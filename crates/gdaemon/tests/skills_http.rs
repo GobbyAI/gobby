@@ -22,6 +22,7 @@ mod hub_reads;
 mod install_import;
 mod replay;
 mod restore_defaults;
+mod update_presence;
 
 struct FixtureKey;
 
