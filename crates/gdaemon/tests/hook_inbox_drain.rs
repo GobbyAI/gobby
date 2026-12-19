@@ -1489,3 +1489,6 @@ fn remaining_files_are_classified_once() {
 
 #[path = "hook_inbox_drain_barrier.rs"]
 mod barrier;
+
+#[path = "hook_inbox_drain_acks.rs"]
+mod acks;

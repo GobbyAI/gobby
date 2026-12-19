@@ -30,6 +30,7 @@ from gobby.worker.decode import (
     Bool,
     DataclassFields,
     Int,
+    IsoDatetime,
     JsonObject,
     Literal,
     Optional,
@@ -63,6 +64,15 @@ def _build(ops: tuple[DomainOp, ...]) -> Mapping[str, DomainOp]:
 
 _CRON_CLAIM = {"claim": DataclassFields("gobby.worker.cron_actions:NativeCronClaim")}
 
+# The five identity fields every live-terminal guard checks.
+_TERMINAL_IDENTITY: dict[str, Spec] = {
+    "session_id": Str(),
+    "machine_id": Str(),
+    "project_id": Str(),
+    "source": Str(),
+    "external_id": Str(),
+}
+
 _REGISTRATIONS: tuple[DomainOp, ...] = (
     # One DomainOp(name=..., func="module:qualname", params={...}) line per op.
     DomainOp(
@@ -83,13 +93,48 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
     DomainOp(
         name="consume_and_schedule_handoff_compact_continuation",
         func="gobby.worker.hook_ops:consume_and_schedule_handoff_compact_continuation",
+        params=_TERMINAL_IDENTITY,
+    ),
+    # Throwaway D75 and composer ledger ops; S3-DELETE deletes them.
+    DomainOp(
+        name="handoff_delivery",
+        func="gobby.worker.hook_ops:handoff_delivery",
         params={
-            "session_id": Str(),
-            "machine_id": Str(),
-            "project_id": Str(),
-            "source": Str(),
-            "external_id": Str(),
+            "entry": Literal(("after_tool", "stop", "compact_boundary", "codex_compact_watch")),
+            **_TERMINAL_IDENTITY,
+            "mcp_server": Optional(Str()),
+            "mcp_tool": Optional(Str()),
+            "tool_output": Optional(Anything()),
+            "tool_outcome": Optional(JsonObject()),
         },
+    ),
+    DomainOp(
+        name="composer.record_submit",
+        func="gobby.worker.composer_ops:record_submit",
+        params=_TERMINAL_IDENTITY,
+    ),
+    DomainOp(
+        name="composer.record_queued_submit",
+        func="gobby.worker.composer_ops:record_queued_submit",
+        params={**_TERMINAL_IDENTITY, "consumed_at": IsoDatetime()},
+    ),
+    DomainOp(
+        name="composer.open_wait",
+        func="gobby.worker.composer_ops:open_wait",
+        params=_TERMINAL_IDENTITY,
+    ),
+    DomainOp(
+        name="composer.close_wait",
+        func="gobby.worker.composer_ops:close_wait",
+        params={
+            **_TERMINAL_IDENTITY,
+            "outcome": Literal(("resumed", "abandoned", "ambiguous")),
+        },
+    ),
+    DomainOp(
+        name="composer.block",
+        func="gobby.worker.composer_ops:block",
+        params={**_TERMINAL_IDENTITY, "reason": Literal(("provider_limit",))},
     ),
     DomainOp(
         name="recovery.hook_inbox_drain",
