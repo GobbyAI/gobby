@@ -313,7 +313,7 @@ impl ReplayNative<'_> {
             status: &status,
             processor: self.processor,
             services: &host,
-            receipts: &receipts,
+            receipts: Some(&receipts),
             binding: binding.zip(row.as_ref()).map(|(owner, row)| {
                 (
                     owner,

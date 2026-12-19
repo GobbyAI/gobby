@@ -31,6 +31,8 @@ use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
 use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
+mod ends;
+
 const HUB: &str = "5e5d0000-0000-4000-8000-000000000001";
 const USER: &str = "5e5d0000-0000-4000-8000-000000000002";
 const PROJECT: &str = "5e5d0000-0000-4000-8000-000000000003";

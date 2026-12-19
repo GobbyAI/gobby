@@ -55,7 +55,8 @@ pub struct NativeEnd<'a, L> {
     pub status: &'a StatusSink,
     pub processor: &'a Processor,
     pub services: &'a dyn EndServices,
-    pub receipts: &'a ShellReceiptOwner<L>,
+    /// Unbound, a graceful end settles nothing.
+    pub receipts: Option<&'a ShellReceiptOwner<L>>,
     pub binding: Option<(WakeBinding<'a>, SessionEndBinding)>,
 }
 
@@ -122,10 +123,12 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
                     .map_err(|_| unavailable())?;
                 }
                 SessionEndStep::SettleGracefulOwner => {
-                    self.receipts
-                        .settle_graceful_owner(&session_id)
-                        .await
-                        .map_err(|_| unavailable())?;
+                    if let Some(receipts) = self.receipts {
+                        receipts
+                            .settle_graceful_owner(&session_id)
+                            .await
+                            .map_err(|_| unavailable())?;
+                    }
                 }
                 SessionEndStep::CompleteAdmittedRun { attested_turns } => {
                     let run = self
