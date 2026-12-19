@@ -185,6 +185,25 @@ fn agent_definition_tools() -> Vec<String> {
     tools
 }
 
+/// The dormant review-learning server, which serves only the six ledger tools.
+const REVIEW_LEARNING: &str = "gobby-review-learning";
+
+/// The review-learning tools, in the order Python's gateway lists them.
+fn review_learning_tools() -> Vec<String> {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/memory_mcp_list_tools_review_learning.json"
+    ))
+    .expect("review-learning listing recording");
+    let tools: Vec<String> = recording["response"]["result"]["structuredContent"]["tools"]
+        .as_array()
+        .expect("listed tools")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name").to_owned())
+        .collect();
+    assert_eq!(tools.len(), 6, "the six review-learning ledger tools");
+    tools
+}
+
 #[test]
 fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     let mut services = Extensions::new();
@@ -252,6 +271,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         "gobby-config".to_owned(),
         vec!["patch_config_values".to_owned()],
     ));
+    expected.push((REVIEW_LEARNING.to_owned(), review_learning_tools()));
     assert_eq!(fragments, expected);
 
     let registry = production_registry(&mut deps).expect("registry");
@@ -287,6 +307,74 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         }
     }
     assert_eq!(routed, proxied);
+}
+
+#[test]
+fn the_production_hook_registers_review_learning_on_proxy_with_only_the_six_tools() {
+    let mut services = Extensions::new();
+    let registry = production_registry(&mut serve_deps(&mut services)).expect("registry");
+    let listed: Vec<String> = registry
+        .tools(REVIEW_LEARNING)
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    assert_eq!(listed, review_learning_tools(), "exactly the six, in order");
+
+    // Each tool carries its native descriptor and Python's read-only flag.
+    let read_only = [
+        "recall_review_lessons_for_files",
+        "recall_review_lessons_by_class",
+        "list_check_keys",
+    ];
+    for descriptor in [
+        gobby_memory::mcp::review_context::recall_context_descriptor(),
+        gobby_memory::mcp::review_files::recall_for_files_descriptor(),
+        gobby_memory::mcp::review_tools::recall_by_class_descriptor(),
+        gobby_memory::mcp::review_tools::list_check_keys_descriptor(),
+        gobby_memory::mcp::review_retire::retire_lesson_descriptor(),
+        gobby_memory::mcp::review_record::record_lesson_descriptor(),
+    ] {
+        let name = descriptor.name;
+        let tool = registry
+            .tool(REVIEW_LEARNING, name)
+            .expect("registered review-learning tool");
+        assert_eq!(tool.description(), descriptor.description, "{name}");
+        assert_eq!(tool.brief(), Some(descriptor.brief), "{name}");
+        assert_eq!(tool.input_schema(), &descriptor.input_schema, "{name}");
+        assert_eq!(tool.read_only(), read_only.contains(&name), "{name}");
+    }
+    // The registration composes no Memory server tool.
+    assert_eq!(registry.tools("gobby-memory").count(), 0);
+
+    // On code defaults all six stay on Proxy.
+    let six: Vec<ToolKey> = review_learning_tools()
+        .into_iter()
+        .map(|tool| ToolKey::new(REVIEW_LEARNING, tool))
+        .collect();
+    let routed: BTreeMap<ToolKey, Backend> = BackendTable::compiled_default(&registry)
+        .entries()
+        .filter(|(key, _)| key.server == REVIEW_LEARNING)
+        .map(|(key, backend)| (key.clone(), backend))
+        .collect();
+    let proxied: BTreeMap<ToolKey, Backend> = six
+        .iter()
+        .map(|key| (key.clone(), Backend::Proxy))
+        .collect();
+    assert_eq!(routed, proxied);
+
+    // A harness selection of the six turns only those keys Native.
+    #[cfg(unix)]
+    {
+        let table = gobby_daemon::serve::backend_table(&registry, &six, None)
+            .expect("the harness selects the six review-learning tools");
+        for (key, backend) in table.entries() {
+            let expected = if key.server == REVIEW_LEARNING {
+                Backend::Native
+            } else {
+                Backend::Proxy
+            };
+            assert_eq!(backend, expected, "{}:{}", key.server, key.tool);
+        }
+    }
 }
 
 #[test]

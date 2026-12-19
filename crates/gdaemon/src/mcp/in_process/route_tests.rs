@@ -28,6 +28,7 @@ use crate::mcp::cancel::{
 };
 use crate::mcp::dispatch::ToolScopeEvaluation;
 use crate::mcp::in_process::memory::MemoryWriteFamily;
+use crate::mcp::in_process::review_learning::ReviewLearningFamily;
 use crate::mcp::in_process::{
     DecisionsFamily, VerifiedScopeCaller, bind_daemon_owned_step, bind_native_dispatch, dispatch,
     dispatch_memory_write, dispatch_tool_scope, memory_write_policy, shared_dispatch,
@@ -1181,6 +1182,16 @@ async fn call_memory_entry(
     backend: Backend,
     upstream: Arc<dyn Upstream>,
 ) -> Value {
+    call_registry_entry(memory_registry(Arc::clone(memory)), call, backend, upstream).await
+}
+
+/// One admitted agent call through the gateway entry, with `call`'s key on `backend`.
+async fn call_registry_entry(
+    registry: ToolRegistry,
+    call: CanonicalCall,
+    backend: Backend,
+    upstream: Arc<dyn Upstream>,
+) -> Value {
     let policy = Arc::new(AgentScopePolicy {
         pending_scope: false,
         relay_scope: ToolScopeEvaluation::NoMatch,
@@ -1194,7 +1205,7 @@ async fn call_memory_entry(
     .expect("isolated Memory backend table");
     let entry = CallEntry::new(
         Arc::new(NativeTools::new(
-            memory_registry(Arc::clone(memory)),
+            registry,
             table,
             Arc::new(Verified(failing_pool())),
         )),
@@ -1213,6 +1224,54 @@ async fn call_memory_entry(
         })
         .await
         .expect("gateway response")
+}
+
+#[tokio::test]
+async fn review_learning_routes_to_memory_handlers_only_when_selected_native() {
+    let hub = Hub::open().await.expect("isolated test hub");
+    let (memory, _) = memory_gateway_store(&hub).await;
+    // The family borrows its Memory family for the process, as production borrows `MEMORY`.
+    let memory: &'static MemoryFamily = Box::leak(Box::new(
+        Arc::into_inner(memory).expect("the started Memory family has one owner"),
+    ));
+    let registry = || {
+        ToolRegistry::new(vec![Box::new(ReviewLearningFamily::new(memory))])
+            .expect("construct the dormant review-learning registry")
+    };
+    let arguments = json!({"lesson_domain": "code", "lesson_type": "synthetic"});
+    let call = CanonicalCall {
+        server: ReviewLearningFamily::SERVER.into(),
+        tool: "list_check_keys".into(),
+        arguments: arguments.as_object().expect("arguments").clone(),
+    };
+
+    // Selected Native, the call reaches the Memory handler and never the upstream.
+    let native = call_registry_entry(
+        registry(),
+        call.clone(),
+        Backend::Native,
+        Arc::new(UnusedUpstream),
+    )
+    .await;
+    let direct = memory
+        .read_tool_fixture("list_check_keys", Some(PROJECT), arguments)
+        .await
+        .expect("the bound Memory family answers list_check_keys");
+    assert_eq!(native, direct);
+
+    // On Proxy, the upstream answers once and no native handler runs.
+    let proxied = json!({"success": true, "result": {"count": 0, "check_keys": []}});
+    let upstream = Arc::new(RecordedMemoryUpstream {
+        calls: Mutex::new(Vec::new()),
+        result: proxied.clone(),
+    });
+    let actual =
+        call_registry_entry(registry(), call.clone(), Backend::Proxy, upstream.clone()).await;
+    assert_eq!(actual, proxied);
+    assert_eq!(
+        upstream.calls.lock().expect("upstream calls").as_slice(),
+        std::slice::from_ref(&call)
+    );
 }
 
 async fn stored_memory(hub: &Hub, memory_id: &Value) -> Option<Value> {
