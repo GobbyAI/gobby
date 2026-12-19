@@ -109,8 +109,19 @@ impl SymbolIndexStorage for Fake {
             .unwrap_or_default();
         Ok(names
             .into_iter()
-            .map(|qualified_name| IndexedSymbol { qualified_name })
+            .map(|qualified_name| IndexedSymbol {
+                id: None,
+                qualified_name,
+            })
             .collect())
+    }
+
+    fn get_symbol_usages(
+        &self,
+        _project_id: &str,
+        _symbol_id: &str,
+    ) -> Result<Vec<String>, IndexReadError> {
+        panic!("the per-file checks read no usages")
     }
 }
 

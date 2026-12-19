@@ -1,0 +1,3917 @@
+{
+ "cases": [
+  {
+   "const": "SAFE_MCP_PROXY_TOOLS",
+   "out": [
+    "mcp__gobby__get_tool_schema",
+    "mcp__gobby__get_variable",
+    "mcp__gobby__list_mcp_servers",
+    "mcp__gobby__list_tools",
+    "mcp__gobby__recommend_tools",
+    "mcp__gobby__search_tools"
+   ]
+  },
+  {
+   "const": "GOBBY_EXEMPT_SERVERS",
+   "out": [
+    "gobby",
+    "gobby-agent",
+    "gobby-agents",
+    "gobby-clone",
+    "gobby-clones",
+    "gobby-communications",
+    "gobby-config",
+    "gobby-cron",
+    "gobby-hub",
+    "gobby-memory",
+    "gobby-merge",
+    "gobby-metrics",
+    "gobby-pipeline",
+    "gobby-pipelines",
+    "gobby-plans",
+    "gobby-results",
+    "gobby-rule",
+    "gobby-rules",
+    "gobby-schedule",
+    "gobby-scheduler",
+    "gobby-session",
+    "gobby-sessions",
+    "gobby-skill",
+    "gobby-skills",
+    "gobby-spawn-agent",
+    "gobby-task",
+    "gobby-tasks",
+    "gobby-tasks-affected-files-core",
+    "gobby-tasks-affected-files-ops",
+    "gobby-tasks-commits",
+    "gobby-tasks-crud",
+    "gobby-tasks-dependencies",
+    "gobby-tasks-expansion",
+    "gobby-tasks-github",
+    "gobby-tasks-lifecycle",
+    "gobby-tasks-ops",
+    "gobby-tasks-readiness",
+    "gobby-tasks-reindex",
+    "gobby-tasks-search",
+    "gobby-tasks-session",
+    "gobby-tasks-validation",
+    "gobby-variable",
+    "gobby-variables",
+    "gobby-voice",
+    "gobby-workflow",
+    "gobby-workflows",
+    "gobby-worktree",
+    "gobby-worktrees",
+    "gobby-worktrees-cleanup",
+    "gobby-worktrees-create",
+    "gobby-worktrees-crud",
+    "gobby-worktrees-lifecycle",
+    "gobby-worktrees-sync"
+   ]
+  },
+  {
+   "const": "DEFAULT_GLOBAL_APPROVAL_RULES",
+   "out": [
+    "tool:Read",
+    "tool:Glob",
+    "tool:Grep",
+    "tool:Ls"
+   ]
+  },
+  {
+   "args": [
+    null
+   ],
+   "fn": "sanitize_approval_rules",
+   "kwargs": {},
+   "out": []
+  },
+  {
+   "args": [
+    []
+   ],
+   "fn": "sanitize_approval_rules",
+   "kwargs": {},
+   "out": []
+  },
+  {
+   "args": [
+    [
+     "tool:Read",
+     " tool:Read ",
+     "",
+     "  ",
+     "tool:Glob",
+     3,
+     null,
+     "tool:Read"
+    ]
+   ],
+   "fn": "sanitize_approval_rules",
+   "kwargs": {},
+   "out": [
+    "tool:Read",
+    "tool:Glob"
+   ]
+  },
+  {
+   "args": [
+    [
+     "mcp:gobby-tasks:*",
+     "tool:Read"
+    ]
+   ],
+   "fn": "sanitize_approval_rules",
+   "kwargs": {},
+   "out": [
+    "mcp:gobby-tasks:*",
+    "tool:Read"
+   ]
+  },
+  {
+   "args": [
+    [
+     "\u001ctool:Read\u001d",
+     "\u001e",
+     "\u001f",
+     "\u00a0tool:Glob\u3000",
+     "\u200btool:Edit"
+    ]
+   ],
+   "fn": "sanitize_approval_rules",
+   "kwargs": {},
+   "out": [
+    "tool:Read",
+    "tool:Glob",
+    "\u200btool:Edit"
+   ]
+  },
+  {
+   "args": [
+    ""
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": ""
+  },
+  {
+   "args": [
+    "   "
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": ""
+  },
+  {
+   "args": [
+    "tool:Read"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "tool:Read"
+  },
+  {
+   "args": [
+    "mcp:gobby-tasks:create_task"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "mcp:gobby-tasks:create_task"
+  },
+  {
+   "args": [
+    " tool:Edit "
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "tool:Edit"
+  },
+  {
+   "args": [
+    "call_tool:x:gobby-tasks:create_task"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "mcp:gobby-tasks:create_task"
+  },
+  {
+   "args": [
+    "call_tool:gobby-tasks:create_task"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": ""
+  },
+  {
+   "args": [
+    "call_tool:a:b:c:d"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "mcp:b:c:d"
+  },
+  {
+   "args": [
+    "mcp__acme__create_issue"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "mcp:acme:create_issue"
+  },
+  {
+   "args": [
+    "mcp__solo"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "tool:mcp__solo"
+  },
+  {
+   "args": [
+    "mcp__a__b__c"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "mcp:a:b__c"
+  },
+  {
+   "args": [
+    "Bash"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "tool:Bash"
+  },
+  {
+   "args": [
+    "bash"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "tool:Bash"
+  },
+  {
+   "args": [
+    "exec_command"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "tool:Bash"
+  },
+  {
+   "args": [
+    "Read"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "tool:Read"
+  },
+  {
+   "args": [
+    "\u001ctool:Edit"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "tool:Edit"
+  },
+  {
+   "args": [
+    "tool:Edit\u001f"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "tool:Edit"
+  },
+  {
+   "args": [
+    "\u001e\u001d"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": ""
+  },
+  {
+   "args": [
+    "\u00a0tool:Edit\u3000"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "tool:Edit"
+  },
+  {
+   "args": [
+    "\u200btool:Edit"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "tool:\u200btool:Edit"
+  },
+  {
+   "args": [
+    "\u001cmcp__acme__create_issue"
+   ],
+   "fn": "normalize_stored_approval_key",
+   "kwargs": {},
+   "out": "mcp:acme:create_issue"
+  },
+  {
+   "args": [
+    [
+     "",
+     "   ",
+     "tool:Read",
+     "mcp:gobby-tasks:create_task",
+     " tool:Edit ",
+     "call_tool:x:gobby-tasks:create_task",
+     "call_tool:gobby-tasks:create_task",
+     "call_tool:a:b:c:d",
+     "mcp__acme__create_issue",
+     "mcp__solo",
+     "mcp__a__b__c",
+     "Bash",
+     "bash",
+     "exec_command",
+     "Read",
+     "\u001ctool:Edit",
+     "tool:Edit\u001f",
+     "\u001e\u001d",
+     "\u00a0tool:Edit\u3000",
+     "\u200btool:Edit",
+     "\u001cmcp__acme__create_issue"
+    ]
+   ],
+   "fn": "normalize_approved_tool_keys",
+   "kwargs": {},
+   "out": [
+    "mcp:a:b__c",
+    "mcp:acme:create_issue",
+    "mcp:b:c:d",
+    "mcp:gobby-tasks:create_task",
+    "tool:Bash",
+    "tool:Edit",
+    "tool:Read",
+    "tool:mcp__solo",
+    "tool:\u200btool:Edit"
+   ]
+  },
+  {
+   "args": [
+    null
+   ],
+   "fn": "normalize_approved_tool_keys",
+   "kwargs": {},
+   "out": []
+  },
+  {
+   "args": [
+    "mcp__gobby__call_tool",
+    {
+     "server_name": "gobby-tasks",
+     "tool_name": "create_task"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "mcp:gobby-tasks:create_task"
+  },
+  {
+   "args": [
+    "mcp__gobby__call_tool",
+    {
+     "server_name": "gobby-tasks",
+     "tool_name": "create_task"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "mcp__gobby__call_tool",
+    {
+     "server_name": "acme",
+     "tool_name": "create_issue"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "mcp:acme:create_issue"
+  },
+  {
+   "args": [
+    "mcp__gobby__call_tool",
+    {
+     "server_name": "acme",
+     "tool_name": "create_issue"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "mcp__gobby__call_tool",
+    {
+     "server_name": "",
+     "tool_name": "x"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:mcp__gobby__call_tool"
+  },
+  {
+   "args": [
+    "mcp__gobby__call_tool",
+    {
+     "server_name": "",
+     "tool_name": "x"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "mcp__gobby__call_tool",
+    {
+     "server_name": "gobby-tasks"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:mcp__gobby__call_tool"
+  },
+  {
+   "args": [
+    "mcp__gobby__call_tool",
+    {
+     "server_name": "gobby-tasks"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "mcp__gobby__call_tool",
+    {
+     "server_name": 3,
+     "tool_name": "x"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:mcp__gobby__call_tool"
+  },
+  {
+   "args": [
+    "mcp__gobby__call_tool",
+    {
+     "server_name": 3,
+     "tool_name": "x"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "mcp__gobby__call_tool",
+    {}
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:mcp__gobby__call_tool"
+  },
+  {
+   "args": [
+    "mcp__gobby__call_tool",
+    {}
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "mcp__acme__create_issue",
+    {}
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "mcp:acme:create_issue"
+  },
+  {
+   "args": [
+    "mcp__acme__create_issue",
+    {}
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "mcp__gobby-memory__search",
+    {}
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "mcp:gobby-memory:search"
+  },
+  {
+   "args": [
+    "mcp__gobby-memory__search",
+    {}
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "mcp__a__b__c",
+    {}
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "mcp:a:b__c"
+  },
+  {
+   "args": [
+    "mcp__a__b__c",
+    {}
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "mcp__solo",
+    {}
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:mcp__solo"
+  },
+  {
+   "args": [
+    "mcp__solo",
+    {}
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "mcp__gobby__list_tools",
+    {}
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "mcp:gobby:list_tools"
+  },
+  {
+   "args": [
+    "mcp__gobby__list_tools",
+    {}
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "mcp__gobby__get_variable",
+    {}
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "mcp:gobby:get_variable"
+  },
+  {
+   "args": [
+    "mcp__gobby__get_variable",
+    {}
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "mcp__gobby__set_variable",
+    {}
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "mcp:gobby:set_variable"
+  },
+  {
+   "args": [
+    "mcp__gobby__set_variable",
+    {}
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "Read",
+    {}
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:Read"
+  },
+  {
+   "args": [
+    "Read",
+    {}
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Edit",
+    {
+     "file_path": "/x"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:Edit"
+  },
+  {
+   "args": [
+    "Edit",
+    {
+     "file_path": "/x"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:Bash"
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "bash",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:Bash"
+  },
+  {
+   "args": [
+    "bash",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "shell",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:Bash"
+  },
+  {
+   "args": [
+    "shell",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Shell",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:Shell"
+  },
+  {
+   "args": [
+    "Shell",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:Bash"
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "run_shell_command",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:Bash"
+  },
+  {
+   "args": [
+    "run_shell_command",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Execute",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:Execute"
+  },
+  {
+   "args": [
+    "Execute",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "sh",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:sh"
+  },
+  {
+   "args": [
+    "sh",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "RunShellCommand",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:Bash"
+  },
+  {
+   "args": [
+    "RunShellCommand",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "ShellTool",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:Bash"
+  },
+  {
+   "args": [
+    "ShellTool",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "commandExecution",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:Bash"
+  },
+  {
+   "args": [
+    "commandExecution",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "functions.exec_command",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:Bash"
+  },
+  {
+   "args": [
+    "functions.exec_command",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "run_command",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "approval_key_for_tool",
+   "kwargs": {},
+   "out": "tool:Bash"
+  },
+  {
+   "args": [
+    "run_command",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search foo"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search foo"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "gcode search foo"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "gcode search foo"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "gcode search foo"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "  gcode outline src/a.py"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "  gcode outline src/a.py"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "  gcode outline src/a.py"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "  gcode outline src/a.py"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "  gcode outline src/a.py"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "/usr/local/bin/gcode grep -w x"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "/usr/local/bin/gcode grep -w x"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "/usr/local/bin/gcode grep -w x"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "/usr/local/bin/gcode grep -w x"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "/usr/local/bin/gcode grep -w x"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "env A=1 B=2 gcode search x"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "env A=1 B=2 gcode search x"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "env A=1 B=2 gcode search x"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "env A=1 B=2 gcode search x"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "env A=1 B=2 gcode search x"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "env A=1"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "env A=1"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "env A=1"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "env A=1"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "env A=1"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "env"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "env"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "env"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "env"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "env"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x | head"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x | head"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "gcode search x | head"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "gcode search x | head"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "gcode search x | head"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x; rm -rf y"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x; rm -rf y"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "gcode search x; rm -rf y"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "gcode search x; rm -rf y"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "gcode search x; rm -rf y"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x && ls"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x && ls"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "gcode search x && ls"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "gcode search x && ls"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "gcode search x && ls"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x || true"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x || true"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "gcode search x || true"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "gcode search x || true"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "gcode search x || true"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x & "
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x & "
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "gcode search x & "
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "gcode search x & "
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "gcode search x & "
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x\ngcode y"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x\ngcode y"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "gcode search x\ngcode y"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "gcode search x\ngcode y"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "gcode search x\ngcode y"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x > out.txt"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x > out.txt"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "gcode search x > out.txt"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "gcode search x > out.txt"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "gcode search x > out.txt"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x 2>/dev/null"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x 2>/dev/null"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "gcode search x 2>/dev/null"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "gcode search x 2>/dev/null"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "gcode search x 2>/dev/null"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x &>/dev/null"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x &>/dev/null"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "gcode search x &>/dev/null"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "gcode search x &>/dev/null"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "gcode search x &>/dev/null"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x >> log"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x >> log"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "gcode search x >> log"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "gcode search x >> log"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "gcode search x >> log"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x 2>> log"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search x 2>> log"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "gcode search x 2>> log"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "gcode search x 2>> log"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "gcode search x 2>> log"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search 'unterminated"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search 'unterminated"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "gcode search 'unterminated"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "gcode search 'unterminated"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "gcode search 'unterminated"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search \"a b\""
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "gcode search \"a b\""
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "gcode search \"a b\""
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "gcode search \"a b\""
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "gcode search \"a b\""
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "ls -la"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "ls -la"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "ls -la"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "ls -la"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "ls -la"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "rm file"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "rm file"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "rm file"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "rm file"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "rm file"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "git status"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "git status"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "git status"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "git status"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "git status"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "git commit -m x"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "git commit -m x"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "git commit -m x"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "git commit -m x"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "git commit -m x"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "sed -i s/a/b/ f"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "sed -i s/a/b/ f"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "sed -i s/a/b/ f"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "sed -i s/a/b/ f"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "sed -i s/a/b/ f"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "echo hi >file"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "echo hi >file"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "echo hi >file"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "echo hi >file"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "echo hi >file"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "echo hi>>file"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "echo hi>>file"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "echo hi>>file"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "echo hi>>file"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "echo hi>>file"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "cat a 1> b"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "cat a 1> b"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "cat a 1> b"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "cat a 1> b"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "cat a 1> b"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "npm install x"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "npm install x"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "npm install x"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "npm install x"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "npm install x"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "pip install y"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "pip install y"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "pip install y"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "pip install y"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "pip install y"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "yarn add z"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "yarn add z"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "yarn add z"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "yarn add z"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "yarn add z"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "mkdir d"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "mkdir d"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "mkdir d"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "mkdir d"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "mkdir d"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": ""
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": ""
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": ""
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": ""
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    ""
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "   "
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "   "
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "   "
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "   "
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "   "
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcodex search"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "gcodex search"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "gcodex search"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "gcodex search"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "gcodex search"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "x=1 gcode search"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "x=1 gcode search"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "x=1 gcode search"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "x=1 gcode search"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "x=1 gcode search"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "touch\tf"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "touch\tf"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "touch\tf"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "touch\tf"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "touch\tf"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "a;mv b c"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "a;mv b c"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "a;mv b c"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "a;mv b c"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "a;mv b c"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "a | cp b c"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "a | cp b c"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "a | cp b c"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "a | cp b c"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "a | cp b c"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "a\nrm b"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "a\nrm b"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "a\nrm b"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "a\nrm b"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "a\nrm b"
+   ],
+   "fn": "bash_write_pattern",
+   "out": true
+  },
+  {
+   "args": [
+    {
+     "command": "\u001c"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "\u001c"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "\u001c"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "\u001c"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "\u001c"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "\u00a0"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "\u00a0"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "\u00a0"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "\u00a0"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "\u00a0"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "\u001cgcode search x"
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": "\u001cgcode search x"
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "Bash",
+    {
+     "command": "\u001cgcode search x"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "exec_command",
+    {
+     "command": "\u001cgcode search x"
+    }
+   ],
+   "fn": "is_builtin_auto_exempt",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "\u001cgcode search x"
+   ],
+   "fn": "bash_write_pattern",
+   "out": false
+  },
+  {
+   "args": [
+    {}
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {}
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": 3
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": 3
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": null
+    }
+   ],
+   "fn": "is_gcode_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    {
+     "command": null
+    }
+   ],
+   "fn": "is_auto_exempt_shell_command",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "tool:Read",
+    [
+     "tool:Read"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:Read",
+    [
+     "tool:*"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:Read",
+    [
+     "tool:read"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "tool:Read",
+    [
+     "TOOL:Read"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "mcp:gobby-tasks:create_task",
+    [
+     "mcp:gobby-*:*"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "mcp:gobby-tasks:create_task",
+    [
+     "mcp:gobby-tasks:create_?ask"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "mcp:gobby-tasks:create_task",
+    [
+     "mcp:gobby-tasks:create_[st]ask"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "mcp:gobby-tasks:create_task",
+    [
+     "mcp:gobby-tasks:create_[!t]ask"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "mcp:gobby-tasks:create_task",
+    [
+     "mcp:gobby-tasks:create_[!s]ask"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:a]b",
+    [
+     "tool:a]b"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:a[b",
+    [
+     "tool:a[b"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:ab",
+    [
+     "tool:a[]b"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "tool:a]",
+    [
+     "tool:a[]]"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:a-",
+    [
+     "tool:a[a-]"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:b",
+    [
+     "tool:[a-c]"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:d",
+    [
+     "tool:[a-c]"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "tool:a/b",
+    [
+     "tool:*"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:a.b",
+    [
+     "tool:a?b"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:a\\b",
+    [
+     "tool:a\\b"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:",
+    [
+     "tool:*"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:Read",
+    [
+     ""
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "tool:x",
+    [
+     "tool:[!]x"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "tool:^",
+    [
+     "tool:[^]"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:Read\n",
+    [
+     "tool:Read"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "tool:a:b",
+    [
+     "tool:*"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "mcp:x:y",
+    [
+     "mcp:*"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "mcp:x:y",
+    [
+     "mcp:?:y"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:a",
+    [
+     "tool:{a,b}"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "tool:{a,b}",
+    [
+     "tool:{a,b}"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:a[bc",
+    [
+     "tool:a[*"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:a[",
+    [
+     "tool:a["
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:b",
+    [
+     "tool:[c-a]"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "tool:\\",
+    [
+     "tool:[\\]"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:a:b",
+    [
+     "tool:a[:]b"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:a/b",
+    [
+     "tool:a[/]b"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:Edit",
+    [
+     "tool:[A-Z]dit"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [
+    "tool:edit",
+    [
+     "tool:[A-Z]dit"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "tool:Read",
+    []
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": false
+  },
+  {
+   "args": [
+    "tool:Read",
+    [
+     "",
+     "tool:Gl*",
+     "tool:R*"
+    ]
+   ],
+   "fn": "matches_allowlist",
+   "kwargs": {},
+   "out": true
+  },
+  {
+   "args": [],
+   "fn": "get_global_approval_rules",
+   "out": [
+    "tool:Read",
+    "tool:Glob",
+    "tool:Grep",
+    "tool:Ls"
+   ]
+  },
+  {
+   "args": [
+    null
+   ],
+   "fn": "get_global_approval_rules",
+   "out": [
+    "tool:Read",
+    "tool:Glob",
+    "tool:Grep",
+    "tool:Ls"
+   ]
+  },
+  {
+   "args": [
+    []
+   ],
+   "fn": "get_global_approval_rules",
+   "out": []
+  },
+  {
+   "args": [
+    [
+     "tool:Wr*"
+    ]
+   ],
+   "fn": "get_global_approval_rules",
+   "out": [
+    "tool:Wr*"
+   ]
+  },
+  {
+   "args": [
+    "tool:Wr*"
+   ],
+   "fn": "get_global_approval_rules",
+   "out": [
+    "tool:Read",
+    "tool:Glob",
+    "tool:Grep",
+    "tool:Ls"
+   ]
+  },
+  {
+   "args": [
+    {
+     "a": 1
+    }
+   ],
+   "fn": "get_global_approval_rules",
+   "out": [
+    "tool:Read",
+    "tool:Glob",
+    "tool:Grep",
+    "tool:Ls"
+   ]
+  },
+  {
+   "args": [
+    3
+   ],
+   "fn": "get_global_approval_rules",
+   "out": [
+    "tool:Read",
+    "tool:Glob",
+    "tool:Grep",
+    "tool:Ls"
+   ]
+  },
+  {
+   "args": [
+    true
+   ],
+   "fn": "get_global_approval_rules",
+   "out": [
+    "tool:Read",
+    "tool:Glob",
+    "tool:Grep",
+    "tool:Ls"
+   ]
+  },
+  {
+   "args": [
+    [
+     " tool:Read ",
+     "tool:Read",
+     "",
+     "  ",
+     "\u001ctool:Glob",
+     "tool:Glob"
+    ]
+   ],
+   "fn": "get_global_approval_rules",
+   "out": [
+    "tool:Read",
+    "tool:Glob"
+   ]
+  },
+  {
+   "args": [
+    [
+     5,
+     null,
+     true,
+     false,
+     1.5,
+     1e+20,
+     -0.0,
+     [
+      "a",
+      1
+     ],
+     {
+      "k": "v"
+     },
+     "x",
+     "5"
+    ]
+   ],
+   "fn": "get_global_approval_rules",
+   "out": [
+    "5",
+    "None",
+    "True",
+    "False",
+    "1.5",
+    "1e+20",
+    "-0.0",
+    "['a', 1]",
+    "{'k': 'v'}",
+    "x"
+   ]
+  },
+  {
+   "args": [
+    "Read",
+    {}
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [],
+    "project_rules": [],
+    "session_rules": []
+   },
+   "out": false
+  },
+  {
+   "args": [
+    "Read",
+    {}
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [
+     "tool:Read",
+     "tool:Glob",
+     "tool:Grep",
+     "tool:Ls"
+    ],
+    "project_rules": [],
+    "session_rules": []
+   },
+   "out": true
+  },
+  {
+   "args": [
+    "Edit",
+    {
+     "file_path": "/x"
+    }
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [],
+    "project_rules": [],
+    "session_rules": [
+     "tool:Edit"
+    ]
+   },
+   "out": true
+  },
+  {
+   "args": [
+    "Edit",
+    {
+     "file_path": "/x"
+    }
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [],
+    "project_rules": [],
+    "session_rules": [
+     "tool:Ed*"
+    ]
+   },
+   "out": false
+  },
+  {
+   "args": [
+    "Edit",
+    {
+     "file_path": "/x"
+    }
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [],
+    "project_rules": [
+     "tool:Ed*"
+    ],
+    "session_rules": []
+   },
+   "out": true
+  },
+  {
+   "args": [
+    "Edit",
+    {
+     "file_path": "/x"
+    }
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [
+     "tool:*"
+    ],
+    "project_rules": [],
+    "session_rules": []
+   },
+   "out": true
+  },
+  {
+   "args": [
+    "bash",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [],
+    "project_rules": [],
+    "session_rules": [
+     "tool:Bash"
+    ]
+   },
+   "out": true
+  },
+  {
+   "args": [
+    "bash",
+    {
+     "command": "ls"
+    }
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [],
+    "project_rules": [],
+    "session_rules": [
+     "tool:bash"
+    ]
+   },
+   "out": false
+  },
+  {
+   "args": [
+    "bash",
+    {
+     "command": "gcode search x"
+    }
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [],
+    "project_rules": [],
+    "session_rules": []
+   },
+   "out": true
+  },
+  {
+   "args": [
+    "mcp__gobby__call_tool",
+    {
+     "server_name": "acme",
+     "tool_name": "create_issue"
+    }
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [],
+    "project_rules": [],
+    "session_rules": [
+     "mcp:acme:create_issue"
+    ]
+   },
+   "out": true
+  },
+  {
+   "args": [
+    "mcp__gobby__call_tool",
+    {
+     "server_name": "acme",
+     "tool_name": "create_issue"
+    }
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [],
+    "project_rules": [
+     "mcp:acme:*"
+    ],
+    "session_rules": []
+   },
+   "out": true
+  },
+  {
+   "args": [
+    "mcp__gobby__call_tool",
+    {
+     "server_name": "gobby-tasks",
+     "tool_name": "x"
+    }
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [],
+    "project_rules": [],
+    "session_rules": []
+   },
+   "out": true
+  },
+  {
+   "args": [
+    "mcp__acme__create_issue",
+    {}
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [
+     "mcp:acm*:create_*"
+    ],
+    "project_rules": [],
+    "session_rules": []
+   },
+   "out": true
+  },
+  {
+   "args": [
+    "mcp__gobby__list_tools",
+    {}
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [],
+    "project_rules": [],
+    "session_rules": []
+   },
+   "out": true
+  },
+  {
+   "args": [
+    "Write",
+    {}
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [],
+    "project_rules": [],
+    "session_rules": [
+     "tool:Write "
+    ]
+   },
+   "out": false
+  },
+  {
+   "args": [
+    "Edit",
+    {
+     "file_path": "/x"
+    }
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [],
+    "project_rules": [],
+    "session_rules": [
+     "\u001ctool:Edit"
+    ]
+   },
+   "out": false
+  },
+  {
+   "args": [
+    "Edit",
+    {
+     "file_path": "/x"
+    }
+   ],
+   "fn": "is_tool_auto_allowed",
+   "kwargs": {
+    "global_rules": [],
+    "project_rules": [
+     "\u001ctool:Ed*"
+    ],
+    "session_rules": []
+   },
+   "out": false
+  }
+ ],
+ "source": "src/gobby/servers/tool_approvals.py"
+}

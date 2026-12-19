@@ -41,7 +41,7 @@ fn event(
     }
 }
 
-fn enrich(enricher: &ResponseEnricher<'_>, event: &HookEvent) -> Value {
+fn enrich(enricher: &ResponseEnricher<&Refs>, event: &HookEvent) -> Value {
     let mut response = HookResponse::default();
     tokio::runtime::Builder::new_current_thread()
         .build()

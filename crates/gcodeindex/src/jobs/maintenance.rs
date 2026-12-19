@@ -5,7 +5,7 @@
 //! --skip-if-locked` as a child under the per-project launch, gated by the gateway breaker.
 //! The periodic driver owns the cadence: `step` runs one pass and asks for the interval as its
 //! next delay, and [`MaintenanceSettings::first_delay`] keeps a boot from starting a reindex
-//! at once. Dormant: no periodic step registers it until the family is activated.
+//! at once. [`super::native`] registers it, dormant until the family's cut is active.
 //!
 //! With a [`MaintenanceSweep`] attached ([`MaintenanceJob::with_sweep`]), the pass also
 //! sweeps orphaned projects first and again after reconciling an unregistered selector,
@@ -29,6 +29,7 @@ use serde_json::Value;
 
 use super::breaker::SyncCircuitBreaker;
 use super::child::{STDERR_CAP, STDOUT_CAP, classify, deadline, final_error_block, redact};
+use super::maintenance_launch::LaunchLease;
 use super::maintenance_sweep::{MaintenanceSweep, SweepPass, SweepReport};
 use super::sync::{FailureKind, IndexedProject, ProjectionFailure, SharedBreaker, StoreError};
 use super::sync_hub::{expand_root, store_error};
@@ -134,11 +135,12 @@ pub trait MaintenanceStore: Send + Sync {
     fn purge_missing_project(&self, project_id: &str) -> Result<(), StoreError>;
 }
 
-/// Opens a project's managed launch: the environment its `gcode` child runs under. The
-/// grant-issuing implementation is wired with the job's registration. The environment
-/// carries grant material: it goes to the child only and is never logged.
+/// Opens a project's managed launch: the lease whose environment its `gcode` child runs under.
+/// The grant-issuing implementation is [`super::maintenance_launch::ManagedMaintenanceLaunch`].
+/// The environment carries grant material: it goes to the child only and is never logged. The
+/// caller releases the lease once the child has exited.
 pub trait MaintenanceLaunch: Send + Sync {
-    fn open(&self, project_id: &str, timeout: Duration) -> Result<ProviderEnvironment, String>;
+    fn open(&self, project_id: &str, timeout: Duration) -> Result<LaunchLease, String>;
 }
 
 /// How one reindex ended.
@@ -251,8 +253,8 @@ impl Reindexer for GcodeCliReindexer {
     }
 }
 
-/// A projection clear for one project id, failing with its error text; the in-process clear
-/// is wired with the job's registration.
+/// A projection clear for one project id, failing with its error text;
+/// [`super::native`] supplies the in-process clear.
 pub type ProjectionClear = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 /// The machine's maintenance rows on the hub.
@@ -384,7 +386,7 @@ impl MaintenanceJob {
         let launch = self.launch.as_deref();
         let mut report = PassReport::default();
         let mut sweep_pass = match &self.sweep {
-            Some(sweep) => Some(sweep.begin(launch, &mut report.sweep)?),
+            Some(sweep) => Some(sweep.begin(ctx, launch, &mut report.sweep)?),
             None => None,
         };
         let projects = self.store.list_projects()?;
@@ -423,13 +425,14 @@ impl MaintenanceJob {
                         && outcome == ReconcileOutcome::Reconciled
                         && matches!(stale, Eligibility::Unregistered)
                     {
-                        sweep.after_unregistered_reconcile(pass, launch, &mut report.sweep)?;
+                        sweep.after_unregistered_reconcile(ctx, pass, launch, &mut report.sweep)?;
                     }
                 }
             }
         }
         if let (Some(sweep), Some(pass)) = (&self.sweep, sweep_pass) {
             sweep.finish(
+                ctx,
                 pass,
                 launch,
                 &self.breaker,
@@ -461,8 +464,9 @@ impl MaintenanceJob {
             return Ok(());
         }
         let outcome = match launch.open(&project_id, settings.index_timeout) {
-            Ok(env) => {
-                let outcome = reindexer.reindex(root, &env, settings.index_timeout);
+            Ok(lease) => {
+                let env = lease.env();
+                let outcome = reindexer.reindex(root, env, settings.index_timeout);
                 let ran = !matches!(
                     &outcome,
                     Reindex::Failed(failure) if matches!(
@@ -474,7 +478,10 @@ impl MaintenanceJob {
                     && ran
                     && pass.listing_pending
                 {
-                    sweep.list_through_root(pass, root, &env);
+                    sweep.list_through_root(pass, root, env);
+                }
+                if let Err(error) = lease.release() {
+                    log::warn!("Maintenance reindex for {project_id}: {error}");
                 }
                 outcome
             }

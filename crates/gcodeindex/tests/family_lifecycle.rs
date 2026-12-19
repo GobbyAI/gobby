@@ -1,8 +1,16 @@
 mod support;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::Router;
 use axum::http::{Method, StatusCode};
-use gobby_core::family::FamilyContext;
+use gobby_code::node::hub::job_maintenance::ProjectionTargets;
+use gobby_codeindex::jobs::child::redact;
+use gobby_codeindex::jobs::native::{maintenance_step, projection_clear, sync_step};
+use gobby_core::config::{FalkorConfig, QdrantConfig};
+use gobby_core::family::{Extensions, FamilyContext};
+use gobby_core::periodic::{NativeContext, NativeOutcome, NativeStep, NativeStop};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::RouteFamily;
 use gobby_test_support::falkor_store::isolated_falkor;
@@ -23,6 +31,170 @@ async fn post(router: &mut Router, uri: &str) -> (StatusCode, Value) {
     let mut request = admitted_get(uri);
     *request.method_mut() = Method::POST;
     answer_request(router, request).await
+}
+
+/// An indexed project no machine selects and no registry row owns.
+const ORPHAN: &str = "e2a5c4b6-8f7d-4c9e-9a0b-5d6c7b8a9f0e";
+
+/// Sets one active value of the fixture's published configuration.
+fn publish(fixture: &Fixture, key: &str, value: &Value) {
+    let updated = connect_readwrite_without_grant(fixture.database().url())
+        .expect("fixture database")
+        .execute(
+            "UPDATE config_active_state
+             SET state = jsonb_set(state, ARRAY['active_values', $1::text], $2::text::jsonb)
+             WHERE deployment_token = $3",
+            &[
+                &key,
+                &value.to_string(),
+                &gobby_core::grant::deployment_token(fixture.home(true)),
+            ],
+        )
+        .expect("publish a setting");
+    assert_eq!(updated, 1, "{key}");
+}
+
+/// A step `build` makes from a lease on the fixture's hub.
+fn built(
+    fixture: &Fixture,
+    family: &FamilyContext,
+    build: fn(&NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>>,
+) -> Arc<dyn NativeStep> {
+    build(&NativeContext {
+        database_url: fixture.database().url(),
+        home: fixture.home(true),
+        fence: None,
+        family: Some(family),
+        clock: None,
+    })
+    .expect("a lease with a family context builds the step")
+}
+
+fn attempt(runtime: &tokio::runtime::Runtime, step: &Arc<dyn NativeStep>) -> NativeOutcome {
+    let (_sender, stop) = tokio::sync::watch::channel(false);
+    runtime.block_on(step.run(NativeStop(stop)))
+}
+
+/// The built maintenance step issues through the production grant issuer and records in the
+/// configured log file. The fixture deployment has no signing key, so the issuer refuses the
+/// orphan's grant: no `gcode` child runs, and the refusal is the record.
+#[test]
+fn maintenance_step_issues_grants_and_logs_to_the_configured_file() {
+    let fixture = Fixture::new();
+    connect_readwrite_without_grant(fixture.database().url())
+        .expect("fixture database")
+        .execute(
+            "INSERT INTO code_indexed_projects (id) VALUES ($1::text::uuid)",
+            &[&ORPHAN],
+        )
+        .expect("seed an orphan");
+    let log_file = fixture.home(true).join("logs").join("maintenance.log");
+    publish(
+        &fixture,
+        "code_index.maintenance_log_file",
+        &json!(log_file),
+    );
+    publish(
+        &fixture,
+        "code_index.maintenance_interval_seconds",
+        &json!(1234),
+    );
+    publish(&fixture, "code_index.enabled", &json!(false));
+    let family = fixture.context(fixture.home(true), Extensions::new());
+    let step = built(&fixture, &family, maintenance_step);
+    let runtime = runtime();
+    let interval = Some(Duration::from_secs(1234));
+
+    let disabled = attempt(&runtime, &step);
+    assert!(disabled.ok, "{disabled:?}");
+    assert_eq!(disabled.next_delay, interval);
+    assert!(!log_file.exists(), "a disabled index runs no pass");
+
+    publish(&fixture, "code_index.enabled", &json!(true));
+    let ran = attempt(&runtime, &step);
+    assert!(ran.ok, "{ran:?}");
+    assert_eq!(ran.next_delay, interval);
+    let record = std::fs::read_to_string(&log_file)
+        .expect("the configured maintenance log")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("one JSON record a line"))
+        .find(|record| record["project_id"] == ORPHAN)
+        .expect("the orphan's record");
+    assert_eq!(record["event"], "orphan_projection_cleanup");
+    assert_eq!(record["exception_type"], "LaunchRefused");
+    assert_eq!(
+        record["exception_message"],
+        format!("maintenance grant issue failed for project {ORPHAN}")
+    );
+}
+
+/// Each sync pass asks for the interval published when it ran.
+#[test]
+fn sync_step_reports_the_configured_interval() {
+    let fixture = Fixture::new();
+    let family = fixture.context(fixture.home(true), Extensions::new());
+    let step = built(&fixture, &family, sync_step);
+    let runtime = runtime();
+    for seconds in [0.25, 7.5] {
+        publish(
+            &fixture,
+            "code_index.sync_worker_interval_seconds",
+            &json!(seconds),
+        );
+        let outcome = attempt(&runtime, &step);
+        assert_eq!(
+            outcome,
+            NativeOutcome {
+                ok: true,
+                error: None,
+                next_delay: Some(Duration::from_secs_f64(seconds)),
+                count: Some(0),
+            }
+        );
+    }
+}
+
+/// The periodic driver drops an idle step on a runtime thread when its lease ends. The sync
+/// worker keeps its hub connection between passes, and a synchronous client panics when it
+/// drops there.
+#[test]
+fn a_sync_step_that_ran_drops_inside_the_runtime() {
+    let fixture = Fixture::new();
+    let family = fixture.context(fixture.home(true), Extensions::new());
+    let step = built(&fixture, &family, sync_step);
+    let runtime = runtime();
+    let ran = attempt(&runtime, &step);
+    assert!(ran.ok, "the pass reached the hub: {ran:?}");
+
+    runtime.block_on(async move { drop(step) });
+}
+
+/// A clear that reaches the hub and fails at the graph store names neither store's credential.
+#[test]
+fn failed_projection_clear_names_no_store_credential() {
+    let fixture = Fixture::new();
+    let clear = projection_clear(
+        fixture.database().url().to_owned(),
+        ProjectionTargets {
+            machine_id: support::HUB.to_owned(),
+            falkor: Some(FalkorConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 1,
+                password: Some("falkor-pass-6628".to_owned()),
+            }),
+            qdrant: Some(QdrantConfig {
+                url: Some("http://127.0.0.1:1".to_owned()),
+                api_key: Some("qdrant-key-6628".to_owned()),
+            }),
+        },
+    );
+
+    let error = redact(&clear(PROJECT).expect_err("an unreachable graph store fails the clear"));
+
+    assert!(!error.is_empty());
+    for secret in ["falkor-pass-6628", "qdrant-key-6628"] {
+        assert!(!error.contains(secret), "{error}");
+    }
 }
 
 #[test]

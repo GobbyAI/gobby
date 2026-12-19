@@ -475,7 +475,7 @@ fn preview_and_stale_close_leave_no_post_close_effects() -> Result<()> {
     })
 }
 
-async fn close_effects_registry(client: &Client, url: &str) -> Result<ToolRegistry> {
+pub(super) async fn close_effects_registry(client: &Client, url: &str) -> Result<ToolRegistry> {
     Ok(registry(candidate_fragments(
         close_effects_pool(client, url).await?,
     ))?)
