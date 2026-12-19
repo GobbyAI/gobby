@@ -1484,6 +1484,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "communications.attachment_max_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "communications.auto_create_sessions",
       "public": "plain",
       "removed": false
