@@ -588,7 +588,15 @@ async fn post_grok_resets_usage_and_context_without_a_terminal_owner() {
     assert_allow(post_compact(&mut delivery, &ports).await);
     assert_eq!(
         recorder.into_calls(),
-        [Load, Usage, Prepare, ResetAgent, ClearQueue, RestoreTasks]
+        [
+            Load,
+            Stamp,
+            Usage,
+            Prepare,
+            ResetAgent,
+            ClearQueue,
+            RestoreTasks
+        ]
     );
 }
 
