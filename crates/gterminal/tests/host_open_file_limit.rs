@@ -22,21 +22,35 @@ use host_support::{
 /// (`SERVER_NOFILE_LIMIT_TARGET` in `platform/macos.rs`).
 const NOFILE_TARGET: u64 = 8192;
 
+/// The image the launcher execs, passed by environment so no path is quoted into
+/// the script.
+const IMAGE_VAR: &str = "GTERM_LIMIT_TEST_IMAGE";
+
+fn read_limit(dir: &std::path::Path, name: &str) -> String {
+    std::fs::read_to_string(dir.join(name))
+        .unwrap_or_else(|error| panic!("{name}: {error}"))
+        .trim()
+        .to_owned()
+}
+
 #[test]
 fn host_raises_a_launchd_soft_open_file_limit_at_startup() {
     let dir = temp_socket_dir();
     let token = "open-file-limit";
     write_token(dir.path(), token);
-    // Start the host the way launchd does: soft limit 256, hard limit untouched.
+    // Start the host the way launchd does: soft limit 256, hard limit untouched,
+    // and record that hard limit before the host runs.
     let launcher = candidate_script(
         dir.path(),
         "launchd-limit",
         &format!(
-            "ulimit -S -n 256 || exit 97\nexec '{}' \"$@\"",
-            gterm_bin().display()
+            "ulimit -S -n 256 || exit 97\nulimit -H -n > launcher-nofile-hard || exit 98\n\
+             exec \"${IMAGE_VAR}\" \"$@\""
         ),
     );
-    let mut host = spawn_host_binary(&launcher, dir.path(), &[], &[], &[]);
+    let image = gterm_bin();
+    let image = image.to_str().expect("UTF-8 gterm image path");
+    let mut host = spawn_host_binary(&launcher, dir.path(), &[], &[(IMAGE_VAR, image)], &[]);
     wait_socket(&dir.path().join(CONTROL_SOCKET));
     let mut stream = connect(&dir.path().join(CONTROL_SOCKET));
     let hello = hello_control(&mut stream, token);
@@ -53,20 +67,21 @@ fn host_raises_a_launchd_soft_open_file_limit_at_startup() {
     wait_until_host(&dir, "pane recorded its open-file limit", || {
         soft_path.exists()
     });
-    let soft = std::fs::read_to_string(&soft_path).expect("pane soft limit");
-    let hard =
-        std::fs::read_to_string(dir.path().join("pane-nofile-hard")).expect("pane hard limit");
-    let expected = match hard.trim() {
+    let launch_hard = read_limit(dir.path(), "launcher-nofile-hard");
+    let pane_hard = read_limit(dir.path(), "pane-nofile-hard");
+    let soft = read_limit(dir.path(), "pane-nofile");
+    assert_eq!(pane_hard, launch_hard, "the host changed its hard limit");
+    let expected = match launch_hard.as_str() {
         "unlimited" => NOFILE_TARGET,
         value => value
             .parse::<u64>()
             .expect("numeric hard limit")
             .min(NOFILE_TARGET),
     };
-    assert!(expected > 256, "hard limit {hard:?} leaves no room");
+    assert!(expected > 256, "hard limit {launch_hard:?} leaves no room");
     assert_eq!(
-        soft.trim(),
+        soft,
         expected.to_string(),
-        "the host kept soft limit {soft:?} (hard {hard:?})"
+        "the host kept soft limit {soft:?} (hard {launch_hard:?})"
     );
 }
