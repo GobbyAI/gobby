@@ -65,13 +65,21 @@ fn pre_tool(project: &str, command: &str, tool_use_id: &str) -> Value {
     )
 }
 
+/// Runs `read` on a plain thread: the blocking client starts its own runtime, which a test's
+/// async block cannot host.
+fn off_runtime<T: Send>(read: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| scope.spawn(read).join().expect("the database thread"))
+}
+
 /// Row count and the newest row id of `loop_progress` on the run database.
-fn loop_progress(url: &str) -> (i64, Option<i64>) {
-    let mut client = connect_readwrite_without_grant(url).expect("connect the run database");
-    let row = client
-        .query_one("SELECT COUNT(*), MAX(id) FROM loop_progress", &[])
-        .expect("read loop_progress");
-    (row.get(0), row.get(1))
+fn loop_progress(url: &str) -> (i64, Option<i32>) {
+    off_runtime(|| {
+        let mut client = connect_readwrite_without_grant(url).expect("connect the run database");
+        let row = client
+            .query_one("SELECT COUNT(*), MAX(id) FROM loop_progress", &[])
+            .expect("read loop_progress");
+        (row.get(0), row.get(1))
+    })
 }
 
 /// Row 2: the composition inserts the door's owners, the PROJ-2 checkout port included, and
@@ -186,10 +194,20 @@ fn shutdown_drains_the_allow_audit_within_its_bound() {
             claude_start(&door, &project, "audit").await["status"].clone(),
             json!(200)
         );
+        // A pass that evaluates no rule writes no audit line (pass.rs rule_applies), so the
+        // allowed pass is a prompt the seeded context rule evaluates and applies.
         let allowed = deliver(
             &door,
-            "n-1767225600000-c1-allowed-tool",
-            pre_tool(&project, "ls", "toolu_c1_allowed"),
+            "n-1767225600000-c1-allowed-prompt",
+            delivery(
+                "claude",
+                "user-prompt-submit",
+                claude_payload(
+                    &project,
+                    "UserPromptSubmit",
+                    json!({"prompt": "Summarise the open tasks in this project."}),
+                ),
+            ),
         )
         .await;
         assert_eq!(
@@ -253,42 +271,48 @@ const FOREIGN_PROJECT: &str = "7e1f2a3b-4c5d-4e6f-8a7b-9c0d1e2f3a4b";
 
 /// Rows in `projects` with `id` on the run database.
 fn project_rows(url: &str, id: &str) -> i64 {
-    let mut client = connect_readwrite_without_grant(url).expect("connect the run database");
-    client
-        .query_one(
-            "SELECT COUNT(*) FROM projects WHERE id = $1::text::uuid",
-            &[&id],
-        )
-        .expect("read projects")
-        .get(0)
+    off_runtime(|| {
+        let mut client = connect_readwrite_without_grant(url).expect("connect the run database");
+        client
+            .query_one(
+                "SELECT COUNT(*) FROM projects WHERE id = $1::text::uuid",
+                &[&id],
+            )
+            .expect("read projects")
+            .get(0)
+    })
 }
 
 /// Rows in `sessions` bound to project `id` on the run database.
 fn session_rows(url: &str, id: &str) -> i64 {
-    let mut client = connect_readwrite_without_grant(url).expect("connect the run database");
-    client
-        .query_one(
-            "SELECT COUNT(*) FROM sessions WHERE project_id = $1::text::uuid",
-            &[&id],
-        )
-        .expect("read sessions")
-        .get(0)
+    off_runtime(|| {
+        let mut client = connect_readwrite_without_grant(url).expect("connect the run database");
+        client
+            .query_one(
+                "SELECT COUNT(*) FROM sessions WHERE project_id = $1::text::uuid",
+                &[&id],
+            )
+            .expect("read sessions")
+            .get(0)
+    })
 }
 
 /// Inserts a `projects` row for `id`, so a delivery naming it could be served under it.
 fn seed_project(url: &str, id: &str) {
-    let mut client = connect_readwrite_without_grant(url).expect("connect the run database");
-    client
-        .execute(
-            "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'c1-fixture-project')",
-            &[&id],
-        )
-        .expect("seed the project");
+    off_runtime(|| {
+        let mut client = connect_readwrite_without_grant(url).expect("connect the run database");
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'c1-fixture-' || $1)",
+                &[&id],
+            )
+            .expect("seed the project");
+    });
 }
 
 /// Row 7/8 (a), lead ruling 0b420072: a node's claimed project is untrusted. The door drops a
-/// node delivery's `project_id` before any read (gingress project.rs:119-123, Python
-/// project_context.py:137-142) and resolves the node's own checkout rows instead, so the
+/// node delivery's `project_id` before any read (gingress project.rs:119-123) and resolves the
+/// node's own checkout rows instead, so the
 /// foreign project is neither read nor written. The foreign project exists, so an honoured claim
 /// would be served under it; the node has no checkout row, so the answer is the no-checkout
 /// refusal, which an honoured claim never reaches.
@@ -414,7 +438,9 @@ fn a_local_explicit_project_is_trusted_as_python_trusts_it() {
 /// writes no `loop_progress` row. The refusal is decided by the rule pass before any tool
 /// handler runs (gingress pipeline/ordering.rs:564, :606-607), so the stagnation clock is
 /// not reset by a refusal loop. Part (3), the allowed control's TOOL_STARTED row, waits for the
-/// door's progress writer.
+/// door's progress writer. Until that writer binds (#26890), no door path writes a
+/// `loop_progress` row at all, so the unchanged-count assertion is vacuous: it starts to
+/// discriminate only once an allowed call writes one.
 #[test]
 fn a_rule_refused_tool_call_writes_no_progress_row() {
     // test-quality: allow UNCONDITIONAL_SKIP -- hub-backed; without the isolated test hub it prints a skip line

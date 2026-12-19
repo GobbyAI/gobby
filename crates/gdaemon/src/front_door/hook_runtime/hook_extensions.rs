@@ -4,15 +4,30 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
+use gobby_ingress::adapter_execution::{
+    AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome, AdmittedDelivery,
+};
+use gobby_workflows::engine::native_driver::RuleHelpers;
 use uuid::Uuid;
 
+use super::super::hook_execution::{
+    RulePass, claude_projects_root, grok_sessions_root, receipt_store, session_codex_observations,
+};
 use super::allow_audit::AllowAuditCounts;
 use super::observer_host::ObserverHost;
+use super::policy::{
+    PolicySeams, UnboundActivation, UnboundPendingContexts, UnboundRunTermination,
+    adapter_execution, rule_pass,
+};
+use super::proxy_hooks::native_proxy_hooks;
+use crate::hook_flip_lifecycle::HookFlipLifecycle;
 use crate::mcp::registry_hook::NativeToolsSlot;
 
 /// Everything the composition reads, supplied by the caller. No field has a default.
@@ -35,22 +50,109 @@ pub struct HookExtensionInputs {
 
 /// What the composition keeps after inserting the door's extensions: the adapter port's slot
 /// and the rule passes' shutdown owner.
-pub struct HookDoor {}
+pub struct HookDoor {
+    /// The slot the inserted port reads. It holds only a weak handle, so the context that
+    /// carries the port never keeps its own execution alive.
+    slot: Arc<OnceLock<Weak<dyn AdapterExecution>>>,
+    /// The bound execution. Dropping the `HookDoor` drops it, and the port answers 503 again.
+    bound: OnceLock<Arc<dyn AdapterExecution>>,
+    lifecycle: HookFlipLifecycle,
+}
 
 impl HookDoor {
     /// Fills the adapter execution port from the final family context. The first fill stays.
-    pub fn bind(&self, _context: &FamilyContext) {}
+    pub fn bind(&self, context: &FamilyContext) {
+        let bound = self
+            .bound
+            .get_or_init(|| adapter_execution(context.clone()).0);
+        // A second bind finds the slot filled and changes nothing.
+        let _ = self.slot.set(Arc::downgrade(bound));
+    }
 
-    /// Drains the rule passes' allow audit within `bound`.
-    pub async fn shutdown(&self, _bound: Duration) -> AllowAuditCounts {
-        AllowAuditCounts::default()
+    /// Drains the rule passes' allow audit within `bound`, or sooner at the audit's own
+    /// configured deadline (`logging.allow_audit_shutdown_timeout_seconds`, allow_audit.rs:24).
+    /// At `bound` the drain is abandoned and the counts so far are returned.
+    pub async fn shutdown(&self, bound: Duration) -> AllowAuditCounts {
+        match tokio::time::timeout(bound, self.lifecycle.shutdown(bound)).await {
+            Ok((counts, _)) => counts,
+            Err(_) => self.lifecycle.passes().allow_audit.counts(),
+        }
+    }
+}
+
+/// The adapter port's slot: unavailable until `HookDoor::bind` fills it, and again once its
+/// `HookDoor` is dropped.
+struct AdapterExecutionSlot(Arc<OnceLock<Weak<dyn AdapterExecution>>>);
+
+impl AdapterExecution for AdapterExecutionSlot {
+    fn execute(
+        &self,
+        delivery: AdmittedDelivery,
+    ) -> BoxFut<'_, Result<AdapterOutcome, AdapterExecutionError>> {
+        let bound = self.0.get().and_then(Weak::upgrade);
+        Box::pin(async move {
+            match bound {
+                Some(execution) => execution.execute(delivery).await,
+                None => Err(AdapterExecutionError::Unavailable {
+                    message: "adapter execution is not bound".to_owned(),
+                }),
+            }
+        })
     }
 }
 
 /// Inserts the hook door's extensions into `extensions` and returns their owner.
-pub async fn hook_extensions(
-    _inputs: HookExtensionInputs,
-    _extensions: &mut Extensions,
-) -> HookDoor {
-    HookDoor {}
+pub async fn hook_extensions(inputs: HookExtensionInputs, extensions: &mut Extensions) -> HookDoor {
+    let HookExtensionInputs {
+        pool,
+        hub,
+        home,
+        user_home,
+        environment,
+        observer,
+        tools,
+    } = inputs;
+    let user_home = user_home.as_deref();
+    extensions.insert(receipt_store(Arc::clone(&pool)));
+    extensions.insert(grok_sessions_root(user_home));
+    extensions.insert(session_codex_observations(user_home));
+    extensions.insert(claude_projects_root(user_home));
+    extensions.insert(crate::cwd_marker_checkouts::extension(Arc::clone(&pool), &home).await);
+    let passes = rule_pass(
+        pool,
+        hub,
+        PolicySeams {
+            hub_paths: None,
+            // RTK resolves from the daemon's environment and the managed install under the
+            // user's home.
+            proxies: native_proxy_hooks(
+                observer.user_home.clone(),
+                environment.into_iter().collect(),
+            ),
+            observer_host: observer,
+            registrations: Arc::new(tools),
+            helpers: Arc::new(RuleHelpers::new()),
+            runs: Arc::new(UnboundRunTermination::default()),
+            pending_tool_contexts: Arc::new(UnboundPendingContexts),
+            activation: Arc::new(UnboundActivation),
+        },
+    );
+    extensions.insert(RulePass {
+        driver: Arc::clone(&passes.hook.driver),
+        tools: Arc::clone(&passes.hook.tools),
+        activation: Arc::clone(&passes.hook.activation),
+    });
+    let slot = Arc::new(OnceLock::new());
+    extensions.insert(AdapterExecutionPort(Arc::new(AdapterExecutionSlot(
+        Arc::clone(&slot),
+    ))));
+    HookDoor {
+        slot,
+        bound: OnceLock::new(),
+        // The hooks family resolves Proxy until activation, so no inbox drain is built: only
+        // the allow audit is drained at shutdown.
+        lifecycle: HookFlipLifecycle::new(RouteBackend::Proxy, passes, || {
+            unreachable!("a Proxy hooks backend builds no inbox drain")
+        }),
+    }
 }

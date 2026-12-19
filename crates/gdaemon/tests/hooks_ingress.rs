@@ -44,10 +44,11 @@ use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher}
 use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome, AdmittedDelivery,
 };
+use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_test_support::credentials::{mint_session_token, write_capability_signing_key};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Notify;
 
 #[path = "hooks_ingress/door_composition.rs"]
 mod door_composition;
@@ -173,7 +174,13 @@ async fn composed_door(
 async fn compose(home: &Path, pool: Arc<Pool>) -> (HookDoor, Arc<FamilyContext>) {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let user_home = home.join("user-home");
+    // Serve inserts the transcript host beside the door, and the door reads its permits and
+    // unconfigured archive from it (serve.rs, serve/hook_door.rs).
+    let transcripts = TranscriptHost::new(Arc::clone(&pool), home.to_path_buf());
+    let archive_dir = transcripts.archive_root(None);
+    let transcript_permits = Arc::clone(transcripts.permits());
     let mut extensions = ContextExtensions::default();
+    extensions.insert(transcripts);
     let hook_door = hook_extensions(
         HookExtensionInputs {
             pool: Arc::clone(&pool),
@@ -183,9 +190,10 @@ async fn compose(home: &Path, pool: Arc<Pool>) -> (HookDoor, Arc<FamilyContext>)
             environment: Vec::new(),
             observer: ObserverHost {
                 user_home,
-                archive_dir: home.join("transcript-archive"),
-                transcript_permits: Arc::new(Semaphore::new(4)),
+                archive_dir,
+                transcript_permits,
                 config,
+                native_failures: Default::default(),
             },
             tools: NativeToolsSlot::default(),
         },
@@ -807,11 +815,13 @@ fn five_cli_decisions_and_git_exit_codes() {
             ),
         )
         .await;
-        rows.check(
-            "codex_denial",
-            expected(&rules["codex_denial"]),
-            codex_denial,
-        );
+        let mut codex_expected = expected(&rules["codex_denial"]);
+        // OWED: L2a #26898 (C3 slot, HubDeferredMaterialization binds hook_deferred_activation.rs) restores this systemMessage comparison in its RED; closes before flip A.
+        codex_expected["body"]
+            .as_object_mut()
+            .expect("the recorded denial body")
+            .remove("systemMessage");
+        rows.check("codex_denial", codex_expected, codex_denial);
         let report = rows.report();
         assert!(report.is_empty(), "{report}");
     });

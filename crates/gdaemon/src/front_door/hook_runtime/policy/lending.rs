@@ -26,6 +26,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::front_door::hook_execution::UnboundCheckoutBackend;
+use crate::front_door::hook_runtime::observer_host::archive_dir;
 use crate::hook_fact_reads::HookFactReads;
 
 pub(super) struct LendingDriver {
@@ -33,6 +34,7 @@ pub(super) struct LendingDriver {
     pub pool: Arc<Pool>,
     pub hub: Uuid,
     pub paths: Option<PathHost>,
+    /// The transcript archive while the published epoch configures none.
     pub archive_dir: PathBuf,
     pub user_home: PathBuf,
     pub config: watch::Receiver<ConfigEpoch>,
@@ -86,11 +88,12 @@ impl LendingDriver {
             .iter()
             .flat_map(|host| host.transcript_roots.iter().map(PathBuf::from))
             .collect();
+        let archive = archive_dir(&self.archive_dir, &self.config.borrow());
         reads.with_stop_evidence(
             settings,
             TranscriptRoots {
                 transcript_roots: &roots,
-                archive_dir: &self.archive_dir,
+                archive_dir: &archive,
             },
         )
     }

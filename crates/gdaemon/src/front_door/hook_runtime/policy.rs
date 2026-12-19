@@ -123,6 +123,21 @@ impl RunTermination for UnboundRunTermination {
     }
 }
 
+/// The pending tool contexts until the MCP gateway binds its reader. Only the gateway's
+/// pre-dispatch policy asks, and every answer fails closed.
+pub struct UnboundPendingContexts;
+
+impl PendingToolContexts for UnboundPendingContexts {
+    fn has_pending<'a>(
+        &'a self,
+        _source: SessionSource,
+        _session_id: Uuid,
+        _data: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<bool, DriverError>> {
+        Box::pin(async { Err(DriverError::SeamUnavailable) })
+    }
+}
+
 /// The share of a pass's remaining budget the reconcile may spend: one part in this many.
 /// The pass keeps its own deadline, so a stalled reconcile cannot starve its decision.
 const RECONCILE_SHARE: u32 = 4;
