@@ -581,6 +581,11 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         Err(DispatchError::SeamUnavailable)
     ));
     assert_eq!(lanes.help_routing().help_prefix("/gobby help"), None);
-    assert!(lanes.processor().is_none());
+    assert!(
+        lanes
+            .processor()
+            .is_some_and(|processor| !processor.is_running()),
+        "the end lane fills the processor slot dormant"
+    );
     Ok(())
 }
