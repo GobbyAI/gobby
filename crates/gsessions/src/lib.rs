@@ -84,7 +84,6 @@ pub mod transcript_restore;
 pub mod transcript_service;
 mod transcript_store;
 pub mod transcripts;
-pub mod turn_interrupt;
 pub mod usage;
 pub mod usage_ledger;
 pub mod variables;

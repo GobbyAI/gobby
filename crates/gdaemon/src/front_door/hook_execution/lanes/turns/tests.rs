@@ -20,7 +20,8 @@ use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::hook_rows::HookMutationScope;
-use gobby_sessions::transcript_service::TranscriptHost;
+use gobby_sessions::transcript_service::{HubTranscripts, TranscriptHost};
+use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_terminals::composer_ledger::BlockReason;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
@@ -123,9 +124,15 @@ impl Hub {
         Ok(text.map(|text| serde_json::from_str(&text)).transpose()?)
     }
 
+    /// The Claude project folder that holds the session's transcript.
+    fn project(&self) -> PathBuf {
+        self.home.path().join(".claude/projects/project")
+    }
+
     /// Appends a Claude prompt record consumed from the queue to the session's transcript.
     fn queued_prompt(&self, prompt_id: &str, second: u32) -> Result<()> {
-        let path: PathBuf = self.home.path().join("transcript.jsonl");
+        let path = self.project().join("transcript.jsonl");
+        std::fs::create_dir_all(self.project())?;
         let record = json!({
             "type": "user",
             "promptSource": "queued",
@@ -156,10 +163,20 @@ fn worker(runtime: &Runtime, answers: Vec<Answer>) -> Rig {
 }
 
 fn composer(hub: &Hub, worker: &Rig) -> WorkerTurnComposer<FakeWorker> {
+    composer_on(hub, worker, MACHINE)
+}
+
+/// The composer of the hub whose machine is `machine`.
+fn composer_on(hub: &Hub, worker: &Rig, machine: &str) -> WorkerTurnComposer<FakeWorker> {
+    let transcripts = HubTranscripts {
+        hub: Uuid::parse_str(machine).expect("a fixture machine id"),
+        folders: TranscriptFolders::new(hub.home.path(), None),
+    };
     WorkerTurnComposer::new(
         Arc::clone(&hub.pool),
         WorkerOps::new(watch::channel(Some(worker.ops.clone())).1),
         Arc::new(|_| {}),
+        Arc::new(move || Some(transcripts.clone())),
     )
 }
 
@@ -274,6 +291,48 @@ fn resume_adopts_a_queued_prompt_then_closes_the_wait() -> Result<()> {
         text(&hub.lifecycle()?, "provider_turn_key").as_deref(),
         Some("prompt-2")
     );
+    Ok(())
+}
+
+/// The worker ops of a resume over a readable transcript that holds a queued prompt, on the hub
+/// whose machine is `machine`.
+fn ops_over_a_queued_prompt(
+    machine: &str,
+    change: impl FnOnce(&Hub) -> Result<()>,
+) -> Result<Vec<(String, Value)>> {
+    let hub = Hub::new()?;
+    let runtime = runtime()?;
+    let worker = worker(&runtime, Vec::new());
+    let composer = composer_on(&hub, &worker, machine);
+    runtime.block_on(composer.begin(binding()?, evidence("prompt-1", 0)))?;
+    hub.queued_prompt("prompt-2", 5)?;
+    change(&hub)?;
+    let transcript = hub.project().join("transcript.jsonl");
+    assert!(
+        transcript.is_file(),
+        "the stored path leads to a transcript"
+    );
+    runtime.block_on(composer.resume(binding()?, evidence("prompt-2", 10), None))?;
+    Ok(worker.worker.frames())
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_adopts_no_prompt_from_a_folder_linked_out_of_the_root() -> Result<()> {
+    let ops = ops_over_a_queued_prompt(MACHINE, |hub| {
+        let elsewhere = hub.home.path().join("elsewhere");
+        std::fs::rename(hub.project(), &elsewhere)?;
+        Ok(std::os::unix::fs::symlink(&elsewhere, hub.project())?)
+    })?;
+    assert_eq!(ops, [close("resumed")]);
+    Ok(())
+}
+
+#[test]
+fn resume_adopts_no_prompt_for_another_machines_session() -> Result<()> {
+    let another_hub = "8b2f3c4d-5e6f-4071-9283-94a516273849";
+    let ops = ops_over_a_queued_prompt(another_hub, |_| Ok(()))?;
+    assert_eq!(ops, [close("resumed")]);
     Ok(())
 }
 
@@ -529,6 +588,7 @@ fn a_failed_or_refused_op_warns_once_without_ids_and_succeeds() -> Result<()> {
         Arc::clone(&hub.pool),
         WorkerOps::<FakeWorker>::new(watch::channel(None).1),
         Arc::new(|_| {}),
+        Arc::new(|| None),
     );
     let (warnings, _guard) = Warnings::capture();
     let results = runtime.block_on(async {
@@ -906,6 +966,7 @@ fn a_new_worker_generation_is_sent_one_close() -> Result<()> {
         Arc::clone(&hub.pool),
         WorkerOps::new(current),
         Arc::new(|_| {}),
+        Arc::new(|| None),
     );
     runtime.block_on(async {
         for second in [10, 11] {
@@ -1048,6 +1109,7 @@ fn a_hold_with_no_worker_waits_for_one() -> Result<()> {
             Arc::clone(&hub.pool),
             WorkerOps::new(current),
             Arc::new(|_| {}),
+            Arc::new(|| None),
         );
         let (warnings, _guard) = Warnings::capture();
         let waited = runtime.block_on(async {
