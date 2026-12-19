@@ -14,7 +14,6 @@ use gobby_core::admission::AgentClaims;
 use gobby_core::family::FamilyContext;
 use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapter_execution::{
@@ -37,10 +36,7 @@ use gobby_ingress::envelope::Envelope;
 use gobby_ingress::pipeline::receipt::{
     ReceiptPreparation, ReceiptRequest, UnboundReceiptPreparation, prepare_delivery_receipt,
 };
-use gobby_ingress::project::{
-    HookProjectReads, OwnedRow, ProjectError, Resolution, resolve_hook_project,
-};
-use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
+use gobby_ingress::project::{ProjectError, Resolution, resolve_hook_project};
 use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_sessions::hook_rows::{HookExternalSession, HookRows};
 use gobby_sessions::model::SessionRow;
@@ -68,8 +64,11 @@ use crate::hook_rule_queries::HookRuleSessionQueries;
 use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
 use crate::nodes::hooks::codex_observations::{CodexObservationLimits, SessionCodexObservations};
 
+mod binding_reads;
+mod origin;
 mod steps;
 
+use binding_reads::BindingReads;
 pub(super) use steps::row_binding;
 use steps::{CodexReads, GrokOverflow, TranscriptRead, Translator, forces_continue};
 
@@ -208,6 +207,7 @@ impl HookExecution {
         &self,
         delivery: AdmittedDelivery,
     ) -> Result<AdapterOutcome, AdapterExecutionError> {
+        let (hub, admitted_machine) = origin::bind(delivery.hub, delivery.scope)?;
         let AdmittedDelivery {
             envelope,
             admitted_header,
@@ -241,10 +241,6 @@ impl HookExecution {
         // The session family's own sink; it exists exactly when the pool does.
         let sink = status_sink(&self.context)
             .ok_or_else(|| unavailable("no hub database pool is bound"))?;
-        let hub = read_machine_id_from_home(self.context.home())
-            .ok()
-            .and_then(|id| Uuid::parse_str(&id).ok())
-            .ok_or_else(|| unavailable("hub machine id unavailable"))?;
         let codex = match kind {
             AdapterKind::CodexHooks => {
                 let port = self
@@ -266,10 +262,6 @@ impl HookExecution {
             _ => None,
         };
         let rows = HookRows::new(&pool, &sink, None, hub);
-        let admitted_machine = match scope {
-            EpochScope::Local => hub,
-            EpochScope::Remote(machine) => machine,
-        };
         let header = platform_session_id.clone();
         // Codex observations are built to translate, so a Codex row is checked before the
         // event exists, on the id the adapter copies into it.
@@ -806,91 +798,6 @@ async fn proven_session(
     let agent =
         agent.filter(|agent| Uuid::parse_str(&agent.machine_id).is_ok_and(|id| id == hub))?;
     bound_session(rows, Some(&agent.session_id), hub, external_id, source).await
-}
-
-/// The hub reads resolution runs on. A failed session read answers `None`, as Python's
-/// do; the checkout read and the cwd read fail closed.
-struct BindingReads<'a> {
-    rows: &'a HookRows<'a>,
-    pool: &'a Pool,
-}
-
-impl HookProjectReads for BindingReads<'_> {
-    fn session<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Option<OwnedRow>> {
-        Box::pin(async move {
-            let id = Uuid::parse_str(session_id).ok()?;
-            owned(self.rows.get(id).await.ok().flatten())
-        })
-    }
-
-    /// Documented difference: Python's process-wide registration cache has no binding
-    /// here, so the cached read answers nothing and the hub reads below decide.
-    fn cached_session<'a>(
-        &'a self,
-        _external_id: &'a str,
-        _source: &'a str,
-    ) -> BoxFut<'a, Option<OwnedRow>> {
-        Box::pin(async { None })
-    }
-
-    /// Python's `find_active_by_external_id`: an ended session names no project here.
-    fn active_session<'a>(
-        &'a self,
-        external_id: &'a str,
-        source: &'a str,
-    ) -> BoxFut<'a, Option<OwnedRow>> {
-        Box::pin(async move {
-            let row = self
-                .rows
-                .find_active_by_external_id(external_id, source, "terminal")
-                .await;
-            owned(row.ok().flatten())
-        })
-    }
-
-    fn recover_session<'a>(
-        &'a self,
-        external_id: &'a str,
-        source: &'a str,
-    ) -> BoxFut<'a, Option<OwnedRow>> {
-        Box::pin(async move {
-            let row = self
-                .rows
-                .recover_session(HookExternalSession {
-                    external_id,
-                    source,
-                    project_id: None,
-                    session_type: Some("terminal"),
-                })
-                .await;
-            owned(row.ok().flatten())
-        })
-    }
-
-    fn checkout_rows(&self, machine: Uuid) -> BoxFut<'_, Result<Vec<CheckoutRow>, ProjectError>> {
-        Box::pin(async move {
-            checkouts_for_machine(self.pool, machine)
-                .await
-                .map_err(|error| ProjectError::ReadUnavailable(error.to_string()))
-        })
-    }
-
-    /// Documented difference (ruling e764e5f9): no current project context binds here.
-    fn current_context(&self) -> Option<String> {
-        None
-    }
-
-    fn cwd_project(&self, cwd: &str) -> Result<CwdMarker, ProjectError> {
-        project_json_marker(Path::new(cwd))
-            .ok_or_else(|| ProjectError::NoProjectJson(cwd.to_owned()))
-    }
-}
-
-fn owned(row: Option<SessionRow>) -> Option<OwnedRow> {
-    row.map(|row| OwnedRow {
-        project_id: Some(row.project_id.to_string()),
-        machine_id: Some(row.machine_id.to_string()),
-    })
 }
 
 /// Python's `find_project_root` and `get_project_context` for a hook cwd

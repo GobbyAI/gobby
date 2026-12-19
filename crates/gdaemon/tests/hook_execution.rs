@@ -4346,7 +4346,7 @@ fn seat(hub: &Hub, machine: &str) -> Result<()> {
         "INSERT INTO machines (id, owner_user_id) VALUES ('{machine}', '{OWNER}')
             ON CONFLICT DO NOTHING;
          INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES
-            ('{machine}', '{NODE_PROJECT}', '/srv/node-app');"
+            ('{machine}', '{NODE_PROJECT}', '/srv/node-app') ON CONFLICT DO NOTHING;"
     ))?;
     hub.session(SESSION, EXTERNAL, machine, "claude", NODE_PROJECT)
 }
@@ -4374,6 +4374,14 @@ fn a_hub_whose_machine_id_is_nil_is_unavailable() -> Result<()> {
 fn a_hub_whose_machine_id_is_not_a_uuid_is_unavailable() -> Result<()> {
     let hub = Hub::new(Some("not-a-uuid"))?;
     let delivery = origin_call(EpochScope::Local, &hub.project_dir, HUB).hub(None);
+    refused_before_any_work(&hub, delivery, "hub machine id unavailable")
+}
+
+#[test]
+fn a_remote_delivery_without_a_hub_machine_id_is_unavailable() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    seat(&hub, NODE)?;
+    let delivery = origin_call(node()?, "/srv/node-app", NODE).hub(None);
     refused_before_any_work(&hub, delivery, "hub machine id unavailable")
 }
 
@@ -4424,8 +4432,8 @@ fn execution_binds_the_hub_admission_read_when_the_file_changes() -> Result<()> 
     );
     assert_eq!(
         checkouts.seen(),
-        vec![hub_registration(&hub)?],
-        "the checkout registers on the hub admission compared the envelope with"
+        Vec::new(),
+        "a bound session resolves its project before the cwd marker, so nothing registers"
     );
     Ok(())
 }
