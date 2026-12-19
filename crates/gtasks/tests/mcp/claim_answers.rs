@@ -779,12 +779,12 @@ fn claim_task_replays_pythons_answer_to_the_owners_agent_run() -> Result<()> {
             task_owner(&client, task).await?.as_deref(),
             Some(child.as_str())
         );
+        // The recorded `worked_on` link is not the tool's: Python's proxy runs the observer
+        // `detect_task_claim` (`workflows/observers.py:282-284`) after a spawned agent's call.
+        // Natively the gateway runs it (#25976).
         assert_eq!(
             session_task_links(&client).await?,
-            [
-                link(task, &child, "claimed"),
-                link(task, &child, "worked_on")
-            ]
+            [link(task, &child, "claimed")]
         );
         Ok(())
     })
