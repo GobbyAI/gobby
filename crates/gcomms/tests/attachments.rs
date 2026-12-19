@@ -1106,21 +1106,30 @@ async fn failed_switch_restores_the_previous_holder() {
 async fn remove_if_held_removes_only_the_named_holder() {
     let harness = Harness::new(telegram_channel());
     harness.add_session(session(HOLDER, PROJECT_ID));
-    harness.attach("dm:42", HOLDER).await;
+    harness.attach("group:42", HOLDER).await;
 
-    assert!(!harness.bindings.remove_if_held(CHANNEL_ID, "dm:42", OTHER));
+    assert!(
+        !harness
+            .bindings
+            .remove_if_held(CHANNEL_ID, "group:42", OTHER)
+    );
     assert_eq!(
-        harness.bindings.raw_holder(CHANNEL_ID, "dm:42"),
+        harness.bindings.raw_holder(CHANNEL_ID, "group:42"),
         Some(HOLDER)
     );
-    assert!(harness.bindings.remove_if_held(CHANNEL_ID, "dm:42", HOLDER));
-    assert_eq!(harness.bindings.raw_holder(CHANNEL_ID, "dm:42"), None);
-    assert!(!harness.bindings.remove_if_held(CHANNEL_ID, "dm:42", HOLDER));
-    // The persisted target is the fallback's to clear, not the raw removal's.
-    assert_eq!(
-        harness.stored_targets(),
-        json!({"dm:42": HOLDER.to_string()})
+    assert!(
+        harness
+            .bindings
+            .remove_if_held(CHANNEL_ID, "group:42", HOLDER)
     );
+    assert_eq!(harness.bindings.raw_holder(CHANNEL_ID, "group:42"), None);
+    assert!(
+        !harness
+            .bindings
+            .remove_if_held(CHANNEL_ID, "group:42", HOLDER)
+    );
+    // A group target is never persisted, so the raw removal has nothing durable to touch.
+    assert_eq!(harness.stored_targets(), Value::Null);
 }
 
 #[tokio::test]
