@@ -9,6 +9,7 @@ use gobby_core::{
     family::FamilyContext,
     postgres_pool::{Pool, PoolError, TransactionError},
     search::sanitize_pg_search_query,
+    session_variables::SessionVariableError,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -39,6 +40,8 @@ pub(crate) enum StoreError {
     Generation(#[from] EmbeddingGenerationError),
     #[error("memory projection failed: {0}")]
     Projection(&'static str),
+    #[error("memory session record failed: {0}")]
+    Variables(#[from] SessionVariableError),
     #[error("memory not found")]
     NotFound,
     /// A write rule refused the values. The message is safe to return to the caller.
@@ -481,6 +484,26 @@ impl MemoryStore {
                 Ok(record)
             })
             .collect()
+    }
+
+    /// Counts one direct fetch. Unlike `surface`, every call counts.
+    pub(crate) async fn count_access(&self, id: Uuid) -> Result<()> {
+        self.pool
+            .transaction(None, async |tx| {
+                let counted = tx
+                    .execute(
+                        "UPDATE memories
+                         SET access_count = access_count + 1, last_accessed_at = now()
+                         WHERE id = $1",
+                        &[&id],
+                    )
+                    .await?;
+                if counted == 0 {
+                    return Err(StoreError::NotFound);
+                }
+                Ok(())
+            })
+            .await
     }
 
     pub(crate) async fn surface(&self, rows: &[Value], debounce: f64) -> Result<()> {

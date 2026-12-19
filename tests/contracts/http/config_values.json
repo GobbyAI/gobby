@@ -289,6 +289,9 @@
           "enabled": false,
           "operator_alert_channel": "",
           "webhook_base_url": "",
+          "webhook_max_body_bytes": 1048576,
+          "webhook_max_verifications": 16,
+          "webhook_read_timeout_seconds": 10,
           "channel_defaults": {
             "burst": 5,
             "poll_interval_seconds": 30,
@@ -1456,6 +1459,9 @@
           "enabled": false,
           "operator_alert_channel": "",
           "webhook_base_url": "",
+          "webhook_max_body_bytes": 1048576,
+          "webhook_max_verifications": 16,
+          "webhook_read_timeout_seconds": 10,
           "channel_defaults": {
             "burst": 5,
             "poll_interval_seconds": 30,

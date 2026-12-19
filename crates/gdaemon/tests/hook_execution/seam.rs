@@ -779,7 +779,14 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         );
         lanes.webhooks().dispatch(&event, &exported).await?;
 
-        assert_eq!(lanes.help_routing().await.help_prefix("/gobby help"), None);
+        assert_eq!(
+            lanes
+                .help_routing()
+                .await
+                .help_prefix("/gobby help")
+                .as_deref(),
+            Some("/gobby")
+        );
 
         let preparation = lanes.remaining_preparation();
         assert!(
@@ -827,16 +834,16 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         let delivery = compaction.delivery(None, binding.scope, false, now);
         let ports = delivery.ports();
         assert!(ports.bound.is_none());
-        assert!(ports.attention.is_none());
+        assert!(ports.attention.is_some());
         assert!(ports.sessions.is_none());
         assert!(ports.terminal.is_none());
-        assert!(ports.summaries.is_none());
+        assert!(ports.summaries.is_some());
         assert!(matches!(
             compaction
                 .transcript()
                 .scan(&event, BoundaryQuery::Newest)
                 .await,
-            Err(DispatchError::SeamUnavailable)
+            Ok(None)
         ));
         anyhow::Ok(())
     })?;

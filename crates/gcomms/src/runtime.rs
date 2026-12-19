@@ -145,10 +145,31 @@ struct Inner {
     state: Mutex<State>,
 }
 
+/// A connected channel: its configuration at activation and its adapter.
+#[derive(Clone)]
+pub struct ActiveChannel {
+    pub config: ChannelConfig,
+    pub adapter: Arc<dyn ChannelAdapter>,
+}
+
+/// Finds connected channels by name (Python's `_adapters` and `_channel_by_name`).
+pub trait ActiveChannels: Send + Sync {
+    fn active_channel(&self, name: &str) -> Option<ActiveChannel>;
+}
+
 /// The channels' adapter connections and their runtime state. Clones share one runtime.
 #[derive(Clone)]
 pub struct ChannelRuntime {
     inner: Arc<Inner>,
+}
+
+impl ActiveChannels for ChannelRuntime {
+    fn active_channel(&self, name: &str) -> Option<ActiveChannel> {
+        self.state().active.get(name).map(|active| ActiveChannel {
+            config: active.channel.clone(),
+            adapter: Arc::clone(&active.adapter),
+        })
+    }
 }
 
 impl ChannelRuntime {
@@ -535,7 +556,7 @@ fn store_outage(error: &StoreError) -> bool {
 
 /// A string as Python's `repr` quotes it: single quotes unless the text holds a single
 /// quote and no double quote.
-fn python_repr(text: &str) -> String {
+pub(crate) fn python_repr(text: &str) -> String {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {

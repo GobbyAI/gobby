@@ -6,11 +6,12 @@
 //! exited terminal or that have neither a process nor a pending or live terminal. The
 //! caller owns the process stop and every cleanup. Nothing may bind the stop or the fail
 //! until the caller establishes, before it fails a process exit, that the run's process is
-//! gone or is not the run's provider (Python's `inspect_agent_process_identity`), and
-//! revokes the credentials of each run stopped or failed here after commit, as Python's
-//! terminal transition does, until the terminal capture and stop are bound to the admitted
-//! run instance, and until every writer that overwrites a terminal intent stamps a request
-//! time later than the one it replaces (see [`stop_uninitialized_run`]).
+//! gone or is not the run's provider (Python's `inspect_agent_process_identity`), and hands
+//! each run stopped or failed here to the daemon's completion deliverer after commit, which
+//! also revokes the run's credentials, as Python's terminal transition does. Nor may anything
+//! bind them until the terminal capture and stop are bound to the admitted run instance, and
+//! until every writer that overwrites a terminal intent stamps a request time later than the
+//! one it replaces (see [`stop_uninitialized_run`]).
 
 use std::time::{Duration, SystemTime};
 
