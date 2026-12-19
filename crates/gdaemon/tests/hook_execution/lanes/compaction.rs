@@ -201,6 +201,8 @@ fn work_after_the_router_expansion_keeps_the_prompt() -> Result<()> {
     for trailing in [
         "\n\ntasks",
         "\n\nhelp me build",
+        // Python's trailing `(help)?` is case-sensitive, unlike the prompt prefix.
+        "\n\nHELP",
         "\n\nskill synthetic-other",
         "\n\ntasks references",
     ] {
@@ -449,6 +451,13 @@ mod compaction_ports {
             project: &str,
         ) -> Result<HookDecision> {
             let mut event = event(id, source, kind, trigger);
+            // The pipeline holds every main Claude PostCompact, so the handler sees only its
+            // settled replay.
+            if source == SessionSource::Claude && kind == HookEventType::PostCompact {
+                event
+                    .metadata
+                    .insert("_compaction_settled".into(), json!(true));
+            }
             let bound = bind(&mut event, id, source)?;
             let scope = HookMutationScope {
                 machine_id: uuid(HUB)?,
@@ -689,7 +698,8 @@ mod compaction_ports {
     }
 
     /// M9 ruling (b): the verified-Claude PostCompact is stamped by the pipeline only, so the
-    /// handler writes no stamp. Control: passes on RED; GREEN must keep it.
+    /// handler writes no stamp. A subagent PostCompact never reaches the handler. Control: passes
+    /// on RED; GREEN must keep it.
     #[test]
     fn verified_claude_post_compact_is_not_stamped_by_the_handler() -> Result<()> {
         let lane = Lane::new()?;
@@ -724,10 +734,49 @@ mod compaction_ports {
         Ok(())
     }
 
-    /// Security control: a delivery admitted for another project writes nothing. Passes on RED.
+    /// M11 (row 11). RED: no sessions owner, so `task_context` is not restored.
+    #[test]
+    fn grok_post_compact_restores_claimed_task_context() -> Result<()> {
+        let lane = Lane::new()?;
+        let mut admin = connect_readwrite_without_grant(lane.hub.database.url())?;
+        admin.execute(
+            "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+             VALUES (gen_random_uuid(), $1::text::uuid, 'Synthetic claimed task', 1,
+                     $2::text::uuid)",
+            &[&PROJECT, &GROK],
+        )?;
+        lane.deliver(
+            GROK,
+            SessionSource::Grok,
+            HookEventType::PostCompact,
+            "auto",
+            PROJECT,
+        )?;
+        let variables = lane.variables(GROK)?;
+        let context = variables
+            .get("task_context")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(context.contains("Synthetic claimed task"), "{variables}");
+        Ok(())
+    }
+
+    /// No published frame names session `id`.
+    fn no_frame_names(lane: &Lane, id: &str) {
+        let frames = lane.frames.0.lock().expect("frames lock").clone();
+        assert!(!frames.iter().any(|frame| frame.contains(id)), "{frames:?}");
+    }
+
+    /// Security control: a PostCompact admitted for another project writes nothing. Passes on RED.
     #[test]
     fn foreign_scope_post_compact_writes_nothing() -> Result<()> {
         let lane = Lane::new()?;
+        let mut admin = connect_readwrite_without_grant(lane.hub.database.url())?;
+        admin.execute(
+            "UPDATE sessions SET context_used_tokens = 5000, context_usage_confidence = 'measured',
+                    context_window = 200000 WHERE id = $1::text::uuid",
+            &[&CODEX],
+        )?;
         lane.deliver(
             CODEX,
             SessionSource::Codex,
@@ -737,6 +786,33 @@ mod compaction_ports {
         )?;
         assert_eq!(lane.variables(CODEX)?.get(STAMP), None);
         assert_eq!(lane.calls.boundaries.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            lane.context_usage(CODEX)?,
+            (Some("measured".to_owned()), Some(5000))
+        );
+        no_frame_names(&lane, CODEX);
+        Ok(())
+    }
+
+    /// Security control: a manual or auto PreCompact admitted for another project changes no
+    /// status, submits nothing, requests no watch and publishes no frame. Passes on RED.
+    #[test]
+    fn foreign_scope_pre_compact_writes_nothing() -> Result<()> {
+        for trigger in ["manual", "auto"] {
+            let lane = Lane::new()?;
+            let before = lane.status(CODEX)?;
+            lane.deliver(
+                CODEX,
+                SessionSource::Codex,
+                HookEventType::PreCompact,
+                trigger,
+                FOREIGN_PROJECT,
+            )?;
+            assert_eq!(lane.status(CODEX)?, before, "{trigger}");
+            assert_eq!(lane.calls.submits.load(Ordering::Relaxed), 0, "{trigger}");
+            assert_eq!(lane.calls.watches.load(Ordering::Relaxed), 0, "{trigger}");
+            no_frame_names(&lane, CODEX);
+        }
         Ok(())
     }
 
@@ -756,7 +832,7 @@ mod compaction_ports {
     }
 
     /// H1: an auto PreCompact is held until the transcript records its compact boundary, then
-    /// replayed with the next hook. RED: the base transcript reader is Unbound and holds nothing.
+    /// replayed with the next hook. RED: the base transcript reader is Unbound, so nothing is held.
     // UNVERIFIED: the Claude transcript root under LaneHandles.user_home
     // (`.claude/projects/<folder>/<external>.jsonl`), and that a PreCompact, then a BeforeAgent
     // after the boundary, is the shortest held-then-replayed sequence.
@@ -786,9 +862,12 @@ mod compaction_ports {
                     OffsetDateTime::now_utc(),
                     &*reader,
                 )
-                .await?)
+                .await)
         })?;
-        assert!(held.held, "the PreCompact waits for its boundary");
+        assert!(
+            matches!(&held, Ok(route) if route.held),
+            "the PreCompact waits for its boundary: {held:?}"
+        );
         std::fs::write(
             &transcript,
             "{\"subtype\":\"compact_boundary\",\"uuid\":\"synthetic-boundary\",\"timestamp\":\"2026-12-18T00:00:00Z\"}\n",
