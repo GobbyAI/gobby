@@ -61,6 +61,19 @@ pub struct Closed {
     pub closed_ancestors: Vec<String>,
 }
 
+impl Closed {
+    /// What a close of `task_id` answers; `None` is a task that was already closed.
+    fn of(committed: Option<(Self, String)>, task_id: &str) -> Self {
+        committed.map_or_else(
+            || Self {
+                task_id: task_id.to_owned(),
+                closed_ancestors: Vec::new(),
+            },
+            |(closed, _)| closed,
+        )
+    }
+}
+
 /// The evaluator inputs one capture produced. `agent` can hold a plaintext credential, so this
 /// type has no `Debug`.
 pub struct PreparedClosure {
@@ -209,15 +222,8 @@ pub async fn close_task(
     request: &CloseRequest,
     evaluator: &dyn ClosureEvaluator,
 ) -> Result<Closed, CloseRefusal> {
-    Ok(
-        commit_close(pool, request, evaluator, None, async || Ok(()))
-            .await?
-            .map(|(closed, _)| closed)
-            .unwrap_or_else(|| Closed {
-                task_id: request.task_id.clone(),
-                closed_ancestors: Vec::new(),
-            }),
-    )
+    let committed = commit_close(pool, request, evaluator, None, async || Ok(())).await?;
+    Ok(Closed::of(committed, &request.task_id))
 }
 
 async fn commit_close(

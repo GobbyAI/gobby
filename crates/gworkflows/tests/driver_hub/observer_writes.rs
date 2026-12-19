@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use gobby_core::postgres_pool::Pool;
 use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys, mutate_in};
-use gobby_workflows::engine::observers::task_bindings::{self, BindingStart};
+use gobby_workflows::engine::observers::task_bindings::{self, AdmittedSession, BindingStart};
 use gobby_workflows::engine::observers::{ClaimRepair, HubObserverReads, ObserverRead};
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use gobby_workflows::evidence::tool_errors::track_tool_outcome;
@@ -15,6 +15,19 @@ const OWNER: Uuid = Uuid::from_u128(270);
 const CLAIMANT: Uuid = Uuid::from_u128(271);
 const TASK: Uuid = Uuid::from_u128(272);
 const DESTINATION: Uuid = Uuid::from_u128(274);
+/// The project `seed_step_fixture` gives the owner.
+const PROJECT: Uuid = Uuid::from_u128(45);
+
+/// The fixture owner as admitted to `project_id`, with its checkouts on `machine_id`.
+fn admitted(machine_id: Uuid, project_id: Uuid) -> AdmittedSession<'static> {
+    AdmittedSession {
+        session_id: OWNER,
+        execution_machine_id: machine_id,
+        project_id,
+        source: "codex",
+        external_id: "step-fixture",
+    }
+}
 
 #[test]
 fn isolated_native_tool_binding_and_outcome_write_only_admitted_session_variables() {
@@ -71,7 +84,7 @@ fn isolated_native_tool_binding_and_outcome_write_only_admitted_session_variable
         };
         let before = stored(OWNER).await;
         assert_eq!(
-            task_bindings::start(&pool, OWNER, Uuid::from_u128(273), &event)
+            task_bindings::start(&pool, admitted(Uuid::from_u128(273), PROJECT), &event)
                 .await
                 .expect("check machine mismatch"),
             BindingStart::CheckoutSnapshotUnavailable
@@ -122,6 +135,8 @@ fn isolated_native_tool_binding_and_outcome_write_only_admitted_session_variable
     });
 }
 
+/// A session moved while its start waits leaves the admission, so that start is refused. One
+/// admitted to the destination project binds its checkouts.
 async fn start_across_project_move(pool: &Pool, machine_id: Uuid, event: &HookEvent, root: &str) {
     let holder = pool.get().await.expect("fixture lock holder");
     holder
@@ -134,7 +149,7 @@ async fn start_across_project_move(pool: &Pool, machine_id: Uuid, event: &HookEv
         .await
         .expect("hold the admitted session's variable lock");
 
-    let start = task_bindings::start(pool, OWNER, machine_id, event);
+    let start = task_bindings::start(pool, admitted(machine_id, PROJECT), event);
     tokio::pin!(start);
     let wait_for_start = async {
         let mut interval = tokio::time::interval(Duration::from_millis(20));
@@ -189,6 +204,21 @@ async fn start_across_project_move(pool: &Pool, machine_id: Uuid, event: &HookEv
         tokio::time::timeout(Duration::from_secs(5), &mut start)
             .await
             .expect("binding resumes after the move")
+            .expect("check the moved session's admission"),
+        BindingStart::CheckoutSnapshotUnavailable
+    );
+    let bound: bool = holder
+        .query_one(
+            "SELECT variables ? 'task_tool_bindings' FROM session_variables WHERE session_id = $1",
+            &[&OWNER],
+        )
+        .await
+        .expect("read the moved session's bindings")
+        .get(0);
+    assert!(!bound, "a refused start writes no binding");
+    assert_eq!(
+        task_bindings::start(pool, admitted(machine_id, DESTINATION), event)
+            .await
             .expect("start the binding in the destination project"),
         BindingStart::Accepted
     );

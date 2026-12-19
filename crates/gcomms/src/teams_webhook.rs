@@ -1,6 +1,7 @@
 //! Teams webhook verification, a port of `TeamsAdapter.verify_webhook`
 //! (`src/gobby/communications/adapters/teams.py`) with the key handling of PyJWT's
-//! `PyJWKClient`. Nothing calls it yet, and the key fetch is left to the caller.
+//! `PyJWKClient`. Only the dormant webhook route calls it, and the key fetch is left to the
+//! caller.
 //!
 //! It is stricter than Python on requests the Bot Framework does not send: a token must
 //! expire, its times must be numbers, its key must have at least 2048 bits, a critical
@@ -84,13 +85,16 @@ impl TeamsWebhookVerifier {
     /// Whether the request carries a token that the Bot Framework signed for this bot.
     ///
     /// The signature covers the token, not the payload: only the payload's `serviceUrl` is
-    /// tied to it, by having to equal the token's. The signature is checked last, so that a request refused anyway fetches no keys.
+    /// tied to it, by having to equal the token's. The signature is checked after the rest, so
+    /// that a request refused anyway fetches no keys. The keys can take a while to arrive, so
+    /// the token's times must still hold once they have.
     pub async fn verify(
         &self,
         payload: &[u8],
         headers: &[(String, String)],
         now: SystemTime,
     ) -> bool {
+        let began = Instant::now();
         let Some(token) = read_token(payload, headers, &self.app_id, now) else {
             return false;
         };
@@ -110,7 +114,8 @@ impl TeamsWebhookVerifier {
                 *set = found;
             }
         }
-        keys.as_ref()
+        let signed = keys
+            .as_ref()
             .and_then(|set| set.by_id.get(&token.key_id))
             .is_some_and(|key| {
                 key.verify(
@@ -119,7 +124,11 @@ impl TeamsWebhookVerifier {
                     &token.signature,
                 )
                 .is_ok()
-            })
+            });
+        signed
+            && now
+                .checked_add(began.elapsed())
+                .is_some_and(|later| read_token(payload, headers, &self.app_id, later).is_some())
     }
 
     async fn fetch(&self) -> Option<KeySet> {
