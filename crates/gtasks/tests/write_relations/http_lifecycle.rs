@@ -40,6 +40,9 @@ macro_rules! recording {
     };
 }
 
+#[path = "http_close.rs"]
+mod http_close;
+
 const MACHINE: &str = "53000000-0000-4000-8000-000000000001";
 const HOLDER: &str = "53000000-0000-4000-8000-000000000002";
 const PARENT: &str = "53000000-0000-4000-8000-000000000003";
@@ -280,7 +283,7 @@ pub(super) fn waived(case: &Value) -> Result<(u16, Value)> {
 }
 
 #[test]
-fn the_family_claims_the_four_lifecycle_posts() -> Result<()> {
+fn the_family_claims_the_five_lifecycle_posts() -> Result<()> {
     let claims = |method: Method, action: &str| -> Result<bool> {
         let (parts, ()) = Request::builder()
             .method(method)
@@ -289,14 +292,20 @@ fn the_family_claims_the_four_lifecycle_posts() -> Result<()> {
             .into_parts();
         Ok(RouteFamily::<()>::claims(&TasksFamily::new(), &parts))
     };
-    for action in ["release-claim", "escalate", "de-escalate", "reopen"] {
+    for action in [
+        "release-claim",
+        "escalate",
+        "de-escalate",
+        "reopen",
+        "close",
+    ] {
         ensure!(
             claims(Method::POST, action)?,
             "POST {action} is not claimed"
         );
         ensure!(!claims(Method::GET, action)?, "GET {action} is claimed");
     }
-    for action in ["close", "delegate", "release", "escalate/extra"] {
+    for action in ["delegate", "release", "escalate/extra", "close/extra"] {
         ensure!(!claims(Method::POST, action)?, "POST {action} is claimed");
     }
     Ok(())

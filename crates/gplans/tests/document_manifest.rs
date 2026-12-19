@@ -197,13 +197,17 @@ fn draft_manifest_keeps_valid_siblings_of_invalid_entries() {
         diagnostics(manifest),
         [
             (3, Some(1), Error::EntryNotMapping),
-            (3, Some(2), Error::RequiredText(Field::Title)),
+            (3, Some(2), Error::MissingFields(vec![Field::Title])),
             (3, Some(3), Error::InvalidField(Field::Tdd)),
-            (3, Some(4), Error::UnsupportedTaskType),
-            (3, Some(5), Error::UnsupportedCategory),
-            (3, Some(6), Error::TddNotAllowed),
+            (3, Some(4), Error::UnsupportedTaskType("other".into())),
+            (3, Some(5), Error::UnsupportedCategory("planning".into())),
+            (3, Some(6), Error::TddNotAllowed("docs".into())),
             (3, Some(7), Error::MissingImplementationDomain),
-            (3, Some(8), Error::UnsupportedImplementationDomain),
+            (
+                3,
+                Some(8),
+                Error::UnsupportedImplementationDomain("other".into())
+            ),
             (3, Some(9), Error::InvalidField(Field::Labels)),
         ]
     );
@@ -238,6 +242,7 @@ fn manifest_requires_one_entry_per_deliverable() {
             PlanManifestInvariantError {
                 line: 21,
                 kind: Invariant::OrphanEntry {
+                    title: "Example deliverable".into(),
                     section_id: "V1".into()
                 },
             },
@@ -325,6 +330,7 @@ fn manifest_checks_covers_labels_against_accepted_items() {
             PlanManifestInvariantError {
                 line: 12,
                 kind: Invariant::UnexpectedCoverageLabel {
+                    title: "Example deliverable".into(),
                     section_id: "A1".into(),
                     label: "covers:different:A1:A1.2".into()
                 },
@@ -332,6 +338,7 @@ fn manifest_checks_covers_labels_against_accepted_items() {
             PlanManifestInvariantError {
                 line: 12,
                 kind: Invariant::UnexpectedCoverageLabel {
+                    title: "Example deliverable".into(),
                     section_id: "A1".into(),
                     label: "covers:unknown:A1:A1.3".into()
                 },

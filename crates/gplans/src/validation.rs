@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, path::Path, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::LazyLock,
+};
 
 use regex::Regex;
 
@@ -83,12 +87,24 @@ pub fn validate_implementation_structure<'a>(
         errors.push(Error::UnclosedFence { line });
     }
     errors.extend(identity.error.map(Error::Identity));
-    errors.extend(outline.errors.into_iter().map(Error::Outline));
-    errors.extend(
+    // Python reports outline and section errors in one pass over the headings.
+    let heading_lines: HashMap<_, _> = outline
+        .sections
+        .iter()
+        .map(|section| (section.section_id, section.source_span.0))
+        .collect();
+    let mut by_heading: Vec<_> = outline
+        .errors
+        .into_iter()
+        .map(|error| (error.line(), Error::Outline(error)))
+        .collect();
+    by_heading.extend(
         std::mem::take(&mut details.errors)
             .into_iter()
-            .map(Error::Detail),
+            .map(|error| (heading_lines[error.section_id], Error::Detail(error))),
     );
+    by_heading.sort_by_key(|&(heading_line, _)| heading_line);
+    errors.extend(by_heading.into_iter().map(|(_, error)| error));
     errors.extend(manifest.errors.into_iter().map(Error::Manifest));
     errors.extend(invariants.into_iter().map(Error::ManifestInvariant));
     if !errors.is_empty() {

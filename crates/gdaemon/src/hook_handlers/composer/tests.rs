@@ -221,6 +221,15 @@ impl CompactionSessions for GrokSessions<'_> {
         Box::pin(async { prepare_context_loss(self.0, &row(SessionSource::Grok)).await })
     }
 
+    fn stamp_compact_notification(
+        &self,
+        target: CompactionTarget,
+        _: DateTime<Utc>,
+    ) -> CompactionEffect<'_> {
+        assert_eq!(target.id, SESSION);
+        Box::pin(async { Ok(()) })
+    }
+
     fn reset_agent_context(&self, _: CompactionTarget) -> CompactionEffect<'_> {
         Box::pin(async { Ok(()) })
     }
