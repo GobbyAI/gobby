@@ -1,11 +1,11 @@
 //! The fixed `delete-lines` proof grammar of a Targets entry, ported from Python's
 //! `gobby.plans.production_size.parse_delete_lines_proof`. Text only: no blob is read.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Captures, Regex};
 
 use super::inventory::{is_py_space, py_strip};
 
@@ -137,14 +137,8 @@ fn decimal_increment(value: &str) -> String {
     carried
 }
 
-/// Python's `repr()` of a `str`: quote choice, backslash escapes, and `\x`, `\u` or `\U`
-/// escapes for every character `str.isprintable()` rejects (general categories C* and Z*
-/// except the ASCII space). The categories come from the regex crate's Unicode tables.
-pub(super) fn py_str_repr(text: &str) -> String {
-    static NOT_PRINTABLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Zs}]")
-            .expect("valid printable-class pattern")
-    });
+/// Python's `repr()` of a `str`: quote choice, backslash escapes and [`escape_unprintable`].
+pub(crate) fn py_str_repr(text: &str) -> String {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {
@@ -152,41 +146,33 @@ pub(super) fn py_str_repr(text: &str) -> String {
     };
     let mut shown = String::with_capacity(text.len() + 2);
     shown.push(quote);
-    let mut rest = text;
-    while !rest.is_empty() {
-        let (plain, escaped) = match NOT_PRINTABLE.find(rest) {
-            Some(found) => (
-                &rest[..found.start()],
-                Some(&rest[found.start()..found.end()]),
-            ),
-            None => (rest, None),
-        };
-        for character in plain.chars() {
-            match character {
-                '\\' => shown.push_str("\\\\"),
-                _ if character == quote => {
-                    shown.push('\\');
-                    shown.push(character);
-                }
-                _ => shown.push(character),
-            }
+    for character in text.chars() {
+        if character == '\\' || character == quote {
+            shown.push('\\');
         }
-        let Some(escaped) = escaped else { break };
-        for character in escaped.chars() {
-            let code = u32::from(character);
-            // Writing into a String cannot fail.
-            let _ = match character {
-                '\t' => write!(shown, "\\t"),
-                '\n' => write!(shown, "\\n"),
-                '\r' => write!(shown, "\\r"),
-                ' ' => write!(shown, " "),
-                _ if code <= 0xff => write!(shown, "\\x{code:02x}"),
-                _ if code <= 0xffff => write!(shown, "\\u{code:04x}"),
-                _ => write!(shown, "\\U{code:08x}"),
-            };
-        }
-        rest = &rest[plain.len() + escaped.len()..];
+        shown.push(character);
     }
     shown.push(quote);
-    shown
+    escape_unprintable(&shown).into_owned()
+}
+
+/// `\t`, `\n`, `\r`, `\x`, `\u` or `\U` escapes for every character `str.isprintable()` rejects
+/// (general categories C* and Z* except the ASCII space). Nothing else changes, so a second pass
+/// does nothing. The categories come from the regex crate's Unicode tables.
+pub(crate) fn escape_unprintable(text: &str) -> Cow<'_, str> {
+    static NOT_PRINTABLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Zs}]--[\x20]]")
+            .expect("valid printable-class pattern")
+    });
+    NOT_PRINTABLE.replace_all(text, |found: &Captures<'_>| {
+        let escape = |character| match (character, u32::from(character)) {
+            ('\t', _) => "\\t".to_owned(),
+            ('\n', _) => "\\n".to_owned(),
+            ('\r', _) => "\\r".to_owned(),
+            (_, code @ ..=0xff) => format!("\\x{code:02x}"),
+            (_, code @ ..=0xffff) => format!("\\u{code:04x}"),
+            (_, code) => format!("\\U{code:08x}"),
+        };
+        found[0].chars().map(escape).collect::<String>()
+    })
 }

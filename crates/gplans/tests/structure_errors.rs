@@ -688,7 +688,7 @@ const CASES: &[Case] = &[
         &["Plan file is not contract-conforming: plan.md: line 10: manifest entry 1 has Invalid task_type 'it's'. Expected one of: task, bug, feature, epic, chore, refactor, simple_fix, research_spike, architecture_doc, prd_doc."],
     ),
     (
-        "manifest task type 'a\\x1bb'",
+        "E1: manifest task type 'a\\x1bb'",
         "plan.md",
         b"**Plan ID:** task-1\n## P1 Setup\nkind: framing\n### A1 Work\nkind: deliverable\n**Acceptance:**\n- A1.1 - file: src/a.py\n## M1 Manifest\nkind: manifest\n```yaml\n- category: docs\n  labels:\n  - covers:task-1:A1:A1.1\n  source_section: A1\n  task_type: \"a\\eb\"\n  tdd: false\n  title: Do it\n  validation_criteria: Check it\n```\n",
         &["Plan file is not contract-conforming: plan.md: line 10: manifest entry 1 has Invalid task_type 'a\\x1bb'. Expected one of: task, bug, feature, epic, chore, refactor, simple_fix, research_spike, architecture_doc, prd_doc."],
@@ -700,7 +700,7 @@ const CASES: &[Case] = &[
         &["Plan file is not contract-conforming: plan.md: line 10: manifest entry 1 has Invalid task_type 'Story '. Expected one of: task, bug, feature, epic, chore, refactor, simple_fix, research_spike, architecture_doc, prd_doc."],
     ),
     (
-        "manifest task type 'a\\u2028b'",
+        "E1: manifest task type 'a\\u2028b'",
         "plan.md",
         b"**Plan ID:** task-1\n## P1 Setup\nkind: framing\n### A1 Work\nkind: deliverable\n**Acceptance:**\n- A1.1 - file: src/a.py\n## M1 Manifest\nkind: manifest\n```yaml\n- category: docs\n  labels:\n  - covers:task-1:A1:A1.1\n  source_section: A1\n  task_type: \"a\\Lb\"\n  tdd: false\n  title: Do it\n  validation_criteria: Check it\n```\n",
         &["Plan file is not contract-conforming: plan.md: line 10: manifest entry 1 has Invalid task_type 'a\\u2028b'. Expected one of: task, bug, feature, epic, chore, refactor, simple_fix, research_spike, architecture_doc, prd_doc."],
