@@ -22,6 +22,8 @@ use uuid::Uuid;
 use crate::hook_edit_owners::edit_call_key;
 
 #[cfg(test)]
+mod hub_tests;
+#[cfg(test)]
 mod tests;
 
 const OPERATIONS_VARIABLE: &str = "git_operation_ownership";
