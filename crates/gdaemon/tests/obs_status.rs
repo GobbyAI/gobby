@@ -824,6 +824,68 @@ async fn status_takes_bound_ports_as_given() -> Result<()> {
     Ok(())
 }
 
+/// When the reader call fails (here the function is gone), the preload list is Python's,
+/// and the body carries no database detail.
+#[tokio::test]
+async fn status_takes_the_reply_preload_when_the_reader_call_fails() -> Result<()> {
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    db.client
+        .batch_execute("DROP FUNCTION gobby_shared_preload_libraries()")
+        .await?;
+    let door = StatusDoor::new(&db, Ports::default()).await?;
+
+    let mut preloaded = python_reply();
+    preloaded["postgres"]["preload_libraries"] = json!(["fixture-preload-a", "fixture-preload-b"]);
+    door.python.answer(&preloaded);
+    let listed = door.status().await?;
+    assert_eq!(
+        listed["postgres"]["preload_libraries"],
+        json!(["fixture-preload-a", "fixture-preload-b"]),
+        "the reply's list when the reader call fails"
+    );
+    assert_eq!(
+        listed["postgres"]["healthy"],
+        json!(true),
+        "a failed reader call fails no other postgres read"
+    );
+
+    door.python.answer(&python_reply());
+    let bare = door.status().await?;
+    assert_eq!(
+        bare["postgres"]["preload_libraries"],
+        json!([]),
+        "[] when the reply has no list"
+    );
+
+    let config: tokio_postgres::Config = db.url().parse()?;
+    let mut details: Vec<String> = [
+        "gobby_shared_preload_libraries",
+        "42883",
+        "does not exist",
+        "postgresql://",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    details.extend(config.get_user().map(str::to_owned));
+    details.extend(config.get_ports().iter().map(|port| format!(":{port}")));
+    details.extend(config.get_hosts().iter().filter_map(|host| match host {
+        tokio_postgres::config::Host::Tcp(host) => Some(host.clone()),
+        #[cfg(unix)]
+        tokio_postgres::config::Host::Unix(_) => None,
+    }));
+    for body in [&listed, &bare] {
+        let text = body.to_string();
+        for detail in &details {
+            assert!(
+                !text.contains(detail.as_str()),
+                "the status body leaks database detail {detail:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn status_refuses_confined_browsers() -> Result<()> {
     let obs = FAMILIES

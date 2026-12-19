@@ -181,6 +181,18 @@ fn the_reader_migration_refuses_a_role_it_did_not_shape() -> anyhow::Result<()> 
             "has a member",
             "GRANT gobby_settings_reader TO gobby_daemon_runtime",
         ),
+        (
+            "holds another role",
+            "GRANT pg_read_server_files TO gobby_settings_reader",
+        ),
+        (
+            "may SET ROLE pg_read_all_settings",
+            "GRANT pg_read_all_settings TO gobby_settings_reader WITH SET TRUE",
+        ),
+        (
+            "administers pg_read_all_settings",
+            "GRANT pg_read_all_settings TO gobby_settings_reader WITH ADMIN TRUE",
+        ),
     ] {
         let mut transaction = client.transaction()?;
         transaction.batch_execute(tamper)?;
