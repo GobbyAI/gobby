@@ -2,16 +2,19 @@
 //!
 //! Only a session or agent bearer reviews, as its own session: an explicit `session_id` that
 //! names another session finds no task. The task resolves through the shared task resolver
-//! inside the caller's project. A task of another project is not found, as Python's
-//! `CrossProjectTaskForbidden` answers (memory_review.py:191-200); Python's admission of a
-//! foreign task a descendant owns, or one an operator coordinator reviews, is not ported.
+//! inside the caller's project. A task of another project is found only when a local
+//! descendant of the caller owns it (`gobby_tasks::lifecycle`), else it is not found, as
+//! Python's `CrossProjectTaskForbidden` answers (memory_review.py:191-200). Candidates come from
+//! the task's own project. Python's operator-coordinator admission is not ported.
 //! Candidates are the memories the reviewer and the closing session fetched for the task,
 //! then search hits. Recording the review acknowledges the closure for every session queued
 //! on it. A fault is logged by its class alone and never answered with store text.
 
 use chrono::{DateTime, Utc};
+use gobby_core::machine::read_local_machine_id;
 use gobby_core::mcp::{ToolCaller, ToolContext};
 use gobby_sessions::{lineage::is_ancestor, model::isoformat, variables::record_memory_review};
+use gobby_tasks::lifecycle::{Caller, admit_reference};
 use gobby_tasks::refs::resolve_mcp_task_reference;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -134,7 +137,18 @@ async fn review(
             "The calling session has no project identity.",
         ));
     };
-    let Some(task) = task_in(store, reference, &project)
+    // This machine: the gateway's, else the local id; without one nothing foreign is admitted.
+    let machine = match context.machine_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(machine) => Some(machine.to_owned()),
+        None => read_local_machine_id().ok(),
+    }
+    .and_then(|machine| Uuid::parse_str(&machine).ok());
+    let admission = machine.map(|machine| Caller {
+        session: caller,
+        project: caller_project,
+        machine,
+    });
+    let Some(task) = task_in(store, reference, &project, admission)
         .await
         .map_err(|fault| class(&fault))?
     else {
@@ -272,29 +286,36 @@ async fn session_project(store: &MemoryStore, session: Uuid) -> Result<Option<St
     Ok(project.filter(|project| !project.is_empty()))
 }
 
-/// The task `reference` names in `project`, or `None` when it names none there.
+/// The task `reference` names in `project`, or another project's task `admission` is
+/// admitted to; `None` when it names neither.
 async fn task_in(
     store: &MemoryStore,
     reference: &str,
     project: &str,
+    admission: Option<Caller>,
 ) -> Result<Option<Task>, StoreError> {
+    const TASK: &str = "SELECT id::text, project_id::text, title, seq_num, closed_at,
+                closed_in_session_id
+         FROM tasks WHERE id = $1 AND ($2::text IS NULL OR project_id = $2::text::uuid)";
     let connection = store.pool().get().await?;
-    let Ok(id) = resolve_mcp_task_reference(&connection, reference, Some(project)).await? else {
-        return Ok(None);
-    };
-    let Ok(id) = Uuid::parse_str(&id) else {
-        return Ok(None);
+    let id = match resolve_mcp_task_reference(&connection, reference, Some(project)).await? {
+        Ok(id) => Uuid::parse_str(&id).ok(),
+        Err(_) => None,
     };
     // A bare UUID resolves in any project: the caller's project is checked here, as native
     // close checks it after the same resolver.
-    let Some(row) = connection
-        .query_opt(
-            "SELECT id::text, project_id::text, title, seq_num, closed_at, closed_in_session_id
-             FROM tasks WHERE id = $1 AND project_id = $2::text::uuid",
-            &[&id, &project],
-        )
-        .await?
-    else {
+    let mut row = match id {
+        Some(id) => connection.query_opt(TASK, &[&id, &Some(project)]).await?,
+        None => None,
+    };
+    // Another project's task, when the caller is admitted to it (memory_review.py:191-200).
+    if row.is_none()
+        && let Some(caller) = admission
+        && let Some(id) = admit_reference(&connection, reference, &caller).await?
+    {
+        row = connection.query_opt(TASK, &[&id, &None::<&str>]).await?;
+    }
+    let Some(row) = row else {
         return Ok(None);
     };
     let id: String = row.try_get(0)?;
