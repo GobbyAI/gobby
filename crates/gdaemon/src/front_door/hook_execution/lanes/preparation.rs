@@ -19,14 +19,14 @@ use crate::mcp::registry_hook::NativeToolsSlot;
 
 pub(super) fn bind(handles: &LaneHandles) -> Arc<dyn PreparationOwner + Send + Sync> {
     Arc::new(LanePreparation {
-        _tools: NativeToolsSlot::clone(&handles.tools),
+        tools: NativeToolsSlot::clone(&handles.tools),
     })
 }
 
 /// The remainder. Selection and startup registration never reach it: the composed owner
 /// routes them to the session owner.
 struct LanePreparation {
-    _tools: NativeToolsSlot,
+    tools: NativeToolsSlot,
 }
 
 impl StartupRegistration for LanePreparation {
@@ -79,7 +79,8 @@ impl PreparationOwner for LanePreparation {
         &'a self,
         _: &'a HookEvent,
     ) -> BoxFut<'a, Result<ToolClassPolicy, DispatchError>> {
-        Box::pin(async { Ok(ToolClassPolicy::default()) })
+        // The served tools slot, the door's own source for tool classes.
+        Box::pin(async move { Ok(self.tools.tool_class_policy()) })
     }
 }
 

@@ -12,7 +12,7 @@ use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
-use gobby_workflows::event::{HookEventType, SessionSource};
+use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -389,22 +389,28 @@ fn observers_copy_session_identity_into_the_response() -> anyhow::Result<()> {
         observers.enrich(&start, &mut first, &[]).await?;
 
         let metadata = &first.metadata;
-        assert_eq!(metadata["session_id"], SESSION.to_string());
-        assert_eq!(metadata["session_ref"], "l9-fixture#7");
-        assert_eq!(metadata["external_id"], EXTERNAL);
-        assert_eq!(metadata["machine_id"], HUB.to_string());
-        assert_eq!(metadata["project_id"], PROJECT.to_string());
-        assert_eq!(metadata["terminal_tty"], "/dev/ttys009");
-        assert!(
-            !metadata.contains_key("terminal_parent_pid"),
+        for (key, value) in [
+            ("session_id", json!(SESSION.to_string())),
+            ("session_ref", json!("l9-fixture#7")),
+            ("external_id", json!(EXTERNAL)),
+            ("machine_id", json!(HUB.to_string())),
+            ("project_id", json!(PROJECT.to_string())),
+            ("terminal_tty", json!("/dev/ttys009")),
+            ("_first_hook_for_session", json!(true)),
+        ] {
+            assert_eq!(metadata.get(key), Some(&value), "{key}");
+        }
+        assert_eq!(
+            metadata.get("terminal_parent_pid"),
+            None,
             "falsy is left out"
         );
-        assert_eq!(metadata["_first_hook_for_session"], true);
 
         let mut again = HookResponse::default();
         observers.enrich(&start, &mut again, &[]).await?;
         assert_eq!(
-            again.metadata["_first_hook_for_session"], false,
+            again.metadata.get("_first_hook_for_session"),
+            Some(&json!(false)),
             "once per source"
         );
 
@@ -412,7 +418,8 @@ fn observers_copy_session_identity_into_the_response() -> anyhow::Result<()> {
         let mut elsewhere = HookResponse::default();
         observers.enrich(&other, &mut elsewhere, &[]).await?;
         assert_eq!(
-            elsewhere.metadata["_first_hook_for_session"], true,
+            elsewhere.metadata.get("_first_hook_for_session"),
+            Some(&json!(true)),
             "per source"
         );
 
@@ -441,8 +448,11 @@ fn a_session_without_a_number_gets_no_reference() -> anyhow::Result<()> {
         let mut response = HookResponse::default();
         lane.observers().enrich(&start, &mut response, &[]).await?;
 
-        assert_eq!(response.metadata["session_id"], UNNUMBERED.to_string());
-        assert!(!response.metadata.contains_key("session_ref"));
+        assert_eq!(
+            response.metadata.get("session_id"),
+            Some(&json!(UNNUMBERED.to_string()))
+        );
+        assert_eq!(response.metadata.get("session_ref"), None);
         Ok(())
     })
 }

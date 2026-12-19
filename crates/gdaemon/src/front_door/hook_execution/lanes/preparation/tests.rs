@@ -158,7 +158,7 @@ async fn before_the_fill_no_tool_is_an_operator_tool() {
     assert_eq!(
         policy,
         ToolClassPolicy::default(),
-        "fails closed until serve fills"
+        "an empty slot names no operator tool, as the door reads it"
     );
 }
 
