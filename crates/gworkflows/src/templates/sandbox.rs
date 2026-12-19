@@ -178,7 +178,7 @@ fn format_output(
         .map_err(|_| Error::new(ErrorKind::WriteFailure, "could not write output"))
 }
 
-fn sandboxed_method(
+pub(super) fn sandboxed_method(
     state: &mut State,
     value: &Value,
     name: &str,

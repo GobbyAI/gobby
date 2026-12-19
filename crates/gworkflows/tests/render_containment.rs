@@ -50,6 +50,12 @@ const JOINED_ITEMS: usize = 80;
 const SUMMED_ITEMS: usize = 100;
 const SUMMED_ITEM: usize = 10 * 1024;
 
+/// The summing loop witness: 1,000 one-byte items copy 1 + 2 + ... + 1,000, about 500 KB or
+/// 7,800 fuel, per sum, within one budget of 100,000; 20 sums copy about 156,000 fuel's worth,
+/// while their results charge only about 16 fuel each.
+const SUMMED_LOOP_ITEMS: usize = 1_000;
+const SUMMED_LOOPS: usize = 20;
+
 fn block(reason: &str) -> Value {
     json!({"event": "before_tool", "effects": [{"type": "block", "reason": reason}]})
 }
@@ -144,12 +150,23 @@ async fn sequence_repetition_is_refused_in_every_position() {
         "{% if false %}a{% elif [0] * 3 %}b{% endif %}",
         "{% macro m() %}{{ [0] * 3 }}{% endmacro %}{{ m() }}",
         "{% macro m(x=[0] * 3) %}{{ x | length }}{% endmacro %}{{ m() }}",
-        "{% macro m() %}{{ caller() }}{% endmacro %}{% call m() %}{{ [0] * 3 }}{% endcall %}",
+        "{% macro m() %}x{% endmacro %}{% call m() %}{{ [0] * 3 }}{% endcall %}",
         "{% filter upper %}{{ [0] * 3 }}{% endfilter %}",
         "{{ 1 if [0] * 3 else 2 }}",
     ];
     let rows: Vec<_> = rows.iter().map(|reason| (*reason, REPETITION)).collect();
     assert_refused_rows(&rows, &ValidationContext::default()).await;
+}
+
+/// A call block whose macro calls `caller()` never reaches the render: function admission
+/// refuses `caller`, as Python's validator does (RED row amendment, readers 0688dccd and
+/// f1769563).
+#[tokio::test]
+async fn a_caller_call_is_refused_at_function_admission() {
+    let reason =
+        "{% macro m() %}{{ caller() }}{% endmacro %}{% call m() %}{{ [0] * 3 }}{% endcall %}";
+    let report = validate(reason, &ValidationContext::default()).await;
+    assert_template_error(reason, &report, Some("Function not allowed: caller"));
 }
 
 /// A variable operand to `*` is refused whatever it holds: its type is unknown before the
@@ -327,6 +344,41 @@ async fn large_requests_end_in_the_work_limit() {
     );
 }
 
+/// The summing pre-check counts the values the additions see: each item's attribute, with
+/// items that lack it skipped, so the same items are refused through the attribute and
+/// admitted when the attribute leaves nothing to add.
+#[tokio::test]
+async fn summing_counts_the_mapped_values() {
+    let item = json!({"t": "a".repeat(SUMMED_ITEM)});
+    let summed = variables(&[("xs", Value::Array(vec![item; SUMMED_ITEMS]))]);
+    for reason in [
+        "{{ xs | sum('t', start='') | length }}",
+        "{{ xs | sum(attribute='t', start='') | length }}",
+    ] {
+        assert_template_error(reason, &validate(reason, &summed).await, Some(WORK_LIMIT));
+    }
+    let reason = "{{ xs | sum(attribute='missing', start='') | length }}";
+    assert_admitted(reason, &validate(reason, &summed).await);
+}
+
+/// The summing copy work is paid, not only checked: one sum of short items fits the budget,
+/// and a loop of the same sum, each call under the per-call check, runs out of it.
+#[tokio::test]
+async fn summing_pays_for_its_copy_work() {
+    let items = vec![json!("a"); SUMMED_LOOP_ITEMS];
+    let context = variables(&[("xs", Value::Array(items))]);
+    let once = "{{ xs | sum(start='') | length }}";
+    assert_admitted(once, &validate(once, &context).await);
+    let looped = format!(
+        "{{% for i in range({SUMMED_LOOPS}) %}}{{{{ xs | sum(start='') | length }}}}{{% endfor %}}"
+    );
+    assert_template_error(
+        &looped,
+        &validate(&looped, &context).await,
+        Some(WORK_LIMIT),
+    );
+}
+
 /// Forms bounded by construction stay as before.
 #[tokio::test]
 async fn bounded_forms_stay_as_before() {
@@ -372,9 +424,9 @@ async fn ambient_reads_and_absent_forms_stay_refused() {
 // --- Regex filters compile and search within a bound ---------------------------------------
 
 /// A pattern whose program exceeds the bounded compile size is refused on the linear engine
-/// and on the fallback engine a lookaround selects. Every row sits between the bounded size
-/// and the regex crate's default limit (10 MiB), so only the new bound refuses it: before the
-/// bound the validator admits all three, and the failure lists each.
+/// and on the fallback engine a lookaround or a backreference selects. Every row sits between
+/// the bounded size and the regex crate's default limit (10 MiB), so only the new bound
+/// refuses it: before the bound the validator admits each, and the failure lists each.
 #[tokio::test]
 async fn an_oversized_pattern_is_refused() {
     let none = ValidationContext::default();
@@ -382,12 +434,44 @@ async fn an_oversized_pattern_is_refused() {
         "{{ 'a' | regex_search('a{20000}') }}",
         "{{ 'a' | regex_search('(?=a)a{20000}') }}",
         "{{ 'a' | regex_replace('\\\\w{50}', '') }}",
+        "{{ 'a' | regex_search('(a)\\\\1a{20000}') }}",
     ];
     let admitted = admitted_of(&rows, &none, None).await;
     assert!(
         admitted.is_empty(),
         "admitted past the bounded size: {admitted:?}"
     );
+}
+
+/// The fallback pays for every program it builds before building it, so many delegates each
+/// within the bound, from large word classes or from small classes, run out of the budget
+/// (static d2be1af6).
+#[tokio::test]
+async fn many_fallback_delegates_are_paid_for() {
+    let none = ValidationContext::default();
+    for reason in [
+        "{{ 'a' | regex_search('(?=a)\\\\w' * 10000) }}",
+        "{{ 'a' | regex_search('(?=a)[ab]' * 30) }}",
+    ] {
+        assert_template_error(reason, &validate(reason, &none).await, Some(WORK_LIMIT));
+    }
+}
+
+/// Fallback patterns whose delegated programs fit the bound are admitted, and so is a word
+/// class, which the bound leaves room for.
+#[tokio::test]
+async fn a_pattern_within_the_bound_is_admitted() {
+    let none = ValidationContext::default();
+    assert_admitted_rows(
+        &[
+            "{{ 'a' | regex_search('(?=a)a{20}') }}",
+            "{{ 'a' | regex_search('(a)\\\\1?a{20}') }}",
+            "{{ 'a b' | regex_search('\\\\b\\\\w+\\\\b') }}",
+            "{{ 'a b' | regex_search('(?<=a)\\\\s\\\\w') }}",
+        ],
+        &none,
+    )
+    .await;
 }
 
 /// Each distinct pattern pays for its compile; repeating one pattern pays once.
@@ -416,36 +500,66 @@ async fn a_search_pays_for_subject_times_program() {
     assert_admitted(reason, &validate(reason, &short).await);
 }
 
-/// Measures the worst admitted pattern over the longest subject the budget admits, on each
-/// engine, for docs/port/record.md (security condition on the regex charge). For each engine
-/// it takes the largest counted repetition that still compiles within the bound.
+/// Measures, on each engine path, the largest counted repetition that compiles within the
+/// bound: its compile time over a two-byte subject, and its search time over the longest
+/// subject the budget admits, for docs/port/record.md (security conditions on the regex
+/// charge).
 #[tokio::test]
 #[ignore = "measurement for docs/port/record.md; run explicitly"]
 async fn worst_admitted_search_time() {
-    let subject = "ab".repeat(10 * 1024);
-    let engines = [
-        ("linear", "", ""),
-        ("fallback", "(?=[ab])", ""),
-        ("exact form", "", "\\b"),
+    let repeated = |prefix: &'static str, class: &'static str, suffix: &'static str| {
+        move |count: usize| format!("{prefix}{class}*a{class}{{{count}}}{suffix}")
+    };
+    type PatternOf = Box<dyn Fn(usize) -> String>;
+    let engines: [(&str, PatternOf); 5] = [
+        ("linear", Box::new(repeated("", "[ab]", ""))),
+        ("fallback", Box::new(repeated("(?=[ab])", "[ab]", ""))),
+        (
+            "fallback word class",
+            Box::new(repeated("(?=\\w)", "\\w", "")),
+        ),
+        ("exact form", Box::new(repeated("", "[ab]", "\\b"))),
+        // Each lookahead splits the fallback into another delegate program.
+        (
+            "many delegates",
+            Box::new(|count| "(?=[ab])[ab]".repeat(count)),
+        ),
     ];
-    for (engine, prefix, suffix) in engines {
-        for count in [2000, 1000, 500, 250, 120, 60, 30, 15] {
-            let pattern = format!("{prefix}[ab]*a[ab]{{{count}}}{suffix}");
+    for (engine, pattern_of) in engines {
+        let admitted = |pattern: String, pairs: usize| async move {
+            let subject = "ab".repeat(pairs);
             let context = variables(&[("s", json!(subject)), ("p", json!(pattern))]);
             let started = std::time::Instant::now();
             let report = validate("{{ s | regex_search(p) }}", &context).await;
-            let elapsed = started.elapsed();
-            if report.issues.is_empty() {
-                println!(
-                    "{engine}: {pattern} over {} bytes took {elapsed:?}",
-                    subject.len()
-                );
-                break;
+            report.issues.is_empty().then(|| started.elapsed())
+        };
+        // The largest admitted count over one pair, then the most pairs it admits: both
+        // admissions shrink as their argument grows, so each is a bisection.
+        let (mut count, mut over) = (0usize, 100_000usize);
+        while count + 1 < over {
+            let mid = (count + over) / 2;
+            if admitted(pattern_of(mid), 1).await.is_some() {
+                count = mid;
+            } else {
+                over = mid;
             }
-            println!(
-                "{engine}: {pattern} refused after {elapsed:?}: {:?}",
-                report.issues
-            );
         }
+        let pattern = pattern_of(count);
+        let compile = admitted(pattern.clone(), 1).await;
+        println!("{engine}: {pattern} compiles and searches 2 bytes in {compile:?}");
+        let (mut pairs, mut over) = (1usize, 64 * 1024usize);
+        while pairs + 1 < over {
+            let mid = (pairs + over) / 2;
+            if admitted(pattern.clone(), mid).await.is_some() {
+                pairs = mid;
+            } else {
+                over = mid;
+            }
+        }
+        let search = admitted(pattern.clone(), pairs).await;
+        println!(
+            "{engine}: {pattern} over {} bytes took {search:?}",
+            pairs * 2
+        );
     }
 }
