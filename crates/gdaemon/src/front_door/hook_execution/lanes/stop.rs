@@ -8,10 +8,16 @@ use std::sync::Arc;
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::processor::Processor;
 
-use super::{LaneHandles, PendingReceiptSweep, SweepMode};
+use super::{LaneHandles, PendingReceiptSweep, SweepMode, TurnComposer, WorkerHandoff};
 use crate::hook_handlers::composer::stop_ports::StopRuntime;
 use crate::hook_inbox_drain::{AckWait, HubInboxDrain};
+use crate::lifecycle::worker_handshake::WorkerChannel;
+use crate::lifecycle::worker_ops::WorkerOps;
+
+#[cfg(test)]
+mod tests;
 
 /// Python's warning for a failed sweep. It names no session, path, receipt or error.
 const SWEEP_FAILED: &str = "Pending delivery-receipt sweep failed";
@@ -23,7 +29,25 @@ pub(super) fn receipt_sweep(handles: &LaneHandles) -> Arc<dyn PendingReceiptSwee
     }
 }
 
-pub(super) fn runtime(_handles: &LaneHandles) -> Option<Arc<StopRuntime>> {
+/// The stop runtime over the lanes' own turn composer, worker handoff and processor.
+pub(super) fn runtime(
+    handles: &LaneHandles,
+    turns: Arc<dyn TurnComposer>,
+    worker_handoff: Arc<dyn WorkerHandoff>,
+    processor: Option<Arc<Processor>>,
+) -> Option<Arc<StopRuntime>> {
+    let ops = WorkerOps::clone(&handles.worker_ops);
+    runtime_with(handles, turns, worker_handoff, processor, ops)
+}
+
+/// The stop runtime whose provider resume reaches the worker through `ops`.
+fn runtime_with<C: WorkerChannel + Send + Sync + 'static>(
+    _handles: &LaneHandles,
+    _turns: Arc<dyn TurnComposer>,
+    _worker_handoff: Arc<dyn WorkerHandoff>,
+    _processor: Option<Arc<Processor>>,
+    _ops: WorkerOps<C>,
+) -> Option<Arc<StopRuntime>> {
     None
 }
 

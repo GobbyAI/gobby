@@ -419,10 +419,23 @@ impl Lanes {
         let worker_handoff = swap
             .and_then(LaneOverrides::worker_handoff)
             .unwrap_or_else(|| worker_handoff::worker_handoff(&handles));
+        // The stop runtime shares these three parts.
+        let turns = swap
+            .and_then(LaneOverrides::turns)
+            .unwrap_or_else(|| turns::composer(&handles));
+        let processor = swap
+            .and_then(LaneOverrides::processor)
+            .or_else(|| session_end::processor(&handles));
+        let stop_runtime = swap.and_then(LaneOverrides::stop_runtime).or_else(|| {
+            stop::runtime(
+                &handles,
+                Arc::clone(&turns),
+                Arc::clone(&worker_handoff),
+                processor.clone(),
+            )
+        });
         Self {
-            turns: swap
-                .and_then(LaneOverrides::turns)
-                .unwrap_or_else(|| turns::composer(&handles)),
+            turns,
             background_waits: swap
                 .and_then(LaneOverrides::background_waits)
                 .unwrap_or_else(|| agent::background_waits(&handles)),
@@ -450,9 +463,7 @@ impl Lanes {
             startup_claim_commit: swap
                 .and_then(LaneOverrides::startup_claim_commit)
                 .unwrap_or_else(|| session_start_response::startup_claim_commit(&handles)),
-            processor: swap
-                .and_then(LaneOverrides::processor)
-                .or_else(|| session_end::processor(&handles)),
+            processor,
             remaining_preparation: swap
                 .and_then(LaneOverrides::remaining_preparation)
                 .unwrap_or_else(|| preparation::bind(&handles)),
@@ -465,9 +476,7 @@ impl Lanes {
             compaction: swap
                 .and_then(LaneOverrides::compaction)
                 .unwrap_or_else(|| compaction::part(&handles)),
-            stop_runtime: swap
-                .and_then(LaneOverrides::stop_runtime)
-                .or_else(|| stop::runtime(&handles)),
+            stop_runtime,
             receipt_inbox: swap
                 .and_then(LaneOverrides::receipt_inbox)
                 .or_else(|| stop::receipt_inbox(&handles)),
