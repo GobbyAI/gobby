@@ -48,7 +48,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -201,6 +201,8 @@ struct Core {
     passes: Mutex<barrier::Passes>,
     /// The budgets of the barriers now waiting, renewed by each hook a pass settles.
     budgets: Mutex<Vec<Arc<barrier::Budget>>>,
+    /// Set only when the recovery driver runs this step; `settle_acks` settles nothing before.
+    armed: AtomicBool,
 }
 
 /// The hub's machine for one pass: the home's `machine_id` text as written, and its UUID.
@@ -260,6 +262,7 @@ impl HubInboxDrain {
                 pass: Arc::default(),
                 passes: Mutex::default(),
                 budgets: Mutex::default(),
+                armed: AtomicBool::new(false),
             }),
         }
     }
@@ -668,7 +671,8 @@ async fn owner_of(pool: &Pool, session: Uuid) -> Result<Option<ReplayTarget>> {
 
 impl Core {
     /// Ruling 682211bb. A receipt id that is not a UUID, or a generation past `i32`, is
-    /// not definitively settled: the file stays, with no acknowledgment.
+    /// not definitively settled: the file stays, with no acknowledgment. Answers whether the
+    /// receipt was consumed.
     async fn settle_receipt(
         &self,
         hub: &Hub,
@@ -677,18 +681,18 @@ impl Core {
         receipt_id: &str,
         generation: i64,
         identity: &SpoolIdentity,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (Ok(receipt_id), Ok(generation)) =
             (Uuid::try_parse(receipt_id), i32::try_from(generation))
         else {
-            return Ok(());
+            return Ok(false);
         };
         let (owned, claimed) = (path.to_owned(), identity.clone());
         let Some(claim) = tokio::task::spawn_blocking(move || DrainClaim::take(&owned, &claimed))
             .await?
             .fatal()?
         else {
-            return Ok(());
+            return Ok(false);
         };
         let carriers = match self
             .receipts
@@ -727,7 +731,7 @@ impl Core {
         })
         .await?
         .fatal()?;
-        marked.map(|_| ())
+        marked
     }
 
     async fn mark_acknowledged(&self, carriers: &[String], id: &str) -> Result<()> {
@@ -746,6 +750,8 @@ impl NativeRecoveryStep for HubInboxDrain {
         input: StepInput<'a>,
     ) -> BoxFut<'a, Result<StepOutput, HookError>> {
         Box::pin(async move {
+            // The driver runs this step only for the slot's owner, so this is the arm.
+            self.core.armed.store(true, Ordering::Release);
             self.barrier(
                 input.restart_horizon_ms,
                 BARRIER_BUDGET,

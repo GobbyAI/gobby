@@ -3,8 +3,8 @@
 //!
 //! Fails closed: with no owner-table row that gives the slot to the hooks family, the recovery
 //! driver would select the slot as Legacy and run any registered step under every backend, so
-//! nothing is registered (R23319-C4ARM-1bc4bce4, condition P-a). The cut that contributes the
-//! row (Flip A) is what makes registration take effect.
+//! nothing is registered (R23319-C4ARM-1bc4bce4, condition P-a). Flip A, which contributes the
+//! row and its cut, writes the registration with them.
 
 use super::{HubInboxDrain, ReplayDispatch};
 use crate::hook_receipt_ack::ReceiptAck;
