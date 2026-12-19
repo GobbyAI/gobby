@@ -125,7 +125,13 @@ fn private_directory(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Write an asset through a fresh file. An asset already holding these bytes and this mode is
+/// left in place: a live run execs its launcher, and a deferred exec scan of that path must
+/// not find it deleted and recreated.
 fn write_asset(path: &Path, content: &[u8], mode: u32) -> io::Result<()> {
+    if asset_unchanged(path, content, mode) {
+        return Ok(());
+    }
     match fs::remove_file(path) {
         Ok(()) => (),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -138,6 +144,35 @@ fn write_asset(path: &Path, content: &[u8], mode: u32) -> io::Result<()> {
         .open(path)?;
     file.write_all(content)?;
     file.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+/// Whether `path` is, without following links, a regular file this user owns with exactly
+/// `mode` and `content`. Any failure to tell reads as changed, so the asset is rewritten.
+fn asset_unchanged(path: &Path, content: &[u8], mode: u32) -> bool {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if !metadata.is_file()
+        || metadata.uid() != super::monitor::current_uid()
+        || metadata.mode() & 0o7777 != mode
+        || metadata.len() != content.len() as u64
+    {
+        return false;
+    }
+    let mut existing = Vec::with_capacity(content.len());
+    file.take(content.len() as u64 + 1)
+        .read_to_end(&mut existing)
+        .is_ok_and(|_| existing == content)
 }
 
 fn shell_environment(

@@ -555,6 +555,8 @@ pub(crate) struct Delivery {
     source: &'static str,
     hook_type: &'static str,
     scope: EpochScope,
+    /// The hub machine admission compared the envelope with; the fixture hub by default.
+    hub: Option<Uuid>,
     header: Option<String>,
     agent: Option<AgentClaims>,
     envelope: Option<String>,
@@ -570,6 +572,7 @@ impl Delivery {
             source: "claude",
             hook_type,
             scope,
+            hub: Uuid::parse_str(HUB).ok(),
             header: None,
             agent: None,
             envelope: None,
@@ -603,6 +606,12 @@ impl Delivery {
         self
     }
 
+    /// The hub machine admission read, parsed; `None` when admission found none.
+    fn hub(mut self, hub: Option<Uuid>) -> Self {
+        self.hub = hub;
+        self
+    }
+
     /// The live decision id header admission validated.
     fn live(mut self, live: &str) -> Self {
         self.live = Some(live.to_owned());
@@ -624,6 +633,7 @@ impl Delivery {
             platform_session_id: self.header.clone(),
             verified_agent: self.agent.clone(),
             scope: self.scope,
+            hub: self.hub,
             deadline: self.deadline,
             admission: Box::new(Released(Arc::clone(&self.released))),
         }
@@ -4269,14 +4279,162 @@ fn a_missing_hub_pool_is_unavailable() -> Result<()> {
 #[test]
 fn a_hub_without_a_machine_id_is_unavailable() -> Result<()> {
     let hub = Hub::new(None)?;
-    let pass = Recorder::new(allow);
     let delivery = Delivery::claude(
         "pre-tool-use",
         EpochScope::Local,
         hub_tool_call(&hub.project_dir),
+    )
+    .hub(None);
+    refused_before_any_work(&hub, delivery, "hub machine id unavailable")
+}
+
+// --- One hub identity per delivery (HOOK-3 S6) -----------------------------------------
+//
+// Execution binds the hub machine admission compared the envelope with, and refuses an
+// origin that cannot be told apart from the hub before any read, rule pass, checkout
+// registration or receipt (Python's `_envelope_machine_mismatch`, hooks.py:161-171).
+
+/// Runs `delivery` over a binding that records every rule pass, checkout registration and
+/// receipt, then again as a Codex hook whose observation build follows its session read,
+/// and asserts each answers `message` as unavailable having done none of them.
+fn refused_before_any_work(hub: &Hub, mut delivery: Delivery, message: &str) -> Result<()> {
+    let pass = Recorder::new(allow);
+    let checkouts = Checkouts::new(admitted);
+    let receipts = Receipts::new(prepared);
+    let parts = Parts {
+        checkouts: Some(Arc::clone(&checkouts)),
+        receipts: Some(receipts.clone()),
+        ..Parts::with(&pass)
+    };
+    let outcome = run(&binding(hub, parts), &delivery)?;
+    assert_eq!(outcome, unavailable(message));
+    assert_eq!(pass.seen(), None, "a refused delivery runs no rule pass");
+    assert_eq!(
+        checkouts.seen(),
+        Vec::new(),
+        "a refused delivery registers no checkout"
     );
-    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
-    assert_eq!(outcome, unavailable("hub machine id unavailable"));
+    assert_eq!(
+        receipts.seen(),
+        Vec::new(),
+        "a refused delivery prepares no receipt"
+    );
+
+    let built: Built = Arc::default();
+    let parts = Parts {
+        codex: Some(codex_port(&built)),
+        ..Parts::with(&pass)
+    };
+    delivery.source = "codex";
+    delivery.hook_type = "PreToolUse";
+    let outcome = run(&binding(hub, parts), &delivery)?;
+    assert_eq!(outcome, unavailable(message));
+    assert_eq!(
+        built.lock().ok().map(|built| built.clone()),
+        Some(Vec::new()),
+        "a refused delivery reads no session and builds no observations"
+    );
+    assert_eq!(pass.seen(), None, "a refused delivery runs no rule pass");
+    Ok(())
+}
+
+/// Registers `machine` as a machine with a checkout of the node project at
+/// `/srv/node-app`, and the session a delivery from it binds.
+fn seat(hub: &Hub, machine: &str) -> Result<()> {
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.batch_execute(&format!(
+        "INSERT INTO machines (id, owner_user_id) VALUES ('{machine}', '{OWNER}')
+            ON CONFLICT DO NOTHING;
+         INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES
+            ('{machine}', '{NODE_PROJECT}', '/srv/node-app') ON CONFLICT DO NOTHING;"
+    ))?;
+    hub.session(SESSION, EXTERNAL, machine, "claude", NODE_PROJECT)
+}
+
+/// A tool call from `scope` at `cwd` whose payload names `machine`, with a session header
+/// and an envelope id so a delivery that ran would bind its session and prepare a receipt.
+fn origin_call(scope: EpochScope, cwd: &str, machine: &str) -> Delivery {
+    let mut input = hub_tool_call(cwd);
+    input["machine_id"] = json!(machine);
+    Delivery::claude("pre-tool-use", scope, input)
+        .header(SESSION)
+        .envelope(ENVELOPE)
+}
+
+#[test]
+fn a_hub_whose_machine_id_is_nil_is_unavailable() -> Result<()> {
+    let nil = Uuid::nil().to_string();
+    let hub = Hub::new(Some(nil.as_str()))?;
+    seat(&hub, &nil)?;
+    let delivery = origin_call(EpochScope::Local, &hub.project_dir, &nil).hub(Some(Uuid::nil()));
+    refused_before_any_work(&hub, delivery, "hub machine id unavailable")
+}
+
+#[test]
+fn a_hub_whose_machine_id_is_not_a_uuid_is_unavailable() -> Result<()> {
+    let hub = Hub::new(Some("not-a-uuid"))?;
+    let delivery = origin_call(EpochScope::Local, &hub.project_dir, HUB).hub(None);
+    refused_before_any_work(&hub, delivery, "hub machine id unavailable")
+}
+
+#[test]
+fn a_remote_delivery_without_a_hub_machine_id_is_unavailable() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    seat(&hub, NODE)?;
+    let delivery = origin_call(node()?, "/srv/node-app", NODE).hub(None);
+    refused_before_any_work(&hub, delivery, "hub machine id unavailable")
+}
+
+#[test]
+fn a_remote_delivery_from_the_nil_machine_is_unavailable() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let nil = Uuid::nil();
+    seat(&hub, &nil.to_string())?;
+    let delivery = origin_call(EpochScope::Remote(nil), "/srv/node-app", &nil.to_string());
+    refused_before_any_work(&hub, delivery, "admitted machine unavailable")
+}
+
+#[test]
+fn a_remote_delivery_naming_the_hub_itself_is_unavailable() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    seat(&hub, HUB)?;
+    let delivery = origin_call(EpochScope::Remote(uuid(HUB)?), "/srv/node-app", HUB);
+    refused_before_any_work(&hub, delivery, "admitted machine unavailable")
+}
+
+/// The home's machine id file changes after admission: execution still binds the hub
+/// admission compared the envelope with, so the outcome and the bound session are those
+/// of `a_bound_session_runs_the_pass_and_renders_its_deny`.
+#[test]
+fn execution_binds_the_hub_admission_read_when_the_file_changes() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    std::fs::write(hub.home.join("machine_id"), NODE)?;
+    let pass = Recorder::new(deny);
+    let checkouts = Checkouts::new(admitted);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION);
+    let outcome = run(&binding(&hub, with_checkouts(&pass, &checkouts)), &delivery)?;
+    assert_eq!(
+        outcome,
+        Ok(AdapterOutcome {
+            response: rendered_deny(),
+            evaluated: true,
+        })
+    );
+    assert_eq!(
+        pass.seen().map(|seen| (seen.session_id, seen.project)),
+        Some((Some(uuid(SESSION)?), PassProject::Project(uuid(PROJECT)?)))
+    );
+    assert_eq!(
+        checkouts.seen(),
+        Vec::new(),
+        "a bound session resolves its project before the cwd marker, so nothing registers"
+    );
     Ok(())
 }
 

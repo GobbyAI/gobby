@@ -485,6 +485,30 @@ async fn unreadable_fork_reports_no_cutover() -> Result<()> {
     Ok(())
 }
 
+/// A recorded fork that starts with '-' stays a revision (#26888): Git never reads it as a
+/// diff option, so no `--output` file appears, and as an unreadable fork it leaves the
+/// advisory off. A valid fork keeps its outcome (`reconciled_fast_forward_reads_the_task_fork`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn option_shaped_fork_is_never_a_git_option() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    tokio::task::block_in_place(|| fixture.change_schema_identity())?;
+    let tip = tokio::task::block_in_place(|| fixture.fast_forward())?;
+    fixture.merged_without_times().await?;
+    let planted = fixture.root.join("fork-option-output");
+    fixture
+        .task_with_base(&format!("--output={}", Fixture::text(&planted)?))
+        .await?;
+    let answer = fixture
+        .merge(json!({"worktree_id": WORKTREE.to_string()}))
+        .await;
+    assert!(
+        !planted.exists(),
+        "the recorded fork was read as a git diff option"
+    );
+    assert_eq!(answer, fixture.reconciled(&tip, false)?);
+    Ok(())
+}
+
 /// Push refusals: an unknown row, a detached row, and a remote Git cannot reach, whose
 /// error is Git's own report.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

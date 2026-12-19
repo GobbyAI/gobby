@@ -32,6 +32,8 @@ impl ProjectReads for PreparationProjectReads<'_> {
         event: &'a HookEvent,
     ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
         Box::pin(async move {
+            // The binding's only own row read. A failure carries Python's text
+            // (project_context.py:281) without the session id or the error.
             let row = self
                 .rows
                 .cached_session_row(HookExternalSession {
@@ -41,8 +43,8 @@ impl ProjectReads for PreparationProjectReads<'_> {
                     session_type: Some("terminal"),
                 })
                 .await
-                .map_err(|error| DispatchError::ProjectUnavailable {
-                    reason: error.to_string(),
+                .map_err(|_| DispatchError::ProjectUnavailable {
+                    reason: "Failed to read hook session cache".into(),
                 })?;
             match row {
                 Some(row) => Ok(Some(ProjectSession {
