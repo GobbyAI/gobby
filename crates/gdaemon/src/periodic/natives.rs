@@ -16,9 +16,11 @@ use gobby_core::postgres_pool::{FenceCapture, Pool};
 
 use crate::periodic::agent_monitor;
 use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
+use gobby_codeindex::jobs::native as code_index;
+
 use crate::periodic::registry::{
-    AttemptContext, CapturedCadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep,
-    NativeStop, ReadyReceipt,
+    AttemptContext, Cadence, CapturedCadence, GroupOrigin, GroupSpec, NativeFuture, NativeOutcome,
+    NativeStep, NativeStop, ReadyReceipt, SegmentSpec,
 };
 use crate::periodic::runtime_rotation::{self, ROTATION_STEP};
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
@@ -525,7 +527,47 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cohort(comms_retention::COHORT)
     .cut(comms_retention::CUT, comms_retention::cut_active),
+    NativeEntry::existing(
+        code_index::MAINTENANCE_GROUP,
+        code_index::MAINTENANCE_STEP,
+        Some(code_index::FAMILY),
+        true,
+        code_index::maintenance_step,
+    )
+    .cut(code_index::CUT, code_index::cut_active),
+    NativeEntry::generation(
+        code_index::SYNC_GROUP,
+        code_index::SYNC_STEP,
+        Some(code_index::FAMILY),
+        false,
+        code_index_sync_group,
+        code_index::sync_step,
+    )
+    .cut(code_index::CUT, code_index::cut_active),
 ];
+
+/// The sync worker's own group: Python's daemon task (runner_startup_code_index.py:143-160)
+/// polled every `code_index.sync_worker_interval_seconds` (default 5 s); each pass reports
+/// the configured interval as its next delay.
+fn code_index_sync_group() -> GroupSpec {
+    GroupSpec {
+        group: code_index::SYNC_GROUP.to_owned(),
+        origin: GroupOrigin::GenerationNative,
+        segments: vec![SegmentSpec::Native {
+            step: code_index::SYNC_STEP.to_owned(),
+            skip_rest_on_error: false,
+            error_scope: "pass".to_owned(),
+        }],
+        slots: Vec::new(),
+        node_slots: None,
+        hub_only: false,
+        iteration_timeout: None,
+        cadence: Cadence {
+            first_run: Duration::ZERO,
+            next: Duration::from_secs(5),
+        },
+    }
+}
 
 #[cfg(test)]
 mod compact_workflow_prune_tests {
