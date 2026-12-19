@@ -338,8 +338,9 @@ impl std::io::Write for Captured {
     }
 }
 
-/// H2: a timeout whose expire fails still wakes the waiter with timeout, and its log line
-/// names the interaction id and never the payload.
+/// H2: a timeout whose expire fails still wakes the waiter with timeout. Its log line is fixed
+/// text and the interaction id, never the payload and never the database error, whose text can
+/// name the hub's address.
 #[tokio::test]
 async fn serial_db_failed_timeout_expire_wakes_and_logs_no_payload() -> Result<()> {
     const SENTINEL: &str = "sentinel-payload-7f3a";
@@ -380,10 +381,12 @@ async fn serial_db_failed_timeout_expire_wakes_and_logs_no_payload() -> Result<(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let logs = String::from_utf8(bytes)?;
+    let warning =
+        format!("pending interaction timeout could not expire its row interaction_id={id}");
     assert!(
         logs.lines()
-            .any(|line| line.contains("WARN") && line.contains(&id.to_string())),
-        "the failed expire is logged with its interaction id"
+            .any(|line| line.contains("WARN") && line.ends_with(&warning)),
+        "the failed expire is logged as fixed text ending with its interaction id"
     );
     assert!(!logs.contains(SENTINEL), "no log line carries the payload");
     Ok(())
