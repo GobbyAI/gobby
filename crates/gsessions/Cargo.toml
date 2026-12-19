@@ -19,6 +19,7 @@ chrono = { version = "0.4", features = ["serde"] }
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false }
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["daemon-git", "postgres-pool", "route-family"] }
+gobby-runtime = { path = "../gruntime" }
 gobby-tasks = { path = "../gtasks" }
 # The agent definition model validates stored step workflows.
 gobby-templates = { path = "../gtpl" }

@@ -61,7 +61,7 @@ pub trait Host: Sync {
     fn pending_count(&self, session: Uuid) -> BoxFut<'_, anyhow::Result<usize>>;
 
     /// Create, publish to the session's authorized viewers, and await the answer.
-    /// Fail if the interaction cannot be stored, published, or awaited.
+    /// Fail if the interaction cannot be stored or awaited. Publishing is best effort.
     fn resolve<'a>(
         &'a self,
         session: Uuid,
