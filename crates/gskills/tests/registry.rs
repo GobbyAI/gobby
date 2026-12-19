@@ -416,6 +416,7 @@ async fn visible_skill_metadata_returns_columns() -> Result<()> {
 
 #[tokio::test]
 async fn installed_bundled_body_reads_only_the_live_global_synced_row() -> Result<()> {
+    database_url_for_tests()?;
     let Some(fixture) = Fixture::open().await? else {
         return Ok(());
     };

@@ -780,6 +780,14 @@ mod compaction_ports {
     /// Delivers a Grok PostCompact over the stored `cache`, with one live claim, and answers the
     /// claim's id and the variables left behind.
     fn compact_over_cache(cache: impl Fn(&str) -> Value) -> Result<(String, Value)> {
+        compact_over_cache_while(cache, "")
+    }
+
+    /// [`compact_over_cache`] while another connection holds what `lock` locks.
+    fn compact_over_cache_while(
+        cache: impl Fn(&str) -> Value,
+        lock: &str,
+    ) -> Result<(String, Value)> {
         let lane = Lane::new()?;
         let mut admin = connect_readwrite_without_grant(lane.hub.database.url())?;
         let live: String = admin
@@ -797,6 +805,8 @@ mod compaction_ports {
              ON CONFLICT (session_id) DO UPDATE SET variables = EXCLUDED.variables",
             &[&GROK, &cache(&live).to_string()],
         )?;
+        // Held until `admin` drops, after the delivery has answered.
+        admin.batch_execute(lock)?;
         lane.deliver(
             GROK,
             SessionSource::Grok,
@@ -843,6 +853,19 @@ mod compaction_ports {
         )?;
         assert_eq!(variables["claimed_tasks"], json!({live: "#7"}));
         assert_eq!(variables.get("active_task_id"), None, "{variables}");
+        Ok(())
+    }
+
+    /// Another writer holds the claimed task's row throughout, so the repair cannot finish. The
+    /// compaction still answers with its task context, and the cache stays as it was.
+    #[test]
+    fn grok_post_compact_keeps_its_context_when_the_cache_repair_cannot_finish() -> Result<()> {
+        let (_, variables) = compact_over_cache_while(
+            |_| json!({"task_claimed": false, "claimed_tasks": {}}),
+            "BEGIN; SELECT 1 FROM tasks WHERE seq_num = 7 FOR UPDATE",
+        )?;
+        assert_eq!(variables["claimed_tasks"], json!({}));
+        assert_eq!(variables["task_claimed"], false);
         Ok(())
     }
 

@@ -18,8 +18,13 @@ use tokio::sync::watch;
 use crate::hook_handlers::compaction::CompactionEffect;
 use crate::hook_handlers::composer::compaction_ports::CompactTaskContext;
 
-/// The hook waits at most this long for the claim cache repair.
-const REPAIR: Duration = Duration::from_secs(2);
+/// The merge starts no attempt and writes nothing once this has passed.
+const REPAIR_CUTOFF: Duration = Duration::from_secs(2);
+
+/// The hook waits at most this long for the claim cache repair. The merge can run past its cutoff,
+/// because its server timeouts apply to each statement; the margin lets it roll back and free its
+/// locks before the hook writes the session's variables again.
+const REPAIR_BOUND: Duration = Duration::from_secs(3);
 
 pub(super) struct ClaimedTasks {
     pub(super) pool: Arc<Pool>,
@@ -29,11 +34,12 @@ pub(super) struct ClaimedTasks {
 impl ClaimedTasks {
     /// Rewrites `row`'s cached claims when they differ from its live ones. Best effort.
     async fn repair_cache(&self, row: &SessionRow) {
+        let now = Instant::now();
         let tdd_skill = tdd_skill_from_config(&self.config.borrow().active_values);
         let claims = ClaimMerge {
             reconcile: true,
             keep_matching: true,
-            deadline: Some(Instant::now() + REPAIR),
+            deadline: Some(now + REPAIR_CUTOFF),
             tdd_skill,
             binding: Some(SessionBinding {
                 session_id: row.id,
@@ -44,11 +50,11 @@ impl ClaimedTasks {
             }),
             ..ClaimMerge::default()
         };
-        if HubDriverStore::new(&self.pool)
-            .merge(row.id, &Map::new(), &claims)
-            .await
-            .is_err()
-        {
+        let store = HubDriverStore::new(&self.pool);
+        let changes = Map::new();
+        let repair = store.merge(row.id, &changes, &claims);
+        let repaired = tokio::time::timeout_at((now + REPAIR_BOUND).into(), repair).await;
+        if !matches!(repaired, Ok(Ok(_))) {
             tracing::warn!(session = %row.id, "could not repair the claimed task cache");
         }
     }
