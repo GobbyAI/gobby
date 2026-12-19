@@ -169,6 +169,10 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         platform_session_id: session,
         verified_agent,
         scope,
+        hub: hub
+            .as_deref()
+            .ok()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok()),
         deadline: deadline.into_std(),
         admission: Box::new(AdmissionHandle::of(slot.as_ref())),
     };

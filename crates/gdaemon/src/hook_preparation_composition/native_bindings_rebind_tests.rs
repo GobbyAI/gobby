@@ -77,6 +77,7 @@ fn native_binding_retirement_preserves_state_after_transcript_rebind() -> anyhow
                 archive_dir: home.path().join("archives"),
                 transcript_permits: Arc::new(Semaphore::new(1)),
                 config,
+                native_failures: Default::default(),
             });
             let mut hook = event(LIVE, HookEventType::BeforeTool);
             hook.source = SessionSource::Codex;

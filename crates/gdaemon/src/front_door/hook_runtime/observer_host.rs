@@ -11,7 +11,7 @@ use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
-use gobby_sessions::execution_chain::native_exec_failures::NativeFailureReceipts;
+use gobby_sessions::execution_chain::native_exec_failures::NativeFailureCache;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::transcripts::paths::TranscriptFolders;
@@ -223,6 +223,9 @@ pub struct ObserverHost {
     pub archive_dir: PathBuf,
     pub transcript_permits: Arc<Semaphore>,
     pub config: watch::Receiver<ConfigEpoch>,
+    /// Verified rollout prefixes shared by every hook's native failure scan. Its entry lock is
+    /// taken only inside the blocking read, after the cache's map lock is released.
+    pub native_failures: Arc<NativeFailureCache>,
 }
 
 /// Hub-backed observer reads and local transcript access for dormant hooks.
@@ -262,9 +265,19 @@ impl ComposedObserverReads {
         session_id: Uuid,
         event: &HookEvent,
     ) -> Option<bool> {
-        self.reconcile_native_bindings_with(session_id, event, |mut file, candidates| {
-            NativeFailureReceipts::default()
-                .try_failed_native_outer_calls(&mut file, candidates)
+        let cache = Arc::clone(&self.host.native_failures);
+        let path = event
+            .data
+            .get("transcript_path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        // The scan runs inside read_primary's blocking task, on the admitted file, after the
+        // stored transcript path has been matched exactly against `path`. An absent path never
+        // reaches the scan, so the empty fallback is never a cache key.
+        self.reconcile_native_bindings_with(session_id, event, move |mut file, candidates| {
+            cache
+                .try_failed_native_outer_calls(&path, &mut file, candidates)
                 .ok_or_else(|| {
                     io::Error::other("native failure scan could not verify the transcript")
                 })

@@ -6,7 +6,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::meta_value::parse_value;
+use super::meta_value::{parse_value, TOO_DEEP};
 use super::{global_row, is_option, split_option, stdout, unknown_option, usage_error};
 use crate::command::operator::{
     escape_terminal_multiline, escape_terminal_text, OperatorClient, OperatorOutput,
@@ -199,7 +199,13 @@ async fn set<'a>(
     let value = parse_value(text).map_err(metadata_error)?;
     let mut metadata = mapping(&row["metadata"])?;
     set_nested(&mut metadata, key, value);
-    put(client, &row, &json!({"metadata": metadata}), METADATA_ERROR).await?;
+    let body = json!({"metadata": metadata});
+    // A dotted KEY nests the VALUE further. `Json::parse` refuses text past `MAX_DEPTH`, and
+    // the text checked is the compact serialization the PUT sends.
+    if Json::parse(&body.to_string()).is_err() {
+        return Err(metadata_error(TOO_DEEP));
+    }
+    put(client, &row, &body, METADATA_ERROR).await?;
     Ok(stdout(format!(
         "Set {} = {}\n",
         escape_terminal_text(key),

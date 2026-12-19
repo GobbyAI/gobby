@@ -652,6 +652,43 @@ async fn skills_meta_set_refuses_nesting_past_128_containers() {
     assert_requests(&daemon, None);
 }
 
+fn nested_list(depth: usize) -> String {
+    format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+}
+
+#[tokio::test]
+async fn skills_meta_set_refuses_a_final_body_past_128_containers() {
+    // Each VALUE parses, but the PUT body around it nests 129 deep.
+    for (key, value) in [
+        ("category", nested_list(127)),
+        ("orchard.rows", nested_list(126)),
+    ] {
+        let (output, daemon) = set(seeded_metadata(), key, &value).await;
+        assert_eq!(
+            output,
+            failed(
+                "",
+                "Error updating skill metadata: value nests too deeply\n"
+            ),
+            "{key}"
+        );
+        assert_requests(&daemon, None);
+    }
+}
+
+#[tokio::test]
+async fn skills_meta_set_sends_a_final_body_of_128_containers() {
+    // The daemon's parser refuses 128 (a named gap); this client sends it. The mock cannot
+    // parse a body this deep, so only the write itself is checked.
+    let value = nested_list(126);
+    let (output, daemon) = set(seeded_metadata(), "category", &value).await;
+    assert_eq!(output, printed(&format!("Set category = {value}\n")));
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 2, "the lookup, then one write");
+    assert_eq!(requests[1].method, "PUT");
+    assert_eq!(requests[1].target, ROW);
+}
+
 // meta unset.
 
 async fn unset(metadata: Value, key: &str) -> (OperatorOutput, MockDaemon) {
