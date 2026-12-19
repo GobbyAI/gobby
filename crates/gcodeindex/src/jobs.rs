@@ -8,6 +8,10 @@ pub mod maintenance_sweep;
 mod run;
 pub mod sync;
 pub mod sync_hub;
+pub mod trigger;
+
+#[cfg(test)]
+mod tests;
 
 use std::path::PathBuf;
 
