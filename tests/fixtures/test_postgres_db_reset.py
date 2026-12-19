@@ -8,6 +8,7 @@ and arbitrary application tables.
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 import pytest
@@ -42,6 +43,50 @@ def test_cloned_databases_preserve_template_metadata(postgres_database_url: str)
                 ).fetchone()
                 assert expected is not None, f"missing {layout} template"
                 assert actual == expected, f"clone {layout} lost database privileges or settings"
+
+
+def test_template_is_not_published_from_another_schema_version(
+    postgres_database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gdaemon at another schema version never fills a template named for this checkout."""
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    from gobby.storage import schema_contract
+    from tests.fixtures import postgres as postgres_fixtures
+
+    expected = schema_contract.expected_schema_identity()
+    expected_version = int(expected["latest_version"])
+    installed = {**expected, "latest_version": expected_version - 1, "assets_root_hash": "0" * 64}
+    applied: list[str | None] = []
+
+    def record_apply(_database_url: str, *, schema: str | None = None) -> None:
+        applied.append(schema)
+
+    monkeypatch.setattr(schema_contract, "installed_schema_identity", lambda: installed)
+    monkeypatch.setattr(postgres_fixtures, "apply_schema", record_apply)
+    template = f"gobby_tpl_refused_{uuid.uuid4().hex}"
+    admin_url = make_conninfo(postgres_database_url, dbname="postgres")
+    with psycopg.connect(admin_url, autocommit=True) as admin:
+        try:
+            with pytest.raises(RuntimeError, match="gobby install") as raised:
+                postgres_fixtures._publish_template(
+                    admin, postgres_database_url, template, "public"
+                )
+            published = admin.execute(
+                "SELECT 1 FROM pg_database WHERE datname = %s", (template,)
+            ).fetchone()
+        finally:
+            admin.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(template))
+            )
+
+    message = str(raised.value)
+    assert str(expected_version) in message
+    assert str(expected_version - 1) in message
+    assert published is None
+    assert applied == [], "the schema was applied before the refusal"
 
 
 def test_isolated_test_schema_reclaims_each_completed_schema(

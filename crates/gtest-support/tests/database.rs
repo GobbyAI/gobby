@@ -6,7 +6,8 @@ use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::panic::AssertUnwindSafe;
 use std::process::Command;
-use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use tokio_postgres::NoTls;
 
 use gobby_test_support::database::{
     DatabaseError, create_database, database_exists, drop_database, new_run_suffix,
-    reap_orphaned_principal_roles, start_run_database, sweep_dead_pid,
+    reap_orphaned_principal_roles, start_migrated_run_database, start_run_database, sweep_dead_pid,
 };
 use gobby_test_support::hub_guard::{
     DbUrlError, GuardMode, HARNESS_DATABASE_PREFIX, HubGuard, SHARED_PORTS, check_test_hub,
@@ -575,5 +576,300 @@ fn parallel_raw_starts_find_the_migration_roles_in_place() {
             "SELECT pg_has_role('gobby_daemon_runtime', 'gobby_query_readonly', 'MEMBER')"
         ),
         "gobby_daemon_runtime is a member of gobby_query_readonly"
+    );
+}
+
+/// The assets hash and schema version this checkout pins; a template named for that hash must
+/// hold that version.
+fn pinned_schema() -> (String, i64) {
+    let identity: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../src/gobby/storage/schema_expected_identity.json"
+    ))
+    .expect("the pinned schema identity is JSON");
+    let hash = identity["assets_root_hash"]
+        .as_str()
+        .expect("the pinned assets hash");
+    let version = identity["latest_version"]
+        .as_i64()
+        .expect("the pinned schema version");
+    (hash.to_owned(), version)
+}
+
+/// One integer from a query on the hub, or `None` when the query finds no row.
+fn scalar_i64(url: &str, query: &str) -> Option<i64> {
+    block_on(async {
+        let (client, connection) = tokio_postgres::connect(url, NoTls)
+            .await
+            .expect("connect to the test hub");
+        tokio::spawn(connection);
+        client
+            .query_opt(query, &[])
+            .await
+            .expect("query the test hub")
+            .map(|row| row.get(0))
+    })
+}
+
+fn schema_version(run_url: &str) -> Option<i64> {
+    scalar_i64(
+        run_url,
+        "SELECT max(version)::bigint FROM public.schema_migrations",
+    )
+}
+
+/// Stands in for a schema apply: only the version receipt matters to the template.
+fn write_schema_version(run_url: &str, version: i64) {
+    execute(
+        run_url,
+        &format!(
+            "CREATE TABLE public.schema_migrations (version integer NOT NULL); \
+             INSERT INTO public.schema_migrations VALUES (1), ({version})"
+        ),
+    );
+}
+
+/// An initializer that leaves the database at `version` and counts its calls.
+fn initializer(
+    version: i64,
+    calls: &Arc<AtomicUsize>,
+) -> impl FnOnce(&str) -> anyhow::Result<()> + Send + use<> + 'static {
+    let calls = Arc::clone(calls);
+    move |run_url| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        write_schema_version(run_url, version);
+        Ok(())
+    }
+}
+
+fn database_oid_exists(admin: &str, oid: i64) -> bool {
+    scalar_bool(
+        admin,
+        &format!("SELECT EXISTS (SELECT 1 FROM pg_database WHERE oid = {oid})"),
+    )
+}
+
+/// A template name no other test uses, because its runner protocol is random. The template is
+/// dropped when the test ends, whatever its outcome.
+struct PrivateTemplate {
+    admin: String,
+    protocol: u32,
+    name: String,
+}
+
+impl PrivateTemplate {
+    fn new(admin: &str, assets_root_hash: &str) -> Self {
+        let protocol = rand::random::<u32>() | 0x8000_0000;
+        Self {
+            admin: admin.to_owned(),
+            protocol,
+            name: format!("gobby_tpl_p{protocol}_{}", &assets_root_hash[..40]),
+        }
+    }
+
+    /// Publish a template at `version` under this name, and return its oid.
+    fn plant(&self, guard: &HubGuard, version: i64) -> i64 {
+        let run = start_run_database(guard).expect("start the database to plant");
+        write_schema_version(run.url(), version);
+        let planted = run.name().expect("an owned run has a name");
+        execute(
+            &self.admin,
+            &format!(
+                "ALTER DATABASE \"{planted}\" WITH ALLOW_CONNECTIONS false; \
+                 ALTER DATABASE \"{planted}\" RENAME TO \"{}\"",
+                self.name
+            ),
+        );
+        self.oid().expect("the planted template exists")
+    }
+
+    fn oid(&self) -> Option<i64> {
+        scalar_i64(
+            &self.admin,
+            &format!(
+                "SELECT oid::bigint FROM pg_database WHERE datname = '{}'",
+                self.name
+            ),
+        )
+    }
+}
+
+impl Drop for PrivateTemplate {
+    /// Runs while a failed assertion unwinds, so a failure here must stay on its own thread.
+    fn drop(&mut self) {
+        let statement = format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", self.name);
+        thread::scope(|scope| {
+            let _ = scope.spawn(|| execute(&self.admin, &statement)).join();
+        });
+    }
+}
+
+#[test]
+fn a_template_at_another_schema_version_is_rebuilt() {
+    let Some(url) = test_hub_url() else {
+        return;
+    };
+    let admin = maintenance_url(&url);
+    let guard = strict_guard(&url);
+    let (hash, expected) = pinned_schema();
+    let template = PrivateTemplate::new(&admin, &hash);
+    let stale = template.plant(&guard, expected - 1);
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let run = start_migrated_run_database(
+        &guard,
+        template.protocol,
+        &hash,
+        initializer(expected, &calls),
+    )
+    .expect("start on a stale template");
+
+    assert_eq!(schema_version(run.url()), Some(expected));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let rebuilt = template.oid().expect("the template is published again");
+    assert_ne!(rebuilt, stale, "the stale template kept its name");
+    assert!(
+        !database_oid_exists(&admin, stale),
+        "the stale template was left on the hub"
+    );
+    run.teardown().expect("teardown");
+}
+
+/// Every parallel start on one stale template gets the expected version, and the template is
+/// rebuilt once: a start that waited for the rebuild must not replace the good template.
+#[test]
+fn parallel_starts_rebuild_a_stale_template_once() {
+    let Some(url) = test_hub_url() else {
+        return;
+    };
+    let admin = maintenance_url(&url);
+    let guard = strict_guard(&url);
+    let (hash, expected) = pinned_schema();
+    let template = PrivateTemplate::new(&admin, &hash);
+    template.plant(&guard, expected - 1);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let starts = 4;
+    let barrier = std::sync::Barrier::new(starts);
+
+    let runs: Vec<_> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..starts)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    start_migrated_run_database(
+                        &guard,
+                        template.protocol,
+                        &hash,
+                        initializer(expected, &calls),
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a start thread finishes"))
+            .collect()
+    });
+
+    for run in runs {
+        let run = run.expect("every parallel start succeeds");
+        assert_eq!(schema_version(run.url()), Some(expected));
+        run.teardown().expect("teardown");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_template_at_the_expected_schema_version_is_reused() {
+    let Some(url) = test_hub_url() else {
+        return;
+    };
+    let admin = maintenance_url(&url);
+    let guard = strict_guard(&url);
+    let (hash, expected) = pinned_schema();
+    let template = PrivateTemplate::new(&admin, &hash);
+    let planted = template.plant(&guard, expected);
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let run = start_migrated_run_database(
+        &guard,
+        template.protocol,
+        &hash,
+        initializer(expected, &calls),
+    )
+    .expect("start on a good template");
+
+    assert_eq!(schema_version(run.url()), Some(expected));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(template.oid(), Some(planted));
+    run.teardown().expect("teardown");
+}
+
+/// The pinned identity says nothing about another assets hash, so its template is taken as it is.
+#[test]
+fn a_template_for_another_assets_hash_is_not_version_checked() {
+    let Some(url) = test_hub_url() else {
+        return;
+    };
+    let admin = maintenance_url(&url);
+    let guard = strict_guard(&url);
+    let (pinned_hash, expected) = pinned_schema();
+    let hash = "0123456789abcdef".repeat(4);
+    assert_ne!(hash, pinned_hash);
+    let template = PrivateTemplate::new(&admin, &hash);
+    let planted = template.plant(&guard, expected - 1);
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let run = start_migrated_run_database(
+        &guard,
+        template.protocol,
+        &hash,
+        initializer(expected, &calls),
+    )
+    .expect("start on another hash's template");
+
+    assert_eq!(schema_version(run.url()), Some(expected - 1));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(template.oid(), Some(planted));
+    run.teardown().expect("teardown");
+}
+
+#[test]
+fn an_initializer_at_another_schema_version_publishes_nothing() {
+    let Some(url) = test_hub_url() else {
+        return;
+    };
+    let admin = maintenance_url(&url);
+    let guard = strict_guard(&url);
+    let (hash, expected) = pinned_schema();
+    let template = PrivateTemplate::new(&admin, &hash);
+    let staged: Arc<Mutex<Option<i64>>> = Arc::default();
+    let record = Arc::clone(&staged);
+
+    let error = start_migrated_run_database(&guard, template.protocol, &hash, move |run_url| {
+        write_schema_version(run_url, expected - 1);
+        *record.lock().expect("record the staging database") = scalar_i64(
+            run_url,
+            "SELECT oid::bigint FROM pg_database WHERE datname = current_database()",
+        );
+        Ok(())
+    })
+    .map(|run| run.name().map(str::to_owned))
+    .expect_err("a template at the wrong version is refused");
+
+    let message = match error {
+        DatabaseError::Template(message) => message,
+        other => panic!("not a template refusal: {other}"),
+    };
+    for version in [expected, expected - 1] {
+        assert!(message.contains(&version.to_string()), "{message}");
+    }
+    assert_eq!(template.oid(), None, "the wrong version was published");
+    let staging = staged
+        .lock()
+        .expect("read the staging database")
+        .expect("the initializer ran");
+    assert!(
+        !database_oid_exists(&admin, staging),
+        "the refused staging database was left on the hub"
     );
 }
