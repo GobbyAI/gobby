@@ -65,6 +65,7 @@ use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_
 use crate::nodes::hooks::codex_observations::{CodexObservationLimits, SessionCodexObservations};
 
 mod binding_reads;
+pub mod lanes;
 mod origin;
 mod steps;
 
