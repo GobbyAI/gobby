@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gobby_core::config::public_config_schema;
@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use super::{
     CLAUDE_PROJECT_ESCAPE, DROID_PARENT_ID, DiscoveryContext, DiscoveryOptions, TRANSCRIPT_FOLDERS,
-    TranscriptFolders, find_hook_transcript_replacement, find_transcript_on_disk,
-    usable_hook_transcript,
+    TranscriptFolders, find_deferred_hook_transcript, find_hook_transcript_replacement,
+    find_transcript_on_disk, usable_hook_transcript,
 };
 
 #[test]
@@ -128,6 +128,115 @@ fn hook_recheck_rejects_reported_codex_links_that_leave_the_root() -> std::io::R
         find_hook_transcript_replacement(Some(&folders), "codex", "thread", None, Some(&reported))?,
         None
     );
+    Ok(())
+}
+
+/// The two CLIs whose transcript a start records from its folder, with `thread`'s file there.
+const LAYOUTS: [(&str, &str); 2] = [
+    (
+        "agy",
+        ".gemini/antigravity-cli/brain/thread/.system_generated/logs/transcript_full.jsonl",
+    ),
+    ("droid", ".factory/sessions/project/thread.jsonl"),
+];
+
+/// What the hook recheck, then the start's own lookup, find for `thread`.
+fn hook_lookups(
+    folders: &TranscriptFolders,
+    source: &str,
+    reported: Option<&Path>,
+) -> std::io::Result<[Option<PathBuf>; 2]> {
+    Ok([
+        find_hook_transcript_replacement(Some(folders), source, "thread", None, reported)?,
+        find_deferred_hook_transcript(folders, source, "thread", None, reported, None),
+    ])
+}
+
+fn transcript(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(path, "{}\n")
+}
+
+#[test]
+fn hook_lookups_accept_a_reported_agy_or_droid_transcript() -> std::io::Result<()> {
+    for (source, layout) in LAYOUTS {
+        let home = tempfile::tempdir()?;
+        let folders = TranscriptFolders::new(home.path(), None);
+        let inside = home.path().join(layout);
+        transcript(&inside)?;
+        let found = hook_lookups(&folders, source, Some(&inside))?;
+        assert_eq!(
+            found,
+            [Some(inside.clone()), Some(inside.clone())],
+            "{source}"
+        );
+        let reused =
+            find_deferred_hook_transcript(&folders, source, "thread", None, None, Some(&inside));
+        assert_eq!(reused, Some(inside), "{source} stored");
+    }
+    Ok(())
+}
+
+/// An AGY layout names one file. A Droid one needs its project folder, which only a report names.
+#[test]
+fn hook_lookups_find_an_unreported_transcript_for_agy_alone() -> std::io::Result<()> {
+    for (source, layout) in LAYOUTS {
+        let home = tempfile::tempdir()?;
+        let folders = TranscriptFolders::new(home.path(), None);
+        let inside = home.path().join(layout);
+        transcript(&inside)?;
+        let expected = (source == "agy").then_some(inside);
+        let found = hook_lookups(&folders, source, None)?;
+        assert_eq!(found, [expected.clone(), expected], "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn hook_lookups_reject_agy_and_droid_paths_that_are_not_the_threads_own() -> std::io::Result<()> {
+    for (source, layout) in LAYOUTS {
+        let home = tempfile::tempdir()?;
+        let folders = TranscriptFolders::new(home.path(), None);
+        let outside = home.path().join("elsewhere/thread.jsonl");
+        let other = home.path().join(layout.replace("thread", "other"));
+        for path in [outside, other] {
+            transcript(&path)?;
+            let found = hook_lookups(&folders, source, Some(&path))?;
+            assert_eq!(found, [None, None], "{source} {}", path.display());
+            let reused =
+                find_deferred_hook_transcript(&folders, source, "thread", None, None, Some(&path));
+            assert_eq!(reused, None, "{source} stored {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+/// Neither a linked transcript nor one in a linked folder is followed out of the root.
+#[cfg(unix)]
+#[test]
+fn hook_lookups_reject_agy_and_droid_links_that_leave_the_root() -> std::io::Result<()> {
+    for (source, layout) in LAYOUTS {
+        for linked_folder in [false, true] {
+            let home = tempfile::tempdir()?;
+            let folders = TranscriptFolders::new(home.path(), None);
+            let inside = home.path().join(layout);
+            let outside = home
+                .path()
+                .join("elsewhere")
+                .join(inside.file_name().unwrap());
+            transcript(&outside)?;
+            let (link, target) = if linked_folder {
+                (inside.parent().unwrap(), outside.parent().unwrap())
+            } else {
+                (inside.as_path(), outside.as_path())
+            };
+            fs::create_dir_all(link.parent().unwrap())?;
+            std::os::unix::fs::symlink(target, link)?;
+            assert!(inside.is_file(), "the link leads to a transcript");
+            let found = hook_lookups(&folders, source, Some(&inside))?;
+            assert_eq!(found, [None, None], "{source}, folder {linked_folder}");
+        }
+    }
     Ok(())
 }
 

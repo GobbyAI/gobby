@@ -10,5 +10,6 @@ pub mod document;
 pub mod plan_validation;
 pub mod registry;
 pub mod semantic_lint;
+pub mod structure_errors;
 pub mod symbol_targets;
 pub mod validation;

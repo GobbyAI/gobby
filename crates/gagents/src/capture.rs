@@ -1,7 +1,9 @@
 //! Stores a run's terminal output, then stops the terminal, as `capture_then_kill_async` does
 //! in `src/gobby/agents/capture.py`.
 //!
-//! Dormant. No host binds [`RunTerminal`] yet.
+//! Dormant. No host binds [`RunTerminal`] yet. Nothing may call [`terminate_run`] until the
+//! caller hands each run it ended to the daemon's completion deliverer after commit, which
+//! also revokes the run's credentials, as Python's terminal transition does.
 //! The capture runs outside the write fence. An admitted stop runs inside it, holding the run
 //! row from its last check through the host stop; any other stop runs outside it.
 

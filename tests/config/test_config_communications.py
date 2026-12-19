@@ -64,6 +64,23 @@ def test_communications_config_default() -> None:
     assert config.channel_defaults.rate_limit_per_minute == 30
 
 
+@pytest.mark.parametrize(
+    ("field", "default"),
+    [
+        ("webhook_max_body_bytes", 1048576),
+        ("webhook_read_timeout_seconds", 10),
+        ("webhook_max_verifications", 16),
+    ],
+)
+def test_webhook_limits_default_and_reject_non_positive(field: str, default: int) -> None:
+    """The native webhook ingress reads its limits from these keys."""
+    assert CommunicationsConfig().model_dump().get(field) == default
+    assert CommunicationsConfig.model_validate({field: 3}).model_dump()[field] == 3
+    with pytest.raises(ValidationError) as exc_info:
+        CommunicationsConfig.model_validate({field: 0})
+    assert [error["loc"] for error in exc_info.value.errors()] == [(field,)]
+
+
 def test_daemon_config_includes_communications() -> None:
     """Test CommunicationsConfig is wired into DaemonConfig."""
     config = DaemonConfig()

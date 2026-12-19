@@ -1,0 +1,617 @@
+[
+  {
+    "name": "success",
+    "replies": [
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [],
+    "backoffs": [],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "429 with a wait",
+    "replies": [
+      {
+        "status": 429,
+        "retry_after": "5"
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      5.0
+    ],
+    "backoffs": [
+      5.0
+    ],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "429 with a fractional wait",
+    "replies": [
+      {
+        "status": 429,
+        "retry_after": "0.25"
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      0.25
+    ],
+    "backoffs": [
+      0.25
+    ],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "429 with an oversized wait",
+    "replies": [
+      {
+        "status": 429,
+        "retry_after": "3600"
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      120.0
+    ],
+    "backoffs": [
+      120.0
+    ],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "429 without a wait",
+    "replies": [
+      {
+        "status": 429
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      1.0
+    ],
+    "backoffs": [
+      1.0
+    ],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "429 with an unreadable wait",
+    "replies": [
+      {
+        "status": 429,
+        "retry_after": "soon"
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      1.0
+    ],
+    "backoffs": [
+      1.0
+    ],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "429 with an empty wait",
+    "replies": [
+      {
+        "status": 429,
+        "retry_after": ""
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      1.0
+    ],
+    "backoffs": [
+      1.0
+    ],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "429 with a negative wait",
+    "replies": [
+      {
+        "status": 429,
+        "retry_after": "-4"
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      0.0
+    ],
+    "backoffs": [
+      0.0
+    ],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "429 with an infinite wait",
+    "replies": [
+      {
+        "status": 429,
+        "retry_after": "inf"
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      120.0
+    ],
+    "backoffs": [
+      120.0
+    ],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "429 until a past date",
+    "replies": [
+      {
+        "status": 429,
+        "retry_after": "Wed, 21 Oct 2015 07:28:00 GMT"
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      0.0
+    ],
+    "backoffs": [
+      0.0
+    ],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "429 until a far date",
+    "replies": [
+      {
+        "status": 429,
+        "retry_after": "Wed, 21 Oct 2099 07:28:00 GMT"
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      120.0
+    ],
+    "backoffs": [
+      120.0
+    ],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "429 to the end",
+    "replies": [
+      {
+        "status": 429
+      },
+      {
+        "status": 429
+      },
+      {
+        "status": 429
+      },
+      {
+        "status": 429
+      }
+    ],
+    "sleeps": [
+      1.0,
+      2.0,
+      4.0
+    ],
+    "backoffs": [
+      1.0,
+      2.0,
+      4.0,
+      8.0
+    ],
+    "outcome": {
+      "refused": 429
+    }
+  },
+  {
+    "name": "500 twice",
+    "replies": [
+      {
+        "status": 500
+      },
+      {
+        "status": 503
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      1.0,
+      2.0
+    ],
+    "backoffs": [],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "500 to the end",
+    "replies": [
+      {
+        "status": 500
+      },
+      {
+        "status": 500
+      },
+      {
+        "status": 500
+      },
+      {
+        "status": 500
+      }
+    ],
+    "sleeps": [
+      1.0,
+      2.0,
+      4.0
+    ],
+    "backoffs": [],
+    "outcome": {
+      "refused": 500
+    }
+  },
+  {
+    "name": "500 ignores a wait",
+    "replies": [
+      {
+        "status": 503,
+        "retry_after": "9"
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      1.0
+    ],
+    "backoffs": [],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "400",
+    "replies": [
+      {
+        "status": 400
+      }
+    ],
+    "sleeps": [],
+    "backoffs": [],
+    "outcome": {
+      "refused": 400
+    }
+  },
+  {
+    "name": "403",
+    "replies": [
+      {
+        "status": 403
+      }
+    ],
+    "sleeps": [],
+    "backoffs": [],
+    "outcome": {
+      "refused": 403
+    }
+  },
+  {
+    "name": "302",
+    "replies": [
+      {
+        "status": 302
+      }
+    ],
+    "sleeps": [],
+    "backoffs": [],
+    "outcome": {
+      "refused": 302
+    }
+  },
+  {
+    "name": "201",
+    "replies": [
+      {
+        "status": 201
+      }
+    ],
+    "sleeps": [],
+    "backoffs": [],
+    "outcome": {
+      "status": 201
+    }
+  },
+  {
+    "name": "mixed",
+    "replies": [
+      {
+        "error": "connect_error"
+      },
+      {
+        "status": 429,
+        "retry_after": "2"
+      },
+      {
+        "status": 502
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      1.0,
+      2.0,
+      4.0
+    ],
+    "backoffs": [
+      2.0
+    ],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "unsent, then refused",
+    "replies": [
+      {
+        "error": "connect_timeout"
+      },
+      {
+        "status": 401
+      }
+    ],
+    "sleeps": [
+      1.0
+    ],
+    "backoffs": [],
+    "outcome": {
+      "refused": 401
+    }
+  },
+  {
+    "name": "connect_error twice",
+    "replies": [
+      {
+        "error": "connect_error"
+      },
+      {
+        "error": "connect_error"
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      1.0,
+      2.0
+    ],
+    "backoffs": [],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "connect_error to the end",
+    "replies": [
+      {
+        "error": "connect_error"
+      },
+      {
+        "error": "connect_error"
+      },
+      {
+        "error": "connect_error"
+      },
+      {
+        "error": "connect_error"
+      }
+    ],
+    "sleeps": [
+      1.0,
+      2.0,
+      4.0
+    ],
+    "backoffs": [],
+    "outcome": {
+      "error": "connect_error"
+    }
+  },
+  {
+    "name": "connect_timeout twice",
+    "replies": [
+      {
+        "error": "connect_timeout"
+      },
+      {
+        "error": "connect_timeout"
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      1.0,
+      2.0
+    ],
+    "backoffs": [],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "connect_timeout to the end",
+    "replies": [
+      {
+        "error": "connect_timeout"
+      },
+      {
+        "error": "connect_timeout"
+      },
+      {
+        "error": "connect_timeout"
+      },
+      {
+        "error": "connect_timeout"
+      }
+    ],
+    "sleeps": [
+      1.0,
+      2.0,
+      4.0
+    ],
+    "backoffs": [],
+    "outcome": {
+      "error": "connect_timeout"
+    }
+  },
+  {
+    "name": "pool_timeout twice",
+    "replies": [
+      {
+        "error": "pool_timeout"
+      },
+      {
+        "error": "pool_timeout"
+      },
+      {
+        "status": 200
+      }
+    ],
+    "sleeps": [
+      1.0,
+      2.0
+    ],
+    "backoffs": [],
+    "outcome": {
+      "status": 200
+    }
+  },
+  {
+    "name": "pool_timeout to the end",
+    "replies": [
+      {
+        "error": "pool_timeout"
+      },
+      {
+        "error": "pool_timeout"
+      },
+      {
+        "error": "pool_timeout"
+      },
+      {
+        "error": "pool_timeout"
+      }
+    ],
+    "sleeps": [
+      1.0,
+      2.0,
+      4.0
+    ],
+    "backoffs": [],
+    "outcome": {
+      "error": "pool_timeout"
+    }
+  },
+  {
+    "name": "read_error",
+    "replies": [
+      {
+        "error": "read_error"
+      }
+    ],
+    "sleeps": [],
+    "backoffs": [],
+    "outcome": {
+      "error": "read_error"
+    }
+  },
+  {
+    "name": "read_timeout",
+    "replies": [
+      {
+        "error": "read_timeout"
+      }
+    ],
+    "sleeps": [],
+    "backoffs": [],
+    "outcome": {
+      "error": "read_timeout"
+    }
+  },
+  {
+    "name": "write_error",
+    "replies": [
+      {
+        "error": "write_error"
+      }
+    ],
+    "sleeps": [],
+    "backoffs": [],
+    "outcome": {
+      "error": "write_error"
+    }
+  },
+  {
+    "name": "protocol_error",
+    "replies": [
+      {
+        "error": "protocol_error"
+      }
+    ],
+    "sleeps": [],
+    "backoffs": [],
+    "outcome": {
+      "error": "protocol_error"
+    }
+  }
+]

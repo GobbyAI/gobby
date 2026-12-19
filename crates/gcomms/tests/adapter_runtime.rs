@@ -23,7 +23,8 @@ use gobby_comms::adapter::{
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::polling::{DEFAULT_POLL_INTERVAL, InboundSink, PollingManager, SinkError};
 use gobby_comms::runtime::{
-    ActivationError, AdapterFactory, ChannelRuntime, INIT_ERROR_MAX_CHARS, RetryPolicy,
+    ActivationError, ActiveChannels, AdapterFactory, ChannelRuntime, INIT_ERROR_MAX_CHARS,
+    RetryPolicy,
 };
 use gobby_comms::store;
 use gobby_core::redaction::TRUNCATION_MARKER;
@@ -321,6 +322,29 @@ async fn an_active_channel_reports_every_runtime_key() -> Result<()> {
             "next_retry_at": null,
         }))
     );
+    Ok(())
+}
+
+/// The webhook ingress finds a channel only while its adapter is connected. Without a test hub
+/// this fails instead of passing untested.
+#[tokio::test]
+async fn only_a_connected_channel_is_found_with_its_adapter() -> Result<()> {
+    let h = Harness::open(slow(), vec![])
+        .await?
+        .context("this case needs the isolated test hub: set DATABASE_URL to it")?;
+    let channel = h.channel("alerts", FAKE, Some(true)).await?;
+    assert!(h.runtime.active_channel("alerts").is_none());
+
+    assert_eq!(h.runtime.activate(&channel).await, Ok(()));
+    let found = h.runtime.active_channel("alerts");
+    assert!(found.is_some(), "the connected channel is found");
+    let found = found.context("the connected channel")?;
+    assert_eq!(found.config, channel);
+    assert!(found.adapter.supports_webhooks());
+    assert!(h.runtime.active_channel("other").is_none());
+
+    h.runtime.deactivate("alerts", Some(&channel)).await;
+    assert!(h.runtime.active_channel("alerts").is_none());
     Ok(())
 }
 
