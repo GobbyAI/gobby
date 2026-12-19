@@ -88,6 +88,34 @@ impl CommsMessage {
     pub fn python_created_at(&self) -> String {
         python_isoformat(&self.created_at)
     }
+
+    /// Delivery state of a responder-delivered decision answer, else `None` (Python's
+    /// `answer_outcome`).
+    pub fn answer_outcome(&self) -> Option<&str> {
+        self.metadata_json
+            .get("answer_outcome")
+            .and_then(Value::as_str)
+    }
+
+    /// Which delivery attempt of a decision answer is current; 1 until a retry, and 1 for a
+    /// stored value that is not an integer (a boolean included) or does not fit an `i64`.
+    pub fn answer_attempt(&self) -> i64 {
+        self.metadata_json
+            .get("answer_attempt")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+    }
+
+    /// The answer status its decision message should show, or `None` when it needs none. A
+    /// first attempt that is pending, running or delivered looks like any answered decision;
+    /// every other state is shown on the decision message.
+    pub fn answer_status_key(&self) -> Option<String> {
+        let outcome = self.answer_outcome()?;
+        let attempt = self.answer_attempt();
+        let shown = matches!(outcome, "failed" | "in_doubt" | "blocked")
+            || (attempt > 1 && matches!(outcome, "pending" | "delivered"));
+        shown.then(|| format!("{attempt}:{outcome}"))
+    }
 }
 
 /// A UTC instant as Python's `datetime.isoformat()` writes it: microseconds, and no fraction
