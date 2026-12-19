@@ -48,11 +48,13 @@ fn body<'a>(text: &'a str, signature: &str) -> Result<&'a str> {
     Ok(&text[start..start + end + 2])
 }
 
-/// `text` without whitespace, and without the trailing comma rustfmt adds to a wrapped list.
+/// `text` without whitespace, and without the trailing comma rustfmt adds to a wrapped list or
+/// struct literal.
 fn squeezed(text: &str) -> String {
     text.split_whitespace()
         .collect::<String>()
         .replace(",)", ")")
+        .replace(",}", "}")
 }
 
 /// A squeezed parameter list with each parameter name dropped, keeping only the types.
@@ -67,9 +69,82 @@ fn unnamed(params: &str) -> String {
         .join(",")
 }
 
-/// The production source under `src/`: test modules, test files and the cfg(test) corpus are
-/// left out, and an inline test module is cut from its file.
-fn production_sources(dir: &Path, found: &mut Vec<(PathBuf, String)>) -> Result<()> {
+/// The top-level `#[cfg(test)]` attribute.
+const TEST_ATTRIBUTE: &str = "#[cfg(test)]\n";
+
+/// The first `#[cfg(test)]` attribute at column 0 in `text`.
+fn top_level_test_attribute(text: &str) -> Option<usize> {
+    text.match_indices(TEST_ATTRIBUTE)
+        .map(|(at, _)| at)
+        .find(|&at| at == 0 || text.as_bytes()[at - 1] == b'\n')
+}
+
+/// `text` without its top-level inline `#[cfg(test)]` modules, whatever their names: each is cut
+/// from its attribute to its closing brace at column 0, and the code after it is kept.
+fn without_test_modules(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = top_level_test_attribute(rest) {
+        kept.push_str(&rest[..at]);
+        let module = &rest[at..];
+        let header = module.lines().nth(1).unwrap_or_default();
+        let inline = header.split_whitespace().any(|word| word == "mod") && header.ends_with('{');
+        let cut = if inline {
+            module.find("\n}\n").map_or(module.len(), |end| end + 3)
+        } else {
+            TEST_ATTRIBUTE.len()
+        };
+        rest = &module[cut..];
+    }
+    kept.push_str(rest);
+    kept
+}
+
+/// The paths of the file modules that `file`'s top-level `#[cfg(test)] mod name;` declarations
+/// pull in: a `#[path]` target, or `name.rs`, `name/mod.rs` and the `name/` directory beside it.
+fn test_module_paths(file: &Path, text: &str) -> Vec<PathBuf> {
+    let Some(dir) = file.parent() else {
+        return Vec::new();
+    };
+    let stem = file.file_stem().and_then(|stem| stem.to_str());
+    let base = match stem {
+        Some("lib" | "main" | "mod") | None => dir.to_path_buf(),
+        Some(stem) => dir.join(stem),
+    };
+    let mut paths = Vec::new();
+    let mut rest = text;
+    while let Some(at) = top_level_test_attribute(rest) {
+        rest = &rest[at + TEST_ATTRIBUTE.len()..];
+        let mut target = None;
+        for line in rest.lines() {
+            if let Some(path) = line
+                .strip_prefix("#[path = \"")
+                .and_then(|path| path.strip_suffix("\"]"))
+            {
+                target = Some(dir.join(path));
+            } else if line.starts_with("#[") {
+                continue;
+            } else {
+                let declared = line.rsplit("mod ").next().filter(|_| line.contains("mod "));
+                if let Some(name) = declared.and_then(|name| name.strip_suffix(';')) {
+                    match target.take() {
+                        Some(path) => paths.push(path),
+                        None => paths.extend([
+                            base.join(format!("{name}.rs")),
+                            base.join(name).join("mod.rs"),
+                            base.join(name),
+                        ]),
+                    }
+                }
+                break;
+            }
+        }
+    }
+    paths
+}
+
+/// Every `.rs` file under `dir`, except `tests/` directories, `tests.rs` and `*_tests.rs`.
+fn source_files(dir: &Path, found: &mut Vec<(PathBuf, String)>) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         let name = path
@@ -78,8 +153,8 @@ fn production_sources(dir: &Path, found: &mut Vec<(PathBuf, String)>) -> Result<
             .unwrap_or_default()
             .to_owned();
         if path.is_dir() {
-            if name != "tests" && name != "recorded_corpus" {
-                production_sources(&path, found)?;
+            if name != "tests" {
+                source_files(&path, found)?;
             }
             continue;
         }
@@ -87,9 +162,26 @@ fn production_sources(dir: &Path, found: &mut Vec<(PathBuf, String)>) -> Result<
             continue;
         }
         let text = std::fs::read_to_string(&path)?;
-        let cut = text.find("#[cfg(test)]\nmod tests {").unwrap_or(text.len());
-        found.push((path, text[..cut].to_owned()));
+        found.push((path, text));
     }
+    Ok(())
+}
+
+/// The production source under `src/`: test files, every file module a `#[cfg(test)] mod`
+/// declaration pulls in (with its child modules), and every inline test module are left out.
+fn production_sources(dir: &Path, found: &mut Vec<(PathBuf, String)>) -> Result<()> {
+    let mut files = Vec::new();
+    source_files(dir, &mut files)?;
+    let test_modules: Vec<PathBuf> = files
+        .iter()
+        .flat_map(|(path, text)| test_module_paths(path, text))
+        .collect();
+    found.extend(
+        files
+            .into_iter()
+            .filter(|(path, _)| !test_modules.iter().any(|test| path.starts_with(test)))
+            .map(|(path, text)| (path, without_test_modules(&text))),
+    );
     Ok(())
 }
 
@@ -224,6 +316,31 @@ fn one_production_site_builds_the_daemon_wide_hook_owners() -> Result<()> {
             sites,
             [("serve/hook_door.rs".to_owned(), 1)],
             "{call} has one production site"
+        );
+    }
+    // LaneOverrides is a test seam: nothing under src/ implements it, and the door's one
+    // Lanes::build passes None for it.
+    let mut builds = Vec::new();
+    for (path, text) in &sources {
+        let relative = path.strip_prefix(&root)?.display().to_string();
+        assert!(
+            !text.contains("LaneOverrides for "),
+            "{relative} implements LaneOverrides"
+        );
+        for (at, _) in text.match_indices("Lanes::build(") {
+            let call = &text[at..];
+            let call = squeezed(&call[..call.find(';').unwrap_or(call.len())]);
+            builds.push((relative.clone(), call));
+        }
+    }
+    assert!(
+        builds.len() <= 1,
+        "Lanes::build has one production site: {builds:?}"
+    );
+    for (relative, call) in &builds {
+        assert!(
+            call.ends_with(",None)"),
+            "{relative} passes overrides: {call}"
         );
     }
     Ok(())

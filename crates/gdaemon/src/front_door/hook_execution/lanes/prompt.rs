@@ -29,7 +29,7 @@ impl RuleBypass for UnboundPrompt {
         _event: &'a HookEvent,
         _session: Option<&'a SessionRow>,
     ) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+        Box::pin(async { false })
     }
 }
 

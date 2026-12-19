@@ -34,6 +34,7 @@ use serde_json::{Map, Value};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::hook_deferred_activation::{AgentInstructions, StartupClaimCommit};
 use crate::hook_edit_owners::IndexNotification;
 use crate::hook_handlers::composer::provider_recovery::{RecoveryJobs, WakeBinding};
@@ -405,6 +406,10 @@ impl Lanes {
 
     pub fn startup_claim_commit(&self) -> Arc<dyn StartupClaimCommit> {
         Arc::clone(&self.startup_claim_commit)
+    }
+
+    pub fn registered_tools(&self) -> Arc<dyn RegisteredTools> {
+        Arc::new(NativeToolsSlot::clone(&self.handles.tools))
     }
 
     /// The session processor, once the end lane fills it.

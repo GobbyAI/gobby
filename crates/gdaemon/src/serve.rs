@@ -448,7 +448,11 @@ where
         let policy_http = InternalCaller::for_backend(target, Arc::clone(&auth), form);
         let policy_worker = || WorkerHandle::new(supervisor.exchange_watch())
             .with_policy_http(policy_http.clone());
-        let policy = mcp::serve_policy(policy_worker());
+        let policy = hook_door::gateway(
+            &bootstrap.front_door.routes,
+            mcp::serve_policy(policy_worker()),
+            &mut extensions,
+        );
         let table = backend_table(&registry, native_tools, policy)?;
         let tools = NativeTools::new(
             registry,
