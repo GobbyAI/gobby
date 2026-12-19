@@ -94,4 +94,5 @@ pub mod termination_requests;
 pub mod turn;
 pub mod workspaces;
 
+pub use checkout_create::{Base, Failure, checkout_dir_name, select_base};
 pub use family::{AGENTS, AgentsFamily, CHECKOUTS, CheckoutsFamily};

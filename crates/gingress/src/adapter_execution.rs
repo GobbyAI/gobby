@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gobby_core::admission::AgentClaims;
+use gobby_core::admission::{AgentClaims, VerifiedSocketPeer};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use gobby_workflows::engine::driver::AdmissionRelease;
@@ -28,6 +28,14 @@ pub struct AdmittedDelivery {
     /// The claims of the agent token the front door verified. `None` for every other
     /// caller, so nothing a header or the payload names stands in for them.
     pub verified_agent: Option<AgentClaims>,
+    /// The agent-run header arrived with a value. Nothing verified it: it only skips the
+    /// session claim, as Python's presence check does (session_claim.py:40), and never
+    /// names a run.
+    pub agent_run: bool,
+    /// The process behind the accepted socket, from the front door's kernel observation
+    /// alone. `None` proves no caller. For a remote origin it is the process that forwarded
+    /// the delivery, never the session's CLI.
+    pub peer: Option<VerifiedSocketPeer>,
     /// The origin admission accepted. Every read the binding makes binds this machine,
     /// never a machine the payload names.
     pub scope: EpochScope,
@@ -52,6 +60,8 @@ impl fmt::Debug for AdmittedDelivery {
             .field("live_decision_id", &self.live_decision_id)
             .field("platform_session_id", &self.platform_session_id)
             .field("verified_agent", &self.verified_agent)
+            .field("agent_run", &self.agent_run)
+            .field("peer", &self.peer.as_ref().map(|_| "verified"))
             .field("scope", &self.scope)
             .field("hub", &self.hub)
             .field("deadline", &self.deadline)
@@ -88,6 +98,9 @@ pub enum AdapterExecutionError {
     InvalidRequest { message: String },
     /// Any other adapter failure; the CLI receives its exception response.
     Failed { message: String },
+    /// The caller may not act for this session: 403 with `code` alone, and the claim is
+    /// released.
+    Forbidden { code: &'static str },
 }
 
 impl fmt::Display for AdapterExecutionError {
@@ -107,6 +120,7 @@ impl fmt::Display for AdapterExecutionError {
                 write!(formatter, "invalid hook request: {message}")
             }
             Self::Failed { message } => write!(formatter, "hook execution failed: {message}"),
+            Self::Forbidden { code } => write!(formatter, "hook delivery refused: {code}"),
         }
     }
 }

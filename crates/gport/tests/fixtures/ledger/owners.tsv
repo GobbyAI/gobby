@@ -573,6 +573,7 @@ HTTP POST /api/hooks/execute	HOOK-3
 HTTP POST /api/internal/mcp-compat/tools/call	GW-2
 HTTP POST /api/internal/mcp-compat/tools/context	GW-2
 HTTP POST /api/internal/mcp-compat/tools/list	GW-2
+HTTP POST /api/internal/mcp-compat/tools/policy	GW-2
 HTTP POST /api/internal/mcp-compat/tools/schema	GW-2
 HTTP POST /api/llm/chat/completions	AI-1B
 HTTP POST /api/llm/generate	AI-1B

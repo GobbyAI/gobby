@@ -1,7 +1,10 @@
 use super::{ports::*, *};
 use crate::{
-    front_door::hook_runtime::git_operation_ownership::{
-        GitOperationOwnership, GitOperationScope, HubGitOperationHost,
+    front_door::{
+        hook_execution::lanes::composer_without_worker,
+        hook_runtime::git_operation_ownership::{
+            GitOperationOwnership, GitOperationScope, HubGitOperationHost,
+        },
     },
     hook_cli_claim_store::HookCliClaimStore,
     hook_edit_owners::HookEditOwner,
@@ -42,7 +45,6 @@ use crate::{
     },
     hook_process_liveness::SystemLiveness,
 };
-use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::{hook_ledger::Ledger, process_identity::process_birth_identity};
 use gobby_ingress::sessions::{
     cli_claim::{ClaimDecision, Claimant, StartupPin, decide_cli_claim},
@@ -214,9 +216,7 @@ impl ReplayNative<'_> {
                 status: status.clone(),
                 processor: Arc::clone(self.processor),
                 terminal: terminal_host.clone(),
-                wake_dispatcher: Arc::new(LiveWakeDispatcher::default()),
-                attention: terminal_host.clone(),
-                web_chat: terminal_host.clone(),
+                resume_wake: terminal_host,
             }),
             binding: binding.map(|binding| StopBinding {
                 session: binding.session,
@@ -283,11 +283,12 @@ impl ReplayNative<'_> {
             },
             self.deadline,
         );
+        let turns = composer_without_worker(Arc::clone(pool), status.clone());
         let tools = NativeTools {
             pool,
-            status: &status,
+            turns: &turns,
             edits: &edits,
-            receipts: &receipts,
+            receipts: Some(&receipts),
             git: GitOperationOwnership::new(&git_host),
             services: &host,
             skills: &host,

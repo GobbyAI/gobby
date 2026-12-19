@@ -144,7 +144,7 @@ pub(super) fn default_path(home: &Path, repo: &Path, branch: &str) -> Result<Pat
 
 /// Python's `checkout_dir_name`: separators, wildcards and whitespace become `-`, runs of
 /// `-` collapse, and `-` is trimmed from both ends.
-fn checkout_dir_name(branch: &str) -> String {
+pub fn checkout_dir_name(branch: &str) -> String {
     let mut name = String::with_capacity(branch.len());
     for character in branch.chars() {
         let replaced = matches!(
@@ -168,9 +168,9 @@ fn checkout_dir_name(branch: &str) -> String {
 }
 
 /// The selected base: its branch name as stored, and the exact fork commit.
-pub(super) struct Base {
-    pub(super) branch: String,
-    pub(super) commit: String,
+pub struct Base {
+    pub branch: String,
+    pub commit: String,
 }
 
 fn timed_out(detail: &str) -> Failure {
@@ -182,7 +182,7 @@ fn timed_out(detail: &str) -> Failure {
 
 /// Python's `select_worktree_base`: the caller's current branch at HEAD when omitted,
 /// else a local branch or an explicitly remote `origin` branch, which alone fetches.
-pub(super) fn select_base(repo: &Path, requested: Option<&str>) -> Result<Base, Failure> {
+pub fn select_base(repo: &Path, requested: Option<&str>) -> Result<Base, Failure> {
     let (branch, reference) = match requested {
         None => {
             let current = git(repo, &["branch", "--show-current"], GIT_TIMEOUT);

@@ -67,7 +67,7 @@ async fn list_messages(family: &CommsFamily, request: Request) -> Response<Body>
 /// not, is refused as off its matrix. No request to these rows produces a runtime grant, an
 /// in-process call or daemon-owned work, and the family declares no browser scope, so the
 /// front door has refused a confined caller before this runs.
-fn admit(parts: &Parts) -> Result<&Caller, Refusal> {
+pub(crate) fn admit(parts: &Parts) -> Result<&Caller, Refusal> {
     match admission::of(parts) {
         Admission::Rejected(refusal) => Err(refusal.clone()),
         Admission::Unauthenticated => {

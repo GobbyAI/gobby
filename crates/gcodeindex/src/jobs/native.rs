@@ -1,0 +1,478 @@
+//! The code-index periodic steps the daemon registers: the hourly maintenance pass with its
+//! orphan sweep, and the projection sync worker. Dormant: each binds only while the
+//! code-index family runs its Native backend and the owner's cut is active, and neither is
+//! active on code defaults.
+//!
+//! Python ran both as daemon tasks (runner_startup_code_index.py:125-160); the maintenance
+//! pass also holds the `code-index-maintenance` worker row.
+//!
+//! Each attempt reads the published configuration afresh, then runs its pass on the job's own
+//! thread. What must outlive a pass stays in the step: its slot, its breakers, the sync
+//! worker and the grant issuer with its per-project locks.
+//!
+//! Named differences:
+//! - Each step has its own gateway breaker. Python's maintenance worker and daemon also ran
+//!   in separate processes, each with its own.
+//! - Python's sync loop polled `startup_ready` before its first pass. The driver starts a
+//!   generation's groups only after that worker's start list, which ends with
+//!   `startup_ready`, and its recovery order (docs/contracts/worker-protocol.md).
+
+use std::io;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use gobby_code::node::hub::job_maintenance::{
+    ProjectionTargets, clear_project_projections, graph_namespaces,
+};
+use gobby_code::node::hub::job_sync::SyncHub;
+use gobby_core::child::ProviderEnvironment;
+use gobby_core::family::FamilyContext;
+use gobby_core::grant::deployment_token;
+use gobby_core::machine::read_machine_id_from_home;
+use gobby_core::periodic::{NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop};
+use gobby_core::postgres_pool::{Pool, PoolError};
+use gobby_runtime::config::{ActiveState, active_state};
+use gobby_runtime::maintenance_grant::MaintenanceGrantIssuer;
+use serde_json::{Map, Value};
+use tokio::runtime::Handle;
+
+use super::breaker::{BreakerLimits, SyncCircuitBreaker};
+use super::child::redact;
+use super::maintenance::{
+    GcodeCliReindexer, HubMaintenanceStore, MAINTENANCE, MaintenanceJob, MaintenanceLaunch,
+    MaintenanceSettings, ProjectionClear, Reindexer,
+};
+use super::maintenance_launch::ManagedMaintenanceLaunch;
+use super::maintenance_log::MaintenanceLog;
+use super::maintenance_sweep::{
+    GcodeCliSweepCommands, HubSweepStore, MaintenanceSweep, NamespaceLister, ProjectionStores,
+    SweepCommands,
+};
+use super::sync::{
+    Projector, SharedBreaker, SyncSettings, SyncWorker, ThreadSleeper, vector_breaker,
+};
+use super::sync_hub::{GcodeCliProjector, HubSyncStore, expand_root};
+use super::{JobOutcome, JobSlot, JobSpec, run_blocking};
+use crate::family::{active_flag, falkor_config, qdrant_config};
+
+/// The family whose Native backend gates both steps (`CodeIndexFamily::name`).
+pub const FAMILY: &str = "code_index";
+/// The cut the loop list gives both steps.
+pub const CUT: &str = "CP-WAVE3-CUT";
+/// The existing worker row and step the maintenance pass overlays.
+pub const MAINTENANCE_GROUP: &str = "code-index-maintenance";
+pub const MAINTENANCE_STEP: &str = "code-index-maintenance";
+/// The group the sync worker declares, and its one step.
+pub const SYNC_GROUP: &str = "code-index-sync-worker";
+pub const SYNC_STEP: &str = "code-index-sync-worker";
+
+/// The sync pass and the setting its per-file timeout comes from.
+const SYNC: JobSpec = JobSpec {
+    name: "code-index-sync-worker",
+    timeout_key: "code_index.sync_worker_projection_timeout_seconds",
+};
+
+/// Python times each child of a pass, never the pass.
+const NO_PASS_TIMEOUT: Duration = Duration::MAX;
+
+/// The `maintenance_log_file` default (src/gobby/config/code_index.py).
+const DEFAULT_LOG_FILE: &str = "~/.gobby/logs/code-index-maintenance.log";
+
+/// Accepts only [`CUT`]. It adds no second switch: the code-index family's Native backend
+/// activates the cut.
+pub fn cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
+    id == CUT
+}
+
+/// The in-process projection clear for one project id against `targets`. The error keeps
+/// its full chain; the maintenance store redacts it before anything logs or records it.
+pub fn projection_clear(database_url: String, targets: ProjectionTargets) -> ProjectionClear {
+    Arc::new(move |project_id: &str| {
+        clear_project_projections(&database_url, &targets, project_id)
+            .map_err(|error| format!("{error:#}"))
+    })
+}
+
+/// Builds the maintenance pass, its grant-issuing launch and its orphan sweep from the
+/// lease's context.
+pub fn maintenance_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    let hub = Hub::new(context, "code-index maintenance")?;
+    let machine = hub
+        .machine_id
+        .parse()
+        .map_err(|_| io::Error::other("code-index maintenance requires a UUID machine id"))?;
+    let home = hub.family.home().to_owned();
+    let issuer = MaintenanceGrantIssuer::new(
+        Arc::clone(&hub.pool),
+        home.clone(),
+        hub.database_url.clone(),
+        machine,
+        deployment_token(&home),
+    );
+    Ok(Arc::new(Maintenance(Arc::new(MaintenanceState {
+        hub,
+        issuer: Arc::new(issuer),
+        slot: JobSlot::default(),
+        gateway: gateway_breaker(),
+    }))))
+}
+
+/// Builds the projection sync worker from the lease's context.
+pub fn sync_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    let hub = Hub::new(context, "code-index sync")?;
+    let gateway = gateway_breaker();
+    let worker = SyncWorker::new(
+        Arc::new(HubSyncStore::new(hub.sync_hub(), std::env::home_dir())),
+        GcodeCliProjector::installed(ProviderEnvironment::new())
+            .map(|projector| Arc::new(projector) as Arc<dyn Projector>),
+        Arc::new(ThreadSleeper),
+        Arc::clone(&gateway),
+        Arc::new(Mutex::new(vector_breaker(BreakerLimits::default()))),
+    );
+    Ok(Arc::new(ProjectionSync(Arc::new(SyncState {
+        hub,
+        worker,
+        slot: JobSlot::default(),
+        gateway,
+    }))))
+}
+
+/// The daemon's hub as both steps reach it. It holds the hub's connection string, so it has
+/// no `Debug`.
+struct Hub {
+    family: FamilyContext,
+    pool: Arc<Pool>,
+    database_url: String,
+    machine_id: String,
+}
+
+/// Why an attempt has no configuration to run under. The text names no value.
+enum Unread {
+    HubUnavailable,
+    Refused(String),
+}
+
+impl From<&'static str> for Unread {
+    fn from(text: &'static str) -> Self {
+        Self::Refused(text.to_owned())
+    }
+}
+
+impl Unread {
+    fn text(self) -> String {
+        match self {
+            Self::HubUnavailable => "code index hub temporarily unavailable".to_owned(),
+            Self::Refused(text) => text,
+        }
+    }
+}
+
+impl Hub {
+    fn new(context: &NativeContext<'_>, step: &str) -> io::Result<Self> {
+        let requires = |what: &str| io::Error::other(format!("{step} requires {what}"));
+        let family = context
+            .family
+            .ok_or_else(|| requires("a family context"))?
+            .clone();
+        let pool = family
+            .serve_pool()
+            .ok_or_else(|| requires("the shared serve pool"))?;
+        let machine_id = read_machine_id_from_home(context.home)
+            .map_err(|_| requires("the installed machine id"))?;
+        Ok(Self {
+            family,
+            pool,
+            database_url: context.database_url.to_owned(),
+            machine_id,
+        })
+    }
+
+    fn sync_hub(&self) -> SyncHub {
+        SyncHub::new(self.database_url.clone(), self.machine_id.clone())
+    }
+
+    /// The configuration this attempt runs under.
+    async fn published(&self) -> Result<ActiveState, Unread> {
+        active_state(&self.pool, &deployment_token(self.family.home()))
+            .await
+            .map_err(|error| {
+                if error.is::<PoolError>() {
+                    Unread::HubUnavailable
+                } else {
+                    "code index configuration could not be read".into()
+                }
+            })?
+            .ok_or_else(|| "code index configuration is not published".into())
+    }
+}
+
+/// The breaker over daemon-served configuration, named as Python names it (context.py:84-91).
+/// Each attempt applies the configured limits.
+fn gateway_breaker() -> SharedBreaker {
+    Arc::new(Mutex::new(SyncCircuitBreaker::new(
+        "Gcode daemon-config",
+        "daemon config endpoint",
+        "daemon-owned gcode work",
+        BreakerLimits::default(),
+    )))
+}
+
+fn apply_limits(breaker: &SharedBreaker, limits: BreakerLimits) {
+    breaker
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .apply_limits(limits);
+}
+
+/// A published `code_index` number, `default` when none is published. It must be positive, as
+/// Python's field bounds require: a zero interval would spin.
+fn positive(values: &Map<String, Value>, key: &str, default: f64) -> Result<f64, Unread> {
+    match values.get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .as_f64()
+            .filter(|number| *number > 0.0)
+            .ok_or_else(|| invalid(key)),
+    }
+}
+
+fn invalid(key: &str) -> Unread {
+    Unread::Refused(format!("published code index setting {key} is invalid"))
+}
+
+fn seconds(values: &Map<String, Value>, key: &str, default: f64) -> Result<Duration, Unread> {
+    Duration::try_from_secs_f64(positive(values, key, default)?).map_err(|_| invalid(key))
+}
+
+fn count(values: &Map<String, Value>, key: &str, default: u32) -> Result<u32, Unread> {
+    match values.get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .as_u64()
+            .and_then(|number| u32::try_from(number).ok())
+            .filter(|number| *number > 0)
+            .ok_or_else(|| invalid(key)),
+    }
+}
+
+fn breaker_limits(values: &Map<String, Value>) -> Result<BreakerLimits, Unread> {
+    Ok(BreakerLimits {
+        failure_threshold: count(
+            values,
+            "code_index.sync_worker_breaker_failure_threshold",
+            5,
+        )?,
+        base_backoff: seconds(
+            values,
+            "code_index.sync_worker_breaker_backoff_seconds",
+            30.0,
+        )?,
+        max_backoff: seconds(
+            values,
+            "code_index.sync_worker_breaker_max_backoff_seconds",
+            900.0,
+        )?,
+    })
+}
+
+fn projection_stores(values: &Map<String, Value>) -> Result<ProjectionStores, Unread> {
+    Ok(ProjectionStores {
+        graph: active_flag(values, "code_index.graph_enabled")?,
+        embedding: active_flag(values, "code_index.embedding_enabled")?,
+    })
+}
+
+fn failed(error: String) -> NativeOutcome {
+    NativeOutcome {
+        ok: false,
+        error: Some(error),
+        next_delay: None,
+        count: None,
+    }
+}
+
+/// An attempt that did no work, with the delay before the next one.
+fn skipped(next_delay: Option<Duration>) -> NativeOutcome {
+    NativeOutcome {
+        ok: true,
+        error: None,
+        next_delay,
+        count: None,
+    }
+}
+
+/// The pass's own outcome, or the runner's account of a run that never returned one.
+fn finished(spec: &JobSpec, outcome: JobOutcome<NativeOutcome>) -> NativeOutcome {
+    match outcome {
+        JobOutcome::Completed(outcome) => outcome,
+        other => other.native(spec, None),
+    }
+}
+
+struct Maintenance(Arc<MaintenanceState>);
+
+struct MaintenanceState {
+    hub: Hub,
+    issuer: Arc<MaintenanceGrantIssuer>,
+    slot: JobSlot,
+    gateway: SharedBreaker,
+}
+
+impl NativeStep for Maintenance {
+    fn run(&self, stop: NativeStop) -> NativeFuture {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            if *stop.0.borrow() {
+                return skipped(None);
+            }
+            let (settings, job) = match state.prepare().await {
+                Ok((settings, Some(job))) => (settings, job),
+                Ok((settings, None)) => return skipped(Some(settings.interval)),
+                Err(unread) => return failed(unread.text()),
+            };
+            let ran = run_blocking(
+                &MAINTENANCE,
+                &state.slot,
+                NO_PASS_TIMEOUT,
+                stop,
+                move |ctx| Ok(job.step(ctx, &settings)),
+            );
+            finished(&MAINTENANCE, ran.await)
+        })
+    }
+}
+
+impl MaintenanceState {
+    /// This attempt's settings and its pass, `None` while code indexing is disabled.
+    async fn prepare(&self) -> Result<(MaintenanceSettings, Option<MaintenanceJob>), Unread> {
+        let active = self.hub.published().await?;
+        let values = &active.document.active_values;
+        let settings = MaintenanceSettings {
+            interval: seconds(values, "code_index.maintenance_interval_seconds", 3600.0)?,
+            index_timeout: seconds(
+                values,
+                "code_index.maintenance_index_timeout_seconds",
+                900.0,
+            )?,
+        };
+        if !active_flag(values, "code_index.enabled")? {
+            return Ok((settings, None));
+        }
+        let stores = projection_stores(values)?;
+        let log_file = match values.get("code_index.maintenance_log_file") {
+            None => DEFAULT_LOG_FILE,
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| invalid("code_index.maintenance_log_file"))?,
+        };
+        apply_limits(&self.gateway, breaker_limits(values)?);
+        let hub = &self.hub;
+        let falkor = falkor_config(&hub.family, Arc::clone(&hub.pool), &active)
+            .await
+            .map_err(|_| Unread::from("code index graph store could not be resolved"))?;
+        let qdrant = qdrant_config(&hub.family, &active)
+            .await
+            .map_err(|_| Unread::from("code index vector store could not be resolved"))?;
+
+        // Python lists the graph itself only with a Falkor password (`is_falkordb_enabled`).
+        let lister = falkor
+            .clone()
+            .filter(|falkor| {
+                falkor
+                    .password
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty())
+            })
+            .map(|falkor| -> NamespaceLister {
+                Arc::new(move || {
+                    graph_namespaces(&falkor).map_err(|error| redact(&format!("{error:#}")))
+                })
+            });
+        let home = std::env::home_dir();
+        let log = MaintenanceLog::new(expand_root(log_file, home.as_deref()));
+        let sweep = MaintenanceSweep::new(
+            Arc::new(HubSweepStore::new(hub.sync_hub())),
+            GcodeCliSweepCommands::installed()
+                .map(|commands| Arc::new(commands) as Arc<dyn SweepCommands>),
+            Arc::new(move || stores),
+            lister,
+        )
+        .with_log(Arc::new(log));
+        let clear = projection_clear(
+            hub.database_url.clone(),
+            ProjectionTargets {
+                machine_id: hub.machine_id.clone(),
+                falkor,
+                qdrant,
+            },
+        );
+        let launch: Arc<dyn MaintenanceLaunch> = Arc::new(ManagedMaintenanceLaunch::new(
+            Handle::current(),
+            Arc::clone(&self.issuer),
+        ));
+        let job = MaintenanceJob::new(
+            Arc::new(HubMaintenanceStore::new(hub.sync_hub(), home, clear)),
+            Some(launch),
+            GcodeCliReindexer::installed()
+                .map(|reindexer| Arc::new(reindexer) as Arc<dyn Reindexer>),
+            Arc::clone(&self.gateway),
+        )
+        .with_sweep(sweep);
+        Ok((settings, Some(job)))
+    }
+}
+
+struct ProjectionSync(Arc<SyncState>);
+
+struct SyncState {
+    hub: Hub,
+    worker: SyncWorker,
+    slot: JobSlot,
+    gateway: SharedBreaker,
+}
+
+impl NativeStep for ProjectionSync {
+    fn run(&self, stop: NativeStop) -> NativeFuture {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            if *stop.0.borrow() {
+                return skipped(None);
+            }
+            let settings = match state.settings().await {
+                Ok((settings, true)) => settings,
+                Ok((settings, false)) => return skipped(Some(settings.interval)),
+                Err(Unread::HubUnavailable) => {
+                    state.worker.warn_pool_unavailable();
+                    return skipped(None);
+                }
+                Err(unread) => return failed(unread.text()),
+            };
+            let work = Arc::clone(&state);
+            let ran = run_blocking(&SYNC, &state.slot, NO_PASS_TIMEOUT, stop, move |ctx| {
+                Ok(work.worker.step(ctx, &settings, true))
+            });
+            finished(&SYNC, ran.await)
+        })
+    }
+}
+
+impl SyncState {
+    /// This attempt's settings, and whether code indexing is enabled.
+    async fn settings(&self) -> Result<(SyncSettings, bool), Unread> {
+        let active = self.hub.published().await?;
+        let values = &active.document.active_values;
+        let stores = projection_stores(values)?;
+        let breaker = breaker_limits(values)?;
+        let settings = SyncSettings {
+            interval: seconds(values, "code_index.sync_worker_interval_seconds", 5.0)?,
+            batch_size: count(values, "code_index.sync_worker_batch_size", 50)? as usize,
+            concurrency: count(values, "code_index.sync_worker_concurrency", 4)? as usize,
+            projection_timeout: seconds(values, SYNC.timeout_key, 300.0)?,
+            embedding_enabled: stores.embedding,
+            graph_enabled: stores.graph,
+            breaker,
+        };
+        apply_limits(&self.gateway, breaker);
+        Ok((settings, active_flag(values, "code_index.enabled")?))
+    }
+}

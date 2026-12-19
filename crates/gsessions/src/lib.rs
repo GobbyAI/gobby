@@ -4,6 +4,7 @@ pub mod activity_pulse;
 pub mod agent_end_stage;
 pub mod analyzer;
 pub mod analyzer_turns;
+pub mod approval_policy;
 pub mod approved_tools;
 mod browser;
 mod claim_hold;
@@ -90,5 +91,6 @@ pub mod variables;
 
 pub use family::{
     SESSIONS, SessionServices, SessionsFamily, SessionsHost, StatusWorker, status_sink,
+    status_sink_from,
 };
 pub use operator::{fingerprint, git_blob_sha1};

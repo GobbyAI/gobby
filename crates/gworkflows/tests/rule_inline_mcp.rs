@@ -894,3 +894,163 @@ mod late {
         }
     }
 }
+
+/// The production driver's port: a factory bound once answers each delivery's own port, which its
+/// pass and its late delivery share.
+mod driver_port {
+    use std::time::{Duration, Instant};
+
+    use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, PassProject, RuleDriver};
+    use gobby_workflows::engine::native_driver::InlineMcpDelivery;
+    use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, SessionSource};
+
+    use super::*;
+    use crate::driver_cases::{self, Admission, Probe, event, input};
+    use crate::lifecycle_rewrite::{Seams, object, subject};
+
+    const SESSION: Uuid = Uuid::from_u128(503);
+
+    /// The port a factory answers, shared with the row that reads its calls.
+    struct SharedMcp(Arc<ScriptedMcp>);
+
+    impl InlineMcp for SharedMcp {
+        fn cached(&self, call: &InlineMcpCall) -> bool {
+            self.0.cached(call)
+        }
+
+        fn dispatch<'a>(&'a self, call: &'a InlineMcpCall) -> BoxFut<'a, InlineMcpOutcome> {
+            self.0.dispatch(call)
+        }
+
+        fn format(&self, server: &str, tool: &str, result: &Value) -> Option<String> {
+            self.0.format(server, tool, result)
+        }
+
+        fn take_late(&self) -> BoxFut<'_, Vec<LateMcpResult>> {
+            self.0.take_late()
+        }
+    }
+
+    /// One allowed Read before-tool delivery of `project` with model context, whose payload
+    /// names another session and project, through the production driver over `open`.
+    async fn deliver(
+        project: PassProject,
+        deadline: Instant,
+        open: impl Fn(InlineMcpDelivery) -> Option<Box<dyn InlineMcp>> + Send + Sync + 'static,
+    ) -> DriverOutcome {
+        let rows = vec![rule(
+            1,
+            "fixture-inline",
+            json!([call("probe", json!({"inject_result": true}))]),
+        )];
+        let driver = driver_cases::subject(
+            rows,
+            Arc::new(Probe::default()),
+            Arc::new(subject(Seams::default())),
+        )
+        .with_inline_mcp(open);
+        let classes = ToolClassPolicy::default();
+        let mut hook = HookEvent {
+            event_type: HookEventType::BeforeTool,
+            data: object(json!({
+                "tool_name": "Read",
+                "tool_input": {"file_path": "/fixture/a.txt"},
+                "session_id": Uuid::from_u128(666),
+                "project_id": Uuid::from_u128(667),
+            })),
+            project_id: Some(Uuid::from_u128(667).to_string()),
+            ..event(SessionSource::Claude)
+        };
+        let mut admission = Admission(0);
+        driver
+            .evaluate(DriverInput {
+                supports_model_context: true,
+                project,
+                deadline,
+                ..input(&mut hook, Some(SESSION), &classes, &mut admission)
+            })
+            .await
+            .expect("the driver answers")
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    #[tokio::test]
+    async fn a_bound_factorys_port_runs_the_call_and_delivers_late_results() {
+        let port = Arc::new(ScriptedMcp {
+            outcomes: vec![("probe", InlineMcpOutcome::Succeeded(json!({"count": 2})))],
+            late: Mutex::new(vec![LateMcpResult {
+                call: expected_call(7, "fixture-recall", "recall"),
+                result: json!(["lesson"]),
+            }]),
+            ..Default::default()
+        });
+        let lent = port.clone();
+
+        let outcome = deliver(PassProject::GlobalOnly, soon(), move |_| {
+            Some(Box::new(SharedMcp(lent.clone())))
+        })
+        .await;
+
+        assert_eq!(
+            port.dispatched(),
+            vec![expected_call(1, "fixture-inline", "probe")]
+        );
+        assert_eq!(outcome.response.decision, HookDecision::Allow);
+        assert_eq!(outcome.response.metadata.get("mcp_calls"), None);
+        assert_eq!(
+            outcome.response.context_parts,
+            vec![
+                (
+                    format!("mcp:{SERVER}/probe"),
+                    r#"probe said {"count":2}"#.to_owned()
+                ),
+                (
+                    format!("mcp:{SERVER}/recall"),
+                    r#"recall said ["lesson"]"#.to_owned()
+                ),
+            ]
+        );
+        assert_eq!(port.takes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_factory_is_asked_once_per_delivery_with_its_admitted_facts() {
+        let project = PassProject::Project(Uuid::from_u128(45));
+        let deadline = soon();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+
+        deliver(project, deadline, move |delivery| {
+            log.lock().unwrap().push(delivery);
+            Some(Box::new(SharedMcp(Arc::new(ScriptedMcp::default()))))
+        })
+        .await;
+
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![InlineMcpDelivery {
+                session_id: Some(SESSION),
+                project,
+                checkout_origin: EpochScope::Local,
+                deadline,
+            }]
+        );
+    }
+
+    /// Guard: a factory that answers no port leaves the call deferred, as an unbound driver does.
+    #[tokio::test]
+    async fn a_factory_that_answers_no_port_defers_the_call() {
+        let outcome = deliver(PassProject::GlobalOnly, soon(), |_| None).await;
+
+        assert_eq!(
+            outcome.response.metadata.get("mcp_calls"),
+            Some(&json!([{
+                "server": SERVER, "tool": "probe", "arguments": {}, "background": false,
+                "inject_result": true, "block_on_failure": false, "block_on_success": false,
+            }]))
+        );
+    }
+}

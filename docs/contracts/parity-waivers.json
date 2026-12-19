@@ -42,6 +42,398 @@
       "behaviour": "Worker mode only (the runtime-signed family not running Native). A signed restart replaying a spent nonce gets 401 with Python's code and error, written as {code, error} where Python writes {error, code}: the worker decides the refusal and its canonical encoder sorts keys (94d0f71783), and gdaemon forwards that body (DR6-20 in docs/port/record.md). Case admin_restart_signed_replayed_nonce.",
       "decision": "#25955",
       "replacement": "Status, code and error text are identical; only member order differs, which a JSON object does not carry. In Native mode gdaemon decides the refusal itself and writes Python's order."
+    },
+    {
+      "id": "memory.http-list.internal-error-redaction",
+      "surface": "HTTP GET /api/memories",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#1.1",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-get.internal-error-redaction",
+      "surface": "HTTP GET /api/memories/{memory_id}",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#1.1",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-stats.internal-error-redaction",
+      "surface": "HTTP GET /api/memories/stats",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#1.1",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-graph.internal-error-redaction",
+      "surface": "HTTP GET /api/memories/graph",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#1.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-search.internal-error-redaction",
+      "surface": "HTTP GET /api/memories/search",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#1.3",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-create.internal-error-redaction",
+      "surface": "HTTP POST /api/memories",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#2.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-update.internal-error-redaction",
+      "surface": "HTTP PUT /api/memories/{memory_id}",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#2.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-delete.internal-error-redaction",
+      "surface": "HTTP DELETE /api/memories/{memory_id}",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#2.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-restore.internal-error-redaction",
+      "surface": "HTTP POST /api/memories/{memory_id}/restore",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#2.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-promote.internal-error-redaction",
+      "surface": "HTTP POST /api/memories/{memory_id}/promote",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#2.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-demote.internal-error-redaction",
+      "surface": "HTTP POST /api/memories/{memory_id}/demote",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#2.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-move.internal-error-redaction",
+      "surface": "HTTP POST /api/memories/{memory_id}/move",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#2.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-invalidate.tracked-rebuild",
+      "surface": "HTTP POST /api/memories/invalidate",
+      "behaviour": "The rebuild that follows the clear runs as a tracked job in the single memory job slot, so the rebuild status reports its progress and failure. While a job runs, invalidate clears nothing and returns 202 with the running snapshot and `already_running: true`, where Python clears and starts an untracked rebuild that can race a graph rebuild or a second invalidate.",
+      "decision": ".gobby/plans/memory-family.md#2.3",
+      "replacement": "Otherwise invalidate clears, starts the job and returns the clear report with `rebuild_status: \"started\"`, as the background graph rebuild does."
+    },
+    {
+      "id": "memory.http-crossrefs-rebuild.internal-error-redaction",
+      "surface": "HTTP POST /api/memories/crossrefs/rebuild",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#2.3",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-crossrefs-rebuild.reported-failures",
+      "surface": "HTTP POST /api/memories/crossrefs/rebuild",
+      "behaviour": "The response adds `crossrefs_failed`, the count of memories whose crossrefs failed, where Python logs each failure as a warning and reports success.",
+      "decision": ".gobby/plans/memory-family.md#2.3",
+      "replacement": "The existing response fields keep their meaning."
+    },
+    {
+      "id": "memory.http-embeddings-reindex.internal-error-redaction",
+      "surface": "HTTP POST /api/memories/embeddings/reindex",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#2.3",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-graph-rebuild.internal-error-redaction",
+      "surface": "HTTP POST /api/memories/graph/rebuild",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#2.4",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-graph-rebuild.unsupported-prompt-syntax",
+      "surface": "HTTP POST /api/memories/graph/rebuild",
+      "behaviour": "A memory prompt override outside the rendered template subset (Decision 12), such as a `{% if %}` block, is refused with a validation-class error naming the template path before any model call, where Python renders it with full Jinja and completes. A foreground rebuild returns the error, and no memory's graph state changes.",
+      "decision": ".gobby/plans/memory-family.md#2.4",
+      "replacement": "Overrides inside the rendered subset and the bundled templates render as before, and trigger admission responses are unchanged. The refusal names the template to fix."
+    },
+    {
+      "id": "memory.http-graph-rebuild-status.internal-error-redaction",
+      "surface": "HTTP GET /api/memories/graph/rebuild/status",
+      "behaviour": "An unexpected fault in the graph rebuild job reports `Internal server error` as the job status `error`, where Python stores and returns the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#2.4",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-graph-rebuild-status.unsupported-prompt-syntax",
+      "surface": "HTTP GET /api/memories/graph/rebuild/status",
+      "behaviour": "A memory prompt override outside the rendered template subset (Decision 12), such as a `{% if %}` block, is refused with a validation-class error naming the template path before any model call, where Python renders it with full Jinja and completes. The rebuild job status ends failed with the error, unredacted.",
+      "decision": ".gobby/plans/memory-family.md#2.4",
+      "replacement": "Overrides inside the rendered subset and the bundled templates render as before, and trigger admission responses are unchanged. The refusal names the template to fix."
+    },
+    {
+      "id": "memory.http-graph-clear.internal-error-redaction",
+      "surface": "HTTP POST /api/memories/graph/clear",
+      "behaviour": "An unexpected fault answers 500 with detail `Internal server error`, where Python's handler raises HTTPException(500, detail=str(e)) with the raw exception text (D5).",
+      "decision": ".gobby/plans/memory-family.md#2.4",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.http-dream-status.unsupported-prompt-syntax",
+      "surface": "HTTP GET /memory/dream/{run_id}",
+      "behaviour": "A memory prompt override outside the rendered template subset (Decision 12), such as a `{% if %}` block, is refused with a validation-class error naming the template path before any model call, where Python renders it with full Jinja and completes. The dream run status reports the run failed with the error.",
+      "decision": ".gobby/plans/memory-family.md#4.3",
+      "replacement": "Overrides inside the rendered subset and the bundled templates render as before, and trigger admission responses are unchanged. The refusal names the template to fix."
+    },
+    {
+      "id": "memory.http-dream-revert.state-conflict-status",
+      "surface": "HTTP POST /memory/dream/{run_id}/revert",
+      "behaviour": "Reverting a run whose revert is forfeited or failed answers 409 with the same `detail`, where Python maps every revert failure to 404.",
+      "decision": ".gobby/plans/memory-family.md#4.3",
+      "replacement": "An unknown run still answers 404. The CLI prints only the detail, so its output is unchanged."
+    },
+    {
+      "id": "memory.mcp-backup-memories.internal-error-redaction",
+      "surface": "MCP gobby-memory:backup_memories",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-backup-memories.project-backup-path",
+      "surface": "MCP gobby-memory:backup_memories",
+      "behaviour": "With no current project, the backup is written to the personal project's `~/.gobby/backups/<project-uuid>/memories.jsonl`, where Python falls back to the configured relative `.gobby/memories.jsonl` under the daemon's working directory.",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "With a current project the path is that project's backup file, as the tool describes and as `list_memories` resolves the project."
+    },
+    {
+      "id": "memory.mcp-create-memory.internal-error-redaction",
+      "surface": "MCP gobby-memory:create_memory",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-delete-memory.internal-error-redaction",
+      "surface": "MCP gobby-memory:delete_memory",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-demote-memory-from-global.internal-error-redaction",
+      "surface": "MCP gobby-memory:demote_memory_from_global",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-get-memory.internal-error-redaction",
+      "surface": "MCP gobby-memory:get_memory",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-get-related-memories.internal-error-redaction",
+      "surface": "MCP gobby-memory:get_related_memories",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-list-memories.internal-error-redaction",
+      "surface": "MCP gobby-memory:list_memories",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-memory-dream-status.unsupported-prompt-syntax",
+      "surface": "MCP gobby-memory:memory_dream_status",
+      "behaviour": "A memory prompt override outside the rendered template subset (Decision 12), such as a `{% if %}` block, is refused with a validation-class error naming the template path before any model call, where Python renders it with full Jinja and completes. The dream run status reports the run failed with the error.",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Overrides inside the rendered subset and the bundled templates render as before, and trigger admission responses are unchanged. The refusal names the template to fix."
+    },
+    {
+      "id": "memory.mcp-memory-stats.internal-error-redaction",
+      "surface": "MCP gobby-memory:memory_stats",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-move-memory.internal-error-redaction",
+      "surface": "MCP gobby-memory:move_memory",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-promote-memory-to-global.internal-error-redaction",
+      "surface": "MCP gobby-memory:promote_memory_to_global",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-rebuild-crossrefs.internal-error-redaction",
+      "surface": "MCP gobby-memory:rebuild_crossrefs",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-rebuild-crossrefs.reported-failures",
+      "surface": "MCP gobby-memory:rebuild_crossrefs",
+      "behaviour": "The tool result adds `crossrefs_failed`, the count of memories whose crossrefs failed, where Python logs each failure as a warning and reports success.",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "The existing result fields keep their meaning."
+    },
+    {
+      "id": "memory.mcp-rebuild-knowledge-graph.internal-error-redaction",
+      "surface": "MCP gobby-memory:rebuild_knowledge_graph",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-rebuild-knowledge-graph.unsupported-prompt-syntax",
+      "surface": "MCP gobby-memory:rebuild_knowledge_graph",
+      "behaviour": "A memory prompt override outside the rendered template subset (Decision 12), such as a `{% if %}` block, is refused with a validation-class error naming the template path before any model call, where Python renders it with full Jinja and completes. The tool returns the error, and no memory's graph state changes.",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Overrides inside the rendered subset and the bundled templates render as before, and trigger admission responses are unchanged. The refusal names the template to fix."
+    },
+    {
+      "id": "memory.mcp-reindex-embeddings.internal-error-redaction",
+      "surface": "MCP gobby-memory:reindex_embeddings",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-restore-memories.internal-error-redaction",
+      "surface": "MCP gobby-memory:restore_memories",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-restore-memories.project-backup-path",
+      "surface": "MCP gobby-memory:restore_memories",
+      "behaviour": "The restore reads the current project's `~/.gobby/backups/<project-uuid>/memories.jsonl`, or the personal project's when none is current, where Python resolves the configured relative `.gobby/memories.jsonl` against the caller's project context or the daemon's working directory.",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "The restore reads the file the tool's description names; restored rows are reconciled as before."
+    },
+    {
+      "id": "memory.mcp-restore-memory.internal-error-redaction",
+      "surface": "MCP gobby-memory:restore_memory",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-review-task-memories.internal-error-redaction",
+      "surface": "MCP gobby-memory:review_task_memories",
+      "behaviour": "An unexpected fault returns `Internal server error` as the error, where Python interpolates the raw exception text into its error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-search-memories.internal-error-redaction",
+      "surface": "MCP gobby-memory:search_memories",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-update-memory.internal-error-redaction",
+      "surface": "MCP gobby-memory:update_memory",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.2",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-list-check-keys.internal-error-redaction",
+      "surface": "MCP gobby-review-learning:list_check_keys",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.3",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-recall-review-context.internal-error-redaction",
+      "surface": "MCP gobby-review-learning:recall_review_context",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.3",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-recall-review-lessons-by-class.internal-error-redaction",
+      "surface": "MCP gobby-review-learning:recall_review_lessons_by_class",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.3",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-recall-review-lessons-for-files.internal-error-redaction",
+      "surface": "MCP gobby-review-learning:recall_review_lessons_for_files",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.3",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-record-review-lesson.internal-error-redaction",
+      "surface": "MCP gobby-review-learning:record_review_lesson",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.3",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.mcp-retire-review-lesson.internal-error-redaction",
+      "surface": "MCP gobby-review-learning:retire_review_lesson",
+      "behaviour": "An unexpected fault returns `{\"success\": false, \"error\": \"Internal server error\"}`, where Python returns the raw exception text as the error (D5).",
+      "decision": ".gobby/plans/memory-family.md#6.3",
+      "replacement": "Status and response shape are unchanged, and the diagnostic is logged privately. Intentional domain errors keep their text."
+    },
+    {
+      "id": "memory.cli-dream.unsupported-prompt-syntax",
+      "surface": "CLI gobby memory dream",
+      "behaviour": "A memory prompt override outside the rendered template subset (Decision 12), such as a `{% if %}` block, is refused with a validation-class error naming the template path before any model call, where Python renders it with full Jinja and completes. The command prints the failed run through Python's failed-run renderer.",
+      "decision": ".gobby/plans/memory-family.md#7.2",
+      "replacement": "Overrides inside the rendered subset and the bundled templates render as before, and trigger admission responses are unchanged. The refusal names the template to fix."
+    },
+    {
+      "id": "memory.cli-dream-status.unsupported-prompt-syntax",
+      "surface": "CLI gobby memory dream status",
+      "behaviour": "A memory prompt override outside the rendered template subset (Decision 12), such as a `{% if %}` block, is refused with a validation-class error naming the template path before any model call, where Python renders it with full Jinja and completes. The command prints the failed run through Python's failed-run renderer.",
+      "decision": ".gobby/plans/memory-family.md#7.2",
+      "replacement": "Overrides inside the rendered subset and the bundled templates render as before, and trigger admission responses are unchanged. The refusal names the template to fix."
+    },
+    {
+      "id": "memory.cli-invalidate.tracked-rebuild",
+      "surface": "CLI gobby memory invalidate",
+      "behaviour": "When the response carries `already_running`, the command prints that nothing was cleared and a rebuild is already running, where Python's untracked rebuild always clears.",
+      "decision": ".gobby/plans/memory-family.md#7.2",
+      "replacement": "Other output is unchanged; the rebuild's progress is on the rebuild status surface."
+    },
+    {
+      "id": "memory.cli-rebuild-graph.unsupported-prompt-syntax",
+      "surface": "CLI gobby memory rebuild-graph",
+      "behaviour": "A memory prompt override outside the rendered template subset (Decision 12), such as a `{% if %}` block, is refused with a validation-class error naming the template path before any model call, where Python renders it with full Jinja and completes. The command prints the refusal through Python's error renderer.",
+      "decision": ".gobby/plans/memory-family.md#7.2",
+      "replacement": "Overrides inside the rendered subset and the bundled templates render as before, and trigger admission responses are unchanged. The refusal names the template to fix."
     }
   ]
 }

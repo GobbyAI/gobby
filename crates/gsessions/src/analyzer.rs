@@ -25,7 +25,7 @@ const DECISION_WORDS: [&str; 9] = [
     "rather than",
 ];
 /// `_normalization_shell._SHELL_TOOLS`.
-const SHELL_TOOLS: [&str; 10] = [
+pub(crate) const SHELL_TOOLS: [&str; 10] = [
     "Bash",
     "bash",
     "shell",

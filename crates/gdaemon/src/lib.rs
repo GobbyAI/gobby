@@ -30,6 +30,7 @@ pub mod cwd_marker_checkouts;
 pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;
+pub mod hold_open_interactions;
 pub mod hook_activation_reconcile;
 pub mod hook_agent_prompts;
 pub mod hook_clear_seat;

@@ -650,7 +650,7 @@ fn event(kind: HookEventType) -> HookEvent {
 }
 
 fn dispatch(script: &Script, event: &mut HookEvent) -> Result<HookResponse, DispatchError> {
-    let mut manager = HookManager::default();
+    let manager = HookManager::default();
     let mut release = Release;
     ready(manager.dispatch(
         &script.ports(),
@@ -822,7 +822,7 @@ fn first_turn_inventory(
         ..script.ports()
     };
     let receipt = Arc::new(InventoryReceipt::default());
-    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
     let mut delivery = event(HookEventType::BeforeAgent);
     let mut release = Release;
     let response = tokio::runtime::Builder::new_current_thread()
@@ -1491,7 +1491,7 @@ fn unbound_rule_driver_refuses_at_real_dispatch_boundary() {
         rules: &crate::pipeline::rules::UnboundRuleDriver,
         ..script.ports()
     };
-    let mut manager = HookManager::default();
+    let manager = HookManager::default();
     let mut delivery = event(HookEventType::BeforeTool);
     let mut release = Release;
     assert_eq!(
@@ -1610,7 +1610,7 @@ fn startup_delivery(
     routed: bool,
 ) -> (Result<HookResponse, DispatchError>, Option<StagedEffects>) {
     let receipt = Arc::new(InventoryReceipt::default());
-    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
     let mut release = Release;
     let result = ready(manager.dispatch(
         &script.ports(),
@@ -1899,7 +1899,7 @@ fn a_held_replay_carries_its_startup_staged_effects_into_the_delivery_receipt() 
         "pending_message_ids": ["held-message"],
     }));
     let receipt = Arc::new(InventoryReceipt::default());
-    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
     let ports = script.ports();
     let mut release = Release;
     let mut dispatch_one = |kind, receipt_delivery_id| {
@@ -1941,7 +1941,7 @@ fn a_held_replay_carries_its_startup_staged_effects_into_the_delivery_receipt() 
 /// Dispatch one `kind` delivery for the compaction-held session through `manager`, with the
 /// synthetic transcript and `source`, receipt-routed under `receipt_delivery_id`.
 fn settling_dispatch(
-    manager: &mut HookManager,
+    manager: &HookManager,
     script: &Script,
     kind: HookEventType,
     source: &str,
@@ -2005,10 +2005,10 @@ fn a_failed_held_replay_still_carries_its_startup_staged_effects_into_the_delive
         "pending_message_ids": ["held-message"],
     }));
     let receipt = Arc::new(InventoryReceipt::default());
-    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
     assert_eq!(
         settling_dispatch(
-            &mut manager,
+            &manager,
             &script,
             HookEventType::PreCompact,
             "compact",
@@ -2017,7 +2017,7 @@ fn a_failed_held_replay_still_carries_its_startup_staged_effects_into_the_delive
         Ok(HookResponse::default())
     );
     let response = settling_dispatch(
-        &mut manager,
+        &manager,
         &script,
         HookEventType::BeforeAgent,
         "startup",
@@ -2081,10 +2081,10 @@ fn ingress_refused_start_after_a_held_replay() -> Script {
 fn an_ingress_refused_delivery_keeps_carried_startup_staged_effects_in_the_receipt() {
     let script = ingress_refused_start_after_a_held_replay();
     let receipt = Arc::new(InventoryReceipt::default());
-    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
     assert_eq!(
         settling_dispatch(
-            &mut manager,
+            &manager,
             &script,
             HookEventType::PostCompact,
             "compact",
@@ -2093,7 +2093,7 @@ fn an_ingress_refused_delivery_keeps_carried_startup_staged_effects_in_the_recei
         Ok(HookResponse::default())
     );
     let response = settling_dispatch(
-        &mut manager,
+        &manager,
         &script,
         HookEventType::SessionStart,
         "startup",
@@ -2117,10 +2117,10 @@ fn an_ingress_refused_delivery_keeps_carried_startup_staged_effects_in_the_recei
 fn an_ingress_refused_delivery_without_a_receipt_route_refuses_carried_startup_staged_effects() {
     let script = ingress_refused_start_after_a_held_replay();
     let receipt = Arc::new(InventoryReceipt::default());
-    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
     assert_eq!(
         settling_dispatch(
-            &mut manager,
+            &manager,
             &script,
             HookEventType::PostCompact,
             "compact",
@@ -2130,7 +2130,7 @@ fn an_ingress_refused_delivery_without_a_receipt_route_refuses_carried_startup_s
     );
     assert_eq!(
         settling_dispatch(
-            &mut manager,
+            &manager,
             &script,
             HookEventType::SessionStart,
             "startup",
@@ -2184,10 +2184,10 @@ fn a_held_replay_whose_activation_fails_after_staging_still_carries_its_startup_
         },
     ));
     let receipt = Arc::new(InventoryReceipt::default());
-    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
     assert_eq!(
         settling_dispatch(
-            &mut manager,
+            &manager,
             &script,
             HookEventType::PostCompact,
             "compact",
@@ -2196,7 +2196,7 @@ fn a_held_replay_whose_activation_fails_after_staging_still_carries_its_startup_
         Ok(HookResponse::default())
     );
     let response = settling_dispatch(
-        &mut manager,
+        &manager,
         &script,
         HookEventType::BeforeAgent,
         "startup",

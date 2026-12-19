@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::front_door::FrontDoorState;
 use crate::front_door::waivers::{
-    CaseSurface, WaiverManifest, is_native_extension, surface_matches, surface_matches_case,
+    CaseSurface, WaiverManifest, belongs_to_family, is_native_extension, surface_matches,
+    surface_matches_case,
 };
 
 /// The log's file name under `<home>/logs/`.
@@ -249,6 +250,54 @@ impl Report {
         }
         passed
     }
+
+    /// Whether this window establishes `family`'s activation readiness against `manifest`: no
+    /// failing outcome, at least one passed case, and a waived case for every inventory waiver.
+    /// Other families' records count for nothing here.
+    pub fn family_readiness(
+        &self,
+        family: &str,
+        manifest: &WaiverManifest,
+    ) -> std::result::Result<(), Unready> {
+        let mut passed = false;
+        for outcome in self
+            .families
+            .get(family)
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+        {
+            match outcome {
+                Outcome::Match | Outcome::Verified => passed = true,
+                // Unstable is neither readiness evidence nor a failure.
+                Outcome::Waived | Outcome::NativeExtension | Outcome::Unstable => {}
+                Outcome::Diff | Outcome::NativeError | Outcome::Mismatch | Outcome::Skipped => {
+                    return Err(Unready::Failing(*outcome));
+                }
+            }
+        }
+        if !passed {
+            return Err(Unready::NoPassedCase);
+        }
+        // `report` refuses a citation from another family, so each count is this family's own.
+        match manifest
+            .family_inventory(family)
+            .find(|id| !self.waived.contains_key(*id))
+        {
+            Some(id) => Err(Unready::Uncovered(id.to_owned())),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Why a family's compare window does not establish its activation readiness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unready {
+    /// The family has no `match` or `verified` record.
+    NoPassedCase,
+    /// The family has a record with this failing outcome.
+    Failing(Outcome),
+    /// This inventory waiver has no waived record.
+    Uncovered(String),
 }
 
 /// Counts the records at `path` whose `ts` is at or after `since`. A malformed line
@@ -341,6 +390,12 @@ fn check_waiver(
         return Err(format!(
             "{case} is not waiver {}'s surface {}",
             waiver.id, entry.surface
+        ));
+    }
+    if !belongs_to_family(&waiver.id, &record.family) {
+        return Err(format!(
+            "{} record cites a waiver of another family: {}",
+            record.family, waiver.id
         ));
     }
     Ok(())
