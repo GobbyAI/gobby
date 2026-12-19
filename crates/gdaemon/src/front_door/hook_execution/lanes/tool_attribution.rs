@@ -3,9 +3,12 @@
 //! unchanged, no handoff, no receipts, no notification and no skills, as the door does today.
 //! It never refuses.
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
-use gobby_core::route_family::BoxFut;
+use gobby_core::{postgres_pool::Transaction, route_family::BoxFut};
 use gobby_ingress::handlers::skill_interceptor::{
     InstalledSkill, SkillInterceptionError, SkillMetadataSource,
 };
@@ -14,10 +17,39 @@ use gobby_workflows::event::HookEvent;
 use uuid::Uuid;
 
 use super::{AttributionBundle, LaneHandles, ToolAttribution};
-use crate::hook_handlers::composer::provider_recovery::WakeBinding;
+use crate::hook_handlers::{
+    composer::provider_recovery::WakeBinding,
+    shell_receipts::{OwnedPath, ShellCheckout, ShellEdits, ShellWriteLedger},
+};
+
+#[cfg(test)]
+mod tests;
 
 /// The task edit ledger the lane's shell receipt owner writes through.
 pub struct LaneShellLedger;
+
+impl ShellWriteLedger for LaneShellLedger {
+    async fn claimed_paths(
+        &self,
+        _txn: &Transaction<'_>,
+        _checkout: ShellCheckout<'_>,
+    ) -> anyhow::Result<BTreeMap<String, OwnedPath>> {
+        Ok(BTreeMap::new())
+    }
+
+    async fn held_paths(
+        &self,
+        _txn: &Transaction<'_>,
+        _checkout: ShellCheckout<'_>,
+        _paths: &BTreeSet<String>,
+    ) -> anyhow::Result<BTreeSet<String>> {
+        Ok(BTreeSet::new())
+    }
+
+    async fn record(&self, _txn: &Transaction<'_>, _edits: ShellEdits<'_>) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
 
 pub(super) fn services(_handles: &LaneHandles) -> Arc<dyn ToolAttribution + Send> {
     Arc::new(UnboundAttribution)
