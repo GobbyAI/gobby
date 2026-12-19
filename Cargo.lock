@@ -3538,6 +3538,7 @@ dependencies = [
  "chrono",
  "gobby-core",
  "gobby-test-support",
+ "postgres",
  "regex",
  "serde",
  "sha1",
