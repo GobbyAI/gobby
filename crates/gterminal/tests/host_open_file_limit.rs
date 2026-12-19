@@ -44,7 +44,10 @@ fn host_raises_a_launchd_soft_open_file_limit_at_startup() {
         dir.path(),
         "launchd-limit",
         &format!(
-            "ulimit -S -n 256 || exit 97\nulimit -H -n > launcher-nofile-hard || exit 98\n\
+            // spawn_host_binary sets GOBBY_HOME to the socket dir and leaves the
+            // launcher's working directory inherited, so write by absolute path.
+            "ulimit -S -n 256 || exit 97\n\
+             ulimit -H -n > \"$GOBBY_HOME/launcher-nofile-hard\" || exit 98\n\
              exec \"${IMAGE_VAR}\" \"$@\""
         ),
     );
