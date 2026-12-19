@@ -75,16 +75,12 @@ impl HookRows<'_> {
         target: HookStartTarget<'_>,
         accepted_transcript_path: Option<&str>,
     ) -> Result<CompactRefresh, DomainError> {
-        let row = self
-            .refresh_session_start(HookStartRefresh {
-                target,
-                accepted_transcript_path,
-                kind: StartRefreshKind::CanonicalCompact,
-            })
-            .await?;
-        Ok(row.map_or(CompactRefresh::Unreconciled, |row| {
-            CompactRefresh::Activated(Box::new(row))
-        }))
+        self.refresh_start(HookStartRefresh {
+            target,
+            accepted_transcript_path,
+            kind: StartRefreshKind::CanonicalCompact,
+        })
+        .await
     }
 
     pub fn is_local_session_start(&self, machine: Uuid) -> bool {
@@ -92,9 +88,20 @@ impl HookRows<'_> {
     }
 
     pub async fn refresh_session_start(&self, input: HookStartRefresh<'_>) -> Row {
+        Ok(match self.refresh_start(input).await? {
+            CompactRefresh::Activated(row) => Some(*row),
+            _ => None,
+        })
+    }
+
+    /// Decides and writes the refresh under the row's lock.
+    async fn refresh_start(
+        &self,
+        input: HookStartRefresh<'_>,
+    ) -> Result<CompactRefresh, DomainError> {
         let target = input.target;
         if !self.is_local_session_start(target.scope.machine_id) || target.external_id.is_empty() {
-            return Ok(None);
+            return Ok(CompactRefresh::NotFound);
         }
         let lock = SessionVariableMutation {
             session_id: target.session_id,
@@ -103,7 +110,7 @@ impl HookRows<'_> {
         let refreshed = self.pool
             .transaction(Some(&lock), async |tx| -> Result<_, SessionVariableError> {
                 let Some(row) = locked_row(tx, target.session_id).await?.filter(|row| target.matches(row)) else {
-                    return Ok(None);
+                    return Ok(CompactRefresh::NotFound);
                 };
                 let status = row.status.as_deref();
                 let (patch, compact) = match input.kind {
@@ -124,16 +131,17 @@ impl HookRows<'_> {
                             (marked, marked)
                         }).await?;
                         if status == Some("expired") && !marked {
-                            return Ok(None);
+                            return Ok(CompactRefresh::Unreconciled);
                         }
                         let new_transcript = input.accepted_transcript_path.is_some_and(|path|
                             row.transcript_path.as_deref() != Some(path));
                         if status == Some("active") && !marked && !new_transcript {
-                            return Ok(Some(row));
+                            return Ok(CompactRefresh::Activated(Box::new(row)));
                         }
                         (None, true)
                     }
-                    _ => return Ok(None),
+                    _ if status == Some("deleted") => return Ok(CompactRefresh::Deleted),
+                    _ => return Ok(CompactRefresh::Unreconciled),
                 };
 
                 let now = Utc::now();
@@ -147,11 +155,14 @@ impl HookRows<'_> {
                         updated_at = $5 WHERE id = $1",
                     &[&row.id, &input.accepted_transcript_path, &patch, &compact, &now],
                 ).await?;
-                Ok(self.updated_status_row(tx, &row, Some("active"), now).await?)
+                let updated = self.updated_status_row(tx, &row, Some("active"), now).await?;
+                Ok(updated.map_or(CompactRefresh::NotFound, |row| {
+                    CompactRefresh::Activated(Box::new(row))
+                }))
             })
             .await
             .map_err(DomainError::internal)?;
-        if canonical_compact && let Some(row) = &refreshed {
+        if canonical_compact && let CompactRefresh::Activated(row) = &refreshed {
             self.apply_cache_refresh(HookCacheRefresh::for_row(row))
                 .await;
         }

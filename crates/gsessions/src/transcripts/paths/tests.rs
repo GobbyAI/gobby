@@ -165,7 +165,14 @@ fn hook_lookups_accept_a_reported_agy_or_droid_transcript() -> std::io::Result<(
         let inside = home.path().join(layout);
         transcript(&inside)?;
         let found = hook_lookups(&folders, source, Some(&inside))?;
-        assert_eq!(found, [Some(inside.clone()), Some(inside)], "{source}");
+        assert_eq!(
+            found,
+            [Some(inside.clone()), Some(inside.clone())],
+            "{source}"
+        );
+        let reused =
+            find_deferred_hook_transcript(&folders, source, "thread", None, None, Some(&inside));
+        assert_eq!(reused, Some(inside), "{source} stored");
     }
     Ok(())
 }
@@ -192,10 +199,13 @@ fn hook_lookups_reject_agy_and_droid_paths_that_are_not_the_threads_own() -> std
         let folders = TranscriptFolders::new(home.path(), None);
         let outside = home.path().join("elsewhere/thread.jsonl");
         let other = home.path().join(layout.replace("thread", "other"));
-        for reported in [outside, other] {
-            transcript(&reported)?;
-            let found = hook_lookups(&folders, source, Some(&reported))?;
-            assert_eq!(found, [None, None], "{source} {}", reported.display());
+        for path in [outside, other] {
+            transcript(&path)?;
+            let found = hook_lookups(&folders, source, Some(&path))?;
+            assert_eq!(found, [None, None], "{source} {}", path.display());
+            let reused =
+                find_deferred_hook_transcript(&folders, source, "thread", None, None, Some(&path));
+            assert_eq!(reused, None, "{source} stored {}", path.display());
         }
     }
     Ok(())
