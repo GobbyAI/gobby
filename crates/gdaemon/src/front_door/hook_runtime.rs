@@ -6,6 +6,7 @@ mod gateway;
 pub mod git_operation_ownership;
 pub mod helper_queries;
 pub mod hold_open;
+pub mod hook_extensions;
 pub mod observer_host;
 pub mod path_host;
 pub mod policy;

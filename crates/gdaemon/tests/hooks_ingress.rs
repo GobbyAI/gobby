@@ -32,9 +32,14 @@ use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::hook_runtime::hook_extensions::{
+    HookDoor, HookExtensionInputs, hook_extensions,
+};
+use gobby_daemon::front_door::hook_runtime::observer_host::ObserverHost;
 use gobby_daemon::front_door::registry::selectable;
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome, AdmittedDelivery,
@@ -42,7 +47,10 @@ use gobby_ingress::adapter_execution::{
 use gobby_test_support::credentials::{mint_session_token, write_capability_signing_key};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
+
+#[path = "hooks_ingress/door_composition.rs"]
+mod door_composition;
 
 const HOOK_PATH: &str = "/api/hooks/execute";
 const ENVELOPE_HEADER: &str = "x-gobby-envelope-id";
@@ -143,6 +151,60 @@ fn door(home: &Path, resolver: Arc<RemoteKey>) -> FrontDoor {
 
 /// The hooks-Native door whose context carries `parts`.
 fn door_with(home: &Path, resolver: Arc<RemoteKey>, parts: DoorParts) -> FrontDoor {
+    door_over(home, resolver, Arc::new(context(home, parts)))
+}
+
+/// The hooks-Native door composed through production's `hook_extensions` over the hub at
+/// `pool`, its adapter port bound from the final context as serve binds it. The returned
+/// `HookDoor` owns the binding; dropping it unbinds the port.
+async fn composed_door(
+    home: &Path,
+    resolver: Arc<RemoteKey>,
+    pool: Arc<Pool>,
+) -> (FrontDoor, HookDoor, Arc<FamilyContext>) {
+    let (hook_door, context) = compose(home, pool).await;
+    hook_door.bind(&context);
+    let door = door_over(home, resolver, Arc::clone(&context));
+    (door, hook_door, context)
+}
+
+/// The final context `hook_extensions` composes over `pool`, with its adapter port not yet
+/// bound.
+async fn compose(home: &Path, pool: Arc<Pool>) -> (HookDoor, Arc<FamilyContext>) {
+    let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let user_home = home.join("user-home");
+    let mut extensions = ContextExtensions::default();
+    let hook_door = hook_extensions(
+        HookExtensionInputs {
+            pool: Arc::clone(&pool),
+            hub: HUB_MACHINE_ID.parse().expect("the hub machine id"),
+            home: home.to_path_buf(),
+            user_home: Some(user_home.clone()),
+            environment: Vec::new(),
+            observer: ObserverHost {
+                user_home,
+                archive_dir: home.join("transcript-archive"),
+                transcript_permits: Arc::new(Semaphore::new(4)),
+                config,
+            },
+            tools: NativeToolsSlot::default(),
+        },
+        &mut extensions,
+    )
+    .await;
+    let context = Arc::new(context(
+        home,
+        DoorParts {
+            serve_pool: Some(pool),
+            extensions,
+            config: None,
+        },
+    ));
+    (hook_door, context)
+}
+
+/// The hooks-Native door over `context`.
+fn door_over(home: &Path, resolver: Arc<RemoteKey>, context: Arc<FamilyContext>) -> FrontDoor {
     let auth = Arc::new(
         AuthState::new(
             "synthetic-secret".into(),
@@ -155,7 +217,7 @@ fn door_with(home: &Path, resolver: Arc<RemoteKey>, parts: DoorParts) -> FrontDo
     let mut state = FrontDoorState::new(backend, BackendState::Down, auth)
         .with_credential_home(home.to_path_buf())
         .with_agent_authority(Arc::new(LiveSessions));
-    state.context = Arc::new(context(home, parts));
+    state.context = context;
     let families = selectable(None, home);
     let routes = BTreeMap::from([("hooks".to_owned(), RouteBackend::Native)]);
     let table = RouteTable::new(&families, &routes, &state);
@@ -643,9 +705,7 @@ fn scrub_session_text(text: &str) -> String {
 /// Claude row `denial` and the Codex row `codex_denial`, each after its CLI's SessionStart.
 /// Hub-backed: without DATABASE_URL naming the isolated test hub it prints a skip line.
 #[test]
-#[ignore = "owed: HOOK-3's production adapter binding (docs/port/record.md, found:HOOK-3)"]
 fn five_cli_decisions_and_git_exit_codes() {
-    // test-quality: allow UNCONDITIONAL_SKIP -- an owed red: no production context binds the adapter execution port until hook activation, whose first step removes this ignore (docs/port/record.md, found:HOOK-3)
     let Some(run) = crate::fixture_database::ready_database() else {
         return;
     };
@@ -658,14 +718,8 @@ fn five_cli_decisions_and_git_exit_codes() {
         .build()
         .expect("a runtime");
     runtime.block_on(async {
-        let door = door_with(
-            &home.path,
-            unkeyed_resolver(),
-            DoorParts {
-                serve_pool: Some(run_pool(run.url())),
-                ..DoorParts::default()
-            },
-        );
+        let (door, _hook_door, _context) =
+            composed_door(&home.path, unkeyed_resolver(), run_pool(run.url())).await;
         let peer: SocketAddr = PEER.parse().expect("the peer address");
         let mut rows = Rows::default();
         let deliver = async |envelope_id: &str, body: Value| {

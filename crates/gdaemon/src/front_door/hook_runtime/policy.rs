@@ -89,6 +89,40 @@ impl SessionActivation for UnboundActivation {
     }
 }
 
+/// The most runs `UnboundRunTermination` remembers having logged before it starts over.
+const UNBOUND_RUNS_LOGGED: usize = 1024;
+
+/// The run ender until TERM-HOST binds one (#26036). It fails closed: the refusal stands and is
+/// stored, the run stays active, and each run gets one fixed log line that names only the run.
+#[derive(Default)]
+pub struct UnboundRunTermination {
+    logged: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl RunTermination for UnboundRunTermination {
+    fn fail<'a>(&'a self, run_id: &'a str, _error: &'a str) -> BoxFut<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            let first = match self.logged.lock() {
+                Ok(mut logged) => {
+                    if logged.len() >= UNBOUND_RUNS_LOGGED {
+                        logged.clear();
+                    }
+                    logged.insert(run_id.to_owned())
+                }
+                Err(_) => false,
+            };
+            if first {
+                tracing::warn!(
+                    target: "gobby.hooks",
+                    run_id,
+                    "agent run termination is not bound; the refusal stands"
+                );
+            }
+            Err(DriverError::SeamUnavailable)
+        })
+    }
+}
+
 /// The share of a pass's remaining budget the reconcile may spend: one part in this many.
 /// The pass keeps its own deadline, so a stalled reconcile cannot starve its decision.
 const RECONCILE_SHARE: u32 = 4;
