@@ -309,6 +309,7 @@ fn admitted_receipt_delivery(
         platform_session_id: None,
         verified_agent,
         scope: EpochScope::Local,
+        hub: Some(RECEIPT_HUB),
         deadline: Instant::now(),
         admission: Box::new(ReceiptAdmission),
     })

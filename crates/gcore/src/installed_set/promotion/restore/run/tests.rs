@@ -224,13 +224,78 @@ impl Fixture {
     }
 }
 
+/// Whether a bin directory entry is named as a restore stage is: `.gobby-restore-` and 32
+/// lowercase hex digits, matched on the whole name.
+fn is_restore_stage(name: &str) -> bool {
+    name.strip_prefix(".gobby-restore-").is_some_and(|suffix| {
+        suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
 /// The restore stage directories left under the bin directory.
 fn stages(fixture: &Fixture) -> Vec<String> {
     fixture
         .bin_entries()
         .into_iter()
-        .filter(|name| name.starts_with(".gobby-restore-"))
+        .filter(|name| is_restore_stage(name))
         .collect()
+}
+
+/// A probed restore stage is kept for the sweep (RED 4909, `restore/stage/tests.rs`): a
+/// real 0700 directory directly under the bin directory, owned as the bin directory is,
+/// holding only the staged copies of `members` at the restored version.
+fn assert_kept_stage(fixture: &Fixture, name: &str, members: &[&str]) {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let path = fixture.bin.join(name);
+    let metadata = fs::symlink_metadata(&path).unwrap();
+    assert!(
+        metadata.file_type().is_dir(),
+        "{name} is not a real directory"
+    );
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o700, "{name}");
+    assert_eq!(
+        metadata.uid(),
+        fs::symlink_metadata(&fixture.bin).unwrap().uid()
+    );
+    let mut entries: Vec<String> = fs::read_dir(&path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    let mut expected: Vec<String> = members
+        .iter()
+        .flat_map(|member| [native_bin_name(member), format!(".{member}-version")])
+        .collect();
+    expected.sort();
+    assert_eq!(
+        entries, expected,
+        "{name} holds more than the staged copies"
+    );
+    for member in members {
+        assert_eq!(
+            fs::read_to_string(path.join(native_bin_name(member))).unwrap(),
+            binary_bytes(member, RESTORED)
+        );
+    }
+}
+
+/// The bin directory entries besides at most one kept restore stage, which is checked.
+fn without_kept_stage(fixture: &Fixture, members: &[&str]) -> Vec<String> {
+    let (kept, rest): (Vec<String>, Vec<String>) = fixture
+        .bin_entries()
+        .into_iter()
+        .partition(|name| is_restore_stage(name));
+    assert!(
+        kept.len() <= 1,
+        "more than one kept restore stage: {kept:?}"
+    );
+    for name in &kept {
+        assert_kept_stage(fixture, name, members);
+    }
+    rest
 }
 
 #[test]
@@ -321,7 +386,7 @@ fn a_start_check_refusal_changes_nothing_and_never_stops() {
         "refusing to restore: the restored gdaemon cannot start"
     );
     assert_eq!(*control.events.borrow(), ["start check"]);
-    assert_eq!(fixture.bin_entries(), before);
+    assert_eq!(without_kept_stage(&fixture, &["gdaemon"]), before);
     assert_eq!(
         fixture.installed("gdaemon"),
         binary_bytes("gdaemon", OUTGOING).as_bytes()
@@ -345,7 +410,7 @@ fn a_release_refusal_is_refused_before_the_start_check_and_the_stop() {
         "refusing to restore: gdaemon: source identity differs from the installed release"
     );
     assert!(control.events.borrow().is_empty());
-    assert_eq!(fixture.bin_entries(), before);
+    assert_eq!(without_kept_stage(&fixture, &["gdaemon"]), before);
 }
 
 #[test]
@@ -362,7 +427,7 @@ fn a_daemon_that_does_not_stop_replaces_nothing_and_is_not_started() {
         .to_string();
     assert_eq!(message, DID_NOT_STOP);
     assert_eq!(*control.events.borrow(), ["start check", "stop"]);
-    assert_eq!(fixture.bin_entries(), before);
+    assert_eq!(without_kept_stage(&fixture, &["gdaemon"]), before);
     assert_eq!(
         fixture.installed("gdaemon"),
         binary_bytes("gdaemon", OUTGOING).as_bytes()
@@ -403,22 +468,34 @@ fn restores_from_the_stage_after_the_retained_generation_is_gone() {
 }
 
 #[test]
-fn the_stage_is_removed_after_a_restore_and_after_each_refusal() {
+fn a_restore_and_each_refusal_keep_at_most_their_own_probed_stage() {
     let fixture = Fixture::new(&["gdaemon"]);
+    // Each run keeps at most one new stage, and the stages kept earlier stay as they were.
+    let mut kept = Vec::<String>::new();
+    let check = |kept: &mut Vec<String>| {
+        let now = stages(&fixture);
+        assert!(kept.iter().all(|name| now.contains(name)), "{now:?}");
+        let new: Vec<&String> = now.iter().filter(|name| !kept.contains(name)).collect();
+        assert!(new.len() <= 1, "more than one new restore stage: {new:?}");
+        for name in &now {
+            assert_kept_stage(&fixture, name, &["gdaemon"]);
+        }
+        *kept = now;
+    };
     let refusing = Control {
         start_refusal: Some("no"),
         ..Control::default()
     };
     fixture.run(&["gdaemon"], None, &refusing).unwrap_err();
-    assert_eq!(stages(&fixture), Vec::<String>::new());
+    check(&mut kept);
     let stopped = Control {
         stops: false,
         ..Control::default()
     };
     fixture.run(&["gdaemon"], None, &stopped).unwrap_err();
-    assert_eq!(stages(&fixture), Vec::<String>::new());
+    check(&mut kept);
     fixture
         .run(&["gdaemon"], None, &Control::default())
         .unwrap();
-    assert_eq!(stages(&fixture), Vec::<String>::new());
+    check(&mut kept);
 }

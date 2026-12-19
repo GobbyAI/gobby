@@ -109,6 +109,7 @@ fn dormant_dispatch_composes_all_opted_in_owners() -> anyhow::Result<()> {
                 archive_dir: root.join("archives"),
                 transcript_permits: Arc::new(Semaphore::new(1)),
                 config,
+                native_failures: Default::default(),
             });
             let activation = ActivationRecorder {
                 fixture: Arc::new(Fixture {

@@ -54,6 +54,7 @@ pub use run_sandbox_record::retained_violation_count;
 pub mod run_store;
 pub mod running_route;
 pub mod runs;
+pub mod self_end;
 pub mod session_end_decision;
 pub mod session_port;
 pub mod session_start_activation;
