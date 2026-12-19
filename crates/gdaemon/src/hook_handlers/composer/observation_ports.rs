@@ -14,6 +14,9 @@ use crate::hook_handlers::{
     session_start::response::native::SessionStartRuntime,
 };
 
+#[cfg(test)]
+mod tests;
+
 pub trait UsageBroadcast: Sync {
     fn publish<'a>(&'a self, binding: WakeBinding<'a>, model: Option<&'a str>) -> BoxFut<'a, ()>;
 }
