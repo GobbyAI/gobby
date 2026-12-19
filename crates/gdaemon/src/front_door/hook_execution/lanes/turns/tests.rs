@@ -640,6 +640,8 @@ fn the_lanes_turns_slot_is_the_worker_composer() -> Result<()> {
         recovery: Arc::new(RecoveryJobs::new()),
         drain: None,
         coordinator: Arc::new(SessionCoordinator::default()),
+        hold_open_interactions: None,
+        broker: BroadcastBroker::default(),
     };
     let lanes = Lanes::build(handles, None);
     let runtime = runtime()?;
