@@ -20,7 +20,9 @@ use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::claim_transfer::verified_caller;
 use super::descriptors::*;
+use super::update::{caller, caller_project};
 use super::{Arguments, pool_failure, raised, recorded, scope, tool, write_failure};
 use crate::write::backup::{self, BackupFile};
 use crate::write::claim_transfer::CheckoutProbe;
@@ -46,6 +48,9 @@ recorded!(BackupTasks, BACKUP_TASKS_SCHEMA);
 /// The refusal of a write that needs the caller's session.
 const CALLER_WAIT: &str = "waits on S1 caller provenance: the native daemon cannot yet \
                            establish the calling session, so this write stays with Python";
+
+/// Python's text for a call with no session.
+const NO_SESSION: &str = "No session context available. Ensure session_id is set.";
 
 /// `doctor_tasks`, an operator extension on `gobby-tasks-ops`.
 pub(super) fn doctor(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
@@ -334,23 +339,11 @@ async fn claim_task(
     context: ToolContext,
     arguments: Arguments<ClaimTask>,
 ) -> Result<Value, ToolError> {
-    let Some(ToolCaller::Session {
-        session_id,
-        project_id,
-        ..
-    }) = &context.caller
-    else {
-        return Err(raised("claim_task requires a verified session"));
+    let Some(session_id) = caller(&context, "claim_task")? else {
+        return Ok(task_error(NO_SESSION, "SESSION_REQUIRED"));
     };
-    if context.session_id.as_deref() != Some(session_id.as_str())
-        || context.project_id.as_deref() != Some(project_id.as_str())
-    {
-        return Err(raised(
-            "claim_task requires the verified session and project",
-        ));
-    }
-    let session_id = Uuid::parse_str(session_id).map_err(|_| raised("Invalid claim session"))?;
-    let project_id = Uuid::parse_str(project_id).map_err(|_| raised("Invalid claim project"))?;
+    let project_id =
+        caller_project(&context)?.ok_or_else(|| raised("claim_task requires a project"))?;
     let reference = arguments
         .str("task_id")
         .ok_or_else(|| raised("task_id is required"))?;
@@ -533,34 +526,16 @@ async fn reopen_task(
     context: ToolContext,
     arguments: Arguments<ReopenTask>,
 ) -> Result<Value, ToolError> {
-    let Some(ToolCaller::Session {
-        session_id,
-        project_id,
-        ..
-    }) = &context.caller
-    else {
-        return Ok(json!({
-            "success": false,
-            "status": "error",
-            "error": "No session context available. Ensure session_id is set.",
-            "error_code": "SESSION_REQUIRED",
-        }));
+    let Some((caller, project_id)) = verified_caller(&context, "reopen_task")? else {
+        return Ok(task_error(NO_SESSION, "SESSION_REQUIRED"));
     };
-    if context.session_id.as_deref() != Some(session_id.as_str())
-        || context.project_id.as_deref() != Some(project_id.as_str())
-    {
-        return Err(raised(
-            "reopen_task requires the verified session and project",
-        ));
-    }
-    let caller = Uuid::parse_str(session_id).map_err(raised)?;
-    let project = Uuid::parse_str(project_id).map_err(raised)?;
+    let project = Uuid::parse_str(&project_id).map_err(raised)?;
     let reference = arguments
         .str("task_id")
         .ok_or_else(|| raised("task_id is required"))?;
     let task = {
         let client = pool.get().await.map_err(pool_failure)?;
-        match scope::task_id(&client, &context, reference, Some(project_id)).await? {
+        match scope::task_id(&client, &context, reference, Some(&project_id)).await? {
             Ok(id) => Uuid::parse_str(&id).map_err(raised)?,
             Err(error) => return Ok(json!({"error": error.to_string()})),
         }
@@ -622,31 +597,15 @@ async fn escalation(
     publisher: Option<Arc<dyn FramePublisher>>,
 ) -> Result<Value, ToolError> {
     let tool = direction.tool();
-    let Some(ToolCaller::Session {
-        session_id,
-        project_id,
-        ..
-    }) = &context.caller
-    else {
-        return Ok(task_error(
-            "No session context available. Ensure session_id is set.",
-            "SESSION_REQUIRED",
-        ));
+    let Some((caller, project_id)) = verified_caller(&context, tool)? else {
+        return Ok(task_error(NO_SESSION, "SESSION_REQUIRED"));
     };
-    if context.session_id.as_deref() != Some(session_id.as_str())
-        || context.project_id.as_deref() != Some(project_id.as_str())
-    {
-        return Err(raised(format!(
-            "{tool} requires the verified session and project"
-        )));
-    }
-    let caller = Uuid::parse_str(session_id).map_err(raised)?;
-    let project = Uuid::parse_str(project_id).map_err(raised)?;
+    let project = Uuid::parse_str(&project_id).map_err(raised)?;
     let reference = reference.ok_or_else(|| raised("task_id is required"))?;
     let reason = reason.ok_or_else(|| raised("reason is required"))?;
     let resolved = {
         let client = pool.get().await.map_err(pool_failure)?;
-        scope::task_id(&client, &context, reference, Some(project_id)).await?
+        scope::task_id(&client, &context, reference, Some(&project_id)).await?
     };
     // Python's `TaskNotFoundError` from a project-scoped reference, else a `ValueError`.
     let unresolved = |error: String| {
@@ -779,12 +738,7 @@ async fn link_task_to_session(
     arguments: Arguments<LinkTaskToSession>,
 ) -> Result<Value, ToolError> {
     let target_ref = arguments.str("session_id");
-    let Some(ToolCaller::Session {
-        session_id,
-        project_id,
-        ..
-    }) = &context.caller
-    else {
+    let Some((caller, project_id)) = verified_caller(&context, "link_task_to_session")? else {
         return Ok(if target_ref.is_some() {
             json!({
                 "success": false,
@@ -793,25 +747,17 @@ async fn link_task_to_session(
                 "error_code": "SESSION_REQUIRED",
             })
         } else {
-            failure("No session context available. Ensure session_id is set.")
+            failure(NO_SESSION)
         });
     };
-    if context.session_id.as_deref() != Some(session_id.as_str())
-        || context.project_id.as_deref() != Some(project_id.as_str())
-    {
-        return Err(raised(
-            "link_task_to_session requires the verified session and project",
-        ));
-    }
     let action = arguments.str("action").unwrap_or("worked_on");
-    let caller = Uuid::parse_str(session_id).map_err(raised)?;
-    let project = Uuid::parse_str(project_id).map_err(raised)?;
+    let project = Uuid::parse_str(&project_id).map_err(raised)?;
     let reference = arguments
         .str("task_id")
         .ok_or_else(|| raised("task_id is required"))?;
     let (task, target) = {
         let client = pool.get().await.map_err(pool_failure)?;
-        let task = match scope::task_id(&client, &context, reference, Some(project_id)).await? {
+        let task = match scope::task_id(&client, &context, reference, Some(&project_id)).await? {
             Ok(id) => Uuid::parse_str(&id).map_err(raised)?,
             Err(error) => return Ok(failure(error)),
         };
@@ -840,7 +786,8 @@ async fn link_task_to_session(
             Ok(_) => Err(raised("link_task_to_session refused a resolved session")),
         },
         Ok(claims::LinkOutcome::TargetConflict { target }) => {
-            let reference = target_ref.unwrap_or(session_id);
+            let own = caller.to_string();
+            let reference = target_ref.unwrap_or(&own);
             Ok(json!({
                 "success": false,
                 "status": "error",
