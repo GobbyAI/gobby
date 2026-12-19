@@ -136,6 +136,18 @@ pub(super) fn start_in(
     apply_start(variables, event, plan, facts)
 }
 
+/// Record a Codex turn's task selection (task_tool_bindings.py:234-249). Returns whether the
+/// variables changed.
+#[cfg(test)]
+pub(super) fn begin_turn_in(
+    variables: &mut Map<String, Value>,
+    event: &HookEvent,
+    facts: &CheckoutFacts,
+) -> bool {
+    let _ = (variables, event, facts);
+    false
+}
+
 fn plan_start(variables: &Map<String, Value>, event: &HookEvent) -> StartPlan {
     let source = event.source.as_str();
     let execution = execution_id(event);
