@@ -104,6 +104,7 @@ pub use shell::{
 pub(crate) use syntax::ShellText;
 
 pub use canonical::ShellError;
+pub use git::rewrite::applies_rewritten_input;
 pub use launch::{LaunchVerdict, PythonParser, provider_launch_verdict};
 pub use mcp::normalize_mcp_fields;
 pub use notifications::normalize_notification_input;
