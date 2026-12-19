@@ -323,6 +323,154 @@ fn codex_lifecycle_keeps_wait_and_turn_evidence() {
     );
 }
 
+const COMMAND_APPROVAL: &str = "item/commandExecution/requestApproval";
+const FILE_APPROVAL: &str = "item/fileChange/requestApproval";
+const USER_INPUT: &str = "item/tool/requestUserInput";
+const ELICITATION: &str = "mcpServer/elicitation/request";
+const RESOLVED: &str = "serverRequest/resolved";
+
+fn app_event(method: &str, params: Value, data: Value) -> gobby_workflows::event::HookEvent {
+    use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
+
+    let mut event = HookEvent {
+        event_type: if method == RESOLVED {
+            HookEventType::Notification
+        } else {
+            HookEventType::BeforeTool
+        },
+        session_id: "session".into(),
+        source: SessionSource::Codex,
+        timestamp: time::OffsetDateTime::UNIX_EPOCH,
+        data: data.as_object().unwrap().clone(),
+        machine_id: None,
+        cwd: None,
+        user_id: None,
+        project_id: None,
+        task_id: None,
+        workflow_id: None,
+        metadata: Default::default(),
+        lifecycle: Default::default(),
+    };
+    gobby_ingress::adapters::codex::lifecycle::annotate_codex_app_event(
+        &mut event,
+        method,
+        params.as_object().unwrap(),
+    );
+    event
+}
+
+/// `serverRequest/resolved` names the JSON-RPC id, so the wait must open under it.
+#[test]
+fn codex_app_waits_open_under_the_json_rpc_id() {
+    use gobby_workflows::event::WaitKind;
+
+    let mut mismatches = Vec::new();
+    for (method, kind) in [
+        (COMMAND_APPROVAL, WaitKind::Approval),
+        (FILE_APPROVAL, WaitKind::Approval),
+        (USER_INPUT, WaitKind::Input),
+        (ELICITATION, WaitKind::Input),
+    ] {
+        let lifecycle = app_event(
+            method,
+            json!({"_gobby_request_id": "rpc", "itemId": "item"}),
+            json!({"turn_id": "turn", "item_id": "item"}),
+        )
+        .lifecycle;
+        if lifecycle.wait_token.as_deref() != Some("rpc") || lifecycle.wait_kind != Some(kind) {
+            mismatches.push((method, lifecycle.wait_token));
+        }
+    }
+    assert!(mismatches.is_empty(), "wait mismatches: {mismatches:?}");
+}
+
+#[test]
+fn codex_app_integer_request_id_matches_its_resolved_notification() {
+    use gobby_workflows::event::WaitResolution;
+
+    let opened = app_event(
+        COMMAND_APPROVAL,
+        json!({"_gobby_request_id": 7, "itemId": "item"}),
+        json!({"turn_id": "turn", "item_id": "item"}),
+    )
+    .lifecycle;
+    let resolved = app_event(
+        RESOLVED,
+        json!({"threadId": "session", "requestId": 7}),
+        json!({"threadId": "session", "requestId": 7}),
+    )
+    .lifecycle;
+    assert_eq!(
+        (
+            opened.wait_token.as_deref(),
+            resolved.wait_token.as_deref(),
+            resolved.wait_resolution,
+        ),
+        (Some("7"), Some("7"), Some(WaitResolution::Ambiguous))
+    );
+}
+
+#[test]
+fn codex_app_elicitation_without_its_own_id_opens_a_wait() {
+    use gobby_workflows::event::WaitKind;
+
+    let lifecycle = app_event(
+        ELICITATION,
+        json!({"_gobby_request_id": 7, "mode": "form"}),
+        json!({"turn_id": "turn", "item_id": ""}),
+    )
+    .lifecycle;
+    assert_eq!(
+        (
+            lifecycle.wait_token.as_deref(),
+            lifecycle.wait_kind,
+            lifecycle.request_id.as_deref(),
+        ),
+        (Some("7"), Some(WaitKind::Input), None)
+    );
+}
+
+#[test]
+fn codex_app_request_without_a_json_rpc_id_keeps_the_item_token() {
+    for method in [COMMAND_APPROVAL, FILE_APPROVAL, USER_INPUT, ELICITATION] {
+        for params in [json!({}), json!({"_gobby_request_id": null})] {
+            let lifecycle = app_event(
+                method,
+                params.clone(),
+                json!({"turn_id": "turn", "item_id": "item"}),
+            )
+            .lifecycle;
+            assert_eq!(
+                lifecycle.wait_token.as_deref(),
+                Some("item"),
+                "{method} {params}"
+            );
+            assert!(lifecycle.wait_kind.is_some(), "{method} {params}");
+        }
+    }
+}
+
+/// Tool starts and finishes pair by `request_id`, so the wait token must not replace it.
+#[test]
+fn codex_app_request_id_stays_the_item_id() {
+    for method in [COMMAND_APPROVAL, FILE_APPROVAL, USER_INPUT, ELICITATION] {
+        let opened = app_event(
+            method,
+            json!({"_gobby_request_id": "rpc", "itemId": "item"}),
+            json!({"turn_id": "turn", "item_id": "item"}),
+        )
+        .lifecycle;
+        let finished = app_event(
+            "item/completed",
+            json!({"item": {"id": "item"}}),
+            json!({"turn_id": "turn", "item_id": "item"}),
+        )
+        .lifecycle;
+        assert_eq!(opened.request_id.as_deref(), Some("item"), "{method}");
+        assert_eq!(opened.request_id, finished.request_id, "{method}");
+    }
+}
+
 #[test]
 fn codex_shared_tool_aliases_match_python() {
     use gobby_ingress::adapters::codex::shared::TOOL_MAP;
