@@ -20,16 +20,30 @@ POLICY = pilot_policy.load_policy()
 NO_CASE = "no_recorded_case"
 # The schema identity members that every new migration moves; the others compare as recorded.
 MIGRATED_MEMBERS = ("latest_version", "latest_checksum", "assets_root_hash")
+# The port of the recording's hub, as the recorded grant DSNs hold it.
+RECORDED_PORT = " port=60892"
+
+
+def _recorded_grant(case: Mapping[str, Any]) -> dict[str, Any]:
+    """The grant that ``case`` records; empty when it records none."""
+    body = (case.get("response") or {}).get("body")
+    grant = body.get("grant") if isinstance(body, dict) else None
+    return grant if isinstance(grant, dict) else {}
 
 
 def _recorded_identity(case: Mapping[str, Any]) -> dict[str, Any] | None:
     """The schema identity of the grant that ``case`` records, if it records one."""
-    body = (case.get("response") or {}).get("body")
-    grant = body.get("grant") if isinstance(body, dict) else None
-    return grant.get("schema_identity") if isinstance(grant, dict) else None
+    return _recorded_grant(case).get("schema_identity")
+
+
+def _recorded_dsn(case: Mapping[str, Any]) -> str | None:
+    """The hub DSN of the grant that ``case`` records, if it records one."""
+    postgres = (_recorded_grant(case).get("capabilities") or {}).get("postgres") or {}
+    return postgres.get("dsn")
 
 
 IDENTITY_CASES = [name for name, case in CASES.items() if _recorded_identity(case) is not None]
+DSN_CASES = [name for name, case in CASES.items() if _recorded_dsn(case) is not None]
 
 
 def _with_checkout_identity(case: dict[str, Any]) -> dict[str, Any]:
@@ -124,3 +138,71 @@ def test_replay_refuses_another_identity(name: str, member: str, tmp_path: Path)
     identity[member] = value + 1 if isinstance(value, int) else "0" * len(value)
     pointer = f"/body/grant/schema_identity/{member}"
     assert _refusal(name, identity, tmp_path).endswith(f"the answer differs at {[pointer]}")
+
+
+RUN_PORT = " port=61234"
+DSN_POINTER = "/body/grant/capabilities/postgres/dsn"
+
+
+class _DsnDaemon(_IdentityDaemon):
+    """Answers a case as recorded, with this checkout's identity and ``dsn`` as its hub DSN."""
+
+    def __init__(self, dsn: str, run_home: Path) -> None:
+        super().__init__(expected_schema_identity(), run_home)
+        self.dsn = dsn
+
+    def send(self, case: Mapping[str, Any]) -> Any:
+        response = super().send(case)
+        response["body"]["grant"]["capabilities"]["postgres"]["dsn"] = self.dsn
+        return response
+
+
+def _dsn_refusal(name: str, old: str, new: str, run_home: Path) -> str:
+    """Why the replay of ``name`` refuses its recorded DSN with ``old`` replaced by ``new``."""
+    dsn = _recorded_dsn(CASES[name])
+    assert dsn is not None and dsn.count(old) == 1, f"{name} records no single {old!r}"
+    try:
+        _replay(CASES[name], _DsnDaemon(dsn.replace(old, new), run_home))
+    except pilot_replay.ReplayMismatchError as error:
+        return str(error)
+    return ""
+
+
+@pytest.fixture
+def run_hub(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run whose hub listens on another port than the recording's."""
+    monkeypatch.setenv("DATABASE_URL", "postgresql://run@127.0.0.1:61234/run")
+
+
+def test_some_case_records_a_hub_dsn() -> None:
+    assert DSN_CASES, "no A1 case records a grant's hub DSN"
+
+
+@pytest.mark.usefixtures("run_hub")
+@pytest.mark.parametrize("name", DSN_CASES)
+def test_replay_accepts_the_run_hubs_port(name: str, tmp_path: Path) -> None:
+    assert _dsn_refusal(name, RECORDED_PORT, RUN_PORT, tmp_path) == ""
+
+
+@pytest.mark.usefixtures("run_hub")
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        pytest.param(RECORDED_PORT, RECORDED_PORT, id="recorded-port"),
+        pytest.param(
+            f"host=127.0.0.1{RECORDED_PORT}", f"host=127.0.0.2{RUN_PORT}", id="another-host"
+        ),
+    ],
+)
+@pytest.mark.parametrize("name", DSN_CASES)
+def test_replay_refuses_another_hub(name: str, old: str, new: str, tmp_path: Path) -> None:
+    refusal = _dsn_refusal(name, old, new, tmp_path)
+    assert refusal.endswith(f"the answer differs at {[DSN_POINTER]}")
+
+
+@pytest.mark.parametrize("name", DSN_CASES)
+def test_replay_keeps_the_recorded_port_without_a_run_hub(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    assert _dsn_refusal(name, RECORDED_PORT, RECORDED_PORT, tmp_path) == ""
