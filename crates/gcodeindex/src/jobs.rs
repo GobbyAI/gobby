@@ -4,6 +4,7 @@
 pub mod breaker;
 mod run;
 pub mod sync;
+pub mod sync_hub;
 
 use std::path::PathBuf;
 
