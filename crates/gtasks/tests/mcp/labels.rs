@@ -9,6 +9,7 @@
 //! the live-session label is admitted for an unspawned terminal session without Python's
 //! instruction-loaded gate (coordinator ruling c09988f7, a documented difference).
 
+use anyhow::Context;
 use gobby_core::mcp::ToolError;
 
 use super::update::{
@@ -466,6 +467,97 @@ fn label_writes_need_claim_authority_over_a_claimed_task() -> Result<()> {
     })
 }
 
+/// A label change waits for its caller's session row before it holds the caller's variables. An
+/// edit record locks the two in that order, so the opposite order could deadlock with it. The
+/// caller is admitted by a claim grant, whose read holds the variables until commit.
+#[test]
+fn label_changes_wait_for_the_session_before_holding_its_variables() -> Result<()> {
+    // Without a database this row fails; the shared helper would skip it.
+    database_url_for_tests()?;
+    with_database_url(async |url, mut client| {
+        seed_labels(&client, &json!([])).await?;
+        client
+            .execute(
+                "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+                 VALUES (gen_random_uuid(), $1::text::uuid, 'synthetic-claim-manager', $2, true)",
+                &[
+                    &LINK_PROJECT,
+                    &json!({
+                        "prompts": {"agent": "Synthetic."},
+                        "capabilities": ["manage_task_claims"],
+                        "workflows": {"rule_selectors": {}},
+                    }),
+                ],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2)",
+                &[
+                    &LINK_CALLER,
+                    &json!({"_agent_type": "synthetic-claim-manager"}),
+                ],
+            )
+            .await?;
+        let registry = update_registry(&url, &Vacated::new(true))?;
+
+        let gate = client.transaction().await?;
+        gate.query_one(
+            "SELECT id FROM sessions WHERE id = $1::text::uuid FOR UPDATE",
+            &[&LINK_CALLER],
+        )
+        .await?;
+        let probe = async {
+            let waited = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let waiting: bool = gate
+                        .query_one(
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                                AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                            &[],
+                        )
+                        .await?
+                        .get(0);
+                    if waiting {
+                        return Ok::<_, tokio_postgres::Error>(());
+                    }
+                    // test-quality: allow SLEEP_IN_TEST -- bounded poll for the label change to wait on the held session row
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            // SKIP LOCKED answers no row when the waiting change already holds it.
+            let variables = gate
+                .query_opt(
+                    "SELECT 1 FROM session_variables WHERE session_id = $1::text::uuid
+                     FOR UPDATE SKIP LOCKED",
+                    &[&LINK_CALLER],
+                )
+                .await;
+            gate.rollback().await?;
+            waited.context("the label change must wait on the held session row")??;
+            Ok::<_, anyhow::Error>(variables?.is_some())
+        };
+        let (variables_free, changed) = tokio::join!(
+            probe,
+            rest_call(
+                &registry,
+                "add_label",
+                session_context(LINK_CALLER, LINK_PROJECT),
+                json!({"task_id": "#1", "label": LIVE})
+            ),
+        );
+        let variables_free = variables_free?;
+        assert_eq!(changed, written(LINK_TASK));
+        assert_eq!(task_labels(&client, LINK_TASK).await?, Some(json!([LIVE])));
+        assert!(
+            variables_free,
+            "the label change held its caller's variables while it waited for the session row"
+        );
+        Ok(())
+    })
+}
+
 /// Adding or removing the live-session label needs a session context that resolves to an
 /// unspawned terminal session (`_live_session_label.py:47-76`); such a session changes it with
 /// no instruction-loaded gate (ruling c09988f7). `update_task` checks its caller's session for
@@ -645,4 +737,41 @@ fn security_review_removal_needs_the_operator_or_a_granted_seat_of_the_project()
         );
         Ok(())
     })
+}
+
+/// Python raises when it cannot read the session's role or the definition it names. Native
+/// raises one fixed text for both, never the storage error's, and writes nothing.
+#[test]
+fn a_label_change_raises_a_fixed_text_when_the_definition_cannot_be_read() -> Result<()> {
+    // Without a database this row fails; the shared helper would skip it.
+    database_url_for_tests()?;
+    for table in ["session_variables", "agent_definitions"] {
+        with_database_url(async |url, client| {
+            seed_labels(&client, &json!([REVIEW])).await?;
+            client
+                .batch_execute(&format!("ALTER TABLE {table} RENAME TO {table}_away"))
+                .await?;
+            let before = stored_labels(&client).await?;
+            let registry = update_registry(&url, &Vacated::new(true))?;
+            for (tool, request) in [
+                ("remove_label", json!({"task_id": "#3", "label": REVIEW})),
+                ("update_task", json!({"task_id": "#3", "labels": []})),
+            ] {
+                let caller = session_context(LABEL_PLAIN, LINK_PROJECT);
+                let raised = registry.call(TASKS, tool, caller, request).await;
+                assert!(
+                    matches!(
+                        &raised,
+                        Err(ToolError::Failed { code, message })
+                            if code == "EXECUTION_ERROR"
+                                && message == "The caller's definition could not be read"
+                    ),
+                    "{table} {tool}: {raised:?}"
+                );
+            }
+            assert_eq!(stored_labels(&client).await?, before);
+            Ok(())
+        })?;
+    }
+    Ok(())
 }

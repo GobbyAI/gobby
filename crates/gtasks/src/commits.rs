@@ -74,6 +74,8 @@ pub enum CommitError {
         details: Option<serde_json::Value>,
     },
     Git(String),
+    /// The scan could not read the history (`RuntimeError` in Python, which no tool catches).
+    History(String),
 }
 
 impl fmt::Display for CommitError {
@@ -81,7 +83,9 @@ impl fmt::Display for CommitError {
         match self {
             Self::Database(_) => f.write_str("PostgreSQL statement failed"),
             Self::Transaction(error) => error.fmt(f),
-            Self::Refused { message, .. } | Self::Git(message) => f.write_str(message),
+            Self::Refused { message, .. } | Self::Git(message) | Self::History(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -91,7 +95,7 @@ impl std::error::Error for CommitError {
         match self {
             Self::Database(error) => Some(error),
             Self::Transaction(error) => Some(error),
-            Self::Refused { .. } | Self::Git(_) => None,
+            Self::Refused { .. } | Self::Git(_) | Self::History(_) => None,
         }
     }
 }

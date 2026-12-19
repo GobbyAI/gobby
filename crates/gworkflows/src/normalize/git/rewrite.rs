@@ -22,7 +22,7 @@ pub(crate) static SIMPLE_WORD: LazyLock<Regex> =
 
 /// Whether the provider runs the rewritten tool input a rule returns. A provider that
 /// ignores the rewrite would run the command the CLI sent after its patch had been read.
-pub(crate) fn applies_rewritten_input(source: Option<SessionSource>) -> bool {
+pub fn applies_rewritten_input(source: Option<SessionSource>) -> bool {
     source == Some(SessionSource::Claude)
 }
 

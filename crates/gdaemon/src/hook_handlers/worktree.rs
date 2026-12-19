@@ -87,7 +87,7 @@ pub trait WorktreePorts: Sync {
         &self,
         project_id: Uuid,
         name: &str,
-    ) -> impl Future<Output = Option<Record>> + Send;
+    ) -> impl Future<Output = Effect<Option<Record>>> + Send;
     fn checkout_exists(&self, record: &Record) -> impl Future<Output = bool> + Send;
     fn read_checkout_head(
         &self,
@@ -196,7 +196,11 @@ pub async fn worktree_create(
         None
     };
     let existing = match project_id {
-        Some(id) => ports.find_branch(id, name).await,
+        // Python lets this failure out of the hook, so nothing is created.
+        Some(id) => ports
+            .find_branch(id, name)
+            .await
+            .map_err(|WorktreeFailure(message)| HandlerError::Handler { message })?,
         None => None,
     };
     if let Some(record) = &existing {

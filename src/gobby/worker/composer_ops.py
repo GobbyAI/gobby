@@ -55,6 +55,9 @@ async def _apply(
         try:
             terminal = manager.resolve_live_for_session_id(session_id)
         except Exception:
+            if needs_open_wait:
+                # False would read as "no wait is open", and the wait would be left open.
+                raise RuntimeError("composer terminal lookup failed") from None
             # The hook path treats a failed lookup as no terminal; no ids are logged here.
             return False
         if terminal is None:

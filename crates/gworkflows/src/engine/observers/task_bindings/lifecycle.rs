@@ -406,6 +406,23 @@ pub(super) fn complete_in(variables: &mut Map<String, Value>, event: &HookEvent)
     true
 }
 
+/// Completes the binding of a call the CLI denied, as a failure that returned nothing.
+/// Only the exact `source:call_id` key counts. An alias or an anonymous match could end a
+/// different call that is still running.
+pub fn complete_denied(variables: &mut Map<String, Value>, source: &str, call_id: &str) -> bool {
+    let Some(call) = variables
+        .get_mut(BINDINGS)
+        .and_then(|calls| calls.get_mut(format!("{source}:{call_id}")))
+        .filter(|call| is_true(call, "pending") && !is_true(call, "abandoned"))
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    call.insert("pending".into(), json!(false));
+    call.insert("background".into(), json!(false));
+    true
+}
+
 fn bindings(variables: &Map<String, Value>) -> Map<String, Value> {
     variables
         .get(BINDINGS)

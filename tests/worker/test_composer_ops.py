@@ -197,6 +197,28 @@ async def test_no_live_terminal_returns_false(composer_worker: ComposerWorker, o
     assert ledger.calls == []
 
 
+@pytest.mark.parametrize("op", sorted(OPS))
+async def test_a_failed_terminal_lookup_is_an_error_only_for_close_wait(
+    composer_worker: ComposerWorker, op: str
+) -> None:
+    """False would tell the caller that no wait is open, and the wait would stay open."""
+    owner, _, _, ledger = composer_worker
+    owner.terminal_manager.resolve_live_for_session_id.side_effect = RuntimeError(
+        f"MARKER {SESSION}"
+    )
+
+    response = await invoke_op(owner, op, _identity() | OPS[op][0])
+
+    assert ledger.calls == []
+    if op == "composer.close_wait":
+        assert response.error is not None, response
+        assert response.error.code == ErrorCode.OP_FAILED
+        assert response.error.message == "composer terminal lookup failed"
+    else:
+        assert response.error is None, response
+        assert response.result is False
+
+
 NO_LEDGER: list[Callable[[], object]] = [
     lambda: None,
     lambda: SimpleNamespace(write_coordinator=None),

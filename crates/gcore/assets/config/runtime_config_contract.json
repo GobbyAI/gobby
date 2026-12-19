@@ -2250,6 +2250,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 65536,
+      "description": "Largest content, in UTF-8 bytes, that POST /api/comms/attachment sends",
+      "key": "communications.attachment_max_bytes",
+      "machineExport": false,
+      "namespace": "communications",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": true,
       "key": "communications.auto_create_sessions",
       "machineExport": false,
