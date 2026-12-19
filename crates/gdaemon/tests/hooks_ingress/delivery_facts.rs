@@ -100,9 +100,10 @@ async fn deliver(
         None,
     );
     if let Some(run) = agent_run {
-        request
-            .headers_mut()
-            .insert(AGENT_RUN_HEADER, HeaderValue::from_static(run));
+        request.headers_mut().insert(
+            AGENT_RUN_HEADER,
+            HeaderValue::from_bytes(run.as_bytes()).expect("a header value"),
+        );
     }
     if let Some(probe) = probe {
         request
@@ -144,10 +145,13 @@ async fn a_delivery_carries_the_process_behind_its_socket() {
 #[tokio::test]
 async fn an_agent_run_header_is_carried_as_presence_and_skips_the_probe() {
     let probe = Arc::new(CountedProbe::default());
-    assert_eq!(
-        facts(Some("run-1"), Some(Arc::clone(&probe))).await,
-        (true, None)
-    );
+    for run in ["run-1", "rün-1"] {
+        assert_eq!(
+            facts(Some(run), Some(Arc::clone(&probe))).await,
+            (true, None),
+            "{run}"
+        );
+    }
     assert_eq!(
         probe.0.load(Ordering::SeqCst),
         0,

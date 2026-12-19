@@ -149,6 +149,35 @@ fn a_hold_taken_during_a_settling_scan_stays_held() {
 }
 
 #[test]
+fn a_hold_received_at_the_settling_holds_own_instant_stays_held() {
+    let manager = CompactionOwnership::default();
+    let clock = OffsetDateTime::UNIX_EPOCH;
+    let reader = GatedReader::default();
+    reader.answers(scan("old", false));
+    let mut older = event(HookEventType::SessionStart, "older");
+    assert_eq!(
+        ready(manager.route(&mut older, EpochScope::Local, clock, &reader)),
+        held()
+    );
+
+    let boundary = reader.gate();
+    let mut settling = event(HookEventType::BeforeAgent, "settling");
+    let mut scanning = manager.route(&mut settling, EpochScope::Local, clock, &reader);
+    assert!(pending(&mut scanning), "the settling scan is open");
+    let mut newer = event(HookEventType::SessionStart, "newer");
+    assert_eq!(
+        ready(manager.route(&mut newer, EpochScope::Local, clock, &reader)),
+        held()
+    );
+
+    boundary
+        .send(scan("first", true))
+        .expect("the scan still waits");
+    assert_eq!(ready(scanning), Ok(CompactionRoute::default()));
+    assert_eq!(settling.metadata["_compaction_hold_open"], json!(true));
+}
+
+#[test]
 fn first_holds_that_race_on_the_baseline_both_survive() {
     let manager = CompactionOwnership::default();
     let clock = OffsetDateTime::UNIX_EPOCH;

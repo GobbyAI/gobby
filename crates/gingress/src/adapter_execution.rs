@@ -60,6 +60,8 @@ impl fmt::Debug for AdmittedDelivery {
             .field("live_decision_id", &self.live_decision_id)
             .field("platform_session_id", &self.platform_session_id)
             .field("verified_agent", &self.verified_agent)
+            .field("agent_run", &self.agent_run)
+            .field("peer", &self.peer.as_ref().map(|_| "verified"))
             .field("scope", &self.scope)
             .field("hub", &self.hub)
             .field("deadline", &self.deadline)

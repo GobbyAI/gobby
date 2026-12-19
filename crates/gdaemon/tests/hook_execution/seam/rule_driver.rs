@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use super::super::{
     DENY_REASON, EXTERNAL, HUB, Hub, NODE, PROJECT, Recorder, Released, Reply, SESSION, allow,
-    decided, deny, staged, uuid,
+    decided, deny, staged, taken_audit_rows, uuid,
 };
 use super::{event, handles};
 
@@ -290,12 +290,7 @@ fn a_bypass_skips_the_rule_pass_and_never_the_doors_refusals() -> Result<()> {
         .session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let inner = Recorder::new(deny);
     let outcome = door
-        .evaluate(
-            &inner,
-            tool("Bash", json!({"command": "ls"})),
-            EpochScope::Local,
-            Some(uuid(SESSION)?),
-        )?
+        .evaluate(&inner, event(), EpochScope::Local, Some(uuid(SESSION)?))?
         .map_err(|error| anyhow::anyhow!("the driver failed: {error:?}"))?;
     assert_eq!(
         (outcome.response.decision, outcome.response.reason),
@@ -308,9 +303,18 @@ fn a_bypass_skips_the_rule_pass_and_never_the_doors_refusals() -> Result<()> {
         "the bypass reads the delivery's own session row"
     );
 
-    assert_eq!(door.decision(deny, unproven(false))?, blocked(HUB_CWD));
+    for kind in [HookEventType::BeforeTool, HookEventType::PermissionRequest] {
+        let mut call = tool("Bash", json!({"command": "ls"}));
+        call.event_type = kind;
+        assert_eq!(
+            door.decision(deny, call)?,
+            (HookDecision::Deny, Some(DENY_REASON.to_owned())),
+            "a bypass never skips the rules of a {kind:?}"
+        );
+    }
+    assert_eq!(door.decision(allow, unproven(false))?, blocked(HUB_CWD));
     assert_eq!(
-        door.decision(deny, wrapper("pre_tool_use"))?,
+        door.decision(allow, wrapper("pre_tool_use"))?,
         blocked(WRAPPER)
     );
     Ok(())
@@ -336,6 +340,40 @@ fn a_failed_rule_pass_is_never_an_allow_for_a_tool_call() -> Result<()> {
         door.decision(|| Err(DriverError::DefinitionsUnavailable), event())?,
         allowed(),
         "a prompt is not held for a failed pass"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_rule_pass_blocks_a_permission_request_with_one_audit_row() -> Result<()> {
+    let door = Door::new()?;
+    door.hub
+        .session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut permission = tool("Bash", json!({"command": "ls"}));
+    permission.event_type = HookEventType::PermissionRequest;
+    let inner = Recorder::new(|| Err(DriverError::DefinitionsUnavailable));
+    let outcome = door
+        .evaluate(&inner, permission, EpochScope::Local, Some(uuid(SESSION)?))?
+        .map_err(|error| anyhow::anyhow!("the driver failed: {error:?}"))?;
+    let reason =
+        "Workflow evaluation failed; blocking tool call for safety: DefinitionsUnavailable";
+    assert_eq!(
+        (outcome.response.decision, outcome.response.reason),
+        blocked(reason)
+    );
+    let audited: Vec<_> = taken_audit_rows(&door.hub)?
+        .into_iter()
+        .map(|[session, _, _, rule, _, tool, _, reason]| (session, rule, tool, reason))
+        .collect();
+    let text = |value: &str| Some(value.to_owned());
+    assert_eq!(
+        audited,
+        [(
+            text(SESSION),
+            text("hook-before-tool-safety"),
+            text("Bash"),
+            text(reason)
+        )]
     );
     Ok(())
 }

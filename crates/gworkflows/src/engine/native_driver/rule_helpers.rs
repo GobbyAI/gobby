@@ -64,9 +64,43 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
     /// Bind the factory of one delivery's inline MCP port. It is asked once per delivery, and
     /// the pass and its lifecycle share the port it answers.
     pub fn with_inline_mcp(
-        self,
-        _open: impl Fn(InlineMcpDelivery) -> Option<Box<dyn InlineMcp>> + Send + Sync + 'static,
+        mut self,
+        open: impl Fn(InlineMcpDelivery) -> Option<Box<dyn InlineMcp>> + Send + Sync + 'static,
     ) -> Self {
+        self.open_inline_mcp = Some(Box::new(open));
         self
+    }
+}
+
+/// The production helpers with one delivery's inline MCP port.
+pub(super) struct DeliveryHelpers<'a>(pub(super) Option<&'a dyn InlineMcp>);
+
+impl HelperHost for DeliveryHelpers<'_> {
+    fn task_id<'a>(
+        &'a self,
+        reference: &'a str,
+    ) -> crate::condition::rule_queries::QueryFuture<'a, Option<String>> {
+        RuleHelpers.task_id(reference)
+    }
+
+    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
+        RuleHelpers.rule_now()
+    }
+
+    fn has_function(&self, name: &str) -> bool {
+        RuleHelpers.has_function(name)
+    }
+
+    fn call<'a>(
+        &'a self,
+        context: HelperContext<'a>,
+        name: &'a str,
+        args: Args,
+    ) -> HelperFuture<'a> {
+        RuleHelpers.call(context, name, args)
+    }
+
+    fn inline_mcp(&self) -> Option<&dyn InlineMcp> {
+        self.0
     }
 }

@@ -352,6 +352,7 @@ pub struct CheckoutRoots {
 
 type OpenNodeCheckout = Box<dyn Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync>;
 type ReadRuleConfig = Box<dyn Fn() -> RuleConfig + Send + Sync>;
+type OpenInlineMcp = Box<dyn Fn(InlineMcpDelivery) -> Option<Box<dyn InlineMcp>> + Send + Sync>;
 
 pub struct NativeRuleDriver<S, T> {
     pass: PassDriver,
@@ -360,6 +361,7 @@ pub struct NativeRuleDriver<S, T> {
     definitions: DefinitionReads,
     lifecycle: Arc<dyn DriverLifecycle>,
     open_node_checkout: Option<OpenNodeCheckout>,
+    open_inline_mcp: Option<OpenInlineMcp>,
     rule_config: ReadRuleConfig,
     roots: Mutex<root_cache::RootCache>,
     sessions: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
@@ -383,6 +385,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             definitions,
             lifecycle,
             open_node_checkout: None,
+            open_inline_mcp: None,
             rule_config: Box::new(RuleConfig::default),
             roots: Mutex::default(),
             sessions: Mutex::default(),
@@ -572,6 +575,14 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                 .map(|queries| queries as &mut (dyn HelperQueries + Send)),
             release_bounds: config.release_bounds,
             variables_loaded: loaded,
+            inline_mcp: self.open_inline_mcp.as_ref().and_then(|open| {
+                open(InlineMcpDelivery {
+                    session_id,
+                    project,
+                    checkout_origin,
+                    deadline,
+                })
+            }),
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
@@ -708,9 +719,15 @@ struct Runner<'d, S, T> {
     release_bounds: ReleaseBounds,
     /// The session's variables loaded; a degraded load reconciles nothing (hooks.py:721).
     variables_loaded: bool,
+    /// The delivery's own port, which its passes and its late delivery share.
+    inline_mcp: Option<Box<dyn InlineMcp>>,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
+    fn inline_mcp(&self) -> Option<&dyn InlineMcp> {
+        self.inline_mcp.as_deref()
+    }
+
     fn stop_analysis_host(&self) -> Option<StopAnalysisHost<'_>> {
         self.stop_analysis
     }
