@@ -11,7 +11,8 @@ use tracing::Level;
 use tracing_subscriber::{Registry, layer::SubscriberExt};
 use uuid::Uuid;
 
-use super::{HANDOFF_DELIVERY_OP, HOP_FAILED_WARNING, WorkerOpsHandoff};
+use super::{HANDOFF_DELIVERY_OP, HOP_FAILED_WARNING, OwnedWorkerHandoff, WorkerOpsHandoff};
+use crate::front_door::hook_execution::lanes::WorkerHandoff;
 use crate::hook_handlers::{composer::provider_recovery::WakeBinding, test_support::event};
 use crate::lifecycle::worker_ops::{
     WorkerOpClient, WorkerOps,
@@ -221,6 +222,75 @@ async fn each_other_entry_sends_one_frame_with_its_entry_and_no_tool_fields() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_lanes_port_sends_each_entry_as_one_hop() {
+    let h = harness([
+        Answer::Reply(json!(true)),
+        Answer::Reply(json!(true)),
+        Answer::Reply(json!(true)),
+        Answer::Reply(json!(true)),
+    ]);
+    let handoff = hop(&h.ops);
+    let port: &dyn WorkerHandoff = &handoff;
+    let delivery = event(HookEventType::AfterTool);
+
+    port.after_tool(binding(), &delivery).await;
+    port.stop(binding()).await;
+    port.compact_boundary(binding()).await;
+    port.codex_compact_watch(binding()).await;
+
+    assert_eq!(
+        h.worker.frames(),
+        vec![
+            frame("after_tool", [json!(""), json!(""), Value::Null, json!({})]),
+            frame("stop", no_tool()),
+            frame("compact_boundary", no_tool()),
+            frame("codex_compact_watch", no_tool()),
+        ]
+    );
+}
+
+/// S-b2 binds the owned port once; a hop long after that still has its whole budget.
+#[tokio::test(start_paused = true)]
+async fn the_owned_port_takes_each_deadline_when_its_hop_starts() {
+    let h = harness([
+        Answer::Reply(json!(true)),
+        Answer::Reply(json!(true)),
+        Answer::Reply(json!(true)),
+        Answer::Reply(json!(false)),
+    ]);
+    let port: Arc<dyn WorkerHandoff> = Arc::new(OwnedWorkerHandoff {
+        worker: h.ops.clone(),
+    });
+    let delivery = event(HookEventType::AfterTool);
+    let records = Records::default();
+    let _logs = tracing::subscriber::set_default(Registry::default().with(records.clone()));
+
+    tokio::time::advance(Duration::from_secs(60)).await;
+    port.after_tool(binding(), &delivery).await;
+    port.stop(binding()).await;
+    port.compact_boundary(binding()).await;
+    port.codex_compact_watch(binding()).await;
+
+    assert_eq!(
+        h.worker.frames(),
+        vec![
+            frame("after_tool", [json!(""), json!(""), Value::Null, json!({})]),
+            frame("stop", no_tool()),
+            frame("compact_boundary", no_tool()),
+            frame("codex_compact_watch", no_tool()),
+        ]
+    );
+    assert!(
+        records
+            .all()
+            .iter()
+            .all(|(level, _)| !matches!(*level, Level::WARN | Level::ERROR)),
+        "{:?}",
+        records.all()
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_repeated_trigger_sends_again_because_dedup_is_pythons_claim() {
     let h = harness([Answer::Reply(json!(true)), Answer::Reply(json!(false))]);
 
@@ -233,7 +303,7 @@ async fn a_repeated_trigger_sends_again_because_dedup_is_pythons_claim() {
     );
 }
 
-/// One captured event: its level and every field as `name=value`.
+/// One captured event: its level, its `target=` and every field as `name=value`.
 type Record = (Level, Vec<String>);
 
 /// Every event's level and every field's value, as text.
@@ -264,13 +334,19 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Records {
         event: &tracing::Event<'_>,
         _context: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        let mut fields = Fields::default();
+        let mut fields = Fields(vec![format!("target={}", event.metadata().target())]);
         event.record(&mut fields);
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((*event.metadata().level(), fields.0));
     }
+}
+
+/// The `target=` field of an event this module logs, as opposed to the worker channel
+/// under it, which logs its own diagnostics for a lost reply.
+fn hop_target() -> String {
+    format!("target={}", module_path!().trim_end_matches("::tests"))
 }
 
 /// Security 8c: a failed hop returns, logs exactly one fixed warning, never retries,
@@ -296,7 +372,7 @@ async fn a_failed_or_lost_hop_logs_one_fixed_warning_and_never_retries() {
         let warnings: Vec<Vec<String>> = records
             .all()
             .into_iter()
-            .filter(|(level, _)| *level == Level::WARN)
+            .filter(|(level, fields)| *level == Level::WARN && fields.contains(&hop_target()))
             .map(|(_, fields)| fields)
             .collect();
         assert_eq!(warnings.len(), 1, "{answer:?}: {warnings:?}");

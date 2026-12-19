@@ -158,6 +158,19 @@ async def test_record_submit_adopts_only_a_native_terminal_as_the_hook_path_does
     assert ledger.submit_thread_loop is False
 
 
+@pytest.mark.parametrize("outcome", ["resumed", "abandoned", "ambiguous"])
+async def test_close_wait_passes_each_declared_outcome_through(
+    composer_worker: ComposerWorker, outcome: str
+) -> None:
+    owner, _, _, ledger = composer_worker
+
+    response = await invoke_op(owner, "composer.close_wait", _identity() | {"outcome": outcome})
+
+    assert response.error is None, response
+    assert response.result is True
+    assert ledger.calls == [("close_wait", (TERMINAL, outcome), {})]
+
+
 async def test_close_wait_with_no_open_wait_skips_the_terminal_and_returns_false(
     composer_worker: ComposerWorker,
 ) -> None:
