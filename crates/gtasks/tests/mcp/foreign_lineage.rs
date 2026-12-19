@@ -346,22 +346,29 @@ fn claim_task_refuses_a_task_its_descendant_owns() -> Result<()> {
             None,
             None,
         ))?;
-        for task in [CREATED_BY_CHILD, "lineage-foreign#2"] {
-            let claimed = call(
+        let claim = async |task: &str| {
+            call(
                 &registry,
                 "claim_task",
                 LINK_CALLER,
                 LINK_PROJECT,
                 json!({"task_id": task}),
             )
-            .await;
-            assert!(
-                claimed
-                    .as_ref()
-                    .map_or(true, |reply| reply.get("error").is_some()),
-                "{task}: {claimed:?}"
-            );
-        }
+            .await
+        };
+        // The id resolves in any project; the claim's own project check refuses it.
+        assert_eq!(
+            claim(CREATED_BY_CHILD).await?,
+            json!({
+                "error": "Cannot claim a task from a different project",
+                "task_project": FOREIGN_PROJECT,
+                "session_project": LINK_PROJECT,
+            })
+        );
+        // A `project#N` ref resolves only in the caller's project.
+        let scoped = claim("lineage-foreign#2").await?;
+        assert_eq!(scoped["success"], json!(false), "{scoped}");
+        assert_eq!(scoped["error_code"], json!("TASK_NOT_FOUND"), "{scoped}");
         let claimant: Option<String> = client
             .query_one(
                 "SELECT claimed_by_session_id::text FROM tasks WHERE id = $1::text::uuid",
