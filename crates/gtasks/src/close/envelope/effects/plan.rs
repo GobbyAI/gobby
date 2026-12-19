@@ -84,13 +84,13 @@ pub(in crate::close::envelope) async fn archive_terminal_plan(
                         Ok(())
                     })
                     .await;
-                if let Err(error) = result {
-                    tracing::warn!(target: "gobby.tasks", %task, %error, "could not remove archived plan coverage");
+                if result.is_err() {
+                    tracing::warn!(target: "gobby.tasks", %task, "could not remove archived plan coverage");
                 }
             }
         }
-        Err(error) => {
-            tracing::warn!(target: "gobby.tasks", %task, %error, "could not archive terminal plan");
+        Err(_) => {
+            tracing::warn!(target: "gobby.tasks", %task, "could not archive terminal plan");
         }
     }
 }

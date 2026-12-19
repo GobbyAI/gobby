@@ -22,13 +22,9 @@
 //! also beyond `u64` or below `i64`), `true` as `True`, and a float in Python's repr.
 //!
 //! Native answers where Python's differ:
-//! - bracket-leading text nested no deeper than 10,000 levels that `serde_json` refuses
-//!   for its nesting depth, which Python parses, fails a raw result closed as
-//!   `raw_result.unparsed_container` unless an explicit top-level success flag decides it;
-//! - an event's own output field holding such text is read as Python reads it, past
-//!   `serde_json`'s depth limit up to 10,000 levels counting the outer container;
-//! - one fixed ceiling of 10,000 levels, counting the outer container, applies to raw
-//!   result text and event output text alike: deeper text `serde_json` refuses for its
+//! - bracket-leading text is read as Python reads it, past `serde_json`'s depth limit, up
+//!   to one fixed ceiling of 10,000 levels, counting the outer container, in raw result
+//!   text and event output text alike: deeper text `serde_json` refuses for its
 //!   depth fails closed as `raw_result.unparsed_container` wherever Python parses it,
 //!   whatever top-level flag sits beside it (only `success: false`, a present `error` and
 //!   a `structuredContent` body reporting failure, which Python reads before any text,

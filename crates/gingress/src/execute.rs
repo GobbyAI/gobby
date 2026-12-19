@@ -21,7 +21,7 @@ use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_workflows::engine::driver::AdmissionRelease;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -36,6 +36,7 @@ use crate::hook_responses as answer;
 
 const ENVELOPE_HEADER: &str = "x-gobby-envelope-id";
 const SESSION_HEADER: &str = "x-gobby-session-id";
+const AGENT_RUN_HEADER: &str = "x-gobby-agent-run-id";
 const LIVE_HEADER: &str = "x-gobby-live-decision-id";
 const RESPONSE_CAPABILITY: &str = "hook-response.v1";
 const SUPPORTED_SOURCES: &str = "claude, grok, codex, droid, agy, git";
@@ -134,6 +135,17 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     // The claim renews from here, through queued admission, until its worker ends.
     let renewal = pending.lease.as_ref().map(Lease::renewal);
 
+    // Any value counts, as in Python (session_claim.py:40), even one that is not text. An
+    // agent run claims no session, so nothing needs its process.
+    let agent_run = headers
+        .get(AGENT_RUN_HEADER)
+        .is_some_and(|run| !run.is_empty());
+    let peer = if agent_run {
+        None
+    } else {
+        front_door::verified_socket_peer(&parts).await
+    };
+
     let session = header(headers, SESSION_HEADER)
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -168,6 +180,8 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         live_decision_id: live.map(str::to_owned),
         platform_session_id: session,
         verified_agent,
+        agent_run,
+        peer,
         scope,
         hub: hub
             .as_deref()
@@ -276,6 +290,10 @@ async fn settle(
             tracing::warn!(target: LOG, "retrying hook after rule evaluation timeout: {message}");
             release(claim).await;
             answer::retry("adapter_timeout")
+        }
+        Err(AdapterExecutionError::Forbidden { code }) => {
+            release(claim).await;
+            answer::json(StatusCode::FORBIDDEN, &json!({"code": code}))
         }
         Err(
             AdapterExecutionError::InvalidRequest { message }

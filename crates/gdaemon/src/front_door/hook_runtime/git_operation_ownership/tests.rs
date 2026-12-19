@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use gobby_workflows::engine::read_status_paths;
 use serde_json::json;
 
 use super::*;
@@ -101,6 +102,17 @@ impl GitOperationHost for Host {
             change(&mut state.lock().expect("lock fixture state").entries)?;
             rolled_back.notify_one();
             Ok(())
+        })
+    }
+
+    fn registered<'a>(
+        &'a self,
+        scope: GitOperationScope,
+        _root: &'a str,
+    ) -> BoxFut<'a, Result<bool, GitOperationError>> {
+        Box::pin(async move {
+            assert_eq!(scope, SCOPE);
+            Ok(true)
         })
     }
 

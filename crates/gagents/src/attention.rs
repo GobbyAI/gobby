@@ -259,7 +259,7 @@ pub struct AttentionStore {
 }
 
 struct StoreInner {
-    pool: Pool,
+    pool: Arc<Pool>,
     clock: Box<Clock>,
     publish: Box<Publisher>,
     cursor: Arc<Mutex<Cursor>>,
@@ -268,7 +268,7 @@ struct StoreInner {
 impl AttentionStore {
     /// Build attention storage for a runtime that supplies a frame publisher.
     pub fn with_frame_publisher(
-        pool: Pool,
+        pool: impl Into<Arc<Pool>>,
         clock: impl Fn() -> (DateTime<Utc>, Instant) + Send + Sync + 'static,
         publisher: Arc<dyn FramePublisher>,
     ) -> Self {
@@ -285,13 +285,13 @@ impl AttentionStore {
 
     /// `publish` receives complete agent-event frames in cursor order.
     pub fn new(
-        pool: Pool,
+        pool: impl Into<Arc<Pool>>,
         clock: impl Fn() -> (DateTime<Utc>, Instant) + Send + Sync + 'static,
         publish: impl Fn(Value) -> BoxFut<'static, ()> + Send + Sync + 'static,
     ) -> Self {
         Self {
             inner: Arc::new(StoreInner {
-                pool,
+                pool: pool.into(),
                 clock: Box::new(clock),
                 publish: Box::new(publish),
                 cursor: Arc::new(Mutex::new(Cursor {

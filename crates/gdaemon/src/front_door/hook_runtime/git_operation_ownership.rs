@@ -6,21 +6,23 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gobby_core::git_child::GitExit;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
-use gobby_workflows::engine::observers::{Read, task_bindings::complete_denied};
-use gobby_workflows::engine::{FactReads, read_status_paths};
+use gobby_workflows::engine::FactReads;
+use gobby_workflows::engine::observers::task_bindings::complete_denied;
 use gobby_workflows::evidence::receipt::BackgroundReceipt;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::hook_edit_owners::edit_call_key;
+use crate::hook_handlers::shell_receipts::{HOLD_REGISTRATION, dirty_digests};
 
+#[cfg(test)]
+mod hub_tests;
 #[cfg(test)]
 mod tests;
 
@@ -28,16 +30,12 @@ const OPERATIONS_VARIABLE: &str = "git_operation_ownership";
 const BINDINGS_VARIABLE: &str = "task_tool_bindings";
 const CALLS_VARIABLE: &str = "worktree_shell_calls";
 const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
-const STATUS_ARGS: &[&str] = &[
-    "-c",
-    "core.fsmonitor=false",
-    "--literal-pathspecs",
-    "--no-optional-locks",
-    "status",
-    "--porcelain=v1",
-    "-z",
-    "--untracked-files=all",
-];
+/// The status limit of `worktree_shell_attribution.py:76`. It covers the file digests too.
+const DIGESTS_TIMEOUT: Duration = Duration::from_secs(10);
+/// The `before` of a claim whose starting state could not be read and that follows no
+/// operation. It is never null, because finish, here and in Python, reads null as "no
+/// operation had started" and credits the call with every later change.
+const UNPROVEN_BEFORE: &str = "unavailable";
 
 /// The stored session and machine established by hook admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,12 +87,23 @@ pub trait GitOperationHost: Send + Sync {
         change: OperationChange<'static>,
     ) -> BoxFut<'static, Result<(), GitOperationError>>;
 
+    /// Whether `root` is an active checkout of the stored session's project on its machine.
+    /// An error is no answer, so the caller refuses; `false` means it skips the folder.
+    fn registered<'a>(
+        &'a self,
+        scope: GitOperationScope,
+        root: &'a str,
+    ) -> BoxFut<'a, Result<bool, GitOperationError>>;
+
     fn operation_identity<'a>(
         &'a self,
         scope: GitOperationScope,
         root: &'a str,
     ) -> BoxFut<'a, Result<Option<String>, GitOperationError>>;
 
+    /// The changed paths of `root`, or `None` when they cannot be read. It reads this
+    /// machine's files, so callers run `operation_identity` first, which refuses a session
+    /// on another machine.
     fn worktree_digests<'a>(
         &'a self,
         scope: GitOperationScope,
@@ -200,6 +209,43 @@ impl GitOperationHost for HubGitOperationHost<'_> {
         })
     }
 
+    fn registered<'a>(
+        &'a self,
+        scope: GitOperationScope,
+        root: &'a str,
+    ) -> BoxFut<'a, Result<bool, GitOperationError>> {
+        Box::pin(async move {
+            self.require_scope(scope)?;
+            tokio::time::timeout_at(self.deadline.into(), async {
+                let client = self
+                    .pool
+                    .get()
+                    .await
+                    .map_err(|_| GitOperationError::Unavailable)?;
+                let project: Option<Uuid> = client
+                    .query_opt(
+                        "SELECT project_id FROM sessions WHERE id = $1 AND machine_id = $2",
+                        &[&scope.session_id, &scope.machine_id],
+                    )
+                    .await
+                    .map_err(|_| GitOperationError::Unavailable)?
+                    .ok_or(GitOperationError::Unavailable)?
+                    .try_get(0)
+                    .map_err(|_| GitOperationError::Unavailable)?;
+                let Some(project) = project else {
+                    return Ok(false);
+                };
+                client
+                    .query_one(HOLD_REGISTRATION, &[&scope.machine_id, &project, &root])
+                    .await
+                    .and_then(|row| row.try_get(0))
+                    .map_err(|_| GitOperationError::Unavailable)
+            })
+            .await
+            .map_err(|_| GitOperationError::Unavailable)?
+        })
+    }
+
     fn operation_identity<'a>(
         &'a self,
         scope: GitOperationScope,
@@ -227,29 +273,13 @@ impl GitOperationHost for HubGitOperationHost<'_> {
             let timeout = self
                 .deadline
                 .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(10));
-            let Ok(output) = self.reads.git(root, STATUS_ARGS, timeout).await else {
-                return Ok(None);
-            };
-            if output.status != GitExit::Code(0) {
-                return Ok(None);
-            }
-            let Some(paths) = read_status_paths(&output.stdout) else {
-                return Ok(None);
-            };
-            let mut fingerprints = self.reads.file_fingerprints(root, &paths).await;
-            Ok(Some(
-                paths
-                    .into_iter()
-                    .map(|path| {
-                        let digest = match fingerprints.remove(&path) {
-                            Some(Read::Available(digest)) => digest,
-                            _ => None,
-                        };
-                        (path, digest)
-                    })
-                    .collect(),
-            ))
+                .min(DIGESTS_TIMEOUT);
+            Ok(
+                match tokio::time::timeout(timeout, dirty_digests(root.to_owned())).await {
+                    Ok(Ok(digests)) => digests,
+                    _ => None,
+                },
+            )
         })
     }
 
@@ -396,17 +426,22 @@ impl<'a> GitOperationOwnership<'a> {
             return Ok(());
         }
         let started_at = (OffsetDateTime::now_utc() - OffsetDateTime::UNIX_EPOCH).as_seconds_f64();
-        let mut identities = Vec::with_capacity(roots.len());
+        let mut registered = Vec::with_capacity(roots.len());
         for &root in roots {
+            if self.host.registered(scope, root).await? {
+                registered.push(root);
+            }
+        }
+        if registered.is_empty() {
+            return Ok(());
+        }
+        let mut identities = Vec::with_capacity(registered.len());
+        for root in registered {
             identities.push((root, self.host.operation_identity(scope, root).await?));
         }
         let mut snapshots = Vec::with_capacity(identities.len());
         for (root, identity) in identities {
-            let Some(hashes) = self.host.worktree_digests(scope, root).await? else {
-                return Err(GitOperationError::Refused(format!(
-                    "Cannot inspect Git operation input paths in {root}."
-                )));
-            };
+            let hashes = self.host.worktree_digests(scope, root).await?;
             snapshots.push((root, identity, hashes));
         }
         let mut rollback = BeginRollback {
@@ -446,10 +481,16 @@ impl<'a> GitOperationOwnership<'a> {
                                 .ok_or(GitOperationError::Unavailable)?,
                             None => json!(started_at),
                         };
+                        let before = match hashes {
+                            Some(_) => identity.as_deref(),
+                            None => Some(identity.as_deref().unwrap_or(UNPROVEN_BEFORE)),
+                        };
                         let entry = json!({
                             "call_id": execution_id, "pending": true, "started_at": started_at,
-                            "before": identity, "before_hashes": hashes,
-                            "continuing": continuation.is_some(), "previous": continuation,
+                            "before": before,
+                            "before_hashes": hashes.as_ref().unwrap_or(&DirtyHashes::new()),
+                            "continuing": hashes.is_some() && continuation.is_some(),
+                            "previous": continuation,
                         });
                         rollback.published.insert((*root).to_owned(), entry.clone());
                         entries.insert((*root).to_owned(), entry);
@@ -535,7 +576,12 @@ impl<'a> GitOperationOwnership<'a> {
             if !pending_call(&entry, execution_id) {
                 continue;
             }
-            let identity = self.host.operation_identity(scope, &root).await?;
+            // A folder that is no longer registered loses its claim, so it blocks no later call.
+            let identity = if self.host.registered(scope, &root).await? {
+                self.host.operation_identity(scope, &root).await?
+            } else {
+                None
+            };
             let proven = entry.get("before").is_none_or(Value::is_null)
                 || entry.get("continuing") == Some(&Value::Bool(true));
             let mut completed = None;

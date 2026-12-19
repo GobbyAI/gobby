@@ -50,6 +50,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
+#[path = "hooks_ingress/delivery_facts.rs"]
+mod delivery_facts;
 #[path = "hooks_ingress/door_composition.rs"]
 mod door_composition;
 

@@ -1,9 +1,10 @@
-//! The code-index registration (#26937): the maintenance pass overlays its existing worker row
-//! and the sync worker declares its own generation group, both gated by the code-index family
-//! and the CP-WAVE3-CUT. On code defaults the family is not Native, so a lease binds neither
-//! and nothing of either runs.
+//! The code-index registration (#26937, #26944): the maintenance pass overlays its existing
+//! worker row, and the sync worker and the edit trigger each declare their own generation
+//! group, all gated by the code-index family and the CP-WAVE3-CUT. On code defaults the family
+//! is not Native, so a lease binds none of them and nothing of them runs.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use gobby_codeindex::jobs::native as code_index;
 
@@ -80,8 +81,41 @@ fn sync_worker_declares_its_own_generation_group_behind_the_cut() {
     );
 }
 
+/// Hub only: the trigger indexes through the hub's own disk, and only the hub's hook path
+/// notifies it.
 #[test]
-fn code_defaults_bind_neither_code_index_step() {
+fn edit_trigger_declares_its_own_hub_group_behind_the_cut() {
+    let entry = registration(code_index::TRIGGER_STEP);
+
+    assert_eq!(
+        (entry.group, entry.family, entry.hub_only),
+        ("code-index-edit-trigger", Some("code_index"), true)
+    );
+    assert_eq!(entry.cut.as_ref().map(|cut| cut.id), Some("CP-WAVE3-CUT"));
+    let spec = (entry.spec.expect("a generation group"))();
+    assert_eq!(spec.group, entry.group);
+    assert_eq!(spec.origin, GroupOrigin::GenerationNative);
+    assert!(spec.hub_only, "the group's own row is hub only too");
+    assert_eq!(
+        (spec.cadence.first_run, spec.cadence.next),
+        (Duration::ZERO, Duration::from_secs(5))
+    );
+    assert_eq!(
+        spec.segments,
+        [SegmentSpec::Native {
+            step: code_index::TRIGGER_STEP.to_owned(),
+            skip_rest_on_error: false,
+            error_scope: "pass".to_owned(),
+        }]
+    );
+    assert!(
+        groups().iter().all(|row| row.group != entry.group),
+        "the worker inventory has no trigger row to overlay"
+    );
+}
+
+#[test]
+fn code_defaults_bind_no_code_index_step() {
     let families = super::super::native_families(&activation_plan(FAMILIES, &BTreeMap::new()));
     assert!(
         !families.contains(code_index::FAMILY),
@@ -100,7 +134,11 @@ fn code_defaults_bind_neither_code_index_step() {
             None,
         );
         let bound = registry.bound_natives();
-        for step in [code_index::MAINTENANCE_STEP, code_index::SYNC_STEP] {
+        for step in [
+            code_index::MAINTENANCE_STEP,
+            code_index::SYNC_STEP,
+            code_index::TRIGGER_STEP,
+        ] {
             assert!(
                 !bound.iter().any(|name| name == step),
                 "{step} stays unbound on code defaults ({mode:?})"

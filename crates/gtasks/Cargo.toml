@@ -113,3 +113,7 @@ path = "tests/close_decision.rs"
 [[test]]
 name = "close_snapshot"
 path = "tests/close_snapshot.rs"
+
+[[test]]
+name = "landing_freeze"
+path = "tests/landing_freeze.rs"

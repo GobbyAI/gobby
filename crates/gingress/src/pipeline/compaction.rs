@@ -1,6 +1,7 @@
 //! Per-manager state for deferred Claude compaction deliveries.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_sessions::{
@@ -61,7 +62,7 @@ pub struct VerifiedPostCompact {
 
 #[derive(Default)]
 pub struct CompactionOwnership {
-    sessions: HashMap<CompactionKey, SessionState>,
+    sessions: Mutex<HashMap<CompactionKey, SessionState>>,
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -77,9 +78,14 @@ struct SessionState {
     start: Option<HookEvent>,
     post: Option<(HookEvent, OffsetDateTime)>,
     held_since: Option<OffsetDateTime>,
+    /// Counts the holds taken, so two holds received at one instant stay distinct.
+    holds: u64,
     verified: Option<String>,
     unknown_since: Option<OffsetDateTime>,
-    manual_pre_ran: bool,
+    /// When the hook behind this baseline was received. None once the session has settled.
+    baseline_at: Option<OffsetDateTime>,
+    /// The manual PreCompacts run since the last settle.
+    manual_pres: u64,
 }
 
 const GRACE: Duration = Duration::seconds(120);
@@ -116,8 +122,13 @@ fn has_transcript(event: &HookEvent) -> bool {
 }
 
 impl CompactionOwnership {
+    /// The sessions' states, for bookkeeping only: no scan runs under this lock.
+    fn sessions(&self) -> MutexGuard<'_, HashMap<CompactionKey, SessionState>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn route<'a>(
-        &'a mut self,
+        &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
         received_at: OffsetDateTime,
@@ -132,7 +143,7 @@ impl CompactionOwnership {
     }
 
     pub(super) fn route_in_project<'a>(
-        &'a mut self,
+        &'a self,
         event: &'a mut HookEvent,
         scope: EpochScope,
         project: Option<Uuid>,
@@ -157,34 +168,50 @@ impl CompactionOwnership {
             ) || (event.event_type == HookEventType::SessionStart
                 && event.data.get("source").and_then(Value::as_str) == Some("compact"));
             if compaction {
-                let state = match self.sessions.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let baseline = if matches!(scope, EpochScope::Remote(_)) {
-                            None
-                        } else if has_transcript(event) {
-                            reader.scan(event, BoundaryQuery::Newest).await?
-                        } else {
-                            Some(BoundaryScan {
-                                newest: None,
-                                fresh: false,
-                            })
-                        };
-                        let state = match baseline {
-                            Some(scan) => SessionState {
-                                verified: scan.newest,
-                                ..Default::default()
-                            },
-                            None => SessionState {
-                                unknown_since: Some(received_at.saturating_sub(
-                                    Duration::nanoseconds(i64::from(
-                                        received_at.nanosecond() % 1_000_000,
-                                    )),
-                                )),
-                                ..Default::default()
-                            },
-                        };
-                        entry.insert(state)
+                let known = self.sessions().contains_key(&key);
+                let first = if known {
+                    None
+                } else {
+                    let baseline = if matches!(scope, EpochScope::Remote(_)) {
+                        None
+                    } else if has_transcript(event) {
+                        reader.scan(event, BoundaryQuery::Newest).await?
+                    } else {
+                        Some(BoundaryScan {
+                            newest: None,
+                            fresh: false,
+                        })
+                    };
+                    Some(match baseline {
+                        Some(scan) => SessionState {
+                            verified: scan.newest,
+                            baseline_at: Some(received_at),
+                            ..Default::default()
+                        },
+                        None => SessionState {
+                            unknown_since: Some(received_at.saturating_sub(Duration::nanoseconds(
+                                i64::from(received_at.nanosecond() % 1_000_000),
+                            ))),
+                            baseline_at: Some(received_at),
+                            ..Default::default()
+                        },
+                    })
+                };
+                // Routes can race on the first baseline. The earliest hook's stays, since a
+                // later scan can already see the boundary the session has yet to settle.
+                let mut sessions = self.sessions();
+                let state = match sessions.entry(key) {
+                    Entry::Vacant(entry) => entry.insert(first.unwrap_or_default()),
+                    Entry::Occupied(entry) => {
+                        let state = entry.into_mut();
+                        if let Some(first) = first
+                            && state.baseline_at > first.baseline_at
+                        {
+                            state.verified = first.verified;
+                            state.unknown_since = first.unknown_since;
+                            state.baseline_at = first.baseline_at;
+                        }
+                        state
                     }
                 };
                 if event.event_type == HookEventType::PreCompact
@@ -193,7 +220,7 @@ impl CompactionOwnership {
                         .get("trigger")
                         .is_some_and(|trigger| trigger.as_str() != Some("auto"))
                 {
-                    state.manual_pre_ran = true;
+                    state.manual_pres += 1;
                     return Ok(Default::default());
                 }
                 match event.event_type {
@@ -202,7 +229,8 @@ impl CompactionOwnership {
                     HookEventType::PostCompact => state.post = Some((event.clone(), received_at)),
                     _ => return Ok(Default::default()),
                 }
-                state.held_since = Some(received_at);
+                state.held_since = state.held_since.max(Some(received_at));
+                state.holds += 1;
                 return Ok((
                     CompactionRoute {
                         held: true,
@@ -211,25 +239,35 @@ impl CompactionOwnership {
                     None,
                 ));
             }
-            let Some(state) = self.sessions.get_mut(&key) else {
-                return Ok(Default::default());
-            };
-            let Some(held_since) = state.held_since else {
-                return Ok(Default::default());
-            };
-            let waiting = received_at - held_since < GRACE;
-            // A remote path can coincide with a readable hub path. Do not pass
-            // it to the local guarded reader under any circumstances.
-            let scan = if matches!(scope, EpochScope::Local) && has_transcript(event) {
+            let held = self.sessions().get(&key).and_then(|state| {
                 let query = state.unknown_since.map_or_else(
                     || BoundaryQuery::After(state.verified.clone()),
                     BoundaryQuery::Since,
                 );
+                Some((state.held_since?, state.holds, state.manual_pres, query))
+            });
+            let Some((held_since, holds, manual_pres, query)) = held else {
+                return Ok(Default::default());
+            };
+            // A remote path can coincide with a readable hub path. Do not pass
+            // it to the local guarded reader under any circumstances.
+            let scan = if matches!(scope, EpochScope::Local) && has_transcript(event) {
                 reader.scan(event, query).await?
             } else {
                 None
             };
-            let Some(scan) = scan.filter(|scan| scan.fresh || !waiting) else {
+            let mut sessions = self.sessions();
+            let Some(state) = sessions
+                .get_mut(&key)
+                .filter(|state| state.held_since.is_some())
+            else {
+                // Another route settled this hold during the scan.
+                return Ok(Default::default());
+            };
+            // A hold taken during the scan is left for a later event to settle.
+            let renewed = state.holds != holds;
+            let waiting = renewed || received_at - held_since < GRACE;
+            let Some(scan) = scan.filter(|scan| !renewed && (scan.fresh || !waiting)) else {
                 if waiting {
                     event
                         .metadata
@@ -237,7 +275,8 @@ impl CompactionOwnership {
                 }
                 return Ok(Default::default());
             };
-            let pre = state.pre.take().filter(|_| !state.manual_pre_ran);
+            // A manual run that came after the scan began counts for the next settle.
+            let pre = state.pre.take().filter(|_| manual_pres == 0);
             let post = state.post.take();
             let verified_post = if scan.fresh
                 && let Some((_, received_at)) = &post
@@ -252,8 +291,9 @@ impl CompactionOwnership {
             };
             let lifecycle = [pre, state.start.take(), post.map(|(event, _)| event)];
             state.held_since = None;
-            state.manual_pre_ran = false;
+            state.manual_pres -= manual_pres;
             state.unknown_since = None;
+            state.baseline_at = None;
             state.verified = scan.newest.or_else(|| state.verified.take());
             let replays = if scan.fresh {
                 lifecycle

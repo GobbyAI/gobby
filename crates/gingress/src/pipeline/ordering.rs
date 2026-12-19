@@ -187,7 +187,7 @@ impl HookManager {
     }
 
     pub fn dispatch<'a>(
-        &'a mut self,
+        &'a self,
         ports: &'a DispatchPorts<'a>,
         delivery: AdmittedDelivery<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {

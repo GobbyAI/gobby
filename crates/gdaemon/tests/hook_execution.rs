@@ -664,6 +664,8 @@ impl Delivery {
             live_decision_id: self.live.clone(),
             platform_session_id: self.header.clone(),
             verified_agent: self.agent.clone(),
+            agent_run: false,
+            peer: None,
             scope: self.scope,
             hub: self.hub,
             deadline: self.deadline,

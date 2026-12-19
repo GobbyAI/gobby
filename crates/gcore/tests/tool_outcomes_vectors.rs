@@ -15,12 +15,12 @@
 //! - [`PARSE_CASES`] and the nesting-depth tests: JSON text Python's `json.loads` reads
 //!   and `serde_json` refuses. Bare `NaN`, `Infinity` and `-Infinity` and lone surrogate
 //!   escapes classify as Python does, a bare non-finite token in a wrapper's error field
-//!   is a present error, look-alikes inside string literals stay intact, bracket-leading
-//!   text `serde_json` refuses for its nesting depth fails a raw result closed, and an
-//!   event's output field holding such text takes Python's answer up to 10,000 levels and
-//!   fails closed past them, where Python may still answer, as raw result text past
-//!   them does whatever integer it holds; the depths around `serde_json`'s limit are
-//!   pinned on both paths, and so is the edge at 10,000 and 10,001 levels;
+//!   is a present error, look-alikes inside string literals stay intact, and
+//!   bracket-leading text `serde_json` refuses for its nesting depth takes Python's answer
+//!   in a raw result and in an event's output field alike up to 10,000 levels and fails
+//!   closed past them, where Python may still answer, whatever integer it holds; the
+//!   depths around `serde_json`'s limit are pinned on both paths, and so is the edge at
+//!   10,000 and 10,001 levels;
 //! - the beyond-`f64` integer tests: integer text beyond `f64` in JSON text reads as
 //!   Python's big int on both paths, in any value position;
 //! - [`SPELLING_CASES`]: Python's answers where its reading of a number or its `str()`
@@ -882,13 +882,13 @@ type DeepTextCell = (String, String, Value, Option<Value>);
 /// on both paths: integer text of more than 4,300 digits, which Python's `int()` refuses,
 /// makes it plain text, so a raw result keeps its default success and the event has no
 /// signal, whether the integer comes before or after the nesting; without such an integer
-/// a raw result fails closed as `raw_result.unparsed_container`, as `serde_json` refuses
-/// the nesting. From 10,001 levels the text fails closed on both paths, as
-/// `raw_result.unparsed_container` and `event.unparsed_container` with no trust written,
-/// whatever the flag beside the arrays and whatever integer the text holds, before or
-/// after the nesting. Python parses such text up to its stack limit, which moves with
-/// the calling thread and the host, and reads it as plain text where its `int()` refuses
-/// the integer, so past 10,000 levels the port fails closed where Python answers.
+/// the flag beside the arrays decides a raw result, as in Python. From 10,001 levels the
+/// text fails closed on both paths, as `raw_result.unparsed_container` and
+/// `event.unparsed_container` with no trust written, whatever the flag beside the arrays
+/// and whatever integer the text holds, before or after the nesting. Python parses such
+/// text up to its stack limit, which moves with the calling thread and the host, and reads
+/// it as plain text where its `int()` refuses the integer, so past 10,000 levels the port
+/// fails closed where Python answers.
 #[test]
 fn raw_text_past_ten_thousand_levels_fails_closed_like_event_text_whatever_integer_it_holds() {
     let default_success = json!({"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"});
@@ -928,7 +928,12 @@ fn raw_text_past_ten_thousand_levels_fails_closed_like_event_text_whatever_integ
             cells.push((
                 format!("{depth} with no integer, beside success {success}"),
                 nested_beside_success(success, arrays),
-                unparsed_container(),
+                if arrays < 10_000 {
+                    let status = if success { "succeeded" } else { "failed" };
+                    json!({"status": status, "exit_code": null, "provenance": "tool_output.json.success"})
+                } else {
+                    unparsed_container()
+                },
                 None,
             ));
         }
@@ -967,61 +972,79 @@ fn raw_text_past_ten_thousand_levels_fails_closed_like_event_text_whatever_integ
     );
 }
 
-/// Bracket-leading text that `serde_json` refuses for its nesting depth fails closed
-/// wherever a raw result holds it: as the whole result, under a nested field, or as a
-/// wrapper's single text block. Python parses 130-deep text and reads its flag, so every
-/// such case differs from Python: the success case in its status, and each failure case
-/// in its provenance (Python's is `tool_output.json.success`,
-/// `tool_output.result.json.success` or `raw_result.wrapped_failure`). An explicit
-/// top-level success flag stays authoritative beside such text, as in Python. Text that
-/// is not JSON to Python either stays a plain string, as in Python. A wrapper's single
-/// block without a text type is read for its body as in Python, so its depth-refused text
-/// fails closed too, where Python answers `raw_result.wrapped_failure`.
+/// Bracket-leading text that `serde_json` refuses for its nesting depth is read as Python
+/// reads it wherever a raw result holds it: as the whole result, under a nested field, or
+/// as a wrapper's single text block, typed or not. Each expectation is Python's answer, so
+/// a failure flag inside such text still fails the result, in a wrapper's block up to
+/// 10,000 levels. An explicit top-level success flag stays authoritative beside such text.
+/// Text that is not JSON to Python either, unterminated nesting included, stays a plain
+/// string.
 #[test]
-fn container_text_refused_for_its_depth_fails_as_an_unparsed_container() {
+fn raw_container_text_past_the_serde_json_depth_limit_takes_pythons_answer() {
+    let outcome = |status: &str, provenance: &str| json!({"status": status, "exit_code": null, "provenance": provenance});
     let deep_failure = nested_beside_success(false, 130);
-    let default_success = json!({"status": "succeeded", "exit_code": null, "provenance": "raw_result.default_success"});
+    let default_success = outcome("succeeded", "raw_result.default_success");
     let cases = [
         (
             "130 deep beside success false",
             Value::String(deep_failure.clone()),
-            unparsed_container(),
+            outcome("failed", "tool_output.json.success"),
         ),
         (
             "130 deep beside success true",
             Value::String(nested_beside_success(true, 130)),
-            unparsed_container(),
+            outcome("succeeded", "tool_output.json.success"),
         ),
         (
             "130 deep after leading whitespace",
             Value::String(format!(" \n{deep_failure}")),
-            unparsed_container(),
+            outcome("failed", "tool_output.json.success"),
         ),
         (
             "bracket-leading log line",
             json!("[INFO] build ok"),
             default_success.clone(),
         ),
+        (
+            "130 levels unterminated",
+            Value::String("[".repeat(130)),
+            default_success.clone(),
+        ),
+        (
+            "10,000 levels unterminated",
+            Value::String("[".repeat(10_000)),
+            default_success.clone(),
+        ),
         ("brace-leading text", json!("{not json"), default_success),
+        (
+            "10,000 levels beside success false in a wrapper's single text block",
+            json!({"isError": false, "content": [{"type": "text", "text": nested_beside_success(false, 9_999)}]}),
+            outcome("failed", "raw_result.wrapped_failure"),
+        ),
+        (
+            "10,000 levels beside success false in a wrapper's untyped single block",
+            json!({"isError": false, "content": [{"text": nested_beside_success(false, 9_999)}]}),
+            outcome("failed", "raw_result.wrapped_failure"),
+        ),
         (
             "130 deep under a nested field",
             json!({"result": deep_failure}),
-            unparsed_container(),
+            outcome("failed", "tool_output.result.json.success"),
         ),
         (
             "130 deep in a wrapper's single text block",
             json!({"isError": false, "content": [{"type": "text", "text": deep_failure}]}),
-            unparsed_container(),
+            outcome("failed", "raw_result.wrapped_failure"),
         ),
         (
             "130 deep in a wrapper's untyped single block",
             json!({"isError": false, "content": [{"text": deep_failure}]}),
-            unparsed_container(),
+            outcome("failed", "raw_result.wrapped_failure"),
         ),
         (
             "130 deep under a nested field beside an explicit success flag",
             json!({"success": true, "result": deep_failure}),
-            json!({"status": "succeeded", "exit_code": null, "provenance": "tool_output.success"}),
+            outcome("succeeded", "tool_output.success"),
         ),
     ];
     let mismatches: Vec<String> = cases
@@ -1074,66 +1097,55 @@ fn flag_beside_text(flag: (&str, &Value), place: &str, text: &str, flag_first: b
 /// up to 60,000 arrays it answers from the flag, and at 100,000 arrays it raises
 /// `RecursionError`. In those places text past 10,000 levels fails closed as
 /// `raw_result.unparsed_container` whatever the flag says, which is stricter than Python
-/// from 10,001 levels up to its stack limit. At 10,000 levels a failure flag decides, as
-/// in Python, and so does `success: true`; a success `isError` or `exit_code` beside text
-/// `serde_json` refuses for its depth fails closed, as it does at 130 levels. The flag's
-/// key coming before or after the text's key changes nothing.
+/// from 10,001 levels up to its stack limit. At 10,000 levels the flag decides, as in
+/// Python. The flag's key coming before or after the text's key changes nothing.
 #[test]
 fn raw_object_flag_beside_text_past_ten_thousand_levels_fails_closed_where_python_parses_the_text()
 {
     fn outcome(status: &str, exit_code: Option<i64>, provenance: &str) -> Value {
         json!({"status": status, "exit_code": exit_code, "provenance": provenance})
     }
-    // The flag, Python's answer, whether Python parses the text beside it, and the answer
-    // wanted at 10,000 levels where Python parses it.
+    // The flag, Python's answer, and whether Python parses the text beside it.
     let flags = [
         (
             ("success", json!(true)),
             outcome("succeeded", None, "tool_output.success"),
             true,
-            outcome("succeeded", None, "tool_output.success"),
         ),
         (
             ("success", json!(false)),
             outcome("failed", None, "raw_result.success"),
             false,
-            outcome("failed", None, "raw_result.success"),
         ),
         (
             ("error", json!("boom")),
             outcome("failed", None, "raw_result.error"),
             false,
-            outcome("failed", None, "raw_result.error"),
         ),
         (
             ("isError", json!(true)),
             outcome("failed", None, "tool_output.isError"),
             true,
-            outcome("failed", None, "tool_output.isError"),
         ),
         (
             ("isError", json!(false)),
             outcome("succeeded", None, "tool_output.isError"),
             true,
-            unparsed_container(),
         ),
         (
             ("exit_code", json!(1)),
             outcome("failed", Some(1), "tool_output.exit_code"),
             true,
-            outcome("failed", Some(1), "tool_output.exit_code"),
         ),
         (
             ("exit_code", json!(0)),
             outcome("succeeded", Some(0), "tool_output.exit_code"),
             true,
-            unparsed_container(),
         ),
         (
             ("status", json!("failed")),
             outcome("failed", None, "tool_output.status"),
             true,
-            outcome("failed", None, "tool_output.status"),
         ),
     ];
     let depths = [
@@ -1144,17 +1156,16 @@ fn raw_object_flag_beside_text_past_ten_thousand_levels_fails_closed_where_pytho
     let unparsed = unparsed_container();
     let mut checks = 0;
     let mut mismatches = Vec::new();
-    for ((key, value), python, parses_text, within_ceiling) in &flags {
+    for ((key, value), python, parses_text) in &flags {
         for place in ["result", "content", "text block", "unwalked field"] {
             for flag_first in [true, false] {
                 for (depth, text) in &depths {
-                    let want = if !parses_text || place == "unwalked field" {
-                        python
-                    } else if *depth == "10,000 levels" {
-                        within_ceiling
-                    } else {
-                        &unparsed
-                    };
+                    let want =
+                        if !parses_text || place == "unwalked field" || *depth == "10,000 levels" {
+                            python
+                        } else {
+                            &unparsed
+                        };
                     let result = flag_beside_text((key, value), place, text, flag_first);
                     let got = replay_form(&classify_raw_tool_result(&result));
                     checks += 1;
@@ -1176,6 +1187,31 @@ fn raw_object_flag_beside_text_past_ten_thousand_levels_fails_closed_where_pytho
         mismatches.len(),
         mismatches.join("\n")
     );
+}
+
+/// A successful wrapper whose single text block holds nested arrays, at the 1,842 levels of
+/// the recorded case `mux_gated_repair_loop_falls_open`, at 10,000 levels and one past them.
+/// Python parses the text at each depth, finds no failure in it and succeeds on `isError`.
+/// The port gives that answer up to 10,000 levels and fails closed past them.
+#[test]
+fn a_successful_wrapper_holding_deep_text_succeeds_up_to_ten_thousand_levels() {
+    let succeeded =
+        json!({"status": "succeeded", "exit_code": null, "provenance": "tool_output.isError"});
+    for (levels, want) in [
+        (1_842, &succeeded),
+        (10_000, &succeeded),
+        (10_001, &unparsed_container()),
+    ] {
+        let result = json!({
+            "isError": false,
+            "content": [{"type": "text", "text": arrays(levels)}],
+        });
+        let got = replay_form(&classify_raw_tool_result(&result));
+        assert_eq!(
+            got, *want,
+            "a successful wrapper's text, {levels} levels deep"
+        );
+    }
 }
 
 /// A `success` or `error` flag beside an `isError`-marked wrapper whose single text block
@@ -1267,8 +1303,7 @@ fn flag_beside_a_wrapper_text_block_past_ten_thousand_levels_fails_closed_where_
 /// walk then skips: past 10,000 levels the port fails closed as
 /// `raw_result.unparsed_container` beside either `isError`, where Python answers from
 /// `isError` up to 60,000 arrays and raises `RecursionError` at 100,000 arrays. At 10,000
-/// levels `isError: true` fails on it, as in Python, and `isError: false` fails closed, as
-/// `serde_json` refuses the text for its depth.
+/// levels `isError` decides, as in Python.
 #[test]
 fn wrapper_body_beside_text_past_ten_thousand_levels_fails_closed_unless_a_structured_body_fails() {
     let outcome = |status: &str, provenance: &str| json!({"status": status, "exit_code": null, "provenance": provenance});
@@ -1298,7 +1333,7 @@ fn wrapper_body_beside_text_past_ten_thousand_levels_fails_closed_unless_a_struc
         (
             "untyped block beside isError false",
             |text| json!({"isError": false, "content": [{"text": text}]}),
-            unparsed.clone(),
+            outcome("succeeded", "tool_output.isError"),
             &unparsed,
         ),
         (
@@ -1336,22 +1371,32 @@ fn wrapper_body_beside_text_past_ten_thousand_levels_fails_closed_unless_a_struc
     );
 }
 
-/// A Gobby call the provider reported successful is checked against its payload, and a
-/// payload of refused container text fails that check. Python parses the text, reads its
-/// success flag and keeps the provider's success.
+/// A Gobby call the provider reported successful is checked against its payload. The flag
+/// in a payload of container text past `serde_json`'s depth limit decides that check, as in
+/// Python: `success: true` keeps the provider's success and `success: false` fails the call.
 #[test]
-fn refused_container_text_fails_a_gobby_call_the_provider_reported_successful() {
-    let event = json!({
-        "tool_name": "call_tool",
-        "tool_output": nested_beside_success(true, 130),
-    });
-    let got = replay_form(&normalize_tool_outcome(object(&event), Some(true), None).outcome);
+fn deep_payload_flag_decides_a_gobby_call_the_provider_reported_successful() {
+    let outcome = |success: bool| {
+        let event = json!({
+            "tool_name": "call_tool",
+            "tool_output": nested_beside_success(success, 130),
+        });
+        replay_form(&normalize_tool_outcome(object(&event), Some(true), None).outcome)
+    };
     assert_eq!(
-        got,
+        outcome(false),
         json!({
             "status": "failed",
             "exit_code": null,
             "provenance": "adapter.explicit_tool_outcome.mcp_payload_failure",
+        })
+    );
+    assert_eq!(
+        outcome(true),
+        json!({
+            "status": "succeeded",
+            "exit_code": null,
+            "provenance": "adapter.explicit_tool_outcome",
         })
     );
 }
@@ -1583,10 +1628,8 @@ fn event_text_holding_integer_text_beyond_f64_reads_as_python_reads_it() {
 /// one where `serde_json` stops parsing: it parses the object and 126 arrays (127 levels)
 /// and refuses the object and 127 arrays (128 levels). Python parses every one and reads
 /// the flag, failing on `tool_output.json.success` beside `success: false` and
-/// succeeding on it beside `success: true`. An event's output text takes Python's answer
-/// at each depth, read past `serde_json`'s limit. A raw result takes Python's answer at
-/// 126 arrays and fails closed as `raw_result.unparsed_container` from 127, where
-/// `serde_json` refuses the text for its depth.
+/// succeeding on it beside `success: true`. A raw result and an event's output text both
+/// take Python's answer at each depth, read past `serde_json`'s limit.
 #[test]
 fn container_text_around_the_serde_json_depth_limit_is_pinned_on_both_paths() {
     let flag_outcome = |success: bool| {
@@ -1598,18 +1641,11 @@ fn container_text_around_the_serde_json_depth_limit_is_pinned_on_both_paths() {
     for arrays in [126, 127, 128] {
         for success in [false, true] {
             let text = nested_beside_success(success, arrays);
-            let raw_want = if arrays < 127 {
-                flag_outcome(success)
-            } else {
-                unparsed_container()
-            };
             let raw_got = replay_form(&classify_raw_tool_result(&Value::String(text.clone())));
             let data = json!({"tool_name": "Bash", "tool_output": text});
             let event_got = replay_form(&normalize_tool_outcome(object(&data), None, None).outcome);
-            for (path, got, want) in [
-                ("raw", raw_got, raw_want),
-                ("event", event_got, flag_outcome(success)),
-            ] {
+            let want = flag_outcome(success);
+            for (path, got) in [("raw", raw_got), ("event", event_got)] {
                 count += 1;
                 if got != want {
                     mismatches.push(format!(

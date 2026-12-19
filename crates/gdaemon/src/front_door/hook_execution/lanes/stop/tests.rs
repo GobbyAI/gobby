@@ -4,10 +4,11 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_agents::turn::{QueuedPromptObservation, ResumedTool, TurnEvidence, TurnTransition};
 use gobby_core::family::{ConfigEpoch, config_channel};
@@ -288,6 +289,11 @@ fn handles(pool: Arc<Pool>, home: PathBuf, user_home: PathBuf) -> LaneHandles {
         transcripts: Arc::new(
             TranscriptHost::new(Arc::clone(&pool), home.clone()).with_user_home(user_home.clone()),
         ),
+        attention: Arc::new(AttentionStore::new(
+            Arc::clone(&pool),
+            || (Utc::now(), Instant::now()),
+            |_| Box::pin(async {}),
+        )),
         pool,
         home,
         user_home,

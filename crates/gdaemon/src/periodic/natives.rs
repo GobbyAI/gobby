@@ -544,23 +544,43 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         code_index::sync_step,
     )
     .cut(code_index::CUT, code_index::cut_active),
+    NativeEntry::generation(
+        code_index::TRIGGER_GROUP,
+        code_index::TRIGGER_STEP,
+        Some(code_index::FAMILY),
+        true,
+        code_index_trigger_group,
+        code_index::trigger_step,
+    )
+    .cut(code_index::CUT, code_index::cut_active),
 ];
 
 /// The sync worker's own group: Python's daemon task (runner_startup_code_index.py:143-160)
 /// polled every `code_index.sync_worker_interval_seconds` (default 5 s); each pass reports
 /// the configured interval as its next delay.
 fn code_index_sync_group() -> GroupSpec {
+    code_index_group(code_index::SYNC_GROUP, code_index::SYNC_STEP, false)
+}
+
+/// The edit trigger's own group. Python's trigger ran on the daemon's event loop, and the hub
+/// indexes through its own disk, so only the hub runs it. It starts due batches every 5 s.
+fn code_index_trigger_group() -> GroupSpec {
+    code_index_group(code_index::TRIGGER_GROUP, code_index::TRIGGER_STEP, true)
+}
+
+/// A code-index group of one step that runs at start and then every 5 s.
+fn code_index_group(group: &str, step: &str, hub_only: bool) -> GroupSpec {
     GroupSpec {
-        group: code_index::SYNC_GROUP.to_owned(),
+        group: group.to_owned(),
         origin: GroupOrigin::GenerationNative,
         segments: vec![SegmentSpec::Native {
-            step: code_index::SYNC_STEP.to_owned(),
+            step: step.to_owned(),
             skip_rest_on_error: false,
             error_scope: "pass".to_owned(),
         }],
         slots: Vec::new(),
         node_slots: None,
-        hub_only: false,
+        hub_only,
         iteration_timeout: None,
         cadence: Cadence {
             first_run: Duration::ZERO,

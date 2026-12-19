@@ -738,3 +738,40 @@ fn security_review_removal_needs_the_operator_or_a_granted_seat_of_the_project()
         Ok(())
     })
 }
+
+/// Python raises when it cannot read the session's role or the definition it names. Native
+/// raises one fixed text for both, never the storage error's, and writes nothing.
+#[test]
+fn a_label_change_raises_a_fixed_text_when_the_definition_cannot_be_read() -> Result<()> {
+    // Without a database this row fails; the shared helper would skip it.
+    database_url_for_tests()?;
+    for table in ["session_variables", "agent_definitions"] {
+        with_database_url(async |url, client| {
+            seed_labels(&client, &json!([REVIEW])).await?;
+            client
+                .batch_execute(&format!("ALTER TABLE {table} RENAME TO {table}_away"))
+                .await?;
+            let before = stored_labels(&client).await?;
+            let registry = update_registry(&url, &Vacated::new(true))?;
+            for (tool, request) in [
+                ("remove_label", json!({"task_id": "#3", "label": REVIEW})),
+                ("update_task", json!({"task_id": "#3", "labels": []})),
+            ] {
+                let caller = session_context(LABEL_PLAIN, LINK_PROJECT);
+                let raised = registry.call(TASKS, tool, caller, request).await;
+                assert!(
+                    matches!(
+                        &raised,
+                        Err(ToolError::Failed { code, message })
+                            if code == "EXECUTION_ERROR"
+                                && message == "The caller's definition could not be read"
+                    ),
+                    "{table} {tool}: {raised:?}"
+                );
+            }
+            assert_eq!(stored_labels(&client).await?, before);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
