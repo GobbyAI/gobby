@@ -30,13 +30,13 @@ use gobby_ingress::adapters::droid;
 use gobby_ingress::adapters::grok::names_overflow;
 use gobby_ingress::adapters::{AdapterKind, select};
 use gobby_ingress::cwd_marker_checkout::{
-    CheckoutRegistrationError, CwdMarker, CwdMarkerCheckoutPort, register_marker,
+    CheckoutRegistrationError, CwdMarker, CwdMarkerCheckoutPort,
 };
 use gobby_ingress::envelope::Envelope;
 use gobby_ingress::pipeline::receipt::{
     ReceiptPreparation, ReceiptRequest, UnboundReceiptPreparation, prepare_delivery_receipt,
 };
-use gobby_ingress::project::{ProjectError, Resolution, resolve_hook_project};
+use gobby_ingress::project::ProjectError;
 use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_sessions::hook_rows::{HookExternalSession, HookRows};
 use gobby_sessions::model::SessionRow;
@@ -69,7 +69,7 @@ pub mod lanes;
 mod origin;
 mod steps;
 
-use binding_reads::BindingReads;
+use lanes::resolve_project;
 pub(super) use steps::row_binding;
 use steps::{CodexReads, GrokOverflow, TranscriptRead, Translator, forces_continue};
 
@@ -215,6 +215,8 @@ impl HookExecution {
             live_decision_id,
             platform_session_id,
             verified_agent,
+            agent_run: _,
+            peer: _,
             scope,
             hub: _,
             deadline,
@@ -439,33 +441,17 @@ impl HookExecution {
         event: &mut HookEvent,
         admission: &mut dyn AdmissionRelease,
     ) -> Result<(HookResponse, StagedEffects, Option<Uuid>), AdapterExecutionError> {
-        let reads = BindingReads {
-            rows: binding.rows,
-            pool: binding.pool,
-        };
-        let hub_machine = binding.hub.to_string();
-        let resolution = resolve_hook_project(event, binding.scope, &hub_machine, &reads)
-            .await
-            .map_err(|error| project_error(&error))?;
-        let project = match resolution {
-            Resolution::Skipped { .. } => {
-                return Ok((HookResponse::default(), StagedEffects::default(), None));
-            }
-            Resolution::Project { id, marker, .. } => {
-                // Only a hub cwd marker carries one: Python registers its checkout inside
-                // resolution (project_context.py:65), on the hub's own machine id.
-                if let Some(marker) = marker {
-                    let writer = self
-                        .context
-                        .extension::<CwdMarkerCheckouts>()
-                        .ok_or_else(|| unavailable("no checkout registration port is bound"))?;
-                    register_marker(writer.0.as_ref(), binding.hub, &marker)
-                        .await
-                        .map_err(|refusal| registration_error(&refusal))?;
-                }
-                Uuid::parse_str(&id)
-                    .map_err(|_| failed(format!("invalid hook project id: {id}")))?
-            }
+        let Some(project) = resolve_project(
+            &self.context,
+            binding.rows,
+            binding.pool,
+            binding.hub,
+            binding.scope,
+            event,
+        )
+        .await?
+        else {
+            return Ok((HookResponse::default(), StagedEffects::default(), None));
         };
         let adapter = binding.adapter;
         let bound = if adapter.codex.is_some() {

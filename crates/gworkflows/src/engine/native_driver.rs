@@ -24,16 +24,16 @@ use super::lifecycle::tool_identity;
 use super::mcp_injection_cache::InlineMcp;
 pub use super::pass::PassMode;
 use super::pass::{
-    BlockGate, CheckoutHelpers, GATE_HEADER, HelperContext, HelperHost, LoopScope, Outcome,
-    PassDriver, PassInput, PassObservations, PassOutcome,
+    BlockGate, CheckoutHelpers, GATE_HEADER, LoopScope, Outcome, PassDriver, PassInput,
+    PassObservations, PassOutcome,
 };
 use super::receipt_effects::StepTransitionNotice;
 use super::tool_class::ToolClassPolicy;
 use super::{CleanLedgerRelease, FactReads};
+use crate::condition::HelperError;
+use crate::condition::helpers::paths::PathHost;
 use crate::condition::helpers::sessions::HelperQueries;
-use crate::condition::helpers::{call_argument_helper, has_argument_helper, paths::PathHost};
 use crate::condition::rule_queries::AgentDefinitions;
-use crate::condition::{Args, HelperError, HelperFuture};
 use crate::definitions::RuleTriggerEvent;
 use crate::event::{HookDecision, HookEvent, HookEventType, SessionSource};
 use crate::matching::selectors::Selection;
@@ -53,9 +53,11 @@ mod project;
 mod project_path;
 mod release_bounds;
 mod root_cache;
+mod rule_helpers;
 mod stop;
 
 pub use hub_store::{HubDriverStore, OwnedHubDriverStore};
+pub use rule_helpers::{InlineMcpDelivery, RuleHelpers};
 
 /// The event metadata key rule conditions read the session id from.
 const PLATFORM_SESSION_ID: &str = "_platform_session_id";
@@ -350,6 +352,7 @@ pub struct CheckoutRoots {
 
 type OpenNodeCheckout = Box<dyn Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync>;
 type ReadRuleConfig = Box<dyn Fn() -> RuleConfig + Send + Sync>;
+type OpenInlineMcp = Box<dyn Fn(InlineMcpDelivery) -> Option<Box<dyn InlineMcp>> + Send + Sync>;
 
 pub struct NativeRuleDriver<S, T> {
     pass: PassDriver,
@@ -358,6 +361,7 @@ pub struct NativeRuleDriver<S, T> {
     definitions: DefinitionReads,
     lifecycle: Arc<dyn DriverLifecycle>,
     open_node_checkout: Option<OpenNodeCheckout>,
+    open_inline_mcp: Option<OpenInlineMcp>,
     rule_config: ReadRuleConfig,
     roots: Mutex<root_cache::RootCache>,
     sessions: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
@@ -381,6 +385,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             definitions,
             lifecycle,
             open_node_checkout: None,
+            open_inline_mcp: None,
             rule_config: Box::new(RuleConfig::default),
             roots: Mutex::default(),
             sessions: Mutex::default(),
@@ -570,6 +575,14 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                 .map(|queries| queries as &mut (dyn HelperQueries + Send)),
             release_bounds: config.release_bounds,
             variables_loaded: loaded,
+            inline_mcp: self.open_inline_mcp.as_ref().and_then(|open| {
+                open(InlineMcpDelivery {
+                    session_id,
+                    project,
+                    checkout_origin,
+                    deadline,
+                })
+            }),
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
@@ -706,9 +719,15 @@ struct Runner<'d, S, T> {
     release_bounds: ReleaseBounds,
     /// The session's variables loaded; a degraded load reconciles nothing (hooks.py:721).
     variables_loaded: bool,
+    /// The delivery's own port, which its passes and its late delivery share.
+    inline_mcp: Option<Box<dyn InlineMcp>>,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
+    fn inline_mcp(&self) -> Option<&dyn InlineMcp> {
+        self.inline_mcp.as_deref()
+    }
+
     fn stop_analysis_host(&self) -> Option<StopAnalysisHost<'_>> {
         self.stop_analysis
     }
@@ -926,47 +945,6 @@ impl NodeCheckoutBackend for DeliveryNode {
             .as_mut()
             .ok_or(NodeReadError::TransportClosed)?
             .read(machine_id, request)
-    }
-}
-
-/// The production helper host for the rule pass and the step check: it admits the shared
-/// argument-only helpers, so a handler's `when` sees the rule pass's helper set
-/// (templating.py:292-301). An unbound name fails with `HelperError`.
-#[derive(Debug, Default)]
-pub struct RuleHelpers;
-
-impl RuleHelpers {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-impl HelperHost for RuleHelpers {
-    fn task_id<'a>(
-        &'a self,
-        _reference: &'a str,
-    ) -> crate::condition::rule_queries::QueryFuture<'a, Option<String>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    /// `datetime.now(UTC)`, read on each call (`time_windows.py:95`).
-    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
-        Ok(chrono::Utc::now())
-    }
-
-    fn has_function(&self, name: &str) -> bool {
-        has_argument_helper(name)
-    }
-
-    fn call<'a>(
-        &'a self,
-        _context: HelperContext<'a>,
-        name: &'a str,
-        args: Args,
-    ) -> HelperFuture<'a> {
-        Box::pin(
-            async move { call_argument_helper(name, &args).unwrap_or(Err(HelperError::Exception)) },
-        )
     }
 }
 
