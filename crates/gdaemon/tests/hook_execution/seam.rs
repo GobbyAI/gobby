@@ -219,6 +219,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "struct LaneHandles",
         "trait LaneOverrides",
         "use LaneShellLedger",
+        "use LaneToolServices",
         "struct Lanes",
         "use ObservationLane",
         "trait PendingReceiptSweep",
@@ -753,6 +754,11 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         lanes.server_names().stage_suggested_names(SESSION, &[]),
         Err(DispatchError::SeamUnavailable)
     ));
-    assert!(lanes.processor().is_none());
+    assert!(
+        lanes
+            .processor()
+            .is_some_and(|processor| !processor.is_running()),
+        "the end lane fills the processor slot dormant"
+    );
     Ok(())
 }

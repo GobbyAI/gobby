@@ -15,6 +15,7 @@ use super::attachments::{self, AttachmentDraft};
 
 mod completion;
 mod coordination;
+pub mod provider_resume;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
