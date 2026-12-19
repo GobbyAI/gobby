@@ -28,7 +28,10 @@ use crate::{
             admission::native::NativeStartAdmission,
             materialize::native::{NativeStartInputs, NativeStartRows},
             response::{native::NativeSessionStartResponse, startup_claim::ClaimOwner},
-            terminal_owner::{TerminalOwner, native::NativeTerminalStore},
+            terminal_owner::{
+                TerminalOwner,
+                native::{NativeTerminalStore, tests::RecordingTurns},
+            },
         },
         shell_receipts::ShellReceiptOwner,
         tool::BeforeToolAdmission,
@@ -53,7 +56,6 @@ use gobby_sessions::{
     mutate::StatusSink,
     processor::Processor,
 };
-use gobby_terminals::composer_ledger::ComposerLedger;
 
 pub(in super::super) struct ReplayNative<'a> {
     pub composition: &'a HookDispatchComposition<'a>,
@@ -186,8 +188,7 @@ impl ReplayNative<'_> {
                 Arc::clone(pool),
                 machine,
                 status.clone(),
-                Arc::new(tokio::sync::Mutex::new(ComposerLedger::default())),
-                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(RecordingTurns::default()),
             ),
             authority.cli(),
         );
