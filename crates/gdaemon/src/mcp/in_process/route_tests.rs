@@ -1253,10 +1253,15 @@ async fn review_learning_routes_to_memory_handlers_only_when_selected_native() {
         Arc::new(UnusedUpstream),
     )
     .await;
-    let direct = memory
+    let mut direct = memory
         .read_tool_fixture("list_check_keys", Some(PROJECT), arguments)
         .await
         .expect("the bound Memory family answers list_check_keys");
+    // The gateway drops a wrapper's `success: true`, as Python normalizes it.
+    let wrapper = direct
+        .as_object_mut()
+        .expect("list_check_keys answers an object");
+    assert_eq!(wrapper.shift_remove("success"), Some(json!(true)));
     assert_eq!(native, direct);
 
     // On Proxy, the upstream answers once and no native handler runs.

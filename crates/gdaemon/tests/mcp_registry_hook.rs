@@ -12,6 +12,8 @@ use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, Too
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::mcp::dispatch::CallContext;
+#[cfg(unix)]
+use gobby_daemon::mcp::dispatch::{CanonicalCall, PolicyError, PolicyOutcome, PreDispatch};
 use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::registry_hook::{
     NativeToolsSlot, ServeDeps, TemplatesHome, fill_native_tools, production_families,
@@ -364,7 +366,9 @@ fn the_production_hook_registers_review_learning_on_proxy_with_only_the_six_tool
     // A harness selection of the six turns only those keys Native.
     #[cfg(unix)]
     {
-        let table = gobby_daemon::serve::backend_table(&registry, &six, None)
+        // Serve binds the gateway policy; a Native selection without one is refused.
+        let policy: Arc<dyn PreDispatch> = Arc::new(AllowAll);
+        let table = gobby_daemon::serve::backend_table(&registry, &six, Some(policy))
             .expect("the harness selects the six review-learning tools");
         for (key, backend) in table.entries() {
             let expected = if key.server == REVIEW_LEARNING {
@@ -622,6 +626,25 @@ fn a_service_a_family_shares_reaches_its_routes_context() {
     assert!(Arc::ptr_eq(&family.0, &route_service.0));
     let registry = ToolRegistry::new(vec![Box::new(family)]).expect("registry");
     assert!(registry.tool("fixture-service", "read").is_some());
+}
+
+/// A policy that allows every call: the one serve binds is the gateway's.
+#[cfg(unix)]
+struct AllowAll;
+
+#[cfg(unix)]
+impl PreDispatch for AllowAll {
+    fn deadline(&self) -> Duration {
+        Duration::from_secs(1)
+    }
+
+    fn before<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
+        Box::pin(async { Ok(PolicyOutcome::Allow) })
+    }
 }
 
 struct NoSessions;
