@@ -6,6 +6,7 @@
 //! worker the Rust runner serves and stops it after the runtime owner ends.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -65,6 +66,39 @@ pub fn hub_pending(pool: Arc<Pool>) -> PendingRead {
     })
 }
 
+/// Why a run's managed credentials were not revoked. No value carries an error's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevokeFailure {
+    /// This daemon's home or bootstrap does not name what a revoke needs.
+    Unavailable,
+    /// The run's status could not be read.
+    StatusUnread,
+    /// The run is missing or has not ended.
+    NotEnded,
+    /// The revoke did not complete. Its retry record holds this code.
+    Incomplete(String),
+    /// The revoke returned an error.
+    Failed,
+}
+
+/// Revokes the managed credentials of a run that has ended.
+pub type RevokeRun = Arc<dyn Fn(Uuid) -> BoxFut<'static, Result<(), RevokeFailure>> + Send + Sync>;
+
+/// What the deliverer asks of the hub itself.
+pub struct HubPorts {
+    pub pending: PendingRead,
+    pub revoke: RevokeRun,
+}
+
+/// Both ports over the serve pool. When the revoke cannot be built it refuses every run, and
+/// delivery still starts.
+pub fn hub_ports(pool: &Arc<Pool>, _home: &Path, _database_url: Option<&str>) -> HubPorts {
+    HubPorts {
+        pending: hub_pending(Arc::clone(pool)),
+        revoke: Arc::new(|_| Box::pin(async { Err(RevokeFailure::Unavailable) })),
+    }
+}
+
 type Admission = Arc<Mutex<Option<mpsc::UnboundedSender<CompletionHandoff>>>>;
 
 /// Stops the deliverer: admission closes and the task ends.
@@ -89,13 +123,13 @@ impl DeliveryStop {
 /// Builds the deliverer and its task.
 pub fn completion_delivery<C: WorkerChannel + Send + 'static>(
     ops: WorkerOps<C>,
-    pending: PendingRead,
+    ports: HubPorts,
     progress: RecoveryProgress,
 ) -> (Arc<dyn CompletionDelivery>, DeliveryStop) {
     let (handoffs, received) = mpsc::unbounded_channel();
     let admission: Admission = Arc::new(Mutex::new(Some(handoffs)));
     let (halt, halted) = watch::channel(false);
-    let task = tokio::spawn(deliver(ops, pending, progress, received, halted));
+    let task = tokio::spawn(deliver(ops, ports.pending, progress, received, halted));
     let stop = DeliveryStop {
         admission: Arc::clone(&admission),
         halt,
@@ -109,10 +143,10 @@ pub fn completion_delivery<C: WorkerChannel + Send + 'static>(
 pub fn serve_completion<C: WorkerChannel + Send + 'static>(
     extensions: &mut Extensions,
     ops: WorkerOps<C>,
-    pending: PendingRead,
+    ports: HubPorts,
     progress: RecoveryProgress,
 ) -> DeliveryStop {
-    let (delivery, stop) = completion_delivery(ops, pending, progress);
+    let (delivery, stop) = completion_delivery(ops, ports, progress);
     extensions.insert(delivery);
     stop
 }
