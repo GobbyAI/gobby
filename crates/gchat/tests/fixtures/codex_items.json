@@ -1,0 +1,1384 @@
+{
+ "tool_map": {
+  "read_file": "Read",
+  "ReadFile": "Read",
+  "write_file": "Write",
+  "WriteFile": "Write",
+  "edit_file": "Edit",
+  "EditFile": "Edit",
+  "run_shell_command": "Bash",
+  "RunShellCommand": "Bash",
+  "commandExecution": "Bash",
+  "glob": "Glob",
+  "grep": "Grep",
+  "GlobTool": "Glob",
+  "GrepTool": "Grep"
+ },
+ "extract_completed_item_payload": [
+  {
+   "name": "item_gets_params_cwd_first",
+   "input": {
+    "item": {
+     "type": "commandExecution",
+     "command": "ls"
+    },
+    "cwd": "/w"
+   },
+   "output": {
+    "cwd": "/w",
+    "type": "commandExecution",
+    "command": "ls"
+   }
+  },
+  {
+   "name": "item_keeps_own_cwd",
+   "input": {
+    "item": {
+     "type": "commandExecution",
+     "cwd": "/own"
+    },
+    "cwd": "/w"
+   },
+   "output": {
+    "type": "commandExecution",
+    "cwd": "/own"
+   }
+  },
+  {
+   "name": "non_string_cwd_ignored",
+   "input": {
+    "item": {
+     "a": 1
+    },
+    "cwd": 5
+   },
+   "output": {
+    "a": 1
+   }
+  },
+  {
+   "name": "empty_item_dict_returned",
+   "input": {
+    "item": {},
+    "cwd": "/w"
+   },
+   "output": {
+    "cwd": "/w"
+   }
+  },
+  {
+   "name": "toolish_params_returned",
+   "input": {
+    "name": "x",
+    "other": 1
+   },
+   "output": {
+    "name": "x",
+    "other": 1
+   }
+  },
+  {
+   "name": "non_dict_item_with_toolish_field",
+   "input": {
+    "item": "str",
+    "tool": "x"
+   },
+   "output": {
+    "item": "str",
+    "tool": "x"
+   }
+  },
+  {
+   "name": "nothing_toolish",
+   "input": {
+    "foo": 1
+   },
+   "output": {}
+  }
+ ],
+ "looks_like_tool_item": [
+  {
+   "name": "type_tool",
+   "input": {
+    "type": "mcpToolCall"
+   },
+   "output": true
+  },
+  {
+   "name": "item_type_tool",
+   "input": {
+    "itemType": "fileChange"
+   },
+   "output": true
+  },
+  {
+   "name": "empty_type_falls_to_item_type",
+   "input": {
+    "type": "",
+    "itemType": "dynamicToolCall"
+   },
+   "output": true
+  },
+  {
+   "name": "message_not_tool",
+   "input": {
+    "type": "agentMessage",
+    "text": "x"
+   },
+   "output": false
+  },
+  {
+   "name": "nested_dict_payload",
+   "input": {
+    "commandExecution": {}
+   },
+   "output": true
+  },
+  {
+   "name": "nested_list_payload_not_tool",
+   "input": {
+    "commandExecution": []
+   },
+   "output": false
+  },
+  {
+   "name": "toolish_field_presence",
+   "input": {
+    "type": "reasoning",
+    "output": null
+   },
+   "output": true
+  },
+  {
+   "name": "type_field_alone_not_toolish",
+   "input": {
+    "type": "reasoning"
+   },
+   "output": false
+  },
+  {
+   "name": "empty_list_type",
+   "input": {
+    "type": []
+   },
+   "output": false
+  },
+  {
+   "name": "unhashable_dict_type",
+   "input": {
+    "type": {
+     "a": 1
+    }
+   },
+   "raises": "TypeError"
+  },
+  {
+   "name": "unhashable_list_type",
+   "input": {
+    "type": [
+     "x"
+    ]
+   },
+   "raises": "TypeError"
+  }
+ ],
+ "codex_command_input": [
+  {
+   "name": "login_shell_unwrapped",
+   "input": {
+    "command": "/bin/zsh -lc 'ls -la'",
+    "cwd": "/w"
+   },
+   "output": {
+    "command": "ls -la",
+    "cwd": "/w"
+   }
+  },
+  {
+   "name": "parsed_cmd_preferred",
+   "input": {
+    "parsedCmd": "bash -c 'x y'",
+    "command": "zzz"
+   },
+   "output": {
+    "command": "x y"
+   }
+  },
+  {
+   "name": "empty_parsed_cmd_falls_back",
+   "input": {
+    "parsedCmd": "",
+    "command": "ls",
+    "cwd": ""
+   },
+   "output": {
+    "command": "ls"
+   }
+  },
+  {
+   "name": "other_shell_kept",
+   "input": {
+    "command": "fish -c 'x'"
+   },
+   "output": {
+    "command": "fish -c 'x'"
+   }
+  },
+  {
+   "name": "two_words_kept",
+   "input": {
+    "command": "zsh -lc"
+   },
+   "output": {
+    "command": "zsh -lc"
+   }
+  },
+  {
+   "name": "unbalanced_quote_kept",
+   "input": {
+    "command": "echo 'unterminated",
+    "cwd": "/w"
+   },
+   "output": {
+    "command": "echo 'unterminated",
+    "cwd": "/w"
+   }
+  },
+  {
+   "name": "hash_is_a_word",
+   "input": {
+    "command": "zsh -lc 'a' #x"
+   },
+   "output": {
+    "command": "zsh -lc 'a' #x"
+   }
+  },
+  {
+   "name": "semicolon_kept_in_script",
+   "input": {
+    "command": "sh -c 'a; b'"
+   },
+   "output": {
+    "command": "a; b"
+   }
+  },
+  {
+   "name": "double_quote_escapes",
+   "input": {
+    "command": "/usr/local/bin/sh -c \"a \\\"b\\\"\""
+   },
+   "output": {
+    "command": "a \"b\""
+   }
+  },
+  {
+   "name": "dash_c_short",
+   "input": {
+    "command": "bash -c ls"
+   },
+   "output": {
+    "command": "ls"
+   }
+  },
+  {
+   "name": "other_flag_kept",
+   "input": {
+    "command": "bash -x ls"
+   },
+   "output": {
+    "command": "bash -x ls"
+   }
+  },
+  {
+   "name": "empty_command",
+   "input": {
+    "command": ""
+   },
+   "output": {}
+  },
+  {
+   "name": "non_string_command",
+   "input": {
+    "command": [
+     "ls"
+    ]
+   },
+   "output": {}
+  },
+  {
+   "name": "no_command",
+   "input": {
+    "cwd": "/w"
+   },
+   "output": {}
+  }
+ ],
+ "parse_mcp_arguments": [
+  {
+   "name": "dict",
+   "input": {
+    "a": 1
+   },
+   "output": {
+    "a": 1
+   }
+  },
+  {
+   "name": "json_object_string",
+   "input": "{\"a\": 1}",
+   "output": {
+    "a": 1
+   }
+  },
+  {
+   "name": "json_array_string",
+   "input": "[1]",
+   "output": {}
+  },
+  {
+   "name": "invalid_json",
+   "input": "nope",
+   "output": {}
+  },
+  {
+   "name": "empty_string",
+   "input": "",
+   "output": {}
+  },
+  {
+   "name": "number",
+   "input": 5,
+   "output": {}
+  },
+  {
+   "name": "null",
+   "input": null,
+   "output": {}
+  }
+ ],
+ "build_tool_event_data": [
+  {
+   "name": "command_execution",
+   "input": {
+    "type": "commandExecution",
+    "id": "i1",
+    "command": "/bin/zsh -lc 'ls -la'",
+    "cwd": "/w",
+    "aggregatedOutput": "out",
+    "exitCode": 0,
+    "status": "completed"
+   },
+   "output": {
+    "type": "commandExecution",
+    "id": "i1",
+    "command": "/bin/zsh -lc 'ls -la'",
+    "cwd": "/w",
+    "aggregatedOutput": "out",
+    "exitCode": 0,
+    "status": "completed",
+    "tool_name": "Bash",
+    "tool_input": {
+     "command": "ls -la",
+     "cwd": "/w"
+    },
+    "tool_response": {
+     "output": "out",
+     "exitCode": 0,
+     "status": "completed"
+    },
+    "item_id": "i1",
+    "item_type": "commandExecution",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "nested_mcp_payload",
+   "input": {
+    "type": "mcpToolCall",
+    "id": "i2",
+    "mcpToolCall": {
+     "server": "gobby",
+     "tool": "list",
+     "arguments": "{\"x\":1}"
+    },
+    "status": "inProgress"
+   },
+   "output": {
+    "server": "gobby",
+    "tool": "list",
+    "arguments": "{\"x\":1}",
+    "type": "mcpToolCall",
+    "id": "i2",
+    "mcpToolCall": {
+     "server": "gobby",
+     "tool": "list",
+     "arguments": "{\"x\":1}"
+    },
+    "status": "inProgress",
+    "tool_name": "mcp__gobby__list",
+    "toolArgs": "{\"x\":1}",
+    "item_id": "i2",
+    "item_type": "mcpToolCall",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "mcp_with_result",
+   "input": {
+    "type": "mcpToolCall",
+    "serverName": "s",
+    "toolName": "t",
+    "arguments": {
+     "a": 1
+    },
+    "result": {
+     "content": []
+    }
+   },
+   "output": {
+    "type": "mcpToolCall",
+    "serverName": "s",
+    "toolName": "t",
+    "arguments": {
+     "a": 1
+    },
+    "result": {
+     "content": []
+    },
+    "tool_name": "t",
+    "toolArgs": {
+     "a": 1
+    },
+    "tool_response": {
+     "content": []
+    },
+    "item_id": "",
+    "item_type": "mcpToolCall",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "mcp_missing_server",
+   "input": {
+    "type": "mcpToolCall",
+    "tool": "t"
+   },
+   "output": {
+    "type": "mcpToolCall",
+    "tool": "t",
+    "item_id": "",
+    "item_type": "mcpToolCall",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "file_change_list_input",
+   "input": {
+    "type": "fileChange",
+    "id": "f",
+    "input": [
+     {
+      "path": "a"
+     }
+    ]
+   },
+   "output": {
+    "type": "fileChange",
+    "id": "f",
+    "input": [
+     {
+      "path": "a"
+     }
+    ],
+    "tool_name": "Write",
+    "tool_input": {
+     "changes": [
+      {
+       "path": "a"
+      }
+     ]
+    },
+    "item_id": "f",
+    "item_type": "fileChange",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "mapped_dynamic_name",
+   "input": {
+    "type": "dynamicToolCall",
+    "name": "read_file",
+    "input": {
+     "path": "p"
+    }
+   },
+   "output": {
+    "type": "dynamicToolCall",
+    "name": "read_file",
+    "input": {
+     "path": "p"
+    },
+    "tool_name": "Read",
+    "tool_input": {
+     "path": "p"
+    },
+    "tool_response": {
+     "content": null,
+     "success": null,
+     "status": null
+    },
+    "item_id": "",
+    "item_type": "dynamicToolCall",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "dynamic_namespace",
+   "input": {
+    "type": "dynamicToolCall",
+    "tool": "thing",
+    "namespace": "ns",
+    "arguments": "{}",
+    "contentItems": [],
+    "success": true
+   },
+   "output": {
+    "type": "dynamicToolCall",
+    "tool": "thing",
+    "namespace": "ns",
+    "arguments": "{}",
+    "contentItems": [],
+    "success": true,
+    "tool_name": "ns.thing",
+    "toolArgs": "{}",
+    "tool_response": {
+     "content": [],
+     "success": true,
+     "status": null
+    },
+    "item_id": "",
+    "item_type": "dynamicToolCall",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "dynamic_dotted_tool_ignores_namespace",
+   "input": {
+    "type": "dynamicToolCall",
+    "tool": "a.b",
+    "namespace": "ns"
+   },
+   "output": {
+    "type": "dynamicToolCall",
+    "tool": "a.b",
+    "namespace": "ns",
+    "tool_name": "a.b",
+    "tool_response": {
+     "content": null,
+     "success": null,
+     "status": null
+    },
+    "item_id": "",
+    "item_type": "dynamicToolCall",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "functions_exec_literal",
+   "input": {
+    "type": "dynamicToolCall",
+    "tool": "exec",
+    "namespace": "functions",
+    "arguments": "text(await tools.exec_command({cmd: \"echo one\"}))",
+    "contentItems": [
+     {
+      "type": "inputText",
+      "text": "one"
+     }
+    ],
+    "success": true,
+    "status": "completed"
+   },
+   "output": {
+    "type": "dynamicToolCall",
+    "tool": "exec",
+    "namespace": "functions",
+    "arguments": "text(await tools.exec_command({cmd: \"echo one\"}))",
+    "contentItems": [
+     {
+      "type": "inputText",
+      "text": "one"
+     }
+    ],
+    "success": true,
+    "status": "completed",
+    "tool_name": "functions.exec",
+    "toolArgs": "text(await tools.exec_command({cmd: \"echo one\"}))",
+    "tool_response": {
+     "content": [
+      {
+       "type": "inputText",
+       "text": "one"
+      }
+     ],
+     "success": true,
+     "status": "completed"
+    },
+    "tool_input": {
+     "arguments": "text(await tools.exec_command({cmd: \"echo one\"}))"
+    },
+    "_original_tool_name": "functions.exec",
+    "_dynamic_exec_command": "echo one",
+    "item_id": "",
+    "item_type": "dynamicToolCall",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "functions_exec_not_literal",
+   "input": {
+    "type": "dynamicToolCall",
+    "tool": "functions.exec",
+    "arguments": "for (const x of y) {}"
+   },
+   "output": {
+    "type": "dynamicToolCall",
+    "tool": "functions.exec",
+    "arguments": "for (const x of y) {}",
+    "tool_name": "functions.exec",
+    "toolArgs": "for (const x of y) {}",
+    "tool_response": {
+     "content": null,
+     "success": null,
+     "status": null
+    },
+    "tool_input": {
+     "arguments": "for (const x of y) {}"
+    },
+    "item_id": "",
+    "item_type": "dynamicToolCall",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "direct_exec",
+   "input": {
+    "type": "dynamicToolCall",
+    "tool": "exec_command",
+    "arguments": "{\"cmd\":\"ls\",\"workdir\":\"/w\"}",
+    "contentItems": [
+     {
+      "type": "inputText",
+      "text": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+     }
+    ]
+   },
+   "output": {
+    "type": "dynamicToolCall",
+    "tool": "exec_command",
+    "arguments": "{\"cmd\":\"ls\",\"workdir\":\"/w\"}",
+    "contentItems": [
+     {
+      "type": "inputText",
+      "text": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+     }
+    ],
+    "tool_name": "Bash",
+    "toolArgs": "{\"cmd\":\"ls\",\"workdir\":\"/w\"}",
+    "tool_response": {
+     "content": [
+      {
+       "type": "inputText",
+       "text": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+      }
+     ],
+     "success": null,
+     "status": null
+    },
+    "_original_tool_name": "exec_command",
+    "tool_input": {
+     "command": "ls",
+     "workdir": "/w"
+    },
+    "_direct_exec_native_output": [
+     {
+      "type": "inputText",
+      "text": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+     }
+    ],
+    "tool_result": {
+     "exit_code": 0,
+     "output": "hello\n"
+    },
+    "item_id": "",
+    "item_type": "dynamicToolCall",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "direct_exec_blank_workdir_crlf",
+   "input": {
+    "type": "dynamicToolCall",
+    "tool": "functions.exec_command",
+    "arguments": {
+     "cmd": "ls",
+     "workdir": "  "
+    },
+    "contentItems": "Chunk ID: 2\r\nWall time: 1s\r\nProcess exited with code -3\r\nOriginal token count: 7\r\nFinal output:\r\nboom"
+   },
+   "output": {
+    "type": "dynamicToolCall",
+    "tool": "functions.exec_command",
+    "arguments": {
+     "cmd": "ls",
+     "workdir": "  "
+    },
+    "contentItems": "Chunk ID: 2\r\nWall time: 1s\r\nProcess exited with code -3\r\nOriginal token count: 7\r\nFinal output:\r\nboom",
+    "tool_name": "Bash",
+    "toolArgs": {
+     "cmd": "ls",
+     "workdir": "  "
+    },
+    "tool_response": {
+     "content": "Chunk ID: 2\r\nWall time: 1s\r\nProcess exited with code -3\r\nOriginal token count: 7\r\nFinal output:\r\nboom",
+     "success": null,
+     "status": null
+    },
+    "_original_tool_name": "functions.exec_command",
+    "tool_input": {
+     "command": "ls"
+    },
+    "_direct_exec_native_output": "Chunk ID: 2\r\nWall time: 1s\r\nProcess exited with code -3\r\nOriginal token count: 7\r\nFinal output:\r\nboom",
+    "tool_result": {
+     "exit_code": -3,
+     "output": "boom"
+    },
+    "item_id": "",
+    "item_type": "dynamicToolCall",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "direct_exec_two_results",
+   "input": {
+    "type": "dynamicToolCall",
+    "tool": "exec_command",
+    "arguments": {
+     "cmd": "ls"
+    },
+    "contentItems": [
+     "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n",
+     {
+      "content": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+     }
+    ]
+   },
+   "output": {
+    "type": "dynamicToolCall",
+    "tool": "exec_command",
+    "arguments": {
+     "cmd": "ls"
+    },
+    "contentItems": [
+     "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n",
+     {
+      "content": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+     }
+    ],
+    "tool_name": "Bash",
+    "toolArgs": {
+     "cmd": "ls"
+    },
+    "tool_response": {
+     "content": [
+      "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n",
+      {
+       "content": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+      }
+     ],
+     "success": null,
+     "status": null
+    },
+    "_original_tool_name": "exec_command",
+    "tool_input": {
+     "command": "ls"
+    },
+    "_direct_exec_native_output": [
+     "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n",
+     {
+      "content": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+     }
+    ],
+    "item_id": "",
+    "item_type": "dynamicToolCall",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "direct_exec_nested_content_items_not_read",
+   "input": {
+    "type": "dynamicToolCall",
+    "tool": "exec_command",
+    "arguments": {
+     "cmd": "ls"
+    },
+    "contentItems": [
+     {
+      "contentItems": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+     }
+    ]
+   },
+   "output": {
+    "type": "dynamicToolCall",
+    "tool": "exec_command",
+    "arguments": {
+     "cmd": "ls"
+    },
+    "contentItems": [
+     {
+      "contentItems": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+     }
+    ],
+    "tool_name": "Bash",
+    "toolArgs": {
+     "cmd": "ls"
+    },
+    "tool_response": {
+     "content": [
+      {
+       "contentItems": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+      }
+     ],
+     "success": null,
+     "status": null
+    },
+    "_original_tool_name": "exec_command",
+    "tool_input": {
+     "command": "ls"
+    },
+    "_direct_exec_native_output": [
+     {
+      "contentItems": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+     }
+    ],
+    "item_id": "",
+    "item_type": "dynamicToolCall",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "direct_exec_nested_output_read",
+   "input": {
+    "type": "dynamicToolCall",
+    "tool": "exec_command",
+    "arguments": {
+     "cmd": "ls"
+    },
+    "contentItems": {
+     "output": [
+      {
+       "text": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+      }
+     ]
+    }
+   },
+   "output": {
+    "type": "dynamicToolCall",
+    "tool": "exec_command",
+    "arguments": {
+     "cmd": "ls"
+    },
+    "contentItems": {
+     "output": [
+      {
+       "text": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+      }
+     ]
+    },
+    "tool_name": "Bash",
+    "toolArgs": {
+     "cmd": "ls"
+    },
+    "tool_response": {
+     "content": {
+      "output": [
+       {
+        "text": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+       }
+      ]
+     },
+     "success": null,
+     "status": null
+    },
+    "_original_tool_name": "exec_command",
+    "tool_input": {
+     "command": "ls"
+    },
+    "_direct_exec_native_output": {
+     "output": [
+      {
+       "text": "Chunk ID: 1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nhello\n"
+      }
+     ]
+    },
+    "tool_result": {
+     "exit_code": 0,
+     "output": "hello\n"
+    },
+    "item_id": "",
+    "item_type": "dynamicToolCall",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "direct_exec_no_cmd",
+   "input": {
+    "type": "dynamicToolCall",
+    "tool": "exec_command",
+    "arguments": "{\"cmd\":\"\"}"
+   },
+   "output": {
+    "type": "dynamicToolCall",
+    "tool": "exec_command",
+    "arguments": "{\"cmd\":\"\"}",
+    "tool_name": "exec_command",
+    "toolArgs": "{\"cmd\":\"\"}",
+    "tool_response": {
+     "content": null,
+     "success": null,
+     "status": null
+    },
+    "item_id": "",
+    "item_type": "dynamicToolCall",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "untyped_output",
+   "input": {
+    "name": "x",
+    "output": "o"
+   },
+   "output": {
+    "name": "x",
+    "output": "o",
+    "tool_name": "x",
+    "tool_response": "o",
+    "item_id": "",
+    "item_type": "",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "untyped_result",
+   "input": {
+    "toolName": "y",
+    "result": [
+     1
+    ]
+   },
+   "output": {
+    "toolName": "y",
+    "result": [
+     1
+    ],
+    "tool_name": "y",
+    "tool_response": [
+     1
+    ],
+    "item_id": "",
+    "item_type": "",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "tool_input_kept_no_tool_args",
+   "input": {
+    "name": "x",
+    "tool_input": {
+     "a": 1
+    },
+    "arguments": "z"
+   },
+   "output": {
+    "name": "x",
+    "tool_input": {
+     "a": 1
+    },
+    "arguments": "z",
+    "tool_name": "x",
+    "item_id": "",
+    "item_type": "",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "tool_args_present_input_ignored",
+   "input": {
+    "name": "x",
+    "arguments": "z",
+    "toolArgs": "w",
+    "input": {
+     "b": 2
+    }
+   },
+   "output": {
+    "name": "x",
+    "arguments": "z",
+    "toolArgs": "w",
+    "input": {
+     "b": 2
+    },
+    "tool_name": "x",
+    "tool_input": {
+     "b": 2
+    },
+    "item_id": "",
+    "item_type": "",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "empty_tool_name_kept",
+   "input": {
+    "type": "commandExecution",
+    "tool_name": "",
+    "command": "ls"
+   },
+   "output": {
+    "type": "commandExecution",
+    "tool_name": "",
+    "command": "ls",
+    "tool_input": {
+     "command": "ls"
+    },
+    "tool_response": {
+     "output": null,
+     "exitCode": null,
+     "status": null
+    },
+    "item_id": "",
+    "item_type": "commandExecution",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "nested_status",
+   "input": {
+    "type": "commandExecution",
+    "commandExecution": {
+     "status": "nested"
+    },
+    "command": "ls"
+   },
+   "output": {
+    "status": "nested",
+    "type": "commandExecution",
+    "commandExecution": {
+     "status": "nested"
+    },
+    "command": "ls",
+    "tool_name": "Bash",
+    "tool_input": {
+     "command": "ls"
+    },
+    "tool_response": {
+     "output": null,
+     "exitCode": null,
+     "status": "nested"
+    },
+    "item_id": "",
+    "item_type": "commandExecution",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "item_id_fallback",
+   "input": {
+    "id": "",
+    "itemId": "x",
+    "name": "n"
+   },
+   "output": {
+    "id": "",
+    "itemId": "x",
+    "name": "n",
+    "tool_name": "n",
+    "item_id": "x",
+    "item_type": "",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "no_map_entry",
+   "input": {
+    "name": "Unknown_Tool"
+   },
+   "output": {
+    "name": "Unknown_Tool",
+    "tool_name": "Unknown_Tool",
+    "item_id": "",
+    "item_type": "",
+    "status": "",
+    "_display_normalized": true
+   }
+  }
+ ],
+ "build_tool_event_data_no_map": [
+  {
+   "name": "mapped_dynamic_name",
+   "input": {
+    "type": "dynamicToolCall",
+    "name": "read_file",
+    "input": {
+     "path": "p"
+    }
+   },
+   "output": {
+    "type": "dynamicToolCall",
+    "name": "read_file",
+    "input": {
+     "path": "p"
+    },
+    "tool_name": "read_file",
+    "tool_input": {
+     "path": "p"
+    },
+    "tool_response": {
+     "content": null,
+     "success": null,
+     "status": null
+    },
+    "item_id": "",
+    "item_type": "dynamicToolCall",
+    "status": "",
+    "_display_normalized": true
+   }
+  },
+  {
+   "name": "command_execution",
+   "input": {
+    "type": "commandExecution",
+    "id": "i1",
+    "command": "/bin/zsh -lc 'ls -la'",
+    "cwd": "/w",
+    "aggregatedOutput": "out",
+    "exitCode": 0,
+    "status": "completed"
+   },
+   "output": {
+    "type": "commandExecution",
+    "id": "i1",
+    "command": "/bin/zsh -lc 'ls -la'",
+    "cwd": "/w",
+    "aggregatedOutput": "out",
+    "exitCode": 0,
+    "status": "completed",
+    "tool_name": "Bash",
+    "tool_input": {
+     "command": "ls -la",
+     "cwd": "/w"
+    },
+    "tool_response": {
+     "output": "out",
+     "exitCode": 0,
+     "status": "completed"
+    },
+    "item_id": "i1",
+    "item_type": "commandExecution",
+    "_display_normalized": true
+   }
+  }
+ ],
+ "build_pre_tool_lifecycle_payload": [
+  {
+   "name": "empty_params",
+   "input": {},
+   "output": null
+  },
+  {
+   "name": "message_item",
+   "input": {
+    "item": {
+     "type": "agentMessage",
+     "text": "x"
+    }
+   },
+   "output": null
+  },
+  {
+   "name": "context_compaction",
+   "input": {
+    "item": {
+     "type": "contextCompaction",
+     "output": 1
+    }
+   },
+   "output": null
+  },
+  {
+   "name": "no_tool_name",
+   "input": {
+    "item": {
+     "type": "reasoning",
+     "output": 1
+    }
+   },
+   "output": null
+  },
+  {
+   "name": "command_execution",
+   "input": {
+    "item": {
+     "type": "commandExecution",
+     "command": "/bin/zsh -lc 'ls'"
+    },
+    "cwd": "/w"
+   },
+   "output": [
+    "Bash",
+    {
+     "command": "ls",
+     "cwd": "/w"
+    }
+   ]
+  },
+  {
+   "name": "functions_exec_shell",
+   "input": {
+    "item": {
+     "type": "dynamicToolCall",
+     "tool": "exec",
+     "namespace": "functions",
+     "arguments": "text(await tools.exec_command({cmd: \"echo one\"}))"
+    }
+   },
+   "output": [
+    "Bash",
+    {
+     "command": "echo one"
+    }
+   ]
+  },
+  {
+   "name": "functions_exec_not_shell",
+   "input": {
+    "item": {
+     "type": "dynamicToolCall",
+     "tool": "functions.exec",
+     "arguments": "for (const x of y) {}"
+    }
+   },
+   "output": [
+    "functions.exec",
+    {
+     "arguments": "for (const x of y) {}"
+    }
+   ]
+  },
+  {
+   "name": "input_error_returns_raw",
+   "input": {
+    "item": {
+     "name": "x",
+     "input": "rawstr",
+     "tool_input_error": {
+      "field": "tool_input",
+      "code": "non_object"
+     }
+    }
+   },
+   "output": [
+    "x",
+    "rawstr"
+   ]
+  },
+  {
+   "name": "input_error_falls_back_to_item_tool_input",
+   "input": {
+    "item": {
+     "name": "x",
+     "toolArgs": {
+      "a": 1
+     },
+     "tool_input_error": {
+      "field": "toolArgs",
+      "code": "non_object"
+     }
+    }
+   },
+   "output": [
+    "x",
+    ""
+   ]
+  },
+  {
+   "name": "input_error_raw_dict_gives_empty",
+   "input": {
+    "item": {
+     "name": "x",
+     "args": {
+      "a": 1
+     },
+     "tool_input_error": {
+      "field": "args",
+      "code": "invalid_json"
+     }
+    }
+   },
+   "output": [
+    "x",
+    ""
+   ]
+  },
+  {
+   "name": "non_dict_tool_input_gives_empty",
+   "input": {
+    "item": {
+     "name": "x",
+     "tool_input": "s"
+    }
+   },
+   "output": [
+    "x",
+    {}
+   ]
+  },
+  {
+   "name": "dict_tool_input",
+   "input": {
+    "item": {
+     "name": "read_file",
+     "tool_input": {
+      "path": "p"
+     }
+    }
+   },
+   "output": [
+    "Read",
+    {
+     "path": "p"
+    }
+   ]
+  }
+ ]
+}

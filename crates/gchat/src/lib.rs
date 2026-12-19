@@ -6,6 +6,7 @@ mod attachment_view;
 pub mod caller_turn;
 mod cleanup;
 pub mod cli_attachments;
+pub mod codex_items;
 pub mod family;
 pub mod lifecycle;
 mod query;

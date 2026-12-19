@@ -51,6 +51,18 @@ pub fn structured_exec_results(value: &Value) -> Vec<Map<String, Value>> {
 pub fn exec_session_id(result: &Map<String, Value>) -> Option<String> {
     exec_results::result_session_id(result)
 }
+/// Python `execution_chain.py:210`.
+pub fn extract_direct_exec_command(_arguments: &Value) -> Option<String> {
+    None
+}
+/// Python `execution_chain.py:224`.
+pub fn extract_direct_exec_workdir(_arguments: &Value) -> Option<String> {
+    None
+}
+/// The native exec completion envelope of one text (Python `execution_chain.py:29`).
+pub fn direct_exec_terminal_in_text(_text: &str) -> Option<Map<String, Value>> {
+    None
+}
 pub fn extract_direct_exec_terminal_result(value: &Value) -> Option<Map<String, Value>> {
     exec_results::direct_terminal(value)
 }
