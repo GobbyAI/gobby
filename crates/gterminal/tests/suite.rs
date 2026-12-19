@@ -52,6 +52,10 @@ mod host_image;
 #[path = "host_lifecycle.rs"]
 mod host_lifecycle;
 
+#[cfg(all(feature = "vt-engine", feature = "test-seams"))]
+#[path = "host_open_file_limit.rs"]
+mod host_open_file_limit;
+
 #[cfg(all(unix, feature = "vt-engine"))]
 #[path = "host_startup_wait.rs"]
 mod host_startup_wait;

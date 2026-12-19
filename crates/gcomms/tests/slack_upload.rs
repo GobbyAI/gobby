@@ -128,6 +128,7 @@ async fn send_file(
     let attachment = OutboundAttachment {
         filename: "test.txt".into(),
         content_type: "text/plain".into(),
+        platform_url: None,
     };
     adapter
         .send_attachment(&message, &attachment, &root.join("test.txt"))

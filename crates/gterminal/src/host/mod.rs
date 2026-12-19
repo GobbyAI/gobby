@@ -69,6 +69,9 @@ const RESUMABLE_FORMATS: &[u32] = &[];
 pub async fn run() -> io::Result<()> {
     let args = HostArgs::parse();
     init_tracing(&args.log_file);
+    // launchd starts the host at a soft limit of 256 open files, and every pane
+    // holds descriptors here. A restore re-enters run, so it raises the limit too.
+    crate::platform::raise_server_nofile_limit();
     crate::platform::watch_terminal_resize_signal();
 
     // A restore runs from the pin the earlier image exec'd and adopts its
