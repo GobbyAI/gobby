@@ -66,8 +66,11 @@ impl WaiverManifest {
     }
 
     /// The ids of `family`'s inventory waivers, in id order.
-    pub fn family_inventory<'a>(&'a self, _family: &'a str) -> impl Iterator<Item = &'a str> {
-        std::iter::empty()
+    pub fn family_inventory<'a>(&'a self, family: &'a str) -> impl Iterator<Item = &'a str> {
+        self.entries
+            .keys()
+            .map(String::as_str)
+            .filter(move |id| belongs_to_family(id, family))
     }
 
     /// The entry a replayed case cites, or the typed reason the citation does not stand.
@@ -91,6 +94,13 @@ impl WaiverManifest {
             })
         }
     }
+}
+
+/// Whether a waiver id's whole first segment names `family`. Waiver ids are kebab-case, so a
+/// `_` in the family name reads as `-`.
+pub fn belongs_to_family(id: &str, family: &str) -> bool {
+    id.split_once('.')
+        .is_some_and(|(owner, _)| owner == family.replace('_', "-"))
 }
 
 /// Whether a waiver id names a native-only surface (`<family>.<surface>.native-extension`).
