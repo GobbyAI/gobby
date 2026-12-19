@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use gobby_core::mcp::{ToolDefinition, ToolError, ToolFamily, ToolServer};
+use gobby_core::domain_error::DomainErrorClass;
+use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use gobby_memory::{MemoryFamily, mcp::descriptors::descriptors};
 use serde_json::Value;
 
@@ -67,28 +68,7 @@ impl ToolFamily for MemoryWriteFamily {
                         descriptor.input_schema,
                         move |context, arguments| {
                             let memory = Arc::clone(&memory);
-                            async move {
-                                let Value::Object(arguments) = arguments else {
-                                    return Err(ToolError::InvalidArguments(
-                                        "Memory write arguments must be an object".into(),
-                                    ));
-                                };
-                                let call = CanonicalCall {
-                                    server: Self::SERVER.into(),
-                                    tool: tool.into(),
-                                    arguments,
-                                };
-                                dispatch_memory_write(&memory, &context, &call)
-                                    .await
-                                    .map_err(|_| ToolError::Failed {
-                                        code: "FORBIDDEN".into(),
-                                        message: "Memory write policy refused".into(),
-                                    })?
-                                    .ok_or(ToolError::UnknownTool {
-                                        server: call.server,
-                                        tool: call.tool,
-                                    })
-                            }
+                            async move { write(&memory, tool, &context, arguments).await }
                         },
                     )
                     .brief(descriptor.brief),
@@ -96,5 +76,118 @@ impl ToolFamily for MemoryWriteFamily {
             })
             .collect();
         ToolServer::new(Self::SERVER, "Memory write tools", tools)
+    }
+}
+
+/// Python's server description (memory.py).
+const DESCRIPTION: &str = "Memory management - create_memory, search_memories, \
+    review_task_memories, delete_memory, get_related_memories";
+
+/// Every Memory tool, for registration with the shared gateway.
+///
+/// Registration lists the tools on Proxy (compiled default). Only an isolated harness's native
+/// selection routes them here. Production borrows the front door's `MEMORY`, which binds no
+/// records and no dream service, so every tool refuses before reaching a store.
+pub struct MemoryToolsFamily {
+    memory: &'static MemoryFamily,
+}
+
+impl MemoryToolsFamily {
+    pub fn new(memory: &'static MemoryFamily) -> Self {
+        Self { memory }
+    }
+}
+
+impl ToolFamily for MemoryToolsFamily {
+    fn server(&self) -> ToolServer {
+        let memory = self.memory;
+        let tools = descriptors()
+            .into_iter()
+            .map(|descriptor| {
+                let tool = descriptor.name;
+                ToolDefinition::from_input_schema(
+                    tool,
+                    descriptor.description,
+                    descriptor.input_schema,
+                    move |context: ToolContext, arguments: Value| async move {
+                        call(memory, tool, &context, arguments).await
+                    },
+                )
+                .brief(descriptor.brief)
+                .read_only(read_only(tool))
+            })
+            .collect();
+        ToolServer::new(MemoryWriteFamily::SERVER, DESCRIPTION, tools)
+    }
+}
+
+/// Python's read-only flags (memory.py, memory_dream.py).
+fn read_only(tool: &str) -> bool {
+    MemoryFamily::dream_tool_read_only(tool).unwrap_or(matches!(
+        tool,
+        "list_memories" | "get_related_memories" | "memory_stats" | "search_knowledge_graph"
+    ))
+}
+
+async fn call(
+    memory: &MemoryFamily,
+    tool: &'static str,
+    context: &ToolContext,
+    arguments: Value,
+) -> Result<Value, ToolError> {
+    if MemoryFamily::dream_tool_read_only(tool).is_some() {
+        return memory.dispatch_dream_tool(tool, context, arguments).await;
+    }
+    if MemoryFamily::is_write_tool(tool) {
+        return write(memory, tool, context, arguments).await;
+    }
+    let reply = match tool {
+        // These take the whole verified context, not only the caller's project.
+        "review_task_memories" | "surface_memories" | "backup_memories" | "restore_memories" => {
+            memory.write_tool_fixture(tool, context, arguments).await
+        }
+        "list_memories" | "search_memories" | "memory_stats" => {
+            memory
+                .read_tool_fixture(tool, context.project_id.as_deref(), arguments)
+                .await
+        }
+        // No handler is connected here yet, whether or not records are bound: get_memory has
+        // none, and the graph and index tools' handlers need a family context. These stay on
+        // Proxy at activation until they are connected.
+        _ => None,
+    };
+    reply.ok_or_else(inactive)
+}
+
+/// A write passes the policy for its exact verified call before it reaches the Memory family.
+async fn write(
+    memory: &MemoryFamily,
+    tool: &'static str,
+    context: &ToolContext,
+    arguments: Value,
+) -> Result<Value, ToolError> {
+    let Value::Object(arguments) = arguments else {
+        return Err(ToolError::InvalidArguments(
+            "Memory write arguments must be an object".into(),
+        ));
+    };
+    let call = CanonicalCall {
+        server: MemoryWriteFamily::SERVER.into(),
+        tool: tool.into(),
+        arguments,
+    };
+    dispatch_memory_write(memory, context, &call)
+        .await
+        .map_err(|_| ToolError::Failed {
+            code: "FORBIDDEN".into(),
+            message: "Memory write policy refused".into(),
+        })?
+        .ok_or_else(inactive)
+}
+
+fn inactive() -> ToolError {
+    ToolError::Failed {
+        code: DomainErrorClass::Unavailable.as_str().into(),
+        message: "Memory tools are not active".into(),
     }
 }
