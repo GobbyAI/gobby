@@ -2,7 +2,12 @@
 //! Python: dirty_edit_grants.py:50 (claimed paths), commit_guard.py:560 (held paths),
 //! worktree_shell_attribution.py:473 with session_edit_ledger.py:56 (record).
 
-use std::{collections::BTreeSet, fs, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+    time::Duration,
+};
 
 use anyhow::Context;
 use gobby_core::{
@@ -31,6 +36,8 @@ const ENDED: Uuid = Uuid::from_u128(269_065);
 const TASK: Uuid = Uuid::from_u128(269_066);
 const OTHER_TASK: Uuid = Uuid::from_u128(269_067);
 const PEER_TASK: Uuid = Uuid::from_u128(269_068);
+const FAR_MACHINE: Uuid = Uuid::from_u128(269_069);
+const FAR: Uuid = Uuid::from_u128(269_070);
 
 struct Fixture {
     pool: Pool,
@@ -69,12 +76,14 @@ impl Fixture {
             "INSERT INTO users (id, email, name, password_hash) VALUES
                  ('00000000-0000-0000-0000-000000000001', 'attribution@example.test', 'Fixture', 'fixture');
              INSERT INTO machines (id, hostname, owner_user_id) VALUES
-                 ('{MACHINE}', 'attribution-local', '00000000-0000-0000-0000-000000000001');
+                 ('{MACHINE}', 'attribution-local', '00000000-0000-0000-0000-000000000001'),
+                 ('{FAR_MACHINE}', 'attribution-far', '00000000-0000-0000-0000-000000000001');
              INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'attribution');
              INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status) VALUES
                  ('{OWNER}', 'attribution-owner', '{MACHINE}', 'claude', '{PROJECT}', 1, 'active'),
                  ('{PEER}', 'attribution-peer', '{MACHINE}', 'claude', '{PROJECT}', 2, 'active'),
-                 ('{ENDED}', 'attribution-ended', '{MACHINE}', 'claude', '{PROJECT}', 3, 'expired');
+                 ('{ENDED}', 'attribution-ended', '{MACHINE}', 'claude', '{PROJECT}', 3, 'expired'),
+                 ('{FAR}', 'attribution-far', '{FAR_MACHINE}', 'claude', '{PROJECT}', 4, 'active');
              INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id) VALUES
                  ('{TASK}', '{PROJECT}', 1, 'Owner claim', '{OWNER}'),
                  ('{OTHER_TASK}', '{PROJECT}', 2, 'Second owner claim', '{OWNER}'),
@@ -170,6 +179,25 @@ impl Fixture {
             })
             .await
     }
+
+    async fn held(&self, requested: &[&str]) -> anyhow::Result<BTreeSet<String>> {
+        let requested = names(requested);
+        let checkout = self.checkout(OWNER);
+        self.pool
+            .transaction(None, async |txn| {
+                LaneShellLedger.held_paths(txn, checkout, &requested).await
+            })
+            .await
+    }
+
+    async fn claimed(&self) -> anyhow::Result<BTreeMap<String, OwnedPath>> {
+        let checkout = self.checkout(OWNER);
+        self.pool
+            .transaction(None, async |txn| {
+                LaneShellLedger.claimed_paths(txn, checkout).await
+            })
+            .await
+    }
 }
 
 fn names(values: &[&str]) -> BTreeSet<String> {
@@ -219,13 +247,7 @@ async fn claimed_paths_keep_the_current_content_each_claimed_task_owns() -> anyh
         )
         .await?;
 
-    let checkout = fixture.checkout(OWNER);
-    let claimed = fixture
-        .pool
-        .transaction(None, async |txn| {
-            LaneShellLedger.claimed_paths(txn, checkout).await
-        })
-        .await?;
+    let claimed = fixture.claimed().await?;
 
     assert_eq!(
         claimed.into_iter().collect::<Vec<_>>(),
@@ -257,13 +279,7 @@ async fn claimed_paths_are_empty_for_a_session_that_holds_no_claim_here() -> any
         )
         .await?;
 
-    let checkout = fixture.checkout(OWNER);
-    let claimed = fixture
-        .pool
-        .transaction(None, async |txn| {
-            LaneShellLedger.claimed_paths(txn, checkout).await
-        })
-        .await?;
+    let claimed = fixture.claimed().await?;
 
     assert!(
         claimed.is_empty(),
@@ -272,9 +288,55 @@ async fn claimed_paths_are_empty_for_a_session_that_holds_no_claim_here() -> any
     Ok(())
 }
 
+/// Python reads claims from tasks.claimed_by_session_id (dirty_edit_grants.py:70-86), never
+/// from the claimed_tasks variable.
 #[tokio::test]
-async fn held_paths_are_the_requested_paths_another_live_session_holds_dirty() -> anyhow::Result<()>
-{
+async fn claimed_paths_take_the_claim_from_the_task_row() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let root = fixture.root()?;
+    fixture.write("row.rs", "claimed by row")?;
+    fixture.write("peer.rs", "peer content")?;
+    // OWNER's variable names PEER_TASK and omits TASK; the task rows say the opposite.
+    fixture
+        .seed(
+            OWNER,
+            &json!({
+                "claimed_tasks": {(PEER_TASK.to_string()): "#3"},
+                "task_edited_checkout_hashes": {(TASK.to_string()): {(root): {
+                    "row.rs": blob("claimed by row"),
+                }}},
+            }),
+        )
+        .await?;
+    fixture
+        .seed(
+            PEER,
+            &json!({
+                "claimed_tasks": {(PEER_TASK.to_string()): "#3"},
+                "task_edited_checkout_hashes": {(PEER_TASK.to_string()): {(root): {
+                    "peer.rs": blob("peer content"),
+                }}},
+            }),
+        )
+        .await?;
+
+    let claimed = fixture.claimed().await?;
+
+    assert_eq!(
+        claimed.into_iter().collect::<Vec<_>>(),
+        vec![(
+            "row.rs".to_owned(),
+            OwnedPath {
+                task_id: TASK.to_string(),
+                digest: Some(blob("claimed by row")),
+            },
+        )],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_paths_are_the_paths_another_live_session_holds_dirty() -> anyhow::Result<()> {
     let fixture = Fixture::new().await?;
     let root = fixture.root()?;
     fixture
@@ -305,16 +367,72 @@ async fn held_paths_are_the_requested_paths_another_live_session_holds_dirty() -
         )
         .await?;
 
-    let checkout = fixture.checkout(OWNER);
-    let requested = names(&["held.rs", "gone.rs", "mine.rs", "free.rs"]);
     let held = fixture
-        .pool
-        .transaction(None, async |txn| {
-            LaneShellLedger.held_paths(txn, checkout, &requested).await
-        })
+        .held(&["held.rs", "gone.rs", "mine.rs", "free.rs"])
         .await?;
 
     assert_eq!(held, names(&["held.rs"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_paths_ignore_a_live_session_on_another_machine() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let root = fixture.root()?;
+    fixture
+        .seed(
+            FAR,
+            &json!({
+                "session_dirty_files": ["far.rs"],
+                "session_dirty_file_checkouts": {(root): ["far.rs"]},
+            }),
+        )
+        .await?;
+
+    assert_eq!(fixture.held(&["far.rs"]).await?, BTreeSet::new());
+    Ok(())
+}
+
+/// Python's overlapping_task_edit_paths covers both ways and answers the holder's own path,
+/// which the receipt owner then subtracts from the requested set.
+#[tokio::test]
+async fn held_paths_answer_the_holders_path_when_either_covers_the_other() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let root = fixture.root()?;
+    fixture
+        .seed(
+            PEER,
+            &json!({
+                "session_dirty_files": ["src", "lib/x.rs", "docs/y.rs"],
+                "session_dirty_file_checkouts": {(root): ["src", "lib/x.rs", "docs/y.rs"]},
+            }),
+        )
+        .await?;
+
+    let held = fixture.held(&["src/a.rs", "lib", "other.rs"]).await?;
+
+    assert_eq!(held, names(&["src", "lib/x.rs"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_paths_hide_a_path_recorded_only_under_another_checkout() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture
+        .seed(
+            PEER,
+            &json!({
+                "session_dirty_files": ["elsewhere.rs", "unplaced.rs"],
+                "session_dirty_file_checkouts": {"/attribution/other-checkout": ["elsewhere.rs"]},
+            }),
+        )
+        .await?;
+
+    let held = fixture.held(&["elsewhere.rs", "unplaced.rs"]).await?;
+
+    // A path with no recorded checkout is still offered, as Python's
+    // session_dirty_file_set_for_checkout does.
+    assert_eq!(held, names(&["unplaced.rs"]));
     Ok(())
 }
 
@@ -342,7 +460,17 @@ async fn record_attributes_a_started_shell_edit_to_the_claimed_task() -> anyhow:
         stored["task_edited_checkout_hashes"][&task][root]["ours.rs"],
         json!(blob("shell output")),
     );
+    assert_eq!(
+        stored["task_edited_checkout_times"][&task][root]["ours.rs"],
+        json!(150.0),
+    );
     assert_eq!(stored["session_edited_files"], json!(["ours.rs"]));
+    // The dirty ledger is what every other session's held_paths reads.
+    assert_eq!(stored["session_dirty_files"], json!(["ours.rs"]));
+    assert_eq!(
+        stored["session_dirty_file_checkouts"][root],
+        json!(["ours.rs"])
+    );
     assert_eq!(fixture.had_edits(OWNER).await?, Some(true));
     Ok(())
 }
@@ -372,6 +500,11 @@ async fn record_without_a_task_start_keeps_the_edit_unclaimed() -> anyhow::Resul
         "{stored}"
     );
     assert_eq!(stored["session_edited_files"], json!(["loose.rs"]));
+    assert_eq!(stored["session_dirty_files"], json!(["loose.rs"]));
+    assert_eq!(
+        stored["session_dirty_file_checkouts"][root],
+        json!(["loose.rs"])
+    );
     Ok(())
 }
 
