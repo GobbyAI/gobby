@@ -588,3 +588,93 @@ fn an_answered_submit_settles_an_owed_close() -> Result<()> {
     );
     Ok(())
 }
+
+/// A full queue refuses a close at once, which says nothing about the frame on the link. The next
+/// open is not skipped: it waits for room, and sends the owed close first.
+#[test]
+fn a_close_refused_by_a_full_queue_skips_nothing() -> Result<()> {
+    let runtime = paused_runtime()?;
+    let mut answers = held_then_true(Value::Null);
+    answers.extend(vec![Answer::Reply(json!(true)); 2]);
+    let worker = worker(&runtime, answers);
+    let composer = unreduced(&worker)?;
+    runtime.block_on(async {
+        fill_link(&worker).await;
+        assert_at_once(resume(&composer, binding()?).await?, "the refused close");
+        let (opened, ()) = tokio::join!(composer.open_wait(binding()?), answer(&worker));
+        opened
+    })?;
+    let frames = worker.worker.frames().split_off(PROBES);
+    assert_eq!(frames, [close("ambiguous"), op("composer.open_wait", &[])]);
+    Ok(())
+}
+
+/// Only an answered close or submit settles an owed close. A false submit may have left the wait
+/// open, a close the worker failed closed nothing, and an unknown end sends no close at all.
+#[test]
+fn a_close_stays_owed_until_one_is_answered() -> Result<()> {
+    type Call = for<'a> fn(&'a WorkerTurnComposer<FakeWorker>) -> Result<BoxFut<'a, Result<()>>>;
+    type Case = (&'static str, Call, Vec<Answer>, Vec<(String, Value)>);
+    let failed = || Answer::Error("op_failed", "composer terminal lookup failed");
+    let submit = op("composer.record_submit", &[]);
+    let cases: [Case; 3] = [
+        (
+            "a false submit",
+            |composer| Ok(composer.submitted(binding()?)),
+            vec![Answer::Reply(json!(false))],
+            vec![submit],
+        ),
+        (
+            "a failed close before an open",
+            |composer| Ok(composer.open_wait(binding()?)),
+            vec![failed()],
+            vec![close("ambiguous")],
+        ),
+        (
+            "an unknown end",
+            |composer| {
+                Ok(composer.end(
+                    binding()?,
+                    TurnDisposition::Unknown,
+                    evidence("prompt-1", 12),
+                ))
+            },
+            vec![],
+            vec![],
+        ),
+    ];
+    for (case, call, answers, mut sent) in cases {
+        let runtime = paused_runtime()?;
+        let mut all = vec![failed()];
+        all.extend(answers);
+        all.push(Answer::Reply(json!(true)));
+        let worker = worker(&runtime, all);
+        let composer = unreduced(&worker)?;
+        runtime.block_on(async {
+            resume(&composer, binding()?).await?;
+            call(&composer)?.await?;
+            resume(&composer, binding()?).await
+        })?;
+        sent.push(close("ambiguous"));
+        assert_eq!(after_hold(&worker), sent, "{case}");
+    }
+    Ok(())
+}
+
+/// A hook dropped while its close waits got no answer either.
+#[test]
+fn a_close_whose_hook_is_dropped_stays_owed() -> Result<()> {
+    let runtime = paused_runtime()?;
+    let worker = worker(&runtime, held_then_true(Value::Null));
+    let composer = unreduced(&worker)?;
+    runtime.block_on(async {
+        hold_link(&worker).await;
+        let closing = resume(&composer, binding()?);
+        let dropped = tokio::time::timeout(Duration::from_secs(1), closing).await;
+        assert!(dropped.is_err(), "the hook gave up on a queued close");
+        answer(&worker).await;
+        resume(&composer, binding()?).await
+    })?;
+    assert_eq!(after_hold(&worker), [close("ambiguous")]);
+    Ok(())
+}

@@ -305,7 +305,7 @@ fn resume_without_a_queued_prompt_only_closes_the_wait() -> Result<()> {
 fn end_closes_the_wait_by_disposition() -> Result<()> {
     let hub = Hub::new()?;
     let runtime = runtime()?;
-    let worker = worker(&runtime, Vec::new());
+    let worker = worker(&runtime, vec![Answer::Reply(json!(true)); 5]);
     let composer = composer(&hub, &worker);
     let mut observed = Vec::new();
     let mut seen = 0;
@@ -414,7 +414,7 @@ fn enter_opens_and_resolve_closes_the_wait() -> Result<()> {
 fn every_op_sends_exactly_the_admitted_facts_and_its_extra() -> Result<()> {
     let hub = Hub::new()?;
     let runtime = runtime()?;
-    let worker = worker(&runtime, Vec::new());
+    let worker = worker(&runtime, vec![Answer::Reply(json!(true)); 8]);
     let composer = composer(&hub, &worker);
     runtime.block_on(async {
         let binding = binding()?;
