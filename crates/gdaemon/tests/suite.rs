@@ -162,6 +162,10 @@ mod front_door;
 #[path = "full_daemon.rs"]
 mod full_daemon;
 
+#[cfg(unix)]
+#[path = "full_daemon_hook_claims.rs"]
+mod full_daemon_hook_claims;
+
 #[path = "full_daemon_session_token.rs"]
 mod full_daemon_session_token;
 

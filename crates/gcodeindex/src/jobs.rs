@@ -12,6 +12,10 @@ pub mod native;
 mod run;
 pub mod sync;
 pub mod sync_hub;
+pub mod trigger;
+
+#[cfg(test)]
+mod tests;
 
 use std::path::PathBuf;
 

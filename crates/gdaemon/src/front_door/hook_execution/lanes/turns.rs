@@ -27,3 +27,15 @@ pub(super) fn composer(handles: &LaneHandles) -> Arc<dyn TurnComposer> {
         status,
     ))
 }
+
+/// The real composer with no worker, for the recorded replay: the reducer runs, and each
+/// composer op logs its fixed warning and succeeds.
+#[cfg(test)]
+pub(crate) fn composer_without_worker(
+    pool: Arc<gobby_core::postgres_pool::Pool>,
+    status: gobby_sessions::mutate::StatusSink,
+) -> impl TurnComposer {
+    let no_worker: crate::lifecycle::worker_ops::WorkerOps =
+        crate::lifecycle::worker_ops::WorkerOps::new(tokio::sync::watch::channel(None).1);
+    worker::WorkerTurnComposer::new(pool, no_worker, status)
+}

@@ -11,6 +11,7 @@
 
 mod claim_transfer;
 mod closure;
+mod commit_links;
 mod create;
 mod delegate;
 mod delete;
@@ -411,6 +412,13 @@ pub fn observed_files_candidate_fragments(
     current_machine: String,
 ) -> Vec<Fragment> {
     vec![observed_files::fragment(pool, git, current_machine)]
+}
+
+/// The dormant commit-link candidate, separate from the production registry until activation.
+/// It shares its slot with `get_task_diff`, so compose it before [`read_fragments`] to list the
+/// commit tools in Python's order.
+pub fn commit_link_candidate_fragments(pool: Arc<Pool>, current_machine: String) -> Vec<Fragment> {
+    commit_links::fragments(pool, current_machine)
 }
 
 /// The dormant annotation-write candidate on `gobby-tasks-ops`, separate from the production

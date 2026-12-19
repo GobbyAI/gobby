@@ -180,8 +180,8 @@ pub enum Request<C = WorkerLink> {
     ReadOnly(ReadOnlyRequest),
     /// A lent sequence, held to [`LEND_DEADLINE`] as a whole.
     Lend(Lend<C>),
-    /// A lent sequence for a caller whose credential is not yet proven, held to
-    /// [`UNADMITTED_BOUND`] as a whole.
+    /// A lent sequence for a caller whose credential is not yet proven, or for a composer op,
+    /// held to [`UNADMITTED_BOUND`] as a whole.
     Unadmitted(Unadmitted<C>),
 }
 
