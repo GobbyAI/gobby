@@ -544,7 +544,8 @@ fn published_global_rules_replace_the_defaults_and_a_refusal_is_an_error() -> Re
 
 /// A held tool takes the human's answer: an approval merges into the translated answer, and
 /// anything else is the provider's denial alone (hook_hold_open.py:172-195,
-/// hook_responses.py:200-226). Every spelling of the hook type holds (hook_responses.py:15-24).
+/// hook_responses.py:200-226). Every spelling of the hook type holds (hook_responses.py:15-24),
+/// and the interaction names the delivery's own source.
 #[test]
 fn a_held_tool_takes_the_human_answer() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
@@ -557,10 +558,15 @@ fn a_held_tool_takes_the_human_answer() -> Result<()> {
         (json!({"decision": "expired"}), denied.clone()),
         (json!({}), denied),
     ] {
-        for hook_type in ["PreToolUse", "pre-tool-use", "BeforeTool"] {
+        for (hook_type, source) in [
+            ("PreToolUse", "claude"),
+            ("pre-tool-use", "codex"),
+            ("BeforeTool", "gemini"),
+        ] {
             let double = Scripted::answering(answer.clone());
             let call = Call {
                 hook_type,
+                source,
                 ..web_tool(&row, "Write", json!({"file_path": "/x"}))
             };
             let held = hold_with(&hub, ConfigEpoch::unpublished(), Some(double.clone()), call)??;
@@ -569,7 +575,7 @@ fn a_held_tool_takes_the_human_answer() -> Result<()> {
                 double.take(),
                 [
                     json!(["count", id]),
-                    json!(["tool", id, "claude", "Write", {"file_path": "/x"}]),
+                    json!(["tool", id, source, "Write", {"file_path": "/x"}]),
                 ],
                 "{hook_type} {answer}"
             );
