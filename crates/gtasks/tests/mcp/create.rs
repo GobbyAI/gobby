@@ -11,10 +11,14 @@
 //! claimed-task skill variables stay the hook observer's to write. The `created` link stays best
 //! effort.
 
+use std::convert::Infallible;
 use std::fs;
 use std::path::PathBuf;
 
+use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_tasks::mcp::create_candidate_fragment;
+use serde_json::Map;
+use tokio::sync::watch;
 
 use super::claim::{Activity, seed_variables, stale_skill_variables, status_of, variables_of};
 use super::update::seed_recorded;
@@ -121,14 +125,30 @@ async fn seed(client: &Client) -> Result<()> {
     Ok(())
 }
 
-fn create_registry(url: &str, show_result: bool) -> Result<ToolRegistry> {
+const SHOW_RESULT: &str = "gobby-tasks.show_result_on_create";
+
+/// The create candidate over the configuration epoch `config`.
+fn create_registry(url: &str, config: watch::Receiver<ConfigEpoch>) -> Result<ToolRegistry> {
     Ok(registry(vec![create_candidate_fragment(
         pool(url)?,
         MACHINE.parse()?,
-        show_result,
+        config,
         None,
         None,
     )])?)
+}
+
+/// An epoch whose active values hold only `gobby-tasks.show_result_on_create`.
+fn epoch(show: bool) -> ConfigEpoch {
+    ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(Map::from_iter([(SHOW_RESULT.to_owned(), json!(show))])),
+    }
+}
+
+/// A configuration receiver holding `show`, or the unpublished epoch.
+fn configured(show: Option<bool>) -> watch::Receiver<ConfigEpoch> {
+    config_channel(show.map_or_else(ConfigEpoch::unpublished, epoch)).1
 }
 
 /// [`create_registry`] with the writer through which `claim=true` confirms the session's activity.
@@ -136,7 +156,7 @@ fn claiming_registry(url: &str, activity: Option<Arc<Activity>>) -> Result<ToolR
     Ok(registry(vec![create_candidate_fragment(
         pool(url)?,
         MACHINE.parse()?,
-        false,
+        configured(None),
         activity.map(|activity| activity as _),
         None,
     )])?)
@@ -247,7 +267,12 @@ fn replay_create(case: &Case, checkout: bool) -> Result<()> {
         let recording = parsed(case.json);
         let arguments = recording["invocation"]["arguments"].clone();
         let title = arguments["title"].as_str().expect("title").to_owned();
-        let answer = create(&create_registry(&url, false)?, context, arguments).await;
+        let answer = create(
+            &create_registry(&url, configured(None))?,
+            context,
+            arguments,
+        )
+        .await;
         let id = id_of(&client, &title).await?;
         let recorded = parsed(&case.json.replace("@uuid:1@", &id));
         assert_answer(&answer, &recorded["response"], case.name);
@@ -322,7 +347,7 @@ fn create_task_writes_every_field_the_link_and_the_declared_files() -> Result<()
         let checkout = Checkout::register(&client, PROJECT).await?;
         fs::write(checkout.0.join("present.rs"), "synthetic")?;
         let answer = create(
-            &create_registry(&url, false)?,
+            &create_registry(&url, configured(None))?,
             as_session(CALLER),
             json!({
                 "title": "Every field",
@@ -389,7 +414,7 @@ fn create_task_answers_the_whole_task_when_configured() -> Result<()> {
     with_database_url(async |url, client| {
         seed(&client).await?;
         let answer = create(
-            &create_registry(&url, true)?,
+            &create_registry(&url, configured(Some(true)))?,
             as_session(CALLER),
             json!({"title": "Whole task", "category": "docs", "due_date": "2026-03-15"}),
         )
@@ -406,12 +431,54 @@ fn create_task_answers_the_whole_task_when_configured() -> Result<()> {
     })
 }
 
+/// `gobby-tasks.show_result_on_create` is live: Python reads it from each operation's epoch
+/// (`mcp_proxy/tools/tasks/_context.py:99-107`, `_crud.py:307`), so one registry answers the ids,
+/// then the whole task, then the ids again as the epoch changes under it (RED 5228, #26999).
+#[test]
+fn create_task_reads_show_result_on_create_live() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let (publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let registry = create_registry(&url, config)?;
+        let mut answers = Vec::new();
+        for (title, show) in [
+            ("Before", None),
+            ("Whole", Some(true)),
+            ("After", Some(false)),
+        ] {
+            if let Some(show) = show {
+                let read = || async move { Ok::<_, Infallible>(epoch(show)) };
+                assert!(publisher.reload(read).await?, "{title}: epoch published");
+            }
+            let arguments = json!({"title": title, "category": "docs"});
+            answers.push(create(&registry, as_session(CALLER), arguments).await);
+        }
+        let ids = |id: String, seq: i64| {
+            let reference = format!("#{seq}");
+            json!({"success": true, "result": {"id": id, "seq_num": seq, "ref": reference}})
+        };
+        let whole =
+            gobby_tasks::detail::load_task(&client, &id_of(&client, "Whole").await?).await?;
+        let expected = vec![
+            ids(id_of(&client, "Before").await?, 3),
+            json!({"success": true, "result": whole}),
+            ids(id_of(&client, "After").await?, 5),
+        ];
+        assert_answer(
+            &Value::from(answers),
+            &Value::from(expected),
+            "the ids, the whole task, the ids",
+        );
+        Ok(())
+    })
+}
+
 /// Each call would also trip refusals below it, so the answers pin Python's order.
 #[test]
 fn create_task_refuses_in_pythons_order_and_writes_nothing() -> Result<()> {
     with_database_url(async |url, client| {
         seed(&client).await?;
-        let registry = create_registry(&url, false)?;
+        let registry = create_registry(&url, configured(None))?;
         let before = rows(&client).await?;
         let sessionless = ToolContext {
             project_id: Some(PROJECT.to_owned()),
@@ -519,7 +586,7 @@ fn create_task_files_a_live_session_task_from_a_terminal() -> Result<()> {
     with_database_url(async |url, client| {
         seed(&client).await?;
         let answer = create(
-            &create_registry(&url, false)?,
+            &create_registry(&url, configured(None))?,
             as_session(CALLER),
             json!({"title": "Live", "category": "manual", "labels": ["live-session"]}),
         )
@@ -545,7 +612,7 @@ fn create_task_reports_each_failed_dependency_and_keeps_the_rest() -> Result<()>
     with_database_url(async |url, client| {
         seed(&client).await?;
         let answer = create(
-            &create_registry(&url, false)?,
+            &create_registry(&url, configured(None))?,
             as_session(CALLER),
             json!({
                 "title": "Dependencies",
@@ -869,7 +936,7 @@ fn create_task_survives_a_failed_created_link() -> Result<()> {
         seed(&client).await?;
         refuse_inserts(&client, "session_tasks", "NEW.action = 'created'").await?;
         let answer = create(
-            &create_registry(&url, false)?,
+            &create_registry(&url, configured(None))?,
             as_session(CALLER),
             json!({"title": "Unlinked", "category": "code", "depends_on": ["#1"]}),
         )
@@ -896,7 +963,7 @@ fn create_task_leaves_no_task_when_a_required_step_fails() -> Result<()> {
     with_database_url(async |url, client| {
         seed(&client).await?;
         let _checkout = Checkout::register(&client, PROJECT).await?;
-        let registry = create_registry(&url, false)?;
+        let registry = create_registry(&url, configured(None))?;
         refuse_inserts(
             &client,
             "task_affected_files",

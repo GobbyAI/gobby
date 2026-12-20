@@ -12,6 +12,8 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+pub(crate) use effects::archive_closed_plans;
+
 use super::envelope_git::Git;
 use super::{
     CloseRefusal, CloseRequest, Closed, PreparedClosure, commit_close, prepare_with_git, row_error,
@@ -64,14 +66,16 @@ pub async fn prepare_close_envelope(
     prepare_with_git(pool, &observed.request, observed.evidence.as_ref()).await
 }
 
-/// Evaluate and commit an admitted explicit close.
+/// Evaluate and commit an admitted explicit close. The MCP close also archives plans
+/// afterwards (`archive_closed_plans`); this entry does not.
 pub async fn finalize_close_envelope(
     pool: &Pool,
     envelope: &CloseEnvelope<'_>,
     evaluator: &dyn ClosureEvaluator,
     publisher: Option<&dyn FramePublisher>,
 ) -> Result<Closed, CloseRefusal> {
-    finalize(pool, envelope, evaluator, publisher, None, "").await
+    let committed = finalize(pool, envelope, evaluator, publisher, None, "").await?;
+    Ok(Closed::of(committed, envelope.task_id))
 }
 
 /// Finalize with the same foreign ownership read used by candidate preview.
@@ -82,9 +86,11 @@ pub async fn finalize_close_envelope_with_ownership(
     publisher: Option<&dyn FramePublisher>,
     ownership: &dyn ForeignClosePaths,
 ) -> Result<Closed, CloseRefusal> {
-    finalize(pool, envelope, evaluator, publisher, Some(ownership), "").await
+    let committed = finalize(pool, envelope, evaluator, publisher, Some(ownership), "").await?;
+    Ok(Closed::of(committed, envelope.task_id))
 }
 
+/// The close and its time; `None` when the task was already closed.
 pub(crate) async fn finalize(
     pool: &Pool,
     envelope: &CloseEnvelope<'_>,
@@ -92,7 +98,7 @@ pub(crate) async fn finalize(
     publisher: Option<&dyn FramePublisher>,
     ownership: Option<&dyn ForeignClosePaths>,
     changes_summary: &str,
-) -> Result<Closed, CloseRefusal> {
+) -> Result<Option<(Closed, String)>, CloseRefusal> {
     let observed = hydrate(pool, envelope, ownership).await?;
     let request = &observed.request;
     let closed = commit_close(
@@ -109,10 +115,7 @@ pub(crate) async fn finalize(
     )
     .await?;
     let Some((closed, stamp)) = closed else {
-        return Ok(Closed {
-            task_id: request.task_id.clone(),
-            closed_ancestors: Vec::new(),
-        });
+        return Ok(None);
     };
     if let Some(publisher) = publisher {
         for task in closed
@@ -143,9 +146,7 @@ pub(crate) async fn finalize(
             effects::clear_finished_claim(pool, &closed.task_id, &stamp, owner, has_commits).await;
         }
     }
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-    effects::archive_terminal_plan(pool, &closed.task_id, &stamp, envelope.machine_id).await;
-    Ok(closed)
+    Ok(Some((closed, stamp)))
 }
 
 async fn publish_close(pool: &Pool, publisher: &dyn FramePublisher, task: &str) {
@@ -561,7 +562,9 @@ async fn hydrate(
     })
 }
 
-async fn extend_linked(
+/// `close_task_with_commit`'s proposed links: `full` is appended, or moved to the tip when it
+/// descends from every other link.
+pub(super) async fn extend_linked(
     repo: &Git<'_>,
     linked: &mut Vec<String>,
     full: &str,

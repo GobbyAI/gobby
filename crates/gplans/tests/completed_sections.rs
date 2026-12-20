@@ -94,18 +94,26 @@ fn a_sole_owner_completes_by_delivery_recorded_commit_or_marked_commit() -> Resu
         );
 
         let missing = root.join("missing");
-        let unavailable = LandingRoots {
-            shared: &missing,
-            validated: &validated,
-        };
-        let failed = completed_plan_sections(&pool, PRIMARY, "7", &details, Some(unavailable))
-            .await
-            .expect("owners read");
-        assert_eq!(
-            failed.completed,
-            BTreeSet::from(["A3"]),
-            "Git failure proves nothing"
-        );
+        let empty = Path::new("");
+        for (name, shared, validated) in [
+            (
+                "a missing shared root",
+                missing.as_path(),
+                validated.as_path(),
+            ),
+            ("an empty shared root", empty, validated.as_path()),
+            ("an empty validated root", shared.as_path(), empty),
+        ] {
+            let roots = LandingRoots { shared, validated };
+            let failed = completed_plan_sections(&pool, PRIMARY, "7", &details, Some(roots))
+                .await
+                .expect("owners read");
+            assert_eq!(
+                failed.completed,
+                BTreeSet::from(["A3"]),
+                "{name} proves nothing"
+            );
+        }
         Ok(())
     })
 }

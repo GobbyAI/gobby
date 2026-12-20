@@ -460,6 +460,8 @@ fn core_at(state: ExchangeState) -> (Core<FakeWorker>, mpsc::UnboundedReceiver<R
         state: Arc::new(Mutex::new(state)),
         retire,
         fence: StopFlag::new(),
+        frames: 0,
+        in_flight: Arc::default(),
     };
     (core, retires)
 }

@@ -14,6 +14,7 @@ use crate::handoff_state::{
     retire_legacy_clear_handoff, text,
 };
 use crate::refs::python_uuid;
+use crate::transcript_service::HubTranscripts;
 
 const ATTENTION_REASON: &str = "handoff_delivery_failed";
 
@@ -40,6 +41,7 @@ pub async fn get_handoff(
     caller: Option<Uuid>,
     selection: HandoffRead<'_>,
     attention: Option<&dyn CompactFailureAttention>,
+    transcripts: Option<&HubTranscripts>,
 ) -> Result<Value, DomainError> {
     let Some(session_id) = caller else {
         return Ok(json!({"success": false, "error": "No session context available"}));
@@ -52,7 +54,7 @@ pub async fn get_handoff(
         (_, None) if selection.reconcile_late_compact => invalid("Select a failed attempt"),
         (None, Some(attempt_id)) => {
             let found = if selection.reconcile_late_compact {
-                late_delivery(pool, session_id, attempt_id, attention).await?
+                late_delivery(pool, session_id, attempt_id, attention, transcripts).await?
             } else {
                 handoff_state::recover_failed(pool, session_id, attempt_id)
                     .await
@@ -79,7 +81,7 @@ pub async fn get_handoff(
             }))
         }
         (Some(run), None) => agent_end(pool, session_id, run).await,
-        (None, None) => pending(pool, session_id, attention).await,
+        (None, None) => pending(pool, session_id, attention, transcripts).await,
     }
 }
 
@@ -89,8 +91,10 @@ async fn late_delivery(
     session_id: Uuid,
     attempt_id: &str,
     attention: Option<&dyn CompactFailureAttention>,
+    transcripts: Option<&HubTranscripts>,
 ) -> Result<Option<Value>, DomainError> {
-    let Some(delivered) = reconcile_late_compact(pool, session_id, attempt_id).await? else {
+    let delivered = reconcile_late_compact(pool, session_id, attempt_id, transcripts).await?;
+    let Some(delivered) = delivered else {
         return Ok(None);
     };
     if let Some(attention) = attention
@@ -152,6 +156,7 @@ async fn pending(
     pool: &Pool,
     session_id: Uuid,
     attention: Option<&dyn CompactFailureAttention>,
+    transcripts: Option<&HubTranscripts>,
 ) -> Result<Value, DomainError> {
     retire_legacy_clear_handoff(pool, session_id).await?;
     let (variables, source) = markers(pool, session_id).await?;
@@ -159,7 +164,8 @@ async fn pending(
         let legacy = is_legacy_enter_failure(gate, &source);
         let unconfirmed = legacy || text(Some(gate), "error_code") == Some("compact_unconfirmed");
         if unconfirmed
-            && let Some(delivered) = late_delivery(pool, session_id, attempt_id, attention).await?
+            && let Some(delivered) =
+                late_delivery(pool, session_id, attempt_id, attention, transcripts).await?
         {
             return Ok(delivered);
         }

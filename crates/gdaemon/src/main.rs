@@ -1,10 +1,17 @@
 #![deny(clippy::print_stderr)]
 
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use gobby_core::degradation::redact_database_url;
+use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres::connect_readwrite;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaIdentityContract, SchemaRunner};
+use gobby_daemon::family_start::{ActiveConfigSource, ConfigEpochSource};
 use gobby_daemon::front_door::compare;
 use gobby_daemon::front_door::waivers::WaiverManifest;
 use gobby_daemon::lifecycle::pid_file::{InheritedClaimError, InheritedClaimInput};
@@ -16,6 +23,8 @@ use gobby_daemon::startup::hub::{
     DriverFailure, SchemaConnectUnavailable, resolve_database_url, transient_schema_failure,
     verify_database_identity,
 };
+use gobby_sessions::transcript_check::{self, CheckError, Report};
+use gobby_sessions::transcripts::paths::TranscriptFolders;
 
 #[derive(Debug, Parser)]
 #[command(name = "gdaemon", version, about = "Gobby schema authority")]
@@ -44,6 +53,26 @@ enum Command {
         #[arg(long)]
         since: Option<i64>,
     },
+    Transcripts {
+        #[command(subcommand)]
+        command: TranscriptsCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TranscriptsCommand {
+    /// Report this hub's sessions whose stored transcript path the Rust readers would refuse.
+    /// Read only. Exits 0 when none is stale, 1 when any is, 2 when the check cannot run.
+    Check {
+        #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
+        format: ReportFormat,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ReportFormat {
+    Text,
+    Json,
 }
 
 #[derive(Debug, Subcommand)]
@@ -141,6 +170,9 @@ fn main() -> Result<()> {
             serve(target, inherited)
         }
         Command::CompareReport { since } => compare_report(since),
+        Command::Transcripts {
+            command: TranscriptsCommand::Check { format },
+        } => check_transcripts(format),
     };
     if let Err(error) = &result
         && verifying
@@ -180,6 +212,69 @@ fn compare_report(since: Option<i64>) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// Prints the transcript check's report and exits with its code. A check that cannot run
+/// prints its class alone, never its cause.
+fn check_transcripts(format: ReportFormat) -> Result<()> {
+    let report = match run_transcript_check() {
+        Ok(report) => report,
+        Err(error) => {
+            logging::raw_stderr(&error.to_string());
+            std::process::exit(error.exit_code());
+        }
+    };
+    match format {
+        ReportFormat::Text => print!("{}", report.render_text()),
+        ReportFormat::Json => println!("{}", serde_json::to_string(&report)?),
+    }
+    let code = report.exit_code();
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+fn run_transcript_check() -> Result<Report, CheckError> {
+    let gobby_home = gobby_core::gobby_home().map_err(|_| CheckError::NoHubId)?;
+    let user_home = std::env::home_dir().ok_or(CheckError::ConfigUnreadable)?;
+    let database_url = resolve_database_url().map_err(|_| CheckError::DatabaseUnreachable)?;
+    let epoch = active_epoch(&database_url, &gobby_home)?;
+    let folders = TranscriptFolders::new(&user_home, Some(&epoch));
+    transcript_check::check(&database_url, &gobby_home, &folders)
+}
+
+/// The active configuration, read as the daemon's own epoch source reads it.
+fn active_epoch(database_url: &str, gobby_home: &Path) -> Result<ConfigEpoch, CheckError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| CheckError::ConfigUnreadable)?;
+    runtime.block_on(async {
+        let pool = Pool::build(
+            database_url,
+            PoolSettings {
+                max_size: 1,
+                application_name: "gobby-transcript-check".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .map_err(|_| CheckError::DatabaseUnreachable)?;
+        // A hub that cannot be reached is told apart from a configuration that cannot be read.
+        drop(
+            pool.get()
+                .await
+                .map_err(|_| CheckError::DatabaseUnreachable)?,
+        );
+        let source = ActiveConfigSource {
+            pool: Arc::new(pool),
+            token: gobby_core::grant::deployment_token(gobby_home),
+        };
+        source
+            .read()
+            .await
+            .map_err(|_| CheckError::ConfigUnreadable)
+    })
 }
 
 fn apply_schema(schema: Option<&str>) -> Result<()> {

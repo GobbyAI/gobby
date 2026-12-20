@@ -12,8 +12,10 @@ use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_agents::turn::{TransitionReason, TurnEvidence};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres_pool::Pool;
 use gobby_daemon::front_door::hook_execution::lanes::{HoldInput, LaneHandles, Lanes, SweepMode};
 use gobby_daemon::hook_handlers::composer::provider_recovery::{RecoveryJobs, WakeBinding};
+use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::lifecycle::worker_ops::WorkerOps;
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
@@ -25,6 +27,7 @@ use gobby_ingress::sessions::preparation::PreparationEffect;
 use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::hook_rows::HookMutationScope;
+use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_terminals::composer_ledger::BlockReason;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{
@@ -32,9 +35,12 @@ use gobby_workflows::event::{
     WaitResolution,
 };
 use serde_json::{Map, json};
+use uuid::Uuid;
 
 use super::{EXTERNAL, HUB, Hub, PROJECT, Parts, Recorder, SESSION, allow, uuid};
 
+#[path = "seam/agent_matches.rs"]
+mod agent_matches;
 #[path = "seam/rule_driver.rs"]
 mod rule_driver;
 
@@ -216,6 +222,8 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "trait BackgroundWaits",
         "trait CompactionDelivery",
         "trait CompactionPart",
+        "use BoundCallError",
+        "use DeliveryOwners",
         "use DoorRuleDriver",
         "trait HelpRoutingSource",
         "struct HoldInput",
@@ -225,6 +233,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "struct LaneHandles",
         "trait LaneOverrides",
         "use LaneShellLedger",
+        "use {PromptEffects, effects}",
         "use LaneToolServices",
         "struct Lanes",
         "use ObservationLane",
@@ -232,6 +241,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "struct PromptPorts",
         "trait RuleBypass",
         "trait ServerNameSuggestions",
+        "trait SummaryScheduler",
         "enum SweepMode",
         "trait ToolAttribution",
         "trait TurnComposer",
@@ -251,6 +261,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         .collect();
     accessors.sort_unstable();
     let mut declared = [
+        "agent_host",
         "agent_instructions",
         "background_waits",
         "broadcast",
@@ -322,8 +333,10 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         [
             "agent",
             "compaction",
+            "composition",
             "continuation",
             "hold_open",
+            "inline_mcp",
             "observation",
             "preparation",
             "project_reads",
@@ -389,9 +402,21 @@ fn one_production_site_builds_the_daemon_wide_hook_owners() -> Result<()> {
             "{relative} implements LaneOverrides"
         );
         for (at, _) in text.match_indices("Lanes::build(") {
+            // The call ends at its own closing parenthesis: it may sit inside a larger expression.
             let call = &text[at..];
-            let call = squeezed(&call[..call.find(';').unwrap_or(call.len())]);
-            builds.push((relative.clone(), call));
+            let mut depth = 0_usize;
+            let end = call
+                .char_indices()
+                .find(|&(_, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => return false,
+                    }
+                    depth == 0
+                })
+                .map_or(call.len(), |(index, _)| index + 1);
+            builds.push((relative.clone(), squeezed(&call[..end])));
         }
     }
     assert!(
@@ -404,6 +429,45 @@ fn one_production_site_builds_the_daemon_wide_hook_owners() -> Result<()> {
             "{relative} passes overrides: {call}"
         );
     }
+    Ok(())
+}
+
+/// Only the lanes and the door that dispatches them name `Lanes`. The door reads one inserted set
+/// from its context, and no production code inserts one.
+#[test]
+fn only_the_door_and_its_lanes_name_the_built_lanes() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut sources = Vec::new();
+    production_sources(&root, &mut sources)?;
+    let mut named = Vec::new();
+    for (path, text) in &sources {
+        let relative = path.strip_prefix(&root)?.display().to_string();
+        let squeezed = squeezed(text);
+        assert!(
+            !squeezed.contains("insert(Lanes"),
+            "{relative} inserts lanes"
+        );
+        let mut words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+        // The node agent family has a type of its own by this name.
+        if words.any(|word| word == "Lanes") && !relative.starts_with("nodes/agents/") {
+            let reads = squeezed.matches("extension::<Lanes>()").count();
+            named.push((relative, reads));
+        }
+    }
+    named.sort();
+    let hook = "front_door/hook_execution";
+    let expected = [
+        (".rs", 1),
+        ("/answer.rs", 0),
+        ("/lanes.rs", 0),
+        ("/lanes/composition.rs", 0),
+        ("/lanes/composition/chain.rs", 0),
+        ("/lanes/composition/native.rs", 0),
+        ("/lanes/prompt/effects.rs", 0),
+        ("/lanes/rule_driver.rs", 0),
+    ]
+    .map(|(file, reads)| (format!("{hook}{file}"), reads));
+    assert_eq!(named, expected);
     Ok(())
 }
 
@@ -550,6 +614,7 @@ fn the_hook_door_warns_for_each_missing_serve_handle() -> Result<()> {
                 "NativeToolsSlot",
                 "StatusWorker",
                 "BroadcastBroker",
+                "AdminLifecyclePorts",
             ],
         ),
     ];
@@ -605,18 +670,29 @@ fn serve_routes_its_gateway_policy_through_the_hook_door() -> Result<()> {
     Ok(())
 }
 
-fn handles(hub: &Hub) -> Result<LaneHandles> {
+pub(super) fn handles(hub: &Hub) -> Result<LaneHandles> {
+    let hub_id = uuid(HUB)?;
+    Ok(lane_handles(&hub.pool, &hub.transcripts, &hub.home, hub_id))
+}
+
+/// The handles serve inserts beside the hook door, over one hub.
+pub(crate) fn lane_handles(
+    pool: &Arc<Pool>,
+    transcripts: &TranscriptHost,
+    home: &Path,
+    hub: Uuid,
+) -> LaneHandles {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
-    Ok(LaneHandles {
-        pool: Arc::clone(&hub.pool),
-        home: hub.home.clone(),
-        user_home: hub.home.clone(),
-        hub: uuid(HUB)?,
+    LaneHandles {
+        pool: Arc::clone(pool),
+        home: home.to_path_buf(),
+        user_home: home.to_path_buf(),
+        hub,
         config,
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
         worker_ops: Arc::new(WorkerOps::new(tokio::sync::watch::channel(None).1)),
         activity: Arc::new(ActivityPulse::default()),
-        transcripts: Arc::new(hub.transcripts.clone()),
+        transcripts: Arc::new(transcripts.clone()),
         tools: Arc::new(NativeToolsSlot::default()),
         status: Arc::new(StatusWorker(Arc::new(|_, _| {}))),
         wake: Arc::new(LiveWakeDispatcher::default()),
@@ -625,12 +701,13 @@ fn handles(hub: &Hub) -> Result<LaneHandles> {
         coordinator: Arc::new(SessionCoordinator::default()),
         hold_open_interactions: None,
         broker: BroadcastBroker::default(),
+        stop: StopControl::new().0,
         attention: Arc::new(AttentionStore::new(
-            Arc::clone(&hub.pool),
+            Arc::clone(pool),
             || (chrono::Utc::now(), Instant::now()),
             |_frame| Box::pin(async {}),
         )),
-    })
+    }
 }
 
 fn event() -> HookEvent {
@@ -711,6 +788,30 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         }
         lanes.background_waits().clear(binding).await?;
 
+        // A hook that carries no report asks nothing (_agent.py:98-100); a dropped request errs.
+        let unbound = |message: &str| {
+            Err(HandlerError::SeamUnavailable {
+                message: message.to_owned(),
+            })
+        };
+        let agent_host = lanes.agent_host();
+        assert_eq!(
+            agent_host.dispatch_summary(binding).await,
+            unbound("the compaction lane's summary scheduler is unbound")
+        );
+        assert_eq!(agent_host.report_attention(binding, &event).await, Ok(()));
+        for (report, answer) in [
+            (json!(null), Ok(())),
+            (
+                json!({"synthetic": "report"}),
+                unbound("the agent lane's attention report is unbound"),
+            ),
+        ] {
+            event.data.insert("attention_metadata".to_owned(), report);
+            assert_eq!(agent_host.report_attention(binding, &event).await, answer);
+        }
+        event.data.remove("attention_metadata");
+
         let turns = lanes.turns();
         turns.submitted(binding).await?;
         turns
@@ -778,7 +879,14 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         );
         lanes.webhooks().dispatch(&event, &exported).await?;
 
-        assert_eq!(lanes.help_routing().await.help_prefix("/gobby help"), None);
+        assert_eq!(
+            lanes
+                .help_routing()
+                .await
+                .help_prefix("/gobby help")
+                .as_deref(),
+            Some("/gobby")
+        );
 
         let preparation = lanes.remaining_preparation();
         assert!(
@@ -826,16 +934,16 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         let delivery = compaction.delivery(None, binding.scope, false, now);
         let ports = delivery.ports();
         assert!(ports.bound.is_none());
-        assert!(ports.attention.is_none());
+        assert!(ports.attention.is_some());
         assert!(ports.sessions.is_none());
         assert!(ports.terminal.is_none());
-        assert!(ports.summaries.is_none());
+        assert!(ports.summaries.is_some());
         assert!(matches!(
             compaction
                 .transcript()
                 .scan(&event, BoundaryQuery::Newest)
                 .await,
-            Err(DispatchError::SeamUnavailable)
+            Ok(None)
         ));
         anyhow::Ok(())
     })?;

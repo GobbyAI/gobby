@@ -8,9 +8,6 @@ use gobby_workflows::engine::driver::SessionBinding;
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::Value;
 
-use crate::adapters::context_delivery::{
-    ADDITIONAL_CONTEXT_LIMIT, render_staged_context, split_context_piece,
-};
 use crate::adapters::degradation::ContextError;
 use crate::handlers::agent::grok_pending::{
     paging::{PreparedFlush, prepare_flush},
@@ -35,15 +32,7 @@ pub fn prepare_deferred_grok_pretool_flush(
     {
         return Ok(None);
     }
-    prepare_flush(
-        state,
-        ADDITIONAL_CONTEXT_LIMIT,
-        split_context_piece,
-        |pieces, queued_after, limit| {
-            let delivery = render_staged_context(pieces, queued_after, limit)?;
-            Ok((delivery.text, delivery.shipped_ids))
-        },
-    )
+    prepare_flush(state)
 }
 
 /// Owner operations for deferred activation; the admitted manager retains authority.

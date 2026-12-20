@@ -1194,3 +1194,53 @@ fn native_variable_shortcuts_keep_handler_refusals_in_structured_content() {
         );
     }
 }
+
+/// The MCP tool refuses the prompt and found-work state at both scopes, for a caller that may
+/// write other variables.
+#[tokio::test]
+async fn variable_tool_refuses_turn_end_state() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    seed(&fixture).await?;
+    let write = async |name: &str, scope: &str| {
+        fixture
+            .registry
+            .call(
+                SERVER,
+                SET,
+                bound_session(PRIMARY),
+                json!({"session_id": PRIMARY, "scope": scope, "name": name, "value": "next"}),
+            )
+            .await
+    };
+    for scope in ["session", "step"] {
+        assert_eq!(
+            write("synthetic_flag", scope).await?,
+            json!({"success": true, "value": "next", "scope": scope})
+        );
+    }
+    let before = stored(&fixture, PRIMARY).await?;
+
+    let mut mismatches = Vec::new();
+    for name in [
+        "_current_user_prompt",
+        "_found_work_deferred_tasks",
+        "_found_work_gate_armed_at",
+    ] {
+        for scope in ["session", "step"] {
+            let reply = write(name, scope).await?;
+            let refused = reply["success"] == false
+                && reply["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains(&format!("reserved variable '{name}'")));
+            if !refused {
+                mismatches.push(format!("{name} at {scope}: {reply}"));
+            }
+        }
+    }
+    let after = stored(&fixture, PRIMARY).await?;
+    if after != before {
+        mismatches.push(format!("stored {after}, expected {before}"));
+    }
+    ensure!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    Ok(())
+}

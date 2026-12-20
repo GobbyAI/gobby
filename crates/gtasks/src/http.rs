@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Display;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
@@ -34,6 +35,8 @@ use crate::query::{ListFilters, count_by_state, hydrate, list_tasks_snapshot};
 mod body;
 #[path = "http_claim.rs"]
 pub(crate) mod claim;
+#[path = "http_close.rs"]
+mod close;
 #[path = "http_lifecycle.rs"]
 mod lifecycle;
 #[path = "http_write.rs"]
@@ -42,14 +45,15 @@ mod write;
 type Reads = Option<Arc<Pool>>;
 
 /// What the start hook took from the context: the serve pool, the frame publisher
-/// the task and comment writes broadcast through, and the closure evaluator a delete's
-/// vacated parent goes through.
+/// the task and comment writes broadcast through, the closure evaluator a close and a delete's
+/// vacated parent go through, and the daemon's home, which holds the machine id.
 #[derive(Clone)]
 pub(crate) struct Handles {
     pub(crate) pool: Reads,
     pub(crate) publisher: Option<Arc<dyn FramePublisher>>,
     pub(crate) assignment: Option<Arc<crate::AssignmentNotifierPort>>,
     pub(crate) closure: Option<Arc<dyn crate::closure::ClosureEvaluator>>,
+    pub(crate) home: Option<PathBuf>,
 }
 
 impl FromRef<Handles> for Reads {
@@ -95,7 +99,8 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(handles: Handles) -> Rout
             "/api/tasks/{task_id}/de-escalate",
             post(lifecycle::de_escalate),
         )
-        .route("/api/tasks/{task_id}/reopen", post(lifecycle::reopen));
+        .route("/api/tasks/{task_id}/reopen", post(lifecycle::reopen))
+        .route("/api/tasks/{task_id}/close", post(close::close));
     let router = if handles.assignment.is_some() {
         router.route("/api/tasks/{task_id}/claim", post(claim::claim))
     } else {
@@ -723,20 +728,20 @@ async fn comments(
             .as_array_mut()
             .into_iter()
             .flatten()
-            .for_each(zulu_comment);
+            .for_each(zulu_times);
         Ok(page)
     };
     answer(read.await)
 }
 
-/// A comment row's timestamps as FastAPI encodes a UTC datetime: `Z`, not `+00:00`.
-fn zulu_comment(comment: &mut Value) {
+/// A row's timestamps as FastAPI encodes a UTC datetime: `Z`, not `+00:00`.
+fn zulu_times(row: &mut Value) {
     for field in ["created_at", "updated_at"] {
-        if let Some(utc) = comment[field]
+        if let Some(utc) = row[field]
             .as_str()
             .and_then(|text| text.strip_suffix("+00:00"))
         {
-            comment[field] = Value::String(format!("{utc}Z"));
+            row[field] = Value::String(format!("{utc}Z"));
         }
     }
 }

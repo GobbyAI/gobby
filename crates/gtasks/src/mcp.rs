@@ -19,6 +19,7 @@ mod descriptors;
 mod evidence;
 mod isoformat;
 mod labels;
+mod landing;
 mod listing;
 mod observed_files;
 mod ops;
@@ -37,12 +38,13 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use gobby_core::daemon_git::DaemonGit;
-use gobby_core::family::FramePublisher;
+use gobby_core::family::{ConfigEpoch, FramePublisher};
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::closure::ClosureEvaluator;
@@ -337,15 +339,16 @@ impl ToolFamily for UpdateCandidate {
 }
 
 /// The dormant create candidate, separate from the production registry until activation, where
-/// its `create_task` replaces the waiting one of [`write_fragments`]. `show_result_on_create` is
-/// the admitted `gobby-tasks.show_result_on_create`: the whole task answers instead of its ids.
-/// `activity` marks the calling session active before `claim=true` claims; without one, no
-/// session can be, and the task is created unclaimed. `probe` reads the edits the session
-/// made before such a claim.
+/// its `create_task` replaces the waiting one of [`write_fragments`]. `config` is the process's
+/// configuration epoch: each call reads the live `gobby-tasks.show_result_on_create` from the
+/// current epoch, as Python reads each operation's (`_context.py:99-107`), and when it is true
+/// the whole task answers instead of its ids. `activity` marks the calling session active before
+/// `claim=true` claims; without one, no session can be, and the task is created unclaimed.
+/// `probe` reads the edits the session made before such a claim.
 pub fn create_candidate_fragment(
     pool: Arc<Pool>,
     current_machine: Uuid,
-    show_result_on_create: bool,
+    config: watch::Receiver<ConfigEpoch>,
     activity: Option<Arc<dyn SessionActivity>>,
     probe: Option<Arc<dyn CheckoutProbe>>,
 ) -> Fragment {
@@ -354,7 +357,7 @@ pub fn create_candidate_fragment(
         family: Box::new(CreateCandidate {
             pool,
             current_machine,
-            show_result_on_create,
+            config,
             activity,
             probe,
         }),
@@ -364,7 +367,7 @@ pub fn create_candidate_fragment(
 struct CreateCandidate {
     pool: Arc<Pool>,
     current_machine: Uuid,
-    show_result_on_create: bool,
+    config: watch::Receiver<ConfigEpoch>,
     activity: Option<Arc<dyn SessionActivity>>,
     probe: Option<Arc<dyn CheckoutProbe>>,
 }
@@ -377,7 +380,7 @@ impl ToolFamily for CreateCandidate {
             create::tools(
                 &self.pool,
                 self.current_machine,
-                self.show_result_on_create,
+                self.config.clone(),
                 self.activity.clone(),
                 self.probe.clone(),
             ),
@@ -439,6 +442,16 @@ pub fn reindex_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
             build: ops_reindex::tools,
         }),
     }]
+}
+
+/// The dormant `set_landing_freeze` candidate on `gobby-tasks-ops`, separate from the production
+/// registry until activation.
+pub fn landing_freeze_candidate_fragments(
+    pool: Arc<Pool>,
+    git: Arc<DaemonGit>,
+    current_machine: String,
+) -> Vec<Fragment> {
+    vec![landing::fragment(pool, git, current_machine)]
 }
 
 /// Dormant close and evidence writes for explicit candidate composition.

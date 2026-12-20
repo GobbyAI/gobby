@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::http::HeaderValue;
-use gobby_core::admission::{PendingSocketPeer, ProcessStart, SocketPeerProbe, VerifiedSocketPeer};
+use gobby_core::admission::{
+    Admission, AgentClaims, Caller, PendingSocketPeer, ProcessStart, SocketPeerProbe,
+    VerifiedSocketPeer,
+};
 use gobby_core::family::{Extensions as ContextExtensions, FamilyContext};
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_ingress::adapter_execution::{
@@ -79,6 +82,7 @@ impl AdapterExecution for PrintedDelivery {
 async fn deliver(
     adapter: Arc<impl AdapterExecution + 'static>,
     agent_run: Option<&'static str>,
+    claims: Option<AgentClaims>,
     probe: Option<Arc<CountedProbe>>,
 ) {
     let home = Home::new(Some(HUB_MACHINE_ID));
@@ -105,6 +109,11 @@ async fn deliver(
             HeaderValue::from_bytes(run.as_bytes()).expect("a header value"),
         );
     }
+    if let Some(claims) = claims {
+        request
+            .extensions_mut()
+            .insert(Admission::Admitted(Caller::Agent(claims)));
+    }
     if let Some(probe) = probe {
         request
             .extensions_mut()
@@ -120,13 +129,22 @@ async fn deliver(
     );
 }
 
-/// The facts of the one delivery made with `agent_run` and `probe`.
+/// The facts of the one delivery made with `agent_run` and `probe` by no verified agent.
 async fn facts(
     agent_run: Option<&'static str>,
     probe: Option<Arc<CountedProbe>>,
 ) -> (bool, Option<VerifiedSocketPeer>) {
+    facts_as(agent_run, None, probe).await
+}
+
+/// [`facts`] of a delivery the front door admitted with `claims`.
+async fn facts_as(
+    agent_run: Option<&'static str>,
+    claims: Option<AgentClaims>,
+    probe: Option<Arc<CountedProbe>>,
+) -> (bool, Option<VerifiedSocketPeer>) {
     let recorder = Arc::new(FactRecorder::default());
-    deliver(Arc::clone(&recorder), agent_run, probe).await;
+    deliver(Arc::clone(&recorder), agent_run, claims, probe).await;
     let mut seen = std::mem::take(&mut *recorder.0.lock().expect("the facts"));
     assert_eq!(seen.len(), 1, "one delivery runs once");
     seen.remove(0)
@@ -143,20 +161,49 @@ async fn a_delivery_carries_the_process_behind_its_socket() {
 }
 
 #[tokio::test]
-async fn an_agent_run_header_is_carried_as_presence_and_skips_the_probe() {
-    let probe = Arc::new(CountedProbe::default());
+async fn an_unverified_agent_run_header_is_carried_as_presence_and_its_process_is_read() {
     for run in ["run-1", "rün-1"] {
+        let probe = Arc::new(CountedProbe::default());
         assert_eq!(
             facts(Some(run), Some(Arc::clone(&probe))).await,
-            (true, None),
+            (true, Some(synthetic_peer())),
             "{run}"
         );
+        assert_eq!(
+            probe.0.load(Ordering::SeqCst),
+            1,
+            "a header proves no run: {run}"
+        );
     }
+}
+
+#[tokio::test]
+async fn only_a_verified_agent_run_skips_the_probe() {
+    let claims = |run: Option<&str>| AgentClaims {
+        kind: "session".to_owned(),
+        session_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+        project_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+        machine_id: HUB_MACHINE_ID.to_owned(),
+        agent_run_id: run.map(str::to_owned),
+        managed_execution_id: None,
+        iat: 1_700_000_000,
+        exp: 4_102_444_800,
+    };
+    let probe = Arc::new(CountedProbe::default());
+    let run = facts_as(
+        Some("run-1"),
+        Some(claims(Some("run-1"))),
+        Some(Arc::clone(&probe)),
+    );
+    assert_eq!(run.await, (true, None));
     assert_eq!(
         probe.0.load(Ordering::SeqCst),
         0,
-        "an agent run's delivery claims no session, so nothing needs its process"
+        "a verified run claims no session, so nothing needs its process"
     );
+    let session = facts_as(Some("run-1"), Some(claims(None)), Some(Arc::clone(&probe)));
+    assert_eq!(session.await, (true, Some(synthetic_peer())));
+    assert_eq!(probe.0.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -177,7 +224,7 @@ async fn a_delivery_with_no_socket_observation_proves_no_peer() {
 #[tokio::test]
 async fn a_printed_delivery_says_a_peer_was_verified_and_never_which() {
     let printed = Arc::new(PrintedDelivery::default());
-    deliver(Arc::clone(&printed), None, None).await;
+    deliver(Arc::clone(&printed), None, None, None).await;
     let printed = printed.0.lock().expect("the printed delivery").clone();
     for field in ["agent_run: true", r#"peer: Some("verified")"#] {
         assert!(printed.contains(field), "the delivery prints `{field}`");

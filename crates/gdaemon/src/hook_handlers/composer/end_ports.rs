@@ -1,7 +1,9 @@
 use gobby_agents::{
     clear_identity::{OperatorIdentityResetScope, reset_operator_identity},
     runs::completion::CompletionDelivery,
+    session_end_decision::{SessionEndAction, SessionEndDecision},
     spawned_clear::{ClearedSession, schedule_spawned_clear},
+    termination::{EndedRunAction, SandboxViolations},
 };
 use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::{
@@ -9,6 +11,7 @@ use gobby_ingress::{
     sessions::managed::AdmittedSessionEndRun,
 };
 use gobby_sessions::{end_status::EndDisposition, mutate::StatusSink, processor::Processor};
+use uuid::Uuid;
 
 use super::provider_recovery::{WakeBinding, still_admitted};
 use crate::{
@@ -41,7 +44,21 @@ pub trait EndServices: Sync {
         &'a self,
         owner: WakeBinding<'a>,
     ) -> BoxFut<'a, Result<Option<EndRun<'a>>, HandlerError>>;
-    fn termination(&self, attested_turns: Option<u32>) -> SessionEndTermination<'_>;
+    /// How the admitted run settles. An error ends no run.
+    fn decision<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+        run_id: Uuid,
+        attested_turns: Option<u32>,
+    ) -> BoxFut<'a, Result<EndDecision, HandlerError>>;
+}
+
+/// The decided settlement of one admitted run, with the facts read before the run is locked.
+pub struct EndDecision {
+    pub decision: SessionEndDecision,
+    pub sandbox_violations: Option<SandboxViolations>,
+    /// Terminals another owner still holds. An uncertain answer is an error, never a guess.
+    pub held_terminals: Vec<Uuid>,
 }
 
 pub struct EndRun<'a> {
@@ -134,12 +151,31 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
                         .await?
                         .filter(|run| run.admission.session_id() == session_id)
                         .ok_or_else(unavailable)?;
+                    let EndDecision {
+                        decision,
+                        sandbox_violations,
+                        held_terminals,
+                    } = self
+                        .services
+                        .decision(owner, run.admission.run_id(), attested_turns)
+                        .await?;
+                    let action = match &decision.action {
+                        SessionEndAction::Complete => EndedRunAction::Complete,
+                        SessionEndAction::Fail { reason } => EndedRunAction::Fail { reason },
+                    };
                     terminate_admitted_session_end(
                         self.pool,
                         run.delivery,
                         self.status.clone(),
                         run.admission,
-                        self.services.termination(attested_turns),
+                        SessionEndTermination {
+                            action,
+                            result: Some(&decision.result),
+                            tool_calls_count: decision.tool_calls_count,
+                            turns_used: decision.turns_used,
+                            sandbox_violations,
+                            held_terminals: &held_terminals,
+                        },
                         run.releases,
                     )
                     .await

@@ -2,12 +2,14 @@ mod support;
 
 use std::sync::Mutex;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::handoff_read::{CompactFailureAttention, HandoffRead, get_handoff};
+use gobby_sessions::transcript_service::HubTranscripts;
+use gobby_sessions::transcripts::paths::TranscriptFolders;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -90,7 +92,7 @@ fn consumes_exactly_once_with_dispatch_and_turn_markers() -> Result<()> {
             "keep": true,
         });
         seed(&pool, markers.clone()).await?;
-        let read = || get_handoff(&pool, Some(SESSION), HandoffRead::default(), None);
+        let read = || get_handoff(&pool, Some(SESSION), HandoffRead::default(), None, None);
         assert_eq!(
             read().await?,
             json!({
@@ -139,6 +141,31 @@ fn consumes_exactly_once_with_dispatch_and_turn_markers() -> Result<()> {
     })
 }
 
+/// Open found work in a consumed handoff arms the gate in the stored variables.
+#[test]
+fn open_found_work_in_a_handoff_stores_the_arm_time() -> Result<()> {
+    with_session("active", async |pool| {
+        record(&pool, SESSION).await?;
+        seed(
+            &pool,
+            json!({
+                (PENDING): {"clear_session": false, "attempt_id": ATTEMPT, "handoff_record_id": HANDOFF},
+                "set_handoff_found_work":
+                    [{"finding": "Check output", "disposition": "filed-task", "ref": "#22"}],
+            }),
+        )
+        .await?;
+        let answer = get_handoff(&pool, Some(SESSION), HandoffRead::default(), None, None).await?;
+        assert_eq!(answer["found_work_gate_armed"], true);
+        let (variables, _) = state(&pool).await?;
+        let armed = variables["_found_work_gate_armed_at"]
+            .as_str()
+            .context("the stored arm time")?;
+        DateTime::parse_from_rfc3339(armed)?;
+        Ok(())
+    })
+}
+
 /// A run of SESSION with child CHILD, and an agent_end receipt for it whose handoff `author`
 /// wrote.
 async fn run_with_receipt(pool: &Pool, author: Uuid) -> Result<()> {
@@ -174,7 +201,7 @@ async fn read_run(pool: &Pool, caller: Uuid) -> Result<Value, DomainError> {
         agent_run_id: Some(&run),
         ..HandoffRead::default()
     };
-    get_handoff(pool, Some(caller), read, None).await
+    get_handoff(pool, Some(caller), read, None, None).await
 }
 
 #[test]
@@ -278,7 +305,7 @@ fn failed_and_late_compacts_match_python_evidence() -> Result<()> {
         let markers = failed_markers();
         seed(&pool, markers.clone()).await?;
         assert_eq!(
-            get_handoff(&pool, Some(SESSION), select_attempt(false), None).await?,
+            get_handoff(&pool, Some(SESSION), select_attempt(false), None, None).await?,
             json!({"success": true, "found": true, "session_id": SESSION, "attempt_id": ATTEMPT,
                 "delivery_state": "failed_not_deliverable", "handoff": MARKDOWN})
         );
@@ -286,10 +313,12 @@ fn failed_and_late_compacts_match_python_evidence() -> Result<()> {
 
         let missing = json!({"success": true, "found": false, "session_id": SESSION,
             "attempt_id": ATTEMPT, "handoff": ""});
-        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
-        std::fs::create_dir(&root)?;
+        let home = tempfile::tempdir()?;
+        let root = home.path().join(".codex/sessions");
+        std::fs::create_dir_all(&root)?;
         let rollout = root.join("recorded-rollout.jsonl");
-        let read = || get_handoff(&pool, Some(SESSION), select_attempt(true), None);
+        let hub = hub_at(MACHINE, home.path());
+        let read = || get_handoff(&pool, Some(SESSION), select_attempt(true), None, Some(&hub));
         for (path, external, timestamp) in [
             (&rollout, "other-session", "2026-09-01T12:01:00+00:00"),
             (&rollout, "fixture-session", "2026-09-01T11:59:59+00:00"),
@@ -363,6 +392,96 @@ fn write_rollout(path: &std::path::Path, external: &str, timestamp: &str) -> Res
     Ok(())
 }
 
+/// The transcripts of machine `hub`, in the default folders of `home`.
+fn hub_at(hub: Uuid, home: &std::path::Path) -> HubTranscripts {
+    HubTranscripts {
+        hub,
+        folders: TranscriptFolders::new(home, None),
+    }
+}
+
+/// Stores the rollout `place` puts in a home, which records a timely compact of the caller's,
+/// and asserts that it delivers nothing.
+fn confirms_nothing(
+    transcripts: impl FnOnce(&std::path::Path) -> Option<HubTranscripts>,
+    place: impl FnOnce(&std::path::Path) -> Result<std::path::PathBuf>,
+) -> Result<()> {
+    with_session("active", async |pool| {
+        record(&pool, SESSION).await?;
+        seed(&pool, failed_markers()).await?;
+        let home = tempfile::tempdir()?;
+        std::fs::create_dir_all(home.path().join(".codex/sessions"))?;
+        std::fs::create_dir(home.path().join("elsewhere"))?;
+        let rollout = place(home.path())?;
+        assert!(rollout.is_file(), "the stored path leads to a rollout");
+        transcript(&pool, &rollout).await?;
+        let transcripts = transcripts(home.path());
+        let answer = get_handoff(
+            &pool,
+            Some(SESSION),
+            select_attempt(true),
+            None,
+            transcripts.as_ref(),
+        )
+        .await?;
+        assert_eq!(
+            (answer, state(&pool).await?),
+            (
+                json!({"success": true, "found": false, "session_id": SESSION,
+                    "attempt_id": ATTEMPT, "handoff": ""}),
+                (failed_markers(), 0)
+            )
+        );
+        Ok(())
+    })
+}
+
+fn timely_rollout(home: &std::path::Path, folder: &str) -> Result<std::path::PathBuf> {
+    let rollout = home.join(folder).join("rollout.jsonl");
+    write_rollout(&rollout, "fixture-session", "2026-09-01T12:01:00+00:00")?;
+    Ok(rollout)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_rollout_confirms_no_compact() -> Result<()> {
+    confirms_nothing(
+        |home| Some(hub_at(MACHINE, home)),
+        |home| {
+            let link = home.join(".codex/sessions/rollout.jsonl");
+            std::os::unix::fs::symlink(timely_rollout(home, "elsewhere")?, &link)?;
+            Ok(link)
+        },
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rollout_folder_linked_out_of_the_root_confirms_no_compact() -> Result<()> {
+    confirms_nothing(
+        |home| Some(hub_at(MACHINE, home)),
+        |home| {
+            timely_rollout(home, "elsewhere")?;
+            let link = home.join(".codex/sessions/day");
+            std::os::unix::fs::symlink(home.join("elsewhere"), &link)?;
+            Ok(link.join("rollout.jsonl"))
+        },
+    )
+}
+
+#[test]
+fn another_machines_rollout_path_confirms_no_compact() -> Result<()> {
+    confirms_nothing(
+        |home| Some(hub_at(PROJECT, home)),
+        |home| timely_rollout(home, ".codex/sessions"),
+    )
+}
+
+#[test]
+fn a_rollout_confirms_no_compact_without_the_hubs_transcripts() -> Result<()> {
+    confirms_nothing(|_| None, |home| timely_rollout(home, ".codex/sessions"))
+}
+
 #[derive(Default)]
 struct FailingAttention(Mutex<Vec<(Uuid, String)>>);
 
@@ -394,7 +513,14 @@ fn attention_clear_failure_is_nonfatal() -> Result<()> {
         seed(&pool, markers).await?;
         let attention = FailingAttention::default();
         assert_eq!(
-            get_handoff(&pool, Some(SESSION), select_attempt(true), Some(&attention)).await?,
+            get_handoff(
+                &pool,
+                Some(SESSION),
+                select_attempt(true),
+                Some(&attention),
+                None
+            )
+            .await?,
             reconciled()
         );
         assert_eq!(

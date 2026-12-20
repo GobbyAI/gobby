@@ -23,6 +23,13 @@
       "replacement": "Apart from the 413 and the parser limit above, only the status changes; the detail list is identical, and nothing is written or published either way. The web task UI (web/src/components/activity/taskFieldRouting.ts:27-47) posts this route with an optional string reason; no caller was found that branches on 422."
     },
     {
+      "id": "tasks.http-close.validation-400",
+      "surface": "HTTP POST /api/tasks/{task_id}/close",
+      "behaviour": "A body FastAPI's request validation refuses (malformed JSON, a body sent with a media type other than JSON, a body that is not an object, a reason that is not a string of 1 to 120 characters, a commit_sha that is neither null nor a string with text in it, or a session_id that is neither a string nor null) answers 400 where Python answers 422 (src/gobby/servers/routes/tasks_lifecycle_routes.py:37-49,189-190; case tasks_http_close_reason_121_chars). Apart from the parser limit below, the body is FastAPI's {\"detail\": [...]} list unchanged; json_invalid carries json.loads' position and message. No body and {} still close with the reason done. Validation is the 400 class and 422 has none (docs/contracts/domain-errors.md:121-124). A body over the native extractor's 2,097,152-byte limit answers the transport's 413 (docs/contracts/domain-errors.md:91-93), where Python reads a body of any size. Parser limit: the native route decodes with serde_json, which refuses four inputs json.loads accepts: NaN, Infinity and -Infinity tokens (json_invalid at the token, 'Expecting value'), and a number beyond a double's range, a lone surrogate escape or nesting deeper than 128 levels (json_invalid at position 0 with serde_json's message). Such a body answers 400 json_invalid and writes nothing; the crate keeps one JSON parser, as the MEM-1 divergence accepts (docs/port/record.md:4388, coordinator 45088009).",
+      "decision": "#26964",
+      "replacement": "Apart from the 413 and the parser limit above, only the status changes; the detail list is identical, and nothing is written or published either way."
+    },
+    {
       "id": "tasks.http-list.validation-400",
       "surface": "HTTP GET /api/tasks",
       "behaviour": "A query FastAPI's request validation refuses (claimed or closed not a boolean, state outside its literal, priority not an integer, limit outside 1..1000, or offset below 0) answers 400 where Python answers 422 (src/gobby/servers/routes/tasks.py:227-247; case tasks_http_list_limit_zero). The body is FastAPI's {\"detail\": [...]} list unchanged, every refused parameter in declaration order. Validation is the 400 class and 422 has none (docs/contracts/domain-errors.md:121-124).",

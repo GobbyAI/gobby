@@ -7,7 +7,7 @@ use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
 use serde_json::{Map, Value};
 
 use super::reads::{CleanLedgerRelease, OwnershipReadError, PathOwners};
-use super::{FactReads, session_dirty_file_set_for_resolved_checkout};
+use super::{CheckoutChanges, FactReads, session_dirty_file_set_for_resolved_checkout};
 use crate::engine::lifecycle::truthy;
 use crate::engine::observers::{Read, normalize_task_edited_path};
 use crate::normalize::pyre::py_strip;
@@ -44,14 +44,23 @@ pub(super) async fn git_paths(
 ) -> Inspection<Paths> {
     let mut argv = vec!["--literal-pathspecs", "-c", "core.fsmonitor=false"];
     argv.extend_from_slice(args);
-    let output = match reads.git(cwd, &argv, TIMEOUT).await {
+    let result = reads.git(cwd, &argv, TIMEOUT).await;
+    listed_paths(
+        result,
+        &args.iter().take(2).copied().collect::<Vec<_>>().join(" "),
+    )
+}
+
+/// The NUL-separated paths in `result`; `command` names the call in its failure.
+pub(super) fn listed_paths(
+    result: Result<GitOutput, GitChildError>,
+    command: &str,
+) -> Inspection<Paths> {
+    let output = match result {
         Ok(output) if output.status == GitExit::Code(0) => output.stdout,
         result => {
             let detail = git_failure(&result);
-            return Err(unavailable(format!(
-                "git {} failed: {detail}",
-                args.iter().take(2).copied().collect::<Vec<_>>().join(" ")
-            )));
+            return Err(unavailable(format!("git {command} failed: {detail}")));
         }
     };
     let output =
@@ -177,14 +186,8 @@ pub(super) async fn operation_paths(reads: &dyn FactReads, root: &str) -> Inspec
         }
     }
     if in_progress {
-        paths.extend(
-            git_paths(
-                reads,
-                root,
-                &["diff", "--name-only", "-z", "--diff-filter=U"],
-            )
-            .await?,
-        );
+        let conflicted = reads.conflicted_paths(root).await;
+        paths.extend(listed_paths(conflicted, "diff --name-only")?);
     }
     Ok(paths)
 }
@@ -427,20 +430,9 @@ pub(super) async fn dirty_paths(
     if paths.is_empty() {
         return Ok(Paths::new());
     }
-    let mut args = vec![
-        "-c",
-        "core.fsmonitor=false",
-        "--literal-pathspecs",
-        "--no-optional-locks",
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--",
-    ];
-    args.extend(paths.iter().map(String::as_str));
+    let paths: Vec<_> = paths.iter().map(String::as_str).collect();
     let output = reads
-        .git(root, &args, TIMEOUT)
+        .changed_paths(root, CheckoutChanges::Status(&paths))
         .await
         .ok()
         .filter(|output| output.status == GitExit::Code(0))

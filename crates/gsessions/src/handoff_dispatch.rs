@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    handoff_reconcile::{NOTIFICATION, UNCONFIRMED, UNCONFIRMED_WINDOW, has_compact_boundary},
+    handoff_reconcile::{
+        NOTIFICATION, StoredTranscript, UNCONFIRMED, UNCONFIRMED_WINDOW, has_compact_boundary,
+    },
     handoff_records::{HandoffError, insert_compact_receipt},
     handoff_stage::clear_queued_context_locked,
     handoff_state::{
@@ -18,6 +20,7 @@ use crate::{
         names_attempt, release_gate, restore_staged_handoff_locked, store_variables, text,
     },
     refs::python_uuid,
+    transcript_service::HubTranscripts,
 };
 
 #[derive(Clone, Copy)]
@@ -360,11 +363,12 @@ pub async fn inspect_reclaimed_compact(
     pool: &Pool,
     claim: &DeliveryClaim,
     started: DateTime<Utc>,
+    transcripts: Option<&HubTranscripts>,
 ) -> Result<RecoveredCompact, DomainError> {
     pool.transaction(None, async |tx| -> Result<_, TransactionError> {
         let row = tx
             .query_opt(
-                "SELECT status, source, transcript_path, external_id FROM sessions
+                "SELECT status, machine_id, source, transcript_path, external_id FROM sessions
              WHERE id = $1 AND status NOT IN ('expired', 'deleted') FOR UPDATE",
                 &[&claim.session_id],
             )
@@ -399,11 +403,10 @@ pub async fn inspect_reclaimed_compact(
             .unwrap_or(started);
         if has_compact_boundary(
             variables.get(NOTIFICATION),
-            row.get(1),
-            row.get(2),
-            row.get(3),
+            StoredTranscript::from_row(&row, 1),
             boundary_since,
             boundary_since + UNCONFIRMED_WINDOW,
+            transcripts,
         )
         .await
         {
@@ -425,11 +428,12 @@ pub async fn expire_unconfirmed_compact(
     session_id: Uuid,
     attempt_id: &str,
     now: DateTime<Utc>,
+    transcripts: Option<&HubTranscripts>,
 ) -> Result<CompactExpiry, DomainError> {
     pool.transaction(None, async |tx| -> Result<_, TransactionError> {
         let session = tx
             .query_opt(
-                "SELECT source, transcript_path, external_id FROM sessions
+                "SELECT machine_id, source, transcript_path, external_id FROM sessions
              WHERE id = $1 AND status NOT IN ('expired', 'deleted') FOR UPDATE",
                 &[&session_id],
             )
@@ -474,11 +478,10 @@ pub async fn expire_unconfirmed_compact(
         }
         if has_compact_boundary(
             variables.get(NOTIFICATION),
-            session.get(0),
-            session.get(1),
-            session.get(2),
+            StoredTranscript::from_row(&session, 0),
             authored,
             deadline,
+            transcripts,
         )
         .await
         {

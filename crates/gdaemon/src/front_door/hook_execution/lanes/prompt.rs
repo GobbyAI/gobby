@@ -1,37 +1,30 @@
-//! The prompt lane: the help-prompt rule bypass, first-turn server name suggestions and agent
-//! instructions. Unbound: no hook bypasses the rule pass, suggestions are unavailable as
-//! discovery answers today, and agent instructions refuse as unbound.
+//! The prompt lane: the help-prompt rule bypass, first-turn server name suggestions, agent
+//! instructions and the agent prompt effects. Server name suggestions are unbound: they are
+//! unavailable, as discovery answers today.
+
+mod bypass;
+pub(super) mod effects;
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use gobby_core::route_family::BoxFut;
 use gobby_ingress::pipeline::DispatchError;
-use gobby_sessions::model::SessionRow;
-use gobby_workflows::event::HookEvent;
 
-use super::{LaneHandles, PromptPorts, RuleBypass, ServerNameSuggestions};
-use crate::hook_deferred_activation::UnboundStep;
+use self::bypass::HelpBypass;
+use super::{LaneHandles, PromptPorts, ServerNameSuggestions};
+use crate::hook_deferred_activation::agent_instructions::HubAgentInstructions;
 
-pub(super) fn ports(_handles: &LaneHandles) -> PromptPorts {
+pub(super) fn ports(handles: &LaneHandles) -> PromptPorts {
     PromptPorts {
-        rule_bypass: Arc::new(UnboundPrompt),
+        rule_bypass: Arc::new(HelpBypass::new(Arc::clone(&handles.pool))),
         server_names: Arc::new(UnboundPrompt),
-        agent_instructions: Arc::new(UnboundStep),
+        agent_instructions: Arc::new(HubAgentInstructions::new(Arc::clone(&handles.pool))),
     }
 }
 
 struct UnboundPrompt;
-
-impl RuleBypass for UnboundPrompt {
-    fn bypass<'a>(
-        &'a self,
-        _event: &'a HookEvent,
-        _session: Option<&'a SessionRow>,
-    ) -> BoxFut<'a, bool> {
-        Box::pin(async { false })
-    }
-}
 
 impl ServerNameSuggestions for UnboundPrompt {
     fn suggested_names(&self, _session: &str) -> Result<HashSet<String>, DispatchError> {

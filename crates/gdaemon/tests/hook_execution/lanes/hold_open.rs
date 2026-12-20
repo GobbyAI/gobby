@@ -26,6 +26,7 @@ use gobby_daemon::front_door::hook_execution::lanes::{
 };
 use gobby_daemon::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use gobby_daemon::hook_handlers::composer::provider_recovery::RecoveryJobs;
+use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::lifecycle::worker_ops::WorkerOps;
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
@@ -60,6 +61,7 @@ fn handles(
         worker_ops: Arc::new(WorkerOps::new(tokio::sync::watch::channel(None).1)),
         activity: Arc::new(ActivityPulse::default()),
         transcripts: Arc::new(hub.transcripts.clone()),
+        stop: StopControl::new().0,
         attention: Arc::new(AttentionStore::new(
             Arc::clone(&hub.pool),
             || (Utc::now(), Instant::now()),

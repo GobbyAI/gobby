@@ -364,10 +364,21 @@ impl HostState {
         }
     }
 
+    /// A spawn the host answers with an error releases the reservation it named,
+    /// so a failed launch does not hold every later upgrade at `host_busy`
+    /// until the control connection closes.
     pub async fn spawn(&self, conn_id: u64, extra: &Map<String, Value>) -> Value {
         let Ok(_gate) = self.mutation_gate.try_read() else {
             return err("host_upgrading");
         };
+        let response = self.spawn_gated(conn_id, extra).await;
+        if response["ok"] != true && response["error"] != "invalid_reservation" {
+            self.release_failed_reservation(extra).await;
+        }
+        response
+    }
+
+    async fn spawn_gated(&self, conn_id: u64, extra: &Map<String, Value>) -> Value {
         if self.draining.load(Ordering::SeqCst) {
             return err("host_draining");
         }

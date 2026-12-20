@@ -10,19 +10,6 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         input: DriverInput<'a>,
         host: StopAnalysisHost<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        self.evaluate_with_optional_stop_analysis(input, Some(host))
-    }
-
-    pub(super) fn evaluate_with_optional_stop_analysis<'a>(
-        &'a self,
-        input: DriverInput<'a>,
-        host: Option<StopAnalysisHost<'a>>,
-    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        Box::pin(async move {
-            let deadline = input.deadline;
-            tokio::time::timeout_at(deadline.into(), self.admitted(input, host, None))
-                .await
-                .unwrap_or(Err(DriverError::DeadlineExceeded))
-        })
+        self.evaluate_delivery(input, None, Some(host), None)
     }
 }

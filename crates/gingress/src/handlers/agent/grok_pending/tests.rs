@@ -1,3 +1,5 @@
+use super::paging::{component_parts, enqueue_within_caps, prepare_flush};
+use super::state::PendingState;
 use super::{PendingComponent, PendingQueue};
 use serde_json::Map;
 
@@ -56,233 +58,20 @@ fn grok_pending_context_duplicate_enqueue_preserves_original() {
     assert_eq!(queue.pending(), &[original]);
 }
 
-#[test]
-fn grok_paging_stages_stable_pages_and_final_metadata() {
-    use crate::adapters::degradation::ContextPiece;
-
-    let mut entry = component(0, "alpha beta".to_owned());
-    entry.id = "context:例".to_owned();
-    entry
-        .staged_effects
-        .insert("example".to_owned(), serde_json::json!(true));
-    let pages = super::paging::stage_component(&entry, 100, |part, body, _| {
-        assert_eq!(part, "context");
-        assert_eq!(body, "alpha beta");
-        Ok(["alpha ", "beta"]
-            .into_iter()
-            .enumerate()
-            .map(|(index, chunk)| ContextPiece {
-                part: part.to_owned(),
-                body: chunk.to_owned(),
-                number: index + 1,
-                total: 2,
-            })
-            .collect())
-    })
-    .unwrap();
-    assert_eq!(pages.len(), 2);
-    assert_eq!(pages[0].id, "page:11:context:例:1:2");
-    assert_eq!(pages[1].id, "page:11:context:例:2:2");
-    assert_eq!(pages[0].text, "[context (page 1/2)]\nalpha ");
-    assert_eq!(pages[1].text, "[context (page 2/2)]\nbeta");
-    assert!(pages[0].message_ids.is_empty());
-    assert!(pages[0].staged_effects.is_empty());
-    assert_eq!(pages[1].message_ids, entry.message_ids);
-    assert_eq!(pages[1].staged_effects, entry.staged_effects);
-    for page in pages {
-        let reloaded: PendingComponent =
-            serde_json::from_value(serde_json::to_value(&page).unwrap()).unwrap();
-        let staged = super::paging::stage_component(&reloaded, 100, |_, _, _| {
-            panic!("stored page must not be split again")
-        })
-        .unwrap();
-        assert_eq!(staged, vec![page]);
-    }
-}
-
-#[test]
-fn grok_paging_legacy_parts_mismatch_uses_complete_text() {
-    use crate::adapters::degradation::ContextPiece;
-
-    let mut entry = component(0, "complete canonical text".to_owned());
-    entry.parts = vec![("old".to_owned(), "incomplete".to_owned())];
-    let pages = super::paging::stage_component(&entry, 100, |part, body, _| {
-        assert_eq!(part, entry.id);
-        assert_eq!(body, entry.text);
-        Ok(vec![ContextPiece {
-            part: part.to_owned(),
-            body: body.to_owned(),
-            number: 0,
-            total: 0,
-        }])
-    })
-    .unwrap();
-    assert_eq!(pages.len(), 1);
-    assert_eq!(pages[0].id, entry.id);
-    assert_eq!(pages[0].text, entry.text);
-    assert_eq!(pages[0].message_ids, entry.message_ids);
-}
-
-#[test]
-fn grok_paging_selects_ordered_prefix_and_reports_withheld_count() {
-    let mut briefing = PendingQueue::default();
-    let mut turn = PendingQueue::default();
-    for index in 0..65 {
-        briefing.enqueue(component(index, format!("briefing {index}")));
-    }
-    for index in 65..67 {
-        turn.enqueue(component(index, format!("turn {index}")));
-    }
-    let selected = super::paging::select_prefix(&briefing, &turn).unwrap();
-    assert_eq!(selected.pieces.len(), 64);
-    assert_eq!(selected.queued_after, 3);
-    for (index, (id, piece)) in selected.pieces.iter().enumerate() {
-        assert_eq!(id, &format!("context:example:{index}"));
-        assert_eq!(piece.part, "context");
-        assert_eq!(piece.body, format!("briefing {index}"));
-        assert_eq!((piece.number, piece.total), (0, 0));
-    }
-    assert_eq!(briefing.pending().len(), 65);
-    assert_eq!(turn.pending().len(), 2);
-}
-
-#[test]
-fn grok_paging_turn_budget_defers_first_nonfitting_and_suffix() {
-    let mut briefing = PendingQueue::default();
-    briefing.enqueue(component(0, "briefing".to_owned()));
-    let mut turn = PendingQueue::default();
-    turn.enqueue(component(1, "a".repeat(8_000)));
-    turn.enqueue(component(2, "b".repeat(8_000)));
-    turn.enqueue(component(3, "c".repeat(1_000)));
-    turn.enqueue(component(4, "small".to_owned()));
-    let selected = super::paging::select_prefix(&briefing, &turn).unwrap();
-    assert_eq!(selected.pieces.len(), 3);
-    assert_eq!(selected.queued_after, 2);
-    assert_eq!(selected.pieces[2].0, "context:example:2");
-    assert_eq!(turn.pending().len(), 4);
-
-    let mut turn = PendingQueue::default();
-    turn.enqueue(component(5, "例".repeat(3_000)));
-    turn.enqueue(component(6, "small".to_owned()));
-    let selected = super::paging::select_prefix(&briefing, &turn).unwrap();
-    assert_eq!(selected.pieces.len(), 1);
-    assert_eq!(selected.queued_after, 2);
-    assert_eq!(turn.pending().len(), 2);
-
-    let mut turn = PendingQueue::default();
-    for index in 7..40 {
-        turn.enqueue(component(index, "small".to_owned()));
-    }
-    let selected = super::paging::select_prefix(&briefing, &turn).unwrap();
-    assert_eq!(selected.pieces.len(), 33);
-    assert_eq!(selected.queued_after, 1);
-    assert_eq!(selected.pieces[32].0, "context:example:38");
-    assert_eq!(turn.pending().len(), 33);
-}
-
-#[test]
-fn grok_paging_promotes_oversized_turn_suffix_for_bounded_delivery() {
-    use super::state::{PendingState, acknowledge_variables};
-    use crate::adapters::degradation::ContextPiece;
-
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/hook2_pending_context_waivers.json"
-    )))
-    .unwrap();
-    let case = &fixture["case"];
-    let oversized = case["oversized_character"]
-        .as_str()
-        .unwrap()
-        .repeat(usize::try_from(case["repeat"].as_u64().unwrap()).unwrap());
-    let expected: Vec<Vec<String>> = serde_json::from_value(case["flushes"].clone()).unwrap();
-    let entries = [
-        component(0, "briefing".to_owned()),
-        component(1, "turn prefix".to_owned()),
-        component(2, oversized),
-        component(3, "turn suffix".to_owned()),
-    ];
-    let mut state = PendingState::default();
-    state.briefing.enqueue(entries[0].clone());
-    for entry in &entries[1..] {
-        state.turn_context.enqueue(entry.clone());
-    }
-    let mut represented = Vec::new();
-    for (index, expected_ids) in expected.iter().enumerate() {
-        let flush = super::paging::prepare_flush(
-            &mut state,
-            9_950,
-            |part, body, _| {
-                Ok(vec![ContextPiece {
-                    part: part.to_owned(),
-                    body: body.to_owned(),
-                    number: 0,
-                    total: 0,
-                }])
-            },
-            |pieces, queued_after, _| {
-                if index == 0 {
-                    assert_eq!(queued_after, 2);
-                }
-                let count = if index == 0 { pieces.len() } else { 1 };
-                let selected = &pieces[..count];
-                let mut text = selected
-                    .iter()
-                    .map(|(_, piece)| piece.body.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                if pieces.len() - count + queued_after > 0 {
-                    text.push_str("\n\ncontext continues on the next delivery");
-                }
-                Ok((text, selected.iter().map(|(id, _)| id.clone()).collect()))
-            },
-        )
-        .unwrap()
-        .unwrap();
-        let ids: Vec<_> = flush
-            .represented
-            .iter()
-            .map(|item| item.id.clone())
-            .collect();
-        assert_eq!(&ids, expected_ids);
-        for item in &flush.represented {
-            assert!(flush.text.contains(&item.text));
-        }
-        represented.extend(flush.represented);
-        if index == 0 {
-            // The shipped-but-unacked prefix also remains ahead of the deferred suffix.
-            assert_eq!(state.briefing.pending(), entries.as_slice());
-            assert!(state.turn_context.pending().is_empty());
-        }
-        let mut variables = Map::new();
-        state.write_variables(&mut variables).unwrap();
-        assert!(acknowledge_variables(&mut variables, &ids).unwrap());
-        state = PendingState::from_variables(&variables).unwrap();
-    }
-    assert_eq!(represented, entries);
-    assert!(state.briefing.pending().is_empty());
-    assert!(state.turn_context.pending().is_empty());
-}
-
+/// A stored page family still blocks a retry of its original until every page is acknowledged.
 #[test]
 fn grok_paging_retry_preserves_remaining_page_family() {
-    use crate::adapters::degradation::ContextPiece;
-
     let mut original = component(0, "alpha beta".to_owned());
     original.id = "context:例".to_owned();
-    let pages = super::paging::stage_component(&original, 100, |part, _, _| {
-        Ok(["alpha ", "beta"]
-            .into_iter()
-            .enumerate()
-            .map(|(index, body)| ContextPiece {
-                part: part.to_owned(),
-                body: body.to_owned(),
-                number: index + 1,
-                total: 2,
-            })
-            .collect())
-    })
-    .unwrap();
+    let page = |number: usize, text: &str| PendingComponent {
+        id: format!("page:{}:context:例:{number}:2", "context:例".len()),
+        parts: vec![(format!("context (page {number}/2)"), text.to_owned())],
+        text: text.to_owned(),
+        message_ids: Vec::new(),
+        staged_effects: Map::new(),
+        plan_directive: None,
+    };
+    let pages = [page(1, "alpha "), page(2, "beta")];
     let mut queue = PendingQueue::default();
     for page in &pages {
         queue.enqueue(page.clone());
@@ -293,4 +82,99 @@ fn grok_paging_retry_preserves_remaining_page_family() {
     retry.text = "replacement".to_owned();
     queue.enqueue(retry);
     assert_eq!(queue.pending(), &pages[1..]);
+}
+
+/// `_component_parts` (grok_pending_context.py:193-198): stored labelled parts, the id and
+/// text when the parts do not rebuild the text, and nothing for an empty text.
+#[test]
+fn grok_flush_parts_keep_labels_and_skip_empty_text() {
+    let labelled = component(0, "first".to_owned());
+    let mut unlabelled = component(1, "second".to_owned());
+    unlabelled.parts = vec![("stale".to_owned(), "other".to_owned())];
+    let empty = component(2, String::new());
+    assert_eq!(
+        component_parts(&[labelled, unlabelled, empty]),
+        vec![
+            ("context".to_owned(), "first".to_owned()),
+            ("context:example:1".to_owned(), "second".to_owned()),
+        ]
+    );
+}
+
+/// `_flush_plan` (grok_pending_context.py:579-678) applies no budget: every queued briefing
+/// and turn component is represented, in order, however large.
+#[test]
+fn grok_flush_represents_every_queued_component() {
+    let mut state = PendingState::default();
+    let briefing = component(0, "briefing".to_owned());
+    state.briefing.enqueue(briefing.clone());
+    let turn: Vec<_> = (1..=3)
+        .map(|index| component(index, "x".repeat(9_000)))
+        .collect();
+    for entry in &turn {
+        state.turn_context.enqueue(entry.clone());
+    }
+    let flush = prepare_flush(&state)
+        .expect("a flush")
+        .expect("queued components");
+    let expected: Vec<_> = std::iter::once(briefing).chain(turn).collect();
+    assert_eq!(flush.represented, expected);
+    assert!(
+        prepare_flush(&PendingState::default())
+            .expect("a flush")
+            .is_none()
+    );
+}
+
+/// Queue-time caps (grok_pending_context.py:414-445): a full briefing refuses the new
+/// component, a turn component over 8192 bytes is refused, and the oldest turn components go
+/// until at most 32 remain within 16384 bytes.
+#[test]
+fn grok_queue_caps_apply_at_enqueue() {
+    let mut briefing = PendingQueue::default();
+    for index in 0..64 {
+        assert!(enqueue_within_caps(
+            &mut briefing,
+            component(index, format!("briefing {index}")),
+            true
+        ));
+    }
+    assert!(!enqueue_within_caps(
+        &mut briefing,
+        component(64, "one too many".to_owned()),
+        true
+    ));
+    assert_eq!(briefing.pending().len(), 64);
+
+    let mut turn = PendingQueue::default();
+    assert!(!enqueue_within_caps(
+        &mut turn,
+        component(0, "x".repeat(8_200)),
+        false
+    ));
+    assert!(turn.pending().is_empty());
+    for index in 0..33 {
+        assert!(enqueue_within_caps(
+            &mut turn,
+            component(index, format!("turn {index}")),
+            false
+        ));
+    }
+    assert_eq!(turn.pending().len(), 32);
+    assert_eq!(turn.pending()[0].id, "context:example:1");
+
+    let mut sized = PendingQueue::default();
+    for index in 0..3 {
+        assert!(enqueue_within_caps(
+            &mut sized,
+            component(index, "y".repeat(7_000)),
+            false
+        ));
+    }
+    let ids: Vec<_> = sized
+        .pending()
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
+    assert_eq!(ids, ["context:example:1", "context:example:2"]);
 }

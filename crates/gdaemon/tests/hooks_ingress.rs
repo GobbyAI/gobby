@@ -49,13 +49,22 @@ use gobby_test_support::credentials::{mint_session_token, write_capability_signi
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
+use uuid::Uuid;
 
+use crate::hook_execution::lane_handles;
+
+#[path = "hooks_ingress/answer_hold.rs"]
+mod answer_hold;
 #[path = "hooks_ingress/delivery_facts.rs"]
 mod delivery_facts;
 #[path = "hooks_ingress/door_composition.rs"]
 mod door_composition;
+#[path = "hooks_ingress/replay.rs"]
+mod replay;
 #[path = "hooks_ingress/session_admission.rs"]
 mod session_admission;
+#[path = "hooks_ingress/session_credential.rs"]
+mod session_credential;
 
 const HOOK_PATH: &str = "/api/hooks/execute";
 const ENVELOPE_HEADER: &str = "x-gobby-envelope-id";
@@ -192,11 +201,13 @@ async fn compose_seeded(
     let transcripts = TranscriptHost::new(Arc::clone(&pool), home.to_path_buf());
     let archive_dir = transcripts.archive_root(None);
     let transcript_permits = Arc::clone(transcripts.permits());
+    let hub: Uuid = HUB_MACHINE_ID.parse().expect("the hub machine id");
+    let lanes = lane_handles(&pool, &transcripts, home, hub);
     extensions.insert(transcripts);
     let hook_door = hook_extensions(
         HookExtensionInputs {
             pool: Arc::clone(&pool),
-            hub: HUB_MACHINE_ID.parse().expect("the hub machine id"),
+            hub,
             home: home.to_path_buf(),
             user_home: Some(user_home.clone()),
             environment: Vec::new(),
@@ -212,6 +223,7 @@ async fn compose_seeded(
         &mut extensions,
     )
     .await;
+    extensions.insert(lanes);
     let context = Arc::new(context(
         home,
         DoorParts {
@@ -224,7 +236,11 @@ async fn compose_seeded(
 }
 
 /// The hooks-Native door over `context`.
-fn door_over(home: &Path, resolver: Arc<RemoteKey>, context: Arc<FamilyContext>) -> FrontDoor {
+pub(crate) fn door_over(
+    home: &Path,
+    resolver: Arc<RemoteKey>,
+    context: Arc<FamilyContext>,
+) -> FrontDoor {
     let auth = Arc::new(
         AuthState::new(
             "synthetic-secret".into(),
@@ -377,7 +393,7 @@ impl Rows {
     }
 }
 
-fn unkeyed_resolver() -> Arc<RemoteKey> {
+pub(crate) fn unkeyed_resolver() -> Arc<RemoteKey> {
     Arc::new(RemoteKey {
         known_hash: api_key_format::hash(&known_key()),
         machine_id: REMOTE_MACHINE_ID.into(),
@@ -933,6 +949,8 @@ enum Step {
     ReleaseThenGated(Arc<Gate>),
     /// Answers with this exact outcome, evaluated flag included.
     Outcome(AdapterOutcome),
+    /// Runs as `Gated`, then answers with this exact outcome.
+    GatedOutcome(Arc<Gate>, AdapterOutcome),
 }
 
 /// A worker the test holds open: it answers `{"continue": true}`, or fails when `fails`.
@@ -1016,6 +1034,8 @@ fn continue_answer() -> AdapterOutcome {
     AdapterOutcome {
         response,
         evaluated: true,
+        credential: None,
+        hold: None,
     }
 }
 
@@ -1048,6 +1068,11 @@ impl AdapterExecution for ScriptedAdapter {
                 None => Ok(continue_answer()),
                 Some(Step::Fail(error)) => Err(error),
                 Some(Step::Outcome(outcome)) => Ok(outcome),
+                Some(Step::GatedOutcome(gate, outcome)) => {
+                    gate.started.notify_one();
+                    gate.release.notified().await;
+                    Ok(outcome)
+                }
                 Some(Step::Stall(delay)) => {
                     tokio::time::sleep(delay).await;
                     Ok(continue_answer())
@@ -1080,7 +1105,16 @@ pub(crate) fn scripted_door(
     adapter: Arc<impl AdapterExecution + 'static>,
     values: Value,
 ) -> FrontDoor {
-    let mut extensions = ContextExtensions::new();
+    scripted_door_with(home, adapter, values, ContextExtensions::new())
+}
+
+/// A [`scripted_door`] whose context also carries `extensions`.
+fn scripted_door_with(
+    home: &Path,
+    adapter: Arc<impl AdapterExecution + 'static>,
+    values: Value,
+    mut extensions: ContextExtensions,
+) -> FrontDoor {
     extensions.insert(AdapterExecutionPort(adapter));
     let Value::Object(values) = values else {
         panic!("config values must be an object");
@@ -2044,6 +2078,8 @@ fn outcome(response: Value, evaluated: bool) -> Step {
     Step::Outcome(AdapterOutcome {
         response,
         evaluated,
+        credential: None,
+        hold: None,
     })
 }
 
