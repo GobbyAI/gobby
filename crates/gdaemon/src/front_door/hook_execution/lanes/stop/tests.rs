@@ -671,6 +671,28 @@ fn a_resume_commits_its_row_before_it_asks_for_one_wake() -> anyhow::Result<()> 
     })
 }
 
+/// M14 native: the provider resume wakes through the daemon's own `LiveWakeDispatcher`, and the
+/// Python worker gets no request. Deferred: no production `AttentionHost` or `WebChatWake`
+/// exists for the dispatcher yet. Until then the worker shim (the #26905 ruling) is the live
+/// path, pinned by a_resume_commits_its_row_before_it_asks_for_one_wake.
+#[test]
+#[ignore = "native wake hosts: #27030"]
+fn a_resume_wakes_through_the_live_dispatcher_with_no_worker_request() -> anyhow::Result<()> {
+    run(PLAIN, async |fixture| {
+        let rig = rig([]);
+        let stop = fixture.stop(&rig)?;
+        let attempt = fixture.fail_turn(1).await?;
+
+        let outcome = stop
+            .wake_provider_recovery(attempt, "server_error", PROMPT)
+            .await?;
+        assert!(rig.worker.frames().is_empty(), "{:?}", rig.worker.frames());
+        assert_eq!(outcome, WakeOutcome::Delivered);
+        assert_eq!(fixture.queued().await?, ["provider-error:8:1"]);
+        Ok(())
+    })
+}
+
 #[test]
 fn an_active_or_debounced_seat_raises_no_block_and_keeps_its_row() -> anyhow::Result<()> {
     run(PLAIN, async |fixture| {
