@@ -11,7 +11,7 @@ use std::time::Instant;
 use gobby_agents::messaging::mailbox::{Mailbox, Message, WakeDispatcher, WakeOutcome};
 use gobby_core::child::{CancelSignal, ProviderEnvironment};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_skills::mcp::{ScriptMaterialization, ScriptMaterializer};
 use gobby_skills::registry::Registry;
@@ -107,22 +107,31 @@ impl RunCommandHost for Host {
                 "overflow_stream": record.overflow_stream.map(Stream::as_str),
                 "background": record.background,
             });
-            let Ok(client) = self.pool.get().await else {
-                tracing::warn!(target: "gobby.hooks", "could not acquire database for command effect audit");
-                return;
-            };
-            if client.execute(
-                "INSERT INTO workflow_audit_log (session_id, step, event_type, rule_id, result, context) \
-                 VALUES ($1, $2, 'effect', $3, $4, $5)",
-                &[
-                    &record.platform_session_id,
-                    &record.rule_name,
-                    &record.rule_id.to_string(),
-                    &record.status.as_str(),
-                    &row,
-                ],
-            ).await.is_err() {
-                tracing::warn!(target: "gobby.hooks", "command effect audit write failed");
+            let written = self
+                .pool
+                .transaction(None, async |txn| {
+                    txn.execute(
+                        "INSERT INTO workflow_audit_log (session_id, step, event_type, rule_id, result, context) \
+                         VALUES ($1, $2, 'effect', $3, $4, $5)",
+                        &[
+                            &record.platform_session_id,
+                            &record.rule_name,
+                            &record.rule_id.to_string(),
+                            &record.status.as_str(),
+                            &row,
+                        ],
+                    )
+                    .await
+                })
+                .await;
+            match written {
+                Ok(_) => (),
+                Err(TransactionError::Pool(_)) => {
+                    tracing::warn!(target: "gobby.hooks", "could not acquire database for command effect audit");
+                }
+                Err(_) => {
+                    tracing::warn!(target: "gobby.hooks", "command effect audit write failed");
+                }
             }
         })
     }
