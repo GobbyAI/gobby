@@ -830,3 +830,87 @@ fn an_acknowledgement_naming_another_sessions_delivery_or_messages_is_refused_an
     );
     Ok(())
 }
+
+/// 5255a(1), the issuing-node witness (security 23417 28adbc44; lead 3cd450aa): a receipt the
+/// door genuinely issued for `SESSION`, presented by `SESSION` itself, is refused once the
+/// session's machine binding no longer names the issuing hub, and no row changes. Only the
+/// node predicate can explain the refusal: the receipt, its session and its messages are all
+/// its own.
+#[test]
+fn an_issued_receipt_whose_session_left_the_issuing_node_is_refused() -> Result<()> {
+    let hub = acknowledgement_hub()?;
+    let port = door_port(&hub, staging_own)?;
+    let delivery = issued(&port, SESSION)?
+        .ok_or_else(|| anyhow!("the door issues the BeforeAgent prompt delivery"))?;
+    connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
+        "UPDATE sessions SET machine_id = '{NODE}' WHERE id = '{SESSION}';"
+    ))?;
+    let before = settlement_rows(&hub)?;
+
+    let receipt = delivery
+        .pending()
+        .ok_or_else(|| anyhow!("an issued delivery is pending"))?;
+    assert!(
+        settle(&port, receipt)?.is_err(),
+        "a receipt for a session off the issuing node is refused"
+    );
+    assert_eq!(settlement_rows(&hub)?, before, "no row changes");
+    Ok(())
+}
+
+/// 5255a(2), a caller that stops waiting mid-commit (static 23418 036bd244; lead d06087d7): the
+/// acknowledgement's commit is held behind `SESSION`'s variable row while the caller's deadline
+/// passes, so the caller sees an error and the delivery stays owed. The commit it started still
+/// completes once the row is free. A retry of the same issued receipt then answers Ok, clears the
+/// delivery, and a changed-state sentinel shows no reapplication.
+#[test]
+fn an_acknowledgement_whose_caller_times_out_mid_commit_settles_once() -> Result<()> {
+    let hub = acknowledgement_hub()?;
+    let port = door_port(&hub, staging_own)?;
+    let mut delivery = issued(&port, SESSION)?
+        .ok_or_else(|| anyhow!("the door issues the BeforeAgent prompt delivery"))?;
+    // One runtime outlives the expired wait, so work the port started can still finish.
+    let shared = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+
+    let mut holder = connect_readwrite_without_grant(hub.database.url())?;
+    let mut hold = holder.transaction()?;
+    hold.execute(
+        "SELECT 1 FROM session_variables WHERE session_id = $1::text::uuid FOR UPDATE",
+        &[&SESSION],
+    )?;
+    let waited = shared.block_on(
+        port.acknowledge_prompt(&mut delivery, Instant::now() + Duration::from_millis(300)),
+    );
+    assert!(waited.is_err(), "the caller's wait expires mid-commit");
+    assert!(delivery.pending().is_some(), "the delivery stays owed");
+    hold.rollback()?;
+
+    let completed = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        variables(&hub, SESSION)
+            .ok()
+            .and_then(|stored| stored.get("synthetic_flag").cloned())
+            == Some(json!("own"))
+    });
+    assert!(
+        completed,
+        "the commit the caller stopped waiting for completes"
+    );
+    reset_settlement(&hub)?;
+    let before = settlement_rows(&hub)?;
+
+    assert_eq!(
+        shared.block_on(port.acknowledge_prompt(&mut delivery, soon())),
+        Ok(()),
+        "the retry of the same receipt"
+    );
+    assert!(
+        delivery.pending().is_none(),
+        "the retry clears the delivery"
+    );
+    assert_eq!(settlement_rows(&hub)?, before, "no reapplication");
+    Ok(())
+}
