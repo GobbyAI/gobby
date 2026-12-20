@@ -1161,3 +1161,55 @@ mod driver_port {
         );
     }
 }
+
+/// A request's capture after one of its guarded transactions was refused: the serve pool's
+/// lifetime ended while the hook ran. The pool is never connected; a revoked pool refuses before
+/// its checkout.
+async fn refused_capture() -> gobby_core::postgres_pool::FenceCapture {
+    use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
+    let pool = Pool::build(
+        "postgresql://gobby_test:gobby_test@127.0.0.1:1/gobby_test",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-workflows-refused-capture".into(),
+            acquire_timeout: std::time::Duration::from_secs(1),
+        },
+    )
+    .expect("an unconnected pool")
+    .with_fence(gobby_core::write_fence::WriteFence::new(
+        "fenceflag0000001",
+        1,
+    ));
+    pool.revoke_fence();
+    let capture = pool.capture_fence();
+    let refused: Result<(), TransactionError> = capture
+        .clone()
+        .scope(pool.transaction(None, async |_| Ok(())))
+        .await;
+    assert!(refused.is_err(), "the revoked pool refuses");
+    capture
+}
+
+/// RED 5163 F15: once a guarded write of the hook was refused, the pass starts no rule tool
+/// call, inline or queued, because a replay runs the whole hook again. FAILS at RED: the port is
+/// called and the queued call is listed.
+#[tokio::test]
+async fn a_refused_hook_starts_no_rule_tool_call() {
+    let port = Arc::new(ScriptedMcp::default());
+    let effects = json!([
+        call("probe", json!({"inject_result": true})),
+        call("quiet", json!({})),
+    ]);
+    let rows = vec![rule(1, "fixture-refused-call", effects)];
+    let outcome = refused_capture()
+        .await
+        .scope(run(rows, Some(Arc::clone(&port))))
+        .await;
+
+    assert!(port.dispatched().is_empty(), "no inline call starts");
+    assert_eq!(
+        outcome.response.metadata.get("mcp_calls"),
+        None,
+        "no call is queued"
+    );
+}

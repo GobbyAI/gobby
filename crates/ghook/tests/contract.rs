@@ -12,6 +12,9 @@ use serde_json::Value;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[path = "contract/authority_ended.rs"]
+mod authority_ended;
+
 #[path = "contract/daemon_down.rs"]
 mod daemon_down;
 

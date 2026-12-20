@@ -1255,3 +1255,137 @@ async fn a_bounded_scope_dropped_after_a_query_rolls_its_transaction_back() -> R
     assert!(written.is_empty(), "{written:?}");
     Ok(())
 }
+
+// RED 5163 F9: a capture remembers a refusal of a transaction it bound, for the request that
+// took it. Each set row FAILS at RED, where the reader answers false; each clear row guards.
+
+#[tokio::test]
+async fn refusal_flag_is_set_by_a_revoked_capture_and_seen_by_its_clones() -> Result<()> {
+    let url = database_url().expect("set DATABASE_URL to the isolated test hub");
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = std::sync::Arc::new(scratch.pool()?.with_fence(scratch.fence(1)));
+    pool.revoke_fence();
+    let admitted = pool.capture_fence();
+    let (refused, seen_inside) = admitted
+        .clone()
+        .scope(async {
+            let carried = tokio::spawn(FenceCapture::carry({
+                let pool = std::sync::Arc::clone(&pool);
+                async move { insert(&pool, "carried").await }
+            }));
+            (carried.await, FenceCapture::current_refused())
+        })
+        .await;
+    scratch.close().await?;
+
+    assert_eq!(stale(refused?), Some(StaleAuthority::revoked()));
+    assert!(
+        seen_inside,
+        "the request's scope sees its carried task's refusal"
+    );
+    assert!(
+        admitted.refused(),
+        "the request's capture keeps the refusal"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn refusal_flag_is_set_by_a_risen_epoch() -> Result<()> {
+    let url = database_url().expect("set DATABASE_URL to the isolated test hub");
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    let admitted = pool.capture_fence();
+    scratch.rotate(2).await?;
+    let refused = admitted.clone().scope(insert(&pool, "late")).await;
+    let later = pool.capture_fence();
+    scratch.close().await?;
+
+    assert_eq!(stale(refused), Some(ROTATED));
+    assert!(
+        admitted.refused(),
+        "the prelude's epoch check sets the flag"
+    );
+    assert!(!later.refused(), "a capture taken afterwards starts clear");
+    Ok(())
+}
+
+#[tokio::test]
+async fn refusal_flag_is_set_by_a_revoked_snapshot() -> Result<()> {
+    let url = database_url().expect("set DATABASE_URL to the isolated test hub");
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    pool.revoke_fence();
+    let admitted = pool.capture_fence();
+    let refused: Result<(), TransactionError> = admitted
+        .clone()
+        .scope(pool.read_snapshot(async |_| Ok(())))
+        .await;
+    scratch.close().await?;
+
+    assert_eq!(stale(refused), Some(StaleAuthority::revoked()));
+    assert!(
+        admitted.refused(),
+        "the snapshot's revoked arm sets the flag"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn refusal_flag_stays_clear_after_other_failures_and_other_pools() -> Result<()> {
+    let url = database_url().expect("set DATABASE_URL to the isolated test hub");
+    let scratch = Scratch::open(&url, true).await?;
+
+    // A lock timeout on the fence.
+    let name = "gobby-gdaemon-fence-flag-lock-timeout";
+    let pool = named_pool(&scratch, name)?;
+    let timed_out = pool.capture_fence();
+    let barrier = held_fence(&scratch).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    let waited = timed_out
+        .clone()
+        .scope(insert_until(&pool, deadline, "waited"))
+        .await;
+    barrier.batch_execute("COMMIT").await?;
+
+    // A refusal on another pool inside this pool's capture.
+    let other = scratch.pool()?.with_fence(scratch.fence(1));
+    other.revoke_fence();
+    let bystander = pool.capture_fence();
+    let elsewhere = bystander.clone().scope(insert(&other, "elsewhere")).await;
+
+    // A write that commits.
+    let committed = pool.capture_fence();
+    let wrote = committed.clone().scope(insert(&pool, "wrote")).await;
+    let fence = scratch.fence(1);
+    scratch.close().await?;
+
+    // A connection that is never made.
+    let unreachable = Pool::build(
+        "postgresql://gobby_test:gobby_test@127.0.0.1:1/gobby_test",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-fence-flag-unreachable".into(),
+            acquire_timeout: Duration::from_secs(2),
+        },
+    )?
+    .with_fence(fence);
+    let lost = unreachable.capture_fence();
+    let failed = lost.clone().scope(insert(&unreachable, "lost")).await;
+
+    assert!(
+        matches!(waited, Err(TransactionError::Server(_))),
+        "{waited:?}"
+    );
+    assert!(!timed_out.refused(), "a lock timeout is not a refusal");
+    assert_eq!(stale(elsewhere), Some(StaleAuthority::revoked()));
+    assert!(
+        !bystander.refused(),
+        "another pool's refusal is not this capture's"
+    );
+    assert!(wrote.is_ok(), "{wrote:?}");
+    assert!(!committed.refused());
+    assert!(failed.is_err() && stale(failed).is_none());
+    assert!(!lost.refused(), "a failed connection is not a refusal");
+    Ok(())
+}

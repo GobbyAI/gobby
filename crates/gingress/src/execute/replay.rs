@@ -1,9 +1,15 @@
 //! One inbox envelope run without a request: the claim, admission and settlement of a live hook,
 //! with nobody there to answer for it.
+//!
+//! Each replay runs in its own copy of the write-fence capture in force, with a refusal flag of
+//! its own, so one refused envelope leaves the rest of a pass untouched. The binding that
+//! activates the inbox drain must run each replay inside a capture of the serve pool; with none
+//! in force a refusal is not seen and the replay settles as before.
 
 use std::time::Duration;
 
 use gobby_core::hook_ledger::{EpochScope, HookMachineMismatch, Ledger};
+use gobby_core::postgres_pool::FenceCapture;
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
 use tokio::time::Instant;
@@ -91,6 +97,7 @@ impl Door {
                 return ReplayOutcome::Failed;
             }
         };
+        pending.fence = FenceCapture::current().map(|capture| capture.with_own_flag());
         let renewal = pending.lease.as_ref().map(Lease::renewal);
         let session = session.map(|id| id.to_string());
         let deadline = Instant::now() + timeout;
@@ -127,6 +134,10 @@ impl Door {
         else {
             return ReplayOutcome::AdapterTimeout;
         };
+        // Ended authority keeps the file for a pass under the next lifetime.
+        if pending.ended().await.is_some() {
+            return ReplayOutcome::Failed;
+        }
         let response = match result {
             // A minted credential has no caller to go to, so it ends here.
             Ok(outcome) if outcome.hold.is_some() && !answer::encodes_denial(&outcome.response) => {
