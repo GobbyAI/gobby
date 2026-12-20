@@ -1,0 +1,253 @@
+//! Rows for keying `loop_progress` writes by tool call id (#27021 D1). A detached replay of a
+//! tool hook delivers the same call again; each kind of row is written once per call id.
+//!
+//! Python counterpart: `ProgressTracker.record_event` (src/gobby/autonomous/progress_tracker.py
+//! :339) inserts on every delivery, so Python's replay repeats the insert (python-differences
+//! row A2).
+
+mod support;
+
+use anyhow::Result;
+use chrono::{DateTime, TimeDelta, Utc};
+use gobby_core::postgres_pool::Pool;
+use gobby_sessions::progress::hook_tools::{record_tool_completion, record_tool_start};
+use gobby_sessions::progress::{
+    ProgressEvent, classify_tool_call, classify_tool_start, record_event,
+};
+use serde_json::{Value, json};
+use support::{MACHINE, PROJECT, SESSION, with_session};
+use uuid::Uuid;
+
+const CALL: &str = "toolu-replayed-1";
+const OTHER: Uuid = Uuid::from_u128(0x32000000000040008000000000000011);
+const STREAK: Uuid = Uuid::from_u128(0x32000000000040008000000000000012);
+
+/// A second session row on the fixture's machine and project.
+async fn session(pool: &Pool, id: Uuid, seq: i32) -> Result<()> {
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+             VALUES ($1, $2, $3, 'codex', $4, $5, 'active')",
+            &[&id, &id.to_string(), &MACHINE, &PROJECT, &seq],
+        )
+        .await?;
+    Ok(())
+}
+
+/// The session's `loop_progress` row counts, one per progress type, in type order.
+async fn counts(pool: &Pool, session: Uuid) -> Result<Vec<(String, i64)>> {
+    let rows = pool
+        .get()
+        .await?
+        .query(
+            "SELECT progress_type, COUNT(*) FROM loop_progress WHERE session_id = $1
+             GROUP BY progress_type ORDER BY progress_type",
+            &[&session],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+}
+
+async fn total(pool: &Pool, session: Uuid) -> Result<i64> {
+    Ok(counts(pool, session).await?.iter().map(|(_, n)| n).sum())
+}
+
+fn bash() -> Value {
+    json!({"tool_input": {"command": "cargo check"}, "tool_output": "Finished"})
+}
+
+/// One start and one completion of `call`.
+async fn deliver(pool: &Pool, session: Uuid, call: Option<&str>) {
+    let data = bash();
+    record_tool_start(Some(pool), session, "Bash", &data, call).await;
+    record_tool_completion(Some(pool), session, "Bash", &data, call).await;
+}
+
+fn at(seconds: i64) -> Result<DateTime<Utc>> {
+    Ok(
+        DateTime::parse_from_rfc3339("2026-12-20T00:00:00+00:00")?.with_timezone(&Utc)
+            + TimeDelta::seconds(seconds),
+    )
+}
+
+/// A completed passive wait (`wait_for_agent` through the proxy), as the hook classifies it.
+fn passive(seconds: i64) -> Result<ProgressEvent> {
+    let wait = json!({"tool_name": "wait_for_agent"});
+    Ok(classify_tool_call(
+        "mcp__gobby__call_tool",
+        &wait,
+        &json!({"outcome": "replied"}),
+        at(seconds)?,
+    ))
+}
+
+/// A completed call that is not a passive wait; it resets the streak.
+fn active(seconds: i64) -> Result<ProgressEvent> {
+    Ok(classify_tool_call(
+        "Bash",
+        &json!({"command": "cargo check"}),
+        &json!("Finished"),
+        at(seconds)?,
+    ))
+}
+
+/// R1. The same tool call delivered twice with one call id leaves one start row and one
+/// completion row. Python: progress_tracker.py:339 and :472 insert per delivery.
+#[test]
+fn a_replayed_tool_call_records_one_start_and_one_completion() -> Result<()> {
+    with_session("active", async |pool| {
+        deliver(&pool, SESSION, Some(CALL)).await;
+        let once = counts(&pool, SESSION).await?;
+        assert_eq!(
+            once.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
+            [1, 1],
+            "guard: the original delivery writes one start and one completion: {once:?}"
+        );
+
+        deliver(&pool, SESSION, Some(CALL)).await;
+
+        assert_eq!(
+            counts(&pool, SESSION).await?,
+            once,
+            "the replay with call id {CALL} wrote again"
+        );
+        Ok(())
+    })
+}
+
+/// R1 guards. Two different call ids leave two rows of each kind, and so do two deliveries with
+/// no call id (unkeyed, as in Python). R5: a call id no row carries records once.
+#[test]
+fn distinct_or_absent_call_ids_each_record() -> Result<()> {
+    with_session("active", async |pool| {
+        deliver(&pool, SESSION, Some("toolu-first")).await;
+        assert_eq!(
+            total(&pool, SESSION).await?,
+            2,
+            "R5: a new call id records once"
+        );
+        deliver(&pool, SESSION, Some("toolu-second")).await;
+        assert_eq!(
+            total(&pool, SESSION).await?,
+            4,
+            "a second call id records again"
+        );
+        deliver(&pool, SESSION, None).await;
+        deliver(&pool, SESSION, None).await;
+        assert_eq!(
+            total(&pool, SESSION).await?,
+            8,
+            "deliveries without a call id each record"
+        );
+        Ok(())
+    })
+}
+
+/// S2 (23402). Another session's rows with the same call id suppress nothing here.
+#[test]
+fn another_sessions_call_id_suppresses_nothing() -> Result<()> {
+    with_session("active", async |pool| {
+        session(&pool, OTHER, 10).await?;
+        deliver(&pool, OTHER, Some(CALL)).await;
+        deliver(&pool, SESSION, Some(CALL)).await;
+        assert_eq!(total(&pool, OTHER).await?, 2);
+        assert_eq!(
+            total(&pool, SESSION).await?,
+            2,
+            "{OTHER}'s rows for {CALL} suppressed this session's"
+        );
+        Ok(())
+    })
+}
+
+/// R2 and K5. A replayed passive-wait completion neither advances nor resets the streak: its
+/// returned details carry no consecutive_passive_waits, and it returns the stored row's
+/// recorded_at. A replayed active completion does not reset the streak either.
+#[test]
+fn a_replayed_completion_leaves_the_passive_wait_streak_alone() -> Result<()> {
+    with_session("active", async |pool| {
+        session(&pool, STREAK, 11).await?;
+        let first = record_event(&pool, STREAK, Some("wait-1"), passive(0)?).await?;
+        assert_eq!(first.details["consecutive_passive_waits"], 1, "guard");
+
+        let replay = record_event(&pool, STREAK, Some("wait-1"), passive(5)?).await?;
+        assert_eq!(
+            replay.recorded_at, first.recorded_at,
+            "K5: the replay returns the stored row's recorded_at"
+        );
+        assert_eq!(
+            replay.details.get("consecutive_passive_waits"),
+            None,
+            "the replay stamped a streak"
+        );
+        let next = record_event(&pool, STREAK, Some("wait-2"), passive(10)?).await?;
+        assert_eq!(
+            next.details["consecutive_passive_waits"], 2,
+            "the replay advanced the streak"
+        );
+
+        record_event(&pool, STREAK, Some("bash-1"), active(15)?).await?;
+        let restarted = record_event(&pool, STREAK, Some("wait-3"), passive(20)?).await?;
+        assert_eq!(
+            restarted.details["consecutive_passive_waits"], 1,
+            "guard: reset"
+        );
+        record_event(&pool, STREAK, Some("bash-1"), active(25)?).await?;
+        let kept = record_event(&pool, STREAK, Some("wait-4"), passive(30)?).await?;
+        assert_eq!(
+            kept.details["consecutive_passive_waits"], 2,
+            "the replayed active completion reset the streak"
+        );
+        assert_eq!(total(&pool, STREAK).await?, 5, "one row per call id");
+        Ok(())
+    })
+}
+
+/// S3 and K1. The stored call id is matched exactly: ids that match one another only as LIKE
+/// patterns (`%`, `_`, `\`), a row whose details are not JSON, and a row that carries the id in
+/// another field all leave the new id recorded; an exact repeat of each records nothing.
+#[test]
+fn call_ids_match_exactly_never_as_patterns() -> Result<()> {
+    with_session("active", async |pool| {
+        let client = pool.get().await?;
+        for details in ["not json: ab%cd ab_cd", r#"{"note": "ab%cd"}"#] {
+            client
+                .execute(
+                    "INSERT INTO loop_progress (session_id, progress_type, details, recorded_at)
+                     VALUES ($1, 'tool_started', $2, now())",
+                    &[&SESSION, &details],
+                )
+                .await?;
+        }
+        drop(client);
+        let ids = [
+            "abXcd", "ab%cd", "abYcd", "ab_cd", "abcd", r"ab\cd", r"ab\%cd",
+        ];
+        let start = |index: i64| -> Result<ProgressEvent> {
+            Ok(classify_tool_start(
+                "Bash",
+                &json!({"command": "ls"}),
+                at(index)?,
+            ))
+        };
+        for (index, id) in (0..).zip(ids) {
+            record_event(&pool, SESSION, Some(id), start(index)?).await?;
+        }
+        assert_eq!(
+            total(&pool, SESSION).await?,
+            9,
+            "guard: each lookalike id records beside the two seeded rows"
+        );
+
+        for (index, id) in (100..).zip(ids) {
+            record_event(&pool, SESSION, Some(id), start(index)?).await?;
+        }
+        assert_eq!(
+            total(&pool, SESSION).await?,
+            9,
+            "an exact repeat of a lookalike id wrote again"
+        );
+        Ok(())
+    })
+}

@@ -142,7 +142,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
         Box::pin(async move {
             self.admitted(session).await?;
             gobby_sessions::inherited_tty_subagent::count_inherited_tty_subagent(
-                self.pool, session,
+                self.pool, session, None,
             )
             .await
             .map_err(|_| unavailable())?;
@@ -228,6 +228,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
                 session,
                 tool,
                 &json!({"tool_input": input}),
+                None,
             )
             .await;
             Ok(())
@@ -385,7 +386,14 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
 
     async fn record_tool_progress(&self, event: &HookEvent, session: &str, tool: &str) {
         if let Ok(owner) = self.after_owner(session).await {
-            record_tool_completion(Some(self.pool), owner.session, tool, &json!(&event.data)).await;
+            record_tool_completion(
+                Some(self.pool),
+                owner.session,
+                tool,
+                &json!(&event.data),
+                None,
+            )
+            .await;
         }
     }
 

@@ -34,6 +34,7 @@ pub enum InheritedTtyCount {
 pub async fn count_inherited_tty_subagent(
     pool: &Pool,
     session_id: Uuid,
+    _call_id: Option<&str>,
 ) -> Result<InheritedTtyCount, DomainError> {
     pool.transaction(None, async |txn| {
         mutate_in(txn, session_id, &[COUNT, FLAG], false, count).await

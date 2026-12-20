@@ -87,6 +87,7 @@ impl ProgressEvent {
 pub async fn record_event(
     pool: &Pool,
     session_id: Uuid,
+    _call_id: Option<&str>,
     mut event: ProgressEvent,
 ) -> Result<ProgressEvent, DomainError> {
     let mut streaks = PASSIVE_WAITS.lock().await;
