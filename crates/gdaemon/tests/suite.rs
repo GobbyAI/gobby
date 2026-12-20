@@ -573,6 +573,9 @@ mod startup_sequence;
 #[path = "tasks_read.rs"]
 mod tasks_read;
 
+#[path = "tasks_operator.rs"]
+mod tasks_operator;
+
 #[cfg(unix)]
 mod task_candidates;
 #[cfg(unix)]

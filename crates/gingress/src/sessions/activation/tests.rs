@@ -66,12 +66,7 @@ fn deferred_grok_pretool_flush_represents_pending_context_without_acknowledging_
     let flush = prepare_deferred_grok_pretool_flush(&event, &allowed, &mut state)
         .expect("the queued briefing is readable")
         .expect("the allowed Grok tool response can carry pending context");
-    assert!(flush.text.contains(&component.text));
-    let staged = PendingComponent {
-        parts: vec![(component.id.clone(), component.text.clone())],
-        ..component
-    };
-    assert_eq!(flush.represented, [staged]);
+    assert_eq!(flush.represented, std::slice::from_ref(&component));
     assert_eq!(state.briefing.pending(), flush.represented.as_slice());
     assert!(state.delivery.is_none());
 }

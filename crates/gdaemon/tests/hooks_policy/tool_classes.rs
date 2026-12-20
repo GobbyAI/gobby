@@ -61,7 +61,7 @@ impl ToolFamily for ClassedTools {
 }
 
 /// No caller session resolves: these tools are only registered, never dispatched.
-struct NoCallers;
+pub(super) struct NoCallers;
 
 impl CallerSessions for NoCallers {
     fn resolve<'a>(

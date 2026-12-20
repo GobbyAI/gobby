@@ -1,8 +1,8 @@
 //! Declaration of the host port for inline `mcp_call` effects (effects.py:141-240) and the
 //! host-owned injection cache with its late queue (mcp_injections.py). The host owns eligibility,
 //! dispatch and its deadlines, the cache, the late queue and result formatting. Only the context
-//! keying shared by the inline and late paths lives here; nothing constructs a port in production
-//! yet.
+//! keying shared by the inline and late paths lives here; the daemon binds the port to its rule
+//! pass.
 
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value as Json};

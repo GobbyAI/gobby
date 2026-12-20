@@ -900,7 +900,9 @@ mod late {
 mod driver_port {
     use std::time::{Duration, Instant};
 
-    use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, PassProject, RuleDriver};
+    use gobby_workflows::engine::driver::{
+        BlockingBudget, DriverInput, DriverOutcome, PassProject, RuleDriver,
+    };
     use gobby_workflows::engine::native_driver::InlineMcpDelivery;
     use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, SessionSource};
 
@@ -938,17 +940,31 @@ mod driver_port {
         deadline: Instant,
         open: impl Fn(InlineMcpDelivery) -> Option<Box<dyn InlineMcp>> + Send + Sync + 'static,
     ) -> DriverOutcome {
+        deliver_through(&driver(open), project, deadline, None).await
+    }
+
+    fn driver(
+        open: impl Fn(InlineMcpDelivery) -> Option<Box<dyn InlineMcp>> + Send + Sync + 'static,
+    ) -> impl RuleDriver {
         let rows = vec![rule(
             1,
             "fixture-inline",
             json!([call("probe", json!({"inject_result": true}))]),
         )];
-        let driver = driver_cases::subject(
+        driver_cases::subject(
             rows,
             Arc::new(Probe::default()),
             Arc::new(subject(Seams::default())),
         )
-        .with_inline_mcp(open);
+        .with_inline_mcp(open)
+    }
+
+    async fn deliver_through(
+        driver: &impl RuleDriver,
+        project: PassProject,
+        deadline: Instant,
+        budget: Option<&BlockingBudget>,
+    ) -> DriverOutcome {
         let classes = ToolClassPolicy::default();
         let mut hook = HookEvent {
             event_type: HookEventType::BeforeTool,
@@ -963,12 +979,15 @@ mod driver_port {
         };
         let mut admission = Admission(0);
         driver
-            .evaluate(DriverInput {
-                supports_model_context: true,
-                project,
-                deadline,
-                ..input(&mut hook, Some(SESSION), &classes, &mut admission)
-            })
+            .evaluate_within(
+                DriverInput {
+                    supports_model_context: true,
+                    project,
+                    deadline,
+                    ..input(&mut hook, Some(SESSION), &classes, &mut admission)
+                },
+                budget,
+            )
             .await
             .expect("the driver answers")
     }
@@ -1033,9 +1052,12 @@ mod driver_port {
             *asked.lock().unwrap(),
             vec![InlineMcpDelivery {
                 session_id: Some(SESSION),
+                binding: Some(driver_cases::step_binding(SESSION)),
                 project,
                 checkout_origin: EpochScope::Local,
                 deadline,
+                prompt: None,
+                project_path: None,
             }]
         );
     }
@@ -1051,6 +1073,91 @@ mod driver_port {
                 "server": SERVER, "tool": "probe", "arguments": {}, "background": false,
                 "inject_result": true, "block_on_failure": false, "block_on_success": false,
             }]))
+        );
+    }
+
+    /// A port whose call holds the session's turn for a while.
+    struct SlowMcp(ScriptedMcp);
+
+    const HELD: Duration = Duration::from_millis(300);
+
+    impl InlineMcp for SlowMcp {
+        fn cached(&self, call: &InlineMcpCall) -> bool {
+            self.0.cached(call)
+        }
+
+        fn dispatch<'a>(&'a self, call: &'a InlineMcpCall) -> BoxFut<'a, InlineMcpOutcome> {
+            Box::pin(async move {
+                tokio::time::sleep(HELD).await;
+                self.0.dispatch(call).await
+            })
+        }
+
+        fn format(&self, server: &str, tool: &str, result: &Value) -> Option<String> {
+            self.0.format(server, tool, result)
+        }
+
+        fn take_late(&self) -> BoxFut<'_, Vec<LateMcpResult>> {
+            self.0.take_late()
+        }
+    }
+
+    /// The deadlines a driver's factory is given, in delivery order.
+    fn recorded() -> (Arc<Mutex<Vec<Instant>>>, impl RuleDriver) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let driver = driver(move |delivery| {
+            log.lock().unwrap().push(delivery.deadline);
+            Some(Box::new(SlowMcp(ScriptedMcp {
+                outcomes: vec![("probe", InlineMcpOutcome::Succeeded(json!({})))],
+                ..Default::default()
+            })))
+        });
+        (asked, driver)
+    }
+
+    /// hook_manager.py:384: an inline call stops at the hook's shared budget, and an extension
+    /// never carries it past the hook's own deadline.
+    #[tokio::test]
+    async fn the_port_stops_at_the_shared_budget_and_never_past_the_hooks_deadline() {
+        let (asked, driver) = recorded();
+        let project = PassProject::GlobalOnly;
+        let started = Instant::now();
+        let late = started + Duration::from_secs(60);
+        let budget = BlockingBudget::starting(started);
+
+        deliver_through(&driver, project, late, Some(&budget)).await;
+        let shared = budget.instant(late);
+        assert!(shared < late);
+        assert_eq!(asked.lock().unwrap().pop(), Some(shared));
+
+        budget.extend(Duration::from_secs(600));
+        let deadline = soon();
+        deliver_through(&driver, project, deadline, Some(&budget)).await;
+        assert_eq!(asked.lock().unwrap().pop(), Some(deadline));
+    }
+
+    /// hooks.py:306-313: the wait for the session's turn spends none of the budget.
+    #[tokio::test]
+    async fn the_wait_for_the_sessions_turn_extends_the_budget() {
+        let (asked, driver) = recorded();
+        let project = PassProject::GlobalOnly;
+        let started = Instant::now();
+        let late = started + Duration::from_secs(60);
+        let first = BlockingBudget::starting(started);
+        let second = BlockingBudget::starting(started);
+
+        tokio::join!(
+            deliver_through(&driver, project, late, Some(&first)),
+            deliver_through(&driver, project, late, Some(&second)),
+        );
+
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        // The second waited through the whole of the first one's call.
+        assert!(
+            asked[1] >= asked[0] + HELD / 2,
+            "{asked:?} from {started:?}"
         );
     }
 }

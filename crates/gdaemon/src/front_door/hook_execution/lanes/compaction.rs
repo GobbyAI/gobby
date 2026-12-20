@@ -1,5 +1,6 @@
-//! The compaction lane: help routing, the compaction owners and the transcript reader. Every
-//! owner acts only on a session admitted to the delivery's machine and project.
+//! The compaction lane: help routing, the compaction owners, the transcript reader and the summary
+//! scheduler. Every owner acts only on a session admitted to the delivery's machine and project.
+//! The summary scheduler is unbound: it refuses.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -9,6 +10,7 @@ use gobby_agents::attention::AttentionStore;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Pool;
 use gobby_ingress::pipeline::compaction::CompactionReader;
+use gobby_ingress::seams::HandlerError;
 use gobby_ingress::sessions::lookup::BoundSession;
 use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::mutate::StatusSink;
@@ -19,7 +21,8 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{
-    CompactionDelivery, CompactionPart, HelpRoutingSource, LaneHandles, TurnComposer, WorkerHandoff,
+    CompactionDelivery, CompactionPart, HelpRoutingSource, LaneHandles, SummaryScheduler,
+    TurnComposer, WorkerHandoff,
 };
 use crate::front_door::sessions::services;
 use crate::hook_handlers::compaction::{
@@ -70,6 +73,20 @@ pub(super) fn help_routing(handles: &LaneHandles) -> Arc<dyn HelpRoutingSource> 
     Arc::new(help::InstalledHelp {
         pool: Arc::clone(&handles.pool),
     })
+}
+
+pub(super) fn summary_scheduler(_handles: &LaneHandles) -> Arc<dyn SummaryScheduler> {
+    Arc::new(UnboundSummaries)
+}
+
+struct UnboundSummaries;
+
+impl SummaryScheduler for UnboundSummaries {
+    fn schedule(&self, _target: CompactionTarget) -> Result<(), HandlerError> {
+        Err(HandlerError::SeamUnavailable {
+            message: "the compaction lane's summary scheduler is unbound".to_owned(),
+        })
+    }
 }
 
 struct Compaction {

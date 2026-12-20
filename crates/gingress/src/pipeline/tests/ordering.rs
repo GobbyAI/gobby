@@ -2244,6 +2244,7 @@ fn fixture_binding(external_id: &str) -> SessionBinding {
         project_id: Uuid::from_u128(3),
         source: "codex".into(),
         external_id: external_id.into(),
+        agent_matches: false,
     }
 }
 
@@ -2323,6 +2324,7 @@ fn settled_binding() -> SessionBinding {
         project_id: Uuid::from_u128(3),
         source: "claude".into(),
         external_id: "provider".into(),
+        agent_matches: false,
     }
 }
 

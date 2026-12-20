@@ -27,6 +27,7 @@ use uuid::Uuid;
 use super::processor_with;
 use crate::front_door::hook_execution::lanes::{LaneHandles, Lanes};
 use crate::hook_handlers::composer::provider_recovery::RecoveryJobs;
+use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_exchange::ExchangeDriver;
 use crate::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
 use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
@@ -130,6 +131,7 @@ fn handles(pool: Arc<Pool>, homes: &Homes) -> LaneHandles {
             TranscriptHost::new(Arc::clone(&pool), homes.home.clone())
                 .with_user_home(homes.user_home.clone()),
         ),
+        stop: StopControl::new().0,
         attention: Arc::new(AttentionStore::new(
             Arc::clone(&pool),
             || (Utc::now(), Instant::now()),

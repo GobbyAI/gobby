@@ -17,6 +17,7 @@ use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::transcript_service::TranscriptHost;
 use tokio::runtime::Handle;
 
+use crate::admin_lifecycle::ports::AdminLifecyclePorts;
 use crate::front_door::hook_execution::lanes::{Interactions, LaneHandles};
 use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions,
@@ -145,7 +146,8 @@ fn inputs(ctx: &FamilyContext, parts: &ContextParts) -> Option<HookExtensionInpu
 /// The lanes' shared handles from values already in hand: no I/O and no await. The daemon's
 /// one wake dispatcher, recovery owner and session coordinator are built here. None when serve
 /// published no worker operations, activity pulse, transcript host, native tools slot, status
-/// worker or broadcast broker; each missing handle is warned by type name.
+/// worker, broadcast broker or lifecycle ports, which only Rust mode has; each missing handle is
+/// warned by type name.
 fn lane_handles(
     ctx: &FamilyContext,
     parts: &ContextParts,
@@ -177,6 +179,11 @@ fn lane_handles(
         LANES_UNBOUND,
         "BroadcastBroker",
     );
+    let lifecycle = present(
+        ctx.extension::<AdminLifecyclePorts>(),
+        LANES_UNBOUND,
+        "AdminLifecyclePorts",
+    );
     Some(LaneHandles {
         pool: Arc::clone(&inputs.pool),
         home: inputs.home.clone(),
@@ -191,6 +198,7 @@ fn lane_handles(
         status: status?,
         wake: Arc::new(LiveWakeDispatcher::default()),
         recovery: Arc::new(RecoveryJobs::new()),
+        stop: lifecycle?.stop.clone(),
         drain: None,
         coordinator: Arc::new(SessionCoordinator::default()),
         hold_open_interactions: None,
