@@ -423,6 +423,8 @@ def test_op_table_at_this_head() -> None:
         # The native completion deliverer's two delivery ops.
         "agents.deliver_existing_terminal_run",
         "agents.deliver_composed_terminal_run",
+        # The remote run reconcile the native unhealthy-run sweep calls after each pass.
+        "agents.reconcile_remote_runs",
         # The interim closure-policy evaluation for native closes (D41), dormant until bound.
         "evaluate_closure_policy",
     }

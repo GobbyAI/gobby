@@ -24,6 +24,29 @@ fn a_run_with_a_dead_terminal_ends_as_an_error() {
     });
 }
 
+/// A held terminal's spawn is still in doubt, so its death proves nothing yet: the run is left
+/// for a later pass, while a run whose terminal is not held still ends.
+#[test]
+fn a_run_whose_dead_terminal_is_held_gets_no_dead_terminal_end() {
+    fixture(async |world| {
+        let control = world.control().await;
+        let run = world.run(1, healthy()).await;
+        world.terminal(run, Pane::new(Presence::Gone)).await;
+
+        let pass = world
+            .pass_holding(&mut UnhealthySweep::default(), &[terminal_of(run)])
+            .await;
+
+        assert_eq!(pass.ended, vec![control]);
+        let stored = world.stored(run).await;
+        assert_eq!(
+            (stored.status.as_str(), stored.error, stored.action),
+            ("running", None, None)
+        );
+        assert_eq!(world.terminal_state(run).await, "live");
+    });
+}
+
 #[test]
 fn a_run_past_its_own_timeout_is_stopped_and_times_out() {
     fixture(async |world| {

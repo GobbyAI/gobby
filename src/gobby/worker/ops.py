@@ -325,6 +325,12 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         func="gobby.worker.agent_completion:deliver_composed_terminal_run",
         params={"run_id": Str(), "result": Optional(JsonObject()), "message": Str()},
     ),
+    # The remote run reconcile the native unhealthy-run sweep calls after each pass.
+    DomainOp(
+        name="agents.reconcile_remote_runs",
+        func="gobby.worker.remote_reconcile:reconcile_remote_runs",
+        params={},
+    ),
     DomainOp(
         name="agent_runtime_spawn",
         func="gobby.worker.agent_runtime_spawn:agent_runtime_spawn",

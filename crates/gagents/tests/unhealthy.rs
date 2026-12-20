@@ -529,6 +529,11 @@ impl World<'_> {
     }
 
     async fn pass(&self, sweep: &mut UnhealthySweep) -> SweepPass {
+        self.pass_holding(sweep, &[]).await
+    }
+
+    /// Run one pass in which the given terminals are held: their spawn is still in doubt.
+    async fn pass_holding(&self, sweep: &mut UnhealthySweep, held: &[Uuid]) -> SweepPass {
         let mut pass = sweep
             .pass(&Sweep {
                 pool: self.pool,
@@ -536,7 +541,7 @@ impl World<'_> {
                 machine_id: MACHINE,
                 ports: self,
                 processes: &self.processes,
-                held_terminals: &[],
+                held_terminals: held,
             })
             .await
             .expect("the pass");

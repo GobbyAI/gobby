@@ -15,6 +15,11 @@ pub mod registry;
 pub mod runtime_rotation;
 pub mod steps;
 pub mod sweep;
+#[expect(
+    dead_code,
+    reason = "dormant until GREEN 5140 wires the unhealthy sweep"
+)]
+pub(crate) mod unhealthy_agents;
 
 use std::sync::Arc;
 

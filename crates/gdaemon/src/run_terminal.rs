@@ -3,7 +3,8 @@
 //! group when it does not, as `terminate`, `_terminate_stale`, `_await_group_exit` and
 //! `_snapshot` in `src/gobby/terminals/native_runtime.py` reach it.
 //!
-//! Dormant: nothing binds it yet. The unhealthy sweep's ports bind it in 5139/5140.
+//! Dormant: the unhealthy sweep's ports bind it over [`GtermRunHost`], and the sweep binds
+//! only where the agents family runs Native.
 //!
 //! Each call re-reads the terminal's row. A bound attempt the row no longer holds is
 //! `OtherAttempt`, with no host or process effect. The host answers only when its control
@@ -50,6 +51,9 @@ use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use uuid::Uuid;
 
 use crate::session_terminals::{Birth, SlotIdentity};
+
+mod gterm_host;
+pub use gterm_host::GtermRunHost;
 
 /// `snapshot_full`'s mode and line limit (`native_runtime.py:482-483`).
 const SNAPSHOT_MODE: &str = "text";

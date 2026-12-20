@@ -12,7 +12,7 @@ use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 
 pub(crate) mod composition;
-mod owners;
+pub(crate) mod owners;
 mod read_service;
 
 #[cfg_attr(
