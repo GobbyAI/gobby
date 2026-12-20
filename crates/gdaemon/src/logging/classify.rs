@@ -41,10 +41,18 @@ fn in_namespace(target: &str, namespace: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
+/// Protocol logs from these dependencies can carry IMAP credentials and mail or Discord frames.
+pub(super) fn excluded_dependency_target(target: &str) -> bool {
+    matches!(
+        target.split("::").next(),
+        Some("async_imap" | "tungstenite" | "tokio_tungstenite")
+    )
+}
+
 /// The surface of `target`, by whole-segment prefix, first match wins. A target outside
 /// the `gobby` namespace has none and is not recorded.
 pub fn surface_for_target(target: &str) -> Option<Surface> {
-    if !in_namespace(target, "gobby") {
+    if excluded_dependency_target(target) || !in_namespace(target, "gobby") {
         return None;
     }
     let surface = TABLE
