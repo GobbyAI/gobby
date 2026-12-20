@@ -1063,17 +1063,56 @@ mod cutover {
         assert_eq!(harness.rows().await, rows + 1, "the native leg never wrote");
     }
 
-    /// A managed browser reaches the five graph and rebuild-status reads as Python serves
-    /// them: naming no project it is admitted, and the door relays the read (no native family
-    /// claims a graph path). A selector naming another project in any spelling, a write, an
-    /// agent token and a missing credential are refused at the door with no effect.
-    #[tokio::test]
-    async fn graph_door_answers_a_managed_browser_as_python() {
+    const GRAPH: &str = "/api/memories/graph";
+    const NEIGHBORS: &str = "/api/memories/graph/entities/shared/neighbors";
+    const STATUS: &str = "/api/memories/graph/rebuild/status";
+
+    /// The native door over a seeded database, and a managed browser's session cookie.
+    async fn graph_door() -> (RunDatabase, Harness, FrontDoor, String) {
         let database = tokio::task::spawn_blocking(seeded_database)
             .await
             .expect("the database fixture");
-        let mut harness = Harness::new(&database).await;
+        let harness = Harness::new(&database).await;
         let door = harness.select(RouteBackend::Native).await;
+        let cookie = format!(
+            "gobby_session={}",
+            harness.registry.mint("fixture-user", &agent_claims())
+        );
+        (database, harness, door, cookie)
+    }
+
+    /// A managed browser naming no project is admitted to the five graph and rebuild-status
+    /// reads, as Python admits it; the door relays each, since no native family claims a
+    /// graph path.
+    #[tokio::test]
+    async fn graph_door_admits_a_managed_browser_read() {
+        let (_database, mut harness, door, cookie) = graph_door().await;
+        let browser = [("cookie", cookie)];
+        for path in [
+            GRAPH,
+            "/api/memories/graph/counts",
+            "/api/memories/graph/entities",
+            NEIGHBORS,
+            STATUS,
+        ] {
+            let (status, reply, effects) = harness
+                .send_as(&door, Method::GET, path, &browser, None)
+                .await;
+            assert_eq!(
+                (status, reply),
+                (StatusCode::OK, json!({"from": PYTHON})),
+                "{path}"
+            );
+            assert_eq!(effects, Effects::python(&format!("GET {path}")), "{path}");
+        }
+    }
+
+    /// What Python refuses on the graph routes the door refuses with no effect: a managed
+    /// browser naming another project in any spelling or an empty selector, its writes, an
+    /// agent token and a missing credential.
+    #[tokio::test]
+    async fn graph_door_refuses_what_python_refuses() {
+        let (_database, mut harness, door, cookie) = graph_door().await;
         let rows = harness.rows().await;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1093,33 +1132,7 @@ mod cutover {
             },
         );
         let agent = [("authorization", format!("Bearer {token}"))];
-        let cookie = format!(
-            "gobby_session={}",
-            harness.registry.mint("fixture-user", &agent_claims())
-        );
         let browser = [("cookie", cookie.clone())];
-        const GRAPH: &str = "/api/memories/graph";
-        const NEIGHBORS: &str = "/api/memories/graph/entities/shared/neighbors";
-        const STATUS: &str = "/api/memories/graph/rebuild/status";
-
-        // Row 8: naming no project, each read is admitted and relayed.
-        for path in [
-            GRAPH,
-            "/api/memories/graph/counts",
-            "/api/memories/graph/entities",
-            NEIGHBORS,
-            STATUS,
-        ] {
-            let (status, reply, effects) = harness
-                .send_as(&door, Method::GET, path, &browser, None)
-                .await;
-            assert_eq!(
-                (status, reply),
-                (StatusCode::OK, json!({"from": PYTHON})),
-                "{path}"
-            );
-            assert_eq!(effects, Effects::python(&format!("GET {path}")), "{path}");
-        }
 
         // Row 9: another project named in any spelling, or an empty selector, is refused.
         let mismatch = (
