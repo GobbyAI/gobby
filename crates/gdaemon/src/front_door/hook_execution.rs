@@ -21,8 +21,7 @@ use gobby_ingress::adapter_execution::{
     PendingHold,
 };
 use gobby_ingress::adapters::agy::{
-    self, AgyDispatches, execution_num, merge_start, start_clears_help_deferral,
-    strip_unbudgeted_force_continue,
+    self, AgyDispatches, execution_num, merge_start, strip_unbudgeted_force_continue,
 };
 use gobby_ingress::adapters::capabilities::is_tool_decision;
 use gobby_ingress::adapters::claude::{is_post_tool, spill_path};
@@ -36,7 +35,7 @@ use gobby_ingress::envelope::Envelope;
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::ordering::HookManager;
 use gobby_ingress::pipeline::receipt::{
-    ReceiptPreparation, ReceiptRequest, UnboundReceiptPreparation, prepare_delivery_receipt,
+    ReceiptPreparation, UnboundReceiptPreparation, prepare_delivery_receipt,
 };
 use gobby_ingress::project::ProjectError;
 use gobby_ingress::receipt_store::HubReceiptPreparation;
@@ -62,6 +61,7 @@ mod answer;
 mod binding_reads;
 pub mod lanes;
 mod origin;
+mod replay_evidence;
 mod session_claim;
 mod steps;
 
@@ -438,7 +438,10 @@ impl HookExecution {
             AgyDispatches::One(event) => (None, event),
             AgyDispatches::Pair { start, original } => (Some(start), original),
         };
+        let (delivery, delivery_id) =
+            replay_evidence::AdmittedHookDelivery::project(&adapter, replayed);
         let binding = PassBinding {
+            delivery: &delivery,
             rows: &rows,
             pool: &pool,
             pass: &pass,
@@ -461,9 +464,11 @@ impl HookExecution {
             response: mut decision,
             staged: mut staged_effects,
             session: session_id,
+            skipped_begin,
             row,
             exported,
         } = self.pass(&binding, &mut event, &mut *admission).await?;
+        let mut receipt_owner = session_id;
         if let Some(Passed {
             response: start,
             staged: start_effects,
@@ -471,29 +476,23 @@ impl HookExecution {
             ..
         }) = started
         {
-            // agy.py:178-187, staged with the receipt (recorded difference).
-            let clear = StagedEffects {
-                session_variables: Some(json!({"_help_deferred_activation": false})),
-                ..StagedEffects::default()
-            };
-            let cleared = if start_session.is_some() && start_clears_help_deferral(&start) {
-                start_effects.merge(&clear)
-            } else {
-                start_effects
-            };
-            staged_effects = cleared.merge(&staged_effects);
+            receipt_owner = replay_evidence::carry_paired_start(
+                receipt_owner,
+                start_session,
+                &start,
+                start_effects,
+                &mut staged_effects,
+            )
+            .map_err(|error| unavailable(error.to_string()))?;
             decision = merge_start(start, decision);
         }
         if let (Some(exported), Some(door)) = (exported, self.door()) {
             broadcast(&door.lanes, scope, hub, row.as_ref(), &event, &exported).await;
         }
-        // hooks.py:261-263: `Envelope::delivery` names it `live-<id>`, else the stripped header.
-        let delivery_id = adapter.delivery().input_data["source_event_id"]
-            .as_str()
-            .map(str::to_owned);
         let store = self.context.extension::<ReceiptStore>();
-        // A carried queue is read only when a receipt can carry its remainder.
-        let carrier = session_id.filter(|_| delivery_id.is_some() && store.is_some());
+        // A stale prompt leaves the queued context for the next admitted turn.
+        let carrier =
+            receipt_owner.filter(|_| !skipped_begin && delivery_id.is_some() && store.is_some());
         let rendered = adapter
             .render_decision(decision, carrier.map(|id| (id, &*pool)))
             .await?;
@@ -503,17 +502,14 @@ impl HookExecution {
         let execution_num = forces_continue(&response)
             .then(|| execution_num(&adapter.envelope.input_data))
             .flatten();
-        // The store picks receipts by session id alone, so only a bound session asks it.
-        let receipt_session = session_id.map(|id| id.to_string());
-        let request = receipt_session.as_deref().zip(delivery_id.as_deref()).map(
-            |(session_id, envelope_id)| ReceiptRequest {
-                scope,
-                session_id,
-                envelope_id,
-                execution_num,
-                staged_effects: &staged_effects,
-                skip_empty_receipt: tool_decision,
-            },
+        let receipt_session = receipt_owner.map(|id| id.to_string());
+        let request = replay_evidence::receipt_request(
+            scope,
+            receipt_session.as_deref().zip(delivery_id.as_deref()),
+            execution_num,
+            &staged_effects,
+            tool_decision,
+            skipped_begin,
         );
         let port = store.as_ref().map_or(
             &UnboundReceiptPreparation as &dyn ReceiptPreparation,
@@ -645,10 +641,13 @@ impl HookExecution {
         let door = self
             .door()
             .ok_or_else(|| unavailable("no hook lanes are bound"))?;
+        let skipped_begin = OnceLock::new();
         let dispatched = door
             .lanes
             .dispatch(
                 DoorPass {
+                    delivery: binding.delivery,
+                    skipped_begin: &skipped_begin,
                     manager: &door.manager,
                     pass: binding.pass,
                     rows: binding.rows,
@@ -674,11 +673,13 @@ impl HookExecution {
                 response: pass.response,
                 staged: pass.staged,
                 session: pass.session,
+                skipped_begin: skipped_begin.get().is_some(),
                 row,
                 exported: pass.exported,
             }),
             Err(DispatchError::Rule(error)) => Ok(Passed {
                 response: failed_pass(binding.pool, event, session_id, error).await?,
+                skipped_begin: skipped_begin.get().is_some(),
                 session: session_id,
                 row,
                 ..Passed::default()
@@ -865,6 +866,7 @@ impl HookExecution {
 /// What one rule pass answered.
 #[derive(Default)]
 struct Passed {
+    skipped_begin: bool,
     response: HookResponse,
     staged: StagedEffects,
     /// The session the rules ran for.
@@ -877,6 +879,7 @@ struct Passed {
 
 /// What every rule pass of one delivery runs with.
 struct PassBinding<'a> {
+    delivery: &'a replay_evidence::AdmittedHookDelivery,
     rows: &'a HookRows<'a>,
     pool: &'a Arc<Pool>,
     pass: &'a RulePass,

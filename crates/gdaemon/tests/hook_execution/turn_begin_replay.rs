@@ -1,6 +1,7 @@
 use super::{
-    AdapterExecution, Delivery, EXTERNAL, EpochScope, HUB, Hub, PROJECT, Receipts, Recorder,
-    SESSION, allow, binding, connect_readwrite_without_grant, no_receipt, with_receipts,
+    AdapterExecution, Delivery, EXTERNAL, EpochScope, HUB, Hub, PROJECT, Receipts, Recorder, Reply,
+    SESSION, allow, asked, binding, connect_readwrite_without_grant, no_receipt, staged, staging,
+    with_receipts,
 };
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -82,7 +83,18 @@ fn submit(
     detached_replay: bool,
     receipts: &std::sync::Arc<Receipts>,
 ) -> Result<()> {
-    let pass = Recorder::new(allow);
+    submit_with_rules(hub, envelope, enqueued_at, detached_replay, receipts, allow)
+}
+
+fn submit_with_rules(
+    hub: &Hub,
+    envelope: &str,
+    enqueued_at: Option<&str>,
+    detached_replay: bool,
+    receipts: &std::sync::Arc<Receipts>,
+    rules: Reply,
+) -> Result<()> {
+    let pass = Recorder::new(rules);
     let execution = binding(hub, with_receipts(&pass, receipts));
     let mut delivery = Delivery::claude(
         "user-prompt-submit",
@@ -189,5 +201,29 @@ fn newer_keyless_begin_replay_can_open_the_next_turn() -> Result<()> {
     let after = snapshot(&hub)?;
     assert_eq!(after.lifecycle["generation"], 5);
     assert_eq!(after.status, "active");
+    Ok(())
+}
+
+#[test]
+fn stale_keyless_begin_replay_preserves_independent_rule_effects() -> Result<()> {
+    const ENVELOPE: &str = "n-1766160000000-prompt-with-rule-effects";
+    let hub = hub()?;
+    seed_live_effects(&hub, "idle", "closed")?;
+    let before = snapshot(&hub)?;
+    let receipts = Receipts::new(no_receipt);
+
+    submit_with_rules(&hub, ENVELOPE, Some(BEGIN_TIME), true, &receipts, staging)?;
+
+    assert_eq!(snapshot(&hub)?, before);
+    assert_eq!(
+        receipts.seen(),
+        vec![asked(
+            SESSION,
+            ENVELOPE,
+            serde_json::to_value(staged())?,
+            false
+        )],
+        "the stale prompt still settles its independent rule effects for the admitted session"
+    );
     Ok(())
 }
