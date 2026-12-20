@@ -1,8 +1,11 @@
 //! Containment of the authored-input validation render (#26879), on synthetic rules.
 //!
-//! Forms whose size the render cannot bound are refused by form before it starts; metered
-//! built-ins pay before they expand (unit-tested beside the helper); minijinja's own
-//! pre-checked forms and the ambient refusals are pinned. Witness sizes stay small.
+//! Rule validation keeps parity with the Python validator (ruling: "rules must have parity"):
+//! every template form Python's dry run renders is rendered here, and only the budget bounds
+//! (fuel, output bytes, regex program size) refuse. Metered built-ins pay before they expand
+//! (unit-tested beside the helper); minijinja's own pre-checked forms and the ambient refusals
+//! are pinned. Witness sizes stay small. Containment of values whose expanded size outgrows
+//! their fuel is post-port task #26989.
 
 use gobby_workflows::rule_validation::{
     IssueCode, IssueLevel, RuleValidationReport, ValidationContext, validate_rule,
@@ -10,16 +13,10 @@ use gobby_workflows::rule_validation::{
 use serde_json::{Map, Value, json};
 
 const WORK_LIMIT: &str = "template work limit exceeded";
-const REPETITION: &str = "template form not admitted in validation: sequence repetition";
-const CONTAINER_ITEM: &str = "template form not admitted in validation: non-literal container item";
-const CONSTRUCTOR: &str =
-    "template form not admitted in validation: non-literal constructor argument";
-const ADDITION: &str = "template form not admitted in validation: non-literal addition";
-const FILL: &str = "template form not admitted in validation: fill value";
-const NAMESPACE_SET: &str =
-    "template form not admitted in validation: namespace container assignment";
-const MAPPED_DEFAULT: &str = "template form not admitted in validation: mapped default";
-const NESTED_FIELD: &str = "template form not admitted in validation: nested format field";
+
+/// Templated fields in the shared-budget witness: more than the 24 a flat 4,096-fuel charge per
+/// regex program would allow, since the fields share one budget of 100,000.
+const SHARED_FIELDS: usize = 30;
 
 /// Iterations of the compile witnesses: enough distinct patterns that paying for each
 /// compile exceeds the validation budget, while repeating one pattern as often stays inside it.
@@ -96,13 +93,6 @@ fn assert_admitted(reason: &str, report: &RuleValidationReport) {
     assert!(report.valid(), "{reason}: {:?}", report.issues);
 }
 
-async fn assert_refused_rows(rows: &[(&str, &str)], context: &ValidationContext) {
-    for (reason, message) in rows {
-        let report = validate(reason, context).await;
-        assert_template_error(reason, &report, Some(message));
-    }
-}
-
 /// Validates every row and returns the rows the validator admitted, so a failure names each
 /// admitted row instead of stopping at the first. A refused row must be a single template
 /// error, with `message` when given.
@@ -123,18 +113,24 @@ async fn admitted_of(
     admitted
 }
 
+/// Asserts every row is admitted, naming each refused row with its issues instead of stopping
+/// at the first.
 async fn assert_admitted_rows(rows: &[&str], context: &ValidationContext) {
+    let mut refused = Vec::new();
     for reason in rows {
-        assert_admitted(reason, &validate(reason, context).await);
+        let report = validate(reason, context).await;
+        if !report.valid() {
+            refused.push(format!("{reason}: {:?}", report.issues));
+        }
     }
+    assert!(refused.is_empty(), "refused:\n{}", refused.join("\n"));
 }
 
-// --- Forms refused before the render ------------------------------------------------------
+// --- Forms Python renders are rendered ------------------------------------------------------
 
-/// A `*` without a string-literal operand or two number literals is refused in every
-/// expression position a template can hold.
+/// Sequence repetition renders in every expression position a template can hold.
 #[tokio::test]
-async fn sequence_repetition_is_refused_in_every_position() {
+async fn sequence_repetition_renders_in_every_position() {
     let rows = [
         "{{ [0] * 3 }}",
         "{{ ([0] * 3) ~ '' }}",
@@ -154,8 +150,7 @@ async fn sequence_repetition_is_refused_in_every_position() {
         "{% filter upper %}{{ [0] * 3 }}{% endfilter %}",
         "{{ 1 if [0] * 3 else 2 }}",
     ];
-    let rows: Vec<_> = rows.iter().map(|reason| (*reason, REPETITION)).collect();
-    assert_refused_rows(&rows, &ValidationContext::default()).await;
+    assert_admitted_rows(&rows, &ValidationContext::default()).await;
 }
 
 /// A call block whose macro calls `caller()` never reaches the render: function admission
@@ -169,10 +164,9 @@ async fn a_caller_call_is_refused_at_function_admission() {
     assert_template_error(reason, &report, Some("Function not allowed: caller"));
 }
 
-/// A variable operand to `*` is refused whatever it holds: its type is unknown before the
-/// render (named difference).
+/// A variable operand to `*` renders whatever it holds.
 #[tokio::test]
-async fn a_variable_operand_to_repetition_is_refused() {
+async fn a_variable_operand_to_repetition_renders() {
     let context = variables(&[("xs", json!([0])), ("t", json!("a")), ("n", json!(3))]);
     let rows = [
         "{{ xs * 2 }}",
@@ -180,74 +174,52 @@ async fn a_variable_operand_to_repetition_is_refused() {
         "{{ 'a' * n }}",
         "{{ n * 2 }}",
     ];
-    let rows: Vec<_> = rows.iter().map(|reason| (*reason, REPETITION)).collect();
-    assert_refused_rows(&rows, &context).await;
+    assert_admitted_rows(&rows, &context).await;
 }
 
-/// Each form that can place one value in a container many times, or nest references, is
-/// refused: a stringified container is not fueled, so nesting grows the text as 4^depth.
+/// Forms that place one value in a container many times, or nest references, render as Python
+/// renders them: container literals and constructors with variable items, variable addition,
+/// fill values, namespace container assignment and mapped defaults in every spelling.
 #[tokio::test]
-async fn reference_duplicating_forms_are_refused() {
+async fn reference_duplicating_forms_render() {
     let context = variables(&[("s", json!("a")), ("xs", json!(["a"]))]);
     let rows = [
-        ("{{ [s, s] | length }}", CONTAINER_ITEM),
-        ("{{ (s, 1) | length }}", CONTAINER_ITEM),
-        ("{{ {'a': s} | length }}", CONTAINER_ITEM),
-        ("{{ [[s]] | length }}", CONTAINER_ITEM),
-        (
-            "{% set a = [s, s, s, s] %}{% set b = [a, a, a, a] %}{{ ('' ~ b) | length }}",
-            CONTAINER_ITEM,
-        ),
-        ("{{ dict(a=s) | length }}", CONSTRUCTOR),
-        ("{{ namespace(a=s).a }}", CONSTRUCTOR),
-        ("{{ (xs + xs) | length }}", ADDITION),
-        (
-            "{% set l2 = xs + xs %}{% set l3 = l2 + l2 %}{{ l3 | length }}",
-            ADDITION,
-        ),
-        (
-            "{% set ns = namespace(l=['a']) %}{% for i in range(3) %}\
-             {% set ns.l = ns.l + ns.l %}{% endfor %}{{ ns.l | length }}",
-            ADDITION,
-        ),
-        ("{{ (s + s) | length }}", ADDITION),
-        ("{{ xs | batch(2, s) | list | length }}", FILL),
-        ("{{ xs | batch(2, fill_with='a') | list | length }}", FILL),
-        ("{{ xs | slice(2, s) | list | length }}", FILL),
-        ("{{ xs | slice(2, fill_with='a') | list | length }}", FILL),
-        (
-            "{% set ns = namespace(l=['a']) %}{% set ns.l = ['a', 'b'] %}{{ ns.l | length }}",
-            NAMESPACE_SET,
-        ),
-        (
-            "{% set ns = namespace(l=['a']) %}{% set ns.l = dict(a=1) %}{{ ns.l | length }}",
-            NAMESPACE_SET,
-        ),
-        (
-            "{{ range(3) | map(attribute='x') | map('default', 'a') | list }}",
-            MAPPED_DEFAULT,
-        ),
-        (
-            "{{ range(3) | map(attribute='x') | map('d', 'a') | list }}",
-            MAPPED_DEFAULT,
-        ),
-        (
-            "{{ range(3) | map(attribute='x', default='a') | list }}",
-            MAPPED_DEFAULT,
-        ),
-        (
-            "{{ range(3) | map(attribute='x', default=s) | list }}",
-            MAPPED_DEFAULT,
-        ),
+        "{{ [s, s] | length }}",
+        "{{ (s, 1) | length }}",
+        "{{ {'a': s} | length }}",
+        "{{ [[s]] | length }}",
+        "{% set a = [s, s, s, s] %}{% set b = [a, a, a, a] %}{{ ('' ~ b) | length }}",
+        "{{ dict(a=s) | length }}",
+        "{{ namespace(a=s).a }}",
+        "{{ (xs + xs) | length }}",
+        "{% set l2 = xs + xs %}{% set l3 = l2 + l2 %}{{ l3 | length }}",
+        "{% set ns = namespace(l=['a']) %}{% for i in range(3) %}\
+         {% set ns.l = ns.l + ns.l %}{% endfor %}{{ ns.l | length }}",
+        "{{ (s + s) | length }}",
+        "{{ xs | batch(2, s) | list | length }}",
+        "{{ xs | batch(2, fill_with='a') | list | length }}",
+        "{{ xs | slice(2, s) | list | length }}",
+        "{{ xs | slice(2, fill_with='a') | list | length }}",
+        "{% set ns = namespace(l=['a']) %}{% set ns.l = ['a', 'b'] %}{{ ns.l | length }}",
+        "{% set ns = namespace(l=['a']) %}{% set ns.l = dict(a=1) %}{{ ns.l | length }}",
+        "{{ range(3) | map(attribute='x') | map('default', 'a') | list }}",
+        "{{ range(3) | map(attribute='x') | map('d', 'a') | list }}",
+        "{{ range(3) | map(attribute='x', default='a') | list }}",
+        "{{ range(3) | map(attribute='x', default=s) | list }}",
     ];
-    assert_refused_rows(&rows, &context).await;
+    assert_admitted_rows(&rows, &context).await;
 }
 
-/// A nested replacement field in a format spec cannot be sized before formatting.
+/// A nested replacement field in a format spec renders; the width it produces is charged like
+/// any other field width before the text is built, so a width past the budget ends in the work
+/// limit.
 #[tokio::test]
-async fn a_nested_format_field_is_refused() {
-    let rows = [("{{ '{:{w}}'.format(1, w=3) }}", NESTED_FIELD)];
-    assert_refused_rows(&rows, &ValidationContext::default()).await;
+async fn a_nested_format_field_renders_and_pays_for_its_width() {
+    let none = ValidationContext::default();
+    assert_admitted_rows(&["{{ '{:{w}}'.format(1, w=3) }}"], &none).await;
+    let width = LARGE_REQUEST;
+    let reason = format!("{{{{ '{{:{{w}}}}'.format(1, w={width}) | length }}}}");
+    assert_template_error(&reason, &validate(&reason, &none).await, Some(WORK_LIMIT));
 }
 
 // --- Forms that stay admitted --------------------------------------------------------------
@@ -443,22 +415,18 @@ async fn an_oversized_pattern_is_refused() {
     );
 }
 
-/// The fallback pays for every program it builds before building it, so many delegates each
-/// within the bound, from large word classes or from small classes, run out of the budget
-/// (static d2be1af6).
+/// The fallback pays for every program it builds before building it, so many delegates from
+/// large word classes run out of the budget (static d2be1af6).
 #[tokio::test]
 async fn many_fallback_delegates_are_paid_for() {
     let none = ValidationContext::default();
-    for reason in [
-        "{{ 'a' | regex_search('(?=a)\\\\w' * 10000) }}",
-        "{{ 'a' | regex_search('(?=a)[ab]' * 30) }}",
-    ] {
-        assert_template_error(reason, &validate(reason, &none).await, Some(WORK_LIMIT));
-    }
+    let reason = "{{ 'a' | regex_search('(?=a)\\\\w' * 10000) }}";
+    assert_template_error(reason, &validate(reason, &none).await, Some(WORK_LIMIT));
 }
 
 /// Fallback patterns whose delegated programs fit the bound are admitted, and so is a word
-/// class, which the bound leaves room for.
+/// class, which the bound leaves room for. Small programs pay for their size, not for the
+/// bound, so a few or a few dozen small delegates are admitted.
 #[tokio::test]
 async fn a_pattern_within_the_bound_is_admitted() {
     let none = ValidationContext::default();
@@ -468,10 +436,39 @@ async fn a_pattern_within_the_bound_is_admitted() {
             "{{ 'a' | regex_search('(a)\\\\1?a{20}') }}",
             "{{ 'a b' | regex_search('\\\\b\\\\w+\\\\b') }}",
             "{{ 'a b' | regex_search('(?<=a)\\\\s\\\\w') }}",
+            "{{ 'a' | regex_search('(?=[ab])[ab]' * 3) }}",
+            "{{ 'a' | regex_search('(?=a)[ab]' * 30) }}",
         ],
         &none,
     )
     .await;
+}
+
+/// A definition with many templated fields shares one budget across them, and a small pattern
+/// in each field still fits its share: small programs pay for their size, not for the bound.
+#[tokio::test]
+async fn a_small_pattern_fits_each_share_of_a_many_field_definition() {
+    // The control without a pattern shows the many-field definition is itself valid. A rule
+    // holds at most one block effect, so each field is the value of its own set_variable.
+    for template in ["{{ 'a' | upper }}", "{{ 'a' | regex_search('a') }}"] {
+        let effects: Vec<Value> = (0..SHARED_FIELDS)
+            .map(|index| {
+                json!({
+                    "type": "set_variable",
+                    "variable": format!("fixture_share_{index}"),
+                    "value": template,
+                })
+            })
+            .collect();
+        let definition = json!({"event": "before_tool", "effects": effects});
+        let report = validate_rule(
+            &definition,
+            "fixture-containment",
+            &ValidationContext::default(),
+        )
+        .await;
+        assert!(report.valid(), "{template}: {:?}", report.issues);
+    }
 }
 
 /// Each distinct pattern pays for its compile; repeating one pattern pays once.
