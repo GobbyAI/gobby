@@ -47,8 +47,9 @@ fn raise_nofile_limit(
 }
 
 /// The soft limit to set: `target` capped by `hard`, or `None` when `current`
-/// already reaches it. `RLIM_INFINITY` is the largest `rlim_t`, so the cap also
-/// covers an unlimited hard limit.
+/// already reaches it. `RLIM_INFINITY` exceeds the target on every supported
+/// unix (Linux uses `u64::MAX`, macOS and FreeBSD `0x7fff_ffff_ffff_ffff`), so
+/// the cap also covers an unlimited hard limit.
 fn target_nofile_soft_limit(
     current: libc::rlim_t,
     hard: libc::rlim_t,
