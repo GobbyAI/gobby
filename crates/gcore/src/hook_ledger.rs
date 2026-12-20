@@ -225,6 +225,18 @@ impl Ledger {
         self.mutate(id, token, |_| Ok(None)).await
     }
 
+    /// Replaces this owner's processing marker with the refusal of its claim.
+    /// RED 5070a stub: writes nothing and answers false.
+    pub async fn refuse(&self, _id: &str, _token: &str, _code: &str) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Whether the marker records a refused claim, whatever code it names.
+    /// RED 5070a stub: answers false.
+    pub async fn is_refused(&self, _id: &str) -> io::Result<bool> {
+        Ok(false)
+    }
+
     /// Recheck the spool and the observed marker under the marker's write lock.
     pub async fn remove_spool_marker(
         &self,
