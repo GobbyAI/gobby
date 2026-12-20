@@ -22,6 +22,7 @@ use super::super::hook_execution::{
     RulePass, claude_projects_root, grok_sessions_root, receipt_store, session_codex_observations,
 };
 use super::allow_audit::AllowAuditCounts;
+use super::gateway_slot::GatewaySlot;
 use super::observer_host::ObserverHost;
 use super::policy::{
     PolicySeams, UnboundActivation, UnboundPendingContexts, UnboundRunTermination,
@@ -29,6 +30,7 @@ use super::policy::{
 };
 use super::proxy_hooks::native_proxy_hooks;
 use crate::hook_flip_lifecycle::HookFlipLifecycle;
+use crate::mcp::dispatch::PreDispatch;
 use crate::mcp::registry_hook::NativeToolsSlot;
 
 /// Everything the composition reads, supplied by the caller. No field has a default.
@@ -114,8 +116,6 @@ pub async fn hook_extensions(inputs: HookExtensionInputs, extensions: &mut Exten
         tools,
     } = inputs;
     let user_home = user_home.as_deref();
-    // One admission table for the live hooks and the replayed ones.
-    extensions.insert(Door::default());
     extensions.insert(receipt_store(Arc::clone(&pool)));
     extensions.insert(grok_sessions_root(user_home));
     extensions.insert(session_codex_observations(user_home));
@@ -141,6 +141,12 @@ pub async fn hook_extensions(inputs: HookExtensionInputs, extensions: &mut Exten
             activation: Arc::new(UnboundActivation),
         },
     );
+    // One admission table for the live hooks, the replayed ones and the gateway's rule pass.
+    extensions.insert(Door::new(Arc::clone(&passes.admission)));
+    // Serve published the slot when hooks resolve Native; the gateway answers through it.
+    if let Some(gateway) = extensions.get::<GatewaySlot>() {
+        gateway.fill(Arc::clone(&passes.gateway) as Arc<dyn PreDispatch>);
+    }
     extensions.insert(RulePass {
         driver: Arc::clone(&passes.hook.driver),
         tools: Arc::clone(&passes.hook.tools),

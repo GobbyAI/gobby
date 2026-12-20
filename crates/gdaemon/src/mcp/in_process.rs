@@ -231,6 +231,16 @@ impl<'a> VerifiedScopeCaller<'a> {
     pub(super) fn run_id(&self) -> Option<&'a str> {
         self.run_id
     }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(session_id: &'a str, project_id: &'a str, machine_id: &'a str) -> Self {
+        Self {
+            session_id,
+            project_id,
+            machine_id,
+            run_id: None,
+        }
+    }
 }
 
 /// Binds the ordinary receipt and evaluates scope for this native invocation's final call.

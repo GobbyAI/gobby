@@ -61,6 +61,8 @@ mod delivery_facts;
 mod door_composition;
 #[path = "hooks_ingress/replay.rs"]
 mod replay;
+#[path = "hooks_ingress/session_admission.rs"]
+mod session_admission;
 #[path = "hooks_ingress/session_credential.rs"]
 mod session_credential;
 
@@ -183,6 +185,15 @@ async fn composed_door(
 /// The final context `hook_extensions` composes over `pool`, with its adapter port not yet
 /// bound.
 async fn compose(home: &Path, pool: Arc<Pool>) -> (HookDoor, Arc<FamilyContext>) {
+    compose_seeded(home, pool, ContextExtensions::default()).await
+}
+
+/// [`compose`] over `extensions` that serve inserted before the door, as its gateway call does.
+async fn compose_seeded(
+    home: &Path,
+    pool: Arc<Pool>,
+    mut extensions: ContextExtensions,
+) -> (HookDoor, Arc<FamilyContext>) {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let user_home = home.join("user-home");
     // Serve inserts the transcript host beside the door, and the door reads its permits and
@@ -190,7 +201,6 @@ async fn compose(home: &Path, pool: Arc<Pool>) -> (HookDoor, Arc<FamilyContext>)
     let transcripts = TranscriptHost::new(Arc::clone(&pool), home.to_path_buf());
     let archive_dir = transcripts.archive_root(None);
     let transcript_permits = Arc::clone(transcripts.permits());
-    let mut extensions = ContextExtensions::default();
     let hub: Uuid = HUB_MACHINE_ID.parse().expect("the hub machine id");
     let lanes = lane_handles(&pool, &transcripts, home, hub);
     extensions.insert(transcripts);

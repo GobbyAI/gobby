@@ -4,25 +4,49 @@
 
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, ensure};
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_daemon::front_door::hook_runtime::policy::rule_pass;
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::hook_runtime::policy::{PolicySeams, rule_pass};
 use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome};
-use serde_json::{Map, json};
+use gobby_workflows::engine::driver::DriverError;
+use gobby_workflows::engine::lifecycle::{ProxyContext, ProxyHooks, ProxyResult};
+use gobby_workflows::engine::pass::DeferredProxyHook;
+use serde_json::{Map, Value, json};
 
-use super::{GATEWAY_TOOL, MCP_SERVER, seams, seed_rule};
+use super::{GATE, GATEWAY_TOOL, MCP_SERVER, seams, seed_rule};
 use crate::hook_execution::{EXTERNAL, HUB, Hub, PROJECT, SESSION, uuid};
 
 const FAILURE_RULE: &str = "proxy-evaluation-failure";
-const FAILURE: &str = "Workflow evaluation failed: DeadlineExceeded";
+const FAILURE: &str = "Workflow evaluation failed: SeamUnavailable";
+const FAILING_PROXY_RULE: &str = "fixture-failing-proxy";
 const REWRITE_RULE: &str = "fixture-gateway-rewrite";
+/// How long a refused pass may take before the test calls it queued.
+const HELD: Duration = Duration::from_millis(300);
+/// The bound on a slot or a pass that is free to run.
+const WAIT: Duration = Duration::from_secs(10);
 
-/// A malformed caller session or project id is refused and writes nothing. A pass whose deadline
-/// has already passed fails, and the failure denies the call with one audit row under the
-/// caller's session.
+/// Proxy hooks whose seam fails, so the rule pass that runs them fails after admission.
+struct FailingProxies;
+
+impl ProxyHooks for FailingProxies {
+    fn run<'a>(
+        &'a self,
+        _hooks: &'a [DeferredProxyHook],
+        _data: &'a Map<String, Value>,
+        _context: ProxyContext<'a>,
+    ) -> BoxFut<'a, Result<ProxyResult, DriverError>> {
+        Box::pin(async { Err(DriverError::SeamUnavailable) })
+    }
+}
+
+/// A malformed caller session or project id is refused before the pass takes a slot, so it is
+/// refused at once even while the session's queue is held, and writes nothing. A pass whose
+/// deadline has already passed never takes a slot: it answers unavailable and audits nothing.
 #[test]
-fn gateway_refuses_malformed_identity_and_denies_a_failed_pass() -> Result<()> {
+fn gateway_refuses_malformed_identity_and_an_expired_pass() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
@@ -31,6 +55,13 @@ fn gateway_refuses_malformed_identity_and_denies_a_failed_pass() -> Result<()> {
         .build()?;
     let call = call();
 
+    let held = runtime
+        .block_on(
+            passes
+                .admission
+                .acquire(SESSION, WAIT, tokio::time::Instant::now() + WAIT),
+        )
+        .ok_or_else(|| anyhow!("the hook takes its session's free slot"))?;
     for (case, caller) in [
         (
             "session",
@@ -41,23 +72,64 @@ fn gateway_refuses_malformed_identity_and_denies_a_failed_pass() -> Result<()> {
             CallContext::new(SESSION, Some("not-a-project".to_owned())),
         ),
     ] {
-        let decided = runtime.block_on(passes.gateway.before(&caller, &call));
+        caller
+            .policy_not_after
+            .set(tokio::time::Instant::now() + WAIT)
+            .map_err(|_| anyhow!("the policy deadline is unset"))?;
+        let decided = runtime.block_on(async {
+            tokio::time::timeout(HELD, passes.gateway.before(&caller, &call)).await
+        });
         assert!(
-            matches!(decided, Err(PolicyError::Refused)),
-            "a malformed caller {case} id is refused: {decided:?}"
+            matches!(decided, Ok(Err(PolicyError::Refused))),
+            "a malformed caller {case} id is refused without waiting in the queue: {decided:?}"
         );
     }
-    assert_eq!(
-        audit_rows(&hub)?,
-        Vec::<AuditRow>::new(),
-        "a refusal audits nothing"
-    );
+    drop(held);
 
     let caller = CallContext::new(SESSION, Some(PROJECT.to_owned()));
     caller
         .policy_not_after
         .set(tokio::time::Instant::now())
         .map_err(|_| anyhow!("the policy deadline is unset"))?;
+    let decided = runtime.block_on(passes.gateway.before(&caller, &call));
+    assert!(
+        matches!(decided, Err(PolicyError::Unavailable)),
+        "a pass past its deadline takes no slot and answers unavailable: {decided:?}"
+    );
+    assert_eq!(
+        audit_rows(&hub)?,
+        Vec::<AuditRow>::new(),
+        "a refusal or an expired pass audits nothing"
+    );
+    Ok(())
+}
+
+/// A rule pass that fails after the pass took its slot denies the call with one audit row under
+/// the caller's session.
+#[test]
+fn gateway_denies_a_failed_pass_with_one_audit_row() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    seed_rule(
+        &hub,
+        FAILING_PROXY_RULE,
+        10,
+        json!({"event": "before_tool", "effects": [{"type": "proxy_hook", "handler": GATE}]}),
+    )?;
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        PolicySeams {
+            proxies: Arc::new(FailingProxies),
+            ..seams(&hub)
+        },
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let call = call();
+
+    let caller = CallContext::new(SESSION, Some(PROJECT.to_owned()));
     let decided = runtime.block_on(passes.gateway.before(&caller, &call));
     let Ok(PolicyOutcome::Deny(payload)) = &decided else {
         return Err(anyhow!("the failed pass denies the call: {decided:?}"));
