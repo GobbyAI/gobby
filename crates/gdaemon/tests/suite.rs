@@ -577,6 +577,8 @@ mod tasks_read;
 mod tasks_operator;
 
 #[cfg(unix)]
+mod task_candidates;
+#[cfg(unix)]
 mod task_checkout_probe;
 mod task_session_activity;
 mod task_write_replay;
