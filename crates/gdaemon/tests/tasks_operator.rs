@@ -231,7 +231,11 @@ fn agent_bearer_is_never_operator() {
         // A session-bearing caller naming principal-like keys is still no operator.
         fixture.context(Ctx::Session(Some(AGENT_SESSION)));
         let (_, body) = per_tool(&fixture, "get_task_stats", &principal_like, &api_key()).await;
-        assert_ne!(body["success"], true, "never admitted: {body}");
+        assert_eq!(body["success"], false, "never admitted: {body}");
+        assert_eq!(
+            body["error_code"], "INVALID_ARGUMENTS",
+            "schema refusal: {body}"
+        );
         assert!(fixture.log.relays().is_empty());
     });
 }
