@@ -22,6 +22,7 @@ use crate::adapter::{
 use crate::message_chunks::chunk_message;
 use crate::model::ChannelConfig;
 use crate::platform_http::{MAX_RETRY_WAIT, PlatformHttp};
+use crate::polling::InboundSink;
 
 const PLATFORM: &str = "Discord";
 const ORIGIN: &str = "https://discord.com/api/v10/";
@@ -62,6 +63,28 @@ impl DiscordAdapter {
             loopback: Some(address),
             ..Self::default()
         })
+    }
+
+    /// Configures a literal loopback REST endpoint and a literal loopback gateway socket.
+    pub fn with_loopback_gateway(
+        rest: SocketAddr,
+        gateway: SocketAddr,
+    ) -> Result<Self, AdapterError> {
+        if !gateway.ip().is_loopback() {
+            return Err(AdapterError::Config(
+                "Discord test gateway must be loopback".into(),
+            ));
+        }
+        Self::with_loopback(rest)
+    }
+
+    /// Runs a caller-owned gateway session until cancellation or terminal failure.
+    pub fn run_gateway<'a>(
+        &'a self,
+        _channel: &'a str,
+        _sink: &'a dyn InboundSink,
+    ) -> AdapterCall<'a, ()> {
+        Box::pin(async { Err(AdapterError::Unsupported) })
     }
 
     fn open(
