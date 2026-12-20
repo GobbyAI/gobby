@@ -162,6 +162,17 @@ fn parse_cmdline(bytes: &[u8]) -> Vec<String> {
 /// `i32`, the executable path, NUL padding, then that many NUL-terminated arguments.
 #[cfg(any(target_os = "macos", test))]
 fn parse_procargs2(buffer: &[u8]) -> Option<Vec<String>> {
+    let (argv, _) = split_procargs2(buffer)?;
+    Some(
+        argv.into_iter()
+            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect(),
+    )
+}
+
+/// The `argc` arguments of a `KERN_PROCARGS2` buffer, and the bytes after them.
+#[cfg(any(target_os = "macos", test))]
+fn split_procargs2(buffer: &[u8]) -> Option<(Vec<&[u8]>, &[u8])> {
     let argc = usize::try_from(i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?)).ok()?;
     let rest = buffer.get(4..)?;
     let exec_end = rest.iter().position(|&byte| byte == 0)?;
@@ -173,10 +184,66 @@ fn parse_procargs2(buffer: &[u8]) -> Option<Vec<String>> {
     let mut argv = Vec::new();
     for _ in 0..argc {
         let end = cursor.iter().position(|&byte| byte == 0)?;
-        argv.push(String::from_utf8_lossy(&cursor[..end]).into_owned());
+        argv.push(&cursor[..end]);
         cursor = &cursor[end + 1..];
     }
-    Some(argv)
+    Some((argv, cursor))
+}
+
+/// Compare one variable in a `KERN_PROCARGS2` buffer. The environment follows the `argc`
+/// arguments and ends at the first empty string; what comes after is the kernel's own. Only
+/// that empty string proves the environment was read whole, so without it nothing is
+/// [`table::EnvironmentMatch::Different`].
+#[cfg(any(target_os = "macos", test))]
+fn procargs_environment_match(
+    buffer: &[u8],
+    name: &str,
+    expected: &str,
+) -> table::EnvironmentMatch {
+    use table::EnvironmentMatch::{Different, Match, Unreadable};
+
+    let Some((_, mut rest)) = split_procargs2(buffer) else {
+        return Unreadable;
+    };
+    let mut any = false;
+    while let Some(end) = rest.iter().position(|&byte| byte == 0) {
+        if end == 0 {
+            return if any { Different } else { Unreadable };
+        }
+        if holds(&rest[..end], name, expected) {
+            return Match;
+        }
+        any = true;
+        rest = &rest[end + 1..];
+    }
+    Unreadable
+}
+
+/// Compare one variable in a `/proc/<pid>/environ` block of NUL-terminated entries.
+#[cfg(any(target_os = "linux", test))]
+fn environ_block_match(block: &[u8], name: &str, expected: &str) -> table::EnvironmentMatch {
+    use table::EnvironmentMatch::{Different, Match, Unreadable};
+
+    let Some(entries) = block.strip_suffix(&[0]).filter(|block| !block.is_empty()) else {
+        return Unreadable;
+    };
+    if entries
+        .split(|&byte| byte == 0)
+        .any(|entry| holds(entry, name, expected))
+    {
+        Match
+    } else {
+        Different
+    }
+}
+
+/// Whether one environment entry is exactly `name=expected`.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn holds(entry: &[u8], name: &str, expected: &str) -> bool {
+    entry
+        .strip_prefix(name.as_bytes())
+        .and_then(|rest| rest.strip_prefix(b"="))
+        == Some(expected.as_bytes())
 }
 
 #[cfg(target_os = "macos")]
@@ -252,6 +319,12 @@ mod macos {
 
     /// The argument vector from `KERN_PROCARGS2`, or `None` when the kernel refuses it.
     pub(super) fn argv(pid: u32) -> Option<Vec<String>> {
+        super::parse_procargs2(&procargs(pid)?)
+    }
+
+    /// The raw `KERN_PROCARGS2` buffer of a process. It holds the environment, so it stays in
+    /// this module's parsers.
+    pub(super) fn procargs(pid: u32) -> Option<Vec<u8>> {
         let pid = c_int::try_from(pid).ok()?;
         let mut buffer = vec![0_u8; argmax()?];
         let mut length = buffer.len();
@@ -272,7 +345,7 @@ mod macos {
             return None;
         }
         buffer.truncate(length);
-        super::parse_procargs2(&buffer)
+        Some(buffer)
     }
 
     /// The kernel's largest argument buffer, from `KERN_ARGMAX`.
@@ -302,3 +375,7 @@ mod macos {
 #[cfg(test)]
 #[path = "process_identity/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "process_identity/environment_tests.rs"]
+mod environment_tests;

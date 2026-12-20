@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::descriptors::{UPDATE_TASK_BRIEF, UPDATE_TASK_DESCRIPTION, UPDATE_TASK_SCHEMA};
 use super::labels::refusal_answer;
 use super::{Arguments, pool_failure, raised, recorded, scope, tool, write_failure};
+use crate::close::envelope::archive_closed_plans;
 use crate::closure::ClosureEvaluator;
 use crate::targets::{TargetCheck, declared_targets};
 use crate::write::WriteError;
@@ -46,11 +47,31 @@ pub(super) fn tools(
     )]
 }
 
-/// The session the mutation policy judges (`get_current_session_id`): the verified session or
-/// agent caller's own. A call with no session id from no caller, an API key or an unconfined
-/// browser runs no policy, as Python's sessionless call does. A session id the caller does not
-/// verify, or a daemon-owned caller, is refused.
-pub(super) fn caller(context: &ToolContext, tool: &str) -> Result<Option<Uuid>, ToolError> {
+/// The session a call speaks for, as Python's proxy admits it before the tool body
+/// (`_caller_session_refusal` and `_speaks_for_caller`, `mcp_proxy/server.py:435-500`). Each
+/// tool family maps it to its own existing answer.
+pub(super) enum Speaker {
+    /// A session or agent bearer's own session, or the stored session an operator names.
+    Session(Uuid),
+    /// No session is named: an operator's key or browser, or no caller at all.
+    Sessionless,
+    /// Daemon-owned execution, or no caller naming a session. Python's daemon speaks for any
+    /// session; native refuses it (D1).
+    Unbound,
+}
+
+/// Admit `context`'s caller for `tool`, before any task lookup.
+///
+/// - A session or agent bearer speaks only for its own session, in its own project.
+/// - An API key or unconfined browser is Python's operator principal
+///   (`auth_service.py:581-598`) and speaks for any stored session it names, in any project
+///   and on any machine (ruling 50). A named session no row holds is refused with Python's
+///   text (`server.py:442-446`).
+pub(super) async fn speaker(
+    pool: &Pool,
+    context: &ToolContext,
+    tool: &str,
+) -> Result<Speaker, ToolError> {
     let unverified = || raised(format!("{tool} requires the verified session and project"));
     match &context.caller {
         Some(
@@ -70,14 +91,59 @@ pub(super) fn caller(context: &ToolContext, tool: &str) -> Result<Option<Uuid>, 
             {
                 return Err(unverified());
             }
-            Uuid::parse_str(session_id).map(Some).map_err(raised)
+            Uuid::parse_str(session_id)
+                .map(Speaker::Session)
+                .map_err(raised)
         }
         None | Some(ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. })
             if context.session_id.is_none() =>
         {
-            Ok(None)
+            Ok(Speaker::Sessionless)
         }
-        _ => Err(unverified()),
+        Some(ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. }) => {
+            let named = context.session_id.as_deref().unwrap_or_default();
+            let Some(session) = stored_session(pool, named).await? else {
+                return Err(raised(format!(
+                    "session_id '{named}' not found. \
+                     Use a session UUID, <project>#N, or local #N reference."
+                )));
+            };
+            if context.project_id.is_none() {
+                return Err(unverified());
+            }
+            Ok(Speaker::Session(session))
+        }
+        None | Some(ToolCaller::DaemonOwned { .. }) => Ok(Speaker::Unbound),
+    }
+}
+
+/// The stored session `named` is, if a row holds it.
+async fn stored_session(pool: &Pool, named: &str) -> Result<Option<Uuid>, ToolError> {
+    let Ok(session) = Uuid::parse_str(named) else {
+        return Ok(None);
+    };
+    let client = pool.get().await.map_err(pool_failure)?;
+    let row = client
+        .query_opt("SELECT 1 FROM sessions WHERE id = $1", &[&session])
+        .await
+        .map_err(raised)?;
+    Ok(row.map(|_| session))
+}
+
+/// The session the mutation policy judges (`get_current_session_id`): the session the caller
+/// speaks for. A sessionless call runs no policy, as Python's does. A daemon-owned caller, or
+/// no caller naming a session, is refused.
+pub(super) async fn caller(
+    pool: &Pool,
+    context: &ToolContext,
+    tool: &str,
+) -> Result<Option<Uuid>, ToolError> {
+    match speaker(pool, context, tool).await? {
+        Speaker::Session(session) => Ok(Some(session)),
+        Speaker::Sessionless => Ok(None),
+        Speaker::Unbound => Err(raised(format!(
+            "{tool} requires the verified session and project"
+        ))),
     }
 }
 
@@ -107,6 +173,9 @@ async fn update_task(
     context: ToolContext,
     arguments: Arguments<UpdateTask>,
 ) -> Result<Value, ToolError> {
+    // Python admits the caller in the proxy, before the tool body reads any task (ruling
+    // a94fd45f): a refused caller learns nothing about which tasks exist.
+    let session = caller(&pool, &context, "update_task").await?;
     let reference = arguments
         .str("task_id")
         .ok_or_else(|| raised("task_id is required"))?;
@@ -133,7 +202,7 @@ async fn update_task(
         };
         (task, parent)
     };
-    check.session = caller(&context, "update_task")?;
+    check.session = session;
     check.label_tool = Some(current_machine);
     check.caller_project = caller_project(&context)?;
     let patch = TaskPatch {
@@ -161,8 +230,22 @@ async fn update_task(
         targets: declared,
         current_machine,
     });
-    match update::update_checked_with_close(&pool, &task, &patch, &check, evaluator.as_ref()).await
-    {
+    let updated =
+        update::update_checked_with_close(&pool, &task, &patch, &check, evaluator.as_ref()).await;
+    let updated = match updated {
+        Ok((updated, vacated)) => {
+            // Python archives the plans of the epics the walk closed after its commit
+            // (`_close.py:223`).
+            if let Some(vacated) = vacated {
+                let machine = current_machine.to_string();
+                archive_closed_plans(Arc::clone(&pool), vacated.closed, vacated.stamp, machine)
+                    .await;
+            }
+            Ok(updated)
+        }
+        Err(error) => Err(error),
+    };
+    match updated {
         Ok(Updated {
             targets_not_found, ..
         }) if targets_not_found.is_empty() => Ok(json!({})),

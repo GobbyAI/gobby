@@ -1,15 +1,13 @@
-//! The host raises its soft open-file limit at startup (#26994).
+//! The host raises its soft open-file limit at startup on every unix platform
+//! (#26994, #26995).
 //!
-//! launchd starts the host with a soft `RLIMIT_NOFILE` of 256. Each pane holds
-//! descriptors in the host, so a host that keeps that limit refuses new panes once
-//! about 250 files are open. A pane inherits the host's limits, so the pane's own
-//! `ulimit` shows what the host runs with.
-//!
-//! macOS only for now: the raise the host calls is the macOS platform one. Its
-//! move into gobby-core, shared with gdaemon and every unix host, is the task's
-//! next pair.
+//! launchd starts the host with a soft `RLIMIT_NOFILE` of 256, and other service
+//! managers can start it low too. Each pane holds descriptors in the host, so a
+//! host that keeps that limit refuses new panes once about 250 files are open. A
+//! pane inherits the host's limits, so the pane's own `ulimit` shows what the
+//! host runs with.
 
-#![cfg(target_os = "macos")]
+#![cfg(unix)]
 
 use crate::host_support;
 
@@ -19,8 +17,8 @@ use host_support::{
 };
 
 /// The soft limit the host asks for, capped by its hard limit
-/// (`SERVER_NOFILE_LIMIT_TARGET` in `platform/macos.rs`).
-const NOFILE_TARGET: u64 = 8192;
+/// (`SERVER_NOFILE_LIMIT_TARGET` in `platform/nofile.rs`).
+const NOFILE_TARGET: u64 = 10240;
 
 /// The image the launcher execs, passed by environment so no path is quoted into
 /// the script.
@@ -34,7 +32,7 @@ fn read_limit(dir: &std::path::Path, name: &str) -> String {
 }
 
 #[test]
-fn host_raises_a_launchd_soft_open_file_limit_at_startup() {
+fn host_raises_a_low_soft_open_file_limit_at_startup() {
     let dir = temp_socket_dir();
     let token = "open-file-limit";
     write_token(dir.path(), token);

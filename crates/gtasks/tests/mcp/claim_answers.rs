@@ -41,12 +41,12 @@ macro_rules! claim_seed {
     };
 }
 
-const PROJECT: &str = "da100000-0000-4000-8000-000000000001";
+pub(super) const PROJECT: &str = "da100000-0000-4000-8000-000000000001";
 /// Sessions of [`PROJECT`], `#1` and `#2`.
-const CALLER: &str = "da100000-0000-4000-8000-000000000011";
-const OWNER: &str = "da100000-0000-4000-8000-000000000012";
+pub(super) const CALLER: &str = "da100000-0000-4000-8000-000000000011";
+pub(super) const OWNER: &str = "da100000-0000-4000-8000-000000000012";
 /// Open tasks of [`PROJECT`], `#1` and `#2`.
-const TASK: &str = "da100000-0000-4000-8000-000000000021";
+pub(super) const TASK: &str = "da100000-0000-4000-8000-000000000021";
 const OTHER_TASK: &str = "da100000-0000-4000-8000-000000000022";
 /// The project the recorded cross-project claim names, `uuid5(<recorder namespace>, "<case>/peer")`.
 const RECORDED_PEER: &str = "4b363037-e10b-5ca4-a66f-335699d005c0";
@@ -112,7 +112,7 @@ impl CheckoutProbe for Probe {
     }
 }
 
-async fn seed(client: &Client) -> Result<()> {
+pub(super) async fn seed(client: &Client) -> Result<()> {
     seed_machine(client).await?;
     client
         .execute(
@@ -836,35 +836,35 @@ macro_rules! sibling {
     };
 }
 
-fn reopen_ok() -> Case {
+pub(super) fn reopen_ok() -> Case {
     sibling!(
         "tasks_mcp_reopen_task_ok",
         "ca1aa75d-574b-5a36-b032-22f65dde6101"
     )
 }
 
-fn escalate_ok() -> Case {
+pub(super) fn escalate_ok() -> Case {
     sibling!(
         "tasks_mcp_escalate_task_ok",
         "bd50356f-8eac-5ff2-ae16-f0011319ebc0"
     )
 }
 
-fn de_escalate_ok() -> Case {
+pub(super) fn de_escalate_ok() -> Case {
     sibling!(
         "tasks_mcp_de_escalate_task_ok",
         "70a1da05-eece-5450-84c5-22902a006670"
     )
 }
 
-fn link_ok() -> Case {
+pub(super) fn link_ok() -> Case {
     sibling!(
         "tasks_mcp_link_task_to_session_ok",
         "d277d2d3-9fdc-53b0-91c1-eb20e0b16889"
     )
 }
 
-fn delete_ok() -> Case {
+pub(super) fn delete_ok() -> Case {
     sibling!(
         "tasks_mcp_delete_task_ok",
         "c9f03b67-8254-555d-a5db-2fc93c3d685b"
@@ -984,7 +984,7 @@ fn delete_task_answers_an_agent_run_as_python_does() -> Result<()> {
 }
 
 /// [`snapshot`] with the sessions, for a call refused before it touches any.
-async fn snapshot_with_sessions(client: &Client) -> Result<Vec<String>> {
+pub(super) async fn snapshot_with_sessions(client: &Client) -> Result<Vec<String>> {
     let mut rows = snapshot(client).await?;
     rows.extend(
         client

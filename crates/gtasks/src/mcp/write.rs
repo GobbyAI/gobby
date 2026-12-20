@@ -339,7 +339,7 @@ async fn claim_task(
     context: ToolContext,
     arguments: Arguments<ClaimTask>,
 ) -> Result<Value, ToolError> {
-    let Some(session_id) = caller(&context, "claim_task")? else {
+    let Some(session_id) = caller(&pool, &context, "claim_task").await? else {
         return Ok(task_error(NO_SESSION, "SESSION_REQUIRED"));
     };
     let project_id =
@@ -526,7 +526,7 @@ async fn reopen_task(
     context: ToolContext,
     arguments: Arguments<ReopenTask>,
 ) -> Result<Value, ToolError> {
-    let Some((caller, project_id)) = verified_caller(&context, "reopen_task")? else {
+    let Some((caller, project_id)) = verified_caller(&pool, &context, "reopen_task").await? else {
         return Ok(task_error(NO_SESSION, "SESSION_REQUIRED"));
     };
     let project = Uuid::parse_str(&project_id).map_err(raised)?;
@@ -597,7 +597,7 @@ async fn escalation(
     publisher: Option<Arc<dyn FramePublisher>>,
 ) -> Result<Value, ToolError> {
     let tool = direction.tool();
-    let Some((caller, project_id)) = verified_caller(&context, tool)? else {
+    let Some((caller, project_id)) = verified_caller(&pool, &context, tool).await? else {
         return Ok(task_error(NO_SESSION, "SESSION_REQUIRED"));
     };
     let project = Uuid::parse_str(&project_id).map_err(raised)?;
@@ -738,7 +738,9 @@ async fn link_task_to_session(
     arguments: Arguments<LinkTaskToSession>,
 ) -> Result<Value, ToolError> {
     let target_ref = arguments.str("session_id");
-    let Some((caller, project_id)) = verified_caller(&context, "link_task_to_session")? else {
+    let Some((caller, project_id)) =
+        verified_caller(&pool, &context, "link_task_to_session").await?
+    else {
         return Ok(if target_ref.is_some() {
             json!({
                 "success": false,

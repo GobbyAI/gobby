@@ -152,6 +152,8 @@ fn reset_updates(defaults: &Map<String, Value>, stored: &Map<String, Value>) -> 
             ("_agent_identity_reinject", json!(true)),
             ("is_spawned_agent", json!(false)),
             ("step_workflow_complete", Value::Null),
+            ("_current_user_prompt", Value::Null),
+            ("_found_work_deferred_tasks", Value::Null),
             ("_clear_identity_reset", json!(true)),
         ]
         .map(|(key, value)| (key.to_owned(), value)),
