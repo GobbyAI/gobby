@@ -2,18 +2,37 @@
 //! (`_model_observation.py:21-42`). Every owner of [`super::native::SessionStartRuntime`]
 //! resolves through this one function.
 
+use gobby_ai::providers::capabilities::read_provider_catalog;
+use gobby_core::admission::py_strip;
 use gobby_core::postgres_pool::Pool;
 use gobby_workflows::event::SessionSource;
 
 /// The canonical model behind `reported`, or `None` when it names no model. A name the catalog
 /// does not know is kept only when it holds a hyphen: every model id has one and no bare alias
-/// does, so an unresolved alias is never stored.
+/// does, so an unresolved alias is never stored. The catalog is the source's own provider
+/// (`event.source.value`), and a failed read falls back to the hyphen rule.
 pub async fn resolve_reported_model(
-    _pool: &Pool,
-    _source: SessionSource,
-    _reported: &str,
+    pool: &Pool,
+    source: SessionSource,
+    reported: &str,
 ) -> Option<String> {
-    None
+    let model = py_strip(reported);
+    if model.is_empty() {
+        return None;
+    }
+    let provider = source.as_str();
+    let canonical = match read_provider_catalog(pool, provider).await {
+        Ok(catalog) => catalog.and_then(|catalog| {
+            catalog
+                .find_model(model)
+                .map(|found| found.model.canonical_model.clone())
+        }),
+        Err(error) => {
+            tracing::debug!(provider, %error, "model catalog lookup failed");
+            None
+        }
+    };
+    canonical.or_else(|| model.contains('-').then(|| model.to_owned()))
 }
 
 #[cfg(test)]
