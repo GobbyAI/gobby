@@ -222,6 +222,10 @@ pub fn backup_candidate_fragment(pool: Arc<Pool>) -> Fragment {
 /// refuse as an unresolved checkout. It also reads the edits a session made before `claim_task`;
 /// without one, a session that has any is refused. `activity` marks the calling session active
 /// before `claim_task` claims; without one, no session can be, and the claim is refused.
+///
+/// The fragments follow Python's listing: `reopen_task` first in the lifecycle slot, so a caller
+/// contributes it before the lifecycle's `delete_task`, then the claim tools, and
+/// `link_task_to_session` at the head of the session slot.
 pub fn claim_candidate_fragments(
     pool: Arc<Pool>,
     current_machine: Uuid,
@@ -229,16 +233,30 @@ pub fn claim_candidate_fragments(
     probe: Option<Arc<dyn CheckoutProbe>>,
     activity: Option<Arc<dyn SessionActivity>>,
 ) -> Vec<Fragment> {
-    vec![Fragment {
-        slot: Slot::TasksLifecycle,
+    let part = |slot, part| Fragment {
+        slot,
         family: Box::new(ClaimCandidate {
-            pool,
+            pool: Arc::clone(&pool),
             current_machine,
-            publisher,
-            probe,
-            activity,
+            publisher: publisher.clone(),
+            probe: probe.clone(),
+            activity: activity.clone(),
+            part,
         }),
-    }]
+    };
+    vec![
+        part(Slot::TasksLifecycle, ClaimPart::Reopen),
+        part(Slot::TasksLifecycle, ClaimPart::Claims),
+        part(Slot::TasksSession, ClaimPart::Link),
+    ]
+}
+
+/// The claim candidate's tools one fragment serves.
+#[derive(Clone, Copy)]
+enum ClaimPart {
+    Reopen,
+    Claims,
+    Link,
 }
 
 struct ClaimCandidate {
@@ -247,21 +265,23 @@ struct ClaimCandidate {
     publisher: Option<Arc<dyn FramePublisher>>,
     probe: Option<Arc<dyn CheckoutProbe>>,
     activity: Option<Arc<dyn SessionActivity>>,
+    part: ClaimPart,
 }
 
 impl ToolFamily for ClaimCandidate {
     fn server(&self) -> ToolServer {
-        ToolServer::new(
-            TASKS_SERVER,
-            TASKS_DESCRIPTION,
-            write::claim_candidate(
+        let tools = match self.part {
+            ClaimPart::Reopen => write::reopen_candidate(&self.pool, self.current_machine),
+            ClaimPart::Claims => write::claim_candidate(
                 &self.pool,
                 self.current_machine,
                 self.publisher.clone(),
                 self.probe.clone(),
                 self.activity.clone(),
             ),
-        )
+            ClaimPart::Link => write::link_candidate(&self.pool, self.current_machine),
+        };
+        ToolServer::new(TASKS_SERVER, TASKS_DESCRIPTION, tools)
     }
 }
 
