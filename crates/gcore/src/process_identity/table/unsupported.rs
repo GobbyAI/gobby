@@ -18,6 +18,14 @@ pub(super) fn cmdline(_pid: u32) -> Option<Vec<String>> {
     None
 }
 
+pub(super) fn environment_match(
+    _pid: u32,
+    _name: &str,
+    _expected: &str,
+) -> super::EnvironmentMatch {
+    super::EnvironmentMatch::Unreadable
+}
+
 pub(super) fn cwd(_pid: u32) -> Option<PathBuf> {
     None
 }
