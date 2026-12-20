@@ -273,4 +273,17 @@ impl InboundSink for HubInboundSink {
     fn idle<'a>(&'a self, channel_name: &'a str) -> InboundCall<'a, ()> {
         Box::pin(self.drain_operator_messages(channel_name))
     }
+
+    fn idle_verified<'a>(&'a self, channel_name: &'a str, channel_id: Uuid) -> InboundCall<'a, ()> {
+        Box::pin(async move {
+            let channel = self
+                .comms
+                .channel(channel_name)
+                .await
+                .map_err(|_| STORAGE_UNAVAILABLE)?
+                .filter(|channel| channel.enabled && channel.id == channel_id)
+                .ok_or(STORAGE_UNAVAILABLE)?;
+            self.drain_channel(&channel).await
+        })
+    }
 }

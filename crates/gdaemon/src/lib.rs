@@ -22,6 +22,7 @@ pub mod checkout_create_effects;
 pub mod closure_evaluator;
 pub mod codex_thread_credential;
 pub mod codex_thread_hosts;
+pub mod comms_activation;
 #[cfg(unix)]
 pub mod comms_send_ops;
 pub mod completion_delivery;
