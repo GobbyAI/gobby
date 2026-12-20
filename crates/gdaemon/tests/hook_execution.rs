@@ -92,6 +92,9 @@ mod help_context;
 #[path = "hook_execution/approval_hold.rs"]
 mod approval_hold;
 
+#[path = "hook_execution/turn_begin_replay.rs"]
+mod turn_begin_replay;
+
 /// Each lane's own rows.
 #[path = "hook_execution/lanes"]
 mod lanes {
