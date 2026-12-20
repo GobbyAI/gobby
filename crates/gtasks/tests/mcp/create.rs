@@ -15,7 +15,6 @@ use std::convert::Infallible;
 use std::fs;
 use std::path::PathBuf;
 
-use gobby_core::config::exact_key_default;
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_tasks::mcp::create_candidate_fragment;
 use serde_json::Map;
@@ -133,20 +132,10 @@ fn create_registry(url: &str, config: watch::Receiver<ConfigEpoch>) -> Result<To
     Ok(registry(vec![create_candidate_fragment(
         pool(url)?,
         MACHINE.parse()?,
-        show_result_on_create(&config.borrow()),
+        config,
         None,
         None,
     )])?)
-}
-
-/// `gobby-tasks.show_result_on_create` in `epoch`, else its contract default.
-fn show_result_on_create(epoch: &ConfigEpoch) -> bool {
-    epoch
-        .active_values
-        .get(SHOW_RESULT)
-        .and_then(Value::as_bool)
-        .or_else(|| exact_key_default(SHOW_RESULT).and_then(Value::as_bool))
-        .unwrap_or(false)
 }
 
 /// An epoch whose active values hold only `gobby-tasks.show_result_on_create`.
@@ -167,7 +156,7 @@ fn claiming_registry(url: &str, activity: Option<Arc<Activity>>) -> Result<ToolR
     Ok(registry(vec![create_candidate_fragment(
         pool(url)?,
         MACHINE.parse()?,
-        false,
+        configured(None),
         activity.map(|activity| activity as _),
         None,
     )])?)

@@ -17,9 +17,12 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use gobby_core::config::exact_key_default;
+use gobby_core::family::ConfigEpoch;
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError};
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 use tokio_postgres::Client;
 use uuid::Uuid;
 
@@ -37,10 +40,13 @@ use crate::write::dependencies::{self, DependencyType, TaskDependencyMutation};
 use crate::write::labels::tool_rule;
 use crate::write::{WriteError, task_json};
 
+/// The live configuration key that makes `create_task` answer the whole task.
+const SHOW_RESULT_ON_CREATE: &str = "gobby-tasks.show_result_on_create";
+
 pub(super) fn tools(
     pool: &Arc<Pool>,
     current_machine: Uuid,
-    show_result: bool,
+    config: watch::Receiver<ConfigEpoch>,
     activity: Option<Arc<dyn SessionActivity>>,
     probe: Option<Arc<dyn CheckoutProbe>>,
 ) -> Vec<ToolDefinition> {
@@ -52,6 +58,8 @@ pub(super) fn tools(
         move |pool, context, arguments| {
             let activity = activity.clone();
             let probe = probe.clone();
+            // One read per call, before any await: the call answers from the epoch it started in.
+            let show_result = show_result_on_create(&config.borrow());
             create_task(
                 pool,
                 current_machine,
@@ -63,6 +71,17 @@ pub(super) fn tools(
             )
         },
     )]
+}
+
+/// `gobby-tasks.show_result_on_create` in `epoch`, else its contract default (false), as
+/// Python's `ToolContext.show_result_on_create` (`_context.py:104-107`) reads it.
+fn show_result_on_create(epoch: &ConfigEpoch) -> bool {
+    epoch
+        .active_values
+        .get(SHOW_RESULT_ON_CREATE)
+        .and_then(Value::as_bool)
+        .or_else(|| exact_key_default(SHOW_RESULT_ON_CREATE).and_then(Value::as_bool))
+        .unwrap_or(false)
 }
 
 /// Why the transaction wrote nothing: the tool's own answer, or a raised failure.
