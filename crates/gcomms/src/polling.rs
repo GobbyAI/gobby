@@ -35,8 +35,9 @@ pub type SinkError = Box<dyn Error + Send + Sync>;
 /// Where polled messages go (Python's `handle_inbound_messages` and
 /// `drain_operator_messages`).
 pub trait InboundSink: Send + Sync {
-    /// Store and route one poll's messages. Answers the messages it stored, which the
-    /// adapter then acknowledges.
+    /// Return the handled deliveries, including definitive refusals and durable duplicates.
+    /// A retryable failure returns an error, even if other messages in the batch were stored.
+    /// Callers must withhold acknowledgment or cursor advance on that error.
     fn handle_inbound<'a>(
         &'a self,
         channel_name: &'a str,

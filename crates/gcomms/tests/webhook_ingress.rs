@@ -32,6 +32,7 @@ use gobby_comms::webhook_ingress::{
 use gobby_core::family::{ConfigEpoch, ConfigEpochPublisher, config_channel};
 use gobby_core::route_family::BoxFut;
 use hmac::{Hmac, Mac as _};
+use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::{Map, Value, json};
 use sha1::Sha1;
 use sha2::Sha256;
@@ -46,9 +47,9 @@ const TWILIO_URL: &str = "https://sms.test/hook";
 const TWILIO_FORM: &str = "Body=hi+there&From=%2B15550001";
 /// `TWILIO_FORM`'s decoded parameters, sorted by name, as Twilio signs them.
 const TWILIO_SIGNED: &str = "Bodyhi thereFrom+15550001";
-const DISCORD_PUBLIC_KEY: &str = "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8";
-const DISCORD_BODY: &str = r#"{"type":1}"#;
-const DISCORD_SIGNATURE: &str = "c1098e97d711377f30225d53d94b89d43537f92e5b3afaddc590781b1f9f9d4b2eeab335d370be3b9a090bc61a85b86448bc140dcd195f1569c2bff181257607";
+const DISCORD_BODY: &str = r#"{"type":1,"application_id":"fixture-discord-app"}"#;
+const SLACK_EVENT: &str =
+    r#"{"type":"event_callback","team_id":"T_INSTALL","api_app_id":"A_INSTALL"}"#;
 /// Text the adapter, the sink and the key source fail with; no answer may carry it.
 const PRIVATE: &str = "synthetic private detail";
 
@@ -206,11 +207,20 @@ impl InboundSink for FakeSink {
     }
 }
 
-struct Channels(HashMap<String, ActiveChannel>);
+struct Channels(Mutex<HashMap<String, ActiveChannel>>);
 
 impl ActiveChannels for Channels {
     fn active_channel(&self, name: &str) -> Option<ActiveChannel> {
-        self.0.get(name).cloned()
+        self.0.lock().expect("active channels").get(name).cloned()
+    }
+
+    fn active_channels(&self) -> Vec<ActiveChannel> {
+        self.0
+            .lock()
+            .expect("active channels")
+            .values()
+            .cloned()
+            .collect()
     }
 }
 
@@ -301,10 +311,19 @@ fn telegram_headers() -> Headers {
     )]
 }
 
-fn discord_headers() -> Headers {
+fn discord_key() -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&[47; 32]).expect("synthetic fixture key")
+}
+
+fn discord_headers(body: &str) -> Headers {
+    let timestamp = "1700000000";
+    let signed = format!("{timestamp}{body}");
     vec![
-        ("x-signature-ed25519", DISCORD_SIGNATURE.to_owned()),
-        ("x-signature-timestamp", "1700000000".to_owned()),
+        (
+            "x-signature-ed25519",
+            hex::encode(discord_key().sign(signed.as_bytes()).as_ref()),
+        ),
+        ("x-signature-timestamp", timestamp.to_owned()),
     ]
 }
 
@@ -347,6 +366,7 @@ struct Harness {
     router: Router,
     adapter: Arc<FakeAdapter>,
     sink: Arc<FakeSink>,
+    channels: Arc<Channels>,
     keys: Arc<Keys>,
     config: Arc<ConfigEpochPublisher>,
 }
@@ -369,7 +389,7 @@ impl Harness {
         let adapter = Arc::new(FakeAdapter::default());
         let channel = |kind: &str, secret: Option<&str>, config: Value| {
             let config = ChannelConfig {
-                id: Uuid::nil(),
+                id: Uuid::new_v4(),
                 channel_type: kind.to_owned(),
                 name: kind.to_owned(),
                 enabled: true,
@@ -379,10 +399,20 @@ impl Harness {
             let adapter = Arc::clone(&adapter) as Arc<dyn ChannelAdapter>;
             (kind.to_owned(), ActiveChannel { config, adapter })
         };
+        let slack_binding = json!({"team_id": "T_INSTALL", "api_app_id": "A_INSTALL"});
+        let discord_key = hex::encode(discord_key().public_key().as_ref());
         let mut channels = HashMap::from([
-            channel("slack", Some("$secret:slack_signing"), json!({})),
+            channel(
+                "slack",
+                Some("$secret:slack_signing"),
+                slack_binding.clone(),
+            ),
             channel("telegram", Some(TELEGRAM_SECRET), json!({})),
-            channel("discord", Some(DISCORD_PUBLIC_KEY), json!({})),
+            channel(
+                "discord",
+                Some(&discord_key),
+                json!({"application_id": "fixture-discord-app"}),
+            ),
             channel("teams", None, json!({"app_id": "$secret:teams_app"})),
             channel(
                 "sms",
@@ -401,14 +431,14 @@ impl Harness {
             ("isn't", "$secret:missing"),
             ("can't", "$secret:slack_signing"),
         ] {
-            let (_, mut slack) = channel("slack", Some(secret), json!({}));
+            let (_, mut slack) = channel("slack", Some(secret), slack_binding.clone());
             slack.config.name = name.to_owned();
             channels.insert(name.to_owned(), slack);
         }
         for (name, config) in [
             (
                 "slack-own",
-                json!({"signing_secret": "$secret:slack_signing"}),
+                json!({"signing_secret": "$secret:slack_signing", "team_id": "T_INSTALL", "api_app_id": "A_INSTALL"}),
             ),
             ("slack-bare", json!({})),
         ] {
@@ -422,9 +452,10 @@ impl Harness {
 
         let sink = Arc::new(FakeSink::default());
         let keys = Arc::new(keys);
+        let channels = Arc::new(Channels(Mutex::new(channels)));
         let (publisher, config) = config_channel(epoch(1, settings));
         let ingress = Arc::new(WebhookIngress::new(
-            Arc::new(Channels(channels)),
+            Arc::clone(&channels) as Arc<dyn ActiveChannels>,
             Arc::clone(&sink) as Arc<dyn InboundSink>,
             Arc::new(Secrets),
             Arc::clone(&keys) as Arc<dyn TeamsKeySource>,
@@ -434,6 +465,7 @@ impl Harness {
             router: webhook_router(Some(ingress), config),
             adapter,
             sink,
+            channels,
             keys,
             config: publisher,
         }
@@ -516,6 +548,164 @@ async fn real_slack_adapter_flows_through_verified_ingress() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn slack_requires_a_verified_installation_before_adapter_or_sink() -> Result<()> {
+    let h = Harness::new(&[]);
+    assert_stored(
+        &h.post("slack", &slack_headers(SLACK_EVENT), SLACK_EVENT)
+            .await?,
+        1,
+    );
+    assert_eq!(h.batches(), vec![("slack".to_owned(), 1)]);
+
+    for (claims, remove_config) in [
+        (
+            json!({"team_id": "other-team", "api_app_id": "A_INSTALL"}),
+            false,
+        ),
+        (
+            json!({"team_id": "T_INSTALL", "api_app_id": "other-app"}),
+            false,
+        ),
+        (json!({"team_id": "T_INSTALL"}), false),
+        (
+            json!({"team_id": "T_INSTALL", "api_app_id": "A_INSTALL"}),
+            true,
+        ),
+    ] {
+        let h = Harness::new(&[]);
+        if remove_config {
+            h.channels
+                .0
+                .lock()
+                .expect("active channels")
+                .get_mut("slack")
+                .expect("Slack channel")
+                .config
+                .config_json
+                .remove("team_id");
+        }
+        let mut body = claims;
+        body["type"] = json!("event_callback");
+        let body = body.to_string();
+        let reply = h.post("slack", &slack_headers(&body), body).await?;
+        h.assert_untouched("a delivery without a matching Slack installation");
+        assert_unverified(&reply, "slack");
+    }
+
+    let adapter = SlackAdapter::new();
+    let h = Harness::build_with_slack(&[], Keys::default(), slack_time, Some(adapter));
+    for mut body in [
+        json!({}),
+        json!({"team_id": "other-team", "api_app_id": "other-app"}),
+    ] {
+        body["type"] = json!("url_verification");
+        body["challenge"] = json!("fixture-check");
+        let body = body.to_string();
+        let reply = h.post("slack", &slack_headers(&body), body).await?;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.text, "fixture-check");
+        assert!(h.batches().is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn teams_refuses_a_shared_app_before_either_adapter_or_sink() -> Result<()> {
+    let h = Harness::build(&[], Keys::default(), teams_time);
+    let (headers, body) = teams_request()?;
+    assert_stored(&h.post("teams", &headers, body.clone()).await?, 1);
+
+    let h = Harness::build(&[], Keys::default(), teams_time);
+    let mut second = h
+        .channels
+        .active_channel("teams")
+        .context("first Teams channel")?;
+    second.config.id = Uuid::new_v4();
+    second.config.name = "other-teams".to_owned();
+    h.channels
+        .0
+        .lock()
+        .expect("active channels")
+        .insert(second.config.name.clone(), second);
+    for name in ["teams", "other-teams"] {
+        let reply = h.post(name, &headers, body.clone()).await?;
+        h.assert_untouched("a Teams app assigned to two active channels");
+        assert_unverified(&reply, name);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn teams_refuses_a_channel_changed_since_verification_began() -> Result<()> {
+    for remove in [true, false] {
+        let (open, gate) = mpsc::channel();
+        let keys = Keys {
+            gate: Some(Mutex::new(gate)),
+            started: AtomicUsize::new(0),
+        };
+        let h = Harness::build(&[], keys, teams_time);
+        let (headers, body) = teams_request()?;
+        let request = post("teams", &headers, body)?;
+        let router = h.router.clone();
+        let pending = tokio::spawn(async move { send(&router, request).await });
+        eventually("the Teams verifier holds the original app ID", async || {
+            Ok(h.keys.started.load(Ordering::SeqCst) == 1)
+        })
+        .await?;
+        {
+            let mut channels = h.channels.0.lock().expect("active channels");
+            if remove {
+                channels.remove("teams");
+            } else {
+                channels
+                    .get_mut("teams")
+                    .context("Teams channel")?
+                    .config
+                    .config_json
+                    .insert("app_id".to_owned(), json!("replacement-app"));
+            }
+        }
+        drop(open);
+        let reply = pending.await??;
+        h.assert_untouched("a Teams channel changed after verification began");
+        assert_unverified(&reply, "teams");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn discord_requires_a_verified_application_before_adapter_or_sink() -> Result<()> {
+    let h = Harness::new(&[]);
+    assert_stored(
+        &h.post("discord", &discord_headers(DISCORD_BODY), DISCORD_BODY)
+            .await?,
+        1,
+    );
+    for (body, remove_config) in [
+        (r#"{"type":1,"application_id":"another-app"}"#, false),
+        (r#"{"type":1}"#, false),
+        (DISCORD_BODY, true),
+    ] {
+        let h = Harness::new(&[]);
+        if remove_config {
+            h.channels
+                .0
+                .lock()
+                .expect("active channels")
+                .get_mut("discord")
+                .expect("Discord channel")
+                .config
+                .config_json
+                .remove("application_id");
+        }
+        let reply = h.post("discord", &discord_headers(body), body).await?;
+        h.assert_untouched("a Discord push without a matching application");
+        assert_unverified(&reply, "discord");
+    }
+    Ok(())
+}
+
 fn epoch(revision: i64, settings: &[(&str, Value)]) -> ConfigEpoch {
     ConfigEpoch {
         revision,
@@ -572,14 +762,14 @@ type Clock = fn() -> SystemTime;
 
 /// A signed request for each platform, with the clock its signature is valid at.
 fn signed() -> Result<Vec<(&'static str, Headers, String, Clock)>> {
-    let slack = r#"{"type":"event_callback"}"#.to_owned();
+    let slack = SLACK_EVENT.to_owned();
     let (teams_headers, teams_body) = teams_request()?;
     Ok(vec![
         ("slack", slack_headers(&slack), slack, slack_time),
         ("telegram", telegram_headers(), "{}".to_owned(), slack_time),
         (
             "discord",
-            discord_headers(),
+            discord_headers(DISCORD_BODY),
             DISCORD_BODY.to_owned(),
             slack_time,
         ),
@@ -737,7 +927,7 @@ async fn twilio_verifies_only_against_the_configured_url() -> Result<()> {
 /// (`slack.py`: `secret or self._signing_secret`), and without that one nothing verifies.
 #[tokio::test]
 async fn slack_falls_back_to_its_configured_signing_secret() -> Result<()> {
-    let body = "{}";
+    let body = SLACK_EVENT;
     let h = Harness::new(&[]);
     for (channel, secret) in [
         ("slack-own", "another-secret"),
@@ -789,7 +979,9 @@ async fn an_interaction_ping_answers_its_json_unstored() -> Result<()> {
     ))?;
     let h = Harness::new(&[]);
     h.reply_with(Ok(vec![message("interaction_ping", r#"{"type": 1}"#)]));
-    let reply = h.post("discord", &discord_headers(), DISCORD_BODY).await?;
+    let reply = h
+        .post("discord", &discord_headers(DISCORD_BODY), DISCORD_BODY)
+        .await?;
     assert_eq!(
         (reply.status, reply.content_type.as_str(), reply.json()),
         (

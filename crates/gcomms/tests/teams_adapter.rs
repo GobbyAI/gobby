@@ -101,6 +101,10 @@ impl ActiveChannels for Channel {
     fn active_channel(&self, name: &str) -> Option<ActiveChannel> {
         (name == self.0.config.name).then(|| self.0.clone())
     }
+
+    fn active_channels(&self) -> Vec<ActiveChannel> {
+        vec![self.0.clone()]
+    }
 }
 
 #[derive(Default)]

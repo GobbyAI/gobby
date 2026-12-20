@@ -125,3 +125,36 @@ fn json_response(status: StatusCode, body: &Value) -> Response<Body> {
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::inbound::files::ATTACHMENT_SHA256_KEY;
+    use crate::model::Direction;
+
+    #[test]
+    fn message_projection_keeps_the_attachment_digest_internal() {
+        let row = CommsMessage {
+            id: Uuid::nil(),
+            channel_id: Uuid::nil(),
+            direction: Direction::Inbound,
+            content: "fixture".into(),
+            created_at: Utc::now(),
+            identity_id: None,
+            content_type: "text".into(),
+            platform_message_id: None,
+            platform_thread_id: None,
+            session_id: None,
+            status: "received".into(),
+            error: None,
+            metadata_json: json!({ "platform_channel_id": "room", (ATTACHMENT_SHA256_KEY): {"fixture": "private"} }),
+        };
+        assert_eq!(
+            python_row(&row)["metadata_json"],
+            json!({"platform_channel_id": "room"})
+        );
+    }
+}

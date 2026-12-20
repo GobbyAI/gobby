@@ -408,6 +408,13 @@ mod tests {
     }
 
     #[test]
+    fn local_storage_failure_is_retryable_but_provider_cap_is_not() {
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(store_error(error), AdapterError::Transient(_)));
+        assert!(matches!(too_large(16), AdapterError::Platform(_)));
+    }
+
+    #[test]
     fn encoded_traversal_leaves_the_file_directory_and_is_refused() {
         let Ok(http) = TelegramHttp::new("http://127.0.0.1:9", "1:t", None) else {
             panic!("client");
