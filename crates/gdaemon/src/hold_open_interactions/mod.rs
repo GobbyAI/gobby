@@ -3,19 +3,29 @@
 //! and the web-chat branch of `src/gobby/servers/routes/mcp/hook_hold_open.py`.
 //!
 //! Dormant: nothing calls [`bind`], which builds the store once for the hold-open lane and the
-//! web decision host to share. The hook door's `interactions()` stays `None` until the chat
-//! runtime supplies a production [`ConversationLookup`].
+//! web decision host to share. The hook door's `interactions()` stays `None` until the daemon
+//! builds the web chat runtime (the production [`ConversationLookup`]) and a production
+//! `TurnReducer` to bind with.
 //!
-//! What the chat runtime and the delivery that waits must keep:
+//! The store enters each interaction's turn wait after its row is inserted and before the frame
+//! is published. It resolves that wait at resolve, expire, timeout, supersede and startup expiry,
+//! through gagents' `TurnReducer`, with the interaction id as the token. It never goes through the
+//! hook composer, so the seat's composer wait is never touched here. Shutdown and an unknown
+//! interaction never resolve it. Python's manager does the same.
+//!
+//! What the chat runtime must keep:
 //! - B1: the lookup answers `Some("")` for a client bound to an empty conversation id, never
 //!   `None`, because `None` receives every session's frame.
-//! - B2: the delivery resolves its turn wait from the answer it gets back; `timeout` covers both
-//!   an expired and a superseded interaction.
+//!   `ChatRuntime::connection_conversation_id` keeps it.
+//!
+//! Named limit: when a timeout's expire fails, the turn wait is abandoned and the waiter gets the
+//! timeout, but the row stays pending until startup expiry. Until then `count_pending` still
+//! counts it and `rebroadcast` still re-sends it. An answer to it gets `false` and writes nothing.
 //!
 //! Named differences from Python:
-//! - N2: the delivery that waits enters and resolves the session's turn wait through the turn
-//!   composer. The store keeps no lifecycle state; [`PendingInteractionStore::expire_all_pending`]
-//!   answers the rows it expired so startup can resolve their waits.
+//! - N5: each settle writes its turn wait before it wakes the waiter; Python wakes first. Startup
+//!   expiry follows the same order. One store-wide turn gate serializes every create and settle
+//!   that writes a turn wait, so no interaction is resolved before it is entered.
 //! - N3 (ruled parity): the pending-tool frame reaches Python's recipients, every client whose
 //!   conversation is unset or equal, through [`PendingToolFrames`]. Until the chat runtime's
 //!   [`ConversationLookup`] is bound nothing is published, and there is never a wider fallback.

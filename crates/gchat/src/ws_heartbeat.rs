@@ -103,8 +103,11 @@ impl ChatRuntime {
 
     /// The conversation the connection is bound to, whatever its project: an empty
     /// conversation is `Some("")`. `None` only when the connection has no binding.
-    pub fn connection_conversation_id(&self, _connection: WsConnectionId) -> Option<String> {
-        None
+    pub fn connection_conversation_id(&self, connection: WsConnectionId) -> Option<String> {
+        self.state()
+            .connections
+            .get(&connection)
+            .map(|binding| binding.conversation_id.clone())
     }
 
     fn refresh_activity(&self, connection: &WsConnection, id: &str) {
