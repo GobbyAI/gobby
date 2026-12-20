@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::BackendSupervisor;
 use super::tests::rust_mode_supervisor;
-use crate::lifecycle::ownership::{OwnerKey, OwnerRow};
+use crate::lifecycle::ownership::{OWNER_TABLE, OwnerKey, OwnerRow, OwnerSnapshot};
 use crate::lifecycle::recovery::driver::RecoveryDriver;
 use crate::lifecycle::recovery::{SlotOwner, SlotSpec};
 use crate::lifecycle::services::{LifespanEntry, StartEntry, run_worker_start};
@@ -568,4 +568,89 @@ async fn cron_install_proof_needs_same_generation_ready_reply() -> anyhow::Resul
         (json!([HANDLER]), Some(GENERATION))
     );
     Ok(())
+}
+
+// #27031 (pair 5318/5319): the web-chat start's dormant claim on the startup expiry cohort.
+
+const EXPIRY_COHORT: [OwnerKey; 2] = [
+    OwnerKey::Lifespan(LifespanEntry::PendingInteractionExpire),
+    OwnerKey::Recovery(RecoverySlot::PendingInteractionExpire),
+];
+
+fn chat_native() -> [ActivationEntry<()>; 1] {
+    [ActivationEntry {
+        family: &gobby_chat::CHAT,
+        backend: RouteBackend::Native,
+    }]
+}
+
+/// The production table with every cut forced active, as a fixture.
+fn forced_active() -> Vec<OwnerRow> {
+    OWNER_TABLE
+        .iter()
+        .map(|row| OwnerRow {
+            keys: row.keys,
+            family: row.family,
+            cut: |_| true,
+        })
+        .collect()
+}
+
+/// Row 11: one production row claims the whole cohort for the chat family, and the table
+/// validates.
+#[test]
+fn owner_table_claims_whole_pending_interaction_cohort() {
+    let row = OWNER_TABLE
+        .iter()
+        .find(|row| row.keys.contains(&EXPIRY_COHORT[1]))
+        .expect("the owner table claims the pending interaction cohort");
+    let mut keys = row.keys.to_vec();
+    keys.sort_by_key(|key| format!("{key:?}"));
+    let mut wanted = EXPIRY_COHORT.to_vec();
+    wanted.sort_by_key(|key| format!("{key:?}"));
+    assert_eq!(keys, wanted);
+    assert_eq!(row.family, "chat");
+    assert!(
+        !table_refused(OWNER_TABLE),
+        "the production table validates"
+    );
+}
+
+/// Row 12: at this head the cut is inactive, so the worker keeps the expiry even with chat
+/// Native.
+#[test]
+fn pending_interaction_cut_inactive_keeps_worker_expiry() {
+    let owners =
+        OwnerSnapshot::resolve(OWNER_TABLE, &chat_native(), &FamilyContext::unconfigured())
+            .expect("the production table validates");
+    for key in EXPIRY_COHORT {
+        assert!(!owners.native_owns(key), "{key:?} stays the worker's");
+    }
+}
+
+/// Row 13: with the production row's cut active and chat Native both keys move together.
+#[test]
+fn pending_interaction_cut_active_moves_both_keys_native() {
+    let rows = forced_active();
+    assert!(
+        rows.iter().any(|row| row.keys.contains(&EXPIRY_COHORT[1])),
+        "the owner table claims the pending interaction cohort"
+    );
+    let owners = OwnerSnapshot::resolve(&rows, &chat_native(), &FamilyContext::unconfigured())
+        .expect("the production table validates");
+    for key in EXPIRY_COHORT {
+        assert!(owners.native_owns(key), "{key:?} moves native");
+    }
+}
+
+/// Row 14: the worker's web_chat_runtime start entry stays the worker's, active cut or not.
+#[test]
+fn start_web_chat_runtime_stays_worker_owned() {
+    let owners = OwnerSnapshot::resolve(
+        &forced_active(),
+        &chat_native(),
+        &FamilyContext::unconfigured(),
+    )
+    .expect("the production table validates");
+    assert!(!owners.native_owns(OwnerKey::Start(StartEntry::WebChatRuntime)));
 }

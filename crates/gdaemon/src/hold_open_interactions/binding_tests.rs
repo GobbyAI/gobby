@@ -5,16 +5,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use gobby_core::family::Extensions;
+use gobby_core::family::websocket::WsConnectionId;
+use gobby_core::family::{Extensions, PublishRefused};
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
-use super::binding::{NativeInteractions, bind};
+use super::binding::{NativeInteractions, StartupExpiryFailed, bind};
 use super::db_tests::{Fixture, SESSION};
 use super::tests::{Bindings, Connections, EQUAL, RecordingTurns, TurnCall, UNSET, arguments};
 use super::{
-    ConversationLookup, PendingContext, PendingInteractionStore, PendingToolFrames,
-    pending_tool_frame,
+    ConnectionFrames, ConversationLookup, PendingContext, PendingInteractionStore,
+    PendingToolFrames, pending_tool_frame,
 };
 use crate::front_door::hook_execution::lanes::Interactions;
 use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
@@ -24,10 +26,33 @@ fn lookup() -> Arc<dyn ConversationLookup> {
 }
 
 fn interactions(db: &Fixture, connections: &Arc<Connections>) -> Arc<NativeInteractions> {
+    frames_into(db, connections.clone())
+}
+
+fn frames_into(db: &Fixture, connections: Arc<dyn ConnectionFrames>) -> Arc<NativeInteractions> {
     Arc::new(NativeInteractions::new(
         Arc::clone(&db.store),
-        PendingToolFrames::new(connections.clone(), Some(lookup())),
+        PendingToolFrames::new(connections, Some(lookup())),
     ))
+}
+
+/// The broker double that also signals each publish, so a row awaits the frame instead of
+/// polling for it. `notify_one` keeps the permit when no one waits yet.
+struct Signalling {
+    inner: Arc<Connections>,
+    published: Notify,
+}
+
+impl ConnectionFrames for Signalling {
+    fn publish_where(
+        &self,
+        frame: String,
+        selects: &dyn Fn(WsConnectionId) -> bool,
+    ) -> Result<(), PublishRefused> {
+        let published = self.inner.publish_where(frame, selects);
+        self.published.notify_one();
+        published
+    }
 }
 
 /// A delivery holding the `Bash` tool, as the lane awaits it.
@@ -86,7 +111,11 @@ async fn stored(db: &Fixture, id: Uuid) -> Result<(String, String, Option<String
 async fn serial_db_held_tool_is_stored_published_and_answered() -> Result<()> {
     let db = Fixture::new().await?;
     let connections = Connections::new(false);
-    let held = hold_tool(&interactions(&db, &connections));
+    let signalling = Arc::new(Signalling {
+        inner: Arc::clone(&connections),
+        published: Notify::new(),
+    });
+    let held = hold_tool(&frames_into(&db, signalling.clone()));
     let id = pending_id(&db).await?;
     assert_eq!(
         stored(&db, id).await?,
@@ -98,12 +127,9 @@ async fn serial_db_held_tool_is_stored_published_and_answered() -> Result<()> {
             300
         )
     );
-    for _ in 0..200 {
-        if !connections.published().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(2), signalling.published.notified())
+        .await
+        .context("the held tool publishes its frame while it waits")?;
     let frame = pending_tool_frame(SESSION, id, "Bash", &arguments());
     assert_eq!(
         connections.published(),
@@ -232,7 +258,7 @@ async fn serial_db_bind_shares_one_store_and_expires_leftover_rows() -> Result<(
         db.turns.clone(),
         &mut extensions,
     )
-    .await
+    .await?
     .context("bind with a conversation lookup builds the binding")?;
     let shared = extensions
         .get::<PendingInteractionStore>()
@@ -270,7 +296,10 @@ async fn serial_db_bind_without_a_lookup_touches_nothing() -> Result<()> {
         &mut extensions,
     )
     .await;
-    assert!(bound.is_none());
+    assert!(
+        matches!(bound, Ok(None)),
+        "unconfigured is Ok(None), distinct from a failed expiry"
+    );
     assert!(extensions.get::<PendingInteractionStore>().is_none());
     assert_eq!(db.row(live).await?, ("pending".into(), None, None, false));
     assert_eq!(
@@ -281,10 +310,11 @@ async fn serial_db_bind_without_a_lookup_touches_nothing() -> Result<()> {
     Ok(())
 }
 
-/// Python _app_lifecycle.py:127-131: a failed startup expiry is not fatal; the store is still
-/// bound, with nothing reported as expired.
+/// Named difference N-27031-1 (#26936 item 13, ruling 333d181e): Python _app_lifecycle.py:127-131
+/// still binds after a failed startup expiry. The native bind fails closed: the error returns
+/// before the store is inserted or any binding exists, so nothing is published.
 #[tokio::test]
-async fn serial_db_bind_survives_a_failed_startup_expiry() -> Result<()> {
+async fn serial_db_bind_refuses_after_a_failed_startup_expiry() -> Result<()> {
     let db = Fixture::new().await?;
     db.admin
         .batch_execute("DROP TABLE pending_interactions CASCADE")
@@ -297,10 +327,15 @@ async fn serial_db_bind_survives_a_failed_startup_expiry() -> Result<()> {
         db.turns.clone(),
         &mut extensions,
     )
-    .await
-    .context("a failed expiry still binds")?;
-    assert_eq!(bound.expired, Vec::new());
-    assert!(extensions.get::<PendingInteractionStore>().is_some());
+    .await;
+    assert!(
+        matches!(bound, Err(StartupExpiryFailed)),
+        "a failed expiry is an error, never a binding"
+    );
+    assert!(
+        extensions.get::<PendingInteractionStore>().is_none(),
+        "a failed expiry publishes no store"
+    );
     Ok(())
 }
 
@@ -321,7 +356,7 @@ async fn serial_db_startup_through_bind_abandons_leftover_turn_waits() -> Result
         turns.clone(),
         &mut extensions,
     )
-    .await
+    .await?
     .context("bind with a conversation lookup builds the binding")?;
     assert_eq!(
         bound.expired.iter().map(|row| row.id).collect::<Vec<_>>(),
