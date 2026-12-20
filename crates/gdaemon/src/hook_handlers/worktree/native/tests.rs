@@ -4,7 +4,9 @@ use gobby_core::git_child::{GitExit, GitOutput, run_git};
 use tempfile::TempDir;
 
 use super::*;
-use crate::hook_handlers::worktree::{BranchMode, CreateProject, PinnedBase};
+use crate::hook_handlers::worktree::{
+    BranchMode, CreateProject, PinnedBase, Recovery, Stage, WitnessUpdate,
+};
 
 const OWNER: Owner = Owner {
     project: Uuid::from_u128(1),
@@ -1181,4 +1183,182 @@ fn failed_forced_removal_falls_back_as_python_does() {
         fixture.branch().as_deref(),
         Some(fixture.base.commit.as_str())
     );
+}
+
+const KEY: &str = "fixture-key";
+
+/// A fixture checkout created by a keyed first run that published its witness under
+/// `witnesses`, with its row stage recorded when `row`.
+fn witnessed(fixture: &Fixture, registry: &Records, witnesses: &Path, row: bool) {
+    let adapter = fixture.adapter(registry);
+    let request = fixture.create(BranchMode::Create);
+    let first = Recovery {
+        spool_key: KEY,
+        detached_replay: false,
+        witnesses,
+    };
+    adapter
+        .create_witnessed_checkout(&request, Some(&first))
+        .expect("a witnessed checkout");
+    if row {
+        adapter
+            .record_witness(&request, &first, WitnessUpdate::Done(Stage::Row))
+            .expect("the row stage is recorded");
+    }
+}
+
+fn witness_files(witnesses: &Path) -> Vec<PathBuf> {
+    fs::read_dir(witnesses)
+        .expect("a readable witness folder")
+        .map(|entry| entry.expect("a folder entry").path())
+        .collect()
+}
+
+/// Plan §3: a witnessed checkout whose Git registration is locked opens no recovery, so
+/// neither adoption (`row` pending) nor continuation (`row` recorded) proceeds. Returns the
+/// unlocked open's row stage, the locked open's refusal and the witnesses left after it.
+fn open_after_locking(row: bool) -> (bool, String, usize) {
+    let fixture = Fixture::new();
+    let registry = Records::default();
+    let folder = tempfile::tempdir().expect("an isolated witness root");
+    let witnesses = folder
+        .path()
+        .canonicalize()
+        .expect("a canonical witness root")
+        .join("witnesses");
+    witnessed(&fixture, &registry, &witnesses, row);
+    let request = fixture.create(BranchMode::Create);
+    let replay = Recovery {
+        spool_key: KEY,
+        detached_replay: true,
+        witnesses: &witnesses,
+    };
+    let adapter = fixture.adapter(&registry);
+    let held = adapter
+        .open_recovery(&request, &replay)
+        .expect("an unlocked registration opens")
+        .expect("a witness");
+    let unlocked_row = held.stages().row;
+    drop(held);
+
+    let checkout = fixture.checkout.to_str().expect("fixture path");
+    git(&fixture.project.repo, &["worktree", "lock", checkout]);
+    let Err(error) = adapter.open_recovery(&request, &replay) else {
+        panic!("a locked registration opens no recovery");
+    };
+    (unlocked_row, error.0, witness_files(&witnesses).len())
+}
+
+#[test]
+fn a_locked_registration_refuses_adoption() {
+    let (unlocked_row, refusal, witnesses) = open_after_locking(false);
+    assert!(!unlocked_row, "an adoption witness has no row yet");
+    assert_eq!(refusal, "Checkout registration is ambiguous or locked");
+    assert_eq!(witnesses, 1, "the witness stays");
+}
+
+#[test]
+fn a_locked_registration_refuses_continuation() {
+    let (unlocked_row, refusal, witnesses) = open_after_locking(true);
+    assert!(unlocked_row, "a continuation witness has its row");
+    assert_eq!(refusal, "Checkout registration is ambiguous or locked");
+    assert_eq!(witnesses, 1, "the witness stays");
+}
+
+/// An expired witness authorizes nothing: the next locked access unlinks it.
+#[test]
+fn an_expired_witness_is_unlinked_at_the_next_locked_access() {
+    let fixture = Fixture::new();
+    let registry = Records::default();
+    let folder = tempfile::tempdir().expect("an isolated witness root");
+    let witnesses = folder
+        .path()
+        .canonicalize()
+        .expect("a canonical witness root")
+        .join("witnesses");
+    witnessed(&fixture, &registry, &witnesses, false);
+    let [file] = witness_files(&witnesses)
+        .try_into()
+        .expect("one published witness");
+    let mut witness: serde_json::Value =
+        serde_json::from_slice(&fs::read(&file).expect("a readable witness")).expect("JSON");
+    witness["created_at"] = serde_json::json!(
+        (chrono::Utc::now() - chrono::TimeDelta::hours(25))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    fs::write(&file, serde_json::to_vec(&witness).expect("JSON")).expect("an aged witness");
+    let replay = Recovery {
+        spool_key: KEY,
+        detached_replay: true,
+        witnesses: &witnesses,
+    };
+
+    let opened = fixture
+        .adapter(&registry)
+        .open_recovery(&fixture.create(BranchMode::Create), &replay)
+        .expect("an expired witness is no error");
+
+    assert!(opened.is_none(), "an expired witness opens no recovery");
+    assert!(
+        witness_files(&witnesses).is_empty(),
+        "the expired witness was unlinked"
+    );
+}
+
+/// Disposition (a): a create whose witness publication is uncertain fails closed. Git's add is
+/// undone, so the witness that may remain names a checkout instance that no longer exists: the
+/// next locked access refuses it, and so does any later access after a fresh checkout at the
+/// same path.
+#[test]
+fn an_uncertain_publication_fails_the_create_closed() {
+    let fixture = Fixture::new();
+    let registry = Records::default();
+    let folder = tempfile::tempdir().expect("an isolated witness root");
+    let witnesses = folder
+        .path()
+        .canonicalize()
+        .expect("a canonical witness root")
+        .join("witnesses");
+    let adapter = fixture.adapter(&registry);
+    let first = Recovery {
+        spool_key: KEY,
+        detached_replay: false,
+        witnesses: &witnesses,
+    };
+
+    let error = adapter
+        .create_publishing(
+            &fixture.create(BranchMode::Create),
+            Some(&first),
+            |_| Err(refusal("Witness folder could not be synced")),
+            |_, _| Err(refusal("Witness could not be removed")),
+        )
+        .expect_err("an uncertain publication fails the create");
+
+    assert_eq!(
+        error.0,
+        "Recovery witness publication is uncertain, so the checkout was undone: \
+         Witness folder could not be synced; Witness could not be removed"
+    );
+    assert!(!fixture.listed(), "the add was undone");
+    assert!(!fixture.checkout.exists(), "the checkout is gone");
+    assert_eq!(witness_files(&witnesses).len(), 1, "the witness may remain");
+    let replay = Recovery {
+        spool_key: KEY,
+        detached_replay: true,
+        witnesses: &witnesses,
+    };
+    let request = fixture.create(BranchMode::Reuse);
+    assert!(
+        adapter.open_recovery(&request, &replay).is_err(),
+        "the remaining witness opens no recovery"
+    );
+
+    adapter
+        .create_checkout(&request)
+        .expect("a fresh checkout at the same path");
+    let Err(refused) = adapter.open_recovery(&request, &replay) else {
+        panic!("a fresh checkout is another instance");
+    };
+    assert_eq!(refused.0, "Checkout instance differs from its witness");
 }
