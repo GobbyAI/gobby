@@ -1059,3 +1059,37 @@ mod compaction_ports {
         Ok(())
     }
 }
+
+/// Summary scheduling (#26913, RED 5165): the agent host schedules through the compaction lane's
+/// summaries, which refuse while the session services are unbound, as they are in this binary.
+mod summaries {
+    use gobby_daemon::hook_handlers::composer::provider_recovery::WakeBinding;
+    use gobby_ingress::seams::HandlerError;
+    use gobby_sessions::hook_rows::HookMutationScope;
+
+    use super::*;
+    use crate::hook_execution::{EXTERNAL, PROJECT, SESSION};
+
+    #[test]
+    fn the_agent_host_schedules_through_the_compaction_lane() -> Result<()> {
+        let hub = Hub::new(Some(HUB))?;
+        let lanes = Lanes::build(handles(&hub, Arc::new(Frames::default()))?, None);
+        let binding = WakeBinding {
+            session: uuid(SESSION)?,
+            scope: HookMutationScope {
+                machine_id: uuid(HUB)?,
+                project_id: uuid(PROJECT)?,
+            },
+            source: "claude",
+            external_id: EXTERNAL,
+        };
+        let answer = run(async { Ok(lanes.agent_host().dispatch_summary(binding).await) })?;
+        assert_eq!(
+            answer,
+            Err(HandlerError::SeamUnavailable {
+                message: "The session services are not bound".to_owned(),
+            })
+        );
+        Ok(())
+    }
+}

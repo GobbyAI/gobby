@@ -797,7 +797,7 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         let agent_host = lanes.agent_host();
         assert_eq!(
             agent_host.dispatch_summary(binding).await,
-            unbound("the compaction lane's summary scheduler is unbound")
+            unbound("The session services are not bound")
         );
         assert_eq!(agent_host.report_attention(binding, &event).await, Ok(()));
         for (report, answer) in [

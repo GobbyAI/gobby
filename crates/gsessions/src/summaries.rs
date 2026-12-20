@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use chrono::{DateTime, Utc};
 use gobby_core::daemon_git::DaemonGit;
 use gobby_core::family::ConfigEpoch;
-use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -185,8 +185,10 @@ impl SummaryFlights {
                     let (publish, outcome) = watch::channel(None);
                     flights.insert(key, outcome.clone());
                     let flights = Arc::clone(self);
-                    tokio::spawn(async move {
-                        let run = tokio::spawn(async move { run_core(&deps, &session).await });
+                    tokio::spawn(FenceCapture::carry(async move {
+                        let run = tokio::spawn(FenceCapture::carry(async move {
+                            run_core(&deps, &session).await
+                        }));
                         let result = match run.await {
                             Ok(result) => result.map(Arc::new),
                             Err(_) => Err(CoreFailure),
@@ -197,7 +199,7 @@ impl SummaryFlights {
                             .unwrap_or_else(PoisonError::into_inner)
                             .remove(&key);
                         let _ = publish.send(Some(result));
-                    });
+                    }));
                     (outcome, false)
                 }
             }
@@ -220,7 +222,9 @@ impl SummaryFlights {
         deps: SummaryDeps,
         session: SessionRow,
     ) -> Result<CoreResult, CoreFailure> {
-        let run = tokio::spawn(async move { run_core(&deps, &session).await });
+        let run = tokio::spawn(FenceCapture::carry(async move {
+            run_core(&deps, &session).await
+        }));
         run.await.map_err(|_| CoreFailure)?.map(with_files_written)
     }
 }
