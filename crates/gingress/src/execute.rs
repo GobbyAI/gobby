@@ -78,6 +78,8 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const RENEW_INTERVAL: Duration = Duration::from_secs(5);
 const LOG: &str = "gobby.hooks";
 const ALREADY_PROCESSING: &str = "duplicate envelope already processing";
+/// The refusal of a hook another CLI sent; only this one is recorded on the envelope's marker.
+const CLAIMANT_MISMATCH: &str = "session_claimant_mismatch";
 /// The retry for a hook whose write fence refused it: its lease lifetime's authority ended.
 /// Never `adapter_timeout`, on which the hook client lets a tool run.
 const AUTHORITY_ENDED: &str = "authority_ended";
@@ -344,6 +346,18 @@ impl Pending {
         }
     }
 
+    /// Settles the claim after its refusal record was `written`; nothing is released. The record,
+    /// or another owner, holds the marker. A record that was not written leaves the claim
+    /// processing until its lease ends, since a release would let a replay run the refused hook.
+    async fn refused_with(&mut self, written: std::io::Result<bool>) {
+        let Some(lease) = self.disarm() else {
+            return;
+        };
+        if written.is_err() {
+            tracing::error!(target: LOG, "hook envelope {} refusal not recorded", lease.id);
+        }
+    }
+
     /// Records `response` as the envelope's terminal answer; whether the claim took it.
     async fn finalize(&mut self, response: &Value) -> bool {
         let hook_type = std::mem::take(&mut self.hook_type);
@@ -452,7 +466,14 @@ async fn settle(
             answer::retry("adapter_timeout")
         }
         Err(AdapterExecutionError::Forbidden { code }) => {
-            pending.release().await;
+            if code == CLAIMANT_MISMATCH
+                && let Some(lease) = &pending.lease
+            {
+                let written = lease.ledger.refuse(&lease.id, &lease.token, code).await;
+                pending.refused_with(written).await;
+            } else {
+                pending.release().await;
+            }
             answer::json(StatusCode::FORBIDDEN, &json!({"code": code}))
         }
         Err(

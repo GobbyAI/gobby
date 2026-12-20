@@ -697,19 +697,15 @@ fn r1_an_expired_row_stays_expired_while_no_revival_is_bound() -> Result<()> {
     refused_twice(&hub, &owner, "session_startup_unpinned")
 }
 
-/// C4 (FAIL at RED: nothing replays). A hook whose live claim was refused is replayed unproven, as
+/// C4. A hook whose live claim was refused as unverified or unpinned is replayed unproven, as
 /// Python does: the rule pass runs, and the replay settles or revives no owner, takes nothing
 /// from the body's `parent_pid`, and mints no session token of its own. A rule's own tool call in
-/// that pass may still act as the session.
+/// that pass may still act as the session. A claimant mismatch is recorded and never replayed
+/// (hooks_ingress `a_replay_after_a_live_claimant_mismatch_runs_nothing`).
 #[test]
 fn c4_a_refused_hook_replays_unproven_and_settles_no_owner() -> Result<()> {
     for (status, peer, code) in [
         ("active", None, "claimant_unverified"),
-        (
-            "active",
-            Some(hook_of(Some(OTHER_PID))),
-            "session_claimant_mismatch",
-        ),
         (
             "expired",
             Some(hook_of(Some(OWNER_PID))),

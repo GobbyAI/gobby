@@ -498,3 +498,122 @@ fn dropping_a_marker_lock_frees_it_while_a_child_holds_a_copy() -> anyhow::Resul
     );
     Ok(())
 }
+
+const REFUSED_CODE: &str = "session_claimant_mismatch";
+
+fn write_marker(fixture: &Fixture, id: &str, bytes: &[u8]) {
+    fs::write(marker_path(&fixture.processed, id), bytes).unwrap();
+}
+
+/// RED 5070a G1 (FAIL: the stub writes nothing). The owner's refusal replaces its processing
+/// marker with the refusal record, which `is_refused` then reads.
+#[tokio::test]
+async fn refuse_replaces_the_owners_processing_marker_with_its_refusal() {
+    let fixture = Fixture::new();
+    let token = fixture.ledger.claim("abc").await.unwrap().expect("a claim");
+
+    assert!(
+        fixture
+            .ledger
+            .refuse("abc", &token, REFUSED_CODE)
+            .await
+            .unwrap()
+    );
+
+    assert_eq!(
+        fixture.ledger.marker("abc").await.unwrap(),
+        Some(json!({
+            "envelope_id": "abc",
+            "status": "refused",
+            "refused": REFUSED_CODE,
+            "owner_token": token,
+        }))
+    );
+    assert!(fixture.ledger.is_refused("abc").await.unwrap());
+}
+
+/// RED 5070a G2 (PASS, guard; 23402 P3). The refusal needs both a processing marker and its
+/// owner's token, checked in the same locked mutation: any other marker is left as it was.
+#[tokio::test]
+async fn refuse_needs_a_processing_marker_and_its_owners_token() {
+    let fixture = Fixture::new();
+    assert!(
+        !fixture
+            .ledger
+            .refuse("absent", "t", REFUSED_CODE)
+            .await
+            .unwrap()
+    );
+    assert_eq!(fixture.ledger.marker("absent").await.unwrap(), None);
+
+    let token = fixture.ledger.claim("abc").await.unwrap().expect("a claim");
+    let claimed = fixture.ledger.marker("abc").await.unwrap();
+    assert!(
+        !fixture
+            .ledger
+            .refuse("abc", "another", REFUSED_CODE)
+            .await
+            .unwrap()
+    );
+    assert_eq!(fixture.ledger.marker("abc").await.unwrap(), claimed);
+
+    let processed = json!({"envelope_id": "done", "status": "processed", "owner_token": token});
+    write_marker(&fixture, "done", processed.to_string().as_bytes());
+    assert!(
+        !fixture
+            .ledger
+            .refuse("done", &token, REFUSED_CODE)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        fixture.ledger.marker("done").await.unwrap(),
+        Some(processed)
+    );
+}
+
+/// RED 5070a G3 (FAIL: the stub answers false). Any refused record is refused, whatever its
+/// `refused` field holds, so a malformed record stops its envelope too.
+#[tokio::test]
+async fn is_refused_answers_every_refused_record() {
+    let fixture = Fixture::new();
+    for refused in [
+        json!(REFUSED_CODE),
+        Value::Null,
+        json!(42),
+        json!([REFUSED_CODE]),
+        json!(""),
+    ] {
+        let record = json!({"envelope_id": "abc", "status": "refused", "refused": refused});
+        write_marker(&fixture, "abc", record.to_string().as_bytes());
+        assert!(fixture.ledger.is_refused("abc").await.unwrap(), "{refused}");
+    }
+}
+
+/// RED 5070a G4 (PASS, guard; 23402 P2 (a)). Only a refused status is a refusal: no marker, a
+/// live claim, a processed record, a blank marker and non-JSON bytes are not. Non-JSON keeps
+/// `read_marker`'s one meaning, processed.
+#[tokio::test]
+async fn is_refused_reads_only_a_refused_status() {
+    let fixture = Fixture::new();
+    assert!(!fixture.ledger.is_refused("absent").await.unwrap());
+    fixture
+        .ledger
+        .claim("claimed")
+        .await
+        .unwrap()
+        .expect("a claim");
+    assert!(!fixture.ledger.is_refused("claimed").await.unwrap());
+    for (id, bytes) in [
+        (
+            "processed",
+            &br#"{"envelope_id":"processed","status":"processed"}"#[..],
+        ),
+        ("blank", b"\n"),
+        ("garbled", b"{not json"),
+    ] {
+        write_marker(&fixture, id, bytes);
+        assert!(!fixture.ledger.is_refused(id).await.unwrap(), "{id}");
+    }
+    assert!(fixture.ledger.is_processed("garbled").await.unwrap());
+}
