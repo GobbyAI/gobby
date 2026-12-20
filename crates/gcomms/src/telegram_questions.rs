@@ -8,6 +8,8 @@
 //!
 //! Callback values and typed answers are user content: no log line carries either.
 
+mod routing;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -19,7 +21,6 @@ use uuid::Uuid;
 use crate::adapter::AdapterError;
 use crate::model::{ChannelConfig, CommsMessage};
 use crate::store::StoreError;
-use crate::telegram_formatting::py_strip;
 
 /// The callback action every question button carries.
 pub const QUESTION_ACTION: &str = "ask_user_question";
@@ -152,6 +153,17 @@ pub trait QuestionComms: Send + Sync {
         metadata: Map<String, Value>,
     ) -> BoxFut<'a, Result<CommsMessage, AdapterError>>;
 
+    /// Sends feedback using the selected live channel only if that channel has
+    /// `expected_channel_id`. Validate the selected channel at dispatch and refuse if the
+    /// sender cannot pin it. A name-only retry could reach a replacement channel.
+    fn send_question_feedback<'a>(
+        &'a self,
+        channel_name: &'a str,
+        expected_channel_id: Uuid,
+        content: &'a str,
+        metadata: Map<String, Value>,
+    ) -> BoxFut<'a, Result<(), AdapterError>>;
+
     /// Rewrites a stored keyboard message (Python's `edit_keyboard_message` in
     /// `telegram_decisions.py`): `None` retires the buttons. The implementation stages the
     /// message's next callback generation before publishing and restores it only when the
@@ -211,7 +223,6 @@ enum Choice {
     Index(usize),
     Other,
     Done,
-    Text,
     Unknown,
 }
 
@@ -413,46 +424,38 @@ impl TelegramQuestionController {
         if channel.channel_type != TELEGRAM {
             return Ok(false);
         }
-        let (prompt, index, choice, source) = if callback {
-            if action != Some(QUESTION_ACTION) {
-                return Ok(false);
-            }
-            if meta.get("callback_status").and_then(Value::as_str) != Some("ok") {
-                return Ok(true);
-            }
-            let Some((id, index, choice)) = parse_callback(meta) else {
-                return Ok(true);
-            };
-            (id.and_then(|id| self.prompt(&id)), index, choice, None)
-        } else {
-            match self.typed_prompt(&channel, message).await? {
-                Some((prompt, source)) => (prompt, None, Choice::Text, source),
-                None => return Ok(false),
-            }
+        if !callback {
+            return self.handle_typed(&channel, message).await;
+        }
+        if action != Some(QUESTION_ACTION) {
+            return Ok(false);
+        }
+        if meta.get("callback_status").and_then(Value::as_str) != Some("ok") {
+            return Ok(true);
+        }
+        let Some((id, index, choice)) = parse_callback(meta) else {
+            return Ok(true);
         };
-        let Some(prompt) = prompt.filter(|prompt| message.session_id == Some(prompt.session_id))
+        let Some(prompt) = id
+            .and_then(|id| self.prompt(&id))
+            .filter(|prompt| message.session_id == Some(prompt.session_id))
         else {
-            self.feedback(channel_name, message, ALREADY_RESOLVED).await;
+            self.feedback(&channel, message, ALREADY_RESOLVED).await;
             return Ok(true);
         };
         let mut state = prompt.state.lock().await;
-        if state.resolved
-            || !self
-                .bound(&channel, message, &prompt, &state, source.as_ref())
-                .await?
-        {
-            self.feedback(channel_name, message, ALREADY_RESOLVED).await;
+        if state.resolved || !self.bound(&channel, message, &prompt, &state).await? {
+            self.feedback(&channel, message, ALREADY_RESOLVED).await;
             return Ok(true);
         }
-        let index = if callback { index } else { state.other };
         let Some(index) = index.filter(|index| *index < prompt.questions.len()) else {
-            self.feedback(channel_name, message, CHOOSE_OTHER).await;
+            self.feedback(&channel, message, CHOOSE_OTHER).await;
             return Ok(true);
         };
         let question = &prompt.questions[index];
         let key = question["question"].as_str().unwrap_or_default().to_owned();
         if state.answers.contains_key(&key) {
-            self.feedback(channel_name, message, ALREADY_RESOLVED).await;
+            self.feedback(&channel, message, ALREADY_RESOLVED).await;
             return Ok(true);
         }
         let multi = truthy(question.get("multiSelect"));
@@ -463,22 +466,13 @@ impl TelegramQuestionController {
             Choice::Other => {
                 state.other = Some(index);
                 refresh(self.comms.as_ref(), &prompt, &state, None).await;
-                self.feedback(channel_name, message, REPLY_WITH_ANSWER)
-                    .await;
+                self.feedback(&channel, message, REPLY_WITH_ANSWER).await;
                 return Ok(true);
-            }
-            Choice::Text => {
-                let answer = py_strip(&message.content);
-                if answer.is_empty() {
-                    return Ok(true);
-                }
-                state.answers.insert(key, json!(answer));
-                state.other = None;
             }
             Choice::Done if multi => {
                 let selected = state.selected.get(&index).cloned().unwrap_or_default();
                 if selected.is_empty() {
-                    self.feedback(channel_name, message, SELECT_FIRST).await;
+                    self.feedback(&channel, message, SELECT_FIRST).await;
                     return Ok(true);
                 }
                 state.answers.insert(key, json!(selected.join(", ")));
@@ -502,7 +496,7 @@ impl TelegramQuestionController {
                         format!("Selected: {}", selected.join(", "))
                     };
                     refresh(self.comms.as_ref(), &prompt, &state, None).await;
-                    self.feedback(channel_name, message, &text).await;
+                    self.feedback(&channel, message, &text).await;
                     return Ok(true);
                 }
                 state.answers.insert(key, json!(label));
@@ -512,20 +506,8 @@ impl TelegramQuestionController {
         if state.other == Some(index) {
             state.other = None;
         }
-        let text = if state.answers.len() == prompt.questions.len() {
-            let response = json!({"source": TELEGRAM, "answers": state.answers.clone()});
-            let accepted = prompt
-                .pending
-                .resolve(prompt.interaction_id, "answer", response)
-                .await?;
-            // Definitive either way: no later tap may change this prompt's answers.
-            state.resolved = true;
-            if accepted { ANSWERED } else { ALREADY_RESOLVED }
-        } else {
-            refresh(self.comms.as_ref(), &prompt, &state, None).await;
-            ANSWER_REMAINING
-        };
-        self.feedback(channel_name, message, text).await;
+        let text = self.finish_answer(&prompt, &mut state).await?;
+        self.feedback(&channel, message, text).await;
         Ok(true)
     }
 
@@ -587,59 +569,43 @@ impl TelegramQuestionController {
         message: &CommsMessage,
         prompt: &Prompt,
         state: &PromptState,
-        source: Option<&CommsMessage>,
     ) -> Result<bool, QuestionError> {
-        if message.channel_id != channel.id {
-            return Ok(false);
-        }
-        let meta = &message.metadata_json;
-        let chat_id = meta.get("chat_id").and_then(id_text);
-        let thread_id = meta.get("message_thread_id").and_then(id_text);
-        let source_id = meta.get("callback_source_id").and_then(Value::as_str);
-        if let Some(session) = meta.get("callback_session_id").and_then(Value::as_str)
-            && session != prompt.session_id.to_string()
-        {
-            return Ok(false);
-        }
-        let delivery = state.deliveries.iter().find(|delivery| {
-            same_live_channel(channel, delivery)
-                && chat_id.as_deref() == Some(delivery.chat_id.as_str())
-                && thread_id == delivery.thread_id
-                && source_id.is_none_or(|id| id == delivery.message_id.to_string())
-                && source.is_none_or(|source| source.id == delivery.message_id)
-        });
-        let Some(delivery) = delivery else {
+        let Some(delivery) = routing::bound_delivery(channel, message, prompt, state, None) else {
             return Ok(false);
         };
-        let current = self
-            .comms
-            .attached_destination(channel.id, prompt.session_id)
-            .await?;
-        Ok(current.as_deref() == Some(delivery.destination.as_str()))
+        self.current_binding(prompt, delivery).await
     }
 
     /// Acknowledges an inbound answer without speaking for the session. A failure is
     /// swallowed: the answer is already consumed and must not reach the session as a turn.
-    async fn feedback(&self, channel_name: &str, message: &CommsMessage, text: &str) {
+    async fn feedback(&self, channel: &ChannelConfig, message: &CommsMessage, text: &str) {
         let meta = &message.metadata_json;
-        let mut metadata = Map::new();
-        metadata.insert(
-            "platform_destination".to_owned(),
-            meta.get("chat_id").cloned().unwrap_or(Value::Null),
-        );
-        if let Some(thread_id) = meta
+        let chat = meta.get("chat_id").cloned().unwrap_or(Value::Null);
+        let thread = meta
             .get("message_thread_id")
             .filter(|value| !value.is_null())
-        {
-            metadata.insert("thread_id".to_owned(), thread_id.clone());
-        }
-        let sent = self
-            .comms
-            .send_message(channel_name, text, None, metadata)
-            .await;
-        if sent.is_err() {
+            .cloned();
+        if !self.send_feedback(channel, chat, thread, text).await {
             tracing::debug!(message_id = %message.id, "could not acknowledge a question answer");
         }
+    }
+
+    async fn send_feedback(
+        &self,
+        channel: &ChannelConfig,
+        chat: Value,
+        thread: Option<Value>,
+        text: &str,
+    ) -> bool {
+        let mut metadata = Map::new();
+        metadata.insert("platform_destination".to_owned(), chat);
+        if let Some(thread) = thread {
+            metadata.insert("thread_id".to_owned(), thread);
+        }
+        self.comms
+            .send_question_feedback(&channel.name, channel.id, text, metadata)
+            .await
+            .is_ok()
     }
 
     fn prompt(&self, id: &str) -> Option<Arc<Prompt>> {
@@ -706,8 +672,8 @@ async fn settle(
     prompt: Arc<Prompt>,
     resolution: &'static str,
 ) {
-    registry(&prompts).remove(&prompt.interaction_id);
     let mut state = prompt.state.lock().await;
+    registry(&prompts).remove(&prompt.interaction_id);
     state.resolved = true;
     if prompt.pending.expire(prompt.interaction_id).await.is_err() {
         tracing::debug!(interaction_id = %prompt.interaction_id, "could not expire a question");
@@ -906,7 +872,7 @@ fn parse_callback(meta: &Value) -> Option<(Option<String>, Option<usize>, Choice
 }
 
 /// A platform id as Python's `str()` spells it; `None` when absent or empty.
-fn id_text(value: &Value) -> Option<String> {
+pub(crate) fn id_text(value: &Value) -> Option<String> {
     match value {
         Value::String(text) if !text.is_empty() => Some(text.clone()),
         Value::Number(number) => Some(number.to_string()),

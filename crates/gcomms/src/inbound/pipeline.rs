@@ -11,7 +11,7 @@ use super::{HubInboundSink, STORAGE_UNAVAILABLE};
 use crate::adapter::InboundMessage;
 use crate::attachment_send::ATTACHMENT_CAP_KEY;
 use crate::inbound_access::is_operator_dm;
-use crate::model::{ChannelConfig, CommsMessage, Direction};
+use crate::model::{ChannelConfig, CommsMessage, Direction, strip_sink_metadata};
 use crate::polling::SinkError;
 use crate::store::StoreError;
 
@@ -59,6 +59,7 @@ impl HubInboundSink {
             handled.push(message);
         }
         self.dispatch_stored(&channel, stored).await;
+        self.drain_channel(&channel).await?;
         if failed {
             return Err(STORAGE_UNAVAILABLE.into());
         }
@@ -149,11 +150,13 @@ impl HubInboundSink {
                 .await?
                 .map_or(Outcome::Refused, Outcome::Stored));
         }
-        let captured = match self.capture_attachments(channel, message).await {
+        let mut captured = match self.capture_attachments(channel, message).await {
             Ok(captured) => captured,
             Err(AttachmentError::Refused) => return Ok(Outcome::Refused),
             Err(error) => return Err(error.into()),
         };
+        let voice = captured.as_mut().and_then(|captured| captured.voice.take());
+        self.transcribe_voice(&mut row, voice).await;
         let stored = if let Some(captured) = captured {
             let digests: serde_json::Map<String, Value> = captured
                 .files
@@ -245,7 +248,12 @@ impl HubInboundSink {
             .and_then(Value::as_u64)
             .ok_or(AttachmentError::Failed)?;
         self.attachments
-            .capture(active.adapter.as_ref(), &message.attachments, cap)
+            .capture(
+                active.adapter.as_ref(),
+                &message.attachments,
+                cap,
+                message.metadata.get("voice_note").and_then(Value::as_bool) == Some(true),
+            )
             .await
             .map(Some)
     }
@@ -288,10 +296,10 @@ fn canonicalize(channel: &ChannelConfig, message: &mut InboundMessage) {
         "operator_pending",
         "telegram_first_contact_bound",
         "callback_decision_id",
-        ATTACHMENT_SHA256_KEY,
     ] {
         message.metadata.remove(key);
     }
+    strip_sink_metadata(&mut message.metadata);
     message.metadata.insert(
         "platform_channel_id".into(),
         json!(message.platform_destination),
@@ -321,7 +329,7 @@ fn apply_stored(message: &mut InboundMessage, row: &CommsMessage) {
         .platform_thread_id
         .clone_from(&row.platform_thread_id);
     message.metadata = row.metadata_json.as_object().cloned().unwrap_or_default();
-    message.metadata.remove(ATTACHMENT_SHA256_KEY);
+    strip_sink_metadata(&mut message.metadata);
     if let Some(update_id) = update_id {
         message
             .metadata

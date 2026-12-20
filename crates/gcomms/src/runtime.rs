@@ -560,6 +560,7 @@ fn store_outage(error: &StoreError) -> bool {
         }
         StoreError::Transaction(_)
         | StoreError::Direction
+        | StoreError::QuestionClaim(_)
         | StoreError::Insert
         | StoreError::Generation(_)
         | StoreError::MailboxConflict => false,
