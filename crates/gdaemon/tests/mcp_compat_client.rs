@@ -8,9 +8,12 @@
 //! authority written from its typed argument, the proof and the class header, and no
 //! credential. Replies are bounded before any body byte is read, a large reply holds one
 //! of a few permits until it is dropped, and no call is ever sent twice: a refused connect
-//! is unavailable, and a call whose reply is lost after it was sent may have run.
+//! is unavailable, and a call whose reply is lost after it was sent may have run. A call's
+//! reply body is bounded by the call's own deadline, a metadata route's by the route bound,
+//! and a failed call logs one redacted warning.
 
 use std::convert::Infallible;
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -154,6 +157,8 @@ enum Raw {
     Close,
     /// Never answers.
     Hold,
+    /// Writes the first bytes, waits, then writes the rest and keeps the connection open.
+    Trickle(&'static str, Duration, &'static str),
 }
 
 /// A backend that reads each request through its body, counts it, then does `then`.
@@ -179,6 +184,13 @@ async fn raw_backend(then: Raw) -> (SocketAddr, Arc<Mutex<usize>>) {
                     }
                     Raw::Close => drop(stream),
                     Raw::Hold => tokio::time::sleep(Duration::from_secs(30)).await,
+                    Raw::Trickle(first, pause, rest) => {
+                        let _ = stream.write_all(first.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        tokio::time::sleep(pause).await;
+                        let _ = stream.write_all(rest.as_bytes()).await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
                 }
             });
         }
@@ -1032,6 +1044,247 @@ async fn a_refusal_answers_its_status_and_body() {
             409,
             json!({"error": "caller_context_changed"})
         )))
+    );
+}
+
+/// A call reply's head and the first part of its 33-byte body.
+const STREAMED_HEAD: &str =
+    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 33\r\n\r\n{\"compat\":1,";
+/// The rest of that body.
+const STREAMED_REST: &str = "\"payload\":\"streamed\"}";
+
+#[tokio::test]
+async fn a_call_reply_body_that_streams_past_the_route_bound_is_answered_whole() {
+    let (backend, count) = raw_backend(Raw::Trickle(
+        STREAMED_HEAD,
+        Duration::from_millis(900),
+        STREAMED_REST,
+    ))
+    .await;
+    let client =
+        client(backend).with_deadlines(Duration::from_millis(300), Duration::from_millis(300));
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.call(&api_key_inbound(&[]), call_req(Some(5.0))),
+    )
+    .await
+    .map(|outcome| outcome.map(|r| r.reply));
+    let sent = *count.lock().expect("request count");
+
+    assert_eq!(
+        (outcome, sent),
+        (Ok(Ok(json!({"compat": 1, "payload": "streamed"}))), 1)
+    );
+}
+
+#[tokio::test]
+async fn a_call_reply_body_that_stalls_past_the_calls_own_deadline_is_dispatch_unknown() {
+    // The route bound is longer than the call's 600 ms deadline, so only the call's own
+    // deadline can end this read.
+    let (backend, count) = raw_backend(Raw::Trickle(
+        STREAMED_HEAD,
+        Duration::from_secs(30),
+        STREAMED_REST,
+    ))
+    .await;
+    let client = client(backend)
+        .with_deadlines(Duration::from_millis(100), Duration::from_secs(5))
+        .with_reply_budget(Duration::from_millis(600));
+
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.call(&api_key_inbound(&[]), call_req(Some(0.0))),
+    )
+    .await
+    .map(|outcome| outcome.map(|r| r.reply));
+    let within_the_call_deadline = started.elapsed() < Duration::from_secs(3);
+    let sent = *count.lock().expect("request count");
+
+    assert_eq!(
+        (outcome, within_the_call_deadline, sent),
+        (Ok(Err(CompatError::DispatchUnknown)), true, 1)
+    );
+}
+
+#[tokio::test]
+async fn a_route_reply_body_that_stalls_past_the_route_bound_is_a_timeout() {
+    let (backend, count) = raw_backend(Raw::Trickle(
+        STREAMED_HEAD,
+        Duration::from_secs(30),
+        STREAMED_REST,
+    ))
+    .await;
+    let client =
+        client(backend).with_deadlines(Duration::from_millis(300), Duration::from_millis(300));
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.context(&api_key_inbound(&[]), context_req()),
+    )
+    .await;
+    let sent = *count.lock().expect("request count");
+
+    assert_eq!((outcome, sent), (Ok(Err(CompatError::Timeout)), 1));
+}
+
+/// Private call argument text that must never reach a log.
+const ARG_SENTINEL: &str = "compat-call-private-argument";
+/// Private reply body text that must never reach a log.
+const BODY_SENTINEL: &str = "compat-reply-private-body";
+/// A refusal whose body carries [`BODY_SENTINEL`].
+const REFUSAL_WITH_SENTINEL: &str = "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: 37\r\n\r\n{\"error\":\"compat-reply-private-body\"}";
+
+/// Everything the test's subscriber writes.
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl Write for CapturedLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .expect("captured log")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A call to a server name that needs escaping, whose arguments carry [`ARG_SENTINEL`].
+fn sentinel_call_req() -> CallReq {
+    CallReq {
+        server_name: "synthetic\"server".into(),
+        arguments: json!({"value": ARG_SENTINEL}),
+        ..call_req(Some(0.0))
+    }
+}
+
+/// Runs `call` under a capturing subscriber. Answers its outcome, the `gobby.mcp` lines
+/// with any `elapsed_ms` value replaced by `N`, and whether either sentinel was written.
+async fn logged_call<F>(call: F) -> (Result<Json, CompatError>, Vec<String>, bool)
+where
+    F: std::future::Future<Output = Result<Json, CompatError>>,
+{
+    let log = CapturedLog::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let outcome = {
+        let _default = tracing::subscriber::set_default(subscriber);
+        tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .unwrap_or(Err(CompatError::Timeout))
+    };
+    let text = String::from_utf8_lossy(&log.0.lock().expect("captured log")).into_owned();
+    let leaked = text.contains(ARG_SENTINEL) || text.contains(BODY_SENTINEL);
+    let lines = text
+        .lines()
+        .filter(|line| line.contains(" gobby.mcp: "))
+        .map(|line| {
+            let line = line.trim();
+            match line.split_once("elapsed_ms=") {
+                Some((head, tail)) => {
+                    let rest = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+                    let value = if tail.len() > rest.len() { "N" } else { "" };
+                    format!("{head}elapsed_ms={value}{rest}")
+                }
+                None => line.to_owned(),
+            }
+        })
+        .collect();
+    (outcome, lines, leaked)
+}
+
+/// The one warning a failed call logs: `error` names the variant, and `status` appears
+/// only for a refusal.
+fn failed_call_warning(error: &str, status: Option<u16>) -> Vec<String> {
+    let status = status.map_or(String::new(), |code| format!(" status={code}"));
+    vec![format!(
+        "WARN gobby.mcp: MCP compat call failed server_name=\"synthetic\\\"server\" \
+         tool_name=\"synthetic_tool\" error=\"{error}\"{status} elapsed_ms=N"
+    )]
+}
+
+#[tokio::test]
+async fn a_held_inbound_call_logs_one_redacted_dispatch_unknown_warning() {
+    let (backend, _count) = raw_backend(Raw::Hold).await;
+    let client = client(backend)
+        .with_deadlines(Duration::from_millis(300), Duration::from_millis(300))
+        .with_reply_budget(Duration::from_millis(300));
+    let parts = api_key_inbound(&[]);
+
+    let observed = logged_call(async {
+        client
+            .call(&parts, sentinel_call_req())
+            .await
+            .map(|r| r.reply)
+    })
+    .await;
+
+    assert_eq!(
+        observed,
+        (
+            Err(CompatError::DispatchUnknown),
+            failed_call_warning("dispatch_unknown", None),
+            false
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_refused_inbound_call_logs_one_redacted_status_warning() {
+    let (backend, _count) = raw_backend(Raw::Answer(REFUSAL_WITH_SENTINEL)).await;
+    let client = client(backend);
+    let parts = api_key_inbound(&[]);
+
+    let observed = logged_call(async {
+        client
+            .call(&parts, sentinel_call_req())
+            .await
+            .map(|r| r.reply)
+    })
+    .await;
+
+    assert_eq!(
+        observed,
+        (
+            Err(CompatError::Status(500, json!({"error": BODY_SENTINEL}))),
+            failed_call_warning("status", Some(500)),
+            false
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_refused_daemon_owned_call_logs_one_redacted_status_warning() {
+    let (backend, _count) = raw_backend(Raw::Answer(REFUSAL_WITH_SENTINEL)).await;
+    let client = client(backend);
+    let authority = DaemonOwnedAuthority::from_caller(&daemon_owned(LauncherScope::unbound()))
+        .expect("a daemon-owned authority");
+
+    let observed = logged_call(async {
+        client
+            .call_daemon_owned(&authority, sentinel_call_req())
+            .await
+            .map(|r| r.reply)
+    })
+    .await;
+
+    assert_eq!(
+        observed,
+        (
+            Err(CompatError::Status(500, json!({"error": BODY_SENTINEL}))),
+            failed_call_warning("status", Some(500)),
+            false
+        )
     );
 }
 
