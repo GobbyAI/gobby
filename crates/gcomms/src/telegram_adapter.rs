@@ -23,10 +23,13 @@ use crate::telegram_attachments;
 use crate::telegram_callbacks::{KeyboardScope, TelegramCallbackRegistry};
 use crate::telegram_formatting::{TELEGRAM_MAX_MESSAGE_LENGTH, labeled_chunks, py_strip};
 use crate::telegram_http::{TelegramHttp, TelegramHttpError};
-use crate::telegram_inbound::{TelegramBot, parse_telegram_update, parse_telegram_webhook};
+use crate::telegram_inbound::{TelegramBot, parse_telegram_update};
 use crate::telegram_link_previews::{normalize_link_preview_options, resolve_link_preview_options};
 use crate::telegram_proxy::resolve_telegram_proxy_url;
 use crate::webhook::verify_telegram;
+
+mod callback_admission;
+pub use callback_admission::{CallbackAdmission, CallbackCandidate, CallbackGrant};
 
 /// Where every Telegram Bot API call goes.
 pub use crate::telegram_http::TELEGRAM_API_ROOT;
@@ -139,6 +142,7 @@ impl State {
 pub struct TelegramAdapter {
     api_root: String,
     writer: Arc<dyn ChannelConfigWriter>,
+    require_callback_admission: bool,
     state: Mutex<State>,
 }
 
@@ -154,6 +158,7 @@ impl TelegramAdapter {
         Self {
             api_root: api_root.to_owned(),
             writer,
+            require_callback_admission: false,
             state: Mutex::new(State {
                 session: None,
                 offsets: Offsets::default(),
@@ -163,6 +168,12 @@ impl TelegramAdapter {
                 link_previews: VecDeque::new(),
             }),
         }
+    }
+
+    /// Requires native callback admission. GREEN 5293 binds the policy.
+    pub fn with_callback_admission(mut self, _admission: Arc<dyn CallbackAdmission>) -> Self {
+        self.require_callback_admission = true;
+        self
     }
 
     /// The state. No caller holds it across an `.await`.
@@ -353,7 +364,7 @@ impl TelegramAdapter {
                 if let Some(id) = update_id {
                     state.offsets.pending.push_back(id);
                 }
-                match parse_telegram_update(update, bot, &mut state.callbacks) {
+                match self.decode_update(update, bot, &mut state.callbacks) {
                     Some(message) => messages.push(message),
                     None => {
                         if let Some(id) = update_id {
@@ -393,9 +404,24 @@ impl TelegramAdapter {
             username: session.bot_username.as_deref(),
             user_id: session.bot_user_id.as_deref(),
         };
-        Ok(parse_telegram_webhook(payload, bot, &mut state.callbacks)
+        let update = serde_json::from_slice(payload).ok();
+        Ok(update
+            .as_ref()
+            .and_then(|update| self.decode_update(update, bot, &mut state.callbacks))
             .into_iter()
             .collect())
+    }
+
+    fn decode_update(
+        &self,
+        update: &Value,
+        bot: TelegramBot<'_>,
+        callbacks: &mut TelegramCallbackRegistry,
+    ) -> Option<InboundMessage> {
+        if self.require_callback_admission && update.get("callback_query").is_some() {
+            return None;
+        }
+        parse_telegram_update(update, bot, callbacks)
     }
 
     /// Stores a moved offset; a refused store fails the caller, as Python's raising

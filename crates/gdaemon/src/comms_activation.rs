@@ -1,6 +1,7 @@
 //! Dormant daemon composition for the native communications owner.
 
 mod inbound_store;
+pub mod telegram;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -118,6 +119,17 @@ impl CommsActivation {
         }))
     }
 
+    /// Composes the dormant Telegram chat path that GREEN 5293 binds to ingress.
+    pub fn compose_with_telegram_chat(
+        native_owner: bool,
+        files_home: &Path,
+        config: watch::Receiver<ConfigEpoch>,
+        inputs: NativeCommsInputs,
+        _chat: telegram::TelegramChatInputs,
+    ) -> Result<Option<Self>, SinkError> {
+        Self::compose(native_owner, files_home, config, inputs)
+    }
+
     /// The inbound sink prepared with the configured file root.
     pub fn inbound(&self) -> &HubInboundSink {
         self.inbound.inbound()
@@ -126,6 +138,18 @@ impl CommsActivation {
     /// The single active-channel registry and lifecycle owner for the daemon's composed sink.
     pub fn runtime(&self) -> &ChannelRuntime {
         &self.runtime
+    }
+
+    /// The question port that GREEN 5293 binds to the native owner.
+    pub fn question_comms(&self) -> Option<&dyn gobby_comms::telegram_questions::QuestionComms> {
+        None
+    }
+
+    /// The decision port that GREEN 5293 binds to the native owner.
+    pub fn decision_publisher(
+        &self,
+    ) -> Option<&dyn gobby_comms::telegram_decisions::DecisionPublisher> {
+        None
     }
 
     /// Last observed platform thread for this channel and session.
