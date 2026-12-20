@@ -101,12 +101,25 @@ impl ActiveChannels for Channel {
     fn active_channel(&self, name: &str) -> Option<ActiveChannel> {
         (name == self.0.config.name).then(|| self.0.clone())
     }
+
+    fn active_channels(&self) -> Vec<ActiveChannel> {
+        vec![self.0.clone()]
+    }
 }
 
 #[derive(Default)]
 struct Sink(Mutex<Vec<InboundMessage>>);
 
 impl InboundSink for Sink {
+    fn handle_verified_inbound<'a>(
+        &'a self,
+        name: &'a str,
+        _channel_id: Uuid,
+        messages: Vec<InboundMessage>,
+    ) -> BoxFut<'a, Result<Vec<InboundMessage>, SinkError>> {
+        self.handle_inbound(name, messages)
+    }
+
     fn handle_inbound<'a>(
         &'a self,
         _name: &'a str,

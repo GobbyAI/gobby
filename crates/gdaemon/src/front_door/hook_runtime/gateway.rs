@@ -9,6 +9,7 @@ use std::time::Instant;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::SessionAdmission;
 use gobby_ingress::pending_tool_context::{
     ContextScope, PendingMatch, PendingToolContexts as IngressPendingContexts,
 };
@@ -47,6 +48,8 @@ pub(super) struct GatewayPolicy {
     pub(super) pending: Arc<dyn PendingToolContexts>,
     pub(super) provider_contexts: Arc<IngressPendingContexts>,
     pub(super) activation: Arc<dyn SessionActivation>,
+    /// The hook door's per-session admission, so a session's pass and its hooks queue as one.
+    pub(super) admission: Arc<SessionAdmission>,
     pub(super) pool: Arc<Pool>,
     pub(super) hub: Uuid,
 }
@@ -63,7 +66,29 @@ impl PreDispatch for GatewayPolicy {
         ctx: &'a CallContext,
         call: &'a CanonicalCall,
     ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
-        Box::pin(async move { self.decide(ctx, call).await })
+        Box::pin(async move {
+            // A malformed session or project id is refused before it can name or wait in a
+            // queue.
+            let session_id = Uuid::parse_str(&ctx.session_id).map_err(|_| PolicyError::Refused)?;
+            let project = ctx
+                .project_id
+                .as_deref()
+                .map(Uuid::parse_str)
+                .transpose()
+                .map_err(|_| PolicyError::Refused)?;
+            let deadline = ctx
+                .policy_not_after
+                .get()
+                .copied()
+                .unwrap_or_else(|| tokio::time::Instant::now() + PREFLIGHT_TIMEOUT);
+            // Held for this pass only, behind the session's in-flight hook.
+            let _slot = self
+                .admission
+                .acquire(&ctx.session_id, PREFLIGHT_TIMEOUT, deadline)
+                .await
+                .ok_or(PolicyError::Unavailable)?;
+            self.decide(ctx, call, session_id, project).await
+        })
     }
 }
 
@@ -72,14 +97,9 @@ impl GatewayPolicy {
         &self,
         ctx: &CallContext,
         call: &CanonicalCall,
+        session_id: Uuid,
+        project: Option<Uuid>,
     ) -> Result<PolicyOutcome, PolicyError> {
-        let session_id = Uuid::parse_str(&ctx.session_id).map_err(|_| PolicyError::Refused)?;
-        let project = ctx
-            .project_id
-            .as_deref()
-            .map(Uuid::parse_str)
-            .transpose()
-            .map_err(|_| PolicyError::Refused)?;
         // One project for the event and the rule pass: the caller's, else its session's.
         let row = self.session(session_id).await;
         let project = project.or(row.as_ref().map(|row| row.project_id));

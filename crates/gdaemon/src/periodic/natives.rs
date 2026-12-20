@@ -672,6 +672,7 @@ mod compact_workflow_prune_tests {
             home: Path::new("/unused"),
             fence: None,
             family: None,
+            native_families: None,
             clock: None,
         };
         assert!((entry.construct)(&context).is_err());

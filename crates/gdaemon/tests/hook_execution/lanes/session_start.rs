@@ -1,1 +1,693 @@
-//! Rows for the session-start lane; its lane pair adds them.
+//! Rows for the session-start lane: a start a help prompt deferred runs on the delivery's own
+//! door (#26898). Python runs it from the prompt's own hook (hook_manager.py:490-497,
+//! session_materialize.py:131-185): its rules and blocking webhooks spend the prompt's one
+//! blocking budget, and what its pass stages rides the prompt's one receipt. Every row runs a
+//! Claude prompt for a stored session whose start is deferred, on the isolated test hub.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::hook_execution::lanes::{HookBroadcast, LaneOverrides, WebhookPorts};
+use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome};
+use gobby_ingress::pipeline::DispatchError;
+use gobby_ingress::pipeline::ordering::Webhooks;
+use gobby_ingress::sessions::lookup::BoundSession;
+use gobby_sessions::model::SessionRow;
+use gobby_workflows::engine::driver::{
+    BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
+};
+use gobby_workflows::engine::receipt_effects::StagedEffects;
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse};
+use serde_json::{Value, json};
+
+use crate::hook_execution::{
+    Delivery, ENVELOPE, EXTERNAL, HUB, Hub, OWNER, PROJECT, Parts, Prepared, Receipts, SESSION,
+    binding, claude_render_for, decided, hub_tool_call, no_receipt, prepared, run,
+};
+
+const DEFERRED: &str = "_help_deferred_activation";
+/// The prompt's own deadline: far enough that the blocking budget of 20 seconds, extended
+/// by `EXTENSION`, ends first (gworkflows engine/driver.rs:138).
+const HOOK: Duration = Duration::from_secs(60);
+/// What the startup pass gives back to the budget, and the deadline the timeout row runs to.
+const EXTENSION: Duration = Duration::from_secs(5);
+const START_BLOCK: &str = "blocked by a synthetic startup rule";
+const SAFETY: &str =
+    "Workflow evaluation failed; blocking tool call for safety: DefinitionsUnavailable";
+
+/// What a rule pass was given.
+#[derive(Clone, Debug, PartialEq)]
+struct Call {
+    event: HookEventType,
+    /// The address of the blocking budget the pass shares, if it was given one.
+    budget: Option<usize>,
+    /// The budget's end for the pass's deadline, read before the pass ran.
+    instant: Option<Instant>,
+    /// Whether the pass could read the session helpers.
+    queries: bool,
+}
+
+/// What the synthetic start's pass does before it answers.
+#[derive(Clone, Copy)]
+enum OnStart {
+    Answers,
+    /// Gives `EXTENSION` back to the budget, as a wait for the session's turn does.
+    Extends,
+    /// Runs until the budget's end, then times out.
+    Expires,
+}
+
+type Answer = fn(HookEventType) -> Result<DriverOutcome, DriverError>;
+
+/// The bound rule pass: it records each call and answers by event type.
+struct Passes {
+    calls: Mutex<Vec<Call>>,
+    answer: Answer,
+    start: OnStart,
+}
+
+impl Passes {
+    fn new(answer: Answer, start: OnStart) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            answer,
+            start,
+        })
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.calls
+            .lock()
+            .map(|calls| calls.clone())
+            .unwrap_or_default()
+    }
+
+    fn events(&self) -> Vec<HookEventType> {
+        self.calls().into_iter().map(|call| call.event).collect()
+    }
+}
+
+impl RuleDriver for Passes {
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.evaluate_within(input, None)
+    }
+
+    fn evaluate_within<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+        budget: Option<&'a BlockingBudget>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        let event = input.event.event_type;
+        let deadline = input.deadline;
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.push(Call {
+                event,
+                budget: budget.map(|budget| std::ptr::from_ref(budget).addr()),
+                instant: budget.map(|budget| budget.instant(deadline)),
+                queries: input.session_queries.is_some(),
+            });
+        }
+        Box::pin(async move {
+            if event == HookEventType::SessionStart {
+                match self.start {
+                    OnStart::Answers => {}
+                    OnStart::Extends => {
+                        if let Some(budget) = budget {
+                            budget.extend(EXTENSION);
+                        }
+                    }
+                    OnStart::Expires => {
+                        let end = budget.map_or(deadline, |budget| budget.instant(deadline));
+                        tokio::time::sleep_until(end.into()).await;
+                        return Err(DriverError::DeadlineExceeded);
+                    }
+                }
+            }
+            (self.answer)(event)
+        })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        OutcomeSnapshot::new()
+    }
+}
+
+fn marker(key: &str) -> StagedEffects {
+    StagedEffects {
+        session_variables: Some(json!({ key: 1 })),
+        ..StagedEffects::default()
+    }
+}
+
+/// An allow that stages `startup_marker` for the synthetic start and `activity_marker` for
+/// any other hook.
+fn marking(event: HookEventType) -> Result<DriverOutcome, DriverError> {
+    let key = if event == HookEventType::SessionStart {
+        "startup_marker"
+    } else {
+        "activity_marker"
+    };
+    Ok(DriverOutcome {
+        staged_effects: marker(key),
+        ..decided(HookResponse::default())
+    })
+}
+
+/// The synthetic start blocks with `START_BLOCK` after staging `startup_marker`.
+fn blocking_start(event: HookEventType) -> Result<DriverOutcome, DriverError> {
+    if event != HookEventType::SessionStart {
+        return marking(event);
+    }
+    Ok(DriverOutcome {
+        staged_effects: marker("startup_marker"),
+        ..decided(HookResponse {
+            decision: HookDecision::Block,
+            reason: Some(START_BLOCK.to_owned()),
+            ..HookResponse::default()
+        })
+    })
+}
+
+/// The synthetic start's pass fails, and not by timing out.
+fn failing_start(event: HookEventType) -> Result<DriverOutcome, DriverError> {
+    if event == HookEventType::SessionStart {
+        return Err(DriverError::DefinitionsUnavailable);
+    }
+    marking(event)
+}
+
+fn failing(_event: HookEventType) -> Result<DriverOutcome, DriverError> {
+    Err(DriverError::DefinitionsUnavailable)
+}
+
+/// The webhook lane: each blocking call's event and deadline are recorded, and nothing is
+/// sent or broadcast.
+#[derive(Clone, Default)]
+struct Hooks(Arc<Mutex<Vec<(HookEventType, Instant)>>>);
+
+impl Hooks {
+    fn blocking_deadline(&self, event: HookEventType) -> Option<Instant> {
+        let calls = self.0.lock().ok()?;
+        calls
+            .iter()
+            .find(|(called, _)| *called == event)
+            .map(|(_, deadline)| *deadline)
+    }
+}
+
+impl Webhooks for Hooks {
+    fn blocking<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        if let Ok(mut calls) = self.0.lock() {
+            calls.push((event.event_type, deadline));
+        }
+        Box::pin(async { Ok(None) })
+    }
+
+    fn dispatch<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        _response: &'a HookResponse,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close(&self, _timeout: Duration) -> BoxFut<'_, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl HookBroadcast for Hooks {
+    fn broadcast<'a>(
+        &'a self,
+        _scope: &'a EpochScope,
+        _admission: Option<(&'a BoundSession, &'a SessionRow)>,
+        _event: &'a HookEvent,
+        _exported: &'a HookResponse,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+impl LaneOverrides for Hooks {
+    fn webhooks(&self) -> Option<WebhookPorts> {
+        Some(WebhookPorts {
+            broadcast: Arc::new(self.clone()),
+            webhooks: Arc::new(self.clone()),
+        })
+    }
+}
+
+type Outcome = Result<AdapterOutcome, AdapterExecutionError>;
+
+/// A hub holding the Claude session `SESSION`, whose start a help prompt deferred.
+struct Door {
+    hub: Hub,
+    hooks: Hooks,
+}
+
+impl Door {
+    fn new() -> Result<Self> {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+        hub.variables(SESSION, &json!({ DEFERRED: true }))?;
+        Ok(Self {
+            hub,
+            hooks: Hooks::default(),
+        })
+    }
+
+    /// The door's answer to `delivery`, over the bound pass `passes` and the receipt store
+    /// `receipts`.
+    fn deliver(
+        &self,
+        passes: &Arc<Passes>,
+        receipts: &Arc<Receipts>,
+        delivery: &Delivery,
+    ) -> Result<Outcome> {
+        let parts = Parts {
+            receipts: Some(receipts.clone()),
+            lanes: Some(Arc::new(self.hooks.clone())),
+            ..Parts::with(passes)
+        };
+        run(&binding(&self.hub, parts), delivery)
+    }
+
+    /// The session's stored deferral flag.
+    fn deferred(&self) -> Result<Value> {
+        let mut admin = connect_readwrite_without_grant(self.hub.database.url())?;
+        let row = admin.query_one(
+            "SELECT (variables -> $2)::text FROM session_variables
+             WHERE session_id = $1::text::uuid",
+            &[&SESSION, &DEFERRED],
+        )?;
+        let flag: Option<String> = row.get(0);
+        Ok(serde_json::from_str(
+            &flag.context("the session stores no deferral flag")?,
+        )?)
+    }
+}
+
+/// The session's next prompt, not a help prompt, admitted with `deadline`.
+fn prompt(hub: &Hub, deadline: Instant) -> Delivery {
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "hello",
+    });
+    Delivery::claude("user-prompt-submit", EpochScope::Local, input)
+        .header(SESSION)
+        .envelope(ENVELOPE)
+        .deadline(deadline)
+}
+
+/// Whether the door answered and refused nothing: a refused prompt carries a top-level block.
+fn answered(outcome: &Outcome) -> bool {
+    matches!(outcome, Ok(answer) if answer.response.get("decision").is_none())
+}
+
+/// The session variables each prepared receipt stages.
+fn staged_variables(receipts: &[Prepared]) -> Vec<Value> {
+    receipts
+        .iter()
+        .map(|receipt| receipt.staged_effects["session_variables"].clone())
+        .collect()
+}
+
+/// Condition 1 (session_materialize.py:131-147): the deferred start's rules and its blocking
+/// webhooks spend the prompt's one budget. Its pass runs through the door's driver with the
+/// session helpers, and the time it gives back is the prompt's too.
+#[test]
+fn a_deferred_start_spends_the_deliverys_one_budget() -> Result<()> {
+    let door = Door::new()?;
+    let passes = Passes::new(marking, OnStart::Extends);
+    let delivery = prompt(&door.hub, Instant::now() + HOOK);
+    let outcome = door.deliver(&passes, &Receipts::new(prepared), &delivery)?;
+
+    let calls = passes.calls();
+    assert_eq!(
+        passes.events(),
+        [HookEventType::SessionStart, HookEventType::BeforeAgent],
+        "the deferred start's pass runs ahead of the prompt's own"
+    );
+    let (start, activity) = (&calls[0], &calls[1]);
+    assert!(
+        start.budget.is_some() && start.budget == activity.budget,
+        "both passes spend one budget: {calls:?}"
+    );
+    assert!(start.queries, "the startup pass reads the session helpers");
+    let (Some(started), Some(acted)) = (start.instant, activity.instant) else {
+        anyhow::bail!("a pass read no budget: {calls:?}");
+    };
+    assert_eq!(
+        acted.duration_since(started),
+        EXTENSION,
+        "the time the startup pass gave back is the prompt's"
+    );
+    assert_eq!(
+        door.hooks.blocking_deadline(HookEventType::SessionStart),
+        Some(acted),
+        "the start's blocking webhooks stop where the shared budget ends"
+    );
+    assert!(answered(&outcome), "{outcome:?}");
+    Ok(())
+}
+
+/// Condition 2 (session_materialize.py:131-185, hooks.py:281-300): what the deferred start's
+/// pass stages lands once in the prompt's one receipt, with the prompt's own effects, and the
+/// start is no longer deferred.
+#[test]
+fn a_deferred_starts_staged_effects_land_in_the_deliverys_one_receipt() -> Result<()> {
+    let door = Door::new()?;
+    let passes = Passes::new(marking, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let delivery = prompt(&door.hub, Instant::now() + HOOK);
+    let outcome = door.deliver(&passes, &receipts, &delivery)?;
+
+    assert!(answered(&outcome), "answered, not refused: {outcome:?}");
+    let seen = receipts.seen();
+    assert_eq!(
+        seen.iter()
+            .map(|receipt| (receipt.session_id.as_str(), receipt.envelope_id.as_str()))
+            .collect::<Vec<_>>(),
+        [(SESSION, ENVELOPE)],
+        "the prompt prepares one receipt"
+    );
+    assert_eq!(
+        staged_variables(&seen),
+        [json!({"startup_marker": 1, "activity_marker": 1})],
+        "the receipt carries the start's effects once, with the prompt's own"
+    );
+    assert_eq!(
+        door.deferred()?,
+        json!(false),
+        "the start is no longer deferred"
+    );
+    Ok(())
+}
+
+/// session_materialize.py:131-145: a blocked deferred start answers the prompt with its block,
+/// still records what its pass staged, runs no activity pass, and stays deferred: Python
+/// returns before the clear at :185.
+#[test]
+fn a_blocked_deferred_start_still_records_what_it_staged() -> Result<()> {
+    let door = Door::new()?;
+    let passes = Passes::new(blocking_start, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let delivery = prompt(&door.hub, Instant::now() + HOOK);
+    let outcome = door.deliver(&passes, &receipts, &delivery)?;
+
+    let answer = outcome.as_ref().ok().map(|answer| {
+        (
+            answer.response.get("decision"),
+            answer.response.get("reason"),
+        )
+    });
+    assert_eq!(
+        answer,
+        Some((Some(&json!("block")), Some(&json!(START_BLOCK)))),
+        "the prompt is answered with the start's block: {outcome:?}"
+    );
+    assert_eq!(
+        staged_variables(&receipts.seen()),
+        [json!({"startup_marker": 1})],
+        "the one receipt carries what the blocked start staged, and no activity effect"
+    );
+    assert_eq!(
+        passes.events(),
+        [HookEventType::SessionStart],
+        "no activity pass runs"
+    );
+    assert_eq!(door.deferred()?, json!(true), "the start stays deferred");
+    Ok(())
+}
+
+/// rule_evaluator.py:185-203: a startup pass that fails, and not by timing out, decides
+/// nothing; the prompt's own pass runs and nothing of the failed pass reaches the receipt.
+/// A tool call's failed pass still blocks for safety (rule_evaluator.py:191-199), deferred
+/// start or not; the plain case is seam/rule_driver.rs
+/// `a_failed_rule_pass_is_never_an_allow_for_a_tool_call`.
+#[test]
+fn a_failing_deferred_start_rule_does_not_refuse_the_delivery() -> Result<()> {
+    let door = Door::new()?;
+    let passes = Passes::new(failing_start, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let delivery = prompt(&door.hub, Instant::now() + HOOK);
+    let outcome = door.deliver(&passes, &receipts, &delivery)?;
+
+    assert_eq!(
+        passes.events().first(),
+        Some(&HookEventType::SessionStart),
+        "the deferred start was attempted"
+    );
+    assert!(answered(&outcome), "not refused: {outcome:?}");
+    assert_eq!(
+        passes.events(),
+        [HookEventType::SessionStart, HookEventType::BeforeAgent],
+        "the prompt's own pass ran"
+    );
+    assert_eq!(
+        staged_variables(&receipts.seen()),
+        [json!({"activity_marker": 1})],
+        "the receipt carries only the prompt's own effects"
+    );
+    assert_eq!(
+        door.deferred()?,
+        json!(false),
+        "the start past its failed pass is no longer deferred (session_materialize.py:185)"
+    );
+
+    door.hub.variables(SESSION, &json!({ DEFERRED: true }))?;
+    let tool_passes = Passes::new(failing, OnStart::Answers);
+    let tool = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&door.hub.project_dir),
+    )
+    .header(SESSION)
+    .envelope(ENVELOPE);
+    let outcome = door.deliver(&tool_passes, &Receipts::new(no_receipt), &tool)?;
+    let output = outcome
+        .as_ref()
+        .ok()
+        .and_then(|answer| answer.response.get("hookSpecificOutput"));
+    assert_eq!(
+        output.map(|output| (
+            output.get("permissionDecision"),
+            output.get("permissionDecisionReason")
+        )),
+        Some((Some(&json!("deny")), Some(&json!(SAFETY)))),
+        "a failed tool pass blocks for safety: {outcome:?}"
+    );
+    assert_eq!(
+        tool_passes.events(),
+        [HookEventType::BeforeTool],
+        "a tool call runs no deferred start"
+    );
+    Ok(())
+}
+
+/// hook_manager.py:490-497: a deferred start whose pass runs out its deadline is a handler
+/// error, not a refusal. The prompt is allowed with the reason "Handler error: ..." and its
+/// own pass is skipped (rule_evaluator.py:185-189 re-raises the timeout; gingress
+/// sessions/activation.rs:97-104). Claude renders no reason on an allowed prompt, so the
+/// answer is compared with Claude's rendering of that response.
+#[test]
+fn a_deferred_start_rule_timeout_answers_a_handler_error() -> Result<()> {
+    let door = Door::new()?;
+    let passes = Passes::new(marking, OnStart::Expires);
+    let receipts = Receipts::new(prepared);
+    let deadline = Instant::now() + EXTENSION;
+    let outcome = door.deliver(&passes, &receipts, &prompt(&door.hub, deadline))?;
+
+    assert_eq!(
+        passes.events().first(),
+        Some(&HookEventType::SessionStart),
+        "the deferred start was attempted"
+    );
+    assert!(
+        Instant::now() >= deadline,
+        "the startup pass ran to its deadline"
+    );
+    assert!(answered(&outcome), "not refused: {outcome:?}");
+    let mut response = outcome
+        .map_err(|error| anyhow::anyhow!("refused: {error:?}"))?
+        .response;
+    response.remove("_gobby_delivery_receipt");
+    assert_eq!(
+        response,
+        claude_render_for(
+            "user-prompt-submit",
+            HookResponse {
+                reason: Some("Handler error: DeadlineExceeded".to_owned()),
+                ..HookResponse::default()
+            }
+        ),
+        "the prompt is allowed as a handler error"
+    );
+    assert_eq!(
+        passes.events(),
+        [HookEventType::SessionStart],
+        "the prompt's own pass is skipped"
+    );
+    assert!(
+        staged_variables(&receipts.seen())
+            .iter()
+            .all(|variables| variables.get("startup_marker").is_none()),
+        "no receipt carries a startup effect"
+    );
+    Ok(())
+}
+
+/// A machine other than the hub.
+const FOREIGN: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1c";
+
+/// The session's next prompt as `prompt`, with `header` in place of the session header.
+fn prompt_with(hub: &Hub, header: Option<&str>) -> Delivery {
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "hello",
+    });
+    let delivery = Delivery::claude("user-prompt-submit", EpochScope::Local, input)
+        .envelope(ENVELOPE)
+        .deadline(Instant::now() + HOOK);
+    match header {
+        Some(header) => delivery.header(header),
+        None => delivery,
+    }
+}
+
+/// Whether any prepared receipt carries a startup effect.
+fn carries_startup(receipts: &Receipts) -> bool {
+    staged_variables(&receipts.seen())
+        .iter()
+        .any(|variables| variables.get("startup_marker").is_some())
+}
+
+/// P2 (a): a session the door refuses for the delivery starts nothing and writes nothing, whether
+/// a help prompt deferred its start or the delivery just materialized it. This is stricter than
+/// Python, which starts any session its lookup materialized (hook_manager.py:487-489), and the
+/// same refusal the door's live pass applies (settle_session).
+#[test]
+fn a_session_the_door_refuses_starts_nothing() -> Result<()> {
+    let door = Door::new()?;
+    let passes = Passes::new(marking, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let delivery = prompt_with(&door.hub, Some("not-a-session-uuid"));
+    let outcome = door.deliver(&passes, &receipts, &delivery)?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(
+        !passes.events().contains(&HookEventType::SessionStart),
+        "no deferred start runs: {:?}",
+        passes.events()
+    );
+    assert!(
+        !carries_startup(&receipts),
+        "no receipt carries a startup effect"
+    );
+    assert_eq!(door.deferred()?, json!(true), "the start stays deferred");
+
+    let fresh = Hub::new(Some(HUB))?;
+    let passes = Passes::new(marking, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let tool = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&fresh.project_dir),
+    )
+    .header("not-a-session-uuid")
+    .envelope(ENVELOPE);
+    let parts = Parts {
+        receipts: Some(receipts.clone()),
+        ..Parts::with(&passes)
+    };
+    let outcome = run(&binding(&fresh, parts), &tool)?;
+    assert_eq!(outcome.as_ref().map(|outcome| outcome.evaluated), Ok(false));
+    assert_eq!(
+        passes.events(),
+        [HookEventType::BeforeTool],
+        "a just-materialized session the door refuses gets no start"
+    );
+    assert!(
+        !carries_startup(&receipts),
+        "no receipt carries a startup effect"
+    );
+    Ok(())
+}
+
+/// P2 (b): with no bound row and no header, a local delivery adopts the hub's own row, and its
+/// deferred start runs and settles in the delivery's one receipt.
+#[test]
+fn an_adoptable_hub_session_starts_and_settles_in_the_receipt() -> Result<()> {
+    let door = Door::new()?;
+    let passes = Passes::new(marking, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let outcome = door.deliver(&passes, &receipts, &prompt_with(&door.hub, None))?;
+    assert!(answered(&outcome), "{outcome:?}");
+    assert_eq!(
+        passes.events(),
+        [HookEventType::SessionStart, HookEventType::BeforeAgent]
+    );
+    let seen = receipts.seen();
+    assert_eq!(
+        seen.iter()
+            .map(|receipt| receipt.session_id.as_str())
+            .collect::<Vec<_>>(),
+        [SESSION],
+        "one receipt, for the adopted session"
+    );
+    assert_eq!(
+        staged_variables(&seen),
+        [json!({"startup_marker": 1, "activity_marker": 1})]
+    );
+    assert_eq!(door.deferred()?, json!(false));
+    Ok(())
+}
+
+/// P2 (e): a row of another machine is never adopted for a start, even when the header names it
+/// (hook_execution.rs `a_foreign_machine_session_row_is_not_the_pass_session` pins the live pass).
+#[test]
+fn a_foreign_machine_session_is_not_started() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "INSERT INTO machines (id, owner_user_id) VALUES ($1::text::uuid, $2::text::uuid)",
+        &[&FOREIGN, &OWNER],
+    )?;
+    hub.session(SESSION, EXTERNAL, FOREIGN, "claude", PROJECT)?;
+    hub.variables(SESSION, &json!({ DEFERRED: true }))?;
+    let door = Door {
+        hub,
+        hooks: Hooks::default(),
+    };
+    let passes = Passes::new(marking, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let delivery = prompt(&door.hub, Instant::now() + HOOK);
+    let outcome = door.deliver(&passes, &receipts, &delivery)?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(
+        !passes.events().contains(&HookEventType::SessionStart),
+        "no deferred start runs: {:?}",
+        passes.events()
+    );
+    assert!(
+        !carries_startup(&receipts),
+        "no receipt carries a startup effect"
+    );
+    assert_eq!(door.deferred()?, json!(true), "the start stays deferred");
+    Ok(())
+}

@@ -5630,7 +5630,9 @@ fn a_cwd_marker_without_a_bound_writer_is_unavailable() -> Result<()> {
 type Answered = Result<AdapterOutcome, AdapterExecutionError>;
 
 /// Only a hub cwd-marker resolution registers. Every other resolution leaves the writer
-/// alone; it answers the same with no writer bound, and both answers are returned.
+/// alone; it answers the same with no writer bound, and both answers are returned. A first
+/// run that materializes a session also starts it, so its answer carries the startup
+/// banner the second run, on the now-known session, does not (hook_manager.py:677-685).
 fn never_registers(
     hub: &Hub,
     scope: EpochScope,
@@ -5646,12 +5648,39 @@ fn never_registers(
     }
     let bound = run(&binding(hub, with_checkouts(&pass, &checkouts)), &delivery)?;
     assert_eq!(checkouts.seen(), Vec::<Registration>::new());
+    let materialized = connect_readwrite_without_grant(hub.database.url())?.query(
+        "SELECT s.id::text, p.name, s.seq_num FROM sessions s
+         JOIN projects p ON p.id = s.project_id WHERE s.id::text IS DISTINCT FROM $1",
+        &[&session],
+    )?;
+    ensure!(
+        materialized.len() <= 1,
+        "one run materializes at most one session"
+    );
     let parts = Parts {
         checkouts: None,
         ..Parts::with(&pass)
     };
     let unbound = run(&binding(hub, parts), &delivery)?;
-    assert_eq!(bound, unbound);
+    let mut started = unbound.clone();
+    if let (Some(row), Ok(outcome)) = (materialized.first(), started.as_mut()) {
+        let id: String = row.get(0);
+        let name: String = row.get(1);
+        let banner = match row.get::<_, Option<i32>>(2) {
+            Some(seq) => format!("\nGobby Session ID: {name}#{seq} ({id})"),
+            None => format!("\nGobby Session ID: {id}"),
+        };
+        // The pass's own message would win over the banner (hook_manager.py:677-685).
+        ensure!(
+            !outcome.response.contains_key("systemMessage"),
+            "the unbound answer carries no message of its own: {:?}",
+            outcome.response
+        );
+        outcome
+            .response
+            .insert("systemMessage".to_owned(), json!(banner));
+    }
+    assert_eq!(bound, started);
     Ok([bound, unbound])
 }
 

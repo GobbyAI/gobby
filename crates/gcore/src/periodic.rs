@@ -1,5 +1,6 @@
 //! The native periodic step seam the daemon's driver and its family crates share.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -68,6 +69,9 @@ pub struct NativeContext<'a> {
     /// The daemon's family context: the configuration epoch and typed service lookup.
     /// `None` when the lease was built without one.
     pub family: Option<&'a FamilyContext>,
+    /// The families the lease runs Native, the same set that gates which family steps bind.
+    /// `None` when the lease supplied none.
+    pub native_families: Option<&'a BTreeSet<&'static str>>,
     /// The wall clock the step's attempts anchor to. `None` when the lease supplied none.
     pub clock: Option<fn() -> SystemTime>,
 }

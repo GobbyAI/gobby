@@ -3244,6 +3244,7 @@ dependencies = [
  "regex",
  "reqwest",
  "ring",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

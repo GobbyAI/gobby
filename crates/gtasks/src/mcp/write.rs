@@ -261,20 +261,6 @@ pub(super) fn claim_candidate(
                 claim_task(pool, activity.clone(), claim_probe.clone(), context, args)
             },
         ),
-        tool::<LinkTaskToSession, _, _>(
-            pool,
-            "link_task_to_session",
-            LINK_TASK_TO_SESSION_DESCRIPTION,
-            LINK_TASK_TO_SESSION_BRIEF,
-            move |pool, context, args| link_task_to_session(pool, current_machine, context, args),
-        ),
-        tool::<ReopenTask, _, _>(
-            pool,
-            "reopen_task",
-            REOPEN_TASK_DESCRIPTION,
-            REOPEN_TASK_BRIEF,
-            move |pool, context, args| reopen_task(pool, current_machine, context, args),
-        ),
         tool::<EscalateTask, _, _>(
             pool,
             "escalate_task",
@@ -307,6 +293,29 @@ pub(super) fn claim_candidate(
     tools.extend(super::claim_transfer::tools(pool, current_machine, probe));
     tools.extend(super::delegate::tools(pool));
     tools
+}
+
+/// The claim candidate's `reopen_task`, which Python lists before `delete_task`.
+pub(super) fn reopen_candidate(pool: &Arc<Pool>, current_machine: Uuid) -> Vec<ToolDefinition> {
+    vec![tool::<ReopenTask, _, _>(
+        pool,
+        "reopen_task",
+        REOPEN_TASK_DESCRIPTION,
+        REOPEN_TASK_BRIEF,
+        move |pool, context, args| reopen_task(pool, current_machine, context, args),
+    )]
+}
+
+/// The claim candidate's `link_task_to_session`, which Python lists first among the session
+/// tools.
+pub(super) fn link_candidate(pool: &Arc<Pool>, current_machine: Uuid) -> Vec<ToolDefinition> {
+    vec![tool::<LinkTaskToSession, _, _>(
+        pool,
+        "link_task_to_session",
+        LINK_TASK_TO_SESSION_DESCRIPTION,
+        LINK_TASK_TO_SESSION_BRIEF,
+        move |pool, context, args| link_task_to_session(pool, current_machine, context, args),
+    )]
 }
 
 /// `confirm_claiming_session_activity` (`tasks/_claim_activity.py:15-37`). With no writer bound no

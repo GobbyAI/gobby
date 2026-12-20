@@ -14,7 +14,11 @@ use gobby_core::admission::grant::{GrantRequirement, RequiredCapability};
 use gobby_core::admission::{Admission, BrowserScope, ObjectScope};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FamilyContext;
+use gobby_core::family::websocket::WsFamilyPorts;
 use gobby_core::route_family::RouteFamily;
+
+use crate::attached::AttachedSpeech;
+use crate::ws::{VoiceWs, VoiceWsHostPort};
 
 pub mod api;
 pub mod attached;
@@ -120,5 +124,18 @@ where
 
     fn grant_requirements(&self) -> &'static [GrantRequirement] {
         GRANT_ROWS
+    }
+
+    fn websocket(&self, state: &S) -> WsFamilyPorts {
+        let context = Arc::<FamilyContext>::from_ref(state);
+        match (
+            context.extension::<AttachedSpeech>(),
+            context.extension::<VoiceWsHostPort>(),
+        ) {
+            (Some(attached), Some(host)) => {
+                Arc::new(VoiceWs::new(host.0.clone(), attached, None)).ports()
+            }
+            _ => WsFamilyPorts::default(),
+        }
     }
 }

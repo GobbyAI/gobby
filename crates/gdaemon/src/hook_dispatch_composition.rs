@@ -42,6 +42,7 @@ use gobby_workflows::{
     engine::driver::{
         DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject, RuleDriver,
     },
+    engine::receipt_effects::StagedEffects,
     event::{HookEvent, HookEventType, HookResponse},
 };
 use uuid::Uuid;
@@ -101,7 +102,13 @@ impl HookDispatchComposition<'_> {
         delivery: AdmittedDelivery<'a>,
         owners: DormantHookOwners<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        self.dispatch_inner(manager, delivery, Some(owners.activation), Some(owners))
+        self.dispatch_inner(
+            manager,
+            delivery,
+            Some(owners.activation),
+            Some(owners),
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -111,7 +118,7 @@ impl HookDispatchComposition<'_> {
         delivery: AdmittedDelivery<'a>,
         activation: &'a dyn SessionActivation,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        self.dispatch_inner(manager, delivery, Some(activation), None)
+        self.dispatch_inner(manager, delivery, Some(activation), None, None)
     }
 
     /// Restore transcript registrations for the dormant manager's processor.
@@ -135,7 +142,19 @@ impl HookDispatchComposition<'_> {
         manager: &'a HookManager,
         delivery: AdmittedDelivery<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        self.dispatch_inner(manager, delivery, None, None)
+        self.dispatch_inner(manager, delivery, None, None, None)
+    }
+
+    /// [`Self::dispatch`] for a caller that prepares the delivery's one receipt itself: the
+    /// effects that delivery would have settled under a receipt come back in `startup_out`
+    /// ([`HookManager::dispatch_carrying`]).
+    pub fn dispatch_carrying<'a>(
+        &'a self,
+        manager: &'a HookManager,
+        delivery: AdmittedDelivery<'a>,
+        startup_out: &'a mut StagedEffects,
+    ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
+        self.dispatch_inner(manager, delivery, None, None, Some(startup_out))
     }
 
     fn dispatch_inner<'a>(
@@ -144,6 +163,7 @@ impl HookDispatchComposition<'_> {
         delivery: AdmittedDelivery<'a>,
         activation: Option<&'a dyn SessionActivation>,
         owners: Option<DormantHookOwners<'a>>,
+        startup_out: Option<&'a mut StagedEffects>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
         let before_tool = delivery.event.event_type == HookEventType::BeforeTool;
         let deadline = delivery.deadline;
@@ -247,7 +267,10 @@ impl HookDispatchComposition<'_> {
                 deadline: delivery.deadline,
                 admission: &mut *delivery.admission,
             };
-            manager.dispatch(&ports, delivery).await
+            match startup_out {
+                Some(out) => manager.dispatch_carrying(&ports, delivery, out).await,
+                None => manager.dispatch(&ports, delivery).await,
+            }
         };
         if !before_tool {
             return Box::pin(dispatch);

@@ -158,6 +158,7 @@ fn native_cuts_match_the_loop_list() {
         home: Path::new("/unused"),
         fence: None,
         family: None,
+        native_families: None,
         clock: None,
     };
     let mut failures = Vec::new();

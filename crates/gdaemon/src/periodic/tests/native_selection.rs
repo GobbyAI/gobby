@@ -122,6 +122,7 @@ fn static_entry_creates_a_native_split() {
         home: Path::new("."),
         fence: None,
         family: None,
+        native_families: None,
         clock: None,
     })
     .expect("construct probe");
@@ -1394,6 +1395,7 @@ async fn registration_survives_relocation_without_restarting_the_job() {
             home: Path::new(locator),
             fence: None,
             family: None,
+            native_families: None,
             clock: None,
         };
         let cut = entry.cut.as_ref().expect("the fixture declares its cut");

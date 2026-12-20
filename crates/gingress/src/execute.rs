@@ -62,7 +62,19 @@ const ALREADY_PROCESSING: &str = "duplicate envelope already processing";
 /// The door's state: one admission table for the sessions it serves, live and replayed.
 #[derive(Default)]
 pub struct Door {
-    admission: Arc<Admission>,
+    admission: Arc<SessionAdmission>,
+}
+
+impl Door {
+    /// A door over an admission table the daemon also hands to the gateway's rule pass.
+    pub fn new(admission: Arc<SessionAdmission>) -> Self {
+        Self { admission }
+    }
+
+    /// The table this door admits its sessions through.
+    pub fn admission(&self) -> &Arc<SessionAdmission> {
+        &self.admission
+    }
 }
 
 /// Answers one hook delivery.
@@ -229,7 +241,7 @@ type Ran = (
 async fn run(
     pending: &mut Pending,
     renewal: Option<Renewal>,
-    slot: Option<Slot>,
+    slot: Option<SessionSlot>,
     execution: impl Future<Output = Result<AdapterOutcome, AdapterExecutionError>> + Send + 'static,
     deadline: Instant,
 ) -> Option<Ran> {
@@ -638,9 +650,18 @@ impl Drop for Renewal {
     }
 }
 
-/// Per-session admission: a session's hooks take the adapter one at a time.
+/// Per-session admission: a session's hooks take the adapter one at a time. The daemon
+/// shares one table between this door and the gateway's rule pass, so one CLI session has
+/// one FIFO across both.
+///
+/// A slot is held by a hook's rule pass and by a gateway policy pass. Nothing that runs
+/// inside a hook's rule pass may send a same-session call through the gateway's policy:
+/// it would wait on its own session's slot until its deadline. The rule pass's inline MCP
+/// calls dispatch below that policy and take no slot (security ruling R23319-C6V3, I1); the
+/// chunk that binds them carries the row proving an inline call takes no slot and makes no
+/// gateway call.
 #[derive(Default)]
-struct Admission {
+pub struct SessionAdmission {
     state: Mutex<Sessions>,
 }
 
@@ -688,7 +709,7 @@ struct Waiter {
 
 /// Owns a queue entry even if the request is dropped after notification.
 struct Waiting<'a> {
-    admission: &'a Admission,
+    admission: &'a SessionAdmission,
     session: &'a str,
     waiter: Option<Arc<Waiter>>,
 }
@@ -725,9 +746,10 @@ struct Holder {
     abandon_at: Instant,
 }
 
-/// A session's admission, held by the worker until its adapter run returns.
-struct Slot {
-    admission: Arc<Admission>,
+/// A session's admission, held until it is dropped: by a hook's worker until its adapter run
+/// returns, or by a gateway policy pass until it answers.
+pub struct SessionSlot {
+    admission: Arc<SessionAdmission>,
     session: String,
     generation: u64,
 }
@@ -736,10 +758,10 @@ struct Slot {
 /// slot. It frees the slot only while this delivery still holds it, so a second release, or
 /// the worker's end after an early release, gives up nothing. A delivery with no session
 /// holds no slot and releases nothing.
-struct AdmissionHandle(Option<(Arc<Admission>, String, u64)>);
+struct AdmissionHandle(Option<(Arc<SessionAdmission>, String, u64)>);
 
 impl AdmissionHandle {
-    fn of(slot: Option<&Slot>) -> Self {
+    fn of(slot: Option<&SessionSlot>) -> Self {
         Self(slot.map(|slot| {
             (
                 Arc::clone(&slot.admission),
@@ -759,16 +781,23 @@ impl AdmissionRelease for AdmissionHandle {
     }
 }
 
-impl Admission {
+impl SessionAdmission {
     /// Waits for the session's slot until `deadline`. A holder older than two timeouts is
     /// abandoned when a hook arrives or is woken, never at its abandon time, so a hook
     /// queued behind it times out on its own deadline.
-    async fn acquire(
+    ///
+    /// Every spelling of one session UUID shares that session's queue, because callers pass the
+    /// id as they received it (the door its header, the gateway its call context); text that is
+    /// not a UUID keys its queue as written.
+    pub async fn acquire(
         self: &Arc<Self>,
         session: &str,
         timeout: Duration,
         deadline: Instant,
-    ) -> Option<Slot> {
+    ) -> Option<SessionSlot> {
+        let key =
+            uuid::Uuid::parse_str(session).map_or_else(|_| session.to_owned(), |id| id.to_string());
+        let session = key.as_str();
         let mut waiting = Waiting {
             admission: self,
             session,
@@ -806,7 +835,7 @@ impl Admission {
                         abandon_at: now + timeout * ABANDON_TIMEOUTS,
                     });
                     sessions.next_generation += 1;
-                    return Some(Slot {
+                    return Some(SessionSlot {
                         admission: Arc::clone(self),
                         session: session.to_owned(),
                         generation,
@@ -851,7 +880,7 @@ impl Admission {
     }
 }
 
-impl Drop for Slot {
+impl Drop for SessionSlot {
     fn drop(&mut self) {
         self.admission
             .release_slot(&self.session, self.generation, true);

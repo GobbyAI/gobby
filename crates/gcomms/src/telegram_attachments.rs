@@ -325,7 +325,7 @@ fn too_large(max_bytes: u64) -> AdapterError {
 }
 
 fn store_error(error: std::io::Error) -> AdapterError {
-    AdapterError::Platform(format!(
+    AdapterError::Transient(format!(
         "could not store the Telegram attachment: {}",
         error.kind()
     ))
@@ -405,6 +405,13 @@ mod tests {
             assert!(!plain_relative_path(path), "{path:?}");
         }
         assert!(plain_relative_path("documents/123:tok.pdf"));
+    }
+
+    #[test]
+    fn local_storage_failure_is_retryable_but_provider_cap_is_not() {
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(store_error(error), AdapterError::Transient(_)));
+        assert!(matches!(too_large(16), AdapterError::Platform(_)));
     }
 
     #[test]
