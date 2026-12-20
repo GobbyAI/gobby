@@ -1,6 +1,7 @@
 //! A2 integration witnesses for the native daemon's Telegram composition.
 
 mod fixtures;
+mod keyboard_edit;
 mod session_lookup;
 
 use std::sync::Arc;
