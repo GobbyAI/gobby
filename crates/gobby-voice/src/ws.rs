@@ -131,7 +131,11 @@ pub struct VoiceWs {
 impl VoiceWs {
     /// The claim and lifecycle ports the front door registers for a Native Voice family.
     pub fn ports(self: Arc<Self>) -> WsFamilyPorts {
-        WsFamilyPorts::default()
+        WsFamilyPorts {
+            claims: Some(self.clone()),
+            lifecycle: Some(self),
+            conversation_ids: None,
+        }
     }
 
     /// Construct Voice's WebSocket handler with a trusted host and optional STT service.
