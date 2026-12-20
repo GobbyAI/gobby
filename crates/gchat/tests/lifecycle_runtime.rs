@@ -508,9 +508,12 @@ async fn stop_chat_evaluates_interrupt_user_stop_for_each_owned_turn() {
     assert_eq!(interrupts(&fixture.log), expected, "all");
 }
 
-/// C5 (FAIL at RED). Clearing, deleting and a caller reset each evaluate SessionEnd for the
-/// conversation's live session. Python: _session.py:696. Rust: clean_turn ws_turn.rs:486
-/// [clear, delete]; end_live_session caller_turn.rs:226 [caller reset].
+/// C5 (FAIL at RED). Clearing and deleting each evaluate SessionEnd for the conversation's live
+/// session; a caller reset evaluates none. Python: _session.py:696, fired only from clear,
+/// delete, idle cleanup and shutdown (session_lifecycle.py:134, :180, :241; server.py:768);
+/// reset_chat_session (_streaming.py:442-448) only stops the runtime (chat_session.py:444),
+/// lead 7775dccb. Rust: clean_turn ws_turn.rs:486 [clear, delete]; end_live_session
+/// caller_turn.rs:226 [caller reset].
 #[tokio::test]
 async fn clear_and_delete_evaluate_session_end() {
     let session_ends = |log: &Log| -> Vec<Uuid> {
@@ -543,7 +546,11 @@ async fn clear_and_delete_evaluate_session_end() {
             .await,
         Ok(true)
     );
-    assert_eq!(session_ends(&fixture.log), [id(SESSION)], "caller reset");
+    assert_eq!(
+        session_ends(&fixture.log),
+        Vec::<Uuid>::new(),
+        "caller reset"
+    );
 }
 
 /// The decision host: a plan approval resolves the plan, every other decision is quiet.

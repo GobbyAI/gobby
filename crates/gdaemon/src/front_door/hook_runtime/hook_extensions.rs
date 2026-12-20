@@ -16,6 +16,7 @@ use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome, AdmittedDelivery,
 };
 use gobby_workflows::engine::native_driver::RuleHelpers;
+use gobby_workflows::engine::receipt_effects::StagedEffects;
 use uuid::Uuid;
 
 use super::super::hook_execution::{
@@ -63,6 +64,12 @@ pub struct HookDoor {
 }
 
 impl HookDoor {
+    /// The door's execution as the web-chat lifecycle port reads it: lazily, through the adapter
+    /// port's own slot, so it answers unbound until [`Self::bind`] and again once this door drops.
+    pub fn lifecycle_execution(&self) -> Arc<dyn AdapterExecution> {
+        Arc::new(AdapterExecutionSlot(Arc::clone(&self.slot)))
+    }
+
     /// Fills the adapter execution port from the final family context. The first fill stays.
     pub fn bind(&self, context: &FamilyContext) {
         let bound = self
@@ -96,6 +103,22 @@ impl AdapterExecution for AdapterExecutionSlot {
         Box::pin(async move {
             match bound {
                 Some(execution) => execution.execute(delivery).await,
+                None => Err(AdapterExecutionError::Unavailable {
+                    message: "adapter execution is not bound".to_owned(),
+                }),
+            }
+        })
+    }
+
+    fn execute_lifecycle(
+        &self,
+        delivery: AdmittedDelivery,
+        trusted_session: Uuid,
+    ) -> BoxFut<'_, Result<(AdapterOutcome, Option<StagedEffects>), AdapterExecutionError>> {
+        let bound = self.0.get().and_then(Weak::upgrade);
+        Box::pin(async move {
+            match bound {
+                Some(execution) => execution.execute_lifecycle(delivery, trusted_session).await,
                 None => Err(AdapterExecutionError::Unavailable {
                     message: "adapter execution is not bound".to_owned(),
                 }),

@@ -74,18 +74,14 @@ pub struct ChatRuntime {
     pub(crate) reconnect_host: Option<Arc<dyn crate::ws_reconnect::ReconnectHost>>,
     pub(crate) turn_host: Option<Arc<dyn TurnHost>>,
     pub(crate) speech: Option<Arc<dyn crate::speech::ChatSpeech>>,
+    /// The hook pipeline's lifecycle port, evaluated at each web-chat lifecycle moment.
+    pub(crate) lifecycle: Option<Arc<dyn crate::lifecycle::LifecyclePort>>,
     pub(crate) observation: ObserveRuntime,
 }
 
 impl ChatRuntime {
     pub(crate) fn state(&self) -> MutexGuard<'_, ChatState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The hook pipeline's lifecycle port, evaluated at each lifecycle moment of a turn.
-    /// RED stub: the port is not stored yet.
-    pub fn with_lifecycle(self, _lifecycle: Arc<dyn crate::lifecycle::LifecyclePort>) -> Self {
-        self
     }
 
     /// Store a newly opened conversation without replacing an existing binding.

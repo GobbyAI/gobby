@@ -18,6 +18,7 @@ use gobby_chat::lifecycle::{
 };
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::TransactionError;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::lanes::DoorLifecycle;
 use gobby_ingress::adapter_execution::{
@@ -717,6 +718,102 @@ fn a_receipt_re_presented_after_a_lost_reply_settles_once() -> Result<()> {
     );
     assert_eq!(settlement_rows(&hub)?, before, "still no second commit");
     Ok(())
+}
+
+/// L-5256b, an unknown COMMIT outcome: the settling connection is ended while it commits, so
+/// the outcome is never observed. The receipt is refused from then on, through `settle` and
+/// `acknowledge_prompt`, stays owed to its caller, and its payload is never applied again, even
+/// once a commit would succeed (lead a49f789b; the fault is the one in gruntime config_write's
+/// indeterminate_commit_is_reported). The row witnesses the boundary: the fault fires at the
+/// settlement's COMMIT, the server keeps nothing, and the pool reports the same fault as
+/// `IndeterminateCommit`, so the refusal follows from that outcome and no known rollback
+/// (lead d898d3f6; R23417-5256-R3-RUN-HOLD).
+#[test]
+fn a_settlement_whose_commit_outcome_is_unknown_is_never_applied_again() -> Result<()> {
+    let hub = acknowledgement_hub()?;
+    let port = door_port(&hub, staging_own)?;
+    let mut delivery = issued(&port, SESSION)?
+        .ok_or_else(|| anyhow!("the door issues the BeforeAgent prompt delivery"))?;
+    connect_readwrite_without_grant(hub.database.url())?.batch_execute(
+        "CREATE SEQUENCE synthetic_lose_connection_fired;
+         CREATE FUNCTION synthetic_lose_connection() RETURNS trigger LANGUAGE plpgsql
+         SECURITY DEFINER AS $$ BEGIN
+             PERFORM nextval('synthetic_lose_connection_fired');
+             PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL;
+         END $$;
+         CREATE CONSTRAINT TRIGGER synthetic_lose_connection AFTER UPDATE ON inter_session_messages
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+         EXECUTE FUNCTION synthetic_lose_connection();",
+    )?;
+    let untouched = settlement_rows(&hub)?;
+    let receipt = delivery
+        .pending()
+        .ok_or_else(|| anyhow!("an issued delivery is pending"))?;
+    assert_eq!(
+        settle(&port, receipt)?,
+        Err(LifecycleError::Unavailable),
+        "the commit outcome is unknown"
+    );
+    // The boundary: the settlement reached COMMIT, where the deferred trigger fired and ended
+    // its connection, and the server kept none of it.
+    assert_eq!(
+        fault_fired(&hub)?,
+        1,
+        "the settlement's COMMIT fired the fault"
+    );
+    assert_eq!(
+        settlement_rows(&hub)?,
+        untouched,
+        "the server rolled it back"
+    );
+    // The pool reports this fault as an unknown COMMIT outcome, never a known rejection.
+    let other = OTHER_MESSAGE;
+    let probe = runtime()?.block_on(hub.pool.transaction(
+        None,
+        async |tx| -> Result<u64, TransactionError> {
+            tx.execute(
+                "UPDATE inter_session_messages SET delivered_at = now() WHERE id::text = $1",
+                &[&other],
+            )
+            .await
+        },
+    ));
+    assert!(
+        matches!(probe, Err(TransactionError::IndeterminateCommit(_))),
+        "the fault is an IndeterminateCommit: {probe:?}"
+    );
+    assert_eq!(fault_fired(&hub)?, 2, "the probe's COMMIT fired the fault");
+
+    // From here a commit would succeed, so a second settlement would show in the rows.
+    connect_readwrite_without_grant(hub.database.url())?.batch_execute(
+        "DROP TRIGGER synthetic_lose_connection ON inter_session_messages;
+         DROP FUNCTION synthetic_lose_connection();
+         DROP SEQUENCE synthetic_lose_connection_fired;",
+    )?;
+    let before = settlement_rows(&hub)?;
+    let receipt = delivery
+        .pending()
+        .ok_or_else(|| anyhow!("the unsettled delivery is still owed"))?;
+    assert_eq!(
+        settle(&port, receipt)?,
+        Err(LifecycleError::Unavailable),
+        "the re-presented receipt is refused"
+    );
+    assert!(acknowledge(&port, &mut delivery)?.is_err(), "the retry");
+    assert!(delivery.pending().is_some(), "the delivery stays owed");
+    assert_eq!(settlement_rows(&hub)?, before, "nothing is applied again");
+    Ok(())
+}
+
+/// How many times the synthetic COMMIT fault has fired; its sequence outlives each rollback.
+fn fault_fired(hub: &Hub) -> Result<i64> {
+    Ok(connect_readwrite_without_grant(hub.database.url())?
+        .query_one(
+            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END
+             FROM synthetic_lose_connection_fired",
+            &[],
+        )?
+        .get(0))
 }
 
 /// Puts the settlement sentinels back: every message undelivered and every variable empty.

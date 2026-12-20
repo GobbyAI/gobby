@@ -17,6 +17,10 @@ use gobby_workflows::event::{HookEvent, HookResponse};
 use super::LaneHandles;
 use crate::mcp::registry_hook::NativeToolsSlot;
 
+mod terminal;
+
+pub(in crate::front_door::hook_execution) use terminal::LaneTerminal;
+
 pub(super) fn bind(handles: &LaneHandles) -> Arc<dyn PreparationOwner + Send + Sync> {
     Arc::new(LanePreparation {
         tools: NativeToolsSlot::clone(&handles.tools),

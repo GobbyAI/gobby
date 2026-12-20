@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
+use gobby_chat::lifecycle::LifecyclePort;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{ContextParts, Extensions, FamilyContext};
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
@@ -18,7 +19,7 @@ use gobby_sessions::transcript_service::TranscriptHost;
 use tokio::runtime::Handle;
 
 use crate::admin_lifecycle::ports::AdminLifecyclePorts;
-use crate::front_door::hook_execution::lanes::{Interactions, LaneHandles};
+use crate::front_door::hook_execution::lanes::{DoorLifecycle, Interactions, LaneHandles};
 use crate::front_door::hook_runtime::gateway_slot;
 use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions,
@@ -228,8 +229,19 @@ fn recovery_steps(_ctx: &FamilyContext, _parts: &mut ContextParts) -> Option<Arc
     None
 }
 
-/// The lifecycle feeds the bound door serves. Unbound: none.
-fn lifecycle_feeds(_ctx: &FamilyContext, _parts: &mut ContextParts, _door: &HookDoor) {}
+/// The lifecycle feeds the bound door serves: the web-chat lifecycle port over the door's own
+/// execution, read lazily through its slot, for the hub's own machine.
+fn lifecycle_feeds(ctx: &FamilyContext, parts: &mut ContextParts, door: &HookDoor) {
+    let hub = gobby_core::machine::read_machine_id_from_home(&parts.home)
+        .ok()
+        .and_then(|id| id.parse().ok());
+    let (Some(pool), Some(hub)) = (ctx.serve_pool(), hub) else {
+        return;
+    };
+    let port: Arc<dyn LifecyclePort> =
+        Arc::new(DoorLifecycle::new(door.lifecycle_execution(), pool, hub));
+    parts.extensions.insert(port);
+}
 
 /// The pending interactions the bound door holds open. Unbound: none.
 async fn interactions(

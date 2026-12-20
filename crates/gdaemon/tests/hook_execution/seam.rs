@@ -236,7 +236,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "use {PromptEffects, effects}",
         "use LaneToolServices",
         "struct Lanes",
-        "use ObservationLane",
+        "use {DoorLifecycle, ObservationLane}",
         "trait PendingReceiptSweep",
         "struct PromptPorts",
         "trait RuleBypass",
@@ -510,7 +510,7 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
     let flat = squeezed(&door);
     for signature in [
         "fnrecovery_steps(_ctx:&FamilyContext,_parts:&mutContextParts)->Option<Arc<HubInboxDrain>>{None}",
-        "fnlifecycle_feeds(_ctx:&FamilyContext,_parts:&mutContextParts,_door:&HookDoor){}",
+        "fnlifecycle_feeds(ctx:&FamilyContext,parts:&mutContextParts,door:&HookDoor){",
         "asyncfninteractions(_ctx:&FamilyContext,_parts:&mutContextParts)->Option<Arc<dynInteractions>>{None}",
         "asyncfnstop_recovery(_drain:Option<Arc<HubInboxDrain>>){}",
         "pub(super)fnbind(ctx:&FamilyContext)->Option<ServedDoor>",

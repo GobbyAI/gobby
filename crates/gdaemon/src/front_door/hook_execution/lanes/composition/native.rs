@@ -1,6 +1,7 @@
-//! The door's handlers for one delivery. The stop family, BeforeAgent and the two worktree
-//! hooks run their native handlers; every other family answers as [`UnboundHandlers`] until its
-//! lane binds it.
+//! The door's handlers for one delivery. The stop family, BeforeAgent, the two worktree hooks
+//! and the observation arm (the neutral events, the model reports and the permission events)
+//! run their native handlers; every other family answers as [`UnboundHandlers`] until its lane
+//! binds it.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -14,6 +15,7 @@ use gobby_ingress::seams::{HandlerError, HookHandlers};
 use gobby_ingress::sessions::coordinator::register_startup;
 use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::model::SessionRow;
+use gobby_sessions::status_sink_from;
 use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::Value;
 use uuid::Uuid;
@@ -29,6 +31,7 @@ use crate::hook_handlers::composer::agent_ports::{
 };
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::composer::stop_ports::{NativeStop, StopBinding};
+use crate::hook_handlers::observation;
 use crate::hook_handlers::session_start::materialize::LifecycleRow;
 use crate::hook_handlers::session_start::response::StartEffect;
 use crate::hook_handlers::session_start::response::native::SessionStartRuntime;
@@ -245,6 +248,51 @@ impl DoorHandlers<'_> {
         .map_err(|_| failed())
     }
 
+    /// An observation event, a model report or a permission event, through the lane's native
+    /// observation ports for the bound row (composer.rs `DormantHookHandlers`, the same table).
+    async fn observation(&self, event: &mut HookEvent) -> Result<HookResponse, HandlerError> {
+        use HookEventType::*;
+        let handles = &self.lanes.handles;
+        // The status sink the turns lane builds: published, handed to the status worker, and
+        // fencing the activity pulse.
+        let status = status_sink_from(
+            Arc::clone(&handles.publisher),
+            Some(Arc::clone(&handles.status)),
+            Some(Arc::clone(&handles.activity)),
+        );
+        let ports = self.lanes.observation().ports(
+            self.rows,
+            &status,
+            self.row().map(wake_binding),
+            &UnboundModels,
+        );
+        match event.event_type {
+            Setup => observation::setup(event, &ports).await,
+            UserPromptExpansion => observation::user_prompt_expansion(event, &ports).await,
+            BeforeToolSelection => observation::before_tool_selection(event, &ports).await,
+            PostToolBatch => observation::post_tool_batch(event, &ports).await,
+            BeforeModel => observation::before_model(event, &ports).await,
+            AfterModel => observation::after_model(event, &ports).await,
+            PreModelSwitch => observation::pre_model_switch(event, &ports).await,
+            PostModelSwitch => observation::post_model_switch(event, &ports).await,
+            PermissionRequest => observation::permission_request(event, &ports).await,
+            PermissionDenied => observation::permission_denied(event, &ports).await,
+            Notification => observation::notification(event, &ports).await,
+            MessageDisplay => observation::message_display(event, &ports).await,
+            DirectoryAdded => observation::directory_added(event, &ports).await,
+            TaskCreated => observation::task_created(event, &ports).await,
+            TaskCompleted => observation::task_completed(event, &ports).await,
+            TeammateIdle => observation::teammate_idle(event, &ports).await,
+            InstructionsLoaded => observation::instructions_loaded(event, &ports).await,
+            ConfigChange => observation::config_change(event, &ports).await,
+            CwdChanged => observation::cwd_changed(event, &ports).await,
+            FileChanged => observation::file_changed(event, &ports).await,
+            Elicitation => observation::elicitation(event, &ports).await,
+            ElicitationResult => observation::elicitation_result(event, &ports).await,
+            _ => self.rest.handle_event(event).await,
+        }
+    }
+
     async fn worktree(&self, event: &mut HookEvent) -> Result<HookResponse, HandlerError> {
         let repository = self.repository(event).await?;
         let owner = Owner {
@@ -312,7 +360,12 @@ impl HookHandlers for DoorHandlers<'_> {
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
         Box::pin(async move {
             use HookEventType::{
-                BeforeAgent, Interrupt, Stop, StopFailure, WorktreeCreate, WorktreeRemove,
+                AfterModel, BeforeAgent, BeforeModel, BeforeToolSelection, ConfigChange,
+                CwdChanged, DirectoryAdded, Elicitation, ElicitationResult, FileChanged,
+                InstructionsLoaded, Interrupt, MessageDisplay, Notification, PermissionDenied,
+                PermissionRequest, PostModelSwitch, PostToolBatch, PreModelSwitch, Setup, Stop,
+                StopFailure, TaskCompleted, TaskCreated, TeammateIdle, UserPromptExpansion,
+                WorktreeCreate, WorktreeRemove,
             };
             if let Some(refused) = refusal(event, !self.local) {
                 return Ok(refused);
@@ -323,6 +376,13 @@ impl HookHandlers for DoorHandlers<'_> {
                 StopFailure => stop::stop_failure(event, &self.stop()?).await,
                 BeforeAgent => self.before_agent(event).await,
                 WorktreeCreate | WorktreeRemove => self.worktree(event).await,
+                Setup | UserPromptExpansion | BeforeToolSelection | PostToolBatch | BeforeModel
+                | AfterModel | PreModelSwitch | PostModelSwitch | PermissionRequest
+                | PermissionDenied | Notification | MessageDisplay | DirectoryAdded
+                | TaskCreated | TaskCompleted | TeammateIdle | InstructionsLoaded
+                | ConfigChange | CwdChanged | FileChanged | Elicitation | ElicitationResult => {
+                    self.observation(event).await
+                }
                 _ => self.rest.handle_event(event).await,
             }
         })

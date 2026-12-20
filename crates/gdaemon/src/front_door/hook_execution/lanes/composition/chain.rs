@@ -16,10 +16,10 @@ use gobby_ingress::pipeline::ordering::{
 };
 use gobby_ingress::pipeline::project::{ProjectCheckout, ProjectReads, ProjectSession};
 use gobby_ingress::seams::{HandlerError, HookHandlers};
-use gobby_ingress::sessions::lookup::{BindingRow, TerminalChecks};
 use gobby_sessions::hook_rows::HookRows;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
+use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot,
     PassProject, RuleDriver,
@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 use super::super::super::{RulePass, row_binding};
 use super::super::Lanes;
+use super::super::preparation::LaneTerminal;
 use super::super::session_start::deferred_startup;
 use super::DeliveryOwners;
 use super::native::DoorHandlers;
@@ -40,6 +41,7 @@ use crate::front_door::hook_runtime::helper_queries::HookRuleHelperQueries;
 use crate::front_door::hook_runtime::policy::reconcile_ahead;
 use crate::hook_deferred_activation::StartupAdmission;
 use crate::hook_definition_reads::hook_definition_reads;
+use crate::hook_dispatch_composition::LaneHookOwners;
 use crate::hook_rule_queries::HookRuleSessionQueries;
 
 /// No readiness check: every delivery finds the daemon ready.
@@ -64,24 +66,6 @@ impl HealthMonitor for UnboundHealth {
 
     fn restart_source(&self, _max_age: Duration) -> Result<Option<String>, DispatchError> {
         Ok(None)
-    }
-}
-
-/// No terminal check: no recorded process is taken for a live one. The end lane binds the real
-/// checks no later than its end services.
-pub(in crate::front_door::hook_execution) struct UnboundTerminal;
-
-impl TerminalChecks for UnboundTerminal {
-    fn recorded_process_is_alive<'a>(&'a self, _row: &'a BindingRow) -> BoxFut<'a, bool> {
-        Box::pin(async { false })
-    }
-
-    fn sender_belongs_to_seat<'a>(
-        &'a self,
-        _event: &'a HookEvent,
-        _row: &'a BindingRow,
-    ) -> BoxFut<'a, bool> {
-        Box::pin(async { false })
     }
 }
 
@@ -599,7 +583,7 @@ impl Lanes {
         let mut composition = self.composition(DeliveryOwners {
             rows,
             project: PassProject::Project(project),
-            terminal: &UnboundTerminal,
+            terminal: &LaneTerminal,
             refs: None,
             project_reads: &PinnedProject,
             health: &UnboundHealth,
@@ -617,9 +601,20 @@ impl Lanes {
             live: &held.live,
         };
         composition.observers = &observers;
+        let epoch = self.handles.config.borrow().clone();
+        let folders = TranscriptFolders::new(&self.handles.user_home, Some(&epoch));
+        let owners = LaneHookOwners {
+            // Only a local hook's transcript is this host's to read.
+            processor: self
+                .processor()
+                .map(|processor| &**processor)
+                .filter(|_| matches!(scope, EpochScope::Local)),
+            activity_pulse: &self.handles.activity,
+            transcript_folders: &folders,
+        };
         let mut carried = StagedEffects::default();
         let response = composition
-            .dispatch_carrying(
+            .dispatch_with_lane_owners(
                 manager,
                 AdmittedDelivery {
                     event,
@@ -634,6 +629,7 @@ impl Lanes {
                     deadline,
                     admission,
                 },
+                owners,
                 &mut carried,
             )
             .await;
