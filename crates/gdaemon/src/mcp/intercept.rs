@@ -306,6 +306,9 @@ impl Call<'_> {
             super::resolve::select(self.tools.table(), &mut read.server, &read.tool, !direct);
         // A Native entry passes its own policy; any other passes the Proxy backend's
         // resolving policy, and relays whole when no Proxy backend is bound.
+        let pool = self
+            .metrics_pool
+            .filter(|_| matches!(selected, Dispatch::Native(_)));
         let policy = match selected {
             Dispatch::Native(policy) => {
                 let registered = self.tools.registry().tool(&read.server, &read.tool);
@@ -341,7 +344,7 @@ impl Call<'_> {
             Err(refusal) => return failure(refusal),
         };
         let guard = ClientGuard::prepare(&read.tool, arguments);
-        let call = CanonicalCall {
+        let mut call = CanonicalCall {
             server: read.server,
             tool: read.tool,
             arguments: guard.arguments.clone(),
@@ -352,6 +355,7 @@ impl Call<'_> {
             server: raw,
             ..call.clone()
         };
+        super::session_argument::rewrite(pool, &*policy, &context, &mut call.arguments).await;
         let proxy = self.tools.proxy().filter(|_| !direct);
         let routed = policy_route(
             self.tools.table(),
