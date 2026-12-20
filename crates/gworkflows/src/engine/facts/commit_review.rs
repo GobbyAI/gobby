@@ -2,11 +2,11 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
-use gobby_core::git_child::GitExit;
+use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
 use serde_json::{Map, Value};
 
 use super::commit_scope::{CommitScope, parse_commit_scope, parse_fast_forward};
-use super::{FactReads, session_dirty_file_set_for_checkout};
+use super::{CheckoutChanges, FactReads, session_dirty_file_set_for_checkout};
 use crate::condition::helpers::message_delivery::is_session_uuid;
 use crate::condition::helpers::paths::is_resolved_plan_artifact;
 use crate::engine::observers::Read;
@@ -15,13 +15,14 @@ use crate::normalize::pyre::py_strip;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const ROOT_TIMEOUT: Duration = Duration::from_secs(5);
-const DIFF: &[&str] = &[
+const STAGED_DIFF: &[&str] = &[
     "diff",
     "--name-only",
     "--no-renames",
     "--no-relative",
     "--ignore-submodules=none",
     "-z",
+    "--cached",
 ];
 
 pub(in crate::engine) struct CommitReviewInput<'a> {
@@ -148,7 +149,7 @@ async fn reviewed_fast_forward(
         };
         branch
     };
-    if !diff_paths(reads, &cwd, &["--cached", "HEAD"], &[])
+    if !read_git_paths(reads, &cwd, &[STAGED_DIFF, &["HEAD"]].concat())
         .await
         .is_some_and(|paths| paths.is_empty())
     {
@@ -227,9 +228,13 @@ async fn recorded_paths(
     } else {
         &scope.pathspecs
     };
-    let mut paths = diff_paths(reads, cwd, &["--cached"], staged_pathspecs).await?;
+    let mut paths = staged_paths(reads, cwd, staged_pathspecs).await?;
     if scope.all_tracked || !scope.pathspecs.is_empty() {
-        paths.extend(diff_paths(reads, cwd, &[], &scope.pathspecs).await?);
+        let pathspecs: Vec<_> = scope.pathspecs.iter().map(String::as_str).collect();
+        let unstaged = reads
+            .changed_paths(cwd, CheckoutChanges::Unstaged(&pathspecs))
+            .await;
+        paths.extend(nul_separated(&successful_stdout(unstaged)?));
         if !scope.added_paths.is_empty() {
             let matching = untracked_paths(reads, cwd, &scope.pathspecs).await;
             let added = untracked_paths(reads, cwd, &scope.added_paths).await;
@@ -239,14 +244,12 @@ async fn recorded_paths(
     Some(paths)
 }
 
-async fn diff_paths(
+async fn staged_paths(
     reads: &dyn FactReads,
     cwd: &str,
-    options: &[&str],
     pathspecs: &[String],
 ) -> Option<BTreeSet<Vec<u8>>> {
-    let mut args = DIFF.to_vec();
-    args.extend_from_slice(options);
+    let mut args = STAGED_DIFF.to_vec();
     if !pathspecs.is_empty() {
         args.push("--");
         args.extend(pathspecs.iter().map(String::as_str));
@@ -277,13 +280,15 @@ async fn read_git_paths(
     args: &[&str],
 ) -> Option<BTreeSet<Vec<u8>>> {
     let stdout = git_stdout(reads, cwd, args, GIT_TIMEOUT).await?;
-    Some(
-        stdout
-            .split(|&byte| byte == 0)
-            .filter(|path| !path.is_empty())
-            .map(<[u8]>::to_vec)
-            .collect(),
-    )
+    Some(nul_separated(&stdout))
+}
+
+fn nul_separated(stdout: &[u8]) -> BTreeSet<Vec<u8>> {
+    stdout
+        .split(|&byte| byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
 }
 
 async fn git_worktree_root(
@@ -318,7 +323,11 @@ async fn git_stdout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<Vec<u8>> {
-    let output = reads.git(cwd, args, timeout).await.ok()?;
+    successful_stdout(reads.git(cwd, args, timeout).await)
+}
+
+fn successful_stdout(result: Result<GitOutput, GitChildError>) -> Option<Vec<u8>> {
+    let output = result.ok()?;
     (output.status == GitExit::Code(0)).then_some(output.stdout)
 }
 

@@ -309,7 +309,14 @@ pub(super) fn read_patch(
 }
 
 pub(super) fn load_commit_binding(repo_root: &Path, commit_oid: &str) -> Result<CommitBinding> {
-    let parents = git_text(repo_root, &["show", "-s", "--format=%P", commit_oid])?;
+    let show = [
+        "show",
+        "--no-show-signature",
+        "-s",
+        "--format=%P",
+        commit_oid,
+    ];
+    let parents = git_text(repo_root, &show)?;
     let parent_oids = parents
         .split_ascii_whitespace()
         .map(str::to_string)
