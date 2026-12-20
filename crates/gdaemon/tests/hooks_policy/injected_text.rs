@@ -88,9 +88,12 @@ fn one_lesson(id: &str) -> Value {
     json!({"lessons": [{"memory_id": id, "do": "Check the lesson."}]})
 }
 
-/// The results the synthetic tools answer, by `server/tool`.
+/// The results the synthetic tools answer, by `server/tool`, and how often each was dispatched.
 #[derive(Clone, Default)]
-struct Answers(Arc<Mutex<HashMap<String, Value>>>);
+struct Answers(
+    Arc<Mutex<HashMap<String, Value>>>,
+    Arc<Mutex<HashMap<String, usize>>>,
+);
 
 impl Answers {
     fn set(&self, server: &str, tool: &str, result: Value) {
@@ -99,12 +102,26 @@ impl Answers {
         }
     }
 
+    /// Answers one dispatched call and counts it.
     fn get(&self, server: &str, tool: &str) -> Value {
+        let key = format!("{server}/{tool}");
+        if let Ok(mut served) = self.1.lock() {
+            *served.entry(key.clone()).or_default() += 1;
+        }
         self.0
             .lock()
             .ok()
-            .and_then(|answers| answers.get(&format!("{server}/{tool}")).cloned())
+            .and_then(|answers| answers.get(&key).cloned())
             .unwrap_or(Value::Null)
+    }
+
+    /// How many calls of `server/tool` were dispatched.
+    fn served(&self, server: &str, tool: &str) -> usize {
+        self.1
+            .lock()
+            .ok()
+            .and_then(|served| served.get(&format!("{server}/{tool}")).copied())
+            .unwrap_or_default()
     }
 }
 
@@ -666,7 +683,11 @@ fn row_5_fetched_and_recently_shown_memories_are_left_out_until_five_surfacings(
 }
 
 /// Row 6 and S4 (FAIL at RED: the sequence is unchanged). An empty surfacing injects nothing and
-/// still advances the sequence; a surfacing that reports failure advances nothing.
+/// still advances the sequence (delivery_formatting.py:71, "Every successful surfacing advances
+/// the sequence, including an empty one"). The memory surfacing is a cached inline call
+/// (mcp_injections.py:31-38 `_CACHED_INJECTION_TOOLS`, 120 s at :44, a filled entry reused at
+/// :154-163), so the next hook replays the cached empty success without dispatching again, and
+/// that replay advances the sequence once more.
 #[test]
 fn row_6_an_empty_surfacing_injects_nothing_and_advances_the_sequence() -> Result<()> {
     let door = Door::new()?;
@@ -686,12 +707,48 @@ fn row_6_an_empty_surfacing_injects_nothing_and_advances_the_sequence() -> Resul
         Some(&json!(1))
     );
 
+    // A changed answer is never asked for: the cached result answers the next hook.
     door.answers.set(
         MEMORY,
         SURFACE,
         json!({"success": false, "memories": [{"id": "memory-a", "content": "First memory."}]}),
     );
-    let failed = door.deliver("envelope-2")?;
+    let replayed = door.deliver("envelope-2")?;
+    assert_eq!(door.answers.served(MEMORY, SURFACE), 1, "one dispatch");
+    assert!(
+        !replayed.context.contains("<memory-index"),
+        "{:?}",
+        replayed.context
+    );
+    door.acknowledge(&replayed)?;
+    assert_eq!(
+        door.variables(SESSION)?.get("_memory_surface_seq"),
+        Some(&json!(2)),
+        "the cached empty success advances the sequence again"
+    );
+    Ok(())
+}
+
+/// Row 6, failure half, and C5. A surfacing that reports failure, dispatched in a door with no
+/// cached result, injects nothing and advances nothing (delivery_formatting.py:69-70,
+/// `if result.get("success") is False: return None`, before the record moves).
+#[test]
+fn row_6_a_failed_surfacing_advances_nothing() -> Result<()> {
+    let door = Door::new()?;
+    door.seed_variables(SESSION, json!({"_memory_surface_seq": 1}))?;
+    door.calling("fixture-surface", 10, (MEMORY, SURFACE), json!({}), false)?;
+    door.answers.set(
+        MEMORY,
+        SURFACE,
+        json!({"success": false, "memories": [{"id": "memory-a", "content": "First memory."}]}),
+    );
+
+    let failed = door.deliver("envelope-1")?;
+    assert_eq!(
+        door.answers.served(MEMORY, SURFACE),
+        1,
+        "the failure is dispatched"
+    );
     assert!(
         !failed.context.contains("<memory-index"),
         "{:?}",
@@ -700,10 +757,16 @@ fn row_6_an_empty_surfacing_injects_nothing_and_advances_the_sequence() -> Resul
     if failed.receipt.is_some() {
         door.acknowledge(&failed)?;
     }
+    let variables = door.variables(SESSION)?;
     assert_eq!(
-        door.variables(SESSION)?.get("_memory_surface_seq"),
+        variables.get("_memory_surface_seq"),
         Some(&json!(1)),
         "a failed surfacing advances nothing"
+    );
+    assert_eq!(
+        variables.get("surfaced_memory_ids"),
+        None,
+        "and records nothing"
     );
     Ok(())
 }
@@ -1004,12 +1067,34 @@ fn row_21_a_proxy_block_drops_the_record_and_the_next_hook_shows_the_lesson() ->
         "the dropped text records nothing"
     );
 
-    // Without its proxy rule the next hook is allowed.
-    connect_readwrite_without_grant(door.hub.database.url())?.execute(
+    // Rules are served from a cache fenced by the `rules` revision (core.py:829-842
+    // `_cached_rules`; revisions.py:119-132). A bare row delete moves no revision, so the cached
+    // rules still deny: this control shows the fence is what changes the answer.
+    let mut admin = connect_readwrite_without_grant(door.hub.database.url())?;
+    admin.execute(
         "DELETE FROM rule_definitions WHERE name = 'fixture-proxy'",
         &[],
     )?;
-    let next = door.deliver("envelope-2")?;
+    let cached = door.deliver("envelope-2")?;
+    assert_eq!(cached.decision, "deny", "{}", cached.reason);
+    if cached.receipt.is_some() {
+        door.acknowledge(&cached)?;
+    }
+
+    // Bump the revision as a rule write does (gtpl sync/revisions.rs TOUCH_REVISION); the next
+    // hook reads the fresh rules and is allowed.
+    admin.execute(
+        "WITH bumped AS (
+             INSERT INTO definition_revisions (domain, revision) VALUES ('rules', 1)
+             ON CONFLICT (domain) DO UPDATE
+                 SET revision = definition_revisions.revision + 1, updated_at = NOW()
+             RETURNING domain, revision
+         )
+         SELECT pg_notify('gobby_definition_revisions', domain || ':' || revision::text)
+         FROM bumped",
+        &[],
+    )?;
+    let next = door.deliver("envelope-3")?;
     assert_eq!(next.decision, "allow", "{}", next.reason);
     assert!(
         next.context.contains(LESSON_FOR_FILES),
@@ -1101,9 +1186,12 @@ fn row_16_a_queued_skill_search_leaves_out_known_and_weak_skills_and_records_new
         "nothing is recorded before the acknowledgment"
     );
     door.acknowledge(&answer)?;
+    // The acknowledgment set-appends in sorted order: receipt_effects.py:227 calls
+    // append_to_set_variable with preserve_order=False (state_manager.py:835), which stores
+    // sorted(existing) (:869); receipt_settlement.rs merges through a BTreeSet.
     assert_eq!(
         door.variables(SESSION)?.get("suggested_skill_names"),
-        Some(&json!(["beta", "alpha"]))
+        Some(&json!(["alpha", "beta"]))
     );
     Ok(())
 }
