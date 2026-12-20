@@ -1,7 +1,9 @@
 //! The variable doors: a call naming a closed tool (`set_variable`, `apply_persona`,
 //! `apply_agent_definition`) while that tool's door is Native is refused when it fails a
 //! native condition, and never relayed; and native hook ingress is admitted only while
-//! every door is Native and the listener's native parts are bound.
+//! every door is Native and the listener's native parts are bound. `gobby-workflows`
+//! serves no `set_variable`, so no door waits on it, and a call naming it is closed by the
+//! tool's name.
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_daemon::mcp::variable_doors::{Door, DoorRefusal, Wiring, admits};
@@ -324,9 +326,8 @@ fn numbered(first: u64, rows: Vec<PendingReading>) -> Vec<(u64, Reading)> {
 }
 
 /// Each closed tool, the door that makes it Native, and the server its door is on.
-const CLOSED: [(&str, (&str, &str)); 4] = [
+const CLOSED: [(&str, (&str, &str)); 3] = [
     ("set_variable", ("gobby", "set_variable")),
-    ("set_variable", ("gobby-workflows", "set_variable")),
     ("apply_persona", ("gobby-agents", "apply_persona")),
     (
         "apply_agent_definition",
@@ -710,39 +711,141 @@ async fn the_sessions_family_serves_both_http_doors_together() {
     assert_eq!(observed, wanted);
 }
 
-/// In the live registry `gobby-workflows` registers no `set_variable`, so that door can
-/// never be compiled Native: with every registered door Native the gate refuses and names
-/// it alone.
+/// The doors that exist, in [`Door::ALL`] order: the sessions family's two HTTP doors and
+/// the four MCP tools the live registry serves. `gobby-workflows` serves no `set_variable`
+/// (Python registers none), so no door waits on it.
+const SIX_DOORS: [Door; 6] = [
+    Door::HttpSetVariable,
+    Door::GobbySetVariable,
+    Door::ApplyPersona,
+    Door::ApplyAgentDefinition,
+    Door::HoldSessionClaims,
+    Door::DirtyPathApprovals,
+];
+
+/// The gate waits on the six doors alone: with those Native and every part bound it admits.
+#[test]
+fn the_gate_admits_with_the_six_doors_native_and_wired() {
+    assert_eq!(Door::ALL.to_vec(), SIX_DOORS.to_vec());
+    assert_eq!(
+        admits(
+            RouteBackend::Native,
+            Some(&door_table(&SIX_DOORS, &[])),
+            WIRED
+        ),
+        Ok(())
+    );
+}
+
+/// Every MCP door names a tool the live registry registers, and `gobby-workflows`
+/// registers no `set_variable`: with every door Native the gate admits, and with one door
+/// left on Proxy it refuses and names that door alone.
 #[tokio::test]
-async fn the_unregistered_workflows_door_keeps_the_gate_refusing() -> anyhow::Result<()> {
+async fn every_door_is_registered_and_the_live_registry_admits() -> anyhow::Result<()> {
     let fixture = crate::rule2_support::Fixture::open().await?;
-    let registered: Vec<(Door, bool)> = Door::ALL
+    let mcp_doors: Vec<Door> = Door::ALL
         .into_iter()
-        .filter_map(|door| {
+        .filter(|door| door.tool().is_some())
+        .collect();
+    let registered: Vec<(Door, bool)> = mcp_doors
+        .iter()
+        .filter_map(|&door| {
             let (server, tool) = door.tool()?;
             Some((door, fixture.registry.tool(server, tool).is_some()))
         })
         .collect();
-    let native: Vec<ToolKey> = registered
+    let wanted: Vec<(Door, bool)> = mcp_doors.iter().map(|&door| (door, true)).collect();
+    assert_eq!(registered, wanted);
+    assert!(
+        fixture
+            .registry
+            .tool("gobby-workflows", "set_variable")
+            .is_none()
+    );
+    let table = |native: &[Door]| {
+        let keys: Vec<ToolKey> = native
+            .iter()
+            .filter_map(|door| door.tool())
+            .map(|(server, tool)| ToolKey::new(server, tool))
+            .collect();
+        gobby_daemon::serve::backend_table(&fixture.registry, &keys, Some(policy()))
+    };
+    let all_but_hold: Vec<Door> = mcp_doors
         .iter()
-        .filter(|(_, present)| *present)
-        .filter_map(|(door, _)| door.tool())
-        .map(|(server, tool)| ToolKey::new(server, tool))
+        .copied()
+        .filter(|&door| door != Door::HoldSessionClaims)
         .collect();
-    let table = gobby_daemon::serve::backend_table(&fixture.registry, &native, Some(policy()))?;
-    assert_eq!(
-        registered,
-        [
-            (Door::GobbySetVariable, true),
-            (Door::WorkflowsSetVariable, false),
-            (Door::ApplyPersona, true),
-            (Door::ApplyAgentDefinition, true),
-            (Door::HoldSessionClaims, true),
-        ]
-    );
-    assert_eq!(
-        admits(RouteBackend::Native, Some(&table), WIRED),
-        Err(DoorRefusal::NotNative(vec![Door::WorkflowsSetVariable]))
-    );
+    let observed = [
+        admits(RouteBackend::Native, Some(&table(&mcp_doors)?), WIRED),
+        admits(RouteBackend::Native, Some(&table(&all_but_hold)?), WIRED),
+    ];
+    let wanted = [
+        Ok(()),
+        Err(DoorRefusal::NotNative(vec![Door::HoldSessionClaims])),
+    ];
+    assert_eq!(observed, wanted);
     Ok(())
+}
+
+/// With the gate admitted (every door Native), a call naming `gobby-workflows:set_variable`,
+/// direct or through the call_tool wrapper, gets the closed `set_variable` refusal: the
+/// tool is closed by its name alone, so nothing is dispatched and nothing is relayed. With
+/// no door Native the same calls relay whole, and Python answers its unknown tool.
+#[tokio::test]
+async fn a_workflows_set_variable_call_is_refused_while_the_gate_admits() {
+    let rows = || {
+        let mut rows = readings(1_100, "gobby-workflows", "set_variable");
+        let probe = Probe::post(&call_tool(
+            1_099,
+            json!({
+                "server_name": "gobby-workflows",
+                "tool_name": "set_variable",
+                "session_id": CALLER_REF,
+                "arguments": {"name": "fixture_flag", "value": 1},
+            }),
+        ));
+        rows.push((
+            1_099,
+            Reading {
+                label: "call_tool wrapper, well formed",
+                probe,
+                ping: Ping::Result,
+            },
+        ));
+        rows
+    };
+    let native: Vec<(&str, &str)> = Door::ALL.into_iter().filter_map(Door::tool).collect();
+    let admitted = Gateway::with_native(&native).await;
+    let shut = Gateway::new().await;
+    let mut wanted = Vec::new();
+    for (id, reading) in rows() {
+        wanted.push((
+            format!("admitted {}", reading.label),
+            native_answer(id),
+            0,
+            0,
+            0,
+        ));
+    }
+    for (_, reading) in rows() {
+        wanted.push((
+            format!("shut {}", reading.label),
+            reading.probe.relayed(),
+            0,
+            0,
+            1,
+        ));
+    }
+    let mut observed = Vec::new();
+    for (mode, gateway) in [("admitted", &admitted), ("shut", &shut)] {
+        for (label, body, passes, dispatched, relayed) in observe(gateway, rows()).await {
+            observed.push((format!("{mode} {label}"), body, passes, dispatched, relayed));
+        }
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// The closed `set_variable` refusal for request `id`.
+fn native_answer(id: u64) -> String {
+    native(id, &refusal("set_variable"), true)
 }
