@@ -461,7 +461,17 @@ impl BrowserScope for MemoryFamily {
             http::record_row(method, path),
             None | Some(http::Row::Write)
         );
-        (record_read || dream_http::status_request(method, path))
+        // The graph and rebuild-status reads take the same selector, as Python serves them.
+        let graph_read = *method == Method::GET
+            && match path.strip_prefix("/api/memories/graph") {
+                Some("" | "/counts" | "/entities" | "/rebuild/status") => true,
+                Some(rest) => rest
+                    .strip_prefix("/entities/")
+                    .and_then(|tail| tail.strip_suffix("/neighbors"))
+                    .is_some_and(|key| !key.is_empty() && !key.contains('/')),
+                None => false,
+            };
+        (record_read || graph_read || dream_http::status_request(method, path))
             .then_some(ObjectScope::ProjectSelector)
     }
 }

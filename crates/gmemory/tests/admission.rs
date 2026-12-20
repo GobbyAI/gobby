@@ -418,3 +418,234 @@ async fn managed_browser_stats_keep_the_vector_count() {
         operator
     );
 }
+
+// Malformed record queries (memory-family, #26005 orders 5208/5209). Python's FastAPI answers a
+// query it cannot validate with 422 and one item per failing field in signature order; the
+// bodies below are Python's, captured from its record router.
+
+const INT_MSG: &str = "Input should be a valid integer, unable to parse string as an integer";
+const TYPES: &str = "'fact', 'preference', 'pattern' or 'context'";
+const VISIBILITIES: &str = "'active', 'hidden' or 'all'";
+const HUGE: &str = "99999999999999999999";
+const QUERY_PROJECT: &str = "00000000-0000-4000-8000-0000000000d2";
+
+/// A read's status and body, a non-JSON body kept as its text so a wrong answer reads plainly.
+async fn reply(
+    family: &dyn RouteFamily<()>,
+    path: &str,
+    admission: Admission,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .uri(path)
+        .extension(admission)
+        .body(Body::empty())
+        .expect("a read request");
+    let (parts, body) = family
+        .router()
+        .oneshot(request)
+        .await
+        .expect("a reply")
+        .into_parts();
+    let bytes = to_bytes(body, usize::MAX).await.expect("read the reply");
+    let body = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (parts.status, body)
+}
+
+fn operator() -> Admission {
+    Admission::Admitted(Caller::BreakGlass)
+}
+
+fn int_error(name: &str, input: &str) -> Value {
+    json!({"type": "int_parsing", "loc": ["query", name], "msg": INT_MSG, "input": input})
+}
+
+fn type_error(input: &str) -> Value {
+    json!({
+        "type": "enum", "loc": ["query", "memory_type"], "msg": format!("Input should be {TYPES}"),
+        "input": input, "ctx": {"expected": TYPES}
+    })
+}
+
+fn missing_q() -> Value {
+    json!({"type": "missing", "loc": ["query", "q"], "msg": "Field required", "input": null})
+}
+
+fn invalid(items: Vec<Value>) -> (StatusCode, Value) {
+    (StatusCode::UNPROCESSABLE_ENTITY, json!({"detail": items}))
+}
+
+#[tokio::test]
+async fn malformed_record_queries_are_claimed() {
+    let db = database(true).await;
+    let family = seeded_family(&db).await;
+    let family: &dyn RouteFamily<()> = &family;
+    // Setup control: the started family claims a well-formed record read.
+    assert!(family.claims(&request(
+        &Method::GET,
+        "/api/memories?limit=1",
+        Some(operator())
+    )));
+    for path in [
+        "/api/memories?limit=abc".to_owned(),
+        "/api/memories/search".into(),
+        "/api/memories/search?q=a&q=b".into(),
+        "/api/memories/stats?project_id=a&project_id=b".into(),
+        format!("/api/memories/{MEMORY}?project_id=a&project_id=b"),
+    ] {
+        assert!(
+            family.claims(&request(&Method::GET, &path, Some(operator()))),
+            "GET {path} is a record read the family answers"
+        );
+    }
+}
+
+#[tokio::test]
+async fn malformed_record_queries_answer_python_422() {
+    let db = database(true).await;
+    let family = seeded_family(&db).await;
+    let family: &dyn RouteFamily<()> = &family;
+    let visibility = json!({
+        "type": "literal_error", "loc": ["query", "visibility"],
+        "msg": format!("Input should be {VISIBILITIES}"), "input": "bogus",
+        "ctx": {"expected": VISIBILITIES}
+    });
+    let cases = [
+        ("/api/memories?limit=abc", vec![int_error("limit", "abc")]),
+        ("/api/memories?limit=", vec![int_error("limit", "")]),
+        ("/api/memories?limit", vec![int_error("limit", "")]),
+        (
+            "/api/memories?offset=x&limit=y",
+            vec![int_error("limit", "y"), int_error("offset", "x")],
+        ),
+        ("/api/memories?memory_type=bogus", vec![type_error("bogus")]),
+        ("/api/memories?visibility=bogus", vec![visibility]),
+        (
+            "/api/memories?limit=%FF",
+            vec![int_error("limit", "\u{fffd}")],
+        ),
+        ("/api/memories/search", vec![missing_q()]),
+        (
+            "/api/memories/search?q=a&limit=z",
+            vec![int_error("limit", "z")],
+        ),
+        (
+            "/api/memories/search?q=a&memory_type=FACT",
+            vec![type_error("FACT")],
+        ),
+    ];
+    for (path, items) in cases {
+        assert_eq!(
+            reply(family, path, operator()).await,
+            invalid(items),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn record_queries_accept_python_int_forms() {
+    let db = database(true).await;
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES ('{QUERY_PROJECT}', 'query forms');
+             INSERT INTO memories (id, project_id, memory_type, content, updated_at) VALUES
+               (gen_random_uuid(), '{QUERY_PROJECT}', 'fact', 'Form one', '2026-03-01'),
+               (gen_random_uuid(), '{QUERY_PROJECT}', 'fact', 'Form two', '2026-03-02'),
+               (gen_random_uuid(), '{QUERY_PROJECT}', 'fact', 'Form three', '2026-03-03');"
+        ),
+    )
+    .await;
+    let family = seeded_family(&db).await;
+    let family: &dyn RouteFamily<()> = &family;
+    for limit in ["%2B2", "0_2", "2.00", "%202%20", "3&limit=2", "abc&limit=2"] {
+        let path = format!("/api/memories?project_id={QUERY_PROJECT}&limit={limit}");
+        let (status, page) = reply(family, &path, operator()).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {page}");
+        assert_eq!(page["memories"].as_array().map(Vec::len), Some(2), "{path}");
+        assert_eq!(page["total_memories"], 3, "{path}");
+    }
+    let (status, found) = reply(family, "/api/memories/search?q=zzz&q=Corpus", operator()).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["query"], "Corpus", "the last q wins");
+}
+
+#[tokio::test]
+async fn out_of_range_record_ints_answer_500() {
+    let db = database(true).await;
+    let family = seeded_family(&db).await;
+    let family: &dyn RouteFamily<()> = &family;
+    let rows = super::writes::memory_rows(&db).await;
+    for path in [
+        format!("/api/memories?limit={HUGE}"),
+        format!("/api/memories?offset={HUGE}"),
+        format!("/api/memories/search?q=Corpus&limit={HUGE}"),
+    ] {
+        assert_eq!(
+            reply(family, &path, operator()).await,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"detail": "Internal server error"})
+            ),
+            "{path}"
+        );
+    }
+    // Every field error wins over an integer Python validates but Postgres cannot bind.
+    assert_eq!(
+        reply(
+            family,
+            &format!("/api/memories?limit={HUGE}&memory_type=bogus"),
+            operator()
+        )
+        .await,
+        invalid(vec![type_error("bogus")])
+    );
+    assert_eq!(
+        reply(
+            family,
+            &format!("/api/memories/search?limit={HUGE}"),
+            operator()
+        )
+        .await,
+        invalid(vec![missing_q()])
+    );
+    assert_eq!(
+        super::writes::memory_rows(&db).await,
+        rows,
+        // A read changes no row, so this pins no mutation only; parse-before-store is a
+        // GREEN source check.
+        "no stored row changed"
+    );
+}
+
+#[tokio::test]
+async fn refusals_precede_query_validation() {
+    let db = database(true).await;
+    let family = seeded_family(&db).await;
+    let family: &dyn RouteFamily<()> = &family;
+    let forbidden = answer(Refusal::new(StatusCode::FORBIDDEN, None).into_response()).await;
+    let rows = super::writes::memory_rows(&db).await;
+    assert_eq!(
+        reply(
+            family,
+            "/api/memories?limit=abc",
+            Admission::Unauthenticated
+        )
+        .await,
+        (
+            StatusCode::UNAUTHORIZED,
+            json!({"detail": "Authentication required"})
+        )
+    );
+    let agent = || Admission::Admitted(Caller::Agent(claims(PROJECT)));
+    assert_eq!(
+        reply(family, "/api/memories/search", agent()).await,
+        forbidden
+    );
+    assert_eq!(
+        reply(family, &format!("/api/memories?limit={HUGE}"), agent()).await,
+        forbidden
+    );
+    assert_eq!(super::writes::memory_rows(&db).await, rows);
+}
