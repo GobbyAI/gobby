@@ -52,6 +52,7 @@ use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::tail_cursor::TailCursor;
+use gobby_sessions::transcript_service::HubTranscriptsSource;
 use gobby_terminals::composer_ledger::BlockReason;
 use gobby_workflows::event::{TurnDisposition, WaitKind, WaitResolution};
 use serde_json::{Value, json};
@@ -196,17 +197,24 @@ pub(super) struct WorkerTurnComposer<C> {
     pool: Arc<Pool>,
     ops: WorkerOps<C>,
     status: StatusSink,
+    transcripts: HubTranscriptsSource,
     closes: Mutex<Closes>,
     /// The worker generation and frame that held the link when an op last ran out of time.
     hung: Mutex<Option<(u64, u64)>>,
 }
 
 impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
-    pub(super) fn new(pool: Arc<Pool>, ops: WorkerOps<C>, status: StatusSink) -> Self {
+    pub(super) fn new(
+        pool: Arc<Pool>,
+        ops: WorkerOps<C>,
+        status: StatusSink,
+        transcripts: HubTranscriptsSource,
+    ) -> Self {
         Self {
             pool,
             ops,
             status,
+            transcripts,
             closes: Mutex::default(),
             hung: Mutex::default(),
         }
@@ -379,7 +387,8 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
     }
 
     /// The latest queued prompt in the bound session's transcript, read only for keyed Claude
-    /// evidence. An unreadable transcript has none, as in Python.
+    /// evidence of a session on this hub's machine, and only inside the source's own folder. An
+    /// unreadable or refused transcript has none, as an unreadable one has in Python.
     async fn queued_prompt(
         &self,
         binding: WakeBinding<'_>,
@@ -388,9 +397,12 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
         if evidence.source != "claude" || evidence.provider_turn_key.is_none() {
             return None;
         }
+        let transcripts = (self.transcripts)()
+            .filter(|transcripts| transcripts.hub == binding.scope.machine_id)?;
         let path = self.transcript_path(binding).await?;
+        let source = binding.source.to_owned();
         let (provider_turn_key, submitted_at) = tokio::task::spawn_blocking(move || {
-            TailCursor::at_eof(Some(&path))
+            TailCursor::at_eof(&transcripts.folders, &source, Some(&path))
                 .ok()?
                 .latest_queued_prompt()
                 .ok()?

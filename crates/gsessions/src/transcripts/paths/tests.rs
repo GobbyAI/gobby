@@ -29,7 +29,7 @@ fn hook_recheck_falls_back_to_the_bound_direct_path() -> std::io::Result<()> {
         Some(&unrelated),
     )?;
     assert_eq!(discovered.as_deref(), Some(expected.as_path()));
-    assert!(usable_hook_transcript(&expected));
+    assert!(usable_hook_transcript(Some(&folders), "claude", &expected));
     Ok(())
 }
 
@@ -237,6 +237,91 @@ fn hook_lookups_reject_agy_and_droid_links_that_leave_the_root() -> std::io::Res
             assert_eq!(found, [None, None], "{source}, folder {linked_folder}");
         }
     }
+    Ok(())
+}
+
+/// A linked project folder is discovered only while it stays inside the source's own root.
+#[cfg(unix)]
+#[test]
+fn hook_recheck_confines_linked_claude_and_grok_project_folders() -> std::io::Result<()> {
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (source, root, project, file) in [
+        ("claude", ".claude/projects", "-fixture", "thread.jsonl"),
+        (
+            "grok",
+            ".grok/sessions",
+            "%2Ffixture",
+            "thread/updates.jsonl",
+        ),
+    ] {
+        for (target, inside) in [("elsewhere", false), (root, true)] {
+            let home = tempfile::tempdir()?;
+            let folders = TranscriptFolders::new(home.path(), None);
+            let target = home.path().join(target).join("target");
+            transcript(&target.join(file))?;
+            let link = home.path().join(root).join(project);
+            fs::create_dir_all(link.parent().unwrap())?;
+            std::os::unix::fs::symlink(&target, &link)?;
+            let reported = link.join(file);
+            assert!(reported.is_file(), "the link leads to a transcript");
+            let cwd = Some(Path::new("/fixture"));
+            let found =
+                find_hook_transcript_replacement(Some(&folders), source, "thread", cwd, None)?;
+            actual.push((source, inside, found));
+            expected.push((source, inside, inside.then_some(reported)));
+        }
+    }
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+/// A stored path is reused only as a transcript of its own source's root.
+#[cfg(unix)]
+#[test]
+fn a_stored_path_is_reusable_only_under_its_sources_own_root() -> std::io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let folders = TranscriptFolders::new(home.path(), None);
+    let projects = home.path().join(".claude/projects");
+    let ordinary = projects.join("project/thread.jsonl");
+    let codex = home.path().join(".codex/sessions/rollout-thread.jsonl");
+    let outside = home.path().join("elsewhere/thread.jsonl");
+    for path in [&ordinary, &codex, &outside] {
+        transcript(path)?;
+    }
+    let link = |target: &Path, name: &str| {
+        let link = projects.join(name);
+        std::os::unix::fs::symlink(target.parent().unwrap(), &link).map(|()| link)
+    };
+    let linked_in = link(&ordinary, "in")?.join("thread.jsonl");
+    let linked_out = link(&outside, "out")?.join("thread.jsonl");
+    let folders = Some(&folders);
+    let cases = [
+        ("an ordinary file", folders, "claude", &ordinary, true),
+        (
+            "a folder linked inside",
+            folders,
+            "claude",
+            &linked_in,
+            true,
+        ),
+        ("a folder linked out", folders, "claude", &linked_out, false),
+        ("a file outside", folders, "claude", &outside, false),
+        ("another source's root", folders, "claude", &codex, false),
+        (
+            "a source without its root",
+            folders,
+            "grok",
+            &ordinary,
+            false,
+        ),
+        ("an unknown source", folders, "unknown", &ordinary, false),
+        ("no folders", None, "claude", &ordinary, false),
+    ];
+    let actual = cases.map(|(name, folders, source, path, _)| {
+        (name, usable_hook_transcript(folders, source, path))
+    });
+    assert_eq!(actual, cases.map(|(name, .., usable)| (name, usable)));
     Ok(())
 }
 
