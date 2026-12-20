@@ -8,6 +8,8 @@
 //!
 //! Callback values and typed answers are user content: no log line carries either.
 
+mod routing;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

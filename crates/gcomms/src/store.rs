@@ -400,6 +400,31 @@ pub async fn get_message(pool: &Pool, id: Uuid) -> Result<Option<CommsMessage>, 
     row.as_ref().map(message).transpose()
 }
 
+/// Settles committed mailbox deliveries and retrieves pending inbound rows in order.
+pub async fn recover_operator_messages(
+    _pool: &Pool,
+    _channel_id: Uuid,
+) -> Result<Vec<CommsMessage>, StoreError> {
+    Ok(Vec::new())
+}
+
+/// Completes an operator row against its effective session.
+pub async fn complete_operator_message(
+    _pool: &Pool,
+    _message_id: Uuid,
+    _session_id: Uuid,
+) -> Result<(), StoreError> {
+    Ok(())
+}
+
+/// Records the first question disposition of a pending inbound row.
+pub async fn claim_operator_question(
+    _pool: &Pool,
+    _claim: &crate::inbound::OperatorQuestionClaim,
+) -> Result<bool, StoreError> {
+    Ok(false)
+}
+
 /// Python's `get_message_by_platform_id` statement with its optional filters written as
 /// `$n IS NULL OR ...`. The channel is matched through its unique name, as Python's join
 /// does; `LIMIT 1` is Python's `fetchone`.

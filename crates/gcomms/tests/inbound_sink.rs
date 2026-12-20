@@ -5,20 +5,28 @@
 mod captures;
 #[path = "common/hub.rs"]
 mod hub;
+#[path = "inbound_sink/question_drain.rs"]
+mod question_drain;
 #[path = "common/inbound_sink.rs"]
 mod support;
 
+use std::future::{Future, poll_fn};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use chrono::Utc;
-use gobby_comms::inbound::InboundIdentity;
 use gobby_comms::inbound::files::{
     ATTACHMENT_SHA256_KEY, AdmittedFile, AttachmentRecord, AttachmentRoot,
+};
+use gobby_comms::inbound::{
+    InboundIdentity, OperatorQuestionClaim, OperatorQuestionFeedback, TranscribeError, Transcriber,
 };
 use gobby_comms::model::{CommsIdentity, CommsMessage, Direction};
 use gobby_comms::polling::{InboundSink, PollingManager};
 use gobby_comms::runtime::RetryPolicy;
 use gobby_comms::{retention, store};
+use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -702,6 +710,673 @@ async fn operator_pending_skips_side_effects_but_agent_command_is_exempt() {
 }
 
 #[tokio::test]
+async fn operator_drain_stops_on_durable_pending_and_idle_resumes_in_order() {
+    let f = operator_fixture();
+    let target = Uuid::new_v4();
+    {
+        let mut state = f.state.lock().unwrap();
+        state.operator_target = Some(target);
+        state.sessions.insert(target, session(target, "active"));
+        let channel = state.channel.id;
+        state.rows = vec![
+            pending_operator_row(channel, "third", 3),
+            pending_operator_row(channel, "first", 1),
+            pending_operator_row(channel, "second", 2),
+        ];
+        state.pending_action_failure = Some("second".into());
+    }
+
+    f.sink.drain_operator_messages(CHANNEL).await.unwrap();
+    assert_eq!(
+        operator_calls(&f),
+        vec![("first".into(), target), ("second".into(), target)]
+    );
+    {
+        let mut state = f.state.lock().unwrap();
+        for row in &state.rows {
+            let first = row.platform_message_id.as_deref() == Some("first");
+            assert_eq!(row.metadata_json["operator_pending"] == true, !first);
+        }
+        state.effects.clear();
+        state.pending_action_failure = None;
+    }
+
+    f.sink.idle(CHANNEL).await.unwrap();
+    assert_eq!(
+        operator_calls(&f),
+        vec![("second".into(), target), ("third".into(), target)]
+    );
+    assert!(f.state.lock().unwrap().rows.iter().all(|row| {
+        row.session_id == Some(target) && row.metadata_json.get("operator_pending").is_none()
+    }));
+}
+
+#[tokio::test]
+async fn operator_drain_skips_missing_target_and_prefers_live_reply_session() {
+    let f = operator_fixture();
+    let reply = Uuid::new_v4();
+    let dead = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    {
+        let mut state = f.state.lock().unwrap();
+        for (id, status) in [(reply, "active"), (dead, "completed"), (target, "active")] {
+            state.sessions.insert(id, session(id, status));
+        }
+        let channel = state.channel.id;
+        let mut live_reply = pending_operator_row(channel, "live-reply", 2);
+        live_reply.metadata_json["session_route"] = json!("reply");
+        live_reply.session_id = Some(reply);
+        let mut dead_reply = pending_operator_row(channel, "dead-reply", 3);
+        dead_reply.metadata_json["session_route"] = json!("reply");
+        dead_reply.session_id = Some(dead);
+        state.rows = vec![
+            pending_operator_row(channel, "no-target", 1),
+            live_reply,
+            dead_reply,
+        ];
+    }
+
+    f.sink.drain_operator_messages(CHANNEL).await.unwrap();
+    assert_eq!(operator_calls(&f), vec![("live-reply".into(), reply)]);
+    {
+        let mut state = f.state.lock().unwrap();
+        assert_eq!(state.rows[0].metadata_json["operator_pending"], true);
+        assert_eq!(state.rows[2].metadata_json["operator_pending"], true);
+        state.effects.clear();
+        state.operator_target = Some(target);
+        let channel = state.channel.id;
+        let mut second_live_reply = pending_operator_row(channel, "live-again", 4);
+        second_live_reply.metadata_json["session_route"] = json!("reply");
+        second_live_reply.session_id = Some(reply);
+        state.rows.push(second_live_reply);
+    }
+
+    f.sink.drain_operator_messages(CHANNEL).await.unwrap();
+    assert_eq!(
+        operator_calls(&f),
+        vec![
+            ("no-target".into(), target),
+            ("dead-reply".into(), target),
+            ("live-again".into(), reply),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn operator_lookup_none_skips_reconcile_but_store_error_fails_the_drain() {
+    let f = operator_fixture();
+    {
+        let mut state = f.state.lock().unwrap();
+        let channel = state.channel.id;
+        state
+            .rows
+            .push(pending_operator_row(channel, "no-operator-conversation", 1));
+        state.operator_conversation = None;
+    }
+
+    f.sink.drain_operator_messages(CHANNEL).await.unwrap();
+    assert!(operator_calls(&f).is_empty());
+    {
+        let mut state = f.state.lock().unwrap();
+        assert_eq!(state.effects, [Effect::OperatorLookup]);
+        assert_eq!(state.rows[0].metadata_json["operator_pending"], true);
+        state.effects.clear();
+        state.operator_conversation_error = true;
+    }
+
+    let error = f
+        .sink
+        .idle(CHANNEL)
+        .await
+        .expect_err("operator lookup store failure reaches idle");
+    assert!(matches!(
+        error.downcast_ref::<store::StoreError>(),
+        Some(store::StoreError::Direction)
+    ));
+    assert_eq!(f.state.lock().unwrap().effects, [Effect::OperatorLookup]);
+}
+
+#[tokio::test]
+async fn operator_drain_failure_withholds_batch_ack_and_duplicate_retries_it() {
+    let f = operator_fixture();
+    f.state.lock().unwrap().operator_target_error = true;
+    let mut message = telegram("retry-drain", "operator", "private");
+    message.platform_destination = "42".into();
+    f.sink
+        .handle_inbound(CHANNEL, vec![message.clone()])
+        .await
+        .expect_err("durable inbound rows cannot be acknowledged after a drain error");
+    f.sink
+        .idle(CHANNEL)
+        .await
+        .expect_err("idle returns a drain error to the poll loop");
+    let target = Uuid::new_v4();
+    {
+        let mut state = f.state.lock().unwrap();
+        assert_eq!(state.rows.len(), 1);
+        assert_eq!(state.rows[0].metadata_json["operator_pending"], true);
+        state.operator_target_error = false;
+        state.operator_target = Some(target);
+        state.sessions.insert(target, session(target, "active"));
+    }
+    let handled = f.sink.handle_inbound(CHANNEL, vec![message]).await.unwrap();
+    assert_eq!(handled.len(), 1);
+    assert_eq!(f.state.lock().unwrap().rows.len(), 1);
+    assert_eq!(operator_calls(&f), vec![("retry-drain".into(), target)]);
+}
+
+fn operator_fixture() -> Fixture {
+    Fixture::new(
+        "telegram",
+        json!({"allow_from": ["operator"], "operator_project_id": "fixture-project"}),
+        false,
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn operator_idle_failure_uses_poll_backoff() {
+    let f = operator_fixture();
+    f.state.lock().unwrap().operator_target_error = true;
+    let manager = PollingManager::new(
+        f.sink.clone(),
+        Duration::from_secs(60),
+        RetryPolicy {
+            base: Duration::from_secs(1),
+            max: Duration::from_secs(4),
+        },
+    );
+    assert!(manager.start_polling(CHANNEL, f.adapter.clone(), None));
+    f.adapter.poll_started.notified().await;
+    let retry =
+        tokio::time::timeout(Duration::from_secs(2), f.adapter.poll_started.notified()).await;
+    manager.stop_polling(CHANNEL).await;
+    retry.expect("idle error uses backoff instead of the normal 60-second poll interval");
+    assert!(f.adapter.acknowledgments.lock().unwrap().is_empty());
+}
+
+fn pending_operator_row(channel: Uuid, label: &str, order: i64) -> CommsMessage {
+    let mut row = row(channel, label, Direction::Inbound, "42");
+    row.created_at = chrono::DateTime::from_timestamp(order, 0).unwrap();
+    row.metadata_json["chat_id"] = json!("42");
+    row.metadata_json["operator_pending"] = json!(true);
+    row
+}
+
+fn operator_calls(f: &Fixture) -> Vec<(String, Uuid)> {
+    f.state
+        .lock()
+        .unwrap()
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::OperatorAction { label, session } => Some((label.clone(), *session)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn first_contact_waits_while_operator_drain_holds_the_channel_lock() {
+    let f = operator_fixture();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let target = Uuid::new_v4();
+    {
+        let mut state = f.state.lock().unwrap();
+        let channel = state.channel.id;
+        state
+            .rows
+            .push(pending_operator_row(channel, "being-delivered", 1));
+        state.operator_target = Some(target);
+        state.sessions.insert(target, session(target, "active"));
+        state.operator_action_gate = Some((entered.clone(), release.clone()));
+    }
+    let sink = f.sink.clone();
+    let mut drain = tokio::spawn(async move { sink.drain_operator_messages(CHANNEL).await });
+    tokio::select! {
+        _ = entered.notified() => {},
+        result = &mut drain => panic!("drain finished before the pending delivery: {result:?}"),
+    }
+    f.state
+        .lock()
+        .unwrap()
+        .channel
+        .config_json
+        .remove("allow_from");
+    let mut start = telegram("contact", "new-operator", "private");
+    start.platform_destination = "43".into();
+    start.content = "/start".into();
+    let mut admit = std::pin::pin!(f.sink.handle_inbound(CHANNEL, vec![start]));
+    assert!(poll_fn(|cx| Poll::Ready(admit.as_mut().poll(cx).is_pending())).await);
+    assert!(
+        !f.state
+            .lock()
+            .unwrap()
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Bind(_)))
+    );
+    release.notify_one();
+    drain.await.unwrap().unwrap();
+    assert_eq!(admit.await.unwrap().len(), 1);
+    assert!(
+        f.state
+            .lock()
+            .unwrap()
+            .effects
+            .contains(&Effect::Bind("new-operator".into()))
+    );
+}
+
+#[tokio::test]
+async fn operator_reactions_are_destination_scoped_rows_without_approval_effects() {
+    let f = operator_fixture();
+    let target = {
+        let mut state = f.state.lock().unwrap();
+        let mut target = row(state.channel.id, "target", Direction::Outbound, "42");
+        target.metadata_json["approval_context"] =
+            json!({"run_id": "run", "step_id": "step", "token": "fixture"});
+        target.metadata_json["reaction_mappings"] = json!({"thumbsup": "approve"});
+        state.rows.push(target.clone());
+        target
+    };
+    let mut first = telegram("reaction-1", "operator", "private");
+    first.platform_destination = "42".into();
+    first.content_type = "reaction".into();
+    first.content = "thumbsup".into();
+    first
+        .metadata
+        .insert("reaction_target_message_id".into(), json!("target"));
+    let mut separate = first.clone();
+    separate.platform_destination = "43".into();
+    let handled = f
+        .sink
+        .handle_inbound(CHANNEL, vec![first.clone(), first, separate])
+        .await
+        .unwrap();
+    assert_eq!(handled.len(), 3);
+    let state = f.state.lock().unwrap();
+    let [unchanged, reaction_42, reaction_43] = state.rows.as_slice() else {
+        panic!("target and exactly two destination-scoped reactions");
+    };
+    assert_eq!(unchanged.id, target.id);
+    assert_eq!(unchanged.status, target.status);
+    assert_eq!(unchanged.metadata_json, target.metadata_json);
+    assert_eq!(reaction_42.metadata_json["chat_id"], "42");
+    assert_eq!(reaction_43.metadata_json["chat_id"], "43");
+    for reaction in [reaction_42, reaction_43] {
+        assert_eq!(reaction.content_type, "reaction");
+        assert!(reaction.metadata_json.get("operator_pending").is_none());
+    }
+    assert_eq!(
+        state
+            .effects
+            .iter()
+            .filter(|effect| **effect == Effect::Event("reaction-1".into()))
+            .count(),
+        2
+    );
+    assert!(
+        !state
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::OperatorAction { .. }))
+    );
+}
+
+#[tokio::test]
+async fn store_operator_recovery_settles_mailbox_rows_and_orders_pending_rows() -> anyhow::Result<()>
+{
+    let Some(hub) = hub::Fixture::open().await? else {
+        return Ok(());
+    };
+    let captures = hub.plant_captures().await?;
+    let seeded = captures
+        .iter()
+        .find(|row| row["session_id"].is_string())
+        .unwrap();
+    let session_id: Uuid = serde_json::from_value(seeded["session_id"].clone())?;
+    let channel_id: Uuid = serde_json::from_value(seeded["channel_id"].clone())?;
+    let settled = pending_operator_row(channel_id, "operator-settled", 1);
+    let first = pending_operator_row(channel_id, "operator-first", 2);
+    let last = pending_operator_row(channel_id, "operator-last", 3);
+    let mut outbound = pending_operator_row(channel_id, "operator-outbound", 4);
+    outbound.direction = Direction::Outbound;
+    let mut settled = settled;
+    settled.metadata_json["attachment_sha256"] = json!({"attachment": "digest"});
+    settled.metadata_json["operator_question"] = json!({"kind": "terminal"});
+    let mut first = first;
+    first.metadata_json["attachment_sha256"] = json!({"another": "digest"});
+    for row in [&last, &outbound, &first, &settled] {
+        plant_operator_row(&hub, row).await?;
+    }
+    for (row, message_type) in [(&settled, "telegram_message"), (&first, "message")] {
+        hub.client
+            .execute(
+                "INSERT INTO inter_session_messages
+               (id, from_session, to_session, content, sent_at, message_type)
+             VALUES ($1, $2, $2, 'fixture', $3, $4)",
+                &[&row.id, &session_id, &row.created_at, &message_type],
+            )
+            .await?;
+    }
+
+    let pending = store::recover_operator_messages(&hub.pool, channel_id).await?;
+    assert_eq!(
+        pending.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [first.id, last.id]
+    );
+    let recovered = store::get_message(&hub.pool, settled.id).await?.unwrap();
+    assert_eq!(recovered.session_id, Some(session_id));
+    assert!(recovered.metadata_json.get("operator_pending").is_none());
+    for key in ["operator_question", "attachment_sha256", "chat_id"] {
+        assert_eq!(recovered.metadata_json[key], settled.metadata_json[key]);
+    }
+    store::complete_operator_message(&hub.pool, first.id, session_id).await?;
+    let completed = store::get_message(&hub.pool, first.id).await?.unwrap();
+    assert_eq!(completed.session_id, Some(session_id));
+    assert!(completed.metadata_json.get("operator_pending").is_none());
+    assert_eq!(
+        completed.metadata_json["attachment_sha256"],
+        first.metadata_json["attachment_sha256"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn store_operator_question_claim_is_conditional_and_internal() -> anyhow::Result<()> {
+    let Some(hub) = hub::Fixture::open().await? else {
+        return Ok(());
+    };
+    let captures = hub.plant_captures().await?;
+    let seeded = captures
+        .iter()
+        .find(|row| row["session_id"].is_string())
+        .unwrap();
+    let session_id: Uuid = serde_json::from_value(seeded["session_id"].clone())?;
+    let channel_id: Uuid = serde_json::from_value(seeded["channel_id"].clone())?;
+    let mut row = pending_operator_row(channel_id, "operator-claim", 1);
+    row.metadata_json["attachment_sha256"] = json!({"attachment": "digest"});
+    row.metadata_json["message_thread_id"] = json!("9");
+    plant_operator_row(&hub, &row).await?;
+    let claim = |channel_id, feedback| OperatorQuestionClaim::Terminal {
+        message_id: row.id,
+        channel_id,
+        chat_id: "42".into(),
+        thread_id: Some("9".into()),
+        session_id,
+        feedback,
+    };
+    let original = claim(channel_id, OperatorQuestionFeedback::AlreadyResolved);
+    assert!(
+        !store::claim_operator_question(
+            &hub.pool,
+            &claim(Uuid::new_v4(), OperatorQuestionFeedback::None)
+        )
+        .await?
+    );
+    assert!(store::claim_operator_question(&hub.pool, &original).await?);
+    assert!(
+        !store::claim_operator_question(
+            &hub.pool,
+            &claim(channel_id, OperatorQuestionFeedback::ChooseOther)
+        )
+        .await?
+    );
+
+    let claimed = store::get_message(&hub.pool, row.id).await?.unwrap();
+    let mut expected = row.metadata_json.clone();
+    expected["operator_question"] = serde_json::to_value(&original)?;
+    assert_eq!(claimed.metadata_json, expected);
+    let projected = serde_json::to_value(&claimed)?;
+    assert!(
+        projected["metadata_json"]
+            .get("operator_question")
+            .is_none()
+    );
+    assert_eq!(projected["metadata_json"]["chat_id"], "42");
+
+    store::complete_operator_message(&hub.pool, row.id, session_id).await?;
+    let completed = store::get_message(&hub.pool, row.id).await?.unwrap();
+    expected.as_object_mut().unwrap().remove("operator_pending");
+    assert_eq!(completed.metadata_json, expected);
+    Ok(())
+}
+
+async fn plant_operator_row(hub: &hub::Fixture, row: &CommsMessage) -> anyhow::Result<()> {
+    hub.client
+        .execute(
+            "INSERT INTO comms_messages
+           (id, channel_id, direction, content, content_type, platform_message_id,
+            created_at, status, metadata_json)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            &[
+                &row.id,
+                &row.channel_id,
+                &row.direction.as_str(),
+                &row.content,
+                &row.content_type,
+                &row.platform_message_id,
+                &row.created_at,
+                &row.status,
+                &row.metadata_json,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn inbound_supplied_operator_question_does_not_become_a_durable_claim() {
+    let f = operator_fixture();
+    let channel_id = f.state.lock().unwrap().channel.id;
+    let mut message = telegram("supplied-claim", "operator", "private");
+    message.platform_destination = "42".into();
+    message.metadata.insert(
+        "operator_question".into(),
+        json!({
+            "kind": "answer",
+            "message_id": Uuid::new_v4(),
+            "channel_id": channel_id,
+            "chat_id": "42",
+            "thread_id": null,
+            "session_id": Uuid::new_v4(),
+            "interaction_id": Uuid::new_v4(),
+            "delivery_message_id": Uuid::new_v4(),
+            "question_index": 0,
+            "question_key": "subject",
+        }),
+    );
+
+    let handled = f.sink.handle_inbound(CHANNEL, vec![message]).await.unwrap();
+    assert_eq!(handled.len(), 1);
+    let state = f.state.lock().unwrap();
+    let [row] = state.rows.as_slice() else {
+        panic!("exactly one stored operator row");
+    };
+    assert_eq!(row.metadata_json["operator_pending"], true);
+    assert!(row.metadata_json.get("operator_question").is_none());
+    assert!(!handled[0].metadata.contains_key("operator_question"));
+}
+
+#[tokio::test]
+async fn voice_note_without_a_transcriber_is_stored_with_unavailable_status() {
+    let f = Fixture::new("telegram", json!({"allow_from": ["known"]}), false);
+    let mut note = telegram("voice", "known", "private");
+    note.content = "original caption".into();
+    note.metadata.insert("voice_note".into(), json!(true));
+    note.attachments.push(attachment("fixture.ogg"));
+    f.adapter
+        .results
+        .lock()
+        .unwrap()
+        .push_back(Fetch::Audio(b"audio fixture".to_vec()));
+
+    let handled = f.sink.handle_inbound(CHANNEL, vec![note]).await.unwrap();
+    assert_eq!(handled.len(), 1);
+    let state = f.state.lock().unwrap();
+    let [row] = state.rows.as_slice() else {
+        panic!("one durable voice note");
+    };
+    assert_eq!(row.content, "original caption");
+    assert_eq!(state.attachments.len(), 1);
+    assert_eq!(
+        row.metadata_json["voice_transcription_status"],
+        "unavailable"
+    );
+}
+
+enum Transcript {
+    Text(&'static str),
+    Failed,
+    Timeout,
+}
+
+struct VoiceStub {
+    transcript: Transcript,
+    calls: Mutex<Vec<(Vec<u8>, String)>>,
+}
+
+impl Transcriber for VoiceStub {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn transcribe<'a>(
+        &'a self,
+        bytes: &'a [u8],
+        mime: &'a str,
+        _: tokio::time::Instant,
+    ) -> BoxFut<'a, Result<String, TranscribeError>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((bytes.to_vec(), mime.into()));
+            match self.transcript {
+                Transcript::Text(text) => Ok(text.into()),
+                Transcript::Failed => Err(TranscribeError),
+                Transcript::Timeout => std::future::pending().await,
+            }
+        })
+    }
+}
+
+fn voice_fixture(transcript: Transcript) -> (Fixture, Arc<VoiceStub>) {
+    let transcriber = Arc::new(VoiceStub {
+        transcript,
+        calls: Mutex::default(),
+    });
+    let fixture = Fixture::config(
+        "telegram",
+        json!({"allow_from": ["known"]}),
+        false,
+        Some(transcriber.clone()),
+    );
+    (fixture, transcriber)
+}
+
+#[tokio::test]
+async fn voice_transcribes_first_admitted_audio_bytes_and_persists_changes() {
+    let (f, transcriber) = voice_fixture(Transcript::Text("fixture transcript"));
+    f.adapter.results.lock().unwrap().extend([
+        Fetch::Audio(b"not a voice note".to_vec()),
+        Fetch::Bytes(b"text fixture".to_vec()),
+        Fetch::Audio(b"first audio".to_vec()),
+        Fetch::Audio(b"second audio".to_vec()),
+    ]);
+    let mut non_voice = telegram("non-voice", "known", "private");
+    non_voice.attachments.push(attachment("non-voice.ogg"));
+    let mut voice = telegram("voice", "known", "private");
+    voice.content = "original caption".into();
+    voice.metadata.insert("voice_note".into(), json!(true));
+    voice.attachments = vec![
+        attachment("text.txt"),
+        attachment("first.ogg"),
+        attachment("second.ogg"),
+    ];
+
+    f.sink
+        .handle_inbound(CHANNEL, vec![non_voice, voice])
+        .await
+        .unwrap();
+
+    let calls = transcriber.calls.lock().unwrap();
+    assert_eq!(
+        calls.as_slice(),
+        &[(b"first audio".to_vec(), "audio/ogg".into())]
+    );
+    let state = f.state.lock().unwrap();
+    let [non_voice, voice] = state.rows.as_slice() else {
+        panic!("both messages stored");
+    };
+    assert!(
+        non_voice
+            .metadata_json
+            .get("voice_transcription_status")
+            .is_none()
+    );
+    assert_eq!(voice.content, "fixture transcript");
+    assert_eq!(
+        voice.metadata_json["voice_note_caption"],
+        "original caption"
+    );
+    assert_eq!(
+        voice.metadata_json["voice_transcription_status"],
+        "completed"
+    );
+    let published = &state.attachments[2];
+    assert_eq!(std::fs::read(&published.local_path).unwrap(), calls[0].0);
+    assert_eq!(published.content_type, calls[0].1);
+    assert_eq!(published.sha256, hex::encode(Sha256::digest(&calls[0].0)));
+}
+
+async fn assert_voice_outcome(transcript: Transcript, audio: bool, status: &str) {
+    let (f, transcriber) = voice_fixture(transcript);
+    let mut voice = telegram("voice", "known", "private");
+    voice.content = "original caption".into();
+    voice.metadata.insert("voice_note".into(), json!(true));
+    if audio {
+        voice.attachments.push(attachment("audio.ogg"));
+        f.adapter
+            .results
+            .lock()
+            .unwrap()
+            .push_back(Fetch::Audio(b"audio fixture".to_vec()));
+    }
+    let handled = f.sink.handle_inbound(CHANNEL, vec![voice]).await.unwrap();
+    assert_eq!(handled.len(), 1);
+    let state = f.state.lock().unwrap();
+    let [row] = state.rows.as_slice() else {
+        panic!("voice note is durable despite transcription outcome");
+    };
+    assert_eq!(row.metadata_json["voice_transcription_status"], status);
+    assert_eq!(row.content, "original caption");
+    assert!(row.metadata_json.get("voice_note_caption").is_none());
+    assert_eq!(transcriber.calls.lock().unwrap().len(), usize::from(audio));
+}
+
+#[tokio::test]
+async fn voice_transcriber_error_is_stored_as_failed() {
+    assert_voice_outcome(Transcript::Failed, true, "failed").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn voice_transcriber_timeout_is_stored_as_failed() {
+    assert_voice_outcome(Transcript::Timeout, true, "failed").await;
+}
+
+#[tokio::test]
+async fn empty_voice_transcript_is_stored_without_replacing_the_caption() {
+    assert_voice_outcome(Transcript::Text(""), true, "empty").await;
+}
+
+#[tokio::test]
+async fn voice_note_without_an_audio_snapshot_is_stored_as_failed() {
+    assert_voice_outcome(Transcript::Text("unexpected"), false, "failed").await;
+}
+
+#[tokio::test]
 async fn records_opaque_thread_against_the_resolved_session() {
     let f = Fixture::new("slack", json!({}), true);
     let mut message = inbound("threaded", "actor", "room");
@@ -1051,6 +1726,7 @@ async fn snapshot_digest_is_atomic_internal_and_bound_to_the_stored_inbound_pare
     assert_eq!(row.metadata_json[ATTACHMENT_SHA256_KEY], expected_digest);
     // The store writer also strips a caller-supplied copy before inserting its own record.
     row.metadata_json[ATTACHMENT_SHA256_KEY] = json!({(files[0].id.to_string()): "forged"});
+    row.metadata_json["operator_question"] = json!({"kind": "terminal"});
     row.metadata_json["operator_pending"] = json!(true);
     let stored = store::persist_inbound_message(&db.pool, machine, &row, &files).await?;
     assert!(stored.is_some());
@@ -1106,6 +1782,7 @@ async fn snapshot_digest_is_atomic_internal_and_bound_to_the_stored_inbound_pare
         .expect("read durable parent");
     assert_eq!(attachment.id, files[0].id);
     assert_eq!(parent.metadata_json[ATTACHMENT_SHA256_KEY], expected_digest);
+    assert!(parent.metadata_json.get("operator_question").is_none());
     assert_eq!(
         std::path::Path::new(&attachment.local_path)
             .strip_prefix(f.root())?
@@ -1188,6 +1865,7 @@ async fn snapshot_digest_is_atomic_internal_and_bound_to_the_stored_inbound_pare
         .await?
         .0;
     assert!(stored.metadata_json.get(ATTACHMENT_SHA256_KEY).is_none());
+    assert!(stored.metadata_json.get("operator_question").is_none());
 
     db.client.execute("UPDATE comms_messages SET metadata_json = metadata_json - 'attachment_sha256' WHERE id = $1", &[&row.id]).await?;
     let legacy = store::get_message(&db.pool, row.id)

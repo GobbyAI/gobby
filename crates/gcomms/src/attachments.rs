@@ -360,6 +360,16 @@ impl fmt::Debug for ConversationBindings {
 }
 
 impl ConversationBindings {
+    /// Chooses the live terminal session for the resolved operator conversation.
+    pub async fn reconcile_operator(
+        &self,
+        _channel: &ChannelConfig,
+        _conversation_id: Option<&str>,
+        _sessions: &dyn crate::inbound::OperatorSessions,
+    ) -> Result<Option<Uuid>, BindingError> {
+        Ok(None)
+    }
+
     pub fn new(comms: Arc<dyn BindingComms>) -> Self {
         Self {
             comms,

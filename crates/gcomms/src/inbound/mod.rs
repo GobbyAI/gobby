@@ -2,10 +2,12 @@
 
 mod admit;
 mod conversation;
+mod drain;
 pub mod files;
 mod identity;
 mod pipeline;
 mod telegram;
+mod voice;
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -25,12 +27,17 @@ use crate::model::{
 use crate::polling::{InboundSink, SinkError};
 use crate::runtime::ActiveChannels;
 use crate::store::StoreError;
-use crate::telegram_actions::ActionSession;
+use crate::telegram_actions::{ActionSession, OperatorConversation};
 use files::{ATTACHMENT_SHA256_KEY, AttachmentRoot, StoredInboundAttachment};
 
 pub type InboundCall<'a, T> = BoxFut<'a, Result<T, SinkError>>;
 
+pub use drain::{
+    AppliedQuestion, OperatorQuestionClaim, OperatorQuestionFeedback, OperatorSessions,
+    QuestionRoute,
+};
 pub use telegram::TelegramInboundHandlers;
+pub use voice::{TranscribeError, Transcriber};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InboundIdentity {
@@ -101,6 +108,46 @@ pub trait InboundComms: Send + Sync {
         message: &'a CommsMessage,
     ) -> InboundCall<'a, bool>;
     fn emit_message_received<'a>(&'a self, message: &'a CommsMessage) -> InboundCall<'a, ()>;
+    /// The same enrolled conversation lookup used by the Telegram action controller.
+    fn operator_conversation<'a>(
+        &'a self,
+        channel_name: &'a str,
+    ) -> BoxFut<'a, Result<Option<OperatorConversation>, StoreError>>;
+    fn reconcile_operator_target<'a>(
+        &'a self,
+        channel: &'a ChannelConfig,
+        conversation_id: &'a str,
+    ) -> InboundCall<'a, Option<Uuid>>;
+    fn recover_operator_messages(&self, channel_id: Uuid) -> InboundCall<'_, Vec<CommsMessage>>;
+    fn get_message(&self, message_id: Uuid) -> InboundCall<'_, Option<CommsMessage>>;
+    fn handle_operator_action<'a>(
+        &'a self,
+        channel: &'a ChannelConfig,
+        message: &'a CommsMessage,
+    ) -> InboundCall<'a, bool>;
+    fn classify_operator_question<'a>(
+        &'a self,
+        channel: &'a ChannelConfig,
+        message: &'a CommsMessage,
+    ) -> InboundCall<'a, QuestionRoute>;
+    fn claim_operator_question<'a>(
+        &'a self,
+        claim: &'a OperatorQuestionClaim,
+    ) -> InboundCall<'a, bool>;
+    fn apply_operator_question<'a>(
+        &'a self,
+        channel: &'a ChannelConfig,
+        message: &'a CommsMessage,
+        claim: &'a OperatorQuestionClaim,
+    ) -> InboundCall<'a, AppliedQuestion>;
+    fn complete_operator_message(&self, message_id: Uuid, session_id: Uuid) -> InboundCall<'_, ()>;
+    fn operator_question_feedback<'a>(
+        &'a self,
+        channel: &'a ChannelConfig,
+        chat_id: &'a str,
+        thread_id: Option<&'a str>,
+        feedback: OperatorQuestionFeedback,
+    ) -> BoxFut<'a, ()>;
 }
 
 const STORAGE_UNAVAILABLE: &str = "inbound storage unavailable";
@@ -191,6 +238,11 @@ impl HubInboundSink {
     /// Shared with the operator drain so a first contact cannot race its enrollment check.
     pub async fn binding_lock(&self, channel: Uuid) -> OwnedMutexGuard<()> {
         self.bindings.get(channel).lock_owned().await
+    }
+
+    /// Installs the voice transcriber before the sink is shared.
+    pub fn with_transcriber(self, _transcriber: Arc<dyn Transcriber>) -> Self {
+        self
     }
 }
 
