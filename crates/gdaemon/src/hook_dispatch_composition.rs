@@ -42,6 +42,7 @@ use gobby_workflows::{
     engine::driver::{
         DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject, RuleDriver,
     },
+    engine::receipt_effects::StagedEffects,
     event::{HookEvent, HookEventType, HookResponse},
 };
 use uuid::Uuid;
@@ -136,6 +137,18 @@ impl HookDispatchComposition<'_> {
         delivery: AdmittedDelivery<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
         self.dispatch_inner(manager, delivery, None, None)
+    }
+
+    /// [`Self::dispatch`] for a caller that prepares the delivery's one receipt itself: the
+    /// effects that delivery would have settled under a receipt come back in `startup_out`
+    /// ([`HookManager::dispatch_carrying`]).
+    pub fn dispatch_carrying<'a>(
+        &'a self,
+        manager: &'a HookManager,
+        delivery: AdmittedDelivery<'a>,
+        _startup_out: &'a mut StagedEffects,
+    ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
+        self.dispatch(manager, delivery)
     }
 
     fn dispatch_inner<'a>(

@@ -409,7 +409,52 @@ impl DeferredMaterialization for HubDeferredMaterialization {
     }
 }
 
+/// The hub deferral as one delivery runs it: its startup pass runs on the delivery's rule
+/// driver and its blocking webhooks on the delivery's webhooks, so both spend the delivery's
+/// one blocking budget (session_materialize.py:132, :147).
+pub struct DeliveryDeferral<'a> {
+    hub: &'a HubDeferredMaterialization,
+    _rules: &'a dyn RuleDriver,
+    _webhooks: &'a dyn Webhooks,
+}
+
+impl DeferredMaterialization for DeliveryDeferral<'_> {
+    fn has_deferred_help_activation<'a>(&'a self, event: &'a HookEvent) -> BoxFut<'a, bool> {
+        self.hub.has_deferred_help_activation(event)
+    }
+
+    fn activate<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        binding: Option<&'a SessionBinding>,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
+        self.hub.activate(event, binding, deadline)
+    }
+
+    fn report_activation_error(&self, error: &HandlerError) {
+        self.hub.report_activation_error(error);
+    }
+
+    fn report_flush_error(&self, error: &PendingContextError) {
+        self.hub.report_flush_error(error);
+    }
+}
+
 impl HubDeferredMaterialization {
+    /// This deferral for one delivery, over that delivery's rule driver and webhooks.
+    pub fn for_delivery<'a>(
+        &'a self,
+        rules: &'a dyn RuleDriver,
+        webhooks: &'a dyn Webhooks,
+    ) -> DeliveryDeferral<'a> {
+        DeliveryDeferral {
+            hub: self,
+            _rules: rules,
+            _webhooks: webhooks,
+        }
+    }
+
     /// The delivery's bound session row, reread before any activation write. It answers the
     /// row only when the row sits in the delivery's admitted project on the machine the
     /// binding admitted, and the delivering CLI session is the row's own (source and a

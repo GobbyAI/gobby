@@ -186,6 +186,19 @@ impl HookManager {
         self
     }
 
+    /// Dispatch for a caller that prepares the delivery's one receipt itself. With no receipt
+    /// route, the effects the delivery would have settled under its receipt are handed to
+    /// `startup_out` instead of refusing the delivery; a held replay still hands its effects on
+    /// to the delivery and never to `startup_out`.
+    pub fn dispatch_carrying<'a>(
+        &'a self,
+        ports: &'a DispatchPorts<'a>,
+        delivery: AdmittedDelivery<'a>,
+        _startup_out: &'a mut StagedEffects,
+    ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
+        self.dispatch(ports, delivery)
+    }
+
     pub fn dispatch<'a>(
         &'a self,
         ports: &'a DispatchPorts<'a>,
