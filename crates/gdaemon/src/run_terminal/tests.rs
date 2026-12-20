@@ -179,6 +179,8 @@ struct FakeHost {
     snapshots: Mutex<VecDeque<Value>>,
     snapshot_requests: Mutex<Vec<Value>>,
     group: Option<Arc<FakeGroups>>,
+    /// The pid the host's supervisor proved.
+    pid: Option<u32>,
     opens: AtomicUsize,
     kills: AtomicUsize,
 }
@@ -194,6 +196,7 @@ impl FakeHost {
             snapshots: Mutex::new(VecDeque::from([snapshot_text("hello")])),
             snapshot_requests: Mutex::new(Vec::new()),
             group: None,
+            pid: Some(HOST_PID),
             opens: AtomicUsize::new(0),
             kills: AtomicUsize::new(0),
         }
@@ -316,6 +319,10 @@ impl RunHost for HostHandle {
             client.hello("token").await?;
             Ok(Box::new(client) as Box<dyn RunHostControl>)
         })
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.0.pid
     }
 }
 
@@ -448,6 +455,8 @@ fn failure(code: &str) -> EffectFailure {
 }
 
 const PGID_U32: u32 = 4242;
+/// The scripted host's pid: above every platform's pid limit, so no group here has it.
+const HOST_PID: u32 = 99_999_999;
 
 // ---- real groups -----------------------------------------------------------------------
 
@@ -808,8 +817,9 @@ async fn a_new_identity_gets_sigterm_again() -> Result<()> {
     Ok(())
 }
 
-/// Row 7: a silent host and no usable identity: no pgid, a pgid of 1, or a leader whose
-/// start time differs. Neither present nor stop is proven, and nothing is sent.
+/// Row 7: a silent host and no usable identity: no pgid, a pgid of 1, a leader whose start
+/// time differs, the host's own group, or any group while the host's pid is unknown. Neither
+/// present nor stop is proven, and nothing is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_usable_identity_proves_nothing_and_sends_nothing() -> Result<()> {
     let hub = hub().await?;
@@ -840,6 +850,49 @@ async fn no_usable_identity_proves_nothing_and_sends_nothing() -> Result<()> {
         );
         assert_eq!(groups.signals(), Vec::new(), "{case}");
     }
+
+    // The host's own group: a recorded pgid equal to the host's pid, whose leader reads the
+    // recorded birth, is refused; nothing reaches killpg, not even a probe.
+    set_process(&hub.pool, fixture_process()).await?;
+    let host = Arc::new(FakeHost {
+        pid: Some(PGID_U32),
+        ..FakeHost::silent()
+    });
+    let groups = Arc::new(FakeGroups::alive(Some(TABLE_BORN)));
+    let terminal = port(&hub.pool, &host, faked(&groups));
+    let present = terminal.present(Some(&bound)).await;
+    let stopped = terminal.stop(Some(&bound), DEADLINE).await;
+    let sent = groups.sent.lock().expect("sent").clone();
+    assert_eq!(
+        (present, stopped, sent),
+        (
+            Err(failure("presence_unproven")),
+            Err(failure("stop_unproven")),
+            Vec::new()
+        ),
+        "the host's group"
+    );
+
+    // No host pid is known: the host's group cannot be told apart, so nothing is proven or
+    // sent, even for a group whose leader reads the recorded birth.
+    let host = Arc::new(FakeHost {
+        pid: None,
+        ..FakeHost::silent()
+    });
+    let groups = Arc::new(FakeGroups::alive(Some(TABLE_BORN)));
+    let terminal = port(&hub.pool, &host, faked(&groups));
+    let present = terminal.present(Some(&bound)).await;
+    let stopped = terminal.stop(Some(&bound), DEADLINE).await;
+    let sent = groups.sent.lock().expect("sent").clone();
+    assert_eq!(
+        (present, stopped, sent),
+        (
+            Err(failure("presence_unproven")),
+            Err(failure("stop_unproven")),
+            Vec::new()
+        ),
+        "no host pid"
+    );
     Ok(())
 }
 
