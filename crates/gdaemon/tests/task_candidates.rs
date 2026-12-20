@@ -1,0 +1,521 @@
+//! The dormant native Tasks candidate assembly (#27002, RED 5238).
+//!
+//! The listing follows Python's recorded `gobby-tasks` listing
+//! (`tasks_mcp_list_tools_gobby_tasks`). Before the daemon binds the seams, the candidates give
+//! exactly the answers of an unbound candidate. Once bound, `claim_task` marks the session
+//! active, `create_task` reads the live `gobby-tasks.show_result_on_create`, and an escalation
+//! publishes its `task_progress` frame. The checkout probe is built with the candidates.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use gobby_core::family::{
+    ConfigEpoch, ConfigEpochPublisher, ContextParts, DegradedServices, Extensions, FamilyContext,
+    FramePublisher, PublishRefused, config_channel,
+};
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::write_fence::WriteFence;
+use gobby_daemon::task_candidates::{
+    TaskCandidateSeams, bind_task_candidates, task_write_fragments,
+};
+use gobby_tasks::mcp::{compose, read_fragments};
+use gobby_test_support::database::RunDatabase;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+const TASKS: &str = "gobby-tasks";
+const PROJECT: &str = "10000000-0000-4000-8000-000000027002";
+const MACHINE: &str = "20000000-0000-4000-8000-000000027002";
+/// Sessions of [`PROJECT`]: an active caller, a paused one, the holder of [`HELD`], a claim
+/// coordinator and the parent of [`ESCALATED`]'s live agent run, which holds no claim.
+const CALLER: &str = "30000000-0000-4000-8000-000000027001";
+const PAUSED: &str = "30000000-0000-4000-8000-000000027002";
+const HOLDER: &str = "30000000-0000-4000-8000-000000027003";
+const COORDINATOR: &str = "30000000-0000-4000-8000-000000027004";
+const PARENT: &str = "30000000-0000-4000-8000-000000027005";
+/// Open tasks: `#1` held by [`HOLDER`], `#2` held by [`CALLER`], `#3` unclaimed.
+const HELD: &str = "40000000-0000-4000-8000-000000027001";
+const ESCALATED: &str = "40000000-0000-4000-8000-000000027002";
+const UNCLAIMED: &str = "40000000-0000-4000-8000-000000027003";
+const FENCE: &str = "task-candidates-test";
+const SHOW_RESULT: &str = "gobby-tasks.show_result_on_create";
+const INACTIVE_CLAIM: &str = "claim=true ignored: current session could not be marked active";
+/// How long a bound seam may take to see a published configuration epoch.
+const OBSERVED_WITHIN: Duration = Duration::from_secs(10);
+
+/// The `gobby-tasks` tools the assembly and the read fragments serve, written out apart from
+/// the code that registers them, so a tool the assembly drops fails the listing.
+const EXPECTED: [&str; 23] = [
+    "create_task",
+    "delete_task",
+    "add_dependency",
+    "remove_dependency",
+    "claim_task",
+    "link_task_to_session",
+    "reopen_task",
+    "escalate_task",
+    "de_escalate_task",
+    "release_task_claim",
+    "hand_off_task_claim",
+    "delegate_task",
+    "get_task",
+    "list_tasks",
+    "get_session_tasks",
+    "get_task_sessions",
+    "search_tasks",
+    "get_dependency_tree",
+    "check_dependency_cycles",
+    "list_ready_tasks",
+    "list_blocked_tasks",
+    "suggest_next_task",
+    "get_task_diff",
+];
+
+/// Records every frame published through it.
+#[derive(Default)]
+struct RecordingPublisher {
+    filters: Mutex<Vec<Value>>,
+}
+
+impl RecordingPublisher {
+    fn filters(&self) -> Vec<Value> {
+        self.filters.lock().expect("recorded frames").clone()
+    }
+}
+
+impl FramePublisher for RecordingPublisher {
+    fn publish_frames(&self, filter: &Value, _frames: Vec<String>) -> Result<(), PublishRefused> {
+        self.filters
+            .lock()
+            .expect("recorded frames")
+            .push(filter.clone());
+        Ok(())
+    }
+}
+
+/// An epoch whose active values hold only `gobby-tasks.show_result_on_create`.
+fn epoch(revision: i64, show: bool) -> ConfigEpoch {
+    ConfigEpoch {
+        revision,
+        active_values: Arc::new(Map::from_iter([(SHOW_RESULT.to_owned(), json!(show))])),
+    }
+}
+
+/// The assembly with the read fragments, as the production composer lists them, and the bag
+/// it shared its seams through.
+fn assembled(pool: &Arc<Pool>) -> Result<(ToolRegistry, Extensions)> {
+    let mut services = Extensions::new();
+    let mut fragments =
+        task_write_fragments(Arc::clone(pool), Uuid::parse_str(MACHINE)?, &mut services);
+    fragments.extend(read_fragments(Arc::clone(pool)));
+    Ok((ToolRegistry::new(compose(fragments))?, services))
+}
+
+/// A start context over `services`, the serve pool, `publisher` and a configuration channel
+/// seeded with `initial`.
+fn context(
+    services: Extensions,
+    pool: Option<Arc<Pool>>,
+    publisher: Arc<RecordingPublisher>,
+    initial: ConfigEpoch,
+) -> (FamilyContext, Arc<ConfigEpochPublisher>) {
+    let (config_publisher, config) = config_channel(initial);
+    let context = FamilyContext::new(ContextParts {
+        publisher,
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: pool,
+        config,
+        home: PathBuf::new(),
+        degraded: DegradedServices::default(),
+        config_publisher: Arc::clone(&config_publisher),
+        startup: None,
+        extensions: services,
+    });
+    (context, config_publisher)
+}
+
+fn as_session(session: &str) -> ToolContext {
+    ToolContext {
+        session_id: Some(session.to_owned()),
+        project_id: Some(PROJECT.to_owned()),
+        machine_id: Some(MACHINE.to_owned()),
+        caller: Some(ToolCaller::Session {
+            session_id: session.to_owned(),
+            project_id: PROJECT.to_owned(),
+            user_id: None,
+        }),
+        ..Default::default()
+    }
+}
+
+async fn call(registry: &ToolRegistry, tool: &str, session: &str, arguments: Value) -> Value {
+    match registry
+        .call(TASKS, tool, as_session(session), arguments)
+        .await
+    {
+        Ok(answer) => answer,
+        Err(error) => json!({"raised": error.to_string()}),
+    }
+}
+
+/// One isolated hub seeded with [`PROJECT`], its sessions and tasks, and a fenced pool.
+struct Hub {
+    _database: RunDatabase,
+    pool: Arc<Pool>,
+}
+
+impl Hub {
+    async fn open() -> Result<Self> {
+        tokio::task::spawn_blocking(Self::prepare).await?
+    }
+
+    fn prepare() -> Result<Self> {
+        let database =
+            crate::fixture_database::ready_database().context("isolated task candidates hub")?;
+        let mut db = connect_readwrite_without_grant(database.url())?;
+        db.batch_execute(&format!(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ('{FENCE}', 1, 'fixture');
+             WITH owner AS (
+                INSERT INTO users (id, email, name, password_hash)
+                VALUES (gen_random_uuid(), 'candidates@example.invalid', 'candidates', 'unused')
+                RETURNING id
+             )
+             INSERT INTO machines (id, owner_user_id) SELECT '{MACHINE}', id FROM owner;
+             INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'task-candidates');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                                   session_type, status, transcript_processed, updated_at,
+                                   last_activity)
+             SELECT id::uuid, id, '{MACHINE}', 'test', '{PROJECT}', seq, 'terminal', status,
+                    TRUE, now() - interval '1 hour', now() - interval '1 hour'
+             FROM (VALUES ('{CALLER}', 1, 'active'), ('{PAUSED}', 2, 'paused'),
+                          ('{HOLDER}', 3, 'active'), ('{COORDINATOR}', 4, 'active'),
+                          ('{PARENT}', 5, 'active')) s(id, seq, status);
+             INSERT INTO tasks (id, project_id, title, seq_num, path_cache, claimed_by_session_id)
+             VALUES ('{HELD}', '{PROJECT}', 'held', 1, '1', '{HOLDER}'),
+                    ('{ESCALATED}', '{PROJECT}', 'escalated', 2, '2', '{CALLER}'),
+                    ('{UNCLAIMED}', '{PROJECT}', 'unclaimed', 3, '3', NULL);
+             INSERT INTO session_tasks (session_id, task_id, action)
+             VALUES ('{HOLDER}', '{HELD}', 'claimed'), ('{CALLER}', '{ESCALATED}', 'claimed');
+             INSERT INTO session_variables (session_id, variables)
+             VALUES ('{HOLDER}', '{{\"claimed_tasks\": {{\"{HELD}\": \"#1\"}}}}'),
+                    ('{CALLER}', '{{\"claimed_tasks\": {{\"{ESCALATED}\": \"#2\"}}}}'),
+                    ('{COORDINATOR}', '{{\"_agent_type\": \"candidate-claims-fixture\"}}');
+             INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+             VALUES (gen_random_uuid(), '{PROJECT}', 'candidate-claims-fixture',
+                     '{{\"name\": \"candidate-claims-fixture\",
+                        \"capabilities\": [\"manage_task_claims\"],
+                        \"prompts\": {{\"agent\": \"candidate fixture\"}},
+                        \"workflows\": {{\"rule_selectors\": {{}}}}}}', true);
+             INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, status, prompt,
+                                     task_id)
+             VALUES (gen_random_uuid(), '{MACHINE}', '{PARENT}', 'codex', 'running', 'fixture',
+                     '{ESCALATED}')"
+        ))?;
+        drop(db);
+        let pool = Arc::new(
+            Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 3,
+                    application_name: "gobby-gdaemon-task-candidates-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?
+            .with_fence(WriteFence::new(FENCE, 1)),
+        );
+        Ok(Self {
+            _database: database,
+            pool,
+        })
+    }
+
+    async fn status(&self, session: &str) -> Result<String> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT status FROM sessions WHERE id = $1::text::uuid",
+                &[&session],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
+    async fn holder(&self, task: &str) -> Result<Option<String>> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT claimed_by_session_id::text FROM tasks WHERE id = $1::text::uuid",
+                &[&task],
+            )
+            .await?
+            .try_get(0)?)
+    }
+}
+
+/// The keys of an answer, in its order.
+fn keys(answer: &Value) -> Vec<&str> {
+    answer
+        .as_object()
+        .map(|answer| answer.keys().map(String::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// Python's recorded listing filtered to [`EXPECTED`], in its order: the assembly replaces the
+/// waiting `create_task` with the candidate's and lists every candidate tool where Python does.
+#[test]
+fn the_assembly_lists_its_tools_where_python_does() -> Result<()> {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/tasks_mcp_list_tools_gobby_tasks.json"
+    ))?;
+    let recorded: Vec<&str> = recording["response"]["result"]["structuredContent"]["tools"]
+        .as_array()
+        .context("recorded tools")?
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .filter(|name| EXPECTED.contains(name))
+        .collect();
+    assert_eq!(
+        recorded.len(),
+        EXPECTED.len(),
+        "every expected tool is recorded"
+    );
+
+    let (registry, services) = assembled(&unconnected_pool()?)?;
+    let listed: Vec<&str> = registry.tools(TASKS).map(|tool| tool.name()).collect();
+    assert_eq!(listed, recorded);
+    assert!(
+        services.get::<TaskCandidateSeams>().is_some(),
+        "seams shared"
+    );
+    Ok(())
+}
+
+/// Before the bind, and on a context whose bag holds no seams, the candidates answer as unbound
+/// candidates: no session can be marked active and no frame reaches a subscriber.
+#[tokio::test]
+async fn unbound_seams_give_the_unbound_answers() -> Result<()> {
+    let hub = Hub::open().await?;
+    let (registry, services) = assembled(&hub.pool)?;
+    let publisher = Arc::new(RecordingPublisher::default());
+    let (_context, _config) = context(
+        services,
+        Some(Arc::clone(&hub.pool)),
+        Arc::clone(&publisher),
+        epoch(1, true),
+    );
+    // A context without the seams binds nothing and leaves these candidates unbound.
+    bind_task_candidates(&FamilyContext::unconfigured());
+
+    let refused = call(&registry, "claim_task", PARENT, json!({"task_id": "#3"})).await;
+    assert_eq!(refused["error_code"], "SESSION_INACTIVE", "{refused}");
+    assert_eq!(hub.holder(UNCLAIMED).await?, None);
+
+    let created = call(
+        &registry,
+        "create_task",
+        PAUSED,
+        json!({"title": "unbound create", "category": "code", "claim": true}),
+    )
+    .await;
+    assert_eq!(
+        keys(&created),
+        ["id", "seq_num", "ref", "warning"],
+        "{created}"
+    );
+    assert_eq!(created["warning"], INACTIVE_CLAIM);
+    let id = created["id"].as_str().context("created id")?;
+    assert_eq!(hub.holder(id).await?, None);
+    assert_eq!(hub.status(PAUSED).await?, "paused");
+
+    let escalated = call(
+        &registry,
+        "escalate_task",
+        CALLER,
+        json!({"task_id": "#2", "reason": "unbound"}),
+    )
+    .await;
+    assert_eq!(escalated, json!({}));
+    assert_eq!(publisher.filters(), Vec::<Value>::new());
+    Ok(())
+}
+
+/// The bind marks a claiming session active, forwards the start context's configuration (the
+/// epoch already published at the bind, then each later one) and publishes progress frames.
+#[tokio::test]
+async fn bound_seams_reach_the_daemon() -> Result<()> {
+    let hub = Hub::open().await?;
+    let (registry, services) = assembled(&hub.pool)?;
+    let publisher = Arc::new(RecordingPublisher::default());
+    let (context, config) = context(
+        services,
+        Some(Arc::clone(&hub.pool)),
+        Arc::clone(&publisher),
+        epoch(1, true),
+    );
+    let seams = context
+        .extension::<TaskCandidateSeams>()
+        .context("seams in the bag")?;
+    let mut observed = seams.subscribe_config();
+    bind_task_candidates(&context);
+
+    // The epoch published before the bind reaches the candidates.
+    tokio::time::timeout(
+        OBSERVED_WITHIN,
+        observed.wait_for(|seen| seen.revision == 1),
+    )
+    .await
+    .context("the published epoch was not forwarded")??;
+    let created = call(
+        &registry,
+        "create_task",
+        PAUSED,
+        json!({"title": "bound create", "category": "code", "claim": true}),
+    )
+    .await;
+    assert_eq!(created["title"], "bound create", "{created}");
+    assert!(created.get("warning").is_none(), "{created}");
+    let id = created["id"].as_str().context("created id")?;
+    assert_eq!(hub.holder(id).await?, Some(PAUSED.to_owned()));
+    assert_eq!(hub.status(PAUSED).await?, "active");
+
+    // A later epoch reaches the candidates through the start context's one publisher.
+    config
+        .reload(|| async { Ok::<_, std::convert::Infallible>(epoch(2, false)) })
+        .await?;
+    tokio::time::timeout(
+        OBSERVED_WITHIN,
+        observed.wait_for(|seen| seen.revision == 2),
+    )
+    .await
+    .context("the reloaded epoch was not forwarded")??;
+    let created = call(
+        &registry,
+        "create_task",
+        CALLER,
+        json!({"title": "ids only", "category": "code"}),
+    )
+    .await;
+    assert_eq!(keys(&created), ["id", "seq_num", "ref"], "{created}");
+
+    let claimed = call(&registry, "claim_task", PARENT, json!({"task_id": "#3"})).await;
+    assert!(claimed.get("error_code").is_none(), "{claimed}");
+    assert_eq!(hub.holder(UNCLAIMED).await?, Some(PARENT.to_owned()));
+
+    let escalated = call(
+        &registry,
+        "escalate_task",
+        CALLER,
+        json!({"task_id": "#2", "reason": "bound"}),
+    )
+    .await;
+    assert_eq!(escalated, json!({}));
+    let frames = publisher.filters();
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["event"], "task_progress");
+    assert_eq!(frames[0]["task_id"], ESCALATED);
+    assert_eq!(frames[0]["parent_session_id"], PARENT);
+    Ok(())
+}
+
+/// A pool that never connects, for the cases that make no call.
+fn unconnected_pool() -> Result<Arc<Pool>> {
+    Ok(Arc::new(Pool::build(
+        "postgresql://test@127.0.0.1:1/test",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-task-candidates-unconnected".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )?))
+}
+
+/// Waits until the runtime holds at most `alive` tasks, within [`OBSERVED_WITHIN`].
+async fn settles_to(alive: usize) -> bool {
+    let metrics = tokio::runtime::Handle::current().metrics();
+    tokio::time::timeout(OBSERVED_WITHIN, async {
+        while metrics.num_alive_tasks() > alive {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// The forwarding the bind starts ends when either side closes: the start context's
+/// configuration, or every candidate that reads the forwarded epoch.
+#[tokio::test(flavor = "current_thread")]
+async fn forwarding_ends_when_either_side_closes() -> Result<()> {
+    let baseline = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
+    for closing in ["context", "candidates"] {
+        let pool = unconnected_pool()?;
+        let (registry, services) = assembled(&pool)?;
+        let (context, config) = context(
+            services,
+            None,
+            Arc::new(RecordingPublisher::default()),
+            epoch(1, false),
+        );
+        let seams = context
+            .extension::<TaskCandidateSeams>()
+            .context("seams in the bag")?;
+        let mut observed = seams.subscribe_config();
+        bind_task_candidates(&context);
+        tokio::time::timeout(
+            OBSERVED_WITHIN,
+            observed.wait_for(|seen| seen.revision == 1),
+        )
+        .await
+        .with_context(|| format!("{closing}: the published epoch was not forwarded"))??;
+        drop(observed);
+        match closing {
+            "context" => {
+                drop((context, config));
+                assert!(
+                    settles_to(baseline).await,
+                    "{closing}: forwarding still runs"
+                );
+                drop((registry, seams));
+            }
+            _ => {
+                drop((registry, seams));
+                assert!(
+                    settles_to(baseline).await,
+                    "{closing}: forwarding still runs"
+                );
+                drop((context, config));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The checkout probe is built with the candidates, so a coordinator releases a claim whose
+/// holder has no uncommitted work before anything is bound.
+#[tokio::test]
+async fn the_checkout_probe_is_built_with_the_candidates() -> Result<()> {
+    let hub = Hub::open().await?;
+    let (registry, _services) = assembled(&hub.pool)?;
+    let released = call(
+        &registry,
+        "release_task_claim",
+        COORDINATOR,
+        json!({"task_id": "#1", "holder_session_ref": HOLDER, "reason": "stalled holder"}),
+    )
+    .await;
+    assert_eq!(released["released_from_session_id"], HOLDER, "{released}");
+    assert_eq!(hub.holder(HELD).await?, None);
+    Ok(())
+}
