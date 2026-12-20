@@ -109,7 +109,7 @@ fn python_row(message: &CommsMessage) -> Value {
         "session_id": message.session_id.map(|id| id.to_string()),
         "status": message.status,
         "error": message.error,
-        "metadata_json": message.metadata_json,
+        "metadata_json": crate::model::without_attachment_digest(&message.metadata_json),
     })
 }
 

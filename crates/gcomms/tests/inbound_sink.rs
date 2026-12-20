@@ -11,10 +11,10 @@ mod support;
 use std::time::Duration;
 
 use chrono::Utc;
+use gobby_comms::inbound::InboundIdentity;
 use gobby_comms::inbound::files::{
     ATTACHMENT_SHA256_KEY, AdmittedFile, AttachmentRecord, AttachmentRoot,
 };
-use gobby_comms::inbound::{InboundIdentity, insert_with_attachments};
 use gobby_comms::model::{CommsIdentity, CommsMessage, Direction};
 use gobby_comms::polling::{InboundSink, PollingManager};
 use gobby_comms::runtime::RetryPolicy;
@@ -293,9 +293,20 @@ async fn concurrent_duplicate_has_one_durable_winner_and_one_set_of_side_effects
 
 #[tokio::test]
 async fn insert_conflict_rechecks_direction_and_removes_uncommitted_attachment() {
-    for direction in [Some(Direction::Inbound), Some(Direction::Outbound), None] {
+    for (insert, direction) in [
+        (
+            Insert::Conflict(Some(Direction::Inbound)),
+            Some(Direction::Inbound),
+        ),
+        (
+            Insert::Conflict(Some(Direction::Outbound)),
+            Some(Direction::Outbound),
+        ),
+        (Insert::Conflict(None), None),
+        (Insert::Fail("race".into()), None),
+    ] {
         let f = Fixture::new("telegram", json!({"allow_from": ["known"]}), false);
-        f.state.lock().unwrap().insert = Some(Insert::Conflict(direction));
+        f.state.lock().unwrap().insert = Some(insert);
         f.adapter
             .results
             .lock()
@@ -325,6 +336,148 @@ async fn insert_conflict_rechecks_direction_and_removes_uncommitted_attachment()
         );
         assert_eq!(std::fs::read_dir(f.root()).unwrap().count(), 0);
     }
+}
+
+#[tokio::test]
+async fn indeterminate_insert_keeps_snapshot_and_replay_uses_only_the_durable_parent() {
+    for committed in [true, false] {
+        let f = Fixture::new("telegram", json!({"allow_from": ["known"]}), false);
+        f.state.lock().unwrap().insert = Some(Insert::IndeterminateCommit { committed });
+        let mut message = telegram("uncertain", "known", "private");
+        message.attachments.push(attachment("file.txt"));
+        f.adapter.results.lock().unwrap().extend([
+            Fetch::Bytes(b"first attempt".to_vec()),
+            Fetch::Bytes(b"replayed bytes".to_vec()),
+        ]);
+
+        let error = f
+            .sink
+            .handle_inbound(CHANNEL, vec![message.clone()])
+            .await
+            .expect_err("a failed delivery must be retried");
+        assert_eq!(error.to_string(), "inbound storage unavailable");
+        let (first_parent, first_record) = {
+            let state = f.state.lock().unwrap();
+            assert!(state.rows.is_empty());
+            assert!(state.attachments.is_empty());
+            assert!(
+                !state
+                    .effects
+                    .iter()
+                    .any(|effect| { matches!(effect, Effect::Action(_) | Effect::Event(_)) })
+            );
+            let (parent, file) = state.uncertain_attempt.clone().unwrap();
+            let record = AttachmentRecord {
+                id: file.id,
+                message_id: parent.id,
+                local_path: file.local_path,
+                size_bytes: file.size_bytes,
+            };
+            (parent, record)
+        };
+        let root = AttachmentRoot::open(f.files_home.path()).unwrap();
+        assert_eq!(
+            root.read_snapshot(&first_record, &first_parent, first_parent.channel_id, CAP)
+                .unwrap(),
+            b"first attempt"
+        );
+
+        let first_content = message.content.clone();
+        message.content = "replayed".into();
+        let handled = f.sink.handle_inbound(CHANNEL, vec![message]).await.unwrap();
+        let state = f.state.lock().unwrap();
+        assert_eq!(state.rows.len(), 1);
+        assert_eq!(state.attachments.len(), 1);
+        assert!(f.adapter.results.lock().unwrap().is_empty());
+        let durable = &state.rows[0];
+        let file = &state.attachments[0];
+        let record = AttachmentRecord {
+            id: file.id,
+            message_id: durable.id,
+            local_path: file.local_path.clone(),
+            size_bytes: file.size_bytes,
+        };
+        if committed {
+            assert_eq!(handled[0].content, first_content);
+            assert_eq!(durable.id, first_parent.id);
+            assert_eq!(record.local_path, first_record.local_path);
+            assert_eq!(std::fs::read_dir(f.root()).unwrap().count(), 1);
+            assert_eq!(
+                root.read_snapshot(&record, durable, durable.channel_id, CAP)
+                    .unwrap(),
+                b"first attempt"
+            );
+            assert!(
+                !state
+                    .effects
+                    .iter()
+                    .any(|effect| { matches!(effect, Effect::Action(_) | Effect::Event(_)) })
+            );
+        } else {
+            assert_eq!(handled[0].content, "replayed");
+            assert_ne!(durable.id, first_parent.id);
+            assert_ne!(record.local_path, first_record.local_path);
+            assert_eq!(std::fs::read_dir(f.root()).unwrap().count(), 2);
+            assert_eq!(
+                root.read_snapshot(&record, durable, durable.channel_id, CAP)
+                    .unwrap(),
+                b"replayed bytes"
+            );
+            assert!(
+                root.read_snapshot(&first_record, durable, durable.channel_id, CAP)
+                    .is_err()
+            );
+            let first_record_with_durable_parent = AttachmentRecord {
+                message_id: durable.id,
+                ..first_record
+            };
+            assert!(
+                root.read_snapshot(
+                    &first_record_with_durable_parent,
+                    durable,
+                    durable.channel_id,
+                    CAP
+                )
+                .is_err()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn verified_delivery_refuses_a_replacement_channel_before_sink_effects() {
+    let f = Fixture::new("slack", json!({}), false);
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let selected = {
+        let mut state = f.state.lock().unwrap();
+        state.channel_gate = Some((entered.clone(), release.clone()));
+        state.channel.id
+    };
+    let sink = f.sink.clone();
+    let delivery = tokio::spawn(async move {
+        sink.handle_verified_inbound(
+            CHANNEL,
+            selected,
+            vec![inbound("verified", "known", DESTINATION)],
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("admission reached the storage lookup");
+    f.state.lock().unwrap().channel.id = Uuid::new_v4();
+    release.notify_one();
+    let failure = delivery
+        .await
+        .unwrap()
+        .expect_err("channel identity changed");
+    assert_eq!(failure.to_string(), "inbound storage unavailable");
+    let state = f.state.lock().unwrap();
+    assert!(state.rows.is_empty());
+    assert!(state.identities.is_empty());
+    assert!(state.attachments.is_empty());
+    assert!(state.effects.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -468,12 +621,15 @@ async fn reply_to_live_session_wins_and_dead_reply_falls_through_to_attachment()
         for (source, id, status) in [("live", live, "active"), ("dead", dead, "expired")] {
             let mut outbound = row(channel, source, Direction::Outbound, DESTINATION);
             outbound.session_id = Some(id);
+            if source == "live" {
+                outbound.metadata_json["platform_message_ids"] = json!(["live", "secondary"]);
+            }
             state.rows.push(outbound);
             state.sessions.insert(id, session(id, status));
         }
         state.attached.insert(format!("dm:{DESTINATION}"), attached);
     }
-    let messages = ["live", "dead"]
+    let messages = ["live", "dead", "secondary"]
         .iter()
         .map(|source| {
             let mut message = telegram(&format!("reply-{source}"), "known", "private");
@@ -492,6 +648,8 @@ async fn reply_to_live_session_wins_and_dead_reply_falls_through_to_attachment()
     assert_eq!(state.rows[2].metadata_json["session_route"], "reply");
     assert_eq!(state.rows[3].session_id, Some(attached));
     assert_eq!(state.rows[3].metadata_json["session_route"], "attached");
+    assert_eq!(state.rows[4].session_id, Some(live));
+    assert_eq!(state.rows[4].metadata_json["session_route"], "reply");
 }
 
 #[tokio::test]
@@ -894,12 +1052,7 @@ async fn snapshot_digest_is_atomic_internal_and_bound_to_the_stored_inbound_pare
     // The store writer also strips a caller-supplied copy before inserting its own record.
     row.metadata_json[ATTACHMENT_SHA256_KEY] = json!({(files[0].id.to_string()): "forged"});
     row.metadata_json["operator_pending"] = json!(true);
-    let stored = db
-        .pool
-        .transaction(None, async |tx| {
-            insert_with_attachments(tx, machine, &row, &files).await
-        })
-        .await?;
+    let stored = store::persist_inbound_message(&db.pool, machine, &row, &files).await?;
     assert!(stored.is_some());
 
     let mut rolled_back = row.clone();
@@ -909,16 +1062,21 @@ async fn snapshot_digest_is_atomic_internal_and_bound_to_the_stored_inbound_pare
     first_attachment.id = Uuid::new_v4();
     // The second insert reuses an attachment primary key from the committed transaction.
     let colliding = [first_attachment, files[0].clone()];
-    let failed = db
-        .pool
-        .transaction(None, async |tx| {
-            insert_with_attachments(tx, machine, &rolled_back, &colliding).await
-        })
-        .await;
-    assert!(
-        failed.is_err(),
-        "a duplicate second attachment must fail the transaction"
+    let failed = store::persist_inbound_message(&db.pool, machine, &rolled_back, &colliding).await;
+    let failure = failed.expect_err("a duplicate second attachment must fail the transaction");
+    let store::StoreError::Transaction(gobby_core::postgres_pool::TransactionError::Server(error)) =
+        failure
+    else {
+        panic!("expected the attachment INSERT's PostgreSQL error, got {failure:?}");
+    };
+    let violation = error
+        .as_db_error()
+        .expect("PostgreSQL constraint violation");
+    assert_eq!(
+        violation.code(),
+        &tokio_postgres::error::SqlState::UNIQUE_VIOLATION
     );
+    assert_eq!(violation.constraint(), Some("comms_attachments_pkey"));
     assert!(
         store::get_message(&db.pool, rolled_back.id)
             .await?
@@ -943,7 +1101,7 @@ async fn snapshot_digest_is_atomic_internal_and_bound_to_the_stored_inbound_pare
         local_path: stored_row.get("local_path"),
         size_bytes: u64::try_from(size)?,
     };
-    let parent = store::get_message(&db.pool, row.id)
+    let parent = store::message_by_delivery_key(&db.pool, channel, "room", "atomic")
         .await?
         .expect("read durable parent");
     assert_eq!(attachment.id, files[0].id);

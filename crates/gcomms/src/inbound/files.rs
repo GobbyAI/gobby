@@ -1,10 +1,16 @@
 //! Confinement and bounded reads for communications attachments.
 
-use std::path::Path;
-
 use uuid::Uuid;
 
-use crate::model::CommsMessage;
+#[cfg(unix)]
+pub(super) use custody::CapturedAttachments;
+#[cfg(unix)]
+pub use custody::{AdmittedFile, AttachmentRoot};
+
+#[cfg(not(unix))]
+pub(super) use unavailable::CapturedAttachments;
+#[cfg(not(unix))]
+pub use unavailable::{AdmittedFile, AttachmentRoot};
 
 pub const ATTACHMENT_SHA256_KEY: &str = "attachment_sha256";
 
@@ -35,45 +41,11 @@ pub enum AttachmentError {
     Failed,
 }
 
-pub struct AttachmentRoot;
+#[cfg(unix)]
+mod custody;
 
-impl AttachmentRoot {
-    pub fn open(_files_home: &Path) -> Result<Self, AttachmentError> {
-        Ok(Self)
-    }
-
-    pub fn read_snapshot(
-        &self,
-        _attachment: &AttachmentRecord,
-        _parent: &CommsMessage,
-        _consumer_channel: Uuid,
-        _max_bytes: u64,
-    ) -> Result<Vec<u8>, AttachmentError> {
-        Err(AttachmentError::Refused)
-    }
-}
-
-#[cfg(all(test, unix))]
-fn verify_snapshot_locator(
-    _root: &std::fs::File,
-    _staging_name: &std::ffi::OsStr,
-    _staging: &std::fs::File,
-    _file_name: &std::ffi::OsStr,
-    _snapshot: &std::fs::File,
-) -> Result<(), AttachmentError> {
-    Ok(())
-}
-
-#[cfg(all(test, unix))]
-fn verify_fetch_component(
-    _parent: &std::fs::File,
-    _name: &std::ffi::OsStr,
-    _held: &std::fs::File,
-    _effective_uid: u32,
-    _private: bool,
-) -> Result<(), AttachmentError> {
-    Ok(())
-}
+#[cfg(not(unix))]
+mod unavailable;
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -81,7 +53,8 @@ mod tests {
     use std::fs::{File, Permissions, create_dir, rename, set_permissions, write};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
-    use super::{AttachmentError, verify_fetch_component, verify_snapshot_locator};
+    use super::AttachmentError;
+    use super::custody::{verify_fetch_component, verify_snapshot_locator};
 
     fn private_root() -> (tempfile::TempDir, File, File) {
         let home = tempfile::tempdir().unwrap();
@@ -158,17 +131,5 @@ mod tests {
             ),
             "a staging link must refuse before inspecting the leaf even when it leads to the original file"
         );
-    }
-}
-
-pub struct AdmittedFile;
-
-impl AdmittedFile {
-    pub fn open(_root: &Path, _absolute_path: &Path) -> Result<Self, AttachmentError> {
-        Err(AttachmentError::Refused)
-    }
-
-    pub fn read(self, _max_bytes: u64) -> Result<Vec<u8>, AttachmentError> {
-        Err(AttachmentError::Refused)
     }
 }

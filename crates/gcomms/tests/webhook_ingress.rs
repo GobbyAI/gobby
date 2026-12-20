@@ -164,6 +164,7 @@ fn message(content_type: &str, content: &str) -> InboundMessage {
 #[derive(Default)]
 struct FakeSink {
     batches: Mutex<Vec<(String, usize)>>,
+    verified_channels: Mutex<Vec<Uuid>>,
     received: Mutex<Vec<InboundMessage>>,
     /// How many messages the sink answers; the batch itself when unset.
     answers: Mutex<Option<usize>>,
@@ -173,6 +174,16 @@ struct FakeSink {
 }
 
 impl InboundSink for FakeSink {
+    fn handle_verified_inbound<'a>(
+        &'a self,
+        channel_name: &'a str,
+        channel_id: Uuid,
+        messages: Vec<InboundMessage>,
+    ) -> BoxFut<'a, Result<Vec<InboundMessage>, SinkError>> {
+        self.verified_channels.lock().unwrap().push(channel_id);
+        self.handle_inbound(channel_name, messages)
+    }
+
     fn handle_inbound<'a>(
         &'a self,
         channel_name: &'a str,
@@ -518,6 +529,14 @@ async fn real_slack_adapter_flows_through_verified_ingress() -> Result<()> {
     let reply = h.post("slack", &slack_headers("{"), "{").await?;
     assert_detail(&reply, StatusCode::BAD_REQUEST, MALFORMED_PAYLOAD);
     assert_eq!(h.batches(), vec![("slack".to_owned(), 1)]);
+    let selected = h
+        .channels
+        .active_channel("slack")
+        .context("Slack channel")?;
+    assert_eq!(
+        h.sink.verified_channels.lock().unwrap().as_slice(),
+        &[selected.config.id]
+    );
 
     let rows = h.sink.received.lock().expect("received messages");
     let [row] = rows.as_slice() else {

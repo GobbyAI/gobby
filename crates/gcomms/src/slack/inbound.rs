@@ -158,7 +158,7 @@ fn provider_metadata(
             ),
         ),
     ]);
-    // The sink checks installation claims against the active channel before granting authority.
+    // Webhook ingress checks installation claims against the active channel before dispatch.
     for (source, key) in [
         (event, "channel_type"),
         (envelope, "team_id"),

@@ -111,6 +111,15 @@ impl ActiveChannels for Channel {
 struct Sink(Mutex<Vec<InboundMessage>>);
 
 impl InboundSink for Sink {
+    fn handle_verified_inbound<'a>(
+        &'a self,
+        name: &'a str,
+        _channel_id: Uuid,
+        messages: Vec<InboundMessage>,
+    ) -> BoxFut<'a, Result<Vec<InboundMessage>, SinkError>> {
+        self.handle_inbound(name, messages)
+    }
+
     fn handle_inbound<'a>(
         &'a self,
         _name: &'a str,

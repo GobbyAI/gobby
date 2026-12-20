@@ -325,7 +325,7 @@ fn too_large(max_bytes: u64) -> AdapterError {
 }
 
 fn store_error(error: std::io::Error) -> AdapterError {
-    AdapterError::Platform(format!(
+    AdapterError::Transient(format!(
         "could not store the Telegram attachment: {}",
         error.kind()
     ))

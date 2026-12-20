@@ -14,8 +14,11 @@ use gobby_comms::inbound::files::StoredInboundAttachment;
 use gobby_comms::inbound::{HubInboundSink, InboundCall, InboundComms, InboundIdentity};
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::runtime::{ActiveChannel, ActiveChannels};
+use gobby_comms::store::StoreError;
 use gobby_comms::telegram_actions::ActionSession;
 use gobby_core::family::{ConfigEpoch, config_channel};
+use gobby_core::postgres_pool::TransactionError;
+use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -149,6 +152,7 @@ pub enum Effect {
 pub enum Insert {
     Fail(String),
     Conflict(Option<Direction>),
+    IndeterminateCommit { committed: bool },
 }
 
 pub struct State {
@@ -159,8 +163,11 @@ pub struct State {
     pub rows: Vec<CommsMessage>,
     pub attached: HashMap<String, Uuid>,
     pub effects: Vec<Effect>,
+    pub channel_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     pub bind_gate: Option<Arc<tokio::sync::Notify>>,
     pub insert: Option<Insert>,
+    pub uncertain_attempt: Option<(CommsMessage, StoredInboundAttachment)>,
+    pending_commit: bool,
     pub callback_allowed: bool,
     pub accept_callback: bool,
     pub consume: Option<String>,
@@ -172,6 +179,11 @@ pub struct Backend(pub Arc<Mutex<State>>);
 impl InboundComms for Backend {
     fn channel<'a>(&'a self, name: &'a str) -> InboundCall<'a, Option<ChannelConfig>> {
         Box::pin(async move {
+            let gate = self.0.lock().unwrap().channel_gate.take();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             let state = self.0.lock().unwrap();
             Ok((name == state.channel.name).then(|| state.channel.clone()))
         })
@@ -216,6 +228,32 @@ impl InboundComms for Backend {
                 .cloned())
         })
     }
+    fn outbound_reply<'a>(
+        &'a self,
+        channel_name: &'a str,
+        destination: &'a str,
+        id: &'a str,
+    ) -> InboundCall<'a, Option<CommsMessage>> {
+        Box::pin(async move {
+            let state = self.0.lock().unwrap();
+            Ok(state
+                .rows
+                .iter()
+                .find(|row| {
+                    state.channel.name == channel_name
+                        && row.channel_id == state.channel.id
+                        && row.direction == Direction::Outbound
+                        && row.metadata_json["platform_destination"].as_str() == Some(destination)
+                        && (row.platform_message_id.as_deref() == Some(id)
+                            || row.metadata_json["platform_message_ids"]
+                                .as_array()
+                                .is_some_and(|ids| {
+                                    ids.iter().any(|alias| alias.as_str() == Some(id))
+                                }))
+                })
+                .cloned())
+        })
+    }
     fn identity<'a>(
         &'a self,
         _: Uuid,
@@ -223,10 +261,31 @@ impl InboundComms for Backend {
     ) -> InboundCall<'a, Option<InboundIdentity>> {
         Box::pin(async move { Ok(self.0.lock().unwrap().identities.get(sender).cloned()) })
     }
-    fn upsert_identity(&self, identity: InboundIdentity) -> InboundCall<'_, Uuid> {
+    fn upsert_identity(
+        &self,
+        mut identity: InboundIdentity,
+        link_session: bool,
+    ) -> InboundCall<'_, Uuid> {
         Box::pin(async move {
             let mut state = self.0.lock().unwrap();
             let sender = identity.identity.external_user_id.clone();
+            if let Some(existing) = state.identities.get(&sender) {
+                identity.identity.id = existing.identity.id;
+                if !link_session {
+                    identity.identity.session_id = existing.identity.session_id;
+                }
+                if identity.identity.external_username.is_none() {
+                    identity
+                        .identity
+                        .external_username
+                        .clone_from(&existing.identity.external_username);
+                }
+                let mut metadata = existing.metadata.clone();
+                metadata.append(&mut identity.metadata);
+                identity.metadata = metadata;
+            } else if !link_session {
+                identity.identity.session_id = None;
+            }
             let id = identity.identity.id;
             state.effects.push(Effect::Identity(sender.clone()));
             state.identities.insert(sender, identity);
@@ -266,14 +325,31 @@ impl InboundComms for Backend {
         &'a self,
         message: &'a CommsMessage,
         attachments: &'a [StoredInboundAttachment],
-    ) -> InboundCall<'a, Option<CommsMessage>> {
+    ) -> BoxFut<'a, Result<Option<CommsMessage>, StoreError>> {
         Box::pin(async move {
             tokio::task::yield_now().await;
             let mut state = self.0.lock().unwrap();
             state.effects.push(Effect::Insert(label(message)));
+            if state.pending_commit {
+                state.pending_commit = false;
+                let (parent, attachment) = state.uncertain_attempt.clone().unwrap();
+                state.rows.push(parent);
+                state.attachments.push(attachment);
+                return Ok(None);
+            }
             match state.insert.take() {
                 Some(Insert::Fail(id)) if message.platform_message_id.as_ref() == Some(&id) => {
-                    return Err("fixture insert failure".into());
+                    return Err(StoreError::Insert);
+                }
+                Some(Insert::IndeterminateCommit { committed }) => {
+                    state.uncertain_attempt = Some((message.clone(), attachments[0].clone()));
+                    state.pending_commit = committed;
+                    let cause = "invalid fixture connection config"
+                        .parse::<tokio_postgres::Config>()
+                        .unwrap_err();
+                    return Err(StoreError::Transaction(
+                        TransactionError::IndeterminateCommit(cause),
+                    ));
                 }
                 Some(Insert::Conflict(direction)) => {
                     if let Some(direction) = direction {
@@ -398,8 +474,11 @@ impl Fixture {
             rows: Vec::new(),
             attached: HashMap::new(),
             effects: Vec::new(),
+            channel_gate: None,
             bind_gate: None,
             insert: None,
+            uncertain_attempt: None,
+            pending_commit: false,
             callback_allowed: false,
             accept_callback: false,
             consume: None,

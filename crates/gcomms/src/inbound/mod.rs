@@ -1,26 +1,36 @@
 //! Native inbound storage and routing. Runtime wiring is separate.
 
+mod admit;
 mod conversation;
 pub mod files;
+mod identity;
+mod pipeline;
+mod telegram;
 
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use gobby_core::family::ConfigEpoch;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 use uuid::Uuid;
 
 use crate::adapter::InboundMessage;
-use crate::model::{ChannelConfig, CommsIdentity, CommsMessage};
+use crate::model::{
+    ChannelConfig, CommsIdentity, CommsMessage, Direction, without_attachment_digest,
+};
 use crate::polling::{InboundSink, SinkError};
 use crate::runtime::ActiveChannels;
 use crate::store::StoreError;
 use crate::telegram_actions::ActionSession;
-use files::StoredInboundAttachment;
+use files::{ATTACHMENT_SHA256_KEY, AttachmentRoot, StoredInboundAttachment};
 
 pub type InboundCall<'a, T> = BoxFut<'a, Result<T, SinkError>>;
+
+pub use telegram::TelegramInboundHandlers;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InboundIdentity {
@@ -38,12 +48,24 @@ pub trait InboundComms: Send + Sync {
         destination: &'a str,
         platform_message_id: &'a str,
     ) -> InboundCall<'a, Option<CommsMessage>>;
+    /// Use [`crate::store::message_by_platform_id`] with the destination and outbound direction.
+    fn outbound_reply<'a>(
+        &'a self,
+        channel_name: &'a str,
+        destination: &'a str,
+        platform_message_id: &'a str,
+    ) -> InboundCall<'a, Option<CommsMessage>>;
     fn identity<'a>(
         &'a self,
         channel: Uuid,
         sender: &'a str,
     ) -> InboundCall<'a, Option<InboundIdentity>>;
-    fn upsert_identity(&self, identity: InboundIdentity) -> InboundCall<'_, Uuid>;
+    /// Merge the supplied metadata patch and change the linked session only when requested.
+    fn upsert_identity(
+        &self,
+        identity: InboundIdentity,
+        link_session: bool,
+    ) -> InboundCall<'_, Uuid>;
     fn session(&self, id: Uuid) -> InboundCall<'_, Option<ActionSession>>;
     fn register_session<'a>(&'a self, external_id: &'a str) -> InboundCall<'a, Uuid>;
     fn attached_session<'a>(
@@ -57,12 +79,12 @@ pub trait InboundComms: Send + Sync {
         session: Uuid,
         thread: &'a str,
     ) -> InboundCall<'a, ()>;
-    /// An empty result is an insert conflict and leaves attachments uncommitted.
+    /// An empty result is an insert conflict. Preserve the store's typed transaction error.
     fn insert<'a>(
         &'a self,
         message: &'a CommsMessage,
         attachments: &'a [StoredInboundAttachment],
-    ) -> InboundCall<'a, Option<CommsMessage>>;
+    ) -> BoxFut<'a, Result<Option<CommsMessage>, StoreError>>;
     fn settle_callback<'a>(
         &'a self,
         channel: &'a ChannelConfig,
@@ -81,36 +103,113 @@ pub trait InboundComms: Send + Sync {
     fn emit_message_received<'a>(&'a self, message: &'a CommsMessage) -> InboundCall<'a, ()>;
 }
 
-pub struct HubInboundSink;
+const STORAGE_UNAVAILABLE: &str = "inbound storage unavailable";
+
+#[derive(Default)]
+struct KeyLocks<K>(Mutex<HashMap<K, Weak<AsyncMutex<()>>>>);
+
+impl<K: Eq + Hash> KeyLocks<K> {
+    fn get(&self, key: K) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+}
+
+pub struct HubInboundSink {
+    comms: Arc<dyn InboundComms>,
+    channels: Arc<dyn ActiveChannels>,
+    config: watch::Receiver<ConfigEpoch>,
+    attachments: Arc<AttachmentRoot>,
+    deliveries: KeyLocks<(Uuid, String, String)>,
+    bindings: KeyLocks<Uuid>,
+}
 
 /// Insert the parent and all admitted attachments in the caller's transaction.
 pub async fn insert_with_attachments(
-    _tx: &gobby_core::postgres_pool::Transaction<'_>,
-    _machine_id: Uuid,
-    _message: &CommsMessage,
-    _attachments: &[StoredInboundAttachment],
+    tx: &gobby_core::postgres_pool::Transaction<'_>,
+    machine_id: Uuid,
+    message: &CommsMessage,
+    attachments: &[StoredInboundAttachment],
 ) -> Result<Option<CommsMessage>, StoreError> {
-    Err(StoreError::Insert)
+    if message.direction != Direction::Inbound {
+        return Err(StoreError::Insert);
+    }
+    let mut metadata = without_attachment_digest(&message.metadata_json).into_owned();
+    if !attachments.is_empty() {
+        let digests: Map<String, Value> = attachments
+            .iter()
+            .map(|attachment| {
+                (
+                    attachment.id.to_string(),
+                    Value::String(attachment.sha256.clone()),
+                )
+            })
+            .collect();
+        metadata
+            .as_object_mut()
+            .ok_or(StoreError::Insert)?
+            .insert(ATTACHMENT_SHA256_KEY.to_owned(), Value::Object(digests));
+    }
+    let (stored, inserted) =
+        crate::store::insert_message_with_metadata_in(tx, message, &metadata).await?;
+    if !inserted {
+        return Ok(None);
+    }
+    for attachment in attachments {
+        let size_bytes = i32::try_from(attachment.size_bytes).map_err(|_| StoreError::Insert)?;
+        tx.execute(
+            "INSERT INTO comms_attachments (id, machine_id, message_id, filename, content_type, local_path, size_bytes) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[&attachment.id, &machine_id, &stored.id, &attachment.filename, &attachment.content_type, &attachment.local_path, &size_bytes],
+        ).await?;
+    }
+    Ok(Some(stored))
 }
 
 impl HubInboundSink {
     pub fn new(
-        _comms: Arc<dyn InboundComms>,
-        _channels: Arc<dyn ActiveChannels>,
-        _config: watch::Receiver<ConfigEpoch>,
-        _files_home: &Path,
+        comms: Arc<dyn InboundComms>,
+        channels: Arc<dyn ActiveChannels>,
+        config: watch::Receiver<ConfigEpoch>,
+        files_home: &Path,
     ) -> Result<Self, SinkError> {
-        Ok(Self)
+        Ok(Self {
+            comms,
+            channels,
+            config,
+            attachments: Arc::new(AttachmentRoot::open(files_home)?),
+            deliveries: KeyLocks::default(),
+            bindings: KeyLocks::default(),
+        })
+    }
+
+    /// Shared with the operator drain so a first contact cannot race its enrollment check.
+    pub async fn binding_lock(&self, channel: Uuid) -> OwnedMutexGuard<()> {
+        self.bindings.get(channel).lock_owned().await
     }
 }
 
 impl InboundSink for HubInboundSink {
     fn handle_inbound<'a>(
         &'a self,
-        _channel_name: &'a str,
-        _messages: Vec<InboundMessage>,
+        channel_name: &'a str,
+        messages: Vec<InboundMessage>,
     ) -> InboundCall<'a, Vec<InboundMessage>> {
-        Box::pin(async { Err("inbound storage unavailable".into()) })
+        Box::pin(self.handle_batch(channel_name, None, messages))
+    }
+
+    fn handle_verified_inbound<'a>(
+        &'a self,
+        channel_name: &'a str,
+        channel_id: Uuid,
+        messages: Vec<InboundMessage>,
+    ) -> InboundCall<'a, Vec<InboundMessage>> {
+        Box::pin(self.handle_batch(channel_name, Some(channel_id), messages))
     }
 
     fn idle<'a>(&'a self, _channel_name: &'a str) -> InboundCall<'a, ()> {

@@ -44,6 +44,16 @@ pub trait InboundSink: Send + Sync {
         messages: Vec<InboundMessage>,
     ) -> BoxFut<'a, Result<Vec<InboundMessage>, SinkError>>;
 
+    /// Admit a webhook against the same channel identity used for verification.
+    fn handle_verified_inbound<'a>(
+        &'a self,
+        _channel_name: &'a str,
+        _channel_id: uuid::Uuid,
+        _messages: Vec<InboundMessage>,
+    ) -> BoxFut<'a, Result<Vec<InboundMessage>, SinkError>> {
+        Box::pin(async { Err("verified inbound storage unavailable".into()) })
+    }
+
     /// A poll found nothing new: deliver what waits for the channel's operator.
     fn idle<'a>(&'a self, channel_name: &'a str) -> BoxFut<'a, Result<(), SinkError>>;
 }
