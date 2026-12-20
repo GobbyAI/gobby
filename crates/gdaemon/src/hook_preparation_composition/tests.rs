@@ -25,6 +25,7 @@ use gobby_sessions::{
     model::SessionRow,
     mutate::StatusSink,
     processor::{LiveLedger, ProcessorEvent, ProcessorHost, ProcessorSession, QuotaSignal},
+    transcripts::paths::TranscriptFolders,
 };
 use gobby_test_support::{
     database::{RunDatabase, start_migrated_run_database},
@@ -280,24 +281,27 @@ async fn observe_preparation(
     pool: &Pool,
     id: Uuid,
     mut event: HookEvent,
-    processor: Option<&Processor>,
+    processor: Option<(&Processor, &TranscriptFolders)>,
 ) -> anyhow::Result<Observation> {
     let status: StatusSink = Arc::new(|_| {});
     let rows = HookRows::new(pool, &status, None, MACHINE);
     let coordinator = SessionCoordinator::default();
-    let sessions = HookPreparationOwner::new(
+    let mut sessions = HookPreparationOwner::new(
         pool,
         &rows,
         &coordinator,
         MACHINE,
         PassProject::Project(PROJECT),
     );
+    if let Some((_, folders)) = processor {
+        sessions.attach_transcript_folders(folders);
+    }
     let remaining = RemainingEffects {
         allow: processor.is_some(),
         ..Default::default()
     };
     let mut owner = ComposedPreparationOwner::new(sessions, &remaining);
-    if let Some(processor) = processor {
+    if let Some((processor, _)) = processor {
         owner = owner.with_processor(processor);
     }
     let machine = MACHINE.to_string();
@@ -413,7 +417,10 @@ pub(crate) fn test_processor(root: PathBuf, machine: Uuid, sessions: Vec<Uuid>) 
 fn dormant_preparation_binds_processor_to_verified_transcript() -> anyhow::Result<()> {
     let database = database()?;
     let directory = tempfile::tempdir()?;
-    let root = directory.path().canonicalize()?;
+    let home = directory.path().canonicalize()?;
+    let folders = TranscriptFolders::new(&home, None);
+    let root = home.join(".claude").join("projects");
+    std::fs::create_dir_all(&root)?;
     let associated = root.join(format!("{STOP}.jsonl"));
     let reported = root.join("unverified.jsonl");
     let live_path = root.join(format!("{LIVE}.jsonl"));
@@ -446,13 +453,14 @@ fn dormant_preparation_binds_processor_to_verified_transcript() -> anyhow::Resul
 
             let mut tool = event(STOP, HookEventType::BeforeTool);
             tool.data.insert("transcript_path".into(), json!(reported));
-            let checked = observe_preparation(&pool, STOP, tool, Some(&processor)).await?;
+            let checked =
+                observe_preparation(&pool, STOP, tool, Some((&processor, &folders))).await?;
             assert!(matches!(checked.result, Ok(None)), "{:?}", checked.result);
             let blocked = observe_preparation(
                 &pool,
                 LIVE,
                 event(LIVE, HookEventType::SessionEnd),
-                Some(&processor),
+                Some((&processor, &folders)),
             )
             .await?;
             assert!(matches!(blocked.result, Ok(Some(_))));
