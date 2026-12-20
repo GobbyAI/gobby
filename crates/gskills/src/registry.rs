@@ -277,11 +277,16 @@ pub async fn installed_bundled_body(
 /// The content of `file` in the live installed skill that bundled sync wrote from
 /// `source_path`. More than one such skill is ambiguous and an error.
 pub async fn installed_bundled_file(
-    _pool: &Pool,
-    _source_path: &str,
-    _file: &str,
+    pool: &Pool,
+    source_path: &str,
+    file: &str,
 ) -> Result<Option<String>, DomainError> {
-    Ok(None)
+    let content = pool
+        .read_snapshot(async |tx| -> Result<_, Failure> {
+            Ok(repo::installed_bundled_file(tx, source_path, file).await?)
+        })
+        .await?;
+    Ok(content)
 }
 
 /// Resolve presence into column changes. Python stores an empty `allowed_tools` list or

@@ -32,6 +32,7 @@ use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_pre_compact::publish_pre_compact_attention;
 
 mod help;
+pub(super) use help::router_source_path;
 mod reader;
 mod summaries;
 mod task_context;

@@ -736,9 +736,10 @@ fn a_skill_command_at_the_door_loads_or_suggests_the_skill() -> Result<()> {
         answer.response
     );
 
-    let answer = claude_prompt(&hub, allow, "/gobby fixture")?;
+    // Part of an installed name that no exact, `gobby-` or unique-prefix lookup resolves.
+    let answer = claude_prompt(&hub, allow, "/gobby alpha")?;
     assert!(
-        answer.context().contains("Skill 'fixture' not found."),
+        answer.context().contains("Skill 'alpha' not found."),
         "{:?}",
         answer.response
     );

@@ -375,6 +375,36 @@ pub(crate) async fn installed_bundled_body(
     Ok(row.map(|row| row.get(0)))
 }
 
+/// The live content of `file` in the skill [`installed_bundled_body`] selects. The skill is
+/// resolved first, so more than one live row at `source_path` is an error whatever files the
+/// rows hold.
+pub(crate) async fn installed_bundled_file(
+    tx: &Transaction<'_>,
+    source_path: &str,
+    file: &str,
+) -> Result<Option<String>, TransactionError> {
+    let Some(skill) = tx
+        .query_opt(
+            "SELECT id FROM skills
+              WHERE source_path = $1 AND source_type = 'filesystem'
+                AND project_id IS NULL AND deleted_at IS NULL",
+            &[&source_path],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let skill: Uuid = skill.get(0);
+    let row = tx
+        .query_opt(
+            "SELECT content FROM skill_files
+              WHERE skill_id = $1 AND path = $2 AND deleted_at IS NULL",
+            &[&skill, &file],
+        )
+        .await?;
+    Ok(row.map(|row| row.get(0)))
+}
+
 /// Project a live owner by exact ID inside the caller's read snapshot.
 pub(crate) async fn delivery_owner(
     tx: &Transaction<'_>,
