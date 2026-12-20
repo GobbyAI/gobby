@@ -9,7 +9,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
 
-use crate::process_identity::macos::{argv, basic_info, pid_info, procargs};
+use crate::process_identity::macos::{
+    KernelEntry, argv, basic_info, kernel_entry, pid_info, procargs, zombie,
+};
 use crate::process_identity::{procargs_environment_match, procargs_environment_value};
 
 pub(super) fn process_facts(pid: u32) -> Option<super::ProcessFacts> {
@@ -25,19 +27,44 @@ pub(super) fn process_ids() -> Option<Vec<u32>> {
     )
 }
 
+/// The start time `proc_pidinfo` reports, in seconds since the Unix epoch.
+fn started(info: &libc::proc_bsdinfo) -> f64 {
+    info.pbi_start_tvsec as f64 + info.pbi_start_tvusec as f64 / 1e6
+}
+
+/// Whether a `proc_pidinfo` read failed because the kernel found no live process, which a
+/// zombie also answers. Only then is the `KERN_PROC_PID` entry asked.
+fn not_found(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ESRCH)
+}
+
 pub(super) fn start_time(pid: u32) -> Option<f64> {
-    let info = basic_info(pid).ok()?;
-    Some(info.pbi_start_tvsec as f64 + info.pbi_start_tvusec as f64 / 1e6)
+    match basic_info(pid) {
+        Ok(info) => Some(started(&info)),
+        Err(error) if not_found(&error) => zombie(pid).map(|entry| entry.started),
+        Err(_) => None,
+    }
 }
 
 /// `SZOMB` of `sys/proc.h`, the status of an exited process its parent has not reaped.
 const ZOMBIE_STATUS: u32 = 5;
 
 pub(super) fn process_state(pid: u32) -> super::ProcessState {
-    bsd_state(basic_info(pid).map(|info| {
-        let started = info.pbi_start_tvsec as f64 + info.pbi_start_tvusec as f64 / 1e6;
-        (info.pbi_status, started)
-    }))
+    match basic_info(pid) {
+        Err(error) if not_found(&error) => unfound_state(kernel_entry(pid)),
+        read => bsd_state(read.map(|info| (info.pbi_status, started(&info)))),
+    }
+}
+
+/// The state of a pid `proc_pidinfo` did not find, from its `KERN_PROC_PID` entry: a zombie,
+/// or absent when the table holds none. Any other answer, a live entry included, is
+/// unreadable.
+pub(super) fn unfound_state(entry: io::Result<Option<KernelEntry>>) -> super::ProcessState {
+    match entry {
+        Ok(None) => super::ProcessState::Absent,
+        Ok(Some(entry)) if entry.zombie => super::ProcessState::Zombie,
+        Ok(Some(_)) | Err(_) => super::ProcessState::Unreadable,
+    }
 }
 
 /// The state in a `proc_bsdinfo` read of status and start time. The kernel answers ESRCH

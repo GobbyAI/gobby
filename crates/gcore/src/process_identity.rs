@@ -6,6 +6,7 @@
 //! stable identity. This mirrors `_stable_cli_process` in the Python hook tooling.
 
 mod birth;
+mod seat;
 pub mod table;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -15,6 +16,7 @@ pub use birth::{
     ProcessBirthIdentity, process_birth_identity, process_matches_record,
     recorded_process_is_alive, terminate_matching_process,
 };
+pub use seat::{process_descends_from, process_descends_from_with};
 
 /// What the process table reports for one process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,13 +322,128 @@ mod macos {
         unsafe { pid_info(pid, libc::PROC_PIDTBSDINFO) }
     }
 
-    /// The parent pid and short name the kernel reports for one process.
+    /// The parent pid and short name the kernel reports for one process, a zombie included.
     pub(super) fn bsd_info(pid: u32) -> Option<(Option<u32>, String)> {
-        let info = basic_info(pid).ok()?;
-        Some((
-            Some(info.pbi_ppid),
-            c_text(&info.pbi_comm, info.pbi_comm.len()),
-        ))
+        match basic_info(pid) {
+            Ok(info) => Some((
+                Some(info.pbi_ppid),
+                c_text(&info.pbi_comm, info.pbi_comm.len()),
+            )),
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                zombie(pid).map(|entry| (Some(entry.parent), entry.name))
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// One process as `KERN_PROC_PID` reports it. Unlike `proc_pidinfo`, which answers ESRCH
+    /// for a zombie, it finds an exited process its parent has not reaped, as psutil does.
+    #[derive(Debug, Clone, PartialEq)]
+    pub(super) struct KernelEntry {
+        pub(super) parent: u32,
+        /// Cut to the characters `proc_pidinfo`'s `pbi_comm` holds, so a process keeps its
+        /// name when it exits.
+        pub(super) name: String,
+        /// The start time, read as the live path reads `pbi_start`: seconds plus micros.
+        pub(super) started: f64,
+        pub(super) zombie: bool,
+    }
+
+    /// 64-bit macOS's `struct kinfo_proc` (sys/sysctl.h), naming only the fields read here.
+    /// The offsets are the SDK's, checked below.
+    #[repr(C)]
+    pub(super) struct KinfoProc {
+        /// `kp_proc.p_un.__p_starttime`.
+        pub(super) started: libc::timeval,
+        _before_status: [u8; 20],
+        /// `kp_proc.p_stat`.
+        pub(super) status: libc::c_char,
+        _before_pid: [u8; 3],
+        /// `kp_proc.p_pid`.
+        pub(super) pid: libc::pid_t,
+        _before_comm: [u8; 199],
+        /// `kp_proc.p_comm`: `MAXCOMLEN` characters and a NUL.
+        pub(super) comm: [libc::c_char; 17],
+        _before_parent: [u8; 300],
+        /// `kp_eproc.e_ppid`.
+        pub(super) parent: libc::pid_t,
+        _rest: [u8; 84],
+    }
+
+    const _: () = {
+        assert!(size_of::<KinfoProc>() == 648);
+        assert!(std::mem::offset_of!(KinfoProc, status) == 36);
+        assert!(std::mem::offset_of!(KinfoProc, pid) == 40);
+        assert!(std::mem::offset_of!(KinfoProc, comm) == 243);
+        assert!(std::mem::offset_of!(KinfoProc, parent) == 560);
+    };
+
+    /// `SZOMB` of `sys/proc.h`.
+    const ZOMBIE_STATUS: libc::c_char = 5;
+
+    /// What `KERN_PROC_PID` reports for `pid`: `None` when the table holds no such process.
+    /// A failed call, a short answer or one for another pid is an error, never an absence.
+    pub(super) fn kernel_entry(pid: u32) -> io::Result<Option<KernelEntry>> {
+        let request = c_int::try_from(pid).map_err(io::Error::other)?;
+        let mut entry = MaybeUninit::<KinfoProc>::zeroed();
+        let mut length = size_of::<KinfoProc>();
+        let mut mib = [
+            libc::CTL_KERN,
+            libc::KERN_PROC,
+            libc::KERN_PROC_PID,
+            request,
+        ];
+        // SAFETY: mib names four ints, `entry` is writable for `length` bytes, and no new
+        // value is supplied.
+        let status = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                4,
+                entry.as_mut_ptr().cast::<c_void>(),
+                &mut length,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: KinfoProc is integers throughout, so all zeroes is a valid value, and the
+        // kernel wrote no further than `length` bytes inside it.
+        let entry = unsafe { entry.assume_init() };
+        decode(length, &entry, request)
+    }
+
+    /// The entry the kernel answered with `length` bytes of `entry`, asked for `request`.
+    pub(super) fn decode(
+        length: usize,
+        entry: &KinfoProc,
+        request: c_int,
+    ) -> io::Result<Option<KernelEntry>> {
+        if length == 0 {
+            return Ok(None);
+        }
+        if length != size_of::<KinfoProc>() {
+            return Err(io::Error::other("a short kinfo_proc"));
+        }
+        if entry.pid != request {
+            return Err(io::Error::other("a kinfo_proc for another pid"));
+        }
+        Ok(Some(KernelEntry {
+            parent: u32::try_from(entry.parent).map_err(io::Error::other)?,
+            // `pbi_comm` is MAXCOMLEN bytes with its NUL; `p_comm` holds one character more.
+            name: c_text(&entry.comm, libc::MAXCOMLEN - 1),
+            started: entry.started.tv_sec as f64 + entry.started.tv_usec as f64 / 1e6,
+            zombie: entry.status == ZOMBIE_STATUS,
+        }))
+    }
+
+    /// The kernel's entry for `pid` when it is a zombie; any other answer is `None`.
+    pub(super) fn zombie(pid: u32) -> Option<KernelEntry> {
+        kernel_entry(pid)
+            .ok()
+            .flatten()
+            .filter(|entry| entry.zombie)
     }
 
     /// The process name as psutil reads it from `kinfo_proc`, and the Unix start time.
