@@ -49,8 +49,8 @@ impl SeatProbe for FakeProbe {
         Ok(self.process(pid)?.name.clone())
     }
 
-    fn cmdline_contains(&self, pid: u32, needle: &str) -> Result<bool, ProbeError> {
-        Ok(needle == "app-server" && self.process(pid)?.app_server)
+    fn argv_has(&self, pid: u32, argument: &str) -> Result<bool, ProbeError> {
+        Ok(argument == "app-server" && self.process(pid)?.app_server)
     }
 
     fn environment_match(&self, pid: u32, name: &str, expected: &str) -> EnvironmentMatch {

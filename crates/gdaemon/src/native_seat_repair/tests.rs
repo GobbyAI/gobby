@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use gobby_core::domain_error::DomainErrorClass;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::process_identity::table::{EnvironmentMatch, TerminalFacts};
@@ -92,7 +93,7 @@ impl SeatProbe for ScriptedProbe {
         self.read(format!("name {pid}"), pid, |process| process.name.clone())
     }
 
-    fn cmdline_contains(&self, pid: u32, _needle: &str) -> Result<bool, ProbeError> {
+    fn argv_has(&self, pid: u32, _argument: &str) -> Result<bool, ProbeError> {
         self.read(format!("cmdline {pid}"), pid, |_| false)
     }
 
@@ -477,8 +478,17 @@ fn refuses_after_change(
         let repair = fixture.repair().with_before_lock(change(&fixture));
         let outcome = repair.outcome(&session).await?;
         assert_eq!(outcome, RepairOutcome::Refused(refusal), "{case}");
-        let (holder, last_bound, _) = fixture.binding().await?;
+        let (holder, last_bound, context) = fixture.binding().await?;
         assert_eq!((holder, last_bound), (None, None), "{case}");
+        for key in [
+            "parent_name",
+            "tty",
+            "gobby_terminal_id",
+            "gobby_pane_ref",
+            "gobby_host_epoch",
+        ] {
+            assert!(!context.contains_key(key), "{case}: {key}");
+        }
         Ok(())
     })
 }
@@ -696,14 +706,49 @@ fn repair_respects_holder() -> anyhow::Result<()> {
 
 #[test]
 fn repair_rolls_back_bind_when_backfill_fails() -> anyhow::Result<()> {
-    let setup = "CREATE FUNCTION refuse_context() RETURNS trigger LANGUAGE plpgsql AS
-                 $$ BEGIN RAISE EXCEPTION 'fixture backfill failure'; END $$;
-                 CREATE TRIGGER refuse_context BEFORE UPDATE OF terminal_context ON sessions
-                 FOR EACH ROW EXECUTE FUNCTION refuse_context();";
-    with_fixture(setup, async |fixture| {
+    // A sequence advance survives the rollback, so it witnesses that the backfill ran and
+    // that it saw this transaction's terminal bind.
+    let setup = format!(
+        "CREATE SEQUENCE backfill_reached;
+         CREATE FUNCTION refuse_context() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN
+              IF EXISTS (SELECT 1 FROM terminals
+                         WHERE id = '{TERMINAL}' AND session_id = NEW.id) THEN
+                PERFORM nextval('backfill_reached');
+              END IF;
+              RAISE EXCEPTION 'fixture backfill failure';
+            END $$;
+         CREATE TRIGGER refuse_context BEFORE UPDATE OF terminal_context ON sessions
+         FOR EACH ROW EXECUTE FUNCTION refuse_context();"
+    );
+    with_fixture(&setup, async |fixture| {
+        let reached = async || -> anyhow::Result<i64> {
+            let row = fixture
+                .pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM backfill_reached",
+                    &[],
+                )
+                .await?;
+            Ok(row.try_get(0)?)
+        };
         let before = fixture.snapshot().await?;
         let session = fixture.session().await?;
+        let error = fixture
+            .repair()
+            .outcome(&session)
+            .await
+            .expect_err("a backfill failure is an error, not a refusal");
+        assert_eq!(error.class(), DomainErrorClass::Internal);
+        assert_eq!(reached().await?, 1, "the backfill saw the bind");
         assert!(fixture.repair().repair(&session).await.is_err());
+        assert_eq!(
+            reached().await?,
+            2,
+            "the trait path reached the backfill too"
+        );
         assert_eq!(fixture.snapshot().await?, before);
         Ok(())
     })

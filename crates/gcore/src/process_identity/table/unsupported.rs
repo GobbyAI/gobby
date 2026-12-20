@@ -14,7 +14,15 @@ pub(super) fn start_time(_pid: u32) -> Option<f64> {
     None
 }
 
+pub(super) fn process_state(_pid: u32) -> super::ProcessState {
+    super::ProcessState::Unreadable
+}
+
 pub(super) fn cmdline(_pid: u32) -> Option<Vec<String>> {
+    None
+}
+
+pub(super) fn terminal_facts(_pid: u32) -> Option<super::TerminalFacts> {
     None
 }
 
@@ -24,6 +32,10 @@ pub(super) fn environment_match(
     _expected: &str,
 ) -> super::EnvironmentMatch {
     super::EnvironmentMatch::Unreadable
+}
+
+pub(super) fn environment_value(_pid: u32, _name: &str) -> Option<Option<String>> {
+    None
 }
 
 pub(super) fn cwd(_pid: u32) -> Option<PathBuf> {
