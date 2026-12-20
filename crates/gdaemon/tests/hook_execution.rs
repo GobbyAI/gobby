@@ -59,6 +59,7 @@ use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::StatusWorker;
 use gobby_sessions::transcript_service::TranscriptHost;
+use gobby_terminals::WorkspaceRead;
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use gobby_workflows::definitions::PermissionDecision;
@@ -540,6 +541,8 @@ struct Parts<D = Recorder> {
     status: Option<Arc<StatusWorker>>,
     /// Whether the rule pass runs the hub's session activation; unbound otherwise.
     activation: bool,
+    /// The workspace reader serve inserts, which pane label announcements publish through.
+    workspaces: Option<WorkspaceRead>,
 }
 
 impl<D> Parts<D> {
@@ -561,6 +564,7 @@ impl<D> Parts<D> {
             broker: BroadcastBroker::default(),
             status: None,
             activation: false,
+            workspaces: None,
         }
     }
 }
@@ -621,6 +625,9 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
     }
     if let Some(receipts) = parts.receipts {
         extensions.insert(ReceiptStore(receipts));
+    }
+    if let Some(workspaces) = parts.workspaces {
+        extensions.insert(workspaces);
     }
     if let Some(handles) = handles {
         let status = parts.status.unwrap_or_else(|| Arc::clone(&handles.status));
@@ -4702,6 +4709,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         interactions: None,
         status: None,
         activation: false,
+        workspaces: None,
     };
     let delivery = Delivery::claude(
         "pre-tool-use",

@@ -33,8 +33,14 @@ use gobby_sessions::processor::{
     LiveLedger, Processor, ProcessorEvent, ProcessorHost, ProcessorSession, QuotaSignal,
 };
 use gobby_sessions::variables::StepInstanceMutation;
+use gobby_terminals::{
+    WorkspaceEventScope, WorkspaceOpError, WorkspaceRead, WorkspaceReadPorts,
+    WorkspaceReadSelection, WorkspaceReadSnapshot, WorkspaceReadStore,
+};
 use gobby_test_support::signed_bash::{LaunchDir, launch_dir, link_signed_bash};
 use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::hook_execution::{
@@ -188,7 +194,9 @@ fn start(hub: &Hub, cli: Cli, mode: &str, extra: Value) -> Delivery {
     if let (Some(input), Value::Object(extra)) = (input.as_object_mut(), extra) {
         input.extend(extra);
     }
-    Delivery::claude("session-start", EpochScope::Local, input).peer(Some(cli.peer()))
+    Delivery::claude("session-start", EpochScope::Local, input)
+        .peer(Some(cli.peer()))
+        .hub_key()
 }
 
 /// The rendered answer to a delivery the door accepted.
@@ -1022,7 +1030,8 @@ fn an_agy_start_records_only_its_own_transcript() -> Result<()> {
         });
         let delivery = Delivery::claude("PreInvocation", EpochScope::Local, input)
             .source("agy")
-            .peer(Some(cli.peer()));
+            .peer(Some(cli.peer()))
+            .hub_key();
         activated(&hub, &delivery)?;
         let expected = if inside && !linked {
             json!(reported)
@@ -1318,5 +1327,117 @@ fn a_spawned_runs_clear_is_refused() -> Result<()> {
     let answer = answer(&hub, &clear(&hub, seat.cli, &id, &rollout, seat.cli))?;
     assert_refused(&answer, "Clear ends this spawned agent run.");
     assert_eq!(thread(&hub, &id)?, None, "the refused clear is not tracked");
+    Ok(())
+}
+
+const WORKSPACE: &str = "26898000-0000-4000-8000-0000000000b1";
+const TAB: &str = "26898000-0000-4000-8000-0000000000b2";
+const LABELED_PANE: &str = "26898000-0000-4000-8000-0000000000b3";
+
+/// The hub's pane rows behind a workspace reader whose published events the test reads.
+struct LabelPorts {
+    store: WorkspaceReadStore,
+    published: mpsc::UnboundedSender<Value>,
+}
+
+impl WorkspaceReadPorts for LabelPorts {
+    fn publish(&self, _: &str, _: WorkspaceEventScope<'_>, event: Value) {
+        let _ = self.published.send(event);
+    }
+
+    fn read(
+        &self,
+        _: WorkspaceReadSelection,
+        _: bool,
+    ) -> BoxFut<'_, Result<WorkspaceReadSnapshot, WorkspaceOpError>> {
+        panic!("a label announcement reads no snapshot")
+    }
+
+    fn pane(&self, pane: Uuid) -> BoxFut<'_, Result<Option<(String, Value)>, WorkspaceOpError>> {
+        Box::pin(self.store.pane(pane))
+    }
+}
+
+/// Label (carried from #27005 5300/5301): a start that rebinds its terminal away from the
+/// stale session that last held it clears the pane label and announces `pane.renamed` through
+/// the door's workspace reader once, after the bind commits (`storage/terminals.py:517-518`,
+/// `runner_broadcasting.py:148-163`).
+#[test]
+fn a_start_rebind_from_a_stale_holder_announces_the_cleared_label_once() -> Result<()> {
+    let hub = start_hub()?;
+    let pane = Pane::launch()?;
+    let process = json!({"pgid": pane.child.id(), "start_time": pane.started});
+    Cli::ended()?.stores(&hub, "claude", OTHER, "another-thread", "expired")?;
+    pane.cli
+        .stores(&hub, "claude", CANONICAL, EXTERNAL, "active")?;
+    sql(
+        &hub,
+        &format!(
+            "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                project_id, locator, locator_key, host_epoch, process, last_bound_session_id)
+             VALUES ('{SIBLING}', 'native', 'gobby', 'live', 'fixture', '{HUB}', '{PROJECT}',
+                '{{\"pane\": \"fixture\"}}', 'fixture', 'fixture', '{process}', '{OTHER}');
+             INSERT INTO workspaces (id, machine_id, ref, name)
+                VALUES ('{WORKSPACE}', '{HUB}', 0, 'pane-labels');
+             INSERT INTO workspace_tabs (id, workspace_id, ref, project_id, position, layout)
+                VALUES ('{TAB}', '{WORKSPACE}', 0, '{PROJECT}', 0,
+                    '{{\"kind\": \"pane\", \"pane_id\": \"{LABELED_PANE}\"}}'::jsonb);
+             INSERT INTO workspace_panes (id, tab_id, ref, terminal_id, owns_terminal, label)
+                VALUES ('{LABELED_PANE}', '{TAB}', 0, '{SIBLING}', true, 'stale holder')"
+        ),
+    )?;
+    let (published, mut events) = mpsc::unbounded_channel();
+    let ports = LabelPorts {
+        store: WorkspaceReadStore::new(Arc::clone(&hub.pool), Uuid::parse_str(HUB)?),
+        published,
+    };
+    let pass = Recorder::new(allow);
+    let door = binding(
+        &hub,
+        Parts {
+            workspaces: Some(WorkspaceRead::new(Arc::new(ports))),
+            ..Parts::with(&pass)
+        },
+    );
+    let mut reported = pane.cli.context();
+    reported["gobby_terminal_id"] = json!(SIBLING);
+    let delivery = start(
+        &hub,
+        pane.cli,
+        "startup",
+        json!({"terminal_context": reported}),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    // The announcement runs detached after the commit, so it is awaited on the door's runtime.
+    let (outcome, announced, again) = runtime.block_on(async {
+        let outcome = door.execute(delivery.admitted()).await;
+        let announced = timeout(Duration::from_secs(5), events.recv()).await;
+        let again = timeout(Duration::from_millis(500), events.recv()).await;
+        (outcome, announced, again)
+    });
+    outcome.map_err(|error| anyhow::anyhow!("the door refused: {error:?}"))?;
+    let Ok(Some(event)) = announced else {
+        panic!("the rebind announces the label it cleared");
+    };
+    assert_eq!(event["kind"], "pane.renamed");
+    let panes = event["panes"]
+        .as_array()
+        .context("the event carries its panes")?;
+    assert_eq!(panes.len(), 1, "{event}");
+    assert_eq!(panes[0]["id"], LABELED_PANE);
+    assert_eq!(
+        panes[0]["label"],
+        Value::Null,
+        "the committed row has no label"
+    );
+    assert!(
+        !matches!(again, Ok(Some(_))),
+        "the cleared label is announced once"
+    );
+    let terminal = row(&hub, "terminals", "id", SIBLING)?.context("the terminal exists")?;
+    assert_eq!(terminal["session_id"], CANONICAL);
+    assert_eq!(terminal["last_bound_session_id"], CANONICAL);
     Ok(())
 }
