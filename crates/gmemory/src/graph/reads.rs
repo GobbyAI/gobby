@@ -243,8 +243,8 @@ async fn visualize(
             }
         }
         Err(failure) => {
-            log::warn!("Graph backing lookup failed for memory graph");
-            return Err(failure.into());
+            log::warn!("Graph backing lookup failed for memory graph: {failure:?}");
+            return Err(ReadError::Backing);
         }
     }
     Ok(json!({"entities": graph.entities, "relationships": graph.relationships}))
