@@ -12,9 +12,10 @@ use super::path_host::DeliveryPaths;
 use super::rule_helpers::DeliveryHelpers;
 use super::{
     CompiledRuleSource, DriverError, DriverStore, HelperError, HelperQueries, LoopScope, PassInput,
-    PassMode, PassOutcome, PassProject, RuleTriggerEvent, Runner, Selection, normalize_tool_fields,
-    pass_error, tool_identity,
+    PassMode, PassOutcome, PassProject, RuleTriggerEvent, Runner, Selection, pass_error,
+    tool_identity,
 };
+use crate::normalize::normalize_tool_fields;
 
 impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
     pub(super) async fn run_pass(
@@ -82,7 +83,10 @@ impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
             is_spawned_agent: self.is_spawned_agent,
             agent: agent.as_ref(),
             tool_classes: self.classes,
-            host: &DeliveryHelpers(self.inline_mcp.as_deref()),
+            host: &DeliveryHelpers {
+                inline_mcp: self.inline_mcp.as_deref(),
+                commands: self.commands.as_ref(),
+            },
             path_host,
             can_rewrite_input,
         };

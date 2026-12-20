@@ -20,6 +20,11 @@ use crate::seams::{
 };
 use uuid::Uuid;
 
+pub(super) struct ResolvedPath {
+    pub(super) helper: Option<String>,
+    pub(super) command_checkout: Option<String>,
+}
+
 /// The path the pass reads as `project_path`, or `None` when neither the worktree `root` nor a
 /// checkout row names one. A store error fails the pass, as it escapes `_evaluate_rules`
 /// (hooks.py:866-868); only a missing or sentinel row falls back to the worktree root.
@@ -29,14 +34,19 @@ pub(super) async fn resolve<T: DriverStore>(
     origin: EpochScope,
     project: PassProject,
     root: Option<String>,
-) -> Result<Option<String>, DriverError> {
+    event_cwd: Option<&str>,
+) -> Result<ResolvedPath, DriverError> {
+    let helper_only = |helper| ResolvedPath {
+        helper,
+        command_checkout: None,
+    };
     let project_id = match project {
         PassProject::Project(id)
             if !CHECKOUT_FREE_PROJECT_IDS.contains(&id.to_string().as_str()) =>
         {
             id
         }
-        _ => return Ok(root),
+        _ => return Ok(helper_only(root)),
     };
     match origin {
         // A node's own row names its root, compared by normpath; the hub never resolves a
@@ -51,10 +61,10 @@ pub(super) async fn resolve<T: DriverStore>(
                     lexical_normal(Path::new(root)) == lexical_normal(Path::new(row))
                 })
             };
-            Ok(match row {
+            Ok(helper_only(match row {
                 Some(row) if matches(&row) => Some(row),
                 _ => root,
-            })
+            }))
         }
         // The overlay is read only when the worktree is not the primary
         // (hook_project_path.py:102-109).
@@ -64,18 +74,45 @@ pub(super) async fn resolve<T: DriverStore>(
                 .await?
                 .primary
             else {
-                return Ok(root);
+                return Ok(helper_only(root));
             };
-            let Some(root) = root.filter(|root| !same_resolved(checkout, root, &primary)) else {
-                return Ok(Some(primary));
+            let Some(root) = root else {
+                return Ok(helper_only(Some(primary)));
             };
+            if same_resolved(checkout, &root, &primary) {
+                return Ok(ResolvedPath {
+                    command_checkout: verified_checkout(checkout, event_cwd, &root),
+                    helper: Some(primary),
+                });
+            }
             let overlay = store
                 .checkout_roots(origin, project_id, Some(&root))
                 .await?
                 .overlay;
-            Ok(Some(overlay.unwrap_or(root)))
+            let command_checkout = overlay
+                .as_deref()
+                .filter(|overlay| same_resolved(checkout, &root, overlay))
+                .and_then(|_| verified_checkout(checkout, event_cwd, &root));
+            Ok(ResolvedPath {
+                helper: Some(overlay.unwrap_or(root)),
+                command_checkout,
+            })
         }
     }
+}
+
+fn verified_checkout(
+    checkout: &mut CheckoutReads<'_, DeliveryNode>,
+    event_cwd: Option<&str>,
+    root: &str,
+) -> Option<String> {
+    let event_cwd = event_cwd.filter(|cwd| Path::new(cwd).is_absolute())?;
+    let cwd = checkout.resolve_tool_path(event_cwd, None).ok()??;
+    let root = checkout.resolve_tool_path(root, None).ok()??;
+    if !cwd.starts_with(&root) || !cwd.is_dir() || !root.is_dir() {
+        return None;
+    }
+    root.into_os_string().into_string().ok()
 }
 
 /// `resolve_git_worktree_root_async(event.cwd, metadata.project_path)`: the first stripped,

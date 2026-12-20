@@ -1,5 +1,6 @@
 //! Skill registry operations: one transaction each, events only after commit.
 
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
@@ -48,7 +49,7 @@ pub async fn purge_soft_deleted_before(
 
 /// The dormant registry surface used by the storage contract tests.
 pub struct Registry {
-    pool: Pool,
+    pool: Arc<Pool>,
     publish: Box<dyn Fn(RegistryEvent) + Send + Sync>,
 }
 
@@ -103,6 +104,14 @@ fn missing(id: Uuid) -> Failure {
 
 impl Registry {
     pub fn new(pool: Pool, publish: impl Fn(RegistryEvent) + Send + Sync + 'static) -> Self {
+        Self::with_shared_pool(Arc::new(pool), publish)
+    }
+
+    /// Use a pool shared by the registry's host without opening another connection pool.
+    pub fn with_shared_pool(
+        pool: Arc<Pool>,
+        publish: impl Fn(RegistryEvent) + Send + Sync + 'static,
+    ) -> Self {
         Self {
             pool,
             publish: Box::new(publish),
