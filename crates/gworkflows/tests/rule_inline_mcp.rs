@@ -70,8 +70,14 @@ impl InlineMcp for ScriptedMcp {
         Box::pin(async move { outcome })
     }
 
-    fn format(&self, _server: &str, tool: &str, result: &Value) -> Option<String> {
-        Some(format!("{tool} said {result}"))
+    fn format<'a>(
+        &'a self,
+        _server: &'a str,
+        tool: &'a str,
+        result: &'a Value,
+    ) -> BoxFut<'a, Result<Option<String>, String>> {
+        let text = format!("{tool} said {result}");
+        Box::pin(async move { Ok(Some(text)) })
     }
 
     fn take_late(&self) -> BoxFut<'_, Vec<LateMcpResult>> {
@@ -924,7 +930,12 @@ mod driver_port {
             self.0.dispatch(call)
         }
 
-        fn format(&self, server: &str, tool: &str, result: &Value) -> Option<String> {
+        fn format<'a>(
+            &'a self,
+            server: &'a str,
+            tool: &'a str,
+            result: &'a Value,
+        ) -> BoxFut<'a, Result<Option<String>, String>> {
             self.0.format(server, tool, result)
         }
 
@@ -1093,7 +1104,12 @@ mod driver_port {
             })
         }
 
-        fn format(&self, server: &str, tool: &str, result: &Value) -> Option<String> {
+        fn format<'a>(
+            &'a self,
+            server: &'a str,
+            tool: &'a str,
+            result: &'a Value,
+        ) -> BoxFut<'a, Result<Option<String>, String>> {
             self.0.format(server, tool, result)
         }
 

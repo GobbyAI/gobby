@@ -57,7 +57,9 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
                             .insert(name.clone(), Json::Bool(true));
                     }
                 }
-                self.context.extend(injected(port, &call, &result));
+                // RED: a format error injects nothing and blocks nothing yet.
+                self.context
+                    .extend(injected(port, &call, &result).await.ok().flatten());
                 if call.block_on_success {
                     self.inline_blocks.push(format!(
                         "Intercepted by {}/{} — see context below.",
