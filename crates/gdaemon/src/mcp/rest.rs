@@ -48,6 +48,7 @@ use super::preflight::{self, Served};
 use super::proxy_backend::{RestForm, error_answer};
 use super::py_text::writes_an_integer_held_as_float;
 use super::rest_shapes::{self, Counter};
+use super::rest_timing::{self, RelayTiming};
 use super::routing::{Backend, BackendTable};
 use super::runtime::NativeRuntime;
 use super::surface::{Read, read_capped_to, resend};
@@ -212,6 +213,7 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
             return proxy::forward(state, Request::from_parts(parts, body)).await;
         }
     };
+    let timing = (path != SCHEMA_PATH).then(|| RelayTiming::new(start, &path, &bytes));
     let outcome = if path == SCHEMA_PATH {
         schema(state, &ready, &parts, &bytes).await
     } else {
@@ -219,8 +221,10 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
     };
     let resent = Request::from_parts(parts, resend(bytes, trailers));
     match outcome {
-        Outcome::Answer(response) | Outcome::ContextUnavailable(response) => response,
-        Outcome::Relay => proxy::forward(state, resent).await,
+        Outcome::Answer(response) | Outcome::ContextUnavailable(response) => {
+            rest_timing::finish(timing, response, false)
+        }
+        Outcome::Relay => rest_timing::finish(timing, proxy::forward(state, resent).await, true),
         Outcome::Compare(native) => {
             let response = proxy::forward(state, resent).await;
             let Some(compare) = &ready.tools.compare else {
