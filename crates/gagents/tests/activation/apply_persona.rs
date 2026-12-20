@@ -416,3 +416,29 @@ fn persona_terminal_backend_and_malformed_skill_have_fixed_refusals() -> Result<
         Ok(())
     })
 }
+
+#[test]
+fn persona_refuses_the_pending_step_transition_notice_as_a_caller_variable() -> Result<()> {
+    with_db(async |pool| {
+        seed_definition(&pool, PERSONA, true, &persona_body()).await?;
+        let before = rows_snapshot(&pool).await?;
+        let variables = object(json!({"_pending_step_transition_notice": "fixture-notice"}));
+        let result = apply_persona(
+            &pool,
+            ApplyPersonaInput {
+                variables: Some(&variables),
+                task: ActivationTask::Resolved { reference: "#1" },
+                ..input(PERSONA)
+            },
+        )
+        .await?;
+        assert_eq!(
+            result.answer,
+            refusal(
+                "Caller variables collide with reserved or definition-owned keys: _pending_step_transition_notice"
+            )
+        );
+        assert_eq!(rows_snapshot(&pool).await?, before);
+        Ok(())
+    })
+}

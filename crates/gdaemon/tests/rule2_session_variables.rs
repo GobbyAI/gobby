@@ -1244,3 +1244,38 @@ async fn variable_tool_refuses_turn_end_state() -> Result<()> {
     ensure!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     Ok(())
 }
+
+/// The MCP tool refuses the pending step-transition notice at both scopes, as Python's
+/// reserved list does, and writes nothing.
+#[tokio::test]
+async fn variable_tool_refuses_the_pending_step_transition_notice() -> Result<()> {
+    const NAME: &str = "_pending_step_transition_notice";
+    let fixture = Fixture::open().await?;
+    seed(&fixture).await?;
+    let before = stored(&fixture, PRIMARY).await?;
+    let mut mismatches = Vec::new();
+    for scope in ["session", "step"] {
+        let reply = fixture
+            .registry
+            .call(
+                SERVER,
+                SET,
+                bound_session(PRIMARY),
+                json!({"session_id": PRIMARY, "scope": scope, "name": NAME, "value": "next"}),
+            )
+            .await?;
+        let refused = reply["success"] == false
+            && reply["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(&format!("reserved variable '{NAME}'")));
+        if !refused {
+            mismatches.push(format!("{NAME} at {scope}: {reply}"));
+        }
+    }
+    let after = stored(&fixture, PRIMARY).await?;
+    if after != before {
+        mismatches.push(format!("stored {after}, expected {before}"));
+    }
+    ensure!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    Ok(())
+}
