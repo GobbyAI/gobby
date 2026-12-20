@@ -12,6 +12,7 @@ mod native_tasks;
 pub mod natives;
 pub(crate) mod readiness;
 pub mod registry;
+pub mod run_recovery;
 pub mod runtime_rotation;
 pub mod steps;
 pub mod sweep;

@@ -123,6 +123,65 @@ fn r29_guard_is_on_when_the_recovery_cut_is_active_and_agents_run_native() -> Re
     Ok(())
 }
 
+fn recovery_entry(active: crate::periodic::natives::CutPredicate) -> NativeEntry {
+    NativeEntry::existing(
+        "agent-monitor",
+        "terminal-run-sessions",
+        Some(RUN_RECOVERY_FAMILY),
+        false,
+        crate::periodic::run_recovery::step,
+    )
+    .cut(RUN_RECOVERY_CUT, active)
+}
+
+fn answers_true(_id: &str, _context: &NativeContext<'_>) -> bool {
+    true
+}
+
+fn answers_false(_id: &str, _context: &NativeContext<'_>) -> bool {
+    false
+}
+
+#[test]
+fn r50_the_guard_follows_the_run_recovery_entrys_own_cut_predicate() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let native = families(&[RUN_RECOVERY_FAMILY, "tasks"]);
+    let context = guard_context(home.path(), Some(&native));
+    let guard_for =
+        |entries: &[NativeEntry]| build(&context, recovery_cut_active(&context, entries)).guard;
+    assert_eq!(
+        guard_for(&[recovery_entry(answers_true)]),
+        RunSessionGuard::On,
+        "an entry whose predicate answers true turns the guard on"
+    );
+    assert_eq!(
+        guard_for(&[recovery_entry(answers_false)]),
+        RunSessionGuard::Off,
+        "an entry whose predicate answers false leaves it off"
+    );
+    assert_eq!(
+        guard_for(&[]),
+        RunSessionGuard::Off,
+        "no entry leaves it off"
+    );
+    let registered = crate::periodic::natives::NATIVE_STEPS
+        .iter()
+        .find(|entry| entry.group == "agent-monitor" && entry.step == "terminal-run-sessions")
+        .expect("run recovery is registered");
+    let cut = registered.cut.expect("run recovery declares its cut");
+    assert_eq!(
+        (cut.id, registered.family, registered.hub_only),
+        (RUN_RECOVERY_CUT, Some(RUN_RECOVERY_FAMILY), false),
+        "the registered entry"
+    );
+    assert_eq!(
+        recovery_cut_active(&context, crate::periodic::natives::NATIVE_STEPS),
+        (cut.active)(RUN_RECOVERY_CUT, &context),
+        "production asks the registered entry's own predicate"
+    );
+    Ok(())
+}
+
 #[test]
 fn r46_guard_is_on_when_the_recovery_cut_is_active_and_the_lease_has_no_family_set() -> Result<()> {
     // Fails closed: a lease that supplies no family set cannot show that agents run elsewhere.
