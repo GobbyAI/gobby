@@ -472,7 +472,7 @@ async fn normalizes_pushed_discord_events() {
         assert!(!message.metadata.contains_key("token"));
         sink.handle_inbound("discord", batch).await.unwrap();
     }
-    let stored = sink.0.lock().unwrap();
+    let stored = sink.0.into_inner().unwrap();
     assert_eq!(stored.len(), 3);
     for message in stored.iter() {
         let metadata = serde_json::to_string(&message.metadata).unwrap();
