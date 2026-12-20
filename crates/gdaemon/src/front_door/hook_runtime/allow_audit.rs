@@ -16,6 +16,7 @@ use gobby_workflows::engine::driver::{
     BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
     RuleResult,
 };
+use gobby_workflows::engine::pass::PassDriver;
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 
@@ -304,5 +305,9 @@ impl<D: RuleDriver> RuleDriver for AuditedDriver<D> {
 
     fn outcome_snapshot(&self) -> OutcomeSnapshot {
         self.driver.outcome_snapshot()
+    }
+
+    fn installed_pass(&self) -> Option<Arc<PassDriver>> {
+        self.driver.installed_pass()
     }
 }

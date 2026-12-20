@@ -7,6 +7,11 @@ use uuid::Uuid;
 use super::super::preparation::tests::unconnected_pool;
 use super::*;
 
+/// An installed-scope evaluator these rows never reach: none makes a memory write.
+fn no_scope() -> Arc<InstalledScope> {
+    Arc::new(InstalledScope::fixture(unconnected_pool()))
+}
+
 const SESSION: Uuid = Uuid::from_u128(0xa1);
 const PROJECT: Uuid = Uuid::from_u128(0xb1);
 const MACHINE: Uuid = Uuid::from_u128(0xd1);
@@ -42,7 +47,12 @@ fn unmatched() -> InlineMcpDelivery {
 /// Why a call of `delivery` fails over a table that was never filled: a delivery that may call
 /// gets as far as the table.
 async fn refused(delivery: &InlineMcpDelivery) -> &'static str {
-    let calls = BoundCalls::new(unconnected_pool(), NativeToolsSlot::default(), delivery);
+    let calls = BoundCalls::new(
+        unconnected_pool(),
+        NativeToolsSlot::default(),
+        no_scope(),
+        delivery,
+    );
     match calls.call("synthetic", "tool", &Map::new(), None).await {
         Err(BoundCallError::NoResult(reason)) => reason,
         Err(BoundCallError::Reported(_)) | Ok(_) => panic!("an empty table answered a call"),
@@ -101,7 +111,12 @@ async fn only_a_hook_of_this_machine_calls_as_its_own_session() {
 
 #[tokio::test]
 async fn a_call_with_no_time_left_is_not_started() {
-    let calls = BoundCalls::new(unconnected_pool(), NativeToolsSlot::default(), &delivery());
+    let calls = BoundCalls::new(
+        unconnected_pool(),
+        NativeToolsSlot::default(),
+        no_scope(),
+        &delivery(),
+    );
     let answer = calls
         .call("synthetic", "tool", &Map::new(), Some(Duration::ZERO))
         .await;
@@ -114,7 +129,12 @@ async fn a_call_with_no_time_left_is_not_started() {
 #[tokio::test]
 async fn the_hook_fills_only_what_the_rule_left_out() {
     let delivery = delivery();
-    let calls = BoundCalls::new(unconnected_pool(), NativeToolsSlot::default(), &delivery);
+    let calls = BoundCalls::new(
+        unconnected_pool(),
+        NativeToolsSlot::default(),
+        no_scope(),
+        &delivery,
+    );
     let session = delivery.binding.as_ref().expect("the hook has a row");
     let filled = |arguments: Value| {
         let Value::Object(arguments) = arguments else {
@@ -178,10 +198,29 @@ async fn only_a_hook_that_may_call_is_given_late_results() {
         InlineMcpPort::new(
             unconnected_pool(),
             NativeToolsSlot::default(),
+            no_scope(),
             Arc::clone(&results),
             delivery,
         )
     };
     assert_eq!(port(&unmatched()).take_late().await, []);
     assert_eq!(port(&delivery()).take_late().await.len(), 1);
+}
+
+/// 10e: a memory write's scope evaluation is bounded by the policy limit, and a shorter call
+/// limit caps it.
+#[test]
+fn a_short_call_limit_caps_the_scope_evaluation() {
+    let short = Duration::from_millis(250);
+    assert_eq!(scope_budget(Some(short)), short, "the call's shorter limit");
+    assert_eq!(
+        scope_budget(None),
+        PREFLIGHT_TIMEOUT,
+        "no limit: the policy's"
+    );
+    assert_eq!(
+        scope_budget(Some(PREFLIGHT_TIMEOUT * 2)),
+        PREFLIGHT_TIMEOUT,
+        "a longer limit never extends the policy's"
+    );
 }
