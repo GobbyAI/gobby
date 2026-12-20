@@ -25,7 +25,9 @@ use serde_json::{Value, json};
 use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
-use super::{CountingSessions, Hub, execution, failing_pool, hub_pool, owned_authority, step};
+use super::{
+    Counting, CountingSessions, Hub, execution, failing_pool, hub_pool, owned_authority, step,
+};
 use crate::front_door::hook_runtime::gateway_slot::gateway;
 use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions,
@@ -560,9 +562,12 @@ async fn an_inline_evaluation_past_the_call_deadline_makes_no_call() {
     let calls = Arc::new(AtomicUsize::new(0));
     let registry = ToolRegistry::new(vec![Box::new(CountedMemory(Arc::clone(&calls)))])
         .expect("fixture registry");
+    // A Native entry needs a table policy; the inline path dispatches through the registry and
+    // never asks it, which the last assert pins.
+    let policy = Arc::new(Counting::default());
     let table = BackendTable::new(
         [(ToolKey::new(MEMORY, "create_memory"), Backend::Native)],
-        None,
+        Some(Arc::clone(&policy) as Arc<dyn PreDispatch>),
     )
     .expect("fixture table");
     let tools = Arc::new(NativeTools::new(
@@ -642,6 +647,11 @@ async fn an_inline_evaluation_past_the_call_deadline_makes_no_call() {
         calls.load(Ordering::SeqCst),
         1,
         "the late write stamped no lease and reached no handler"
+    );
+    assert_eq!(
+        policy.runs(),
+        0,
+        "the inline path never asks the table policy"
     );
 }
 
