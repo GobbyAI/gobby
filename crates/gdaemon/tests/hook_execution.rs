@@ -917,9 +917,9 @@ fn a_saved_result_notice_is_not_read_back_from_disk() -> Result<()> {
 mod saved_results {
     use std::os::unix::fs::symlink;
 
-    use futures_util::future::join_all;
     use gobby_daemon::front_door::hook_execution::claude_projects_root;
     use gobby_ingress::adapters::capabilities::provider_capabilities;
+    use tokio::sync::{Semaphore, TryAcquireError};
 
     use super::*;
 
@@ -1152,7 +1152,7 @@ mod saved_results {
         let saved = save(&home, &own_session(), TEXT)?;
         let permits = Arc::clone(hub.transcripts.permits());
         let free = u32::try_from(permits.available_permits())?;
-        let _held = permits.try_acquire_many_owned(free)?;
+        let _held = Arc::clone(&permits).try_acquire_many_owned(free)?;
         let mut deliveries: Vec<Delivery> = provider_capabilities("claude")
             .context("Claude's capabilities")?
             .hook_aliases
@@ -1164,38 +1164,70 @@ mod saved_results {
                 ..post_tool(EpochScope::Local, &hub.project_dir, &saved)
             })
             .collect();
-        // One session admits one hook at a time (gingress execute.rs:641-660), and a waiting
-        // Stop keeps that seat until its timeout, so the Stop deliveries go last: whatever
-        // followed them would wait on the seat, not on a file.
+        // The Stop deliveries go last, so the expected list keeps its order.
         deliveries.sort_by_key(|delivery| delivery.hook_type.eq_ignore_ascii_case("stop"));
-        let binding = binding(&hub, parts(&Recorder::new(allow), &home));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let waited = runtime.block_on(async {
-            join_all(deliveries.iter().map(|delivery| {
-                tokio::time::timeout(Duration::from_secs(5), binding.execute(delivery.admitted()))
-            }))
-            .await
-        });
-        let waiting: Vec<&str> = deliveries
-            .iter()
-            .zip(&waited)
-            .filter(|(_, outcome)| outcome.is_err())
-            .map(|(delivery, _)| delivery.hook_type)
-            .collect();
-        assert_eq!(
-            waiting,
-            [
-                "PostToolUse",
-                "post-tool-use",
-                "PostToolUseFailure",
-                "post-tool-use-failure",
-                "Stop",
-                "stop"
-            ]
-        );
+        let mut waiting = Vec::new();
+        let mut read = Vec::new();
+        for delivery in &deliveries {
+            let pass = Recorder::new(allow);
+            let binding = binding(&hub, parts(&pass, &home));
+            let execution = binding.execute(delivery.admitted());
+            if runtime.block_on(waits_for_a_permit(&permits, execution))? {
+                waiting.push(delivery.hook_type);
+            }
+            if pass.seen().and_then(|seen| seen.tool_response) == Some(json!(TEXT)) {
+                read.push(delivery.hook_type);
+            }
+        }
+        let post_tool = [
+            "PostToolUse",
+            "post-tool-use",
+            "PostToolUseFailure",
+            "post-tool-use-failure",
+        ];
+        assert_eq!(waiting, [&post_tool[..], &["Stop", "stop"]].concat());
+        assert_eq!(read, post_tool);
         Ok(())
+    }
+
+    /// Each delivery's own window: a delivery runs alone, so its window holds only its own work.
+    const WINDOW: Duration = Duration::from_secs(5);
+
+    /// Runs `execution` alone while no transcript permit is free, requires it to succeed, and
+    /// says whether it was queued for a permit. An execution that succeeds within its window
+    /// took none, since none was free. One still pending when its window closes gets exactly one
+    /// permit, before it is polled again. Tokio hands a released permit to a queued acquire at
+    /// once (batch_semaphore.rs add_permits_locked), so `try_acquire` then finds none only if
+    /// this execution was queued. A permit still free is a witness failure, not a slow
+    /// delivery. The execution must then succeed within a new window, and the permit it
+    /// returned is taken back, so none is free for the next delivery.
+    async fn waits_for_a_permit<T, E: std::fmt::Debug>(
+        permits: &Semaphore,
+        execution: impl Future<Output = Result<T, E>>,
+    ) -> Result<bool> {
+        ensure!(
+            permits.available_permits() == 0,
+            "a transcript permit is free"
+        );
+        let mut execution = std::pin::pin!(execution);
+        if let Ok(outcome) = tokio::time::timeout(WINDOW, &mut execution).await {
+            ensure!(outcome.is_ok(), "the delivery failed: {:?}", outcome.err());
+            return Ok(false);
+        }
+        permits.add_permits(1);
+        ensure!(
+            matches!(permits.try_acquire(), Err(TryAcquireError::NoPermits)),
+            "the delivery was pending but not queued for a transcript permit"
+        );
+        let outcome = tokio::time::timeout(WINDOW, execution)
+            .await
+            .context("the delivery still waited after its permit")?;
+        ensure!(outcome.is_ok(), "the delivery failed: {:?}", outcome.err());
+        permits.try_acquire()?.forget();
+        Ok(true)
     }
 
     /// A saved result is read only for the session a token minted on the hub proves. With no
@@ -1215,7 +1247,7 @@ mod saved_results {
         let saved = save(&home, &own_session(), TEXT)?;
         let permits = Arc::clone(hub.transcripts.permits());
         let free = u32::try_from(permits.available_permits())?;
-        let _held = permits.try_acquire_many_owned(free)?;
+        let _held = Arc::clone(&permits).try_acquire_many_owned(free)?;
         let cases: Vec<_> = [
             ("no verified token", None),
             ("a token minted on a node", Some(claims(SESSION, NODE))),
@@ -1238,18 +1270,13 @@ mod saved_results {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let outcomes = runtime.block_on(async {
-            join_all(cases.iter().map(|(_, binding, _, delivery)| {
-                tokio::time::timeout(Duration::from_secs(5), binding.execute(delivery.admitted()))
-            }))
-            .await
-        });
-        let reached: Vec<&str> = cases
-            .iter()
-            .zip(&outcomes)
-            .filter(|(_, outcome)| outcome.is_err())
-            .map(|((case, ..), _)| *case)
-            .collect();
+        let mut reached = Vec::new();
+        for (case, binding, _, delivery) in &cases {
+            let execution = binding.execute(delivery.admitted());
+            if runtime.block_on(waits_for_a_permit(&permits, execution))? {
+                reached.push(*case);
+            }
+        }
         assert_eq!(reached, [""; 0]);
         for (case, _, pass, _) in &cases {
             let seen = pass.seen().context("the rule pass ran")?;
