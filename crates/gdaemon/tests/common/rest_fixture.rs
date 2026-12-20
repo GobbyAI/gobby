@@ -289,6 +289,8 @@ struct Script {
     compat: Mutex<VecDeque<(u16, Value)>>,
     /// What Python's own routes answer, by method and target; any other answers as relayed.
     routes: Mutex<BTreeMap<String, (u16, Value)>>,
+    /// How long Python's own routes wait before they answer.
+    relay_delay: Mutex<Duration>,
 }
 
 fn dispatched(request: &Value, project: &str, result_type: &str, result: Value) -> Value {
@@ -400,7 +402,8 @@ fn reply(
         .cloned();
     let (status, body) =
         routed.unwrap_or_else(|| (200, json!({"relayed": format!("{method} {target}")})));
-    (status, body, Duration::ZERO)
+    let delay = *script.relay_delay.lock().expect("the relay delay");
+    (status, body, delay)
 }
 
 async fn python(log: Arc<Log>, script: Arc<Script>) -> SocketAddr {
@@ -1172,6 +1175,11 @@ impl Fixture {
             .lock()
             .expect("the route script")
             .insert(request.to_owned(), (status, body));
+    }
+
+    /// Python's own routes answer only after `delay`.
+    pub(crate) fn relay_late(&self, delay: Duration) {
+        *self.script.relay_delay.lock().expect("the relay delay") = delay;
     }
 
     pub(crate) fn endpoint(&self, step: Ep) {

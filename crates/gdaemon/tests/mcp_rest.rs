@@ -62,6 +62,9 @@ pub(crate) use crate::common::rest_fixture::{
 use crate::mcp_intercept::{CALLER_PROJECT, CALLER_SESSION};
 use crate::mcp_mount::CLASS_A_USER;
 
+#[path = "mcp_rest/timing.rs"]
+mod timing;
+
 /// Python's proxy namespace, which names no real server.
 const NAMESPACE: &str = "gobby";
 /// The tool timeout a Proxy call is sent with when none is configured: the contract's.

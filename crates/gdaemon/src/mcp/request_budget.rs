@@ -124,7 +124,7 @@ pub(super) fn account_reply(
 // Leave time for HTTP framing and delivery inside the ordinary wrapper's 30 seconds.
 const REPLY_BUDGET: Duration = Duration::from_secs(28);
 const PREPARE_REPLY_RESERVE: Duration = Duration::from_secs(3);
-const SLOW: Duration = Duration::from_secs(5);
+pub(super) const SLOW: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Phases {

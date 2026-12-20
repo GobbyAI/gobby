@@ -89,6 +89,7 @@ mod request_budget;
 pub mod resolve;
 pub mod rest;
 pub(crate) mod rest_shapes;
+mod rest_timing;
 pub mod routing;
 pub mod runtime;
 pub(crate) mod server_inventory;
