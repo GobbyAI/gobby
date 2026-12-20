@@ -2,6 +2,8 @@
 
 mod worktree_create;
 
+pub(crate) use worktree_create::registered_checkout;
+
 use std::{path::Path, sync::Arc};
 
 use gobby_agents::runs::store::HubRuns;
@@ -93,7 +95,7 @@ pub struct DormantHookOwners<'a> {
 impl HookDispatchComposition<'_> {
     pub fn dispatch_with_owners<'a>(
         &'a self,
-        manager: &'a mut HookManager,
+        manager: &'a HookManager,
         delivery: AdmittedDelivery<'a>,
         owners: DormantHookOwners<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
@@ -103,7 +105,7 @@ impl HookDispatchComposition<'_> {
     #[cfg(test)]
     fn dispatch_with_activation<'a>(
         &'a self,
-        manager: &'a mut HookManager,
+        manager: &'a HookManager,
         delivery: AdmittedDelivery<'a>,
         activation: &'a dyn SessionActivation,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
@@ -128,7 +130,7 @@ impl HookDispatchComposition<'_> {
     /// Dispatch through the scoped owners and the caller's rule driver.
     pub fn dispatch<'a>(
         &'a self,
-        manager: &'a mut HookManager,
+        manager: &'a HookManager,
         delivery: AdmittedDelivery<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
         self.dispatch_inner(manager, delivery, None, None)
@@ -136,7 +138,7 @@ impl HookDispatchComposition<'_> {
 
     fn dispatch_inner<'a>(
         &'a self,
-        manager: &'a mut HookManager,
+        manager: &'a HookManager,
         delivery: AdmittedDelivery<'a>,
         activation: Option<&'a dyn SessionActivation>,
         owners: Option<DormantHookOwners<'a>>,

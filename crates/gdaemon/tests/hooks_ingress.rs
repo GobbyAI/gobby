@@ -49,6 +49,9 @@ use gobby_test_support::credentials::{mint_session_token, write_capability_signi
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
+use uuid::Uuid;
+
+use crate::hook_execution::lane_handles;
 
 #[path = "hooks_ingress/answer_hold.rs"]
 mod answer_hold;
@@ -188,11 +191,13 @@ async fn compose(home: &Path, pool: Arc<Pool>) -> (HookDoor, Arc<FamilyContext>)
     let archive_dir = transcripts.archive_root(None);
     let transcript_permits = Arc::clone(transcripts.permits());
     let mut extensions = ContextExtensions::default();
+    let hub: Uuid = HUB_MACHINE_ID.parse().expect("the hub machine id");
+    let lanes = lane_handles(&pool, &transcripts, home, hub);
     extensions.insert(transcripts);
     let hook_door = hook_extensions(
         HookExtensionInputs {
             pool: Arc::clone(&pool),
-            hub: HUB_MACHINE_ID.parse().expect("the hub machine id"),
+            hub,
             home: home.to_path_buf(),
             user_home: Some(user_home.clone()),
             environment: Vec::new(),
@@ -208,6 +213,7 @@ async fn compose(home: &Path, pool: Arc<Pool>) -> (HookDoor, Arc<FamilyContext>)
         &mut extensions,
     )
     .await;
+    extensions.insert(lanes);
     let context = Arc::new(context(
         home,
         DoorParts {
@@ -220,7 +226,11 @@ async fn compose(home: &Path, pool: Arc<Pool>) -> (HookDoor, Arc<FamilyContext>)
 }
 
 /// The hooks-Native door over `context`.
-fn door_over(home: &Path, resolver: Arc<RemoteKey>, context: Arc<FamilyContext>) -> FrontDoor {
+pub(crate) fn door_over(
+    home: &Path,
+    resolver: Arc<RemoteKey>,
+    context: Arc<FamilyContext>,
+) -> FrontDoor {
     let auth = Arc::new(
         AuthState::new(
             "synthetic-secret".into(),
@@ -373,7 +383,7 @@ impl Rows {
     }
 }
 
-fn unkeyed_resolver() -> Arc<RemoteKey> {
+pub(crate) fn unkeyed_resolver() -> Arc<RemoteKey> {
     Arc::new(RemoteKey {
         known_hash: api_key_format::hash(&known_key()),
         machine_id: REMOTE_MACHINE_ID.into(),

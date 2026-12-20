@@ -14,9 +14,10 @@ use gobby_daemon::front_door::hook_execution::lanes::{LaneOverrides, TurnCompose
 use gobby_daemon::hook_handlers::composer::provider_recovery::WakeBinding;
 use gobby_ingress::adapter_execution::AdapterExecution;
 use gobby_terminals::composer_ledger::BlockReason;
+use gobby_workflows::engine::driver::AdmissionRelease;
 use gobby_workflows::event::{TurnDisposition, WaitKind, WaitResolution};
 use serde_json::json;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -139,6 +140,17 @@ impl TurnComposer for BlockedComposer {
     }
 }
 
+/// A session's admission as the front door's per-session table hands it out (gingress
+/// execute.rs): taken before the adapter starts and held until it returns, unless the pass
+/// releases it early.
+struct Seat(Option<OwnedSemaphorePermit>);
+
+impl AdmissionRelease for Seat {
+    fn release(&mut self) {
+        self.0.take();
+    }
+}
+
 struct Blocking(Arc<BlockedComposer>);
 
 impl LaneOverrides for Blocking {
@@ -162,7 +174,9 @@ fn usage_limit(hub: &Hub, session: &str, external: &str) -> Delivery {
 /// Seat order (FAIL at RED: the door reaches no stop handler, and the rule driver frees the
 /// session's slot when its pass ends, before the handler runs). While one hook's handler is held
 /// up, the session's next hook does not start its own, and another session's hook completes. The
-/// fixture pass releases its admission when it ends, as the native driver does.
+/// fixture pass releases its admission when it ends, as the native driver does. Each delivery
+/// holds its session's admission as the front door hands it out, so the next hook of a session
+/// starts only once the door gives the slot back.
 #[test]
 fn a_sessions_next_handler_waits_for_the_one_before() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
@@ -182,10 +196,21 @@ fn a_sessions_next_handler_waits_for_the_one_before() -> Result<()> {
             ..Parts::with(&Recorder::releasing(allow))
         },
     ));
+    let seats = [
+        (SESSION, Arc::new(Semaphore::new(1))),
+        (OTHER, Arc::new(Semaphore::new(1))),
+    ];
     let deliver = |delivery: Delivery| {
         let door = Arc::clone(&door);
+        let seat = seats
+            .iter()
+            .find(|(id, _)| delivery.header.as_deref() == Some(*id))
+            .map(|(_, seat)| Arc::clone(seat));
         async move {
-            door.execute(delivery.admitted())
+            let seat = seat.context("the delivery names no seat")?;
+            let mut admitted = delivery.admitted();
+            admitted.admission = Box::new(Seat(Some(seat.acquire_owned().await?)));
+            door.execute(admitted)
                 .await
                 .map(drop)
                 .map_err(|error| anyhow!("door refused: {error:?}"))

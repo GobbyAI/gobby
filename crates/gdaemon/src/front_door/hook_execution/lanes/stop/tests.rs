@@ -38,6 +38,7 @@ use crate::hook_handlers::composer::stop_ports::{NativeStop, StopBinding};
 use crate::hook_handlers::stop::{
     RecoveryAttempt, StopPorts, WakeOutcome, resume_provider_failure,
 };
+use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_ops::tests::{Answer, Rig, rig};
 use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
@@ -289,6 +290,7 @@ fn handles(pool: Arc<Pool>, home: PathBuf, user_home: PathBuf) -> LaneHandles {
         transcripts: Arc::new(
             TranscriptHost::new(Arc::clone(&pool), home.clone()).with_user_home(user_home.clone()),
         ),
+        stop: StopControl::new().0,
         attention: Arc::new(AttentionStore::new(
             Arc::clone(&pool),
             || (Utc::now(), Instant::now()),

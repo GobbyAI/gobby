@@ -21,6 +21,7 @@ use gobby_core::family::{ConfigEpoch, ConfigEpochPublisher, config_channel};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneHandles, Lanes};
 use gobby_daemon::hook_handlers::composer::provider_recovery::RecoveryJobs;
+use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::lifecycle::worker_ops::WorkerOps;
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{
@@ -118,6 +119,7 @@ fn lanes_over(hub: &Hub, broker: BroadcastBroker) -> Result<(Lanes, Arc<ConfigEp
         coordinator: Arc::new(SessionCoordinator::default()),
         hold_open_interactions: None,
         broker,
+        stop: StopControl::new().0,
         attention: Arc::new(AttentionStore::new(
             Arc::clone(&hub.pool),
             || (Utc::now(), Instant::now()),

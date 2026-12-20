@@ -34,6 +34,7 @@ use uuid::Uuid;
 use super::super::{LaneHandles, Lanes, TurnComposer};
 use super::worker::WorkerTurnComposer;
 use crate::hook_handlers::composer::provider_recovery::{RecoveryJobs, WakeBinding};
+use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_exchange::QUEUE_DEPTH;
 use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig, rig_at};
 use crate::lifecycle::worker_ops::{ComposerOp, WorkerOps};
@@ -657,6 +658,7 @@ fn the_lanes_turns_slot_is_the_worker_composer() -> Result<()> {
             Arc::clone(&hub.pool),
             hub.home.path().to_path_buf(),
         )),
+        stop: StopControl::new().0,
         attention: Arc::new(AttentionStore::new(
             Arc::clone(&hub.pool),
             || (Utc::now(), std::time::Instant::now()),

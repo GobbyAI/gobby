@@ -64,6 +64,12 @@ fn hold_hook(hook_type: &str) -> Option<Hook> {
 }
 
 impl HoldOpen for HoldOpenLane {
+    /// Nothing can be held without Interactions. A remote delivery still reaches `apply`, which
+    /// refuses a web-chat hold before the host.
+    fn can_hold(&self, scope: &EpochScope) -> bool {
+        self.interactions.is_some() || *scope != EpochScope::Local
+    }
+
     fn hold<'a>(
         &'a self,
         input: HoldInput<'a>,
@@ -72,9 +78,8 @@ impl HoldOpen for HoldOpenLane {
             let (Some(hook), Some(row)) = (hold_hook(input.hook_type), input.session) else {
                 return Ok(None);
             };
-            // Nothing can be held without Interactions, so no rule is read either. A remote
-            // delivery still reaches `apply`, which refuses a web-chat hold before the host.
-            if self.interactions.is_none() && *input.scope == EpochScope::Local {
+            // No rule is read for an answer that cannot be held.
+            if !self.can_hold(input.scope) {
                 return Ok(None);
             }
             let host = SessionHost { lane: self, row };

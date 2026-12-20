@@ -253,11 +253,17 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         let config = config.clone();
         move || RuleConfig::from_values(&config.borrow().active_values)
     })
-    .with_inline_mcp(move |delivery| {
-        Some(Box::new(InlineMcpPort::new(
-            inline_tools.clone(),
-            &delivery,
-        )))
+    .with_inline_mcp({
+        let pool = Arc::clone(&pool);
+        let results = Arc::default();
+        move |delivery| {
+            Some(Box::new(InlineMcpPort::new(
+                Arc::clone(&pool),
+                inline_tools.clone(),
+                Arc::clone(&results),
+                &delivery,
+            )))
+        }
     });
     let pending = Arc::new(IngressPendingContexts::default());
     let driver: Arc<dyn RuleDriver> = Arc::new(AuditedDriver {

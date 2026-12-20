@@ -1,10 +1,11 @@
 //! The hook lanes context: the shared handles every lane reads, the cross-lane ports each lane
 //! owner supplies, and the builder that asks every lane for its part.
 //!
-//! Dormant: serve inserts [`LaneHandles`] and nothing reads them yet. Every lane answers with its
-//! Unbound part, which behaves as the door does today: a no-op where the door does nothing, a
-//! refusal only where the door refuses, and never an admission where the door refuses. A lane
-//! replaces the body of its own constructor in `lanes/<lane>.rs`; no lane imports another's file.
+//! The door builds them once, from the [`LaneHandles`] serve inserts, and dispatches every
+//! delivery through them. A lane that is not bound answers with its Unbound part: a no-op where
+//! the door does nothing, a refusal only where the door refuses, and never an admission where the
+//! door refuses. A lane replaces the body of its own constructor in `lanes/<lane>.rs`; no lane
+//! imports another's file.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -50,6 +51,7 @@ use crate::hook_handlers::composer::provider_recovery::{RecoveryJobs, WakeBindin
 use crate::hook_handlers::composer::stop_ports::StopRuntime;
 use crate::hook_handlers::shell_receipts::ShellReceiptOwner;
 use crate::hook_inbox_drain::HubInboxDrain;
+use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::websocket::broker::BroadcastBroker;
@@ -77,9 +79,12 @@ mod worker_handoff;
 mod worktree;
 
 pub use composition::DeliveryOwners;
+pub(super) use composition::DoorPass;
 pub use inline_mcp::BoundCallError;
 pub(in crate::front_door) use inline_mcp::InlineMcpPort;
 pub use observation::ObservationLane;
+#[cfg(test)]
+pub(crate) use preparation::tests::handles as fixture_handles;
 pub(super) use project_reads::resolve_project;
 pub use rule_driver::DoorRuleDriver;
 pub use tool::LaneToolServices;
@@ -118,6 +123,8 @@ pub struct LaneHandles {
     pub wake: Arc<LiveWakeDispatcher>,
     /// The daemon's one owner of delayed provider recovery.
     pub recovery: Arc<RecoveryJobs>,
+    /// The daemon's stop control: whether a stop is in progress is read once per delivery.
+    pub stop: StopControl,
     /// The hub inbox drain; `None` until its recovery step binds it.
     pub drain: Option<Arc<HubInboxDrain>>,
     /// The daemon's one hook session coordinator.
@@ -296,6 +303,11 @@ pub struct HoldInput<'a> {
 
 /// Holds a translated answer open for an interactive decision. `None` keeps the answer.
 pub trait HoldOpen: Send + Sync {
+    /// Whether an answer within `scope` can be held at all; `false` leaves every answer final.
+    fn can_hold(&self, _scope: &EpochScope) -> bool {
+        true
+    }
+
     fn hold<'a>(
         &'a self,
         input: HoldInput<'a>,

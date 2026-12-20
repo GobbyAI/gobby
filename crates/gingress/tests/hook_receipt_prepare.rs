@@ -310,6 +310,7 @@ fn admitted_receipt_delivery(
         verified_agent,
         key_machine: None,
         agent_run: false,
+        replayed: false,
         peer: None,
         scope: EpochScope::Local,
         hub: Some(RECEIPT_HUB),

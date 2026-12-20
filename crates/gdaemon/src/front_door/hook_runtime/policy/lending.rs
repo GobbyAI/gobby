@@ -13,8 +13,8 @@ use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_workflows::condition::helpers::paths::PathHost;
 use gobby_workflows::engine::compiled::HubRuleSource;
 use gobby_workflows::engine::driver::{
-    DeliveryOwnership, DriverError, DriverInput, DriverOutcome, PassProject, RuleDriver,
-    StopAnalysisHost,
+    BlockingBudget, DeliveryOwnership, DriverError, DriverInput, DriverOutcome, PassProject,
+    RuleDriver, StopAnalysisHost,
 };
 use gobby_workflows::engine::native_driver::{
     DriverStore, HubDriverStore, NativeRuleDriver, OwnedHubDriverStore,
@@ -102,7 +102,15 @@ impl LendingDriver {
 impl RuleDriver for LendingDriver {
     fn evaluate<'a>(
         &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.evaluate_within(input, None)
+    }
+
+    fn evaluate_within<'a>(
+        &'a self,
         mut input: DriverInput<'a>,
+        budget: Option<&'a BlockingBudget>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
             let event_kind = input.event.event_type;
@@ -119,25 +127,17 @@ impl RuleDriver for LendingDriver {
                     | HookEventType::Stop
                     | HookEventType::SessionEnd
             ) {
-                return match host_paths {
-                    Some(paths) => {
-                        self.driver
-                            .evaluate_with_path_host(input, paths, None)
-                            .await
-                    }
-                    None => self.driver.evaluate(input).await,
-                };
+                return self
+                    .driver
+                    .evaluate_delivery(input, host_paths, None, budget)
+                    .await;
             }
             let (Some(session), PassProject::Project(project)) = (input.session_id, input.project)
             else {
-                return match host_paths {
-                    Some(paths) => {
-                        self.driver
-                            .evaluate_with_path_host(input, paths, None)
-                            .await
-                    }
-                    None => self.driver.evaluate(input).await,
-                };
+                return self
+                    .driver
+                    .evaluate_delivery(input, host_paths, None, budget)
+                    .await;
             };
             let scope = ContextScope {
                 machine: match input.checkout_origin {
@@ -149,14 +149,10 @@ impl RuleDriver for LendingDriver {
                 source: input.event.source,
             };
             let Some(row) = self.session(scope, input.deadline).await else {
-                return match host_paths {
-                    Some(paths) => {
-                        self.driver
-                            .evaluate_with_path_host(input, paths, None)
-                            .await
-                    }
-                    None => self.driver.evaluate(input).await,
-                };
+                return self
+                    .driver
+                    .evaluate_delivery(input, host_paths, None, budget)
+                    .await;
             };
             let pending = match (event_kind, direct) {
                 (HookEventType::BeforeTool, false) => Some(input.event.data.clone()),
@@ -231,19 +227,10 @@ impl RuleDriver for LendingDriver {
                 },
                 ..input
             };
-            let outcome = match (host_paths, stop) {
-                (Some(paths), stop) => {
-                    self.driver
-                        .evaluate_with_path_host(evaluation, paths, stop)
-                        .await
-                }
-                (None, Some(stop)) => {
-                    self.driver
-                        .evaluate_with_stop_analysis(evaluation, stop)
-                        .await
-                }
-                (None, None) => self.driver.evaluate(evaluation).await,
-            }?;
+            let outcome = self
+                .driver
+                .evaluate_delivery(evaluation, host_paths, stop, budget)
+                .await?;
             if let Some(pending) = pending
                 && outcome.response.decision == HookDecision::Allow
                 && outcome.response.modified_input.is_none()

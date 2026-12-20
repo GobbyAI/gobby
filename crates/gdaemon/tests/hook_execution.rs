@@ -78,12 +78,16 @@ use crate::hooks_ingress::{
 
 #[path = "hook_execution/seam.rs"]
 mod seam;
+pub(crate) use seam::lane_handles;
 
 #[path = "hook_execution/chain.rs"]
 mod chain;
 
 #[path = "hook_execution/seat_order.rs"]
 mod seat_order;
+
+#[path = "hook_execution/help_context.rs"]
+mod help_context;
 
 #[path = "hook_execution/approval_hold.rs"]
 mod approval_hold;
@@ -118,6 +122,16 @@ pub(crate) const NODE_PROJECT: &str = "6e1d1f5f-2a3b-4c4d-9e5f-6a7b8c9d0e1f";
 pub(crate) const SESSION: &str = "11111111-2222-4333-8444-555555555555";
 const DROID_SESSION: &str = "44444444-5555-4666-8777-888888888888";
 pub(crate) const EXTERNAL: &str = "claude-external-1";
+
+/// The identity block a session's first context-building hook carries
+/// (event_enrichment.py:108-118, adapters/base.py:56-80), for a hub session in PROJECT.
+pub(crate) fn identity(session: &str, external: &str) -> String {
+    format!(
+        "Gobby Session ID: {session}\nCLI-Specific Session ID (external_id): {external}\n\
+         machine_id: {HUB}\nproject_id: {PROJECT}"
+    )
+}
+
 const DENY_REASON: &str = "blocked by a synthetic rule";
 const ENVELOPE: &str = "n-1767225600000-door";
 const LIVE: &str = "33333333-4444-4555-8666-777777777777";
@@ -647,10 +661,7 @@ impl Delivery {
             hub: Uuid::parse_str(HUB).ok(),
             header: None,
             agent: None,
-            key_machine: match scope {
-                EpochScope::Remote(machine) => Some(machine.to_string()),
-                EpochScope::Local => None,
-            },
+            key_machine: scope_key(scope),
             agent_run: false,
             peer: Some(VerifiedSocketPeer::new(
                 std::process::id(),
@@ -663,6 +674,13 @@ impl Delivery {
             deadline: Instant::now() + Duration::from_secs(30),
             released: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Moves this delivery to `scope`. A node's scope is admitted only for that node's own API
+    /// key (execute.rs), so the key machine moves with it.
+    pub(crate) fn rescope(&mut self, scope: EpochScope) {
+        self.scope = scope;
+        self.key_machine = scope_key(scope);
     }
 
     pub(crate) fn header(mut self, header: &str) -> Self {
@@ -734,6 +752,7 @@ impl Delivery {
             verified_agent: self.agent.clone(),
             key_machine: self.key_machine.clone(),
             agent_run: self.agent_run,
+            replayed: false,
             peer: self.peer.clone(),
             scope: self.scope,
             hub: self.hub,
@@ -756,6 +775,14 @@ fn hub_tool_call(cwd: &str) -> Value {
 
 fn node() -> Result<EpochScope> {
     Ok(EpochScope::Remote(Uuid::parse_str(NODE)?))
+}
+
+/// The machine of the API key a delivery in `scope` was admitted with.
+fn scope_key(scope: EpochScope) -> Option<String> {
+    match scope {
+        EpochScope::Remote(machine) => Some(machine.to_string()),
+        EpochScope::Local => None,
+    }
 }
 
 pub(crate) fn run(
@@ -1111,8 +1138,10 @@ mod saved_results {
         Ok(())
     }
 
-    /// With no permit free, a delivery that would read the file waits. Every other Claude
-    /// hook, and an unknown one, finishes although its payload carries the same notice.
+    /// With no permit free, a delivery that would read the file waits. Stop waits too: its lane
+    /// reads the Claude transcript under a permit (lanes/stop/terminal.rs:91), as Python reads
+    /// it for the queued-prompt fence (turn_lifecycle.py:636-654). Every other Claude hook, and
+    /// an unknown one, finishes although its payload carries the same notice.
     #[test]
     fn only_post_tool_hooks_reach_for_a_saved_result() -> Result<()> {
         let hub = claude_hub()?;
@@ -1121,7 +1150,7 @@ mod saved_results {
         let permits = Arc::clone(hub.transcripts.permits());
         let free = u32::try_from(permits.available_permits())?;
         let _held = permits.try_acquire_many_owned(free)?;
-        let deliveries: Vec<Delivery> = provider_capabilities("claude")
+        let mut deliveries: Vec<Delivery> = provider_capabilities("claude")
             .context("Claude's capabilities")?
             .hook_aliases
             .iter()
@@ -1132,6 +1161,10 @@ mod saved_results {
                 ..post_tool(EpochScope::Local, &hub.project_dir, &saved)
             })
             .collect();
+        // One session admits one hook at a time (gingress execute.rs:641-660), and a waiting
+        // Stop keeps that seat until its timeout, so the Stop deliveries go last: whatever
+        // followed them would wait on the seat, not on a file.
+        deliveries.sort_by_key(|delivery| delivery.hook_type.eq_ignore_ascii_case("stop"));
         let binding = binding(&hub, parts(&Recorder::new(allow), &home));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1154,7 +1187,9 @@ mod saved_results {
                 "PostToolUse",
                 "post-tool-use",
                 "PostToolUseFailure",
-                "post-tool-use-failure"
+                "post-tool-use-failure",
+                "Stop",
+                "stop"
             ]
         );
         Ok(())
@@ -1298,17 +1333,25 @@ mod saved_results {
         Ok(())
     }
 
+    /// A door without a transcript service has no hook lanes, so it refuses the pass: serve
+    /// builds lane handles only with the transcript host (serve/hook_door.rs:162-166,
+    /// hook_execution.rs:645-647), as codex_without_the_transcript_service_is_unavailable shows.
+    /// Python's kept notice on a failed read stays covered by
+    /// a_root_open_to_other_users_keeps_the_notice.
     #[test]
-    fn a_saved_result_without_a_transcript_service_keeps_its_notice() -> Result<()> {
+    fn a_saved_result_without_a_transcript_service_is_unavailable() -> Result<()> {
         let hub = claude_hub()?;
         let (_guard, home) = claude_home()?;
         let saved = save(&home, &own_session(), TEXT)?;
+        let pass = Recorder::new(allow);
         let parts = Parts {
             transcripts: false,
-            ..parts(&Recorder::new(allow), &home)
+            ..parts(&pass, &home)
         };
         let delivery = post_tool(EpochScope::Local, &hub.project_dir, &saved);
-        assert_eq!(response(&hub, parts, &delivery)?, notice(&saved));
+        let outcome = run(&binding(&hub, parts), &delivery)?;
+        assert_eq!(outcome, unavailable("no hook lanes are bound"));
+        assert_eq!(pass.seen(), None);
         Ok(())
     }
 
@@ -1591,19 +1634,9 @@ mod grok_overflow {
         }
 
         let delivery = post_tool(EpochScope::Local, &hub.project_dir, &path);
-        let unbound = Parts::with(&Recorder::new(allow));
-        let unserved = Parts {
-            transcripts: false,
-            ..bound()
-        };
-        for (case, parts) in [
-            ("no root is bound", unbound),
-            ("no transcript service is bound", unserved),
-        ] {
-            let seen = output(&hub, parts, &delivery)?;
-            if seen != truncated(&path) {
-                wrong.push((case, seen));
-            }
+        let seen = output(&hub, Parts::with(&Recorder::new(allow)), &delivery)?;
+        if seen != truncated(&path) {
+            wrong.push(("no root is bound", seen));
         }
         std::fs::set_permissions(&sessions, Permissions::from_mode(0o755))?;
         let seen = output(&hub, bound(), &delivery)?;
@@ -1611,6 +1644,26 @@ mod grok_overflow {
             wrong.push(("a root open to other users", seen));
         }
         assert!(wrong.is_empty(), "(case, observed): {wrong:#?}");
+        Ok(())
+    }
+
+    /// A door without a transcript service has no hook lanes, so it refuses the pass: serve
+    /// builds lane handles only with the transcript host (serve/hook_door.rs:162-166,
+    /// hook_execution.rs:645-647), as codex_without_the_transcript_service_is_unavailable shows.
+    #[test]
+    fn an_overflow_without_a_transcript_service_is_unavailable() -> Result<()> {
+        let hub = grok_hub()?;
+        let (_guard, home) = grok_home()?;
+        let path = spill(&own_session(&home), "mcp", CALL)?;
+        let pass = Recorder::new(allow);
+        let parts = Parts {
+            transcripts: false,
+            ..parts(&pass, &home)
+        };
+        let delivery = post_tool(EpochScope::Local, &hub.project_dir, &path);
+        let outcome = run(&binding(&hub, parts), &delivery)?;
+        assert_eq!(outcome, unavailable("no hook lanes are bound"));
+        assert_eq!(pass.seen(), None);
         Ok(())
     }
 }
@@ -1633,10 +1686,14 @@ fn a_non_decision_hook_with_a_session_is_not_evaluated() -> Result<()> {
     Ok(())
 }
 
+/// Another machine's row for this external id is neither bound nor adopted: register refuses it
+/// and the pass runs for no session, with the foreign row untouched and no row added (a recorded
+/// difference: Python's lookup binds it, storage/sessions/_discovery.py:31-72).
 #[test]
 fn a_foreign_machine_session_row_is_not_the_pass_session() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, NODE, "claude", PROJECT)?;
+    let before = session_text(&hub, SESSION)?;
     let pass = Recorder::new(allow);
     let delivery = Delivery::claude(
         "pre-tool-use",
@@ -1647,6 +1704,8 @@ fn a_foreign_machine_session_row_is_not_the_pass_session() -> Result<()> {
     let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
     assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
     assert_eq!(pass.seen().map(|seen| seen.session_id), Some(None));
+    assert_eq!(session_text(&hub, SESSION)?, before);
+    assert_eq!(session_counts(&hub, PROJECT)?.1, 1);
     Ok(())
 }
 
@@ -1705,7 +1764,9 @@ fn a_deny_without_a_bound_session_still_renders() -> Result<()> {
                 reason: Some(DENY_REASON.to_owned()),
                 ..HookResponse::default()
             }),
-            evaluated: false,
+            // The miss registers its session (session_lookup.py:669-680, :752), so the deny is
+            // evaluated (hook_manager.py:759-760).
+            evaluated: true,
             credential: None,
             hold: None,
         })
@@ -1873,7 +1934,9 @@ fn a_hub_contract_probe_runs_the_pass_for_the_global_project() -> Result<()> {
         hub_tool_call("/tmp/gobby-contract-probe-3b/work"),
     );
     let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
-    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
+    // A pre-tool-use miss registers its session (session_lookup.py:69-83, :669-680), so the
+    // tool decision is evaluated (hook_manager.py:759-760).
+    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(true));
     assert_eq!(
         pass.seen().map(|seen| seen.project),
         Some(PassProject::Project(uuid(GLOBAL_PROJECT_ID)?))
@@ -2137,10 +2200,14 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
         )?;
         observed.push((name, outcome, taken_audit_rows(&hub)?));
 
+        // Every body names EXTERNAL, so a call without a header still reaches the seeded row
+        // by its external id (session_lookup.py:602): it is evaluated (hook_manager.py:759-760)
+        // and its block is audited under that session.
+        let resolved = true;
         let answered = |response| {
             Ok(AdapterOutcome {
                 response: claude_render_for(hook_type, response),
-                evaluated: bound && matches!(hook_type, "pre-tool-use" | "permission-request"),
+                evaluated: resolved && matches!(hook_type, "pre-tool-use" | "permission-request"),
                 credential: None,
                 hold: None,
             })
@@ -2153,6 +2220,16 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
                 }),
                 Vec::new(),
             ),
+            // A failed pass on a prompt continues and enrichment still runs, so the session's
+            // first prompt carries its identity block (event_enrichment.py:108-118).
+            Failing::Continues if event_name == "UserPromptSubmit" => (
+                name,
+                answered(HookResponse {
+                    context: Some(identity(SESSION, EXTERNAL)),
+                    ..HookResponse::default()
+                }),
+                Vec::new(),
+            ),
             Failing::Continues => (name, answered(HookResponse::default()), Vec::new()),
             Failing::Blocks(reason, rule, tool_name) => (
                 name,
@@ -2161,7 +2238,7 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
                     reason: Some(reason.to_owned()),
                     ..HookResponse::default()
                 }),
-                bound
+                resolved
                     .then(|| {
                         [
                             SESSION,
@@ -2332,7 +2409,9 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
             droid_pre,
             None,
             denial,
-            droid_tool_deny(),
+            // The body's external id finds the droid row (session_lookup.py:602), so the
+            // unbound call pages like the bound one.
+            json!(droid_tool),
         ),
         (
             "droid prompt",
@@ -2371,11 +2450,18 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
             runtime.block_on(async { observe(door.handle(request, peer, false).await).await });
 
         let effects = match name {
-            "droid tool" => droid_tool_effects.clone(),
+            "droid tool" | "droid tool unbound" => droid_tool_effects.clone(),
             "droid prompt" => droid_prompt_effects.clone(),
             _ => json!(StagedEffects::default()),
         };
-        let asks = session
+        // A call without a header still reaches its source's row by the body's external id
+        // (session_lookup.py:602), and its denial is asked for that session.
+        let resolved = session.or(match source {
+            "claude" => claude,
+            "codex" => codex,
+            _ => droid,
+        });
+        let asks = resolved
             .filter(|_| want != proceeds)
             .map(|session| {
                 asked(
@@ -2449,8 +2535,29 @@ fn paged(
     reply: Reply,
     pending: Vec<ContextPiece>,
 ) -> Result<(Map<String, Value>, Value)> {
+    paged_as(source, hook_type, reply, pending, None)
+}
+
+/// [`paged`] for the first context-building hook of `first`, a hub session in PROJECT named by
+/// EXTERNAL: the adapter also renders its identity block (event_enrichment.py:108-118).
+fn paged_as(
+    source: &str,
+    hook_type: &str,
+    reply: Reply,
+    pending: Vec<ContextPiece>,
+    first: Option<&str>,
+) -> Result<(Map<String, Value>, Value)> {
     let variable = queue_variable(source, hook_type)?;
-    let outcome = reply().ok().context("the pass decides")?;
+    let mut outcome = reply().ok().context("the pass decides")?;
+    if let Some(session) = first {
+        outcome.response.metadata.extend([
+            ("session_id".to_owned(), json!(session)),
+            ("external_id".to_owned(), json!(EXTERNAL)),
+            ("machine_id".to_owned(), json!(HUB)),
+            ("project_id".to_owned(), json!(PROJECT)),
+            ("_first_hook_for_session".to_owned(), json!(true)),
+        ]);
+    }
     let mut remainder = None;
     let mut effect = |effect: ContextEffect| {
         if let ContextEffect::Stage(rows) = effect {
@@ -2565,7 +2672,19 @@ fn grok_and_droid_page_context_through_the_session_queue() -> Result<()> {
         let delivery = bound(source, hook_type, session, &hub.project_dir);
         let outcome = run(&binding(&hub, with_receipts(&pass, &receipts)), &delivery)?;
 
-        let (mut response, staged) = paged(source, hook_type, reply, pending)?;
+        // An allowed Droid prompt is the session's first context-building hook, so its answer
+        // also renders the identity block (event_enrichment.py:108-118); a denied one carries
+        // no context. An allowed Grok tool call's fresh context is one turn-context component
+        // over the 8,192-byte cap (grok_pending_context.py:50; paging.rs:14), as every two-page
+        // context is, so it is dropped at queue time (grok_pending_context.py:424-430;
+        // paging.rs:106-107): only the queued row, if any, ships.
+        let first = (!tool && !name.contains("deny")).then_some(session);
+        let shipped: Reply = if source == "grok" && !name.contains("deny") {
+            staging
+        } else {
+            reply
+        };
+        let (mut response, staged) = paged_as(source, hook_type, shipped, pending, first)?;
         response.insert("_gobby_delivery_receipt".to_owned(), prepared_receipt());
         let observed = (outcome, receipts.seen());
         let expected = (
@@ -2602,6 +2721,12 @@ fn a_queue_without_a_carrier_or_a_read_ships_nothing_queued() -> Result<()> {
 
     let uncarried = run(&binding(&hub, Parts::with(&Recorder::new(fits))), &delivery)?;
     let (alone, _) = paged("droid", "UserPromptSubmit", fits, Vec::new())?;
+    // The session's first prompt also carries its identity block (event_enrichment.py:108-118).
+    let mut alone = json!(alone);
+    alone["hookSpecificOutput"]["additionalContext"] = json!(format!(
+        "short synthetic context\n\n{}",
+        identity(DROID_SESSION, EXTERNAL)
+    ));
 
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     admin.batch_execute("ALTER TABLE session_variables RENAME TO session_variables_unreadable;")?;
@@ -2620,7 +2745,7 @@ fn a_queue_without_a_carrier_or_a_read_ships_nothing_queued() -> Result<()> {
             receipts.seen(),
         ),
         (
-            Ok(json!(alone)),
+            Ok(alone),
             Ok(bare),
             vec![asked(
                 DROID_SESSION,
@@ -2841,7 +2966,26 @@ fn a_prompt_context_is_rendered_as_python_recorded_it() -> Result<()> {
         ),
     ] {
         recorded_pass(cases, id)?;
-        let want = recorded_adapter_case(cases, id)?["expect"]["output"].take();
+        let mut want = recorded_adapter_case(cases, id)?["expect"]["output"].take();
+        // The recording is Python's adapter output for a handler response; fed here as the rule
+        // pass's answer, the full pipeline applies. An allowed rule's system message is dropped
+        // (rule_evaluator.py:31-41), so it leaves the output, including where Codex had merged it
+        // ahead of the context. The session's first prompt carries its identity block
+        // (event_enrichment.py:108-118): after the context for Claude and Droid (adapters/
+        // base.py:56-80), and before it for Codex (codex_impl/hooks_adapter.py:704-720).
+        if let Some(output) = want.as_object_mut() {
+            output.remove("systemMessage");
+        }
+        let recorded = want["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .and_then(|text| text.rsplit("\n\n").next())
+            .context("recorded context")?
+            .to_owned();
+        let shown = identity(session, EXTERNAL);
+        want["hookSpecificOutput"]["additionalContext"] = json!(match source {
+            "codex" => format!("{shown}\n\n{recorded}"),
+            _ => format!("{recorded}\n\n{shown}"),
+        });
         hub.session(session, EXTERNAL, HUB, source, PROJECT)?;
         let delivery = Delivery::claude(
             hook_type,
@@ -3244,8 +3388,12 @@ fn the_pass_holds_the_deliverys_admission() -> Result<()> {
         hub_tool_call(&hub.project_dir),
     );
     let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
-    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
-    assert_eq!(delivery.released.load(Ordering::SeqCst), 1);
+    // Registered on the miss (session_lookup.py:69-83, :669-680; hook_manager.py:759-760).
+    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(true));
+    // The door's driver hands the pass a held admission (rule_driver.rs:163, :189-191), so the
+    // pass releases nothing; the worker frees the session seat when its handler ends (gingress
+    // execute.rs:728-758).
+    assert_eq!(delivery.released.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
@@ -3339,6 +3487,12 @@ fn grok_and_droid_run_the_pass_and_render_its_answer() -> Result<()> {
             pass.seen().map(|seen| (seen.session_id, seen.project)),
         );
         let decides = !hook_type.eq_ignore_ascii_case("stop");
+        // A local call without a header reaches its source's row by the body's external id
+        // (session_lookup.py:602).
+        let session = session.or(match source {
+            "grok" => grok,
+            _ => droid,
+        });
         let expected = if scope == EpochScope::Local {
             (
                 Ok((want.clone(), decides && session.is_some())),
@@ -3673,13 +3827,19 @@ mod agy {
             ),
         ] {
             let mut delivery = agy(&hub, hook_type, read_call());
-            delivery.scope = scope;
+            delivery.rescope(scope);
             delivery.header = session.map(str::to_owned);
             if scope != local {
                 delivery.input["workspacePaths"] = json!(["/srv/node-app"]);
                 delivery.input["machine_id"] = json!(NODE);
             }
             let observed = run_passes(&hub, &delivery, (reply, reply), None)?;
+            // A local hook without a header reaches SESSION by its conversation id
+            // (session_lookup.py:602).
+            let session = session.or(bound);
+            // The door releases nothing on any path, a refusal included: the delivery's owner
+            // frees the admission when the handler ends (rule_driver.rs:189-191, gingress
+            // execute.rs:641).
             let expected: Run = if scope == local {
                 (
                     Ok((want.clone(), event == BeforeTool && session.is_some())),
@@ -3690,10 +3850,10 @@ mod agy {
                         project: PassProject::Project(uuid(PROJECT)?),
                         released: 0,
                     }],
-                    1,
+                    0,
                 )
             } else {
-                (unverified(), Vec::new(), 1)
+                (unverified(), Vec::new(), 0)
             };
             if observed != expected {
                 wrong.push((name, observed, expected));
@@ -3723,7 +3883,9 @@ mod agy {
             ("no receipt", Some(no_receipt), bound, unforced()),
             ("store error", Some(receipt_store_down), bound, unforced()),
             ("no store", None, bound, unforced()),
-            ("no session", Some(|| counted(1)), None, unforced()),
+            // No header: the conversation id still reaches SESSION (session_lookup.py:602), so the
+            // counted receipt forces as the first row does.
+            ("no header", Some(|| counted(1)), None, receipted(forced())),
         ];
         let mut wrong = Vec::new();
         for (name, prepare, session, want) in rows {
@@ -3737,6 +3899,7 @@ mod agy {
             let asks = receipts.map(|receipts| receipts.seen());
             let expected_asks = prepare.map(|_| {
                 session
+                    .or(bound)
                     .map(|session| Prepared {
                         execution_num: Some(7),
                         ..asked(session, ENVELOPE, json!({}), false)
@@ -3906,8 +4069,9 @@ mod agy {
         Ok(())
     }
 
-    /// Both passes run on the delivery's one admission: the start pass leaves it held, and
-    /// the original pass frees it. One receipt carries both passes' effects and the start's
+    /// Both passes run on the delivery's one admission and neither frees it: the delivery's
+    /// owner frees it when the handler ends (rule_driver.rs:189-191, gingress execute.rs:641),
+    /// so the door counts no release. One receipt carries both passes' effects and the start's
     /// cleared help deferral (agy.py:178-187). Python clears it at once, receipt or none.
     #[test]
     fn a_pre_invocation_runs_a_start_pass_and_then_its_own() -> Result<()> {
@@ -3940,7 +4104,7 @@ mod agy {
             assert_eq!(
                 (observed, receipts.seen()),
                 (
-                    (Ok((receipted(merged), false)), passes, 1),
+                    (Ok((receipted(merged), false)), passes, 0),
                     vec![asked(SESSION, ENVELOPE, effects, false)],
                 )
             );
@@ -3969,10 +4133,11 @@ mod agy {
         Ok(())
     }
 
-    /// Both passes look up the session themselves; a miss leaves both without one, and the
-    /// merged answer still renders, with no receipt.
+    /// With no header the start handler looks up or registers the session before the start
+    /// rules run (hook_manager.py:570-582), so both passes run with it and, as for a bound
+    /// start, one receipt carries the turn and the start's cleared help deferral (agy.py:178-187).
     #[test]
-    fn an_unbound_pre_invocation_runs_both_passes_without_a_session() -> Result<()> {
+    fn an_unbound_pre_invocation_registers_its_session_before_both_passes() -> Result<()> {
         let hub = agy_hub()?;
         let receipts = Receipts::new(prepared);
         let mut delivery = agy(&hub, "PreInvocation", json!({}));
@@ -3983,18 +4148,18 @@ mod agy {
             (turn_context, allow),
             Some(receipts.clone()),
         )?;
-        let passes = [
+        let passes = vec![
             bound_pass(HookEventType::SessionStart, true)?,
             bound_pass(HookEventType::BeforeAgent, false)?,
-        ]
-        .map(|pass| Pass {
-            session_id: None,
-            ..pass
-        });
+        ];
         let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        let effects = json!({"session_variables": {"_help_deferred_activation": false}});
         assert_eq!(
             (observed, receipts.seen()),
-            ((Ok((shown, false)), Vec::from(passes), 1), Vec::new())
+            (
+                (Ok((receipted(shown), false)), passes, 0),
+                vec![asked(SESSION, ENVELOPE, effects, false)],
+            )
         );
         Ok(())
     }
@@ -4030,7 +4195,9 @@ mod agy {
                     bound_pass(HookEventType::SessionStart, true)?,
                     bound_pass(HookEventType::BeforeAgent, false)?,
                 ],
-                1,
+                // The door frees nothing; the delivery's owner does when the handler ends
+                // (rule_driver.rs:189-191, gingress execute.rs:641).
+                0,
             )
         );
         Ok(())
@@ -4287,7 +4454,10 @@ mod agy {
         /// Name, session header, payload fields, answer, and the receipts and budgets it adds.
         type Row<'a> = (&'a str, Option<&'a str>, Value, Reply, (usize, usize));
         let rows: [Row<'_>; 8] = [
-            ("no header", None, seven.clone(), deny, (0, 0)),
+            // Without a header the conversation id still reaches SESSION (session_lookup.py:602),
+            // so it is admitted and spends its own execution's budget; it runs execution 8 so
+            // the control's execution 7 stays unspent.
+            ("no header", None, json!({"executionNum": 8}), deny, (1, 1)),
             (
                 "unknown session",
                 Some(unknown),
@@ -4339,13 +4509,16 @@ mod agy {
                 answer.as_ref().map(|(response, _)| forces(response)).ok(),
                 (after.0 - before.0, after.1 - before.1),
             );
-            let forced = name == "control";
+            let forced = matches!(name, "control" | "no header");
             if observed != (Some(forced), added) {
                 wrong.push((name, observed, (Some(forced), added)));
             }
         }
         assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
-        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 7, 1)]);
+        assert_eq!(
+            budgets(&hub)?,
+            [(SESSION.to_owned(), 7, 1), (SESSION.to_owned(), 8, 1)]
+        );
         Ok(())
     }
 }
@@ -4571,6 +4744,107 @@ fn execution_binds_the_hub_admission_read_when_the_file_changes() -> Result<()> 
         checkouts.seen(),
         Vec::new(),
         "a bound session resolves its project before the cwd marker, so nothing registers"
+    );
+    Ok(())
+}
+
+/// The number of session rows in `project`, and in all.
+fn session_counts(hub: &Hub, project: &str) -> Result<(i64, i64)> {
+    let row = connect_readwrite_without_grant(hub.database.url())?.query_one(
+        "SELECT count(*) FILTER (WHERE project_id::text = $1), count(*) FROM sessions",
+        &[&project],
+    )?;
+    Ok((row.get(0), row.get(1)))
+}
+
+/// Every stored column of session `id`, as one text value, to prove a row untouched.
+fn session_text(hub: &Hub, id: &str) -> Result<String> {
+    let row = connect_readwrite_without_grant(hub.database.url())?.query_one(
+        "SELECT row_to_json(s)::text FROM sessions s WHERE id = $1::text::uuid",
+        &[&id],
+    )?;
+    Ok(row.get(0))
+}
+
+/// The header's row, proven on its id and the admitted machine, carries its own project past the
+/// payload's explicit one (session_lookup.py:284-317, :152-154). The pass and the event run in
+/// that project, and no session is registered in the payload's. The proof reads the admitted
+/// machine alone (`PassBinding::admitted_machine`), never the payload's `machine_id`.
+#[test]
+fn a_header_row_carries_its_project_past_the_payloads() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(allow);
+    let mut delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION);
+    delivery.input["project_id"] = json!(NODE_PROJECT);
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(
+        pass.seen()
+            .map(|seen| (seen.session_id, seen.project, seen.event_project)),
+        Some((
+            Some(uuid(SESSION)?),
+            PassProject::Project(uuid(PROJECT)?),
+            Some(PROJECT.to_owned()),
+        ))
+    );
+    assert_eq!(session_counts(&hub, NODE_PROJECT)?, (0, 1));
+    Ok(())
+}
+
+/// A header row on another machine than the admitted one proves nothing: the payload's project
+/// stands, the row is not bound, and the row itself is left as it was.
+#[test]
+fn a_header_row_of_another_machine_moves_no_project() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
+    let before = session_text(&hub, SESSION)?;
+    let pass = Recorder::new(allow);
+    let mut delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION);
+    delivery.input["project_id"] = json!(PROJECT);
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    let seen = pass.seen().context("the pass ran")?;
+    assert_eq!(seen.project, PassProject::Project(uuid(PROJECT)?));
+    // Register refuses the foreign owner, so the pass runs for no session (R2/R5).
+    assert_eq!(seen.session_id, None);
+    assert_eq!(session_text(&hub, SESSION)?, before);
+    assert_eq!(session_counts(&hub, NODE_PROJECT)?, (1, 1));
+    Ok(())
+}
+
+/// A node's explicit project is dropped and its header row names the project, as before: the
+/// header-row project is a hub rule only (project_context.py:137-151).
+#[test]
+fn a_nodes_explicit_project_is_still_dropped() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
+    let pass = Recorder::new(allow);
+    let mut delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call("/srv/node-app"),
+    )
+    .header(SESSION)
+    .agent_run();
+    delivery.rescope(node()?);
+    delivery.input["machine_id"] = json!(NODE);
+    delivery.input["project_id"] = json!(PROJECT);
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(
+        pass.seen().map(|seen| seen.project),
+        Some(PassProject::Project(uuid(NODE_PROJECT)?))
     );
     Ok(())
 }
@@ -4892,7 +5166,8 @@ fn a_symlinked_cwd_resolves_through_its_target() -> Result<()> {
     let pass = Recorder::new(allow);
     let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call(&cwd));
     let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
-    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
+    // Registered on the miss (session_lookup.py:69-83, :669-680; hook_manager.py:759-760).
+    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(true));
     assert_eq!(
         pass.seen().map(|seen| seen.project),
         Some(PassProject::Project(uuid(PROJECT)?))
@@ -5719,7 +5994,7 @@ mod transcript_readers {
         hub.session(SESSION, EXTERNAL, NODE, "droid", NODE_PROJECT)?;
         hub.transcript(SESSION, &own)?;
         let mut delivery = droid_wait(&hub, Some(SESSION), None);
-        delivery.scope = node()?;
+        delivery.rescope(node()?);
         delivery.input["cwd"] = json!("/srv/node-app");
         delivery.input["machine_id"] = json!(NODE);
         let watch = Arc::new(Watch::default());

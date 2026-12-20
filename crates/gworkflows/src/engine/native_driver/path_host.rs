@@ -5,7 +5,9 @@ use serde_json::{Map, Value};
 
 use super::{CompiledRuleSource, DriverStore, NativeRuleDriver};
 use crate::condition::helpers::paths::PathHost;
-use crate::engine::driver::{DriverError, DriverInput, DriverOutcome, StopAnalysisHost};
+use crate::engine::driver::{
+    BlockingBudget, DriverError, DriverInput, DriverOutcome, StopAnalysisHost,
+};
 
 /// The event data key the plan write helper falls back to.
 const CANONICAL_FILE_PATH: &str = "canonical_file_path";
@@ -18,9 +20,21 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         path_host: &'a PathHost,
         stop_analysis: Option<StopAnalysisHost<'a>>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.evaluate_delivery(input, Some(path_host), stop_analysis, None)
+    }
+
+    /// Evaluate an admitted event with whatever its delivery lends: a path host, a Stop
+    /// analysis, and the budget its blocking effects share.
+    pub fn evaluate_delivery<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+        path_host: Option<&'a PathHost>,
+        stop_analysis: Option<StopAnalysisHost<'a>>,
+        budget: Option<&'a BlockingBudget>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
             let deadline = input.deadline;
-            let admitted = self.admitted(input, stop_analysis, Some(path_host));
+            let admitted = self.admitted(input, stop_analysis, path_host, budget);
             tokio::time::timeout_at(deadline.into(), admitted)
                 .await
                 .unwrap_or(Err(DriverError::DeadlineExceeded))

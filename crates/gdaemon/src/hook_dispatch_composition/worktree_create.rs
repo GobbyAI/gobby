@@ -116,7 +116,13 @@ impl HookHandlers for WorktreeCreateHandlers<'_> {
     }
 }
 
-fn registered_checkout(cwd: &Path, rows: Vec<CheckoutRow>, project: Uuid) -> Option<PathBuf> {
+/// The root of `project`'s registered checkout that holds `cwd`; `None` when a deeper or equal
+/// root belongs to another project.
+pub(crate) fn registered_checkout(
+    cwd: &Path,
+    rows: Vec<CheckoutRow>,
+    project: Uuid,
+) -> Option<PathBuf> {
     let cwd = cwd.canonicalize().ok()?;
     let mut roots = rows
         .into_iter()

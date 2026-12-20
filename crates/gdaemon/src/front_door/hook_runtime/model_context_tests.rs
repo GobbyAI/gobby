@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use super::gateway::GatewayPolicy;
 use super::policy::{PendingToolContexts, UnboundActivation};
+use crate::front_door::hook_execution::lanes::{LaneHandles, fixture_handles};
 use crate::front_door::hook_execution::{HookExecution, RulePass};
 use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome, PreDispatch};
 use crate::mcp::registry_hook::NativeToolsSlot;
@@ -104,6 +105,17 @@ fn row_binding() -> SessionBinding {
     }
 }
 
+/// The stored row as the door's rule driver binds it. The delivery has no verified agent, and the
+/// binding's contract is that the verified agent, if any, is the row's own (gworkflows
+/// engine/driver.rs:41-42, rule_driver.rs:94-99, GREEN 5012), so the hook's binding matches.
+/// Only the door's driver sets it; the gateway's binding stays `row_binding`.
+fn hook_binding() -> SessionBinding {
+    SessionBinding {
+        agent_matches: true,
+        ..row_binding()
+    }
+}
+
 /// Run one pre-tool-use delivery and one gateway call for the stored session within `project`,
 /// with `extra` added to the delivery's payload, and return the hook pass and the gateway pass.
 /// None without a test database.
@@ -153,6 +165,11 @@ fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
         driver: driver.clone(),
         tools: Arc::new(NativeToolsSlot::default()),
         activation: Arc::new(UnboundActivation),
+    });
+    let publisher = Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default()));
+    extensions.insert(LaneHandles {
+        hub,
+        ..fixture_handles(Arc::clone(&pool), publisher)
     });
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let door = HookExecution::new(FamilyContext::new(ContextParts {
@@ -207,6 +224,7 @@ fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
             verified_agent: None,
             key_machine: None,
             agent_run: false,
+            replayed: false,
             peer: None,
             scope: EpochScope::Local,
             hub: Some(hub),
@@ -257,7 +275,7 @@ fn hook_pass_carries_the_verified_session_binding() -> Result<()> {
     let Some([hook, _]) = recorded_passes(OTHER_PROJECT, json!({}))? else {
         return Ok(());
     };
-    assert_eq!(hook.binding, Some(row_binding()));
+    assert_eq!(hook.binding, Some(hook_binding()));
     Ok(())
 }
 
@@ -287,6 +305,7 @@ fn a_payload_cannot_supply_the_session_binding() -> Result<()> {
     let Some([hook, _]) = recorded_passes(PROJECT, extra)? else {
         return Ok(());
     };
-    assert_eq!(hook.binding, Some(row_binding()));
+    // Built from the stored row alone: no forged field reaches the binding.
+    assert_eq!(hook.binding, Some(hook_binding()));
     Ok(())
 }

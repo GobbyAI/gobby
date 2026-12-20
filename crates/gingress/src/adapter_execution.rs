@@ -38,6 +38,9 @@ pub struct AdmittedDelivery {
     /// session claim, as Python's presence check does (session_claim.py:40), and never
     /// names a run.
     pub agent_run: bool,
+    /// The hub runs this delivery from its inbox, and nobody waits for the answer. It vouches for no
+    /// session, so its rules make no inline call.
+    pub replayed: bool,
     /// The process behind the accepted socket, from the front door's kernel observation
     /// alone. `None` proves no caller. For a remote origin it is the process that forwarded
     /// the delivery, never the session's CLI.
@@ -68,6 +71,7 @@ impl fmt::Debug for AdmittedDelivery {
             .field("verified_agent", &self.verified_agent)
             .field("key_machine", &self.key_machine)
             .field("agent_run", &self.agent_run)
+            .field("replayed", &self.replayed)
             .field("peer", &self.peer.as_ref().map(|_| "verified"))
             .field("scope", &self.scope)
             .field("hub", &self.hub)

@@ -72,13 +72,14 @@ use gobby_core::admission::{self, Admission, Caller, LauncherScope};
 use gobby_core::capability_token::SESSION_TOKEN_KIND;
 use gobby_core::mcp::ToolCaller;
 use gobby_core::postgres_pool::Pool;
+use gobby_workflows::engine::driver::SessionBinding;
 use serde_json::{Value as Json, json};
 use uuid::Uuid;
 
 use crate::front_door::internal_call::VerifiedCredential;
 
-/// The authority of one call. Only [`EffectAuthority::from_verified`] and
-/// [`EffectAuthority::daemon_owned`] build one.
+/// The authority of one call. Only [`EffectAuthority::from_verified`],
+/// [`EffectAuthority::daemon_owned`] and [`EffectAuthority::hook_session`] build one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectAuthority(Kind);
 
@@ -181,6 +182,39 @@ impl EffectAuthority {
     /// The authority of daemon-owned execution.
     pub fn daemon_owned(authority: DaemonOwnedAuthority) -> EffectAuthority {
         EffectAuthority(Kind::DaemonOwned(authority))
+    }
+
+    /// The authority of the session a hook is bound to, read from its stored row: agent class
+    /// when the row names a run, session class otherwise. `None` when the row is no longer in
+    /// the bound project and machine, its machine has no owner, or the read fails.
+    pub(super) async fn hook_session(
+        db: &Pool,
+        session: &SessionBinding,
+    ) -> Option<EffectAuthority> {
+        let client = db.get().await.ok()?;
+        let row = client
+            .query_opt(
+                "SELECT s.agent_run_id, m.owner_user_id
+                 FROM sessions s JOIN machines m ON m.id = s.machine_id
+                 WHERE s.id = $1 AND s.project_id = $2 AND s.machine_id = $3",
+                &[
+                    &session.session_id,
+                    &session.project_id,
+                    &session.machine_id,
+                ],
+            )
+            .await
+            .ok()??;
+        let run: Option<Uuid> = row.try_get(0).ok()?;
+        let owner: Option<Uuid> = row.try_get(1).ok()?;
+        Some(EffectAuthority(Kind::Agent {
+            session_id: session.session_id.to_string(),
+            agent_run_id: run.map(|run| run.to_string()),
+            project_id: session.project_id.to_string(),
+            machine_id: session.machine_id.to_string(),
+            scope_user_id: Some(owner?.to_string()),
+            session_token: run.is_none(),
+        }))
     }
 
     /// The authority's kind.

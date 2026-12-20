@@ -15,6 +15,12 @@ use gobby_workflows::engine::driver::{PassProject, RuleDriver};
 use super::Lanes;
 use crate::hook_dispatch_composition::HookDispatchComposition;
 
+mod chain;
+mod native;
+mod refusal;
+
+pub(in crate::front_door::hook_execution) use chain::DoorPass;
+
 /// The owners one delivery brings. Everything else comes from the lanes.
 pub struct DeliveryOwners<'a> {
     pub rows: &'a HookRows<'a>,

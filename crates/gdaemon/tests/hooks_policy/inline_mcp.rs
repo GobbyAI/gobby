@@ -38,6 +38,9 @@ use crate::hook_execution::{
     Delivery, EXTERNAL, HUB, Hub, NODE_PROJECT, OWNER, PROJECT, SESSION, uuid,
 };
 
+#[path = "inline_mcp/held_tool.rs"]
+mod held_tool;
+
 /// Dispatched in-process.
 const NATIVE_TOOL: &str = "fixture-inline-tool";
 /// Registered here and still served by Python.
@@ -272,14 +275,27 @@ fn i1_an_inline_call_runs_as_the_bound_session() -> Result<()> {
     Ok(())
 }
 
-/// I1 a (FAIL at RED, as above). A session an agent run owns calls as that run's agent.
+/// I1 a (FAIL at RED, as above). A session an agent run owns calls as that run's agent. The
+/// run's hook carries the run's verified token: an agent-run header nobody verified matches no
+/// row, so it names no caller.
 #[test]
 fn i1_an_agent_sessions_inline_call_runs_as_its_agent_run() -> Result<()> {
     let hub = claude_hub()?;
     agent_run(&hub, OTHER, SESSION)?;
     calling_rule(&hub, NATIVE_TOOL, json!({}), true)?;
+    let mut delivery = before_tool(&hub).agent_run();
+    delivery.agent = Some(AgentClaims {
+        kind: "session".to_owned(),
+        session_id: SESSION.to_owned(),
+        project_id: PROJECT.to_owned(),
+        machine_id: HUB.to_owned(),
+        agent_run_id: Some(RUN.to_owned()),
+        managed_execution_id: None,
+        iat: 0,
+        exp: i64::MAX,
+    });
 
-    let answer = deliver(&hub, &before_tool(&hub).agent_run())?;
+    let answer = deliver(&hub, &delivery)?;
 
     assert_eq!(answer.decision, "allow", "{}", answer.reason);
     let callers: Vec<_> = answer

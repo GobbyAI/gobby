@@ -278,6 +278,14 @@ impl Translator {
         .await
     }
 
+    /// Renders a person's `answer` in the provider's grammar. It carries no context.
+    pub(super) fn render_answer(
+        &self,
+        answer: HookResponse,
+    ) -> Result<Map<String, Value>, AdapterExecutionError> {
+        self.with_adapter(move |native, _| native.to_native(answer, None, &mut |_| Ok(())))
+    }
+
     /// The variable of a Grok or Droid hook's carried queue and its rows: the queue is absent
     /// without a carrier or when it cannot be read (degradation.py:168-221), so context that
     /// needs a second page keeps today's typed error.

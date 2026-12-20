@@ -11,6 +11,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::Door;
 use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome, AdmittedDelivery,
 };
@@ -113,6 +114,8 @@ pub async fn hook_extensions(inputs: HookExtensionInputs, extensions: &mut Exten
         tools,
     } = inputs;
     let user_home = user_home.as_deref();
+    // One admission table for the live hooks and the replayed ones.
+    extensions.insert(Door::default());
     extensions.insert(receipt_store(Arc::clone(&pool)));
     extensions.insert(grok_sessions_root(user_home));
     extensions.insert(session_codex_observations(user_home));

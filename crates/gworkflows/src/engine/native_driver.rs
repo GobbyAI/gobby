@@ -16,8 +16,8 @@ use uuid::Uuid;
 use super::PassError;
 use super::compiled::{CompiledRuleSource, CompiledRules, rule_functions};
 use super::driver::{
-    AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
-    RuleDriver, SessionBinding, StopAnalysisHost,
+    AdmissionRelease, BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot,
+    PassProject, RuleDriver, SessionBinding, StopAnalysisHost,
 };
 use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
 use super::lifecycle::tool_identity;
@@ -424,6 +424,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         input: DriverInput<'_>,
         stop_analysis: Option<StopAnalysisHost<'_>>,
         path_host: Option<&PathHost>,
+        budget: Option<&BlockingBudget>,
     ) -> Result<DriverOutcome, DriverError> {
         let DriverInput {
             event,
@@ -444,10 +445,15 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         let started = Instant::now();
         // Same-session FIFO: tokio's mutex queues waiters in order; the guard drops on cancel.
         let slot = session_id.map(|id| self.slot(id));
+        let waiting = Instant::now();
         let _held = match &slot {
             Some(slot) => Some(slot.lock().await),
             None => None,
         };
+        if let Some(budget) = budget {
+            // hooks.py:306-313: the wait for the session's turn spends none of the budget.
+            budget.extend(waiting.elapsed());
+        }
         // hooks.py:385-412: a timeout re-raises on every event; otherwise stop refuses, and any
         // other event continues on empty variables with no merge (:838).
         let (snapshot, loaded) = match session_id {
@@ -582,7 +588,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                     binding: session_binding.clone(),
                     project,
                     checkout_origin,
-                    deadline,
+                    deadline: budget.map_or(deadline, |budget| budget.instant(deadline)),
                     prompt: event
                         .data
                         .get("prompt")
@@ -689,7 +695,15 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
         &'a self,
         input: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        self.evaluate_with_optional_stop_analysis(input, None)
+        self.evaluate_within(input, None)
+    }
+
+    fn evaluate_within<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+        budget: Option<&'a BlockingBudget>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.evaluate_delivery(input, None, None, budget)
     }
 
     fn outcome_snapshot(&self) -> OutcomeSnapshot {

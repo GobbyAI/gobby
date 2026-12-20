@@ -52,12 +52,16 @@ use super::saved_results::claims;
 use super::{
     Built, Checkouts, DENY_REASON, Delivery, EXTERNAL, HUB, Hub, NODE, NODE_PROJECT, PROJECT,
     Parts, Recorder, SESSION, admitted, allow, binding, claude_render_for, codex_port, deny,
-    hub_registration, hub_tool_call, node, run, unavailable, unverified, uuid,
+    hub_registration, hub_tool_call, identity, node, run, session_counts, session_text,
+    unavailable, unverified, uuid,
 };
 use crate::hooks_ingress::{
     DoorParts, Home, PEER, RemoteKey, delivery, door_with, hook_post, known_key, observe,
     session_post,
 };
+
+#[path = "chain/after_dispatch.rs"]
+mod after_dispatch;
 
 /// Python's T1 refusal head (src/gobby/hooks/event_handlers/_tool.py:76-81).
 const T1_HEAD: &str = "Shell command blocked before execution: Gobby cannot prove its working \
@@ -546,6 +550,49 @@ fn stored_owner(hub: &Hub) -> Result<(String, Value)> {
     Ok((row.get(0), row.get(1)))
 }
 
+/// The identity columns of `SESSION` (status, machine, project, external id, source), its
+/// `terminal_context` without `cwd`, and its stored `cwd`.
+type Identity = ([String; 5], Value, Option<Value>);
+
+fn stored_identity(hub: &Hub) -> Result<Identity> {
+    let row = connect_readwrite_without_grant(hub.database.url())?.query_one(
+        "SELECT status, machine_id::text, project_id::text, external_id, source,
+                terminal_context
+         FROM sessions WHERE id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    let mut context: Value = row.get(5);
+    let cwd = context
+        .as_object_mut()
+        .and_then(|context| context.remove("cwd"));
+    Ok((
+        [row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)],
+        context,
+        cwd,
+    ))
+}
+
+/// A replay's terminal-context write is a backfill only (session_lookup.py:394-399): `cwd` is
+/// written where the stored value is null or empty, never overwritten, and no identity column
+/// or other `terminal_context` field (the owner fields included) changes.
+fn assert_backfill_only(before: &Identity, after: &Identity, cwd: &str, code: &str) {
+    assert_eq!(after.0, before.0, "{code}: no identity column changes");
+    assert_eq!(
+        after.1, before.1,
+        "{code}: no other terminal_context field changes"
+    );
+    let unset = before
+        .2
+        .as_ref()
+        .is_none_or(|value| value.is_null() || value.as_str() == Some(""));
+    let expected = if unset {
+        Some(json!(cwd))
+    } else {
+        before.2.clone()
+    };
+    assert_eq!(after.2, expected, "{code}: cwd is only backfilled");
+}
+
 /// A hub tool call for `SESSION` from `peer`, sent with the hub's API key.
 fn call_from(hub: &Hub, peer: Option<VerifiedSocketPeer>) -> Delivery {
     let input = hub_tool_call(&hub.project_dir);
@@ -647,7 +694,7 @@ fn c4_a_refused_hook_replays_unproven_and_settles_no_owner() -> Result<()> {
     ] {
         let hub = owned_hub(status)?;
         refused_twice(&hub, &call_from(&hub, peer), code)?;
-        let before = stored_owner(&hub)?;
+        let before = stored_identity(&hub)?;
         let mut input = hub_tool_call(&hub.project_dir);
         input["terminal_context"] = json!({"parent_pid": OTHER_PID});
         let body = delivery("claude", "pre-tool-use", input);
@@ -684,7 +731,8 @@ fn c4_a_refused_hook_replays_unproven_and_settles_no_owner() -> Result<()> {
         assert!(pass.seen().is_some(), "{code}: the rule pass runs");
         let minted = *minted.lock().map_err(|_| anyhow!("poisoned"))?;
         assert_eq!(minted, Some(false), "{code}: no session token");
-        assert_eq!(stored_owner(&hub)?, before, "{code}: the row is unchanged");
+        // The unproven replay settles no owner; it may only backfill cwd, as Python does.
+        assert_backfill_only(&before, &stored_identity(&hub)?, &hub.project_dir, code);
     }
     Ok(())
 }
@@ -741,17 +789,28 @@ fn r1_the_bodys_owner_comes_from_the_proof() -> Result<()> {
     let daemon = Delivery::claude("pre-tool-use", EpochScope::Local, input.clone())
         .header(SESSION)
         .hub_key();
+    // A real proof names a live CLI: the dispatcher's live probe drops a parent_pid it cannot
+    // inspect (terminal_context.rs:115-125 = terminal_context.py:231-253). The row is stored
+    // as owned by that same live CLI: only a start takes over a dead owner, so a tool call from
+    // another claimant would be refused (cli_claim.rs:221-238 = session_claimant.py:371-383).
+    let live = std::process::id();
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "UPDATE sessions SET terminal_context =
+             jsonb_set(terminal_context, '{parent_pid}', to_jsonb($1::bigint))
+         WHERE id = $2::text::uuid",
+        &[&i64::from(live), &SESSION],
+    )?;
     let owner = Delivery::claude("pre-tool-use", EpochScope::Local, input)
         .header(SESSION)
         .hub_key()
-        .peer(Some(hook_of(Some(OWNER_PID))));
+        .peer(Some(hook_of(Some(live))));
 
     for delivery in [&owner, &daemon] {
         run(&door, delivery)?.map_err(|error| anyhow!("door refused: {error:?}"))?;
     }
 
     let pids: Vec<_> = seen.owners()?.into_iter().map(|[pid, ..]| pid).collect();
-    assert_eq!(pids, [Some(json!(OWNER_PID)), None]);
+    assert_eq!(pids, [Some(json!(live)), None]);
     Ok(())
 }
 
@@ -851,9 +910,18 @@ fn unbound_family_answers(event: &str, hook_type: &'static str, fields: Value) -
         .response;
 
     assert!(pass.seen().is_some(), "{event}: the rule pass runs");
+    // A SessionStart is the session's first context-building hook, so it also carries the
+    // identity block (event_enrichment.py:108-117, adapters/base.py:56-80).
+    let expected = match event {
+        "SessionStart" => HookResponse {
+            context: Some(identity(SESSION, EXTERNAL)),
+            ..HookResponse::default()
+        },
+        _ => HookResponse::default(),
+    };
     assert_eq!(
         Value::Object(response).to_string(),
-        Value::Object(claude_render_for(hook_type, HookResponse::default())).to_string(),
+        Value::Object(claude_render_for(hook_type, expected)).to_string(),
         "{event}"
     );
     Ok(())
@@ -868,6 +936,42 @@ fn q2_an_unbound_start_answers_as_today() -> Result<()> {
         "session-start",
         json!({"source": "startup"}),
     )
+}
+
+/// D1. A start with no header whose external id another machine's live row owns registers
+/// nothing through the door's start handler. With no session bound no start rule runs
+/// (hook_manager.py:570-582; gingress ordering.rs:527-533), the answer carries no session, and
+/// the foreign row stays as it was with no row added (R1 at the door start).
+#[test]
+fn a_door_start_of_a_foreign_owned_conversation_binds_nothing() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, NODE, "claude", PROJECT)?;
+    let before = session_text(&hub, SESSION)?;
+    let pass = Recorder::new(allow);
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+    });
+    let delivery = Delivery::claude("session-start", EpochScope::Local, input);
+
+    let response = run(&binding(&hub, Parts::with(&pass)), &delivery)?
+        .map_err(|error| anyhow!("door refused: {error:?}"))?
+        .response;
+
+    assert!(
+        pass.seen().is_none(),
+        "no start rule runs without a session"
+    );
+    assert_eq!(
+        Value::Object(response).to_string(),
+        Value::Object(claude_render_for("session-start", HookResponse::default())).to_string()
+    );
+    assert_eq!(session_text(&hub, SESSION)?, before);
+    assert_eq!(session_counts(&hub, PROJECT)?, (1, 1));
+    Ok(())
 }
 
 /// Q2 (PASS guard).
@@ -1381,7 +1485,11 @@ fn r2_a_settlement_error_keeps_the_hooks_answer() -> Result<()> {
     assert_eq!(pinned(&hub)?, None, "the pin was refused");
 
     admin.batch_execute("DROP TRIGGER fixture_refuse_pin ON session_startup_marks")?;
-    let settled = answered(&door, &owners_start(&hub))?;
+    // Only a session's first context-building hook carries its identity block
+    // (event_enrichment.py:108-117), and the door counts first hooks per binding, so the retried
+    // start runs through a fresh binding to be a first hook as the failed one was.
+    let fresh = binding(&hub, Parts::with(&Recorder::new(allow)));
+    let settled = answered(&fresh, &owners_start(&hub))?;
     assert!(settled.credential.is_some(), "the same start mints a token");
     assert_eq!(failed.response, settled.response, "the answer is the same");
     Ok(())

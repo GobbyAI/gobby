@@ -43,6 +43,7 @@ use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, Too
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::hook_execution::lanes::{LaneOverrides, Lanes};
 use gobby_daemon::front_door::hook_execution::{
     CwdMarkerCheckouts, RulePass, UnboundCheckoutBackend, session_codex_observations,
 };
@@ -89,7 +90,7 @@ use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use crate::hook_execution::{
-    Checkouts, Delivery, EXTERNAL, HUB, Hub, Logs, PROJECT, SESSION, admitted, uuid,
+    Checkouts, Delivery, EXTERNAL, HUB, Hub, Logs, PROJECT, SESSION, admitted, lane_handles, uuid,
 };
 
 const BLOCK_RULE: &str = "fixture-policy-block-read";
@@ -1228,13 +1229,30 @@ fn context_with_config(
     frames: &Arc<Frames>,
     worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
     pass: RulePass,
+    config: (Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>),
+) -> Result<FamilyContext> {
+    context_with_lanes(hub, frames, worker, pass, config, None)
+}
+
+/// [`context_with_config`] with the lane parts `lanes` replaces.
+fn context_with_lanes(
+    hub: &Hub,
+    frames: &Arc<Frames>,
+    worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
+    pass: RulePass,
     (config_publisher, config): (Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>),
+    lanes: Option<Arc<dyn LaneOverrides>>,
 ) -> Result<FamilyContext> {
     let mut extensions = ContextExtensions::new();
     extensions.insert(pass);
     extensions.insert(session_codex_observations(None));
     extensions.insert(hub.transcripts.clone());
     extensions.insert(CwdMarkerCheckouts(Checkouts::new(admitted)));
+    let handles = lane_handles(&hub.pool, &hub.transcripts, &hub.home, uuid(HUB)?);
+    if let Some(lanes) = lanes {
+        extensions.insert(Lanes::build(handles.clone(), Some(lanes)));
+    }
+    extensions.insert(handles);
     let calls = Arc::clone(worker);
     extensions.insert(StatusWorker(Arc::new(move |op, params| {
         if let Ok(mut calls) = calls.lock() {
