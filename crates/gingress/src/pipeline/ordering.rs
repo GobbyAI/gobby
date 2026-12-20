@@ -194,15 +194,24 @@ impl HookManager {
         &'a self,
         ports: &'a DispatchPorts<'a>,
         delivery: AdmittedDelivery<'a>,
-        _startup_out: &'a mut StagedEffects,
+        startup_out: &'a mut StagedEffects,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        self.dispatch(ports, delivery)
+        self.dispatch_into(ports, delivery, Some(startup_out))
     }
 
     pub fn dispatch<'a>(
         &'a self,
         ports: &'a DispatchPorts<'a>,
         delivery: AdmittedDelivery<'a>,
+    ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
+        self.dispatch_into(ports, delivery, None)
+    }
+
+    fn dispatch_into<'a>(
+        &'a self,
+        ports: &'a DispatchPorts<'a>,
+        delivery: AdmittedDelivery<'a>,
+        startup_out: Option<&'a mut StagedEffects>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
         Box::pin(async move {
             let AdmittedDelivery {
@@ -266,9 +275,14 @@ impl HookManager {
                 .receipt_preparation
                 .as_deref()
                 .zip(receipt_delivery_id.filter(|id| !id.is_empty()))
-                .map_or(RoutedEffect::None, |(owner, id)| {
-                    RoutedEffect::Receipt(owner, id)
-                });
+                .map_or(
+                    if startup_out.is_some() {
+                        RoutedEffect::Carried
+                    } else {
+                        RoutedEffect::None
+                    },
+                    |(owner, id)| RoutedEffect::Receipt(owner, id),
+                );
             let (mut response, prepared) = match dispatch_routed(
                 ports,
                 event,
@@ -299,6 +313,10 @@ impl HookManager {
                 }
                 Err(error) => return Err(error),
             };
+            // Only the delivery's own carried exit hands out; on any failure nothing does.
+            if let (RoutedEffect::Carried, Some(out)) = (effect, startup_out) {
+                *out = std::mem::take(&mut replayed_startup);
+            }
             if self.receipt_preparation.is_some() {
                 response.metadata.remove("_gobby_delivery_receipt");
                 response.metadata.remove(FORCE_CONTINUE_BUDGET);
@@ -337,6 +355,9 @@ impl HookManager {
 enum RoutedEffect<'a> {
     None,
     Receipt(&'a dyn ReceiptPreparation, &'a str),
+    /// The caller prepares the delivery's one receipt itself: unsettled startup and staged
+    /// effects are handed to it instead of refusing the delivery.
+    Carried,
     PostCompact(VerifiedPostCompact),
 }
 
@@ -406,7 +427,7 @@ async fn settle_startup(
     effect: RoutedEffect<'_>,
     startup: &mut StagedEffects,
 ) -> Result<Option<PreparedReceipt>, DispatchError> {
-    if *startup == StagedEffects::default() {
+    if *startup == StagedEffects::default() || matches!(effect, RoutedEffect::Carried) {
         return Ok(None);
     }
     let session = session_id(event)
@@ -613,8 +634,13 @@ async fn route_unsettled(
         startup.merge(&staged_effects)
     };
     let has_staged_effects = staged_effects != StagedEffects::default();
-    if receipt.is_none() && (has_eager_changes || has_staged_effects) {
+    let carried = !replay && matches!(effect, RoutedEffect::Carried);
+    if receipt.is_none() && (has_eager_changes || (has_staged_effects && !carried)) {
         return Err(DispatchError::Rule(DriverError::SeamUnavailable));
+    }
+    if carried {
+        // The caller settles the whole set, startup first, under the receipt it prepares.
+        *startup = staged_effects.clone();
     }
     let (mut response, rule, preserve_original) = if rule.decision != HookDecision::Allow {
         (rule, None, true)
@@ -665,7 +691,7 @@ async fn route_unsettled(
         }
         None => None,
     };
-    if has_staged_effects && prepared.is_none() {
+    if has_staged_effects && prepared.is_none() && !carried {
         return Err(DispatchError::Rule(DriverError::SeamUnavailable));
     }
     if prepared.is_some() {

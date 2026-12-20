@@ -25,8 +25,8 @@ use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookRespons
 use serde_json::{Value, json};
 
 use crate::hook_execution::{
-    Delivery, ENVELOPE, EXTERNAL, HUB, Hub, PROJECT, Parts, Prepared, Receipts, SESSION, binding,
-    claude_render_for, decided, hub_tool_call, no_receipt, prepared, run,
+    Delivery, ENVELOPE, EXTERNAL, HUB, Hub, OWNER, PROJECT, Parts, Prepared, Receipts, SESSION,
+    binding, claude_render_for, decided, hub_tool_call, no_receipt, prepared, run,
 };
 
 const DEFERRED: &str = "_help_deferred_activation";
@@ -548,5 +548,146 @@ fn a_deferred_start_rule_timeout_answers_a_handler_error() -> Result<()> {
             .all(|variables| variables.get("startup_marker").is_none()),
         "no receipt carries a startup effect"
     );
+    Ok(())
+}
+
+/// A machine other than the hub.
+const FOREIGN: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1c";
+
+/// The session's next prompt as `prompt`, with `header` in place of the session header.
+fn prompt_with(hub: &Hub, header: Option<&str>) -> Delivery {
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "hello",
+    });
+    let delivery = Delivery::claude("user-prompt-submit", EpochScope::Local, input)
+        .envelope(ENVELOPE)
+        .deadline(Instant::now() + HOOK);
+    match header {
+        Some(header) => delivery.header(header),
+        None => delivery,
+    }
+}
+
+/// Whether any prepared receipt carries a startup effect.
+fn carries_startup(receipts: &Receipts) -> bool {
+    staged_variables(&receipts.seen())
+        .iter()
+        .any(|variables| variables.get("startup_marker").is_some())
+}
+
+/// P2 (a): a session the door refuses for the delivery starts nothing and writes nothing, whether
+/// a help prompt deferred its start or the delivery just materialized it. This is stricter than
+/// Python, which starts any session its lookup materialized (hook_manager.py:487-489), and the
+/// same refusal the door's live pass applies (settle_session).
+#[test]
+fn a_session_the_door_refuses_starts_nothing() -> Result<()> {
+    let door = Door::new()?;
+    let passes = Passes::new(marking, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let delivery = prompt_with(&door.hub, Some("not-a-session-uuid"));
+    let outcome = door.deliver(&passes, &receipts, &delivery)?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(
+        !passes.events().contains(&HookEventType::SessionStart),
+        "no deferred start runs: {:?}",
+        passes.events()
+    );
+    assert!(
+        !carries_startup(&receipts),
+        "no receipt carries a startup effect"
+    );
+    assert_eq!(door.deferred()?, json!(true), "the start stays deferred");
+
+    let fresh = Hub::new(Some(HUB))?;
+    let passes = Passes::new(marking, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let tool = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&fresh.project_dir),
+    )
+    .header("not-a-session-uuid")
+    .envelope(ENVELOPE);
+    let parts = Parts {
+        receipts: Some(receipts.clone()),
+        ..Parts::with(&passes)
+    };
+    let outcome = run(&binding(&fresh, parts), &tool)?;
+    assert_eq!(outcome.as_ref().map(|outcome| outcome.evaluated), Ok(false));
+    assert_eq!(
+        passes.events(),
+        [HookEventType::BeforeTool],
+        "a just-materialized session the door refuses gets no start"
+    );
+    assert!(
+        !carries_startup(&receipts),
+        "no receipt carries a startup effect"
+    );
+    Ok(())
+}
+
+/// P2 (b): with no bound row and no header, a local delivery adopts the hub's own row, and its
+/// deferred start runs and settles in the delivery's one receipt.
+#[test]
+fn an_adoptable_hub_session_starts_and_settles_in_the_receipt() -> Result<()> {
+    let door = Door::new()?;
+    let passes = Passes::new(marking, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let outcome = door.deliver(&passes, &receipts, &prompt_with(&door.hub, None))?;
+    assert!(answered(&outcome), "{outcome:?}");
+    assert_eq!(
+        passes.events(),
+        [HookEventType::SessionStart, HookEventType::BeforeAgent]
+    );
+    let seen = receipts.seen();
+    assert_eq!(
+        seen.iter()
+            .map(|receipt| receipt.session_id.as_str())
+            .collect::<Vec<_>>(),
+        [SESSION],
+        "one receipt, for the adopted session"
+    );
+    assert_eq!(
+        staged_variables(&seen),
+        [json!({"startup_marker": 1, "activity_marker": 1})]
+    );
+    assert_eq!(door.deferred()?, json!(false));
+    Ok(())
+}
+
+/// P2 (e): a row of another machine is never adopted for a start, even when the header names it
+/// (hook_execution.rs `a_foreign_machine_session_row_is_not_the_pass_session` pins the live pass).
+#[test]
+fn a_foreign_machine_session_is_not_started() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "INSERT INTO machines (id, owner_user_id) VALUES ($1::text::uuid, $2::text::uuid)",
+        &[&FOREIGN, &OWNER],
+    )?;
+    hub.session(SESSION, EXTERNAL, FOREIGN, "claude", PROJECT)?;
+    hub.variables(SESSION, &json!({ DEFERRED: true }))?;
+    let door = Door {
+        hub,
+        hooks: Hooks::default(),
+    };
+    let passes = Passes::new(marking, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let delivery = prompt(&door.hub, Instant::now() + HOOK);
+    let outcome = door.deliver(&passes, &receipts, &delivery)?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(
+        !passes.events().contains(&HookEventType::SessionStart),
+        "no deferred start runs: {:?}",
+        passes.events()
+    );
+    assert!(
+        !carries_startup(&receipts),
+        "no receipt carries a startup effect"
+    );
+    assert_eq!(door.deferred()?, json!(true), "the start stays deferred");
     Ok(())
 }
