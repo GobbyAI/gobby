@@ -432,7 +432,15 @@ async fn a_transition_during_a_lock_check_keeps_the_original_answer_window() -> 
 #[tokio::test]
 async fn a_reply_during_a_lock_check_completes_the_heartbeat() -> Result<()> {
     database_case(async |db| {
-        let run = running_lease(db, ROUND, None).await?;
+        // Four-second rounds: the lock check is bounded by one round from its start, which comes
+        // just before the proxy accepts its connection, so it expires at most one round after
+        // `checking`, earlier by its connect time. The owner's reply must be accepted within half
+        // a round of `checking`; the decisive witness is that no check verdict was logged.
+        let (logs, _logs) = warnings();
+        let round = Duration::from_secs(4);
+        let run = running_lease(db, round, None).await?;
+        run.hold.hold_owner_only()?;
+        let check_held = run.hold.others.write().await;
         let (held, started) = hold_heartbeat(&run.hold).await?;
         let seen = run.hold.accepted.load(std::sync::atomic::Ordering::SeqCst);
         before_loss(
@@ -442,19 +450,32 @@ async fn a_reply_during_a_lock_check_completes_the_heartbeat() -> Result<()> {
             new_connection(&run.hold, seen),
         )
         .await?;
+        let checking = Instant::now();
+        // Only the owner's reply is released; the lock check's replies stay held.
         drop(held);
-        let lease = timeout(
-            Duration::from_secs(3),
-            run.lease.lock_as("test observes heartbeat"),
-        )
-        .await
-        .context("the released reply completes the heartbeat")?;
+        let lease = timeout(round / 2, run.lease.lock_as("test observes heartbeat"))
+            .await
+            .context("the owner's reply completes the heartbeat while the lock check is pending")?;
+        let accepted = checking.elapsed();
         assert_eq!(*run.state.borrow(), LeaseState::Active);
         assert!(lease.fence().is_some(), "the heartbeat kept its authority");
         assert!(
-            started.elapsed() < HARD,
-            "the reply came before the hard deadline"
+            accepted < round / 2,
+            "the reply was accepted {} ms after the lock check's checkout, \
+             not within half of the check's round",
+            accepted.as_millis()
         );
+        // The held check can end only by expiring, which logs a verdict: none was handled.
+        let verdicts: Vec<String> = logs
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("lease heartbeat unanswered"))
+            .collect();
+        assert!(
+            verdicts.is_empty(),
+            "the reply was accepted after a lock check verdict: {verdicts:?}"
+        );
+        drop(check_held);
         drop(lease);
         run.shutdown.send(true)?;
         assert_eq!(

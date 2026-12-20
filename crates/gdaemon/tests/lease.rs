@@ -805,13 +805,15 @@ async fn a_lease_published_lost_fails_its_heartbeat_and_keeps_its_session() -> R
 /// Forwards PostgreSQL traffic to the test hub and can hold the server's replies, so a lease
 /// query is answered late while the server itself answers at once.
 ///
-/// Each accepted connection gets the next index from `accepted`. The gate holds the replies of
-/// connections whose index is below `held_below` (every connection by default). While the gate
-/// is held, a held connection whose server side closes stays open and silent toward the client,
-/// as a half-open socket does; once the gate is open, the close passes through.
+/// Each accepted connection gets the next index from `accepted`. `gate` holds the replies of
+/// connections whose index is below `held_below` (every connection by default); `others`, open
+/// unless a test takes it, holds the rest. While `gate` is held, a connection under it whose
+/// server side closes stays open and silent toward the client, as a half-open socket does; once
+/// the gate is open, the close passes through.
 pub(super) struct ReplyHold {
     pub(super) addr: std::net::SocketAddr,
     pub(super) gate: Arc<tokio::sync::RwLock<()>>,
+    pub(super) others: Arc<tokio::sync::RwLock<()>>,
     pub(super) waiting: Arc<tokio::sync::Notify>,
     pub(super) accepted: Arc<AtomicUsize>,
     held_below: Arc<AtomicUsize>,
@@ -820,7 +822,7 @@ pub(super) struct ReplyHold {
 impl ReplyHold {
     /// Holds only the replies of the one connection accepted so far: the lease's own session,
     /// which its acquisition takes out of the pool. Later connections, such as a lock check's
-    /// fresh checkout, are answered at once.
+    /// fresh checkout, are held only by `others`.
     pub(super) fn hold_owner_only(&self) -> Result<()> {
         let accepted = self.accepted.load(Ordering::SeqCst);
         ensure!(
@@ -847,6 +849,8 @@ pub(super) async fn reply_hold(hub: String) -> Result<ReplyHold> {
     let addr = listener.local_addr()?;
     let gate = Arc::new(tokio::sync::RwLock::new(()));
     let accept_gate = Arc::clone(&gate);
+    let others = Arc::new(tokio::sync::RwLock::new(()));
+    let accept_others = Arc::clone(&others);
     let waiting = Arc::new(tokio::sync::Notify::new());
     let accept_waiting = Arc::clone(&waiting);
     let accepted = Arc::new(AtomicUsize::new(0));
@@ -856,6 +860,7 @@ pub(super) async fn reply_hold(hub: String) -> Result<ReplyHold> {
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
             let gate = Arc::clone(&accept_gate);
+            let others = Arc::clone(&accept_others);
             let waiting = Arc::clone(&accept_waiting);
             let index = accept_count.fetch_add(1, Ordering::SeqCst);
             let held_below = Arc::clone(&accept_held_below);
@@ -872,6 +877,7 @@ pub(super) async fn reply_hold(hub: String) -> Result<ReplyHold> {
                     loop {
                         let read = server_read.read(&mut buffer).await?;
                         let held = index < held_below.load(Ordering::SeqCst);
+                        let gate = if held { &gate } else { &others };
                         if read == 0 {
                             if held {
                                 // Half-open: the close reaches the client only once the gate opens.
@@ -879,14 +885,12 @@ pub(super) async fn reply_hold(hub: String) -> Result<ReplyHold> {
                             }
                             return std::io::Result::Ok(());
                         }
-                        if !held {
-                            client_write.write_all(&buffer[..read]).await?;
-                            continue;
-                        }
                         let _open = match gate.try_read() {
                             Ok(open) => open,
                             Err(_) => {
-                                waiting.notify_one();
+                                if held {
+                                    waiting.notify_one();
+                                }
                                 gate.read().await
                             }
                         };
@@ -904,6 +908,7 @@ pub(super) async fn reply_hold(hub: String) -> Result<ReplyHold> {
     Ok(ReplyHold {
         addr,
         gate,
+        others,
         waiting,
         accepted,
         held_below,
