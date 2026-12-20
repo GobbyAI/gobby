@@ -12,7 +12,6 @@ use gobby_workflows::engine::driver::{
     BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
     SessionBinding,
 };
-use gobby_workflows::engine::native_driver::RESOLVED_PROJECT_PATH;
 use gobby_workflows::engine::pass::Outcome;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse};
@@ -171,8 +170,6 @@ impl RuleDriver for DoorRuleDriver<'_> {
                 session_queries,
             } = input;
             Ok(if self.bypassed(event, session_id).await {
-                // No pass ran, so no path was resolved: one the event carries is forged.
-                event.metadata.remove(RESOLVED_PROJECT_PATH);
                 decided(HookResponse::default())
             } else {
                 let session_binding = match session_binding {

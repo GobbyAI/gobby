@@ -8571,6 +8571,11 @@ mod eval_context {
             read(json!({reserve: 0})).blocking_call_reserve,
             std::time::Duration::ZERO
         );
+        // A valid reserve too large for a Duration saturates and fails closed, never the default.
+        assert_eq!(
+            read(json!({reserve: 1e30})).blocking_call_reserve,
+            std::time::Duration::MAX
+        );
         // Config validation refuses these at write (ge=0; JSON carries no NaN, so NaN arrives
         // as null). One that reaches the read anyway keeps the default with one WARN naming
         // the key: never a negative Duration, never a panic.

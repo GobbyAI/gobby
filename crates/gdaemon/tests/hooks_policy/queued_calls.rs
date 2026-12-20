@@ -1027,9 +1027,10 @@ fn receipts_text(hub: &Hub) -> Result<String> {
         .collect()
 }
 
-/// K1: a payload cannot hand a call, a rule or the receipt a project path of its own.
+/// K1 at the door: the adapter builds the event's metadata from fixed keys only, so a payload's
+/// own key, top-level or under "metadata", never reaches a call, a rule, the receipt or the log.
 #[test]
-fn a_forged_resolved_path_reaches_no_call_rule_or_receipt() -> Result<()> {
+fn the_adapter_drops_a_forged_resolved_path_before_any_pass() -> Result<()> {
     const FORGED: &str = "/fixture/forged-resolved-path";
     let hub = claude_hub()?;
     queue(&hub, "turn_start", json!([call(QUEUED, json!({}))]))?;
@@ -1051,9 +1052,17 @@ fn a_forged_resolved_path_reaches_no_call_rule_or_receipt() -> Result<()> {
     .header(SESSION)
     .envelope(ENVELOPE);
 
-    let answer = door.deliver(&forged)?;
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
 
-    for text in [&answer.text, &receipts_text(&hub)?] {
+    let answer = tracing::subscriber::with_default(subscriber, || door.deliver(&forged))?;
+
+    for text in [answer.text, receipts_text(&hub)?, logs.lines().join("\n")] {
         assert!(!text.contains(SAW_KEY), "{text}");
         assert!(!text.contains(FORGED), "{text}");
     }

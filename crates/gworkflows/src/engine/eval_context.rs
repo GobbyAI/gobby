@@ -306,7 +306,8 @@ impl RuleConfig {
 
 /// The reserve in seconds. Config validation refuses a negative or non-number value at write
 /// (the candidate schema's `ge=0`); one that reaches here anyway keeps the default and is
-/// logged, so the reserve is never negative and never a panic.
+/// logged, so the reserve is never negative and never a panic. A valid reserve too large for a
+/// `Duration` saturates, so it leaves no time and no effect starts: it fails closed.
 fn blocking_call_reserve(values: &Map<String, Value>) -> Duration {
     const KEY: &str = "hooks.blocking_call_reserve";
     let Some(value) = values.get(KEY) else {
@@ -315,7 +316,10 @@ fn blocking_call_reserve(values: &Map<String, Value>) -> Duration {
     let read = value
         .as_f64()
         .ok_or_else(|| "not a number".to_string())
-        .and_then(|seconds| Duration::try_from_secs_f64(seconds).map_err(|e| e.to_string()));
+        .and_then(|seconds| match Duration::try_from_secs_f64(seconds) {
+            Err(_) if seconds > 0.0 => Ok(Duration::MAX),
+            read => read.map_err(|e| e.to_string()),
+        });
     read.unwrap_or_else(|reason| {
         tracing::warn!("{KEY} {value} is refused ({reason}); the 2 s default stands");
         DEFAULT_BLOCKING_CALL_RESERVE
