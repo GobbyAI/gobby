@@ -9,8 +9,10 @@ use gobby_core::family::websocket::{
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 
+use crate::lifecycle::LifecycleEvent;
 use crate::ws_config::{ChatMode, ConfigTarget};
 use crate::ws_heartbeat::{ChatRuntime, caller_permits};
+use crate::ws_turn::TurnIdentity;
 
 pub(crate) const fn decision_claim(message_type: &'static str) -> WsClaim {
     WsClaim {
@@ -183,25 +185,53 @@ impl ChatRuntime {
                 },
             )
             .await?;
+        let target = TurnIdentity {
+            conversation_id: conversation_id.to_owned(),
+            project_id: live.project_id.clone(),
+            session_id: live.session_id.clone(),
+        };
         let (
-            ChatDecision::Plan { decision, .. },
+            ChatDecision::Plan {
+                tool_call_id,
+                decision,
+            },
             DecisionOutcome::PlanResolved {
                 mode,
                 notify_client,
             },
         ) = (decision, outcome)
         else {
+            if let Some((event, data)) = answered(decision) {
+                self.notify_lifecycle(&target, event, data).await;
+            }
             return Ok(None);
         };
-        let mut state = self.state();
-        let Some((current, config)) = state.conversations.get_mut(conversation_id) else {
-            return Ok(None);
-        };
-        if current.project_id != live.project_id || current.session_id != live.session_id {
-            return Ok(None);
+        {
+            let mut state = self.state();
+            let Some((current, config)) = state.conversations.get_mut(conversation_id) else {
+                return Ok(None);
+            };
+            if current.project_id != live.project_id || current.session_id != live.session_id {
+                return Ok(None);
+            }
+            config.mode = mode;
+            config.plan_waiting = false;
         }
-        config.mode = mode;
-        config.plan_waiting = false;
+        // The plan wait resolves once the decision is accepted; AGY's native hook ingress owns
+        // it (Python plan_approval.py:76-96).
+        let resolution = match decision {
+            PlanDecision::RequestChanges { .. } => "abandoned",
+            _ => "resumed",
+        };
+        self.notify_lifecycle(
+            &target,
+            LifecycleEvent::PlanResolutionNotification,
+            json!({
+                "interaction_id": format!("plan:{}", tool_call_id.unwrap_or("review")),
+                "_gobby_wait_resolution": resolution,
+            }),
+        )
+        .await;
         if !notify_client {
             return Ok(None);
         }
@@ -261,6 +291,35 @@ impl ChatRuntime {
         Ok(Some(json!({
             "type":"plan_approval_dispatched","target_session_id":target,"decision":action,"option_id":option_id,"ok":true,
         })))
+    }
+}
+
+/// The notification an accepted answer or tool approval resolves, with its data
+/// (Python _interaction_responses.py:46, :72).
+fn answered(decision: ChatDecision<'_>) -> Option<(LifecycleEvent, Value)> {
+    match decision {
+        ChatDecision::Answer { tool_call_id, .. } => Some((
+            LifecycleEvent::AskUserNotification,
+            json!({"tool_use_id": tool_call_id, "_gobby_wait_resolution": "resumed"}),
+        )),
+        ChatDecision::Tool {
+            tool_call_id,
+            decision,
+        } => {
+            let decision = match decision {
+                ToolDecision::Approve => "approve",
+                ToolDecision::ApproveAlways => "approve_always",
+                ToolDecision::Reject => "reject",
+            };
+            Some((
+                LifecycleEvent::ToolApprovalNotification,
+                json!({
+                    "tool_use_id": tool_call_id, "decision": decision,
+                    "_gobby_wait_resolution": "resumed",
+                }),
+            ))
+        }
+        ChatDecision::Plan { .. } => None,
     }
 }
 

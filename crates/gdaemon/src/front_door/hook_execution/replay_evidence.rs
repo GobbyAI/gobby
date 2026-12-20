@@ -23,6 +23,15 @@ pub(in crate::front_door::hook_execution) struct AdmittedHookDelivery {
 }
 
 impl AdmittedHookDelivery {
+    /// An in-process delivery: no spool key and never a detached replay, so no begin is skipped.
+    pub(super) fn in_process() -> Self {
+        Self {
+            spool_key: None,
+            detached_replay: false,
+            replay: KeylessBeginReplay { enqueued_at: None },
+        }
+    }
+
     pub(super) fn project(adapter: &Translator, detached_replay: bool) -> (Self, Option<String>) {
         let delivery = adapter.delivery();
         let provenance = Self {

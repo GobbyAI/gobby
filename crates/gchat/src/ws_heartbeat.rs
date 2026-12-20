@@ -74,6 +74,8 @@ pub struct ChatRuntime {
     pub(crate) reconnect_host: Option<Arc<dyn crate::ws_reconnect::ReconnectHost>>,
     pub(crate) turn_host: Option<Arc<dyn TurnHost>>,
     pub(crate) speech: Option<Arc<dyn crate::speech::ChatSpeech>>,
+    /// The hook pipeline's lifecycle port, evaluated at each web-chat lifecycle moment.
+    pub(crate) lifecycle: Option<Arc<dyn crate::lifecycle::LifecyclePort>>,
     pub(crate) observation: ObserveRuntime,
 }
 

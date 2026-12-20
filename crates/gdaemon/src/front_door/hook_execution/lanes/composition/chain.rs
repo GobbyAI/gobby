@@ -18,6 +18,7 @@ use gobby_ingress::seams::{HandlerError, HookHandlers};
 use gobby_sessions::hook_rows::HookRows;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
+use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot,
     PassProject, RuleDriver,
@@ -43,6 +44,7 @@ use crate::front_door::hook_runtime::helper_queries::HookRuleHelperQueries;
 use crate::front_door::hook_runtime::policy::reconcile_ahead;
 use crate::hook_deferred_activation::StartupAdmission;
 use crate::hook_definition_reads::hook_definition_reads;
+use crate::hook_dispatch_composition::LaneHookOwners;
 use crate::hook_rule_queries::HookRuleSessionQueries;
 
 /// The help routing of a delivery that carries no prompt: the deferred start consults routing
@@ -584,9 +586,20 @@ impl Lanes {
             live: &held.live,
         };
         composition.observers = &observers;
+        let epoch = self.handles.config.borrow().clone();
+        let folders = TranscriptFolders::new(&self.handles.user_home, Some(&epoch));
+        let owners = LaneHookOwners {
+            // Only a local hook's transcript is this host's to read.
+            processor: self
+                .processor()
+                .map(|processor| &**processor)
+                .filter(|_| matches!(scope, EpochScope::Local)),
+            activity_pulse: &self.handles.activity,
+            transcript_folders: &folders,
+        };
         let mut carried = StagedEffects::default();
         let response = composition
-            .dispatch_carrying(
+            .dispatch_with_lane_owners(
                 manager,
                 AdmittedDelivery {
                     event,
@@ -601,6 +614,7 @@ impl Lanes {
                     deadline,
                     admission,
                 },
+                owners,
                 &mut carried,
             )
             .await;

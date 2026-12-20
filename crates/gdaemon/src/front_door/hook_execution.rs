@@ -15,10 +15,8 @@ use gobby_core::family::FamilyContext;
 use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
-use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapter_execution::{
-    AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery, AnswerHold,
-    PendingHold,
+    AdapterExecutionError, AdapterOutcome, AdmittedDelivery, AnswerHold, PendingHold,
 };
 use gobby_ingress::adapters::agy::{
     self, AgyDispatches, execution_num, merge_start, strip_unbudgeted_force_continue,
@@ -60,6 +58,7 @@ use crate::nodes::hooks::codex_observations::{CodexObservationLimits, SessionCod
 mod answer;
 mod binding_reads;
 pub mod lanes;
+mod lifecycle_route;
 mod origin;
 mod replay_evidence;
 mod session_claim;
@@ -907,15 +906,6 @@ impl AdmissionRelease for Held {
 /// The answer that leaves a saved result's notice as it arrived.
 fn refused_read() -> io::Error {
     ErrorKind::PermissionDenied.into()
-}
-
-impl AdapterExecution for HookExecution {
-    fn execute(
-        &self,
-        delivery: AdmittedDelivery,
-    ) -> BoxFut<'_, Result<AdapterOutcome, AdapterExecutionError>> {
-        Box::pin(self.run(delivery, SweepMode::Live))
-    }
 }
 
 /// Python's answer to a failed rule pass (rule_evaluator.py:185-203): a timeout is retried
