@@ -350,8 +350,8 @@ pub fn py_isdigit(text: &str) -> bool {
 
 /// Whether `reference`, as written, is a short session form that Python's
 /// `try_resolve_session_field` rewrites: `<project>#N`, or digits after at most one `#`.
-pub fn is_short_form(_reference: &str) -> bool {
-    false
+pub fn is_short_form(reference: &str) -> bool {
+    qualified(reference).is_some() || py_isdigit(reference.strip_prefix('#').unwrap_or(reference))
 }
 
 /// The decimal text of Python's `int(text)` for a `text` [`py_isdigit`] accepts. `int()`

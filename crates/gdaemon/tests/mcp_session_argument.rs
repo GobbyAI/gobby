@@ -713,8 +713,8 @@ impl std::io::Write for LogWriter {
 }
 
 /// Row 10: a lookup that fails (the `sessions` table is gone, SQLSTATE 42P01) leaves the
-/// arguments byte-equal and logs neither the reference nor any session id. GREEN adds the
-/// assertion that exactly one line, the fixed text with `42P01`, is logged.
+/// arguments byte-equal, logs neither the reference nor any session id, and logs exactly one
+/// line, the fixed text with `42P01`.
 #[test]
 fn a_failed_lookup_keeps_the_value_and_logs_no_reference() {
     let unit = Unit::start();
@@ -744,9 +744,9 @@ fn a_failed_lookup_keeps_the_value_and_logs_no_reference() {
         .filter(|secret| text.contains(secret))
         .collect();
     assert_eq!(leaked, Vec::<&str>::new(), "{text}");
-    // The fixed line is the only line the lookup may log.
+    let lines: Vec<&str> = text.lines().collect();
     assert!(
-        text.lines().all(|line| line.contains(LOOKUP_FAILED)),
+        matches!(lines.as_slice(), [line] if line.contains(LOOKUP_FAILED) && line.contains("42P01")),
         "{text}"
     );
 }
