@@ -6,6 +6,7 @@
 //! keeps its own queue (`queued_claim_renews_and_lost_claim_never_dispatches`).
 
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -98,6 +99,13 @@ impl Shared {
     async fn marker(&self) -> Option<Value> {
         let marker = self.home.ledger().marker(ENVELOPE_ID).await;
         marker.expect("the marker read")
+    }
+
+    /// Sends `body` live as `envelope_id` in the queue of `SESSION_ID` and observes its answer.
+    async fn post(&self, envelope_id: &str, body: &Value) -> Value {
+        let peer: SocketAddr = PEER.parse().expect("the peer address");
+        let post = session_post(envelope_id, body, SESSION_ID);
+        observe(self.live.handle(post, peer, false).await).await
     }
 }
 
@@ -390,4 +398,172 @@ async fn a_replay_waits_for_its_sessions_live_hook() {
 
     assert_eq!(observe(answer).await["status"], 200);
     assert_eq!(outcome, ReplayOutcome::Settled);
+}
+
+// RED 5070: a live claimant mismatch is recorded on its envelope's marker, and the replay of
+// that envelope runs nothing. Only `session_claimant_mismatch` is recorded; the other claimant
+// refusals keep Python's unproven replay.
+
+/// The claim refusal of a hook another CLI sent (session_claimant.py `SESSION_CLAIMANT_MISMATCH`).
+const MISMATCH: &str = "session_claimant_mismatch";
+
+fn refusal(code: &'static str) -> AdapterExecutionError {
+    AdapterExecutionError::Forbidden { code }
+}
+
+/// R1 (FAIL at RED: nothing is recorded, so the replay runs and settles). A live hook whose claim
+/// is refused as another CLI's keeps that refusal on its envelope's marker. Its replay runs
+/// nothing: no rule pass, no session token, no settled claim and no stored answer, and it does
+/// not settle. This row covers the mismatch case `c4_a_refused_hook_replays_unproven_and_settles_no_owner`
+/// no longer replays.
+#[tokio::test]
+async fn a_replay_after_a_live_claimant_mismatch_runs_nothing() {
+    let shared = Shared::new([Step::Fail(refusal(MISMATCH))], 5.0);
+    let body = notification();
+
+    assert_eq!(
+        shared.post(ENVELOPE_ID, &body).await,
+        json!({"status": 403, "body": {"code": MISMATCH}})
+    );
+    let recorded = shared.marker().await;
+    assert_eq!(
+        recorded.as_ref().map(|marker| marker["refused"].clone()),
+        Some(json!(MISMATCH)),
+        "the live refusal is recorded"
+    );
+
+    let outcome = ended(shared.scripted(body, BOUND)).await;
+
+    assert_eq!(outcome, ReplayOutcome::Duplicate);
+    assert_eq!(shared.adapter.calls(), 1, "only the live run");
+    assert_eq!(shared.marker().await, recorded, "the replay stores nothing");
+}
+
+/// R2 (PASS at RED). The other claimant refusals record nothing, so their replay runs unproven and
+/// settles, as Python's does.
+#[tokio::test]
+async fn a_replay_after_another_live_claim_refusal_runs_unproven() {
+    for code in ["claimant_unverified", "session_startup_unpinned"] {
+        let shared = Shared::new([Step::Fail(refusal(code))], 5.0);
+        let body = notification();
+
+        assert_eq!(
+            shared.post(ENVELOPE_ID, &body).await,
+            json!({"status": 403, "body": {"code": code}}),
+            "{code}"
+        );
+        assert_eq!(shared.marker().await, None, "{code}: nothing is recorded");
+
+        let outcome = ended(shared.scripted(body, BOUND)).await;
+
+        assert_eq!(outcome, ReplayOutcome::Settled, "{code}");
+        assert_eq!(
+            shared.adapter.calls(),
+            2,
+            "{code}: the live run and the replay"
+        );
+    }
+}
+
+/// R5 (PASS at RED: the failed release also leaves the claim). A live claimant mismatch whose
+/// record cannot be written leaves its envelope claimed, so the replay runs nothing. The marker
+/// folder is read-only while the refusal is answered. This holds while the refused claim's lease
+/// is active: once it lapses, `clear_stale` removes the claim and the envelope replays unproven,
+/// as Python's does (named limit N1).
+#[tokio::test]
+async fn an_unwritten_claimant_mismatch_record_lets_nothing_run() {
+    let gate = Gate::new(false);
+    let shared = Shared::new([Step::GatedFail(Arc::clone(&gate), refusal(MISMATCH))], 5.0);
+    let processed = shared.home.path.join("hooks/inbox/processed");
+    let body = notification();
+    let read_only = async {
+        gate.wait_started().await;
+        let writable = std::fs::metadata(&processed)
+            .expect("the marker folder")
+            .permissions();
+        let mut read_only = writable.clone();
+        read_only.set_mode(0o500);
+        std::fs::set_permissions(&processed, read_only).expect("a read-only marker folder");
+        gate.open();
+        writable
+    };
+
+    let (_answer, writable) = tokio::join!(shared.post(ENVELOPE_ID, &body), read_only);
+    std::fs::set_permissions(&processed, writable).expect("the marker folder writable again");
+
+    let outcome = ended(shared.scripted(body, BOUND)).await;
+
+    assert_eq!(outcome, ReplayOutcome::Duplicate);
+    assert_eq!(shared.adapter.calls(), 1, "only the live run");
+}
+
+/// R6b (PASS at RED). An unreadable marker reads as an answered envelope, so its replay runs
+/// nothing and leaves the marker as it was. This holds within the replay grace window: after
+/// `ENVELOPE_REPLAY_GRACE_SECONDS`, `clear_stale` removes the marker and the envelope replays
+/// unproven (named limit N2).
+#[tokio::test]
+async fn a_replay_over_an_unreadable_marker_runs_nothing() {
+    let shared = Shared::new([], 5.0);
+    let marker = shared.home.marker_path(ENVELOPE_ID);
+    std::fs::create_dir_all(marker.parent().expect("the marker folder")).expect("the folder");
+    std::fs::write(&marker, b"{\"refused\": ").expect("an unreadable marker");
+
+    let outcome = ended(shared.scripted(notification(), BOUND)).await;
+
+    assert_eq!(outcome, ReplayOutcome::Duplicate);
+    assert_eq!(shared.adapter.calls(), 0);
+    assert_eq!(
+        std::fs::read(&marker).expect("the marker"),
+        b"{\"refused\": ",
+        "the marker is unchanged"
+    );
+}
+
+/// R9 (PASS at RED). A recorded refusal belongs to its own envelope: another envelope of the same
+/// session replays and settles as before.
+#[tokio::test]
+async fn a_claimant_mismatch_record_stops_only_its_own_envelope() {
+    let shared = Shared::new([Step::Fail(refusal(MISMATCH))], 5.0);
+    let body = notification();
+
+    let refused = shared.post("n-1767225600000-fixture-refused", &body).await;
+    assert_eq!(refused["status"], 403);
+
+    let outcome = ended(shared.scripted(body, BOUND)).await;
+
+    assert_eq!(outcome, ReplayOutcome::Settled);
+    assert_eq!(shared.adapter.calls(), 2, "the live run and the replay");
+}
+
+/// R6 (PASS at RED: the claim already refuses a marker that is not processing). A refusal record
+/// that names no single code still stops its envelope: the replay runs nothing and leaves the
+/// record as it was.
+#[tokio::test]
+async fn a_replay_over_a_malformed_refusal_record_runs_nothing() {
+    for refused in [Value::Null, json!(42), json!([MISMATCH]), json!("")] {
+        let shared = Shared::new([], 5.0);
+        let marker = shared.home.marker_path(ENVELOPE_ID);
+        std::fs::create_dir_all(marker.parent().expect("the marker folder")).expect("the folder");
+        let record = json!({
+            "envelope_id": ENVELOPE_ID,
+            "status": "refused",
+            "refused": refused,
+            "owner_token": "00000000-0000-4000-8000-00000000f501",
+        });
+        std::fs::write(
+            &marker,
+            serde_json::to_vec(&record).expect("the record bytes"),
+        )
+        .expect("a malformed refusal record");
+
+        let outcome = ended(shared.scripted(notification(), BOUND)).await;
+
+        assert_eq!(outcome, ReplayOutcome::Duplicate, "{refused}");
+        assert_eq!(shared.adapter.calls(), 0, "{refused}: nothing runs");
+        assert_eq!(
+            shared.marker().await,
+            Some(record),
+            "{refused}: the record stays"
+        );
+    }
 }
