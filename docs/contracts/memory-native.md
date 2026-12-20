@@ -79,10 +79,15 @@ counter, projection journal entry or derived store.
 ## Managed browser graph reads
 
 The graph reads `GET /api/memories/graph`, `/graph/counts`, `/graph/entities`,
-`/graph/entities/{entity_key}/neighbors` and `/graph/rebuild/status` serve every admitted
-caller with its selector as sent, as Python does. No caller, managed browser included, is
-held to its own project: no selector reads every project, and a foreign selector reads that
-project.
+`/graph/entities/{entity_key}/neighbors` and `/graph/rebuild/status` take the selector as
+sent, as Python does. The native handlers hold no caller, managed browser included, to its
+own project, and they use only the inputs the door admitted. With no selector, `/graph`
+reads every project, counts are unfiltered, and entities and neighbors read only global
+entities. With a selector, those four read that project's rows. Rebuild status is bound to
+no project: it reports the one job and checks only `job_id`.
+
+The common door check still refuses a managed browser's foreign or empty selector with 403
+`Browser project mismatch`, as it does for the record reads.
 
 | Caller | Graph, entities, neighbors | Counts, rebuild status |
 | --- | --- | --- |
@@ -91,8 +96,9 @@ project.
 | Every other class | refused as by the record reads | same |
 
 The memory browser scope names the five reads as `ProjectSelector` and no graph write. The
-door consults that scope on a claimed request only, and the graph routes are still relayed,
-so it takes effect when a family claims them; until then the handler gate above decides.
+door consults that scope on a claimed request only. No family claims the graph routes yet,
+so admitted requests relay to Python, which answers them; the native handlers and gates
+above take effect once a family claims the routes.
 
 - RED 5206: `304dfd47c26d76d475d0be942e1993be42001358`, 12 tests failed and 3 controls
   passed, as forecast. Tests: `crates/gmemory/tests/mem2_admission.rs`
