@@ -468,6 +468,7 @@ impl HookExecution {
             response: mut decision,
             staged: mut staged_effects,
             session: session_id,
+            verdict,
             skipped_begin,
             row,
             exported,
@@ -538,10 +539,10 @@ impl HookExecution {
             );
         }
         let hold = self.hold(scope, &event, row, &adapter, &response).await;
-        // hook_manager.py:759-760: a tool decision with a bound session is a verdict.
+        // hook_manager.py:488-506, :759-760: a tool decision its own pass evaluated is a verdict.
         Ok(AdapterOutcome {
             response,
-            evaluated: tool_decision && session_id.is_some(),
+            evaluated: tool_decision && verdict.is_some(),
             credential: None,
             hold,
         })
@@ -677,6 +678,7 @@ impl HookExecution {
                 response: pass.response,
                 staged: pass.staged,
                 session: pass.session,
+                verdict: pass.verdict,
                 skipped_begin: skipped_begin.get().is_some(),
                 row,
                 exported: pass.exported,
@@ -685,6 +687,7 @@ impl HookExecution {
                 response: failed_pass(binding.pool, event, session_id, error).await?,
                 skipped_begin: skipped_begin.get().is_some(),
                 session: session_id,
+                verdict: session_id,
                 row,
                 ..Passed::default()
             }),
@@ -875,6 +878,8 @@ struct Passed {
     staged: StagedEffects,
     /// The session the rules ran for.
     session: Option<Uuid>,
+    /// The session the live event's own pass ran for: a tool decision with one is a verdict.
+    verdict: Option<Uuid>,
     /// The row the door bound, or the one the dispatcher picked.
     row: Option<SessionRow>,
     /// What the feed shows of a hook that ran to its end.

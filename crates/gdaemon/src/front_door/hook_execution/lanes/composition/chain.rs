@@ -186,6 +186,9 @@ pub(in crate::front_door::hook_execution) struct Dispatched {
     pub staged: StagedEffects,
     /// The session the rules ran for; `None` when they ran for none, or did not run.
     pub session: Option<Uuid>,
+    /// The session the live event's own pass ran for. A start that ended the delivery names the
+    /// receipt's session but gives no verdict (hook_manager.py:488-506, :759-760).
+    pub verdict: Option<Uuid>,
     /// What the feed shows of a hook that ran to its end. A held or stale hook shows nothing.
     pub exported: Option<HookResponse>,
 }
@@ -634,6 +637,7 @@ impl Lanes {
             // handler's, each winning over the last.
             staged: carried,
             session,
+            verdict: pass.session,
             exported: pass.exported,
         })
     }
