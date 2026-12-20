@@ -278,8 +278,10 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
 - Periodic work. The Rust-runner branch owns one periodic driver per lease. It
   binds active native owners listed in `periodic::natives::NATIVE_STEPS` before
   admission. Add a constructor there at the step's group position in the loop
-  inventory and take any counter owned by the step. An entry whose `family` is set
-  binds only when that family's backend resolves Native in this process
+  inventory and take any counter owned by the step. A step whose group the loop
+  inventory lacks declares its own generation group in
+  `periodic::natives::GENERATION_STEPS` instead; production binds both lists. An entry
+  whose `family` is set binds only when that family's backend resolves Native in this process
   (`BackendSupervisor::with_native_families`, from serve's activation plan) and the
   cut it declares with `.cut(id, predicate)` is active. Otherwise, including when it
   declares no cut, it stays unbound, admission leaves the step in the Python

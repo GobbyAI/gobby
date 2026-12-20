@@ -440,7 +440,7 @@ fn native_subagent(event: &HookEvent) -> bool {
     event.metadata.get("_native_subagent_binding") == Some(&Value::Bool(true))
 }
 
-fn is_help_prompt(prompt: &str) -> bool {
+pub(crate) fn is_help_prompt(prompt: &str) -> bool {
     let mut words = prompt.split(isspace).filter(|word| !word.is_empty());
     words.next().is_some_and(|prefix| {
         prefix.eq_ignore_ascii_case("/gobby") || prefix.eq_ignore_ascii_case("$gobby")

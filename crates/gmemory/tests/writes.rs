@@ -7,7 +7,7 @@ use axum::{
     extract::Path as RoutePath,
     routing::{get as route_get, post, put},
 };
-use gobby_core::admission::AgentClaims;
+use gobby_core::admission::{ADMISSION_UNAVAILABLE, Refusal};
 use gobby_core::config::EmbeddingConfig;
 use gobby_core::embedding_generation::{
     CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingGenerationState,
@@ -50,7 +50,16 @@ async fn write_on(
     request: &Value,
     caller: Caller,
 ) -> (StatusCode, Value) {
-    let request = Request::builder()
+    write_as(family, request, Some(Admission::Admitted(caller))).await
+}
+
+/// Sends `request` with `admission` attached, or with none.
+async fn write_as(
+    family: &dyn RouteFamily<()>,
+    request: &Value,
+    admission: Option<Admission>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
         .method(
             request["method"]
                 .as_str()
@@ -59,8 +68,11 @@ async fn write_on(
                 .unwrap(),
         )
         .uri(request["path"].as_str().unwrap())
-        .header("content-type", "application/json")
-        .extension(Admission::Admitted(caller))
+        .header("content-type", "application/json");
+    if let Some(admission) = admission {
+        builder = builder.extension(admission);
+    }
+    let request = builder
         .body(if request["body"].is_null() {
             Body::empty()
         } else {
@@ -74,7 +86,7 @@ async fn write_on(
     (parts.status, body)
 }
 
-async fn memory_rows(db: &RunDatabase) -> Vec<Value> {
+pub(super) async fn memory_rows(db: &RunDatabase) -> Vec<Value> {
     let url = db.url().to_owned();
     tokio::task::spawn_blocking(move || {
         connect_readwrite_without_grant(&url)
@@ -104,7 +116,7 @@ async fn write_database() -> RunDatabase {
     db
 }
 
-async fn projection_changes(db: &RunDatabase) -> Vec<(String, bool)> {
+pub(super) async fn projection_changes(db: &RunDatabase) -> Vec<(String, bool)> {
     let url = db.url().to_owned();
     tokio::task::spawn_blocking(move || {
         connect_readwrite_without_grant(&url)
@@ -387,19 +399,9 @@ async fn create_supersedes_and_purges_the_hidden_memory() {
     assert_removed_projections(&transport, &graph, MEMORY);
 }
 
-fn confined_agent(project_id: &str) -> Caller {
-    Caller::Agent(AgentClaims {
-        kind: "session".into(),
-        session_id: AGENT_SESSION.into(),
-        project_id: project_id.into(),
-        machine_id: "memory-fixture-machine".into(),
-        agent_run_id: None,
-        managed_execution_id: None,
-        iat: 0,
-        exp: i64::MAX,
-    })
-}
-
+/// Python's write permissions per caller class on the 7 record writes: an operator class
+/// writes, and every other class is refused before any row, journal entry or derived store
+/// changes. An agent and a managed browser are refused outright, as Python refuses them.
 #[tokio::test]
 async fn mutation_refusals_keep_rows_and_derived_stores_unchanged() {
     let db = Arc::new(write_database().await);
@@ -421,7 +423,8 @@ async fn mutation_refusals_keep_rows_and_derived_stores_unchanged() {
     family.start(&context).await.unwrap();
 
     let path = update["request"]["path"].as_str().unwrap();
-    let id_mutations = [
+    let mutations = [
+        create["request"].clone(),
         update["request"].clone(),
         json!({"method": "DELETE", "path": path}),
         json!({"method": "POST", "path": format!("{path}/restore")}),
@@ -429,68 +432,74 @@ async fn mutation_refusals_keep_rows_and_derived_stores_unchanged() {
         json!({"method": "POST", "path": format!("{path}/demote")}),
         json!({"method": "POST", "path": format!("{path}/move"), "body": {"new_project_id": OTHER_PROJECT}}),
     ];
-    for request in &id_mutations {
-        let (status, _) = write_on(family, request, confined_agent(OTHER_PROJECT)).await;
-        assert_eq!(
-            status,
-            StatusCode::NOT_FOUND,
-            "foreign ownership is concealed for {request}"
-        );
-    }
-
-    let mut cross_project_create = create["request"].clone();
-    cross_project_create["body"]["project_id"] = json!(OTHER_PROJECT);
-    let cross_project_move = json!({"method": "POST", "path": format!("{path}/move"), "body": {"new_project_id": OTHER_PROJECT}});
-    for request in [cross_project_create, cross_project_move] {
-        let (status, _) = write_on(family, &request, confined_agent(PROJECT)).await;
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "caller cannot target another project in {request}"
-        );
-    }
-
-    let mut malformed = update["request"].clone();
-    malformed["path"] = json!("/api/memories/not-a-uuid");
-    let (status, _) = write_on(family, &malformed, confined_agent(PROJECT)).await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "malformed identifiers must be rejected before writing"
-    );
-
-    let mut forged = create["request"].clone();
-    forged["body"]["source_session_id"] = json!("00000000-0000-4000-8000-000000000a02");
-    let (status, _) = write_on(family, &forged, confined_agent(PROJECT)).await;
-    assert_eq!(
-        status,
+    let forbidden = (
         StatusCode::FORBIDDEN,
-        "forged source session must be refused"
+        json!({"detail": "Caller cannot write outside its project or session"}),
     );
-
+    let rejected = Refusal::new(StatusCode::UNAUTHORIZED, Some("invalid_token"));
+    let refusal_body = |refusal: Refusal| async move {
+        let response = refusal.into_response();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+    let mut refused: Vec<(&str, Option<Admission>, (StatusCode, Value))> = vec![
+        (
+            "unauthenticated",
+            Some(Admission::Unauthenticated),
+            (
+                StatusCode::UNAUTHORIZED,
+                json!({"detail": "Authentication required"}),
+            ),
+        ),
+        (
+            "rejected",
+            Some(Admission::Rejected(rejected.clone())),
+            refusal_body(rejected).await,
+        ),
+        (
+            "managed browser",
+            Some(super::admission::managed_browser()),
+            forbidden.clone(),
+        ),
+        (
+            "no admission",
+            None,
+            refusal_body(Refusal::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(ADMISSION_UNAVAILABLE),
+            ))
+            .await,
+        ),
+    ];
+    for (name, admission) in super::admission::refused_readers() {
+        refused.push((name, admission, forbidden.clone()));
+    }
+    for (name, admission, expected) in &refused {
+        for request in &mutations {
+            assert_eq!(
+                write_as(family, request, admission.clone()).await,
+                *expected,
+                "{name} is refused {request}"
+            );
+        }
+    }
     assert_eq!(memory_rows(&db).await, before);
     assert_eq!(projection_changes(&db).await, journal);
     assert!(transport.writes.lock().unwrap().is_empty());
     assert!(graph.queries.lock().unwrap().is_empty());
 
-    execute(&db, "UPDATE memories SET is_global = TRUE".to_owned()).await;
-    let global_before = memory_rows(&db).await;
-    assert_eq!(global_before.len(), 1);
-    assert_eq!(global_before[0]["project_id"], PROJECT);
-    assert_eq!(global_before[0]["is_global"], true);
-    let global_journal = projection_changes(&db).await;
-    for request in &id_mutations {
-        let (status, _) = write_on(family, request, confined_agent(OTHER_PROJECT)).await;
-        assert_eq!(
-            status,
-            StatusCode::NOT_FOUND,
-            "foreign ownership of a global memory is concealed for {request}"
-        );
+    // The operator classes Python admits write; each create commits a row.
+    for (name, admission) in [
+        ("api key", super::admission::api_key()),
+        ("browser", super::admission::browser()),
+    ] {
+        let mut request = create["request"].clone();
+        request["body"]["content"] = json!(format!("Created by the {name} caller class."));
+        let (status, body) = write_as(family, &request, Some(admission)).await;
+        assert_eq!(status, StatusCode::CREATED, "{name} creates: {body}");
     }
-    assert_eq!(memory_rows(&db).await, global_before);
-    assert_eq!(projection_changes(&db).await, global_journal);
-    assert!(transport.writes.lock().unwrap().is_empty());
-    assert!(graph.queries.lock().unwrap().is_empty());
+    assert_eq!(memory_rows(&db).await.len(), before.len() + 2);
 }
 
 fn python_create(url: String, content: String, superseded: String) -> String {

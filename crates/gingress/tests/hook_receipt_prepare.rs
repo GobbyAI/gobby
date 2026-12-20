@@ -308,6 +308,8 @@ fn admitted_receipt_delivery(
         live_decision_id: live.map(str::to_owned),
         platform_session_id: None,
         verified_agent,
+        agent_run: false,
+        peer: None,
         scope: EpochScope::Local,
         hub: Some(RECEIPT_HUB),
         deadline: Instant::now(),

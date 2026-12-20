@@ -7,7 +7,7 @@ use std::{
     sync::Mutex,
 };
 
-use gobby_agents::messaging::wake::LiveWakeDispatcher;
+use gobby_agents::{attention::AttentionStore, messaging::wake::LiveWakeDispatcher};
 use gobby_core::{
     family::{ConfigEpoch, config_channel},
     hook_ledger::EpochScope,
@@ -66,6 +66,11 @@ fn lanes(fixture: &Fixture, overrides: Option<Arc<dyn LaneOverrides>>) -> Lanes 
             transcripts: Arc::new(TranscriptHost::new(
                 Arc::clone(&fixture.pool),
                 fixture.root.clone(),
+            )),
+            attention: Arc::new(AttentionStore::new(
+                Arc::clone(&fixture.pool),
+                || (chrono::Utc::now(), std::time::Instant::now()),
+                |_| Box::pin(async {}),
             )),
             tools: Arc::new(NativeToolsSlot::default()),
             status: Arc::new(StatusWorker(Arc::new(|_, _| {}))),

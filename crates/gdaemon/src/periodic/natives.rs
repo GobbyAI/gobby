@@ -33,6 +33,7 @@ pub type Construct = fn(&NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>>;
 pub type CutPredicate = fn(&str, &NativeContext<'_>) -> bool;
 
 /// The stable cut identity and its owner's activation predicate.
+#[derive(Clone, Copy)]
 pub struct StepCut {
     pub id: &'static str,
     pub active: CutPredicate,
@@ -49,6 +50,7 @@ pub enum CohortPolicy {
 
 /// One native step: the loop-list step it runs, its group, the family whose activity gates
 /// its binding (`None`: no family gate), and whether it binds only on a hub.
+#[derive(Clone, Copy)]
 pub struct NativeEntry {
     pub step: &'static str,
     pub group: &'static str,
@@ -438,7 +440,7 @@ impl NativeStep for CompactWorkflowPrune {
     }
 }
 
-/// Every native step, in the order they bind.
+/// Every native step that overlays a step of the loop inventory, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
     NativeEntry::existing(
@@ -562,6 +564,11 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         code_index::maintenance_step,
     )
     .cut(code_index::CUT, code_index::cut_active),
+];
+
+/// Every native step whose group no row of the loop inventory holds: each entry declares its
+/// own generation group. They bind after [`NATIVE_STEPS`], in this order.
+pub static GENERATION_STEPS: &[NativeEntry] = &[
     NativeEntry::generation(
         code_index::SYNC_GROUP,
         code_index::SYNC_STEP,
@@ -571,23 +578,48 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         code_index::sync_step,
     )
     .cut(code_index::CUT, code_index::cut_active),
+    NativeEntry::generation(
+        code_index::TRIGGER_GROUP,
+        code_index::TRIGGER_STEP,
+        Some(code_index::FAMILY),
+        true,
+        code_index_trigger_group,
+        code_index::trigger_step,
+    )
+    .cut(code_index::CUT, code_index::cut_active),
 ];
+
+/// Every registered native step: [`NATIVE_STEPS`], then [`GENERATION_STEPS`].
+pub fn registered() -> impl Iterator<Item = &'static NativeEntry> {
+    NATIVE_STEPS.iter().chain(GENERATION_STEPS)
+}
 
 /// The sync worker's own group: Python's daemon task (runner_startup_code_index.py:143-160)
 /// polled every `code_index.sync_worker_interval_seconds` (default 5 s); each pass reports
 /// the configured interval as its next delay.
 fn code_index_sync_group() -> GroupSpec {
+    code_index_group(code_index::SYNC_GROUP, code_index::SYNC_STEP, false)
+}
+
+/// The edit trigger's own group. Python's trigger ran on the daemon's event loop, and the hub
+/// indexes through its own disk, so only the hub runs it. It starts due batches every 5 s.
+fn code_index_trigger_group() -> GroupSpec {
+    code_index_group(code_index::TRIGGER_GROUP, code_index::TRIGGER_STEP, true)
+}
+
+/// A code-index group of one step that runs at start and then every 5 s.
+fn code_index_group(group: &str, step: &str, hub_only: bool) -> GroupSpec {
     GroupSpec {
-        group: code_index::SYNC_GROUP.to_owned(),
+        group: group.to_owned(),
         origin: GroupOrigin::GenerationNative,
         segments: vec![SegmentSpec::Native {
-            step: code_index::SYNC_STEP.to_owned(),
+            step: step.to_owned(),
             skip_rest_on_error: false,
             error_scope: "pass".to_owned(),
         }],
         slots: Vec::new(),
         node_slots: None,
-        hub_only: false,
+        hub_only,
         iteration_timeout: None,
         cadence: Cadence {
             first_run: Duration::ZERO,

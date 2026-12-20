@@ -122,21 +122,30 @@ async fn transition(
         Action::DeEscalate(reason) => de_escalate_task(pool, &task_id, reason).await,
         Action::Reopen(reason) => reopen_task(pool, &task_id, reason.as_deref()).await,
     };
-    let mut task = written.map_err(refusal)?;
-    // The write has committed: with no connection, owners keep their bare ids.
+    let task = written.map_err(refusal)?;
+    Ok(announced(handles, action.event(), task).await)
+}
+
+/// The answer for `task`, whose write has committed, and its published `event`.
+pub(super) async fn announced(handles: &Handles, event: &str, mut task: Value) -> Value {
+    // With no connection, owners keep their bare ids.
     let tasks = std::slice::from_mut(&mut task);
     match connect(&handles.pool).await {
         Ok(client) => super::add_owner_refs(&client, tasks).await,
         Err(_) => super::owner_refs(None, tasks).await,
     }
     if let Some(publisher) = &handles.publisher
-        && publish(publisher.as_ref(), action.event(), &task).is_err()
+        && publish(publisher.as_ref(), event, &task).is_err()
     {
-        tracing::warn!(%task_id, event = action.event(), "Task lifecycle committed but broadcast failed");
+        tracing::warn!(
+            task_id = super::id(&task),
+            event,
+            "Task lifecycle committed but broadcast failed"
+        );
         task["warnings"] =
             json!([{"source": "broadcast", "error": "Task event publication failed"}]);
     }
-    Ok(task)
+    task
 }
 
 /// `TaskNotFoundError` is the route's 404 and every `ValueError` its 400.

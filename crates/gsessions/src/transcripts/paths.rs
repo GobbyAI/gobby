@@ -11,7 +11,9 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::parser::truthy;
-use super::raw_read::{ConfinedPrimary, TranscriptFile, open_regular_io, regular_file_metadata};
+use super::raw_read::{
+    ConfinedPrimary, TranscriptFile, TranscriptReferenceError, regular_file_metadata,
+};
 use crate::transcript_service::{MISSING_TRANSCRIPT_PATH, configured_folder};
 
 /// Each source, the config key that names its transcript folder, and the folder under the user's
@@ -102,6 +104,29 @@ impl TranscriptFolders {
             .find(|(name, _)| *name == source)
             .map(|(_, folder)| folder.as_path())
     }
+
+    /// `path`, a transcript of `source`, with its folder held inside that source's own folder.
+    /// An unknown source, a folder that is missing or is itself a link, and a path that resolves
+    /// outside the folder are refused.
+    pub(crate) fn confine(
+        &self,
+        source: &str,
+        path: &Path,
+    ) -> Result<ConfinedPrimary, TranscriptReferenceError> {
+        let root = self
+            .of(source)
+            .ok_or(TranscriptReferenceError::OutsideRoots)?;
+        ConfinedPrimary::new(path.to_path_buf(), &[root.to_path_buf()])
+    }
+
+    /// Opens `path`, a transcript of `source`, through [`Self::confine`].
+    pub(crate) fn open(
+        &self,
+        source: &str,
+        path: &Path,
+    ) -> Result<fs::File, TranscriptReferenceError> {
+        self.confine(source, path)?.open()
+    }
 }
 
 pub fn find_transcript_on_disk(
@@ -125,7 +150,7 @@ pub fn find_transcript_on_disk(
     };
     if matches!(options.context, DiscoveryContext::Hook) {
         return Ok(hook_candidate(folder, source, external_id, options.cwd)
-            .filter(|path| readable_file(path)));
+            .filter(|path| folders.open(source, path).is_ok()));
     }
 
     let max_age = Duration::from_secs(u64::from(days) * 86_400);
@@ -165,13 +190,20 @@ pub fn find_transcript_on_disk(
     Ok(path)
 }
 
-/// A readable stored transcript needs no discovery or association update.
-pub fn usable_hook_transcript(path: &Path) -> bool {
-    path != Path::new(MISSING_TRANSCRIPT_PATH) && readable_file(path)
+/// A stored transcript that opens inside its source's own folder needs no discovery or
+/// association update. Without folders none does.
+pub fn usable_hook_transcript(
+    folders: Option<&TranscriptFolders>,
+    source: &str,
+    path: &Path,
+) -> bool {
+    path != Path::new(MISSING_TRANSCRIPT_PATH)
+        && folders.is_some_and(|folders| folders.open(source, path).is_ok())
 }
 
 /// Discover a local transcript without walking a provider's recovery history.
-/// A reported Codex path must lie under the configured Codex folder and name the row's thread.
+/// A Codex, Droid or AGY path must lie under that source's configured folder, with no link
+/// leading out of it, and belong to the row's thread.
 pub fn find_hook_transcript_replacement(
     folders: Option<&TranscriptFolders>,
     source: &str,
@@ -182,17 +214,15 @@ pub fn find_hook_transcript_replacement(
     let Some(folders) = folders else {
         return Ok(None);
     };
-    if source == "codex" {
-        let Some(root) = folders.of(source) else {
-            return Ok(None);
-        };
-        return Ok(reported
-            .filter(|path| {
-                !external_id.is_empty()
-                    && open_confined(root, path)
-                        .is_some_and(|file| codex_reader_matches(file, external_id))
-            })
-            .map(Path::to_path_buf));
+    if matches!(source, "codex" | "droid" | "agy") {
+        return Ok(find_deferred_hook_transcript(
+            folders,
+            source,
+            external_id,
+            cwd,
+            reported,
+            None,
+        ));
     }
     find_transcript_on_disk(
         folders,
@@ -216,26 +246,28 @@ pub fn find_deferred_hook_transcript(
     reported: Option<&Path>,
     stored: Option<&Path>,
 ) -> Option<PathBuf> {
-    if !matches!(source, "claude" | "codex" | "grok")
-        || matches!(external_id, "" | "." | "..")
-        || external_id.contains(['/', '\\'])
-    {
+    if matches!(external_id, "" | "." | "..") || external_id.contains(['/', '\\']) {
         return None;
     }
     let root = folders.of(source)?;
     let open = |path: &Path| open_confined(root, path);
     let candidate = hook_candidate(root, source, external_id, cwd);
+    let named_for_thread = |path: &Path| match source {
+        "droid" => is_droid_transcript(root, path, external_id),
+        _ => candidate.as_deref() == Some(path),
+    };
     if let Some(path) = reported {
         let bound = if source == "codex" {
             open(path).is_some_and(|file| codex_reader_matches(file, external_id))
         } else {
-            candidate.as_deref() == Some(path) && open(path).is_some()
+            named_for_thread(path) && open(path).is_some()
         };
         if bound {
             return Some(path.to_path_buf());
         }
     }
-    if let Some(path) = stored.filter(|path| open(path).is_some()) {
+    let reusable = |path: &Path| !matches!(source, "droid" | "agy") || named_for_thread(path);
+    if let Some(path) = stored.filter(|path| reusable(path) && open(path).is_some()) {
         return Some(path.to_path_buf());
     }
     candidate.filter(|path| open(path).is_some())
@@ -251,6 +283,20 @@ fn open_confined(root: &Path, path: &Path) -> Option<fs::File> {
         .ok()?
         .open()
         .ok()
+}
+
+/// Whether `path` is `external_id`'s file in a project folder under `root`. Only a report names
+/// that folder, so the path cannot be derived as the other layouts are.
+fn is_droid_transcript(root: &Path, path: &Path, external_id: &str) -> bool {
+    let Ok(inside) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = inside.components();
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(Component::Normal(_)), Some(Component::Normal(file)), None)
+            if file == OsStr::new(&format!("{external_id}.jsonl"))
+    )
 }
 
 fn codex_reader_matches(file: impl Read, external_id: &str) -> bool {
@@ -346,10 +392,6 @@ fn newest_codex_days(sessions: &Path) -> impl Iterator<Item = PathBuf> {
         .filter(|path| path.is_dir())
         .flat_map(|month| sorted_children(&month, true))
         .filter(|path| path.is_dir())
-}
-
-fn readable_file(path: &Path) -> bool {
-    open_regular_io(path).is_ok()
 }
 
 pub fn find_supplemental_transcripts(source: &str, path: &Path) -> Vec<PathBuf> {

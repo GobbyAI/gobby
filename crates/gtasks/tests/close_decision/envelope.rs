@@ -9,8 +9,8 @@ use gobby_tasks::close::envelope::{
 };
 
 use super::{
-    CALLER, CHILD, Checkout, Client, MACHINE, Mutex, OPERATOR, PROJECT, Scripted, Value, closed,
-    fs, json, with_close_database,
+    CALLER, CHILD, Checkout, Client, GUARDED, MACHINE, Mutex, OPERATOR, PROJECT, Scripted, Value,
+    closed, fs, json, with_close_database,
 };
 
 fn git(checkout: &Path, args: &[&str]) -> Result<String> {
@@ -61,6 +61,37 @@ fn envelope<'a>() -> CloseEnvelope<'a> {
         superseded_by: None,
         expected_closure_revision: None,
     }
+}
+
+/// The HTTP close applies no task protections; this path keeps them.
+#[test]
+fn a_caller_bound_by_protections_may_not_close_a_protected_task() -> Result<()> {
+    with_close_database(async |client, pool| {
+        let checkout = checkout(&client).await?;
+        fs::create_dir(checkout.0.join(".gobby"))?;
+        fs::write(
+            checkout.0.join(".gobby/project.json"),
+            r#"{"task_protection_policy":{"labels":["synthetic-guard"]}}"#,
+        )?;
+        client
+            .execute(
+                "UPDATE tasks SET labels = $1 WHERE id = $2::text::uuid",
+                &[&json!(["synthetic-guard"]), &CHILD],
+            )
+            .await?;
+        let evaluator = Scripted::allowing();
+        let guarded = CloseEnvelope {
+            session_id: Some(GUARDED),
+            ..envelope()
+        };
+        let refusal = finalize_close_envelope(&pool, &guarded, &evaluator, None)
+            .await
+            .expect_err("a protected task closed");
+        assert_eq!(refusal.code(), "task_protected", "{refusal}");
+        assert!(evaluator.evaluated().is_empty());
+        assert!(!closed(&client, CHILD).await?.0);
+        Ok(())
+    })
 }
 
 #[test]

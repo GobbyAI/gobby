@@ -1809,8 +1809,16 @@ words that fail `src/gobby/memory/prompt_triage.py::is_substantive_prompt`,
 searches a substantive prompt verbatim, leaves the `spawn_agent`, `task`
 and `handoff` triggers unfloored, returns
 `reshow_after_injections`, and returns the empty result on any failure.
-`get_memory` records access (`access_debounce_seconds`) and appends to
-`accessed_memory_ids` through 6.1. `review_task_memories` ports
+`get_memory` counts every fetch as an access, with no debounce
+(`access_debounce_seconds` applies only to surfaced counts), and appends to
+`accessed_memory_ids` through 6.1. Besides the fixed fault text of waiver
+`memory.mcp-get-memory.internal-error-redaction`, it differs from Python in
+three ways (#26977). A session or agent that names another session gets the
+memory and the count, and nothing is recorded on that session; Python records
+the fetch there. A caller without a verified identity is refused,
+daemon-owned work included. A `#N` reference resolves in the caller's project,
+where Python records nothing, and a session id prefix records nothing, where
+Python resolves it. `review_task_memories` ports
 `src/gobby/mcp_proxy/tools/memory_review.py` (`_resolve_task`,
 `_accessed_ids`, `_record_review`, `_CANDIDATE_LIMIT` 5, caller
 `mcp_proxy.memory.review_task_memories`) and acknowledges through 6.1. Its

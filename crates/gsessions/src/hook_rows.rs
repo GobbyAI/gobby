@@ -1,5 +1,6 @@
 //! Storage boundary for the hook session manager.
 
+mod activity;
 mod compact_recovery;
 mod launch_binding;
 mod preparation_reads;
@@ -37,7 +38,7 @@ use crate::mutate::{
 };
 use crate::ports::TerminalBinding;
 use crate::refs::{SessionReference, resolve_session_ref};
-use crate::register::{past_revival_horizon, revive_terminal, revive_terminal_row};
+use crate::register::{revive_terminal, revive_terminal_row};
 use crate::store::{RowLock, SELECT_SESSIONS, SessionSelector, session_row, session_rows};
 use crate::usage_ledger::{write_context_usage, write_session_usage};
 
@@ -260,16 +261,19 @@ impl<'a> HookRows<'a> {
         Ok(rows.pop())
     }
 
+    /// The session matching the external identity across projects: the latest on `machine`, else the
+    /// latest on any other. Callers still check the machine of the row they get.
     pub async fn find_by_external_id_any_project(
         &self,
         external_id: &str,
         source: &str,
         session_type: Option<&str>,
+        machine: Uuid,
     ) -> Row {
         let mut rows = self.query_rows(
             "WHERE s.external_id = $1 AND s.source = $2 AND ($3::text IS NULL OR s.session_type = $3)
-             ORDER BY s.updated_at DESC LIMIT 1",
-            &[&external_id, &source, &session_type],
+             ORDER BY (s.machine_id = $4) DESC, s.updated_at DESC LIMIT 1",
+            &[&external_id, &source, &session_type, &machine],
         ).await?;
         Ok(rows.pop())
     }
@@ -476,7 +480,7 @@ impl<'a> HookRows<'a> {
 
     pub async fn update_status_if_non_terminal(&self, session_id: Uuid, status: &str) -> Row {
         validate_transition(None, status)?;
-        self.status_from_hook(session_id, status, false).await
+        self.status_from_hook(session_id, status, false, None).await
     }
 
     /// Update the supplied summary fields. `None` leaves the corresponding field unchanged.
@@ -541,7 +545,7 @@ impl<'a> HookRows<'a> {
                         ),
                     ));
                 }
-                self.status_from_hook(session_id, status, true).await
+                self.status_from_hook(session_id, status, true, None).await
             } else {
                 self.update_status(session_id, status).await
             }
@@ -798,37 +802,6 @@ impl<'a> HookRows<'a> {
         self.pool
             .transaction(None, async |tx| {
                 tx.query_as(&format!("{SELECT_SESSIONS} {clause}"), parameters)
-                    .await
-            })
-            .await
-            .map_err(DomainError::internal)
-    }
-
-    async fn status_from_hook(&self, session_id: Uuid, status: &str, activity: bool) -> Row {
-        self.pool
-            .transaction(None, async |tx| -> Result<_, TransactionError> {
-                let Some(current) = locked_row(tx, session_id).await? else {
-                    return Ok(None);
-                };
-                let now = Utc::now();
-                if activity && past_revival_horizon(&current, now) {
-                    return Ok(Some(current));
-                }
-                let current_status = current.status.as_deref();
-                if current_status.is_none()
-                    || current_status == Some("deleted")
-                    || (!activity && current_status == Some("expired"))
-                {
-                    return Ok(None);
-                }
-                tx.execute(
-                    "UPDATE sessions SET status = $2, updated_at = $3,
-                    transcript_processed = CASE WHEN $4 THEN FALSE ELSE transcript_processed END,
-                    last_activity = CASE WHEN $4 THEN $3 ELSE last_activity END WHERE id = $1",
-                    &[&session_id, &status, &now, &activity],
-                )
-                .await?;
-                self.updated_status_row(tx, &current, Some(status), now)
                     .await
             })
             .await

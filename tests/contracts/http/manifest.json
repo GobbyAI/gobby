@@ -104,11 +104,11 @@
       "origin": "python"
     },
     "memory": {
-      "parity": "proxy",
+      "parity": "native",
       "origin": "python"
     },
     "projects": {
-      "parity": "proxy",
+      "parity": "native",
       "origin": "python"
     },
     "ai": {
@@ -157,6 +157,14 @@
     },
     "chat": {
       "parity": "proxy",
+      "origin": "python"
+    },
+    "pipelines": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "skills": {
+      "parity": "native",
       "origin": "python"
     }
   }

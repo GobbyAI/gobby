@@ -7,7 +7,9 @@
 //! `gobby_code::node::hub::job_trigger::index_files`, and applies the outcome as Python's
 //! `_flush` does: a run that indexed a file clears the root's backoff; busy files and failed
 //! runs retry after a delay that starts at 1 s and doubles to 30 s; a checkout refusal
-//! suspends the root until its markers, its overlay id or a pending file changes.
+//! suspends the root until its markers, its overlay id or a pending file changes. As Python's
+//! child did, a batch first runs the work earlier runs queued for its root, and deletes a
+//! removed overlay file's versions from the graph.
 //!
 //! Deliberate differences from Python's trigger:
 //! - A batch starts at the next tick instead of the event loop's next turn.
@@ -28,7 +30,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use gobby_code::node::hub::job_trigger::TriggerError;
-use gobby_code::node::hub::job_trigger::{batch_path, overlay_project_id};
+use gobby_code::node::hub::job_trigger::{batch_path, log_line, log_root, overlay_project_id};
 
 use super::child::redact;
 
@@ -169,7 +171,7 @@ impl EditTrigger {
         let Some(file) = batch_path(&root, file) else {
             log::debug!(
                 "Ignoring a code index notification at {} that names no file of the root",
-                root.display()
+                log_root(&root)
             );
             return;
         };
@@ -184,6 +186,11 @@ impl EditTrigger {
             state.clear_backoff();
         }
         state.pending.insert(file);
+    }
+
+    /// Whether a tick at `now` would start a batch.
+    pub fn is_ready(&self, now: Instant) -> bool {
+        self.roots().values().any(|state| state.ready(now))
     }
 
     /// Hands each ready root's pending files to `start`: a root with pending files, no run in
@@ -219,11 +226,7 @@ impl EditTrigger {
     pub fn finish_at(&self, now: Instant, batch: Batch, result: RunResult) {
         let Batch { root, files } = batch;
         if let Err(error) = &result {
-            log::warn!(
-                "Code index edit batch at {}: {}",
-                root.display(),
-                redact(&error.to_string())
-            );
+            log::warn!("{}", batch_warning(&root, error));
         }
         let mut roots = self.roots();
         let state = roots.entry(root.clone()).or_default();
@@ -270,6 +273,16 @@ impl EditTrigger {
         });
         threads
     }
+}
+
+/// The warning a batch at `root` that indexed nothing logs: one line of bounded length,
+/// without credentials. The error is redacted whole and only then cut.
+pub(super) fn batch_warning(root: &Path, error: &TriggerError) -> String {
+    format!(
+        "Code index edit batch at {}: {}",
+        log_root(root),
+        log_line(&redact(&error.to_string()))
+    )
 }
 
 /// A started batch. Dropped without an outcome, by a panic or a thread that never started,

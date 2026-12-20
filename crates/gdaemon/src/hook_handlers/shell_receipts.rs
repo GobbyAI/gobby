@@ -21,12 +21,14 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 mod job_tree;
+mod registration;
 mod store;
 
 #[cfg(test)]
 mod tests;
 
 pub use job_tree::JobTree;
+pub(crate) use registration::HOLD_REGISTRATION;
 pub use store::OwnedPath;
 #[cfg(unix)]
 pub(crate) use store::held_fingerprint;
@@ -371,8 +373,10 @@ fn checkout_root(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// The digest of every changed path in the local checkout `root`, or `None` when they cannot
+/// all be read.
 #[cfg(unix)]
-async fn dirty_digests(root: String) -> anyhow::Result<Option<store::Digests>> {
+pub(crate) async fn dirty_digests(root: String) -> anyhow::Result<Option<store::Digests>> {
     let Ok(checkout) = gobby_core::git_checkout::Checkout::open(Path::new(&root)).await else {
         return Ok(None);
     };
@@ -394,7 +398,7 @@ async fn dirty_digests(root: String) -> anyhow::Result<Option<store::Digests>> {
 }
 
 #[cfg(not(unix))]
-async fn dirty_digests(_root: String) -> anyhow::Result<Option<store::Digests>> {
+pub(crate) async fn dirty_digests(_root: String) -> anyhow::Result<Option<store::Digests>> {
     Ok(None)
 }
 

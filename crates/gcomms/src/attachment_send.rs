@@ -145,12 +145,18 @@ impl PathRefusal {
 /// The route's content cap in UTF-8 bytes: the active value of [`ATTACHMENT_CAP_KEY`], else
 /// the contract default. `None` when neither is a positive integer.
 pub fn attachment_cap(epoch: &ConfigEpoch) -> Option<u64> {
-    let positive = |value: &Value| value.as_u64().filter(|&cap| cap > 0);
+    positive_setting(epoch, ATTACHMENT_CAP_KEY)
+}
+
+/// The active value of `key`, else its contract default. `None` when neither is a positive
+/// integer.
+pub(crate) fn positive_setting(epoch: &ConfigEpoch, key: &str) -> Option<u64> {
+    let positive = |value: &Value| value.as_u64().filter(|&value| value > 0);
     epoch
         .active_values
-        .get(ATTACHMENT_CAP_KEY)
+        .get(key)
         .and_then(positive)
-        .or_else(|| exact_key_default(ATTACHMENT_CAP_KEY).and_then(positive))
+        .or_else(|| exact_key_default(key).and_then(positive))
 }
 
 /// Python's `mimetypes.guess_type(name)[0] or "application/octet-stream"`, over Python's

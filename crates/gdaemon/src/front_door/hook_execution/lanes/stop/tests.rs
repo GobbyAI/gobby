@@ -4,10 +4,11 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_agents::turn::{QueuedPromptObservation, ResumedTool, TurnEvidence, TurnTransition};
 use gobby_core::family::{ConfigEpoch, config_channel};
@@ -288,6 +289,11 @@ fn handles(pool: Arc<Pool>, home: PathBuf, user_home: PathBuf) -> LaneHandles {
         transcripts: Arc::new(
             TranscriptHost::new(Arc::clone(&pool), home.clone()).with_user_home(user_home.clone()),
         ),
+        attention: Arc::new(AttentionStore::new(
+            Arc::clone(&pool),
+            || (Utc::now(), Instant::now()),
+            |_| Box::pin(async {}),
+        )),
         pool,
         home,
         user_home,
@@ -489,6 +495,79 @@ fn the_stop_terminal_maps_each_write_to_one_port_call() -> anyhow::Result<()> {
     })
 }
 
+/// One Claude prompt record consumed from the queue.
+fn queued_record() -> String {
+    format!(
+        "{}\n",
+        json!({
+            "type": "user", "promptSource": "queued", "promptId": "queued-prompt",
+            "timestamp": "2026-01-02T03:04:05Z",
+            "message": {"role": "user", "content": "Queued"},
+        })
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn no_queued_prompt_comes_from_outside_the_claude_folder() -> anyhow::Result<()> {
+    run(PLAIN, async |fixture| {
+        let stop = fixture.stop(&rig([]))?;
+        let terminal = &stop.runtime.terminal;
+        std::fs::write(&fixture.transcript, queued_record())?;
+        let project = fixture.transcript.parent().context("a project folder")?;
+        let elsewhere = fixture.handles.user_home.join("elsewhere");
+        std::fs::rename(project, &elsewhere)?;
+        std::os::unix::fs::symlink(&elsewhere, project)?;
+        assert!(
+            fixture.transcript.is_file(),
+            "the stored path leads to a transcript"
+        );
+        let linked = terminal.queued_prompt(binding()).await.ok().flatten();
+
+        let day = fixture.handles.user_home.join(".codex/sessions/2026/01/02");
+        std::fs::create_dir_all(&day)?;
+        let rollout = day.join("rollout.jsonl");
+        std::fs::write(&rollout, queued_record())?;
+        let path = rollout.to_str().context("a UTF-8 transcript path")?;
+        fixture
+            .pool()
+            .get()
+            .await?
+            .execute(
+                "UPDATE sessions SET transcript_path = $1 WHERE id = $2",
+                &[&path, &SESSION],
+            )
+            .await?;
+        let codex = terminal.queued_prompt(binding()).await.ok().flatten();
+        assert_eq!((linked, codex), (None, None));
+        Ok(())
+    })
+}
+
+/// The Stop lane reads only the transcript itself, so a subagent folder linked out of every root,
+/// which it never walks, hides no queued prompt.
+#[cfg(unix)]
+#[test]
+fn a_subagent_folder_linked_out_of_the_roots_is_never_walked() -> anyhow::Result<()> {
+    run(PLAIN, async |fixture| {
+        let stop = fixture.stop(&rig([]))?;
+        std::fs::write(&fixture.transcript, queued_record())?;
+        let session = fixture.transcript.with_extension("");
+        std::fs::create_dir_all(&session)?;
+        let elsewhere = fixture.handles.user_home.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere)?;
+        std::fs::write(elsewhere.join("agent-a.jsonl"), queued_record())?;
+        std::os::unix::fs::symlink(&elsewhere, session.join("subagents"))?;
+        let expected = QueuedPromptObservation {
+            provider_turn_key: "queued-prompt".into(),
+            submitted_at: DateTime::from_timestamp(1_767_323_045, 0).context("a fixture time")?,
+        };
+        let prompt = stop.runtime.terminal.queued_prompt(binding()).await?;
+        assert_eq!(prompt, Some(expected));
+        Ok(())
+    })
+}
+
 #[test]
 fn the_queued_prompt_comes_from_the_admitted_session_transcript() -> anyhow::Result<()> {
     run(PLAIN, async |fixture| {
@@ -497,17 +576,7 @@ fn the_queued_prompt_comes_from_the_admitted_session_transcript() -> anyhow::Res
         let none = terminal.queued_prompt(binding()).await.ok().flatten();
         assert_eq!(none, None, "a missing transcript holds no queued prompt");
 
-        std::fs::write(
-            &fixture.transcript,
-            format!(
-                "{}\n",
-                json!({
-                    "type": "user", "promptSource": "queued", "promptId": "queued-prompt",
-                    "timestamp": "2026-01-02T03:04:05Z",
-                    "message": {"role": "user", "content": "Queued"},
-                })
-            ),
-        )?;
+        std::fs::write(&fixture.transcript, queued_record())?;
         let expected = QueuedPromptObservation {
             provider_turn_key: "queued-prompt".into(),
             submitted_at: DateTime::from_timestamp(1_767_323_045, 0).context("a fixture time")?,

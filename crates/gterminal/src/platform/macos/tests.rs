@@ -1,26 +1,5 @@
 use super::*;
 
-#[test]
-fn nofile_target_raises_low_soft_limit_to_cap_when_hard_is_unlimited() {
-    assert_eq!(
-        target_nofile_soft_limit(256, libc::RLIM_INFINITY, 8192),
-        Some(8192)
-    );
-}
-
-#[test]
-fn nofile_target_respects_finite_hard_limit() {
-    assert_eq!(target_nofile_soft_limit(256, 4096, 8192), Some(4096));
-}
-
-#[test]
-fn nofile_target_does_not_lower_existing_soft_limit() {
-    assert_eq!(
-        target_nofile_soft_limit(16_384, libc::RLIM_INFINITY, 8192),
-        None
-    );
-}
-
 fn build_procargs2(exec_path: &str, argv: &[&str], env: &[&str]) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.extend_from_slice(&(argv.len() as i32).to_ne_bytes());

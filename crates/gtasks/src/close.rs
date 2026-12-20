@@ -20,6 +20,7 @@ mod definition;
 pub mod envelope;
 mod envelope_git;
 mod inflight;
+pub(crate) mod plain;
 pub(crate) mod repair;
 mod rules;
 mod version_receipts;
@@ -58,6 +59,19 @@ pub struct CloseRequest {
 pub struct Closed {
     pub task_id: String,
     pub closed_ancestors: Vec<String>,
+}
+
+impl Closed {
+    /// What a close of `task_id` answers; `None` is a task that was already closed.
+    fn of(committed: Option<(Self, String)>, task_id: &str) -> Self {
+        committed.map_or_else(
+            || Self {
+                task_id: task_id.to_owned(),
+                closed_ancestors: Vec::new(),
+            },
+            |(closed, _)| closed,
+        )
+    }
 }
 
 /// The evaluator inputs one capture produced. `agent` can hold a plaintext credential, so this
@@ -208,15 +222,8 @@ pub async fn close_task(
     request: &CloseRequest,
     evaluator: &dyn ClosureEvaluator,
 ) -> Result<Closed, CloseRefusal> {
-    Ok(
-        commit_close(pool, request, evaluator, None, async || Ok(()))
-            .await?
-            .map(|(closed, _)| closed)
-            .unwrap_or_else(|| Closed {
-                task_id: request.task_id.clone(),
-                closed_ancestors: Vec::new(),
-            }),
-    )
+    let committed = commit_close(pool, request, evaluator, None, async || Ok(())).await?;
+    Ok(Closed::of(committed, &request.task_id))
 }
 
 async fn commit_close(
@@ -224,6 +231,33 @@ async fn commit_close(
     request: &CloseRequest,
     evaluator: &dyn ClosureEvaluator,
     evidence: Option<&envelope::GitEvidence>,
+    recheck: impl AsyncFnOnce() -> Result<(), CloseRefusal>,
+) -> Result<Option<(Closed, String)>, CloseRefusal> {
+    let terms = Terms {
+        evidence,
+        commit: None,
+        check_protections: true,
+    };
+    commit_close_on(pool, request, evaluator, terms, recheck).await
+}
+
+/// What an explicit close holds apart from its request and the policy facts.
+#[derive(Clone, Copy)]
+struct Terms<'a> {
+    evidence: Option<&'a envelope::GitEvidence>,
+    /// The closing commit, stored without showing it to the policy. Without one, the
+    /// `candidate_commit_sha` fact is stored.
+    commit: Option<&'a str>,
+    /// Refuse a protected task to a caller bound by task protections, at the first capture
+    /// and at the recheck.
+    check_protections: bool,
+}
+
+async fn commit_close_on(
+    pool: &Pool,
+    request: &CloseRequest,
+    evaluator: &dyn ClosureEvaluator,
+    terms: Terms<'_>,
     recheck: impl AsyncFnOnce() -> Result<(), CloseRefusal>,
 ) -> Result<Option<(Closed, String)>, CloseRefusal> {
     let task = validate(request)?;
@@ -244,8 +278,8 @@ async fn commit_close(
             let capture = capture::Capture {
                 request,
                 facts: &facts,
-                check_protections: true,
-                evidence,
+                check_protections: terms.check_protections,
+                evidence: terms.evidence,
                 fence: false,
             };
             let prepared = capture::capture(tx, &capture).await?;
@@ -275,7 +309,9 @@ async fn commit_close(
             request: request.clone(),
             facts,
             explicit: true,
-            evidence: evidence.cloned(),
+            check_protections: terms.check_protections,
+            commit: terms.commit.map(str::to_owned),
+            evidence: terms.evidence.cloned(),
             prepared,
         }],
     };
@@ -301,12 +337,20 @@ async fn commit_close(
     .await
 }
 
-/// Applies the implicit close walk after a CRUD mutation has committed.
+/// The ancestors a vacated parent's walk closed, nearest first, and their committed close time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VacatedClose {
+    pub closed: Vec<String>,
+    pub stamp: String,
+}
+
+/// Applies the implicit close walk after a CRUD mutation has committed. `None` when the walk
+/// closed nothing.
 pub(crate) async fn close_vacated_parent(
     pool: &Pool,
     parent_id: &str,
     evaluator: &dyn ClosureEvaluator,
-) -> Result<(), CloseRefusal> {
+) -> Result<Option<VacatedClose>, CloseRefusal> {
     let mut walk = Walk {
         session: None,
         stamp: None,
@@ -315,11 +359,22 @@ pub(crate) async fn close_vacated_parent(
     walk.collect_ancestors(pool, Some(parent_id.to_owned()), "done", evaluator)
         .await?;
     if walk.levels.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     pool.fenced_transaction(None, async |tx| {
-        walk.replay(tx, false).await?;
-        Ok(())
+        let held = walk.replay(tx, false).await?;
+        // A prospective replay can leave a stamp behind when this one closes nothing.
+        Ok(walk
+            .stamp
+            .take()
+            .filter(|_| held > 0)
+            .map(|stamp| VacatedClose {
+                closed: walk.levels[..held]
+                    .iter()
+                    .map(|level| level.request.task_id.clone())
+                    .collect(),
+                stamp,
+            }))
     })
     .await
 }
@@ -330,6 +385,8 @@ struct Level {
     request: CloseRequest,
     facts: Map<String, Value>,
     explicit: bool,
+    check_protections: bool,
+    commit: Option<String>,
     evidence: Option<envelope::GitEvidence>,
     prepared: PreparedClosure,
 }
@@ -339,7 +396,7 @@ impl Level {
         capture::Capture {
             request: &self.request,
             facts: &self.facts,
-            check_protections: self.explicit,
+            check_protections: self.check_protections,
             evidence: self.evidence.as_ref(),
             fence: false,
         }
@@ -393,6 +450,8 @@ impl Walk {
                 request: ancestor,
                 facts,
                 explicit: false,
+                check_protections: false,
+                commit: None,
                 evidence: None,
                 prepared,
             });
@@ -435,7 +494,7 @@ impl Walk {
                 }
                 return Ok(index);
             }
-            write_close(tx, &level.request, &self.session, &mut self.stamp).await?;
+            write_close(tx, level, &self.session, &mut self.stamp).await?;
         }
         Ok(self.levels.len())
     }
@@ -555,18 +614,21 @@ async fn is_open(tx: &Transaction<'_>, task_id: &str) -> Result<Option<bool>, Cl
 /// first write, when no time is fixed yet, fixes it as its transaction's `now()`.
 async fn write_close(
     tx: &Transaction<'_>,
-    request: &CloseRequest,
+    level: &Level,
     session: &Option<String>,
     stamp: &mut Option<String>,
 ) -> Result<(), CloseRefusal> {
+    let request = &level.request;
     let commits = request
         .prospective_commits
         .as_ref()
         .map(|commits| json!(commits));
-    let candidate = request
-        .facts
-        .get("candidate_commit_sha")
-        .and_then(Value::as_str);
+    let candidate = level.commit.as_deref().or_else(|| {
+        request
+            .facts
+            .get("candidate_commit_sha")
+            .and_then(Value::as_str)
+    });
     let closed_at = tx
         .query_opt(
             "UPDATE tasks
