@@ -32,7 +32,8 @@ use gobby_daemon::front_door::hook_execution::{
     GrokSessionsRoot, HookExecution, ReceiptStore, RulePass, UnboundCheckoutBackend, project_error,
     receipt_store, session_codex_observations,
 };
-use gobby_daemon::front_door::hook_runtime::policy::UnboundActivation;
+use gobby_daemon::front_door::hook_runtime::policy::{SessionActivation, UnboundActivation};
+use gobby_daemon::hook_activation_reconcile::hub::{HubActivationInputs, hub_session_activation};
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
@@ -56,7 +57,9 @@ use gobby_ingress::pipeline::receipt::{PreparedReceipt, ReceiptPreparation, Rece
 use gobby_ingress::project::ProjectError;
 use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_ingress::seams::HandlerError;
+use gobby_sessions::StatusWorker;
 use gobby_sessions::transcript_service::TranscriptHost;
+use gobby_terminals::WorkspaceRead;
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use gobby_workflows::definitions::PermissionDecision;
@@ -542,6 +545,12 @@ struct Parts<D = Recorder> {
     interactions: Option<Arc<dyn Interactions>>,
     /// The broker the lanes broadcast hook frames on.
     broker: BroadcastBroker,
+    /// The worker the lanes send session status notifications to; `None` drops them.
+    status: Option<Arc<StatusWorker>>,
+    /// Whether the rule pass runs the hub's session activation; unbound otherwise.
+    activation: bool,
+    /// The workspace reader serve inserts, which pane label announcements publish through.
+    workspaces: Option<WorkspaceRead>,
 }
 
 impl<D> Parts<D> {
@@ -561,6 +570,9 @@ impl<D> Parts<D> {
             lanes: None,
             interactions: None,
             broker: BroadcastBroker::default(),
+            status: None,
+            activation: false,
+            workspaces: None,
         }
     }
 }
@@ -574,11 +586,28 @@ fn with_receipts(pass: &Arc<Recorder>, receipts: &Arc<Receipts>) -> Parts {
 
 fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution {
     let mut extensions = ContextExtensions::new();
+    let (config_publisher, config) = config_channel(parts.config);
+    // Serve hands the door its lane handles only over the hub pool and the transcript host.
+    let handles = (parts.pool && parts.transcripts)
+        .then(|| seam::handles(hub).ok())
+        .flatten();
     if let Some(driver) = parts.pass {
+        let activation: Arc<dyn SessionActivation> = match (&handles, parts.activation) {
+            // The hub's activation over the lanes' one coordinator, as serve builds it.
+            (Some(handles), true) => hub_session_activation(HubActivationInputs {
+                pool: Arc::clone(&hub.pool),
+                hub: handles.hub,
+                coordinator: Arc::clone(&handles.coordinator),
+                user_home: hub.home.clone(),
+                config: config.clone(),
+                home: hub.home.clone(),
+            }),
+            _ => Arc::new(UnboundActivation),
+        };
         extensions.insert(RulePass {
             driver,
             tools: Arc::new(NativeToolsSlot::default()),
-            activation: Arc::new(UnboundActivation),
+            activation,
         });
     }
     if let Some(port) = parts.codex {
@@ -605,13 +634,13 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
     if let Some(receipts) = parts.receipts {
         extensions.insert(ReceiptStore(receipts));
     }
-    let (config_publisher, config) = config_channel(parts.config);
-    // Serve hands the door its lane handles only over the hub pool and the transcript host.
-    if parts.pool
-        && parts.transcripts
-        && let Ok(handles) = seam::handles(hub)
-    {
+    if let Some(workspaces) = parts.workspaces {
+        extensions.insert(workspaces);
+    }
+    if let Some(handles) = handles {
+        let status = parts.status.unwrap_or_else(|| Arc::clone(&handles.status));
         let handles = LaneHandles {
+            status,
             config: config.clone(),
             publisher: Arc::new(BroadcastBrokerPublisher::new(parts.broker.clone())),
             broker: parts.broker,
@@ -4686,6 +4715,9 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         receipts: None,
         lanes: None,
         interactions: None,
+        status: None,
+        activation: false,
+        workspaces: None,
     };
     let delivery = Delivery::claude(
         "pre-tool-use",

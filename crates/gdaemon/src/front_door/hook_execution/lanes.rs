@@ -96,6 +96,7 @@ pub(super) use project_reads::resolve_project;
 pub use prompt::catalog::installed_catalog;
 pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
+use session_start::StartLane;
 pub use tool::LaneToolServices;
 pub use tool_attribution::LaneShellLedger;
 #[cfg(test)]
@@ -457,6 +458,7 @@ pub struct Lanes {
     receipt_inbox: Option<PathBuf>,
     terminal_repair: TerminalRepair,
     worktree: WorktreeLane,
+    start: StartLane,
 }
 
 impl Lanes {
@@ -464,7 +466,7 @@ impl Lanes {
     pub fn build(handles: LaneHandles, overrides: Option<Arc<dyn LaneOverrides>>) -> Self {
         let swap = overrides.as_deref();
         tool::bind(&handles);
-        session_start::bind(&handles);
+        let start = session_start::bind(&handles);
         let worktree = worktree::bind(&handles);
         continuation::bind(&handles);
         // Attribution schedules its handoffs through this lane's worker handoff.
@@ -540,8 +542,14 @@ impl Lanes {
             turns,
             worker_handoff,
             worktree,
+            start,
             handles,
         }
+    }
+
+    /// The session-start admission lane.
+    pub fn session_start(&self) -> &StartLane {
+        &self.start
     }
 
     pub fn handles(&self) -> &LaneHandles {

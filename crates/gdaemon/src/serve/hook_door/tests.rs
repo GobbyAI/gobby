@@ -37,6 +37,9 @@ async fn served(home: &Path) -> ServedDoor {
                 native_failures: Default::default(),
             },
             tools: NativeToolsSlot::default(),
+            coordinator: Arc::new(
+                gobby_ingress::sessions::coordinator::SessionCoordinator::default(),
+            ),
         },
         &mut Extensions::default(),
     )
