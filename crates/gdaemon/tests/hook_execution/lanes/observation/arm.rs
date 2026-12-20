@@ -358,3 +358,92 @@ fn a_codex_post_model_request_has_no_effect() -> Result<()> {
     assert!(observed(&logs).is_empty(), "{:?}", logs.lines());
     Ok(())
 }
+
+/// The canonical model of the synthetic catalog row, and the alias that names it.
+const CANONICAL: &str = "synthetic-model-1";
+const ALIAS: &str = "synth";
+
+/// `hub` with one catalog row for `provider` (a source wire value): `CANONICAL`, aliased `ALIAS`.
+/// The row lives in this hub's own database.
+fn catalog_hub(provider: &str) -> Result<Hub> {
+    let hub = live_hub(provider)?;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "INSERT INTO provider_model_capabilities
+             (provider, canonical_model, display_name, aliases, generation, provenance)
+         VALUES ($1, $2, 'Synthetic', jsonb_build_array($3::text), 1, '{}')",
+        &[&provider, &CANONICAL, &ALIAS],
+    )?;
+    Ok(hub)
+}
+
+/// Pair 5298 (py _model_observation.py:33-42 reported_model): a model switch that reports an
+/// alias stores the source catalog's canonical model. FAIL at RED: the observation arm's
+/// resolver is unbound, and the alias holds no hyphen, so nothing is stored.
+#[test]
+fn a_model_switch_alias_stores_the_catalog_model() -> Result<()> {
+    let hub = catalog_hub("claude")?;
+    let delivery = claude(
+        &hub,
+        "post-model-switch",
+        "PostModelSwitch",
+        json!({"from_model": "fixture-model-before", "to_model": ALIAS}),
+    );
+
+    let (outcome, logs) = logged(&hub, pass(), &delivery)?;
+
+    assert!(outcome.is_ok(), "the door answers: {outcome:?}");
+    assert_eq!(
+        stored_model(&hub)?.as_deref(),
+        Some(CANONICAL),
+        "{:?}",
+        logs.lines()
+    );
+    Ok(())
+}
+
+/// Pair 5298 (py _observation.py before_model through reported_model): a later AGY invocation,
+/// which AGY reports as BeforeModel, resolves its alias the same way. FAIL at RED, as above.
+#[test]
+fn a_later_agy_invocation_alias_stores_the_catalog_model() -> Result<()> {
+    let hub = catalog_hub("agy")?;
+    let delivery = agy_later_invocation(&hub, ALIAS);
+
+    let (outcome, logs) = logged(&hub, pass(), &delivery)?;
+
+    assert!(outcome.is_ok(), "the door answers: {outcome:?}");
+    assert_eq!(
+        stored_model(&hub)?.as_deref(),
+        Some(CANONICAL),
+        "{:?}",
+        logs.lines()
+    );
+    Ok(())
+}
+
+/// Pair 5298 guard (py _model_observation.py:40-42): a name the catalog does not know and that
+/// holds no hyphen is no model id, so the session keeps the model it had. PASS at RED and after.
+#[test]
+fn a_model_switch_to_an_unknown_alias_keeps_the_stored_model() -> Result<()> {
+    let hub = catalog_hub("claude")?;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "UPDATE sessions SET model = 'fixture-model-before' WHERE id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    let delivery = claude(
+        &hub,
+        "post-model-switch",
+        "PostModelSwitch",
+        json!({"from_model": "fixture-model-before", "to_model": "default"}),
+    );
+
+    let (outcome, logs) = logged(&hub, pass(), &delivery)?;
+
+    assert!(outcome.is_ok(), "the door answers: {outcome:?}");
+    assert_eq!(
+        stored_model(&hub)?.as_deref(),
+        Some("fixture-model-before"),
+        "{:?}",
+        logs.lines()
+    );
+    Ok(())
+}
