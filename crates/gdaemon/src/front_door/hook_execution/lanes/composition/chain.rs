@@ -8,21 +8,21 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapters::capabilities::hook_supports_model_context;
+use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::health::{HealthMonitor, HealthStatus};
 use gobby_ingress::pipeline::ordering::{
     AdmittedDelivery, HookCallerScope, HookManager, ResponseObservers,
 };
 use gobby_ingress::pipeline::project::{ProjectCheckout, ProjectReads, ProjectSession};
-use gobby_ingress::seams::{HandlerError, HookHandlers, PendingContextError};
-use gobby_ingress::sessions::activation::DeferredMaterialization;
+use gobby_ingress::seams::{HandlerError, HookHandlers};
 use gobby_ingress::sessions::lookup::{BindingRow, TerminalChecks};
 use gobby_sessions::hook_rows::HookRows;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot,
-    PassProject, RuleDriver, SessionBinding,
+    PassProject, RuleDriver,
 };
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
@@ -33,10 +33,12 @@ use uuid::Uuid;
 
 use super::super::super::{RulePass, row_binding};
 use super::super::Lanes;
+use super::super::session_start::deferred_startup;
 use super::DeliveryOwners;
 use super::native::DoorHandlers;
 use crate::front_door::hook_runtime::helper_queries::HookRuleHelperQueries;
 use crate::front_door::hook_runtime::policy::reconcile_ahead;
+use crate::hook_deferred_activation::StartupAdmission;
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_rule_queries::HookRuleSessionQueries;
 
@@ -83,27 +85,18 @@ impl TerminalChecks for UnboundTerminal {
     }
 }
 
-/// No deferred activation: a session the dispatch has just registered is activated by nothing,
-/// and its hook runs its pass as an ordinary one. #26898 binds the hub's deferred service.
-pub(in crate::front_door::hook_execution) struct UnboundDeferral;
+/// The help routing of a delivery that carries no prompt: the deferred start consults routing
+/// only for a prompt, so nothing here is ever asked.
+struct NotAPrompt;
 
-impl DeferredMaterialization for UnboundDeferral {
-    fn has_deferred_help_activation<'a>(&'a self, _event: &'a HookEvent) -> BoxFut<'a, bool> {
-        Box::pin(async { false })
+impl HelpRouting for NotAPrompt {
+    fn help_prefix(&self, _prompt: &str) -> Option<String> {
+        None
     }
 
-    fn activate<'a>(
-        &'a self,
-        _event: &'a mut HookEvent,
-        _binding: Option<&'a SessionBinding>,
-        _deadline: Instant,
-    ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
-        Box::pin(async { Ok(None) })
+    fn rewrite_skill_expansion(&self, _expansion: &SkillExpansion<'_>) -> Option<String> {
+        None
     }
-
-    fn report_activation_error(&self, _error: &HandlerError) {}
-
-    fn report_flush_error(&self, _error: &PendingContextError) {}
 }
 
 /// The door resolves the project before it dispatches, so the dispatch reads none. A read that
@@ -251,10 +244,9 @@ struct LivePass {
 
 /// The delivery's rule driver as the dispatcher calls it: it lends the door's session helpers
 /// and keeps the live event's staged effects for the door's receipt step. The dispatcher has no
-/// receipt owner, and it refuses a delivery whose effects no receipt would carry. A replayed
-/// event's effects stay in its outcome, so that refusal still covers them. An owner that stages
-/// effects outside the rule pass (deferred activation, first-turn discovery) must add them to
-/// the same held set when it binds.
+/// receipt owner: it hands the door what the delivery staged outside this pass (a deferred
+/// start, first-turn discovery), and the door settles both in its one receipt. A replayed
+/// event's effects stay in its outcome, so the dispatcher's refusal still covers them.
 ///
 /// The dispatcher also refuses a handler that fails after effects were staged, which it cannot
 /// see here; [`CheckedHandlers`] keeps that case an error.
@@ -275,20 +267,32 @@ struct HeldEffects<'a> {
 }
 
 impl HeldEffects<'_> {
-    /// Settles which session the live rules run for. The door's own row stands, and a session
-    /// the dispatcher picked is adopted only where the door lets it. Any other pick runs the
+    /// Whether this delivery may run for `session`: the door's own row, or, where the door bound
+    /// none and lets the dispatcher pick, a row on this hub, which the door then keeps as picked.
+    /// A pick the door may adopt that is not a hub row refuses the delivery.
+    async fn admit(&self, session: Uuid) -> Result<bool, DriverError> {
+        if Some(session) == self.bound {
+            return Ok(true);
+        }
+        if !self.adopts {
+            return Ok(false);
+        }
+        let row = self.rows.get(session).await;
+        let row = row
+            .map_err(|_| DriverError::InputUnavailable)?
+            .filter(|row| row.machine_id == self.hub)
+            .ok_or(DriverError::InputUnavailable)?;
+        let _ = self.picked.set(row);
+        Ok(true)
+    }
+
+    /// Settles which session the live rules run for, by [`Self::admit`]. Any other pick runs the
     /// rules for no session, so nothing is written for it.
     async fn settle_session(&self, input: &mut DriverInput<'_>) -> Result<(), DriverError> {
-        let Some(session) = input.session_id.filter(|id| Some(*id) != self.bound) else {
+        let Some(session) = input.session_id else {
             return Ok(());
         };
-        if self.adopts {
-            let row = self.rows.get(session).await;
-            let row = row
-                .map_err(|_| DriverError::InputUnavailable)?
-                .filter(|row| row.machine_id == self.hub)
-                .ok_or(DriverError::InputUnavailable)?;
-            let _ = self.picked.set(row);
+        if self.admit(session).await? {
             return Ok(());
         }
         input.session_id = None;
@@ -296,6 +300,19 @@ impl HeldEffects<'_> {
         input.event.metadata.remove("_platform_session_id");
         input.event.metadata.remove("_platform_session_machine");
         Ok(())
+    }
+}
+
+/// A deferred start runs only for a session the live pass would run for.
+impl StartupAdmission for HeldEffects<'_> {
+    fn admits(&self, session: Uuid) -> BoxFut<'_, Result<bool, HandlerError>> {
+        Box::pin(async move {
+            self.admit(session)
+                .await
+                .map_err(|error| HandlerError::SeamUnavailable {
+                    message: format!("deferred start admission: {error:?}"),
+                })
+        })
     }
 }
 
@@ -560,6 +577,25 @@ impl Lanes {
             live: &held.live,
         };
         let transcript = self.compaction.transcript();
+        // A deferred start runs on the delivery's own driver and webhooks, within its one budget.
+        // Only a prompt's start asks whether it is a help prompt, so only a prompt reads the
+        // installed routing, as enrichment does.
+        let help: Arc<dyn HelpRouting + Send + Sync> =
+            if event.event_type == HookEventType::BeforeAgent {
+                self.help_routing().await
+            } else {
+                Arc::new(NotAPrompt)
+            };
+        let startup = deferred_startup(
+            &self.handles,
+            Arc::clone(&pass.driver),
+            Arc::clone(&pass.tools),
+            self.webhooks(),
+            help,
+            self.agent_instructions(),
+            self.startup_claim_commit(),
+        );
+        let deferral = startup.for_delivery(&held, &webhooks, &held);
         let mut composition = self.composition(DeliveryOwners {
             rows,
             project: PassProject::Project(project),
@@ -568,7 +604,7 @@ impl Lanes {
             project_reads: &PinnedProject,
             health: &UnboundHealth,
             transcript: &*transcript,
-            deferred: &UnboundDeferral,
+            deferred: &deferral,
             handlers: &handlers,
             rules: &held,
             mcp_registry: None,
@@ -581,8 +617,9 @@ impl Lanes {
             live: &held.live,
         };
         composition.observers = &observers;
+        let mut carried = StagedEffects::default();
         let response = composition
-            .dispatch(
+            .dispatch_carrying(
                 manager,
                 AdmittedDelivery {
                     event,
@@ -597,17 +634,99 @@ impl Lanes {
                     deadline,
                     admission,
                 },
+                &mut carried,
             )
             .await;
         let pass = std::mem::take(&mut *held.live.lock().unwrap_or_else(PoisonError::into_inner));
         if pass.handler_failed {
             return Err(DispatchError::Rule(DriverError::SeamUnavailable));
         }
+        let response = response?;
+        let session = receipt_session(pass.session, deferral.started(), &carried)?;
         Ok(Dispatched {
-            response: response?,
-            staged: pass.staged,
-            session: pass.session,
+            response,
+            // The startup pass staged first; the delivery's own effects win.
+            staged: carried.merge(&pass.staged),
+            session,
             exported: pass.exported,
         })
+    }
+}
+
+/// The session a delivery's one receipt goes to: its live pass's, or that of the deferred start
+/// that ended the delivery before it (hook_manager.py:484-506). Two sessions in one delivery, or
+/// startup effects no receipt would carry, refuse it, so nothing staged is dropped.
+fn receipt_session(
+    live: Option<Uuid>,
+    start: Option<Uuid>,
+    carried: &StagedEffects,
+) -> Result<Option<Uuid>, DispatchError> {
+    let session = match (live, start) {
+        (Some(live), Some(start)) if live != start => None,
+        (live, start) => Some(live.or(start)),
+    };
+    match session {
+        Some(None) if *carried != StagedEffects::default() => None,
+        session => session,
+    }
+    .ok_or(DispatchError::Rule(DriverError::SeamUnavailable))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIVE: Uuid = Uuid::from_u128(1);
+    const START: Uuid = Uuid::from_u128(2);
+
+    fn startup() -> StagedEffects {
+        StagedEffects {
+            session_variables: Some(json!({"startup_marker": 1})),
+            ..StagedEffects::default()
+        }
+    }
+
+    fn refused(outcome: Result<Option<Uuid>, DispatchError>) -> bool {
+        matches!(
+            outcome,
+            Err(DispatchError::Rule(DriverError::SeamUnavailable))
+        )
+    }
+
+    #[test]
+    fn two_sessions_in_one_delivery_refuse_it() {
+        assert!(refused(receipt_session(
+            Some(LIVE),
+            Some(START),
+            &startup()
+        )));
+        assert!(refused(receipt_session(
+            Some(LIVE),
+            Some(START),
+            &StagedEffects::default()
+        )));
+    }
+
+    #[test]
+    fn startup_effects_with_no_session_refuse_and_are_never_dropped() {
+        assert!(refused(receipt_session(None, None, &startup())));
+    }
+
+    #[test]
+    fn the_receipt_goes_to_the_live_pass_or_the_start_that_ended_the_delivery() {
+        let none = StagedEffects::default();
+        assert!(matches!(
+            receipt_session(Some(LIVE), Some(LIVE), &startup()),
+            Ok(Some(LIVE))
+        ));
+        assert!(matches!(
+            receipt_session(None, Some(START), &startup()),
+            Ok(Some(START))
+        ));
+        assert!(matches!(
+            receipt_session(Some(LIVE), None, &none),
+            Ok(Some(LIVE))
+        ));
+        assert!(matches!(receipt_session(None, None, &none), Ok(None)));
     }
 }
