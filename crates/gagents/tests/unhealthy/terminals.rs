@@ -82,6 +82,54 @@ fn a_run_whose_dead_terminal_the_pass_never_asked_about_is_left() {
     });
 }
 
+/// R1 (sec-23402-5140-R1): a terminal the pass never asked about may belong to a spawn still in
+/// doubt, so it is held on every path, not only the dead-terminal one. A run on such a
+/// terminal still ends on its own verdict (its process exited, or its timeout passed), but
+/// that terminal's row is never exited. The control, the same run on a terminal the pass
+/// asked about, has its row exited.
+#[test]
+fn a_run_that_ends_on_a_terminal_the_pass_never_asked_about_leaves_its_row_live() {
+    fixture(async |world| {
+        let with_pid = |pid| Seed {
+            pid: Some(pid),
+            ..healthy()
+        };
+        let unasked_exited = world.run(1, with_pid(4_101)).await;
+        let unasked_expired = world.run(2, expired()).await;
+        let asked_exited = world.run(3, with_pid(4_103)).await;
+        for run in [unasked_exited, unasked_expired, asked_exited] {
+            world.terminal(run, Pane::new(Presence::Here)).await;
+        }
+
+        let pass = world
+            .pass_checking(
+                &mut UnhealthySweep::default(),
+                &[],
+                &[terminal_of(asked_exited)],
+            )
+            .await;
+
+        assert_eq!(
+            pass.ended,
+            vec![unasked_exited, unasked_expired, asked_exited]
+        );
+        for (run, status, reason) in [
+            (unasked_exited, "error", "PID 4101 exited unexpectedly"),
+            (unasked_expired, "timeout", TIMED_OUT),
+            (asked_exited, "error", "PID 4103 exited unexpectedly"),
+        ] {
+            let stored = world.stored(run).await;
+            assert_eq!(
+                (stored.status.as_str(), stored.error),
+                (status, ended_for(reason))
+            );
+        }
+        assert_eq!(world.terminal_state(unasked_exited).await, "live");
+        assert_eq!(world.terminal_state(unasked_expired).await, "live");
+        assert_eq!(world.terminal_state(asked_exited).await, "exited");
+    });
+}
+
 #[test]
 fn a_run_past_its_own_timeout_is_stopped_and_times_out() {
     fixture(async |world| {
