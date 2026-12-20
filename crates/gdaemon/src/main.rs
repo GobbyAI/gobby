@@ -254,8 +254,8 @@ fn active_epoch(database_url: &str, gobby_home: &Path) -> Result<ConfigEpoch, Ch
         let pool = Pool::build(
             database_url,
             PoolSettings {
-                max_size: 1,
-                application_name: "gobby-transcript-check".into(),
+                max_size: 2,
+                application_name: "gobby-gdaemon-transcript-check".into(),
                 acquire_timeout: Duration::from_secs(5),
             },
         )
