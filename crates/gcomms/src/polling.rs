@@ -56,6 +56,15 @@ pub trait InboundSink: Send + Sync {
 
     /// A poll found nothing new: deliver what waits for the channel's operator.
     fn idle<'a>(&'a self, channel_name: &'a str) -> BoxFut<'a, Result<(), SinkError>>;
+
+    /// Drain only for the channel identity selected by the poll owner.
+    fn idle_verified<'a>(
+        &'a self,
+        _channel_name: &'a str,
+        _channel_id: uuid::Uuid,
+    ) -> BoxFut<'a, Result<(), SinkError>> {
+        Box::pin(async { Err("verified idle storage unavailable".into()) })
+    }
 }
 
 /// The channels' poll loops. A failed poll backs off from `backoff.base`, doubling up to
@@ -79,6 +88,18 @@ impl PollingManager {
             backoff,
             loops: Mutex::default(),
         }
+    }
+
+    /// Start polls for the selected channel and its connected adapter.
+    pub fn start_verified_polling(
+        &self,
+        channel_name: &str,
+        _channel_id: uuid::Uuid,
+        adapter: Arc<dyn ChannelAdapter>,
+        interval: Option<Duration>,
+    ) -> bool {
+        // Keep the existing poll behavior until the verified identity is carried through it.
+        self.start_polling(channel_name, adapter, interval)
     }
 
     fn loops(&self) -> MutexGuard<'_, HashMap<String, JoinHandle<()>>> {

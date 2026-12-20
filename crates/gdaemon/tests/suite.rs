@@ -116,6 +116,8 @@ mod child_watchdog;
 mod cli_contract;
 
 #[cfg(unix)]
+mod comms_activation_lifecycle;
+#[cfg(unix)]
 mod comms_send_ops;
 
 #[path = "compare.rs"]
