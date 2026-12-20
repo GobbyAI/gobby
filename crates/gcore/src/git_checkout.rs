@@ -9,6 +9,7 @@
 //! directory, which links only the verified store's packs and loose fan-out and holds no
 //! alternates, and the seam returns counts, booleans and names only, never object content.
 
+mod changes;
 mod snapshot;
 
 use std::borrow::Cow;
@@ -22,6 +23,8 @@ use tokio::process::Command;
 
 use crate::files_home::Identity;
 use crate::git_child::{run_git_in_held_directory, run_git_in_held_directory_capped};
+
+pub use changes::ChangedPath;
 
 /// The status family's deadline, as Python's worktree status gives each command.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -92,23 +95,9 @@ impl Checkout {
     pub async fn dirty_paths(&self) -> Result<(File, Vec<String>), Unavailable> {
         let stdout = self.porcelain_status("--untracked-files=all").await?;
         let root = self.root.try_clone().map_err(|_| Unavailable)?;
-        if stdout.is_empty() {
-            return Ok((root, Vec::new()));
-        }
-        let paths = stdout
-            .strip_suffix(b"\0")
-            .ok_or(Unavailable)?
-            .split(|&byte| byte == 0)
-            .map(|record| {
-                let path = record
-                    .get(3..)
-                    .filter(|path| !path.is_empty())
-                    .ok_or(Unavailable)?;
-                if record[2] != b' ' {
-                    return Err(Unavailable);
-                }
-                String::from_utf8(path.to_vec()).map_err(|_| Unavailable)
-            })
+        let paths = changes::status_records(&stdout)?
+            .into_iter()
+            .map(|change| String::from_utf8(change.path).map_err(|_| Unavailable))
             .collect::<Result<_, _>>()?;
         Ok((root, paths))
     }
@@ -343,34 +332,13 @@ impl Checkout {
         Ok(output)
     }
 
-    /// Git with nothing inherited: no environment, no system or global config, and the
-    /// snapshot as its repository, so the checkout's own config is never read.
+    /// [`clean_git`] with the snapshot as its repository, so the checkout's own config is never
+    /// read.
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new("git");
+        let mut command = clean_git();
         command
-            .env_clear()
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_DIR", self.snapshot.path())
             .env("GIT_WORK_TREE", ".")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args([
-                "--no-optional-locks",
-                "--no-replace-objects",
-                "--literal-pathspecs",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.attributesFile=/dev/null",
-                "-c",
-                "core.useReplaceRefs=false",
-            ])
             .args(args);
         command
     }
@@ -383,6 +351,34 @@ impl Checkout {
             && snapshot::path_identity(&self.objects).ok() == Some(self.objects_identity);
         same.then_some(()).ok_or(Unavailable)
     }
+}
+
+/// Git with nothing inherited: no environment, and no system or global config.
+fn clean_git() -> Command {
+    let mut command = Command::new("git");
+    command
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "--no-optional-locks",
+            "--no-replace-objects",
+            "--literal-pathspecs",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-c",
+            "core.useReplaceRefs=false",
+        ]);
+    command
 }
 
 /// The characters Python's `str.splitlines` breaks a line at, besides `\n`.

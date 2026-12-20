@@ -1135,6 +1135,51 @@ fn assert_commit_metadata_contract() -> anyhow::Result<()> {
     }));
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn commit_parents_are_read_without_signature_display() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temporary = tempfile::tempdir()?;
+    let marker = temporary.path().join("marker");
+    let signer = temporary.path().join("signer");
+    let script = format!(
+        "#!/bin/sh\ncat > /dev/null\necho ran >> '{}'\n\
+         printf '\\n[GNUPG:] SIG_CREATED \\n' >&2\n\
+         echo '-----BEGIN PGP SIGNATURE-----'\n",
+        marker.display()
+    );
+    std::fs::write(&signer, script)?;
+    std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755))?;
+
+    let repo = temporary.path().join("repo");
+    std::fs::create_dir(&repo)?;
+    initialize_repo(&repo)?;
+    for (name, value) in [
+        ("gpg.program", signer.to_string_lossy().as_ref()),
+        ("commit.gpgSign", "true"),
+        ("log.showSignature", "true"),
+    ] {
+        git(&repo, &["config", name, value])?;
+    }
+    std::fs::write(repo.join("file.txt"), "one\n")?;
+    git(&repo, &["add", "file.txt"])?;
+    let root = commit(&repo, "root")?;
+    std::fs::write(repo.join("file.txt"), "two\n")?;
+    git(&repo, &["add", "file.txt"])?;
+    let signed = commit(&repo, "signed")?;
+    std::fs::remove_file(&marker)?;
+    git(&repo, &["show", "-s", "--format=%P", &signed])?;
+    anyhow::ensure!(marker.exists(), "plain git show runs the program");
+    std::fs::remove_file(&marker)?;
+
+    let snapshot = provenance::load_commit_binding(&repo, &signed);
+    assert!(!marker.exists(), "the program ran");
+    assert_eq!(snapshot?.parent_oids, [root]);
+    Ok(())
+}
+
 #[test]
 fn hybrid_search_reports_union_truncation() -> anyhow::Result<()> {
     let (temporary, binding) = source_repo()?;

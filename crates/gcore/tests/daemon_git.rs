@@ -265,6 +265,165 @@ async fn git_argv_cwd_and_env_match_python() {
     assert_eq!(value(&env, GIT_OPTIONAL_LOCKS_ENV), Some("0"));
 }
 
+/// A repository with one added file, whose configuration names a file monitor program that
+/// leaves a marker when it runs.
+struct MonitorRepo {
+    _temp: tempfile::TempDir,
+    repo: PathBuf,
+    monitor: PathBuf,
+    marker: PathBuf,
+}
+
+impl MonitorRepo {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let base = temp.path().canonicalize().expect("temp path");
+        let fixture = Self {
+            _temp: temp,
+            repo: base.join("repo"),
+            monitor: base.join("monitor"),
+            marker: base.join("marker"),
+        };
+        let script = format!(
+            "#!/bin/sh\necho ran >> '{}'\nprintf 'token\\0/\\0'\n",
+            fixture.marker.display()
+        );
+        std::fs::write(&fixture.monitor, script).expect("monitor");
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&fixture.monitor, executable).expect("chmod");
+        std::fs::create_dir(&fixture.repo).expect("repo dir");
+        std::fs::write(fixture.repo.join("tracked.txt"), "one\n").expect("tracked file");
+        let monitor = fixture.monitor.to_str().expect("UTF-8 path");
+        fixture.plain(&["init", "--quiet"], &[]);
+        fixture.plain(&["config", "core.fsmonitor", monitor], &[]);
+        fixture.plain(&["add", "tracked.txt"], &[]);
+        fixture
+    }
+
+    fn plain(&self, args: &[&str], vars: &[(&str, &str)]) {
+        let output = std::process::Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").expect("PATH"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(vars.iter().copied())
+            .arg("-C")
+            .arg(&self.repo)
+            .args(args)
+            .output()
+            .expect("fixture git");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+
+    /// Plain Git's own status, and whether it ran the monitor.
+    fn plain_status_runs_monitor(&self, vars: &[(&str, &str)]) -> bool {
+        let _ = std::fs::remove_file(&self.marker);
+        self.plain(&["status", "--porcelain"], vars);
+        self.marker.exists()
+    }
+
+    /// `args` through `DaemonGit` with `vars`, first inherited and then explicit: the exit code
+    /// and output, and whether the monitor ran.
+    async fn runs(&self, args: &[&str], vars: &[(&str, &str)]) -> [(Option<i32>, String, bool); 2] {
+        let path = std::env::var("PATH").expect("UTF-8 PATH");
+        let mut env = vec![("PATH", path.as_str()), ("GIT_CONFIG_NOSYSTEM", "1")];
+        env.extend_from_slice(vars);
+        let git = DaemonGit::with_environment(env.clone());
+        let mut runs = Vec::new();
+        for explicit in [false, true] {
+            let _ = std::fs::remove_file(&self.marker);
+            let mut request = request(&self.repo, args, LONG);
+            if explicit {
+                request = request.with_env(env.clone());
+            }
+            let (code, stdout) = match git.run(request).await {
+                GitOutcome::Exited { code, stdout, .. } => {
+                    (Some(code), String::from_utf8_lossy(&stdout).into_owned())
+                }
+                outcome => (None, format!("{outcome:?}")),
+            };
+            runs.push((code, stdout, self.marker.exists()));
+        }
+        runs.try_into().expect("two runs")
+    }
+}
+
+fn answered(stdout: &str) -> [(Option<i32>, String, bool); 2] {
+    [(); 2].map(|()| (Some(0), stdout.to_owned(), false))
+}
+
+const ADDED: &str = "A  tracked.txt\n";
+
+/// Configuration the environment already carries still applies.
+#[tokio::test]
+async fn git_overrides_the_repository_file_monitor() {
+    let repo = MonitorRepo::new();
+    assert!(repo.plain_status_runs_monitor(&[]));
+    let vars = [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "fixture.kept"),
+        ("GIT_CONFIG_VALUE_0", "yes"),
+    ];
+    let kept = repo.runs(&["config", "--get", "fixture.kept"], &vars).await;
+    assert_eq!(kept, answered("yes\n"));
+    let status = repo.runs(&["status", "--porcelain"], &vars).await;
+    assert_eq!(status, answered(ADDED));
+}
+
+/// Git applies `GIT_CONFIG_PARAMETERS` after the `GIT_CONFIG_COUNT` entries.
+#[tokio::test]
+async fn git_overrides_a_file_monitor_in_inherited_parameters() {
+    let repo = MonitorRepo::new();
+    let parameters = format!("'core.fsmonitor'='{}'", repo.monitor.display());
+    let parameters = ("GIT_CONFIG_PARAMETERS", parameters.as_str());
+    assert!(repo.plain_status_runs_monitor(&[
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
+        ("GIT_CONFIG_VALUE_0", "false"),
+        parameters,
+    ]));
+    let status = repo.runs(&["status", "--porcelain"], &[parameters]).await;
+    assert_eq!(status, answered(ADDED));
+}
+
+#[tokio::test]
+async fn git_overrides_the_repository_signature_display() {
+    let repo = MonitorRepo::new();
+    let signer = repo.monitor.with_file_name("signer");
+    let script = format!(
+        "#!/bin/sh\ncat > /dev/null\necho ran >> '{}'\n\
+         printf '\\n[GNUPG:] SIG_CREATED \\n' >&2\n\
+         echo '-----BEGIN PGP SIGNATURE-----'\n",
+        repo.marker.display()
+    );
+    std::fs::write(&signer, script).expect("signer");
+    let executable = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(&signer, executable).expect("chmod");
+    let signer = signer.to_str().expect("UTF-8 path");
+    for (name, value) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.invalid"),
+        ("gpg.program", signer),
+        ("log.showSignature", "true"),
+    ] {
+        repo.plain(&["config", name, value], &[]);
+    }
+    repo.plain(&["commit", "--quiet", "-S", "-m", "signed"], &[]);
+    let log = ["log", "-1", "--format=%s"];
+    let _ = std::fs::remove_file(&repo.marker);
+    repo.plain(&log, &[]);
+    assert!(repo.marker.exists(), "the fixture program works");
+
+    assert_eq!(repo.runs(&log, &[]).await, answered("signed\n"));
+}
+
+#[tokio::test]
+async fn git_replaces_an_invalid_inherited_configuration_count() {
+    let repo = MonitorRepo::new();
+    let vars = [("GIT_CONFIG_COUNT", "many")];
+    let status = repo.runs(&["status", "--porcelain"], &vars).await;
+    assert_eq!(status, answered(ADDED));
+}
+
 #[tokio::test]
 async fn git_index_runner_overlays_only_the_inherited_index() {
     let fx = Fixture::new();

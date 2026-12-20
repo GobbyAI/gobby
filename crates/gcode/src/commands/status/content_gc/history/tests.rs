@@ -245,6 +245,42 @@ fn recent_ancestor_behind_old_tip_stays_protected() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn recent_trees_are_read_without_signature_display() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let programs = tempfile::tempdir().expect("create programs folder");
+    let marker = programs.path().join("marker");
+    let signer = programs.path().join("signer");
+    let script = format!(
+        "#!/bin/sh\ncat > /dev/null\necho ran >> '{}'\n\
+         printf '\\n[GNUPG:] SIG_CREATED \\n' >&2\n\
+         echo '-----BEGIN PGP SIGNATURE-----'\n",
+        marker.display()
+    );
+    std::fs::write(&signer, script).expect("write signer");
+    std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let repo = Repo::init(&[]);
+    let signer = signer.to_str().expect("utf-8 path");
+    repo.git(&["config", "gpg.format", "openpgp"]);
+    repo.git(&["config", "gpg.program", signer]);
+    repo.git(&["config", "log.showSignature", "true"]);
+    repo.write("keep.txt", "kept\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-q", "-S", "-m", "signed"]);
+    std::fs::remove_file(&marker).expect("signing ran the program");
+    repo.git(&["log", "--format=%T"]);
+    std::fs::remove_file(&marker).expect("plain git log runs the program");
+
+    assert_eq!(
+        protected(&repo, &["keep.txt"]),
+        BTreeSet::from([pair("keep.txt", "kept\n")]),
+    );
+    assert!(!marker.exists(), "the program ran");
+}
+
 #[test]
 fn nested_root_protects_root_relative_paths() {
     let repo = Repo::init(&[]);

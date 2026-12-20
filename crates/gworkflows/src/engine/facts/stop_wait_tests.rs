@@ -14,6 +14,7 @@ use crate::engine::facts::reads::{
     PathOwners, StopSessionRow, UnclaimedFoundWorkRow,
 };
 use crate::engine::observers::Read;
+use crate::engine::{CheckoutChanges, git_changed_paths, git_conflicted_paths};
 use crate::evidence::{TranscriptEvidenceReads, TranscriptScope};
 use crate::seams::PathKind;
 
@@ -63,6 +64,21 @@ impl FactReads for FakeReads<'_> {
         _timeout: Duration,
     ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
         Box::pin(async { panic!("stop wait facts must not call Git") })
+    }
+
+    fn changed_paths<'a>(
+        &'a self,
+        cwd: &'a str,
+        changes: CheckoutChanges<'a>,
+    ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
+        Box::pin(git_changed_paths(self, cwd, changes))
+    }
+
+    fn conflicted_paths<'a>(
+        &'a self,
+        root: &'a str,
+    ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
+        Box::pin(git_conflicted_paths(self, root))
     }
 
     fn main_checkout_target<'a>(
