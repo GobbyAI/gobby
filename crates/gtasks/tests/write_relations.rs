@@ -329,8 +329,8 @@ fn dependency_routes_resolve_blockers_in_the_tasks_project() -> Result<()> {
         ensure!(
             edge["created_at"]
                 .as_str()
-                .is_some_and(|time| time.ends_with('Z')),
-            "HTTP created_at is not UTC Z: {}",
+                .is_some_and(|time| time.ends_with("+00:00")),
+            "HTTP created_at is not Python's UTC +00:00: {}",
             edge["created_at"]
         );
         Ok(())

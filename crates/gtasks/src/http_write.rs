@@ -369,14 +369,13 @@ pub(super) async fn add_edge(
                 }
                 other => internal(other),
             })?;
-        let mut row = json!({
+        let row = json!({
             "id": edge.id,
             "task_id": edge.task_id,
             "depends_on": edge.depends_on,
             "dep_type": edge.dep_type.as_str(),
             "created_at": edge.created_at,
         });
-        zulu_times(&mut row);
         Ok::<_, Failure>(row)
     };
     match write.await {
