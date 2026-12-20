@@ -1204,9 +1204,10 @@ mod saved_results {
     /// again, tries to take it: tokio hands a released permit to a queued acquire at once
     /// (batch_semaphore.rs add_permits_locked), so finding none is the event that this
     /// execution was queued. A permit still free is taken back and polling goes on. An
-    /// execution that finishes first took none, since none was free. Every branch leaves no
-    /// permit free: the one handed over comes back when the execution ends and is taken back.
-    /// A queued execution that outlives its budget fails naming the step it was still on.
+    /// execution that finishes first took none, since none was free. Every branch that finishes
+    /// leaves no permit free: the one handed over comes back when the execution ends and is
+    /// taken back. A queued execution that outlives its budget fails with what was observed
+    /// at that moment; a permit it still holds stays with it, and that error ends the test.
     async fn waits_for_a_permit(
         binding: &HookExecution,
         delivery: &Delivery,
@@ -1234,11 +1235,11 @@ mod saved_results {
                     let event = Instant::now();
                     let outcome = execution.await;
                     if outcome.is_err() {
-                        let pending = after_the_permit(permits, pool, event);
+                        let observed = after_the_permit(permits, pool, event);
                         if let Ok(free) = permits.try_acquire() {
                             free.forget();
                         }
-                        bail!("the delivery outlived its budget after its permit: {pending}");
+                        bail!("the delivery outlived its budget after its permit: {observed}");
                     }
                     break outcome.map(|outcome| (true, outcome));
                 }
@@ -1258,22 +1259,16 @@ mod saved_results {
         Ok(queued)
     }
 
-    /// The step a queued execution was still on when its budget ran out, read while it is
-    /// still alive: the blocking transcript step holds its permit until it returns
-    /// (transcript_service.rs blocking_step), and a hub pool acquire counts as waiting until
-    /// it returns. Only this execution runs, so either one is its own.
+    /// What one reading shows when a queued execution's budget runs out, taken while it is
+    /// still alive: whether the permit handed over is still out, and the hub pool's counters.
+    /// It names no step; only this execution runs, so the counters are its own.
     fn after_the_permit(permits: &Semaphore, pool: &Pool, event: Instant) -> String {
         let status = pool.status();
-        let step = if permits.available_permits() == 0 {
-            "a blocking transcript step (the transcript read) under its permit"
-        } else if status.waiting > 0 {
-            "a hub pool acquire"
-        } else {
-            "a step after the transcript read with no pool wait (record_submit or close_wait)"
-        };
         format!(
-            "{step}; {:?} after the permit was handed over; pool size {} available {} waiting {}",
+            "{:?} after the permit was handed over; permit still out: {}; pool size {} \
+             available {} waiting {}",
             event.elapsed(),
+            permits.available_permits() == 0,
             status.size,
             status.available,
             status.waiting,
