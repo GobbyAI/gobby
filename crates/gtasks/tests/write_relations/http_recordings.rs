@@ -340,11 +340,9 @@ async fn replay(
             differences.push(format!("answered {answer}, stored {stored:?}"));
         }
     }
-    // A comment and a dependency hold `datetime`s, which FastAPI encodes; a task's `to_dict`
-    // writes `isoformat()`.
-    let encoded = ["tasks_http_comment_", "tasks_http_dependency_"]
-        .iter()
-        .any(|family| case.name.starts_with(family));
+    // A comment holds `datetime`s, which FastAPI encodes with `Z`; a task's and a dependency's
+    // `to_dict` write `isoformat()` (`+00:00`).
+    let encoded = case.name.starts_with("tasks_http_comment_");
     let mut answered = Unit::answer(if encoded { "Z" } else { "+00:00" });
     answered.compare("answer", &response["body"], &answer);
     let answered = answered.finish("answer", differences);
