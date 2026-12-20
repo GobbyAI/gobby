@@ -168,6 +168,7 @@ impl Hub {
             home,
             fence: None,
             family: Some(&family),
+            native_families: None,
             clock: None,
         })
         .expect("a lease with the shared trigger builds the step")

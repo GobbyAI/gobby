@@ -280,6 +280,7 @@ fn sweep_entry_builds_from_native_context() {
         home: Path::new("/unused"),
         fence: None,
         family: None,
+        native_families: None,
         clock: None,
     };
     let built = NATIVE_STEPS

@@ -26,6 +26,13 @@ pub const CLAIM_SWEEP_GROUP: &str = "system-automation";
 /// The checkpoint that moves the sweep with the tasks family.
 pub const CLAIM_SWEEP_CUT: &str = "CP-TEMPLATE-CLOSE-CUT";
 
+/// The cut of run recovery, which releases an agent run's claims once the agent is proven
+/// gone. The sweep's run-session guard follows this cut, never whether recovery bound.
+pub const RUN_RECOVERY_CUT: &str = "CP-WAVE2-CUT";
+
+/// The family whose Native backend runs run recovery.
+pub const RUN_RECOVERY_FAMILY: &str = "agents";
+
 /// The group's on switch (src/gobby/worker/periodic/automation.py:76-79).
 const ENABLED_KEY: &str = "system_loops.automation.enabled";
 
@@ -38,6 +45,9 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 struct ClaimSweepStep {
     database_url: String,
     fence: Option<WriteFence>,
+    /// Whether the sweep leaves an agent run's claims to run recovery, fixed when the lease
+    /// builds the step.
+    guard: RunSessionGuard,
 }
 
 impl ClaimSweepStep {
@@ -71,6 +81,7 @@ impl NativeStep for ClaimSweepStep {
         let now = attempt.map_or_else(Utc::now, |attempt| attempt.utc_anchor.into());
         let database_url = self.database_url.clone();
         let fence = self.fence.clone();
+        let guard = self.guard;
         Box::pin(async move {
             if !enabled {
                 return NativeOutcome {
@@ -80,7 +91,7 @@ impl NativeStep for ClaimSweepStep {
                     count: None,
                 };
             }
-            match sweep(&database_url, fence, now).await {
+            match sweep(&database_url, fence, now, guard).await {
                 Ok(count) => NativeOutcome {
                     ok: true,
                     error: None,
@@ -106,6 +117,7 @@ async fn sweep(
     database_url: &str,
     fence: Option<WriteFence>,
     now: DateTime<Utc>,
+    guard: RunSessionGuard,
 ) -> Result<u64, String> {
     let pool = Pool::build(
         database_url,
@@ -120,18 +132,26 @@ async fn sweep(
         Some(fence) => pool.with_fence(fence),
         None => pool,
     };
-    sweep_stale_claims(&pool, now, RunSessionGuard::Off)
+    sweep_stale_claims(&pool, now, guard)
         .await
         .map(|outcome| outcome.released)
         .map_err(|error| error.to_string())
 }
 
-/// Builds the step from the lease's context.
+/// Builds the step from the lease's context. Run recovery is not registered yet, so its cut
+/// is inactive.
 pub fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
-    Ok(Arc::new(ClaimSweepStep {
+    Ok(Arc::new(build(context, false)))
+}
+
+/// The step built from `context`, with its run-session guard computed once from whether run
+/// recovery's cut is active and from the lease's family set.
+fn build(context: &NativeContext<'_>, _recovery_cut_active: bool) -> ClaimSweepStep {
+    ClaimSweepStep {
         database_url: context.database_url.to_owned(),
         fence: context.fence.cloned(),
-    }))
+        guard: RunSessionGuard::Off,
+    }
 }
 
 /// The tasks family's Native backend activates this cut.

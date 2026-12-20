@@ -556,3 +556,7 @@ impl GroupTask {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "group_task/tests.rs"]
+mod tests;

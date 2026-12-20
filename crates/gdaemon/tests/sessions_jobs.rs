@@ -88,6 +88,7 @@ async fn activity_pulse_tracks_committed_expiry_and_prune() {
         home: home.path(),
         fence: Some(&fence),
         family: Some(&family),
+        native_families: None,
         clock: None,
     };
     let steps = [
@@ -219,6 +220,7 @@ fn native_steps(
         home,
         fence: Some(&fence),
         family: None,
+        native_families: None,
         clock: None,
     };
     let sent = Arc::clone(sent);
@@ -890,6 +892,7 @@ async fn processing_keeps_its_cursor_across_passes() {
         home: home.path(),
         fence: Some(&fence),
         family: Some(&family),
+        native_families: None,
         clock: None,
     })
     .expect("construct the processing step");

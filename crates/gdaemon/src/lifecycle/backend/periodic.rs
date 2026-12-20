@@ -193,6 +193,7 @@ fn daemon_lease(
             home,
             fence,
             family,
+            native_families: None,
             clock: Some(SystemTime::now),
         },
         native_families,
