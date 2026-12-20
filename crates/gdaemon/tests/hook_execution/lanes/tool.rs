@@ -60,8 +60,9 @@ pub(super) fn git(repo: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// A hub whose project folder is a Git checkout registered on the hub, and a `source` session
-/// that has claimed and selected `TASK` there.
+/// A hub whose project folder is a Git checkout registered on the hub as `TASK`'s active
+/// worktree, and a `source` session that has claimed and selected `TASK` there. A shell receipt
+/// begins only in a task's worktree or clone (`checkout_tasks`, checkout_task_attribution.py).
 pub(super) struct Claimed {
     pub(super) hub: Hub,
     pub(super) root: String,
@@ -84,6 +85,13 @@ impl Claimed {
             "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
              VALUES ($1::text::uuid, $2::text::uuid, 1, 'Claimed', $3::text::uuid)",
             &[&TASK, &PROJECT, &SESSION],
+        )?;
+        admin.execute(
+            "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path,
+                                    task_id, status)
+             VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, 'main', $3,
+                     $4::text::uuid, 'active')",
+            &[&PROJECT, &HUB, &root, &TASK],
         )?;
         hub.variables(
             SESSION,
@@ -479,15 +487,18 @@ fn a_rule_blocked_tool_call_records_nothing() -> Result<()> {
     Ok(())
 }
 
-/// V2 (23402). A tool handler's failure goes through the door's failure path: the hook continues,
-/// its receipt carries none of the rules' staged effects, and the call leaves no tool start. The
-/// control's tool call succeeds, so its receipt carries them and its start is recorded. A Skill
-/// call whose input is not an object fails the before-tool handler.
+/// V2 (23402). A tool handler's failure goes through the door's failure path: a handler that
+/// fails after the rules staged effects fails the pass, so the tool call is blocked for safety
+/// (rule_evaluator.py:185-203), its receipt carries none of the staged effects, and the call
+/// leaves no tool start. The control's tool call succeeds, so its receipt carries them and its
+/// start is recorded. A Skill call whose skill name is not a string fails the before-tool
+/// handler. (An input that is not an object never reaches it: normalization drops it, as
+/// Python's does.)
 #[test]
 fn a_failed_tool_handler_leaves_no_partial_receipt() -> Result<()> {
-    for (tool, input, expected) in [
-        ("Skill", json!("not an object"), StagedEffects::default()),
-        ("Read", json!({"file_path": "README.md"}), staged()),
+    for (tool, input, failed, expected) in [
+        ("Skill", json!({"skill": 7}), true, StagedEffects::default()),
+        ("Read", json!({"file_path": "README.md"}), false, staged()),
     ] {
         let claimed = Claimed::new("claude")?;
         let receipts = Receipts::new(prepared);
@@ -501,17 +512,19 @@ fn a_failed_tool_handler_leaves_no_partial_receipt() -> Result<()> {
             .map_err(|error| anyhow!("door refused: {error:?}"))?
             .response;
 
-        assert!(!denied(&response), "{tool}: {response:?}");
         let carried: Vec<_> = receipts
             .seen()
             .into_iter()
             .map(|request| request.staged_effects)
             .collect();
-        assert_eq!(carried, [serde_json::to_value(&expected)?], "{tool}");
         assert_eq!(
-            claimed.tool_starts()?,
-            i64::from(tool == "Read"),
-            "{tool}: tool starts"
+            (denied(&response), carried, claimed.tool_starts()?),
+            (
+                failed,
+                vec![serde_json::to_value(&expected)?],
+                i64::from(!failed)
+            ),
+            "{tool}: blocked, receipt effects, tool starts; {response:?}"
         );
     }
     Ok(())

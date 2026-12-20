@@ -1,9 +1,10 @@
-//! The door's handlers for one delivery. The stop family, BeforeAgent and the two worktree
-//! hooks run their native handlers; every other family answers as [`UnboundHandlers`] until its
-//! lane binds it.
+//! The door's handlers for one delivery. The stop family, BeforeAgent, the two worktree hooks
+//! and the two tool hooks run their native handlers; every other family answers as
+//! [`UnboundHandlers`] until its lane binds it.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use chrono::Utc;
 use gobby_core::hook_ledger::EpochScope;
@@ -20,6 +21,7 @@ use uuid::Uuid;
 
 use super::super::super::replay_evidence::AdmittedHookDelivery;
 use super::super::Lanes;
+use super::super::tool_attribution::ToolDelivery;
 use super::chain::UnboundHandlers;
 use super::refusal::refusal;
 use crate::hook_agent_prompts::HubAgentPrompts;
@@ -170,6 +172,8 @@ pub(super) struct DoorHandlers<'a> {
     pub scope: EpochScope,
     /// Whether the daemon was stopping when the delivery was dispatched.
     pub shutting_down: bool,
+    /// The delivery's blocking deadline.
+    pub deadline: Instant,
     pub rest: UnboundHandlers,
 }
 
@@ -322,7 +326,8 @@ impl HookHandlers for DoorHandlers<'_> {
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
         Box::pin(async move {
             use HookEventType::{
-                BeforeAgent, Interrupt, Stop, StopFailure, WorktreeCreate, WorktreeRemove,
+                AfterTool, BeforeAgent, BeforeTool, Interrupt, Stop, StopFailure, WorktreeCreate,
+                WorktreeRemove,
             };
             if let Some(refused) = refusal(event, !self.local) {
                 return Ok(refused);
@@ -333,6 +338,15 @@ impl HookHandlers for DoorHandlers<'_> {
                 StopFailure => stop::stop_failure(event, &self.stop()?).await,
                 BeforeAgent => self.before_agent(event).await,
                 WorktreeCreate | WorktreeRemove => self.worktree(event).await,
+                BeforeTool | AfterTool => {
+                    let delivery = ToolDelivery {
+                        binding: self.row().map(wake_binding),
+                        project: self.project,
+                        scope: self.scope,
+                        deadline: self.deadline,
+                    };
+                    self.lanes.tool_hook(delivery, event).await
+                }
                 _ => self.rest.handle_event(event).await,
             }
         })

@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Utc};
 use gobby_agents::turn::{ResumedTool, TurnEvidence, TurnTransition};
+use gobby_core::admission::AgentClaims;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
@@ -24,6 +25,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
+use super::super::saved_results::claims;
 use super::super::{
     Built, Delivery, EXTERNAL, HUB, Hub, Logs, NODE, NODE_PROJECT, PROJECT, Parts, Recorder,
     SESSION, allow, binding, codex_port, node, run,
@@ -35,6 +37,8 @@ const SKILL: &str = "synthetic-lantern";
 /// The router's qualifier: a name behind it is resolved through the capability catalog.
 const QUALIFIER: &str = "gobby:";
 const OTHER_TASK: &str = "2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091";
+/// The verified run a node's row-14 hooks come from.
+const NODE_RUN: &str = "3c4d5e6f-7081-4923-8a4b-5c6d7e8f9012";
 /// How long a row waits for a step the bound handler takes.
 const STEP: Duration = Duration::from_secs(5);
 
@@ -531,8 +535,11 @@ fn an_edit_of_a_path_another_task_holds_is_blocked() -> Result<()> {
             held,
             "{name}: {response:?}"
         );
-        let bound = !claimed.variables()?["task_tool_bindings"][format!("claude:{CALL}")].is_null();
-        assert_eq!(bound, !held, "{name}: task binding");
+        // A refused edit completes its binding as a failure (_tool.py): the key stays, no longer
+        // pending.
+        let pending = claimed.variables()?["task_tool_bindings"][format!("claude:{CALL}")]["pending"]
+            == json!(true);
+        assert_eq!(pending, !held, "{name}: task binding pending");
     }
     Ok(())
 }
@@ -582,14 +589,22 @@ fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
             ..Parts::with(&Recorder::new(allow))
         },
     );
-    // A node hook that names a conversation is refused before the handlers, so the calls carry
-    // only the session header.
-    let pre = Delivery::claude("PreToolUse", node()?, node_shell_call("PreToolUse"))
-        .source("codex")
-        .header(SESSION);
-    let post = Delivery::claude("PostToolUse", node()?, node_shell_call("PostToolUse"))
-        .source("codex")
-        .header(SESSION);
+    // The hub proves no node CLI, so a node hook reaches the handlers bound to a session only as
+    // a verified run: its credential proves the header's session, and the body names no
+    // conversation.
+    let node_run = |hook: &'static str| -> Result<Delivery> {
+        let mut delivery = Delivery::claude(hook, node()?, node_shell_call(hook))
+            .source("codex")
+            .header(SESSION)
+            .agent_run();
+        delivery.agent = Some(AgentClaims {
+            project_id: NODE_PROJECT.to_owned(),
+            agent_run_id: Some(NODE_RUN.to_owned()),
+            ..claims(SESSION, NODE)
+        });
+        Ok(delivery)
+    };
+    let (pre, post) = (node_run("PreToolUse")?, node_run("PostToolUse")?);
 
     let logs = Logs::default();
     let writer = logs.clone();
@@ -601,11 +616,13 @@ fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
     let outcomes =
         tracing::subscriber::with_default(subscriber, || [run(&door, &pre), run(&door, &post)]);
 
+    let mut responses = Vec::new();
     for outcome in outcomes {
         let response = outcome?
             .map_err(|error| anyhow!("door refused: {error:?}"))?
             .response;
         assert!(!denied(&response), "{response:?}");
+        responses.push(response);
     }
     let variables: Value = serde_json::from_str(
         &connect_readwrite_without_grant(hub.database.url())?
@@ -621,7 +638,7 @@ fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
         lines.iter().any(|line| line.contains("WARN")
             && line.contains("attribut")
             && line.contains(SESSION)),
-        "{lines:?}"
+        "{lines:?} {responses:?}"
     );
     Ok(())
 }

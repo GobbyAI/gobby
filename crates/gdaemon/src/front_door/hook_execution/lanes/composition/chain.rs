@@ -580,6 +580,7 @@ impl Lanes {
             local: matches!(scope, EpochScope::Local),
             scope,
             shutting_down: self.handles.stop.in_progress(),
+            deadline,
             rest: UnboundHandlers { session },
         };
         let handlers = CheckedHandlers {
