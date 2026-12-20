@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_tasks::mcp::create_candidate_fragment;
 use gobby_tasks::write::claim_transfer::{Fingerprint, FingerprintRead};
 
@@ -213,7 +214,7 @@ fn create_registry(url: &str, probe: Option<Arc<dyn CheckoutProbe>>) -> Result<T
     Ok(registry(vec![create_candidate_fragment(
         pool(url)?,
         MACHINE.parse()?,
-        false,
+        config_channel(ConfigEpoch::unpublished()).1,
         Some(Activity::new(url, true)?),
         probe,
     )])?)

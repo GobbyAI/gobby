@@ -18,6 +18,7 @@
 
 use std::collections::BTreeSet;
 
+use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::mcp::LauncherScope;
 use gobby_tasks::mcp::{claim_candidate_fragments, create_candidate_fragment};
 
@@ -146,7 +147,9 @@ async fn fixture(tool: &str, url: &str, client: &Client) -> Result<Fixture> {
         }
         "create_task" => {
             let (context, _checkout) = seed_recorded(client, &case, None).await?;
-            let create = create_candidate_fragment(pool(url)?, MACHINE.parse()?, false, None, None);
+            let config = config_channel(ConfigEpoch::unpublished()).1;
+            let create =
+                create_candidate_fragment(pool(url)?, MACHINE.parse()?, config, None, None);
             (registry(vec![create])?, context)
         }
         "delegate_task" => {
@@ -667,7 +670,7 @@ impl Registries {
             creates: registry(vec![create_candidate_fragment(
                 pool(url)?,
                 MACHINE.parse()?,
-                false,
+                config_channel(ConfigEpoch::unpublished()).1,
                 Some(Arc::clone(activity) as _),
                 None,
             )])?,
