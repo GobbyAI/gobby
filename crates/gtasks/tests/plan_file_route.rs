@@ -15,7 +15,9 @@
 //! checkout is refused with a fixed text, not read), F7 (a path through a symlink is refused),
 //! and F9, row 146 (with no verified primary root, the call is refused before any file read with
 //! Python's checkout error shapes, where Python reads the path as given, against the daemon's
-//! working directory).
+//! working directory). Row 160: the structural no-phase diagnostic cites the plan-coverage
+//! contract where Python cites a bundled skill reference; the replay maps that one text at the
+//! recordings' `skill_reference_pointer` fields only.
 mod support;
 
 use std::fmt::Write as _;
@@ -63,6 +65,14 @@ const NATIVE_OPS: [&str; 4] = [
 ];
 /// F9's fixed text.
 const NO_PROJECT: &str = "no verified caller project for project checkout";
+/// The recording normalizer that puts [`SKILL_REFERENCE`] where Python's text cites a skill
+/// reference path.
+const SKILL_REFERENCE_POINTER: &str = "skill_reference_pointer";
+const SKILL_REFERENCE: &str = "@skill_reference@";
+/// Python-differences row 160: where Python's structural diagnostic cites a bundled skill
+/// reference, Rust cites this contract (rule 16 keeps skill references out of Rust). It is the
+/// one text the normalizer maps; Rust emits no skill reference path for it to replace.
+const CONTRACT_POINTER: &str = "docs/contracts/plan-coverage.md";
 
 const PLAN_FILE: &str = ".gobby/plans/task-1-synthetic.md";
 const MODULE_FILE: &str = "src/synthetic/module.py";
@@ -446,6 +456,20 @@ fn recorded_python_answers_replay() -> Result<()> {
                     .call(session_context(&session, project), plan_file)
                     .await?,
             );
+            // The recording's field normalizers run before its masks, as the replay harness
+            // runs them.
+            if let Some(normalizers) = recorded.get("normalizers") {
+                for (pointer, name) in normalizers.as_object().context("normalizers")? {
+                    anyhow::ensure!(
+                        name == SKILL_REFERENCE_POINTER,
+                        "{name}: unknown normalizer"
+                    );
+                    let pointer = pointer.strip_prefix("/response").context("response rule")?;
+                    let value = actual.pointer_mut(pointer).context("normalized field")?;
+                    let text = value.as_str().context("normalized text")?;
+                    *value = json!(text.replace(CONTRACT_POINTER, SKILL_REFERENCE));
+                }
+            }
             for mask in recorded["mask"].as_array().context("mask")? {
                 let pointer = mask.as_str().context("mask pointer")?;
                 let pointer = pointer.strip_prefix("/response").context("response mask")?;
