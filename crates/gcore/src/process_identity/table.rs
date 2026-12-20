@@ -21,6 +21,10 @@ mod platform;
 #[path = "process_facts_tests.rs"]
 mod process_facts_tests;
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "terminal_tests.rs"]
+mod terminal_tests;
+
 /// Complete observations of a single live process.
 pub struct ProcessFacts {
     pub birth: ProcessBirthIdentity,
@@ -118,6 +122,22 @@ pub fn cwd(pid: u32) -> Option<PathBuf> {
 pub fn children_recursive(pid: u32) -> Option<Vec<u32>> {
     start_time(pid)?;
     Some(descendants(pid, &platform::parents()?, start_time))
+}
+
+/// The process group and controlling terminal the kernel reports for one process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalFacts {
+    /// The process group `pid` belongs to.
+    pub pgid: u32,
+    /// The foreground process group of its controlling terminal, or `None` when it has none.
+    pub foreground_group: Option<u32>,
+    /// The controlling terminal's device path, such as `/dev/ttys012`, or `None`.
+    pub tty: Option<String>,
+}
+
+/// The group and terminal facts of `pid`, or `None` when they cannot be read.
+pub fn terminal_facts(_pid: u32) -> Option<TerminalFacts> {
+    None
 }
 
 /// Whether `pid` is running. A zombie is not.
