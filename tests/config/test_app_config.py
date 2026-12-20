@@ -581,6 +581,12 @@ class TestDaemonConfig:
         assert config.hooks.provider_timeout == 120
         assert config.hooks.additional_context_limit == 9_950
         assert config.hooks.additional_context_limits == {}
+        assert config.hooks.blocking_call_reserve == 2
+
+    @pytest.mark.unit
+    def test_blocking_call_reserve_is_never_negative(self) -> None:
+        with pytest.raises(ValidationError, match="blocking_call_reserve"):
+            DaemonConfig.model_validate({"hooks": {"blocking_call_reserve": -0.5}})
 
     @pytest.mark.unit
     def test_default_hook_timeouts_expire_inside_the_transport_window(self) -> None:

@@ -80,6 +80,16 @@ class HookTimeoutConfig(BaseModel):
             "back in place of its notice. A larger result keeps the notice."
         ),
     )
+    blocking_call_reserve: float = Field(
+        default=2.0,
+        ge=0,
+        description=(
+            "Seconds the native hook door keeps free at the end of adapter_timeout, so a "
+            "required rule call that runs out of time still blocks instead of timing the "
+            "hook out. Python's own dispatcher does not read it. The default was chosen, "
+            "not measured."
+        ),
+    )
 
     @field_validator("additional_context_limit")
     @classmethod

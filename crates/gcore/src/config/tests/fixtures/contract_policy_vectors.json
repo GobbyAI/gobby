@@ -2116,6 +2116,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.blocking_call_reserve",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.claude_saved_result_bytes",
       "public": "plain",
       "removed": false
