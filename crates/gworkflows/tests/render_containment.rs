@@ -224,6 +224,20 @@ async fn a_nested_format_field_renders_and_pays_for_its_width() {
     assert_template_error(&reason, &validate(&reason, &none).await, Some(WORK_LIMIT));
 }
 
+/// A nested value whose text holds a brace is refused, as Python refuses it, before its braces
+/// can become format markup; the refusal quotes nothing from the value (readers 892d2051).
+#[tokio::test]
+async fn a_nested_value_holding_a_brace_is_refused() {
+    let reason = "{{ '{:{w}}'.format(1, w='}{0}{') }}";
+    let report = validate(reason, &ValidationContext::default()).await;
+    assert_template_error(reason, &report, None);
+    let message = &report.issues[0].message;
+    assert!(
+        message.contains("Invalid format specifier") && !message.contains("{0}"),
+        "{message}"
+    );
+}
+
 // --- Forms that stay admitted --------------------------------------------------------------
 
 /// The shapes of the live templates the scan found, plus literal and linear forms.
