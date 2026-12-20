@@ -45,6 +45,12 @@ fn verifier_fixture() -> Value {
     serde_json::from_str(include_str!("fixtures/teams_webhook.json")).expect("verifier fixture")
 }
 
+fn unusable_service_fixture() -> Value {
+    // This JWT was signed offline for this test. The fixture contains only its public key.
+    serde_json::from_str(include_str!("fixtures/teams_unusable_service.json"))
+        .expect("signed unusable service fixture")
+}
+
 fn signed_header() -> Result<String> {
     let fixtures = verifier_fixture();
     let case = fixtures["cases"]
@@ -134,11 +140,16 @@ impl Ingress {
             revision: 1,
             active_values: Arc::default(),
         });
+        let mut keys = verifier_fixture()["key_set"].clone();
+        keys["keys"]
+            .as_array_mut()
+            .expect("key set array")
+            .push(unusable_service_fixture()["key"].clone());
         let ingress = WebhookIngress::new(
             channels,
             Arc::clone(&sink) as Arc<dyn InboundSink>,
             Arc::new(Secrets),
-            Arc::new(Keys(verifier_fixture()["key_set"].clone())),
+            Arc::new(Keys(keys)),
             fixture_time,
         );
         Self {
@@ -448,7 +459,7 @@ async fn sends_text_cards_and_proactive_activities() -> Result<()> {
 #[tokio::test]
 async fn refuses_unsafe_service_roots_and_segments() -> Result<()> {
     let auth = FakeHttp::serve(vec![token()]);
-    let connector = FakeHttp::serve(vec![sent("unexpected")]);
+    let connector = FakeHttp::serve(vec![sent("prior-route"), sent("unexpected")]);
     for root in [
         "http://fixture.test/amer/",
         "https://@fixture.test/",
@@ -466,9 +477,17 @@ async fn refuses_unsafe_service_roots_and_segments() -> Result<()> {
     }
     let adapter = adapter(&auth, &connector)?;
     adapter.connect(&config(1), &Secrets).await?;
-    let ingress = Ingress::new(config(1), Arc::clone(&adapter));
+    let mut bare_ref = config(1);
+    bare_ref.config_json["app_id"] = json!("fixture-app");
+    let ingress = Ingress::new(bare_ref, Arc::clone(&adapter));
     let header = signed_header()?;
     let mut activity = fixture()["input"].clone();
+    assert_eq!(ingress.deliver(&header, &activity).await?, 1);
+    let message = outbound(DESTINATION, "previously verified route");
+    assert_eq!(
+        adapter.outbound(&message).await?.as_deref(),
+        Some("prior-route")
+    );
     for id in [".", "..", "a/b", "a%2fb", "a%5Cb", "a\nb"] {
         activity["conversation"]["id"] = json!(id);
         assert_eq!(ingress.deliver(&header, &activity).await?, 1);
@@ -490,7 +509,45 @@ async fn refuses_unsafe_service_roots_and_segments() -> Result<()> {
                 .expect_err("unsafe route"),
         );
     }
-    assert!(connector.finish().is_empty());
+    let unusable = unusable_service_fixture();
+    activity["conversation"]["id"] = json!(DESTINATION);
+    activity["serviceUrl"] = unusable["serviceUrl"].clone();
+    let header = format!(
+        "Bearer {}.{}.{}",
+        unusable["header"]
+            .as_str()
+            .context("synthetic JWT header")?,
+        unusable["claims"]
+            .as_str()
+            .context("synthetic JWT claims")?,
+        unusable["signature"]
+            .as_str()
+            .context("synthetic JWT signature")?,
+    );
+    assert_eq!(ingress.deliver(&header, &activity).await?, 1);
+    {
+        let rows = ingress.sink.0.lock().expect("sink rows");
+        let normalized = rows
+            .last()
+            .context("normalized Activity with unusable service URL")?;
+        assert_eq!(normalized.platform_destination, DESTINATION);
+        assert!(!normalized.metadata.contains_key("service_url"));
+        assert_eq!(
+            normalized.metadata["conversation_reference"].get("service_url"),
+            Some(&Value::Null),
+        );
+    }
+    assert_safe(
+        &adapter
+            .outbound(&message)
+            .await
+            .expect_err("unusable root clears the prior route"),
+    );
+    let wires = connector.finish();
+    let [wire] = wires.as_slice() else {
+        anyhow::bail!("only the send before unusable Activity should reach the connector")
+    };
+    assert_eq!(wire.path, ACTIVITY_PATH);
     assert_eq!(auth.finish().len(), 1);
     Ok(())
 }
@@ -584,6 +641,24 @@ async fn only_bound_activity_can_establish_a_route() -> Result<()> {
             .expect_err("wrong audience must not seed a route on the same connection"),
     );
     adapter.connect(&config(1), &Secrets).await?;
+    let mut literal_app = config(1);
+    literal_app.config_json["app_id"] = json!(APP_ID);
+    let missing_lookup = Ingress::new(literal_app, Arc::clone(&adapter));
+    let (status, body) = missing_lookup
+        .post(Some(&header), activity.to_string())
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["detail"],
+        "Webhook signature verification failed for channel 'teams'"
+    );
+    assert!(missing_lookup.sink.0.lock().expect("sink rows").is_empty());
+    assert_safe(
+        &adapter
+            .outbound(&message)
+            .await
+            .expect_err("unresolved app ID cannot seed a route"),
+    );
     let wrong_adapter = Ingress::new(config(2), Arc::clone(&adapter));
     assert!(
         !wrong_adapter
