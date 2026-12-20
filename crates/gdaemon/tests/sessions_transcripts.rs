@@ -1636,3 +1636,8 @@ fn an_allowed_restore_creates_its_folders() -> Result<()> {
     );
     Ok(())
 }
+
+/// `gobby sessions restore --all` (#26880), on this file's fixtures.
+#[cfg(unix)]
+#[path = "sessions_restore_all.rs"]
+mod restore_all;

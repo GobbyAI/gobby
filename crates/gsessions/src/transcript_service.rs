@@ -139,7 +139,7 @@ impl TranscriptHost {
     }
 
     /// The verified local machine; a missing, unreadable or nil identity is none.
-    fn machine(&self) -> Option<Uuid> {
+    pub(crate) fn machine(&self) -> Option<Uuid> {
         read_machine_id_from_home(&self.home)
             .ok()
             .and_then(|machine| python_uuid(machine.trim()))
@@ -238,7 +238,18 @@ impl Owned {
         destination: PathBuf,
     ) -> Result<RestoreOutcome, RestoreError> {
         let roots = self.roots();
-        self.restore(host, destination, Some(roots)).await
+        self.restore(host, destination, Some(roots), true).await
+    }
+
+    /// As [`Self::restore_recorded`], for an archive a batch listed: the archive root is never
+    /// created, so a root removed after the listing stays removed and its archive is missing.
+    pub(crate) async fn restore_listed(
+        self,
+        host: &TranscriptHost,
+        destination: PathBuf,
+    ) -> Result<RestoreOutcome, RestoreError> {
+        let roots = self.roots();
+        self.restore(host, destination, Some(roots), false).await
     }
 
     /// Restore the archive to `destination`, a path an operator chose.
@@ -247,7 +258,7 @@ impl Owned {
         host: &TranscriptHost,
         destination: PathBuf,
     ) -> Result<RestoreOutcome, RestoreError> {
-        self.restore(host, destination, None).await
+        self.restore(host, destination, None, true).await
     }
 
     /// The destination is refused before anything is created.
@@ -256,11 +267,14 @@ impl Owned {
         host: &TranscriptHost,
         destination: PathBuf,
         roots: Option<Vec<PathBuf>>,
+        create_root: bool,
     ) -> Result<RestoreOutcome, RestoreError> {
         let archive = self.archive_file();
         host.blocking(move || {
             let target = Target::locate(&destination, roots.as_deref())?;
-            self.create_root().map_err(RestoreError::Io)?;
+            if create_root {
+                self.create_root().map_err(RestoreError::Io)?;
+            }
             let archive = archive.ok_or(RestoreError::ArchiveMissing)?;
             target.restore(&archive, &StdPublishOps)
         })

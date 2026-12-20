@@ -82,6 +82,7 @@ pub mod transcript_check;
 pub mod transcript_mirror;
 pub mod transcript_processing;
 pub mod transcript_restore;
+pub mod transcript_restore_all;
 pub mod transcript_service;
 mod transcript_store;
 pub mod transcripts;
