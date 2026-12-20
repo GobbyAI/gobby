@@ -604,6 +604,7 @@ impl Pool {
         E: From<TransactionError>,
     {
         if matches!(self.binding(), Binding::Revoked) {
+            self.note_refused();
             return Err(TransactionError::from(StaleAuthority::revoked()).into());
         }
         let mut checkout = Checkout {
@@ -718,6 +719,7 @@ impl Pool {
             Binding::Dormant => None,
             Binding::Armed(fence) => Some(fence),
             Binding::Revoked => {
+                self.note_refused();
                 return Err(TransactionError::from(StaleAuthority::revoked()).into());
             }
         };
@@ -767,7 +769,11 @@ impl Pool {
                 // A deadline is charged after the checkout and BEGIN, at each lock wait; a
                 // spent one sends nothing more, and the rollback below ends the transaction.
                 if let Some(fence) = &fence {
-                    transaction.run_prelude(fence, deadline).await?;
+                    let checked = transaction.run_prelude(fence, deadline).await;
+                    if matches!(checked, Err(TransactionError::Stale(_))) {
+                        self.note_refused();
+                    }
+                    checked?;
                 }
                 match lock {
                     Some(target) => transaction.acquire_lock_inner(target, deadline).await,

@@ -10,6 +10,8 @@ mod claim_merge_parity;
 mod dirty_facts;
 #[path = "support/driver_cases.rs"]
 pub mod driver_cases;
+#[path = "driver_hub/fence_audit.rs"]
+mod fence_audit;
 #[path = "driver_hub/ledger_reconcile.rs"]
 mod ledger_reconcile;
 #[path = "support/lifecycle_fixtures.rs"]
