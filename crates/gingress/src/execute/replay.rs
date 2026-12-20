@@ -1,0 +1,165 @@
+//! One inbox envelope run without a request: the claim, admission and settlement of a live hook,
+//! with nobody there to answer for it.
+
+use std::time::Duration;
+
+use gobby_core::hook_ledger::{EpochScope, HookMachineMismatch, Ledger};
+use gobby_core::route_family::BoxFut;
+use serde_json::Value;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use super::{AdmissionHandle, Door, LOG, Lease, RESPONSE_CAPABILITY, Taken, claim_detached, run};
+use crate::adapter_execution::{AdapterExecutionError, AdapterOutcome, AdmittedDelivery};
+use crate::envelope::Envelope;
+use crate::hook_responses as answer;
+
+/// One inbox envelope the hub runs without a request.
+pub struct Replay<'a> {
+    pub ledger: &'a Ledger,
+    pub envelope_id: &'a str,
+    pub envelope: &'a Value,
+    /// This hub, the only machine a replay is local to.
+    pub hub: Uuid,
+    /// The session whose admission the replay waits in, behind that session's live hooks.
+    pub session: Option<Uuid>,
+    /// Bounds admission and execution together, as for a live hook.
+    pub timeout: Duration,
+}
+
+/// How a replay ended, in the terms the inbox drain settles its file by.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplayOutcome {
+    /// The envelope's terminal answer is recorded.
+    Settled,
+    /// Another owner holds the envelope's claim.
+    Duplicate,
+    /// The envelope is not this hub's.
+    MachineMismatch,
+    /// Admission or execution ran out of time; the session's later envelopes wait.
+    AdapterTimeout,
+    /// Nothing is recorded and the envelope stays.
+    Failed,
+}
+
+/// Why a replayed hook that asks for an approval is denied: no one is there to answer it.
+pub const REPLAYED_HOLD_REASON: &str =
+    "Approval was not asked: this hook was replayed from the inbox.";
+
+impl Door {
+    /// Runs one inbox envelope through the claim, admission and settlement of a live hook.
+    /// `run` executes the delivery built for it, which carries no agent, peer or key
+    /// and is marked as replayed.
+    pub async fn replay<F>(&self, replay: Replay<'_>, execute: F) -> ReplayOutcome
+    where
+        F: FnOnce(
+                AdmittedDelivery,
+            ) -> BoxFut<'static, Result<AdapterOutcome, AdapterExecutionError>>
+            + Send,
+    {
+        let Replay {
+            ledger,
+            envelope_id,
+            envelope,
+            hub,
+            session,
+            timeout,
+        } = replay;
+        // The drain quarantines both before it dispatches; here neither runs.
+        let Ok(envelope) = Envelope::parse(envelope) else {
+            return ReplayOutcome::Failed;
+        };
+        if envelope.response_capability != RESPONSE_CAPABILITY {
+            return ReplayOutcome::Failed;
+        }
+        let hub_id = hub.to_string();
+        let machine = envelope.input_data["machine_id"].as_str();
+        let Ok(scope @ EpochScope::Local) = EpochScope::admit(machine, None, Ok(&hub_id)) else {
+            return ReplayOutcome::MachineMismatch;
+        };
+        let hook_type = envelope.hook_type.clone();
+        let critical = envelope.critical;
+        let mut pending = match claim_detached(ledger, envelope_id, scope).await {
+            Ok(Taken::Owned(mut pending)) => {
+                pending.hook_type.clone_from(&hook_type);
+                pending
+            }
+            Ok(Taken::Answered(_)) => return ReplayOutcome::Settled,
+            Ok(Taken::Duplicate { .. }) => return ReplayOutcome::Duplicate,
+            Err(error) => {
+                tracing::warn!(target: LOG, "replayed hook envelope claim failed: {error}");
+                return ReplayOutcome::Failed;
+            }
+        };
+        let renewal = pending.lease.as_ref().map(Lease::renewal);
+        let session = session.map(|id| id.to_string());
+        let deadline = Instant::now() + timeout;
+        let slot = match &session {
+            None => None,
+            Some(session) => match self.admission.acquire(session, timeout, deadline).await {
+                Some(slot) => Some(slot),
+                None => {
+                    pending.release().await;
+                    return ReplayOutcome::AdapterTimeout;
+                }
+            },
+        };
+        if !pending.owned().await {
+            pending.disarm();
+            return ReplayOutcome::Duplicate;
+        }
+        let execution = execute(AdmittedDelivery {
+            envelope,
+            admitted_header: Some(envelope_id.to_owned()),
+            live_decision_id: None,
+            platform_session_id: session,
+            verified_agent: None,
+            key_machine: None,
+            agent_run: false,
+            replayed: true,
+            peer: None,
+            scope,
+            hub: Some(hub),
+            deadline: deadline.into_std(),
+            admission: Box::new(AdmissionHandle::of(slot.as_ref())),
+        });
+        let Some((_renewal, result)) = run(&mut pending, renewal, slot, execution, deadline).await
+        else {
+            return ReplayOutcome::AdapterTimeout;
+        };
+        let response = match result {
+            // A minted credential has no caller to go to, so it ends here.
+            Ok(outcome) if outcome.hold.is_some() && !answer::encodes_denial(&outcome.response) => {
+                answer::block(REPLAYED_HOLD_REASON)
+            }
+            Ok(outcome) => outcome.response,
+            Err(
+                AdapterExecutionError::InvalidRequest { message }
+                | AdapterExecutionError::Failed { message },
+            ) => {
+                tracing::warn!(target: LOG, "replayed hook execution failed: {message}");
+                answer::exception(&hook_type, critical, &message)
+            }
+            Err(error) => {
+                tracing::warn!(target: LOG, "replayed hook left for the next pass: {error}");
+                pending.release().await;
+                return match error {
+                    AdapterExecutionError::EvaluationTimedOut { .. } => {
+                        ReplayOutcome::AdapterTimeout
+                    }
+                    AdapterExecutionError::Forbidden { code }
+                        if code == HookMachineMismatch::CODE =>
+                    {
+                        ReplayOutcome::MachineMismatch
+                    }
+                    _ => ReplayOutcome::Failed,
+                };
+            }
+        };
+        if pending.finalize(&Value::Object(response)).await {
+            ReplayOutcome::Settled
+        } else {
+            ReplayOutcome::Failed
+        }
+    }
+}

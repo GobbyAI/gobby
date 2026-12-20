@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use gobby_skills::registry::installed_trigger_metadata;
 use gobby_templates::prompt_loader::load_prompt;
@@ -10,12 +12,12 @@ use crate::seams::HandlerError;
 
 /// Installed registry and prompt reads for a future admitted BeforeAgent caller.
 pub struct HubSkillHintSource {
-    pool: Pool,
+    pool: Arc<Pool>,
     templates: Templates,
 }
 
 impl HubSkillHintSource {
-    pub fn new(pool: Pool) -> Self {
+    pub fn new(pool: Arc<Pool>) -> Self {
         Self {
             pool,
             templates: Templates::new(),

@@ -30,6 +30,7 @@ use crate::hook_handlers::{
     shell_receipts::ShellReceiptOwner,
 };
 use crate::hook_skill_metadata::HubSkillMetadata;
+use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
@@ -67,6 +68,7 @@ fn lanes(fixture: &Fixture, overrides: Option<Arc<dyn LaneOverrides>>) -> Lanes 
                 Arc::clone(&fixture.pool),
                 fixture.root.clone(),
             )),
+            stop: StopControl::new().0,
             attention: Arc::new(AttentionStore::new(
                 Arc::clone(&fixture.pool),
                 || (chrono::Utc::now(), std::time::Instant::now()),

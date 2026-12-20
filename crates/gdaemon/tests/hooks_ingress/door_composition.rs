@@ -310,14 +310,14 @@ fn seed_project(url: &str, id: &str) {
     });
 }
 
-/// Row 7/8 (a), lead ruling 0b420072: a node's claimed project is untrusted. The door drops a
-/// node delivery's `project_id` before any read (gingress project.rs:119-123) and resolves the
-/// node's own checkout rows instead, so the
-/// foreign project is neither read nor written. The foreign project exists, so an honoured claim
-/// would be served under it; the node has no checkout row, so the answer is the no-checkout
-/// refusal, which an honoured claim never reaches.
+/// Row 7/8 (a), lead ruling 0b420072: a node's claimed project is untrusted. A node start sent
+/// with an API key carries no CLI claimant, so the CLI claim refuses it before any project read
+/// (cli_claim.rs:186-196 = session_claimant.py:325), and an agent-run header beside the key is
+/// refused at admission (admission/mod.rs:407-417 = auth_service.py:332). The foreign project
+/// exists, yet it is neither named nor written. The drop of a node's claimed project below
+/// admission is `hook_execution::a_nodes_explicit_project_is_still_dropped`.
 #[test]
-fn a_node_claim_of_a_foreign_project_is_dropped() {
+fn a_node_start_with_an_api_key_is_refused_before_its_project_claim() {
     // test-quality: allow UNCONDITIONAL_SKIP -- hub-backed; without the isolated test hub it prints a skip line
     let Some(run) = crate::fixture_database::ready_database() else {
         return;
@@ -335,27 +335,25 @@ fn a_node_claim_of_a_foreign_project_is_dropped() {
         }),
     );
     payload["machine_id"] = json!(REMOTE_MACHINE_ID);
+    let request = hook_post(
+        "n-1767225600000-c1-node-foreign-claim",
+        &delivery("claude", "session-start", payload),
+        Some(&known_key()),
+    );
     let answer = runtime().block_on(async {
         let (door, _hook_door, _context) =
             composed_door(&home.path, unkeyed_resolver(), run_pool(run.url())).await;
-        observe(
-            door.handle(
-                hook_post(
-                    "n-1767225600000-c1-node-foreign-claim",
-                    &delivery("claude", "session-start", payload),
-                    Some(&known_key()),
-                ),
-                peer,
-                false,
-            )
-            .await,
-        )
-        .await
+        observe(door.handle(request, peer, false).await).await
     });
     let text = answer.to_string();
+    assert_eq!(
+        answer["status"],
+        json!(403),
+        "the claim refuses it: {answer}"
+    );
     assert!(
-        text.contains("no_checkout_row"),
-        "the node's checkout rows decided, not its claim: {answer}"
+        text.contains("claimant_unverified"),
+        "the CLI claim refused it before any project read: {answer}"
     );
     assert!(
         !text.contains(FOREIGN_PROJECT),

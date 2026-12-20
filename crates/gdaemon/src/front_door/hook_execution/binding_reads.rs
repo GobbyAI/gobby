@@ -1,16 +1,21 @@
-//! The hub reads hook project resolution runs on.
+//! The hub reads that bind a hook to its project and its session.
 
+use gobby_core::admission::AgentClaims;
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_ingress::cwd_marker_checkout::CwdMarker;
 use gobby_ingress::project::{HookProjectReads, OwnedRow, ProjectError};
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_sessions::hook_rows::{HookExternalSession, HookRows};
 use gobby_sessions::model::SessionRow;
+use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
+use serde_json::Value;
 use std::path::Path;
 use uuid::Uuid;
 
-use super::project_json_marker;
+use super::{PassBinding, failed};
 
 /// The hub reads resolution runs on. A failed session read answers `None`, as Python's
 /// do; the checkout read and the cwd read fail closed.
@@ -95,4 +100,117 @@ fn owned(row: Option<SessionRow>) -> Option<OwnedRow> {
         project_id: Some(row.project_id.to_string()),
         machine_id: Some(row.machine_id.to_string()),
     })
+}
+
+/// Python's `find_project_root` and `get_project_context` for a hook cwd
+/// (src/gobby/utils/project_context.py:67-146): resolve the cwd, walk up to the first
+/// `.gobby/project.json`, and read its `id`, stripped and non-empty (`_as_nonempty_str`),
+/// its root (`project_path`) and its string `name`. Only `project.json` counts.
+fn project_json_marker(cwd: &Path) -> Option<CwdMarker> {
+    let resolved = std::fs::canonicalize(cwd)
+        .or_else(|_| std::path::absolute(cwd))
+        .ok()?;
+    let root = resolved
+        .ancestors()
+        .find(|dir| dir.join(".gobby").join("project.json").exists())?;
+    let text = std::fs::read_to_string(root.join(".gobby").join("project.json")).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    Some(CwdMarker {
+        id: id.to_owned(),
+        root: root.to_string_lossy().into_owned(),
+        name: value.get("name").and_then(Value::as_str).map(str::to_owned),
+    })
+}
+
+/// The row of the session `id` names, only when it belongs to `machine` and carries this
+/// hook's CLI session id and source.
+pub(super) async fn bound_session(
+    rows: &HookRows<'_>,
+    id: Option<&str>,
+    machine: Uuid,
+    external_id: &str,
+    source: SessionSource,
+) -> Option<SessionRow> {
+    let id = Uuid::parse_str(id?).ok()?;
+    let row = rows.get(id).await.ok().flatten()?;
+    (row.machine_id == machine && row.external_id == external_id && row.source == source.as_str())
+        .then_some(row)
+}
+
+/// The row of `machine` that a verified run's credential names by itself.
+pub(super) async fn proven_row(
+    rows: &HookRows<'_>,
+    id: Option<&str>,
+    machine: Uuid,
+) -> Option<SessionRow> {
+    let row = rows.get(Uuid::parse_str(id?).ok()?).await.ok().flatten()?;
+    (row.machine_id == machine).then_some(row)
+}
+
+/// The hub's row of the CLI session `external_id`, which a token minted on the hub proves.
+pub(super) async fn proven_session(
+    rows: &HookRows<'_>,
+    hub: Uuid,
+    agent: Option<&AgentClaims>,
+    external_id: &str,
+    source: SessionSource,
+) -> Option<SessionRow> {
+    let agent =
+        agent.filter(|agent| Uuid::parse_str(&agent.machine_id).is_ok_and(|id| id == hub))?;
+    bound_session(rows, Some(&agent.session_id), hub, external_id, source).await
+}
+
+/// Claude's node pre-tool delivery cannot auto-register a missing session on the hub.
+pub(super) async fn refuse_missing_claude_node_session(
+    binding: &PassBinding<'_>,
+    event: &HookEvent,
+    project: Uuid,
+) -> Result<(), AdapterExecutionError> {
+    let EpochScope::Remote(machine) = binding.scope else {
+        return Ok(());
+    };
+    if machine == binding.hub
+        || event.source != SessionSource::Claude
+        || event.event_type != HookEventType::BeforeTool
+        || event.session_id.is_empty()
+        || event
+            .data
+            .get("terminal_context")
+            .and_then(|context| context.get("gobby_acp_child"))
+            .and_then(Value::as_str)
+            == Some("1")
+    {
+        return Ok(());
+    }
+    let query = HookExternalSession {
+        external_id: &event.session_id,
+        source: event.source.as_str(),
+        project_id: Some(project),
+        session_type: Some("terminal"),
+    };
+    let lookup_error = |error| failed(format!("could not look up hook session: {error}"));
+    if binding
+        .rows
+        .find_by_external_id(query)
+        .await
+        .map_err(lookup_error)?
+        .is_some()
+        || binding
+            .rows
+            .recover_session(query)
+            .await
+            .map_err(lookup_error)?
+            .is_some()
+    {
+        return Ok(());
+    }
+    Err(failed(format!(
+        "Session {} belongs to machine {machine}, not current machine {}",
+        event.session_id, binding.hub
+    )))
 }

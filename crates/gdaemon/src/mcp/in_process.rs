@@ -23,9 +23,10 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_memory::{MemoryFamily, MemoryWritePolicy};
 use gobby_workflows::definitions::ToolScope;
+use gobby_workflows::engine::driver::SessionBinding;
 use serde_json::{Map, Value};
 
-use super::authority::{AuthorityClass, AuthorizedScope, DaemonOwnedAuthority};
+use super::authority::{AuthorityClass, AuthorizedScope, DaemonOwnedAuthority, EffectAuthority};
 use super::call_tool;
 use super::compat_client::{CallReq, CompatError};
 use super::dispatch::{CallContext, CanonicalCall, PolicyError, PreDispatch, ToolScopeEvaluation};
@@ -58,6 +59,9 @@ struct Receipt {
 enum Outbound {
     Credential(VerifiedCredential),
     DaemonOwned(DaemonOwnedAuthority),
+    /// No credential proves this caller outside the daemon, so its receipt serves native tools
+    /// only: a Proxy call is unavailable before any frame is sent.
+    NativeOnly,
 }
 
 /// A carrier's hold on its receipt.
@@ -356,6 +360,48 @@ pub(crate) fn bind_daemon_owned(
     Ok(BoundDispatch::mint(&scope, Outbound::DaemonOwned(owned)))
 }
 
+/// Runs one tool call that a hook's rules make, as the session the hook is bound to. Its receipt
+/// is minted from the stored row and ends with the call, dropped or finished; a row that gives no
+/// caller makes no call. Arguments the tool does not declare are stripped
+/// (tool_execution.py:556-560). The caller has already refused a remote delivery, and a verified
+/// agent that is not the row's.
+pub(crate) async fn call_for_hook_session(
+    db: &Pool,
+    slot: &NativeToolsSlot,
+    session: &SessionBinding,
+    (server, tool): (&str, &str),
+    mut args: Map<String, Value>,
+) -> Result<Value, InProcessDispatchError> {
+    let tools = slot.get().ok_or(InProcessDispatchError::SeamUnavailable)?;
+    let authority = EffectAuthority::hook_session(db, session)
+        .await
+        .ok_or(InProcessDispatchError::SeamUnavailable)?;
+    let project = Some(session.project_id.to_string());
+    let scope = AuthorizedScope::new(
+        authority,
+        Some(session.session_id.to_string()),
+        project.clone(),
+        project,
+    );
+    let bound = BoundDispatch::mint(&scope, Outbound::NativeOnly);
+    let routed = super::resolve::routed(tools.table(), server, tool);
+    if let Some(registered) = tools.registry().tool(&routed, tool) {
+        let declared = registered
+            .input_schema()
+            .get("properties")
+            .and_then(Value::as_object);
+        args.retain(|name, _| declared.is_some_and(|declared| declared.contains_key(name)));
+    }
+    dispatch(
+        Some(tools),
+        Some(db),
+        (server, tool),
+        args,
+        bound.authority(),
+    )
+    .await
+}
+
 /// Binds a pipeline step's memory write under its daemon-owned scope: the run fact its
 /// launcher carries, the step's session and project, and the policy pass's own deadline.
 ///
@@ -576,6 +622,7 @@ async fn proxy(
             backend.client().call(&inbound, request).await
         }
         Outbound::DaemonOwned(owned) => backend.client().call_daemon_owned(owned, request).await,
+        Outbound::NativeOnly => return Err(InProcessDispatchError::SeamUnavailable),
     };
     let mut reply = reply.map_err(compat_error)?;
     tool_result(std::mem::take(&mut reply.reply))

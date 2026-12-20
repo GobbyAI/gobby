@@ -4,16 +4,15 @@
 
 use std::sync::Arc;
 
-use gobby_agents::termination::EndedRunAction;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::processor::Processor;
+use uuid::Uuid;
 
 use super::LaneHandles;
-use crate::hook_handlers::composer::end_ports::{EndRun, EndServices};
+use crate::hook_handlers::composer::end_ports::{EndDecision, EndRun, EndServices};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::session_end::{SessionEndStep, SessionEndTerminal};
-use crate::hook_session_end::SessionEndTermination;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
 
@@ -77,16 +76,13 @@ impl EndServices for UnboundEnd {
         Box::pin(async { Err(unbound()) })
     }
 
-    /// Unreachable: an unbound lane admits no run to terminate.
-    fn termination(&self, _attested_turns: Option<u32>) -> SessionEndTermination<'_> {
-        SessionEndTermination {
-            action: EndedRunAction::Complete,
-            result: None,
-            tool_calls_count: 0,
-            turns_used: 0,
-            sandbox_violations: None,
-            held_terminals: &[],
-        }
+    fn decision<'a>(
+        &'a self,
+        _owner: WakeBinding<'a>,
+        _run_id: Uuid,
+        _attested_turns: Option<u32>,
+    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
+        Box::pin(async { Err(unbound()) })
     }
 }
 

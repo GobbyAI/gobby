@@ -1,0 +1,613 @@
+//! The owners the door's dispatch runs with until a lane binds its own.
+
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use gobby_core::admission::AgentClaims;
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
+use gobby_ingress::adapters::capabilities::hook_supports_model_context;
+use gobby_ingress::pipeline::DispatchError;
+use gobby_ingress::pipeline::health::{HealthMonitor, HealthStatus};
+use gobby_ingress::pipeline::ordering::{
+    AdmittedDelivery, HookCallerScope, HookManager, ResponseObservers,
+};
+use gobby_ingress::pipeline::project::{ProjectCheckout, ProjectReads, ProjectSession};
+use gobby_ingress::seams::{HandlerError, HookHandlers, PendingContextError};
+use gobby_ingress::sessions::activation::DeferredMaterialization;
+use gobby_ingress::sessions::lookup::{BindingRow, TerminalChecks};
+use gobby_sessions::hook_rows::HookRows;
+use gobby_sessions::model::SessionRow;
+use gobby_sessions::ports::ProjectScope;
+use gobby_workflows::engine::driver::{
+    AdmissionRelease, BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot,
+    PassProject, RuleDriver, SessionBinding,
+};
+use gobby_workflows::engine::receipt_effects::StagedEffects;
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::event::{ContextPart, HookEvent, HookEventType, HookResponse};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::super::super::{RulePass, row_binding};
+use super::super::Lanes;
+use super::DeliveryOwners;
+use super::native::DoorHandlers;
+use crate::front_door::hook_runtime::helper_queries::HookRuleHelperQueries;
+use crate::front_door::hook_runtime::policy::reconcile_ahead;
+use crate::hook_definition_reads::hook_definition_reads;
+use crate::hook_rule_queries::HookRuleSessionQueries;
+
+/// No readiness check: every delivery finds the daemon ready.
+pub(in crate::front_door::hook_execution) struct UnboundHealth;
+
+impl HealthMonitor for UnboundHealth {
+    fn cached_status(&self) -> Result<HealthStatus, DispatchError> {
+        Ok(HealthStatus {
+            ready: true,
+            status: "ready".to_owned(),
+            reason: None,
+        })
+    }
+
+    fn check_now(&self) -> BoxFut<'_, Result<bool, DispatchError>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn sleep(&self, duration: Duration) -> BoxFut<'_, ()> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+
+    fn restart_source(&self, _max_age: Duration) -> Result<Option<String>, DispatchError> {
+        Ok(None)
+    }
+}
+
+/// No terminal check: no recorded process is taken for a live one. The end lane binds the real
+/// checks no later than its end services.
+pub(in crate::front_door::hook_execution) struct UnboundTerminal;
+
+impl TerminalChecks for UnboundTerminal {
+    fn recorded_process_is_alive<'a>(&'a self, _row: &'a BindingRow) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
+
+    fn sender_belongs_to_seat<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        _row: &'a BindingRow,
+    ) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
+}
+
+/// No deferred activation: a session the dispatch has just registered is activated by nothing,
+/// and its hook runs its pass as an ordinary one. #26898 binds the hub's deferred service.
+pub(in crate::front_door::hook_execution) struct UnboundDeferral;
+
+impl DeferredMaterialization for UnboundDeferral {
+    fn has_deferred_help_activation<'a>(&'a self, _event: &'a HookEvent) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
+
+    fn activate<'a>(
+        &'a self,
+        _event: &'a mut HookEvent,
+        _binding: Option<&'a SessionBinding>,
+        _deadline: Instant,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn report_activation_error(&self, _error: &HandlerError) {}
+
+    fn report_flush_error(&self, _error: &PendingContextError) {}
+}
+
+/// The door resolves the project before it dispatches, so the dispatch reads none. A read that
+/// happens anyway refuses the delivery.
+pub(in crate::front_door::hook_execution) struct PinnedProject;
+
+impl ProjectReads for PinnedProject {
+    fn by_session_id<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        Box::pin(async { Err(DispatchError::SeamUnavailable) })
+    }
+
+    fn cached_session<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        Box::pin(async { Err(DispatchError::SeamUnavailable) })
+    }
+
+    fn active_session<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        Box::pin(async { Err(DispatchError::SeamUnavailable) })
+    }
+
+    fn recover_session<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        Box::pin(async { Err(DispatchError::SeamUnavailable) })
+    }
+
+    fn checkouts<'a>(
+        &'a self,
+        _machine_id: &'a str,
+    ) -> BoxFut<'a, Result<Vec<ProjectCheckout>, DispatchError>> {
+        Box::pin(async { Err(DispatchError::SeamUnavailable) })
+    }
+
+    fn current_context(&self) -> BoxFut<'_, Result<Option<String>, DispatchError>> {
+        Box::pin(async { Err(DispatchError::SeamUnavailable) })
+    }
+
+    fn local_project<'a>(
+        &'a self,
+        _cwd: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<String>, DispatchError>> {
+        Box::pin(async { Err(DispatchError::SeamUnavailable) })
+    }
+}
+
+/// The handlers of every family no lane has bound: each allows its hook and writes nothing. A
+/// start names the session the door bound, so its rule pass still runs for that session.
+pub(in crate::front_door::hook_execution) struct UnboundHandlers {
+    pub(in crate::front_door::hook_execution) session: Option<Uuid>,
+}
+
+impl HookHandlers for UnboundHandlers {
+    fn has_handler(&self, _event_type: HookEventType) -> bool {
+        true
+    }
+
+    fn handle_session_start<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        Box::pin(async move {
+            let mut response = HookResponse::default();
+            if let Some(session) = self.session {
+                let id = json!(session.to_string());
+                event
+                    .metadata
+                    .insert("_platform_session_id".to_owned(), id.clone());
+                response.metadata.insert("session_id".to_owned(), id);
+            }
+            Ok(response)
+        })
+    }
+
+    fn handle_session_end<'a>(
+        &'a self,
+        _event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        Box::pin(async { Ok(HookResponse::default()) })
+    }
+
+    fn handle_event<'a>(
+        &'a self,
+        _event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        Box::pin(async { Ok(HookResponse::default()) })
+    }
+}
+
+/// What one pass of a delivery dispatches with.
+pub(in crate::front_door::hook_execution) struct DoorPass<'a> {
+    pub manager: &'a HookManager,
+    pub pass: &'a RulePass,
+    pub rows: &'a HookRows<'a>,
+    /// Resolved by the door, and the only project the dispatch runs in.
+    pub project: Uuid,
+    /// The row the door bound.
+    pub row: Option<&'a SessionRow>,
+    /// Whether the rules may run for a session the dispatcher picks itself: the door bound none
+    /// and the hook, which ran on the hub, named none by header.
+    pub adopts: bool,
+    /// Receives the row of the session the dispatcher picked.
+    pub picked: &'a OnceLock<SessionRow>,
+    pub agent: Option<&'a AgentClaims>,
+    /// The delivery is replayed, or it names an agent run nobody verified.
+    pub matches_no_row: bool,
+    pub scope: EpochScope,
+    pub deadline: Instant,
+}
+
+/// What one dispatched pass answers.
+pub(in crate::front_door::hook_execution) struct Dispatched {
+    pub response: HookResponse,
+    /// What the delivery's receipt must carry.
+    pub staged: StagedEffects,
+    /// The session the rules ran for; `None` when they ran for none, or did not run.
+    pub session: Option<Uuid>,
+    /// What the feed shows of a hook that ran to its end. A held or stale hook shows nothing.
+    pub exported: Option<HookResponse>,
+}
+
+/// Marks the live event among the held ones the dispatcher may replay before it.
+const LIVE_EVENT: &str = "_door_live_event";
+
+/// What the live event's own rule pass left for the door.
+#[derive(Default)]
+struct LivePass {
+    staged: StagedEffects,
+    session: Option<Uuid>,
+    /// A handler failed after the pass staged effects.
+    handler_failed: bool,
+    /// The pass began, which takes the marker off the live event.
+    ran: bool,
+    /// The live hook's answer as its observers see it.
+    exported: Option<HookResponse>,
+}
+
+/// The delivery's rule driver as the dispatcher calls it: it lends the door's session helpers
+/// and keeps the live event's staged effects for the door's receipt step. The dispatcher has no
+/// receipt owner, and it refuses a delivery whose effects no receipt would carry. A replayed
+/// event's effects stay in its outcome, so that refusal still covers them. An owner that stages
+/// effects outside the rule pass (deferred activation, first-turn discovery) must add them to
+/// the same held set when it binds.
+///
+/// The dispatcher also refuses a handler that fails after effects were staged, which it cannot
+/// see here; [`CheckedHandlers`] keeps that case an error.
+struct HeldEffects<'a> {
+    inner: &'a dyn RuleDriver,
+    pool: &'a Arc<Pool>,
+    project: Uuid,
+    rows: &'a HookRows<'a>,
+    hub: Uuid,
+    bound: Option<Uuid>,
+    adopts: bool,
+    picked: &'a OnceLock<SessionRow>,
+    /// The live event's [`LIVE_EVENT`] value.
+    live_event: &'a Value,
+    /// The operator tools registered when the pass started.
+    classes: ToolClassPolicy,
+    live: Mutex<LivePass>,
+}
+
+impl HeldEffects<'_> {
+    /// Settles which session the live rules run for. The door's own row stands, and a session
+    /// the dispatcher picked is adopted only where the door lets it. Any other pick runs the
+    /// rules for no session, so nothing is written for it.
+    async fn settle_session(&self, input: &mut DriverInput<'_>) -> Result<(), DriverError> {
+        let Some(session) = input.session_id.filter(|id| Some(*id) != self.bound) else {
+            return Ok(());
+        };
+        if self.adopts {
+            let row = self.rows.get(session).await;
+            let row = row
+                .map_err(|_| DriverError::InputUnavailable)?
+                .filter(|row| row.machine_id == self.hub)
+                .ok_or(DriverError::InputUnavailable)?;
+            let _ = self.picked.set(row);
+            return Ok(());
+        }
+        input.session_id = None;
+        input.session_binding = None;
+        input.event.metadata.remove("_platform_session_id");
+        input.event.metadata.remove("_platform_session_machine");
+        Ok(())
+    }
+}
+
+impl RuleDriver for HeldEffects<'_> {
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.evaluate_within(input, None)
+    }
+
+    fn evaluate_within<'a>(
+        &'a self,
+        mut input: DriverInput<'a>,
+        budget: Option<&'a BlockingBudget>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            let live = input.event.metadata.remove(LIVE_EVENT).as_ref() == Some(self.live_event);
+            if live {
+                self.live.lock().unwrap_or_else(PoisonError::into_inner).ran = true;
+                self.settle_session(&mut input).await?;
+            }
+            let session = input.session_id;
+            // The pass's session helpers read the hub's rows within the resolved project.
+            let definitions = hook_definition_reads(Arc::clone(self.pool));
+            let mut helpers = HookRuleHelperQueries::new(
+                HookRuleSessionQueries::new(self.pool, ProjectScope::Confined(self.project)),
+                definitions(),
+            );
+            let supports_model_context = hook_supports_model_context(
+                input.event.source.as_str(),
+                input.event.event_type.as_str(),
+                &Value::Object(input.event.metadata.clone()),
+            );
+            let DriverInput {
+                event,
+                session_id,
+                session_binding,
+                project,
+                checkout_origin,
+                deadline,
+                admission,
+                ownership,
+                ..
+            } = input;
+            let mut outcome = self
+                .inner
+                .evaluate_within(
+                    DriverInput {
+                        event,
+                        supports_model_context,
+                        session_id,
+                        session_binding,
+                        project,
+                        checkout_origin,
+                        tool_classes: &self.classes,
+                        deadline,
+                        admission: &mut *admission,
+                        ownership,
+                        session_queries: Some(&mut helpers),
+                    },
+                    budget,
+                )
+                .await?;
+            if live {
+                let mut pass = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                pass.session = session;
+                let staged = std::mem::take(&mut outcome.staged_effects);
+                // Effects of a pass that ran for no session belong to nobody.
+                if session.is_some() {
+                    pass.staged = staged;
+                }
+                // The native driver has already written these.
+                outcome.eager_changes.clear();
+            }
+            Ok(outcome)
+        })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        self.inner.outcome_snapshot()
+    }
+}
+
+/// The delivery's response observers. They also keep what the live hook's end exported, which
+/// leaves out a rewrite only the CLI may read; a replayed event's end is not the hook's.
+struct CompletedObservers<'a> {
+    lanes: &'a Lanes,
+    inner: &'a dyn ResponseObservers,
+    live_event: &'a Value,
+    live: &'a Mutex<LivePass>,
+}
+
+impl ResponseObservers for CompletedObservers<'_> {
+    /// A help prompt's pass context is not delivered: it waits for the next work turn
+    /// (event_enrichment.py:130-134). The installed routing decides what is a help prompt.
+    fn enrich<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        response: &'a mut HookResponse,
+        workflow_context: &'a [ContextPart],
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async move {
+            let prompt = (event.event_type == HookEventType::BeforeAgent
+                && !workflow_context.is_empty())
+            .then(|| event.data.get("prompt").and_then(Value::as_str))
+            .flatten();
+            let help = match prompt {
+                Some(prompt) => self
+                    .lanes
+                    .help_routing()
+                    .await
+                    .help_prefix(prompt)
+                    .is_some(),
+                None => false,
+            };
+            let context: &[ContextPart] = if help { &[] } else { workflow_context };
+            self.inner.enrich(event, response, context).await
+        })
+    }
+
+    fn broadcast<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        response: &'a HookResponse,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        let mut pass = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if pass.ran || event.metadata.get(LIVE_EVENT) == Some(self.live_event) {
+            pass.exported = Some(response.clone());
+        }
+        drop(pass);
+        self.inner.broadcast(event, response)
+    }
+}
+
+/// The delivery's handlers as the dispatcher calls them. A handler that fails after the live
+/// rule pass staged effects fails the dispatch, so no receipt carries them.
+struct CheckedHandlers<'a> {
+    inner: &'a dyn HookHandlers,
+    live: &'a Mutex<LivePass>,
+}
+
+impl CheckedHandlers<'_> {
+    fn check(
+        &self,
+        result: Result<HookResponse, HandlerError>,
+    ) -> Result<HookResponse, HandlerError> {
+        if result.is_err() {
+            let mut pass = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            pass.handler_failed = pass.staged != StagedEffects::default();
+        }
+        result
+    }
+}
+
+impl HookHandlers for CheckedHandlers<'_> {
+    fn has_handler(&self, event_type: HookEventType) -> bool {
+        self.inner.has_handler(event_type)
+    }
+
+    fn handle_session_start<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        Box::pin(async move { self.check(self.inner.handle_session_start(event).await) })
+    }
+
+    fn handle_session_end<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        Box::pin(async move { self.check(self.inner.handle_session_end(event).await) })
+    }
+
+    fn handle_event<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        Box::pin(async move { self.check(self.inner.handle_event(event).await) })
+    }
+}
+
+impl Lanes {
+    /// Dispatches one pass of an admitted delivery: its rules, its blocking webhooks, then its
+    /// handler.
+    pub(in crate::front_door::hook_execution) async fn dispatch(
+        &self,
+        door: DoorPass<'_>,
+        event: &mut HookEvent,
+        admission: &mut dyn AdmissionRelease,
+    ) -> Result<Dispatched, DispatchError> {
+        let DoorPass {
+            manager,
+            pass,
+            rows,
+            project,
+            row,
+            adopts,
+            picked,
+            agent,
+            matches_no_row,
+            scope,
+            deadline,
+        } = door;
+        let bound = row.map(row_binding);
+        // Built first: the delivery's blocking budget covers the repair below too.
+        let rules = self
+            .rule_driver(&*pass.driver, rows, agent)
+            .matching_no_row(matches_no_row);
+        // Python reconciles only a session with a platform id (session_activation.py:136-142);
+        // the repair writes, so it runs only for the bound row's own project.
+        if let Some(own) = bound.as_ref().filter(|row| row.project_id == project) {
+            reconcile_ahead(
+                &*pass.activation,
+                event,
+                own.session_id,
+                Some(project),
+                Some(scope),
+                deadline,
+            )
+            .await;
+        }
+        let session = bound.map(|row| row.session_id);
+        // The dispatcher keeps this id only for a row the admitted machine owns.
+        event.metadata.remove("_platform_session_id");
+        if let Some(id) = session {
+            event
+                .metadata
+                .insert("_platform_session_id".to_owned(), json!(id.to_string()));
+        }
+        let live_event = json!(Uuid::new_v4().to_string());
+        event
+            .metadata
+            .insert(LIVE_EVENT.to_owned(), live_event.clone());
+        let held = HeldEffects {
+            inner: &rules,
+            pool: &self.handles.pool,
+            project,
+            rows,
+            hub: self.handles.hub,
+            bound: session,
+            adopts,
+            picked,
+            live_event: &live_event,
+            classes: pass.tools.tool_classes(),
+            live: Mutex::default(),
+        };
+        let webhooks = rules.webhooks();
+        let native = DoorHandlers {
+            lanes: self,
+            rows,
+            bound: row,
+            picked,
+            project,
+            local: matches!(scope, EpochScope::Local),
+            scope,
+            shutting_down: self.handles.stop.in_progress(),
+            rest: UnboundHandlers { session },
+        };
+        let handlers = CheckedHandlers {
+            inner: &native,
+            live: &held.live,
+        };
+        let transcript = self.compaction.transcript();
+        let mut composition = self.composition(DeliveryOwners {
+            rows,
+            project: PassProject::Project(project),
+            terminal: &UnboundTerminal,
+            refs: None,
+            project_reads: &PinnedProject,
+            health: &UnboundHealth,
+            transcript: &*transcript,
+            deferred: &UnboundDeferral,
+            handlers: &handlers,
+            rules: &held,
+            mcp_registry: None,
+        });
+        composition.webhooks = &webhooks;
+        let observers = CompletedObservers {
+            lanes: self,
+            inner: composition.observers,
+            live_event: &live_event,
+            live: &held.live,
+        };
+        composition.observers = &observers;
+        let response = composition
+            .dispatch(
+                manager,
+                AdmittedDelivery {
+                    event,
+                    // The door prepares the one receipt, after it has rendered the answer.
+                    receipt_delivery_id: None,
+                    scope,
+                    caller: Some(HookCallerScope::Project {
+                        caller_project: project,
+                        admitted_project: Some(project),
+                    }),
+                    received_at: OffsetDateTime::now_utc(),
+                    deadline,
+                    admission,
+                },
+            )
+            .await;
+        let pass = std::mem::take(&mut *held.live.lock().unwrap_or_else(PoisonError::into_inner));
+        if pass.handler_failed {
+            return Err(DispatchError::Rule(DriverError::SeamUnavailable));
+        }
+        Ok(Dispatched {
+            response: response?,
+            staged: pass.staged,
+            session: pass.session,
+            exported: pass.exported,
+        })
+    }
+}

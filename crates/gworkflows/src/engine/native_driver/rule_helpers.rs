@@ -5,7 +5,9 @@ use std::time::Instant;
 use gobby_core::hook_ledger::EpochScope;
 use uuid::Uuid;
 
-use super::{CompiledRuleSource, DriverStore, InlineMcp, NativeRuleDriver, PassProject};
+use super::{
+    CompiledRuleSource, DriverStore, InlineMcp, NativeRuleDriver, PassProject, SessionBinding,
+};
 use crate::condition::helpers::{call_argument_helper, has_argument_helper};
 use crate::condition::{Args, HelperError, HelperFuture};
 use crate::engine::pass::{HelperContext, HelperHost};
@@ -51,13 +53,20 @@ impl HelperHost for RuleHelpers {
     }
 }
 
-/// The admitted facts an inline MCP port is built for. None comes from the hook's payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The facts an inline MCP port is built for. Only the prompt comes from the hook's payload; the
+/// rest is admitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineMcpDelivery {
     pub session_id: Option<Uuid>,
+    /// The admitted row behind `session_id`.
+    pub binding: Option<SessionBinding>,
     pub project: PassProject,
     pub checkout_origin: EpochScope,
     pub deadline: Instant,
+    /// The event's prompt, when it is text.
+    pub prompt: Option<String>,
+    /// The project path the driver resolved, never the one the payload names.
+    pub project_path: Option<String>,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
