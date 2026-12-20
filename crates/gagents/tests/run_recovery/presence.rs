@@ -321,6 +321,11 @@ fn r25_nothing_recorded_keeps_the_claim_until_a_restart_of_this_machine() {
         world
             .assert_untouched(pid_alive, "restart with a live group")
             .await;
+        assert_eq!(
+            *world.uptime_calls.lock().expect("uptime calls"),
+            2,
+            "each pass reads the uptime once"
+        );
     });
 }
 

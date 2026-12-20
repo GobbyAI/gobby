@@ -21,13 +21,13 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::periodic::NativeStop;
+use crate::periodic::agent_monitor::GROUP;
 use crate::periodic::natives::NATIVE_STEPS;
 use crate::periodic::registry::{OWN_SCOPES, Registry, SegmentSpec};
 use crate::periodic::run_recovery::{RUN_RECOVERY_SCOPE, RUN_RECOVERY_STEP, RunRecoveryStep};
 use crate::periodic::steps;
 
 const LOOP_LIST: &str = include_str!("../../../../../tests/contracts/periodic/loop_list.json");
-const GROUP: &str = "agent-monitor";
 
 struct Idle;
 

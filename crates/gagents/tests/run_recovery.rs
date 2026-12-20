@@ -105,6 +105,7 @@ fn fixture(test: impl AsyncFnOnce(&World<'_>)) {
             (LIVE_GROUP as i32, GroupState::Alive),
         ])),
         uptime: Mutex::new(Some(LONG_UPTIME)),
+        uptime_calls: Mutex::new(0),
         asked: Mutex::default(),
         meanwhile: Mutex::default(),
     };
@@ -227,6 +228,8 @@ struct World<'a> {
     panes: Mutex<HashMap<Uuid, Arc<Pane>>>,
     groups: Mutex<HashMap<i32, GroupState>>,
     uptime: Mutex<Option<Duration>>,
+    /// How many times a pass read the uptime.
+    uptime_calls: Mutex<usize>,
     /// Every terminal the host was asked about, in order.
     asked: Mutex<Vec<Uuid>>,
     /// A rival's statements, run once after the pair of this run is read.
@@ -251,6 +254,7 @@ impl RecoveryPorts for World<'_> {
     }
 
     fn uptime(&self) -> Option<Duration> {
+        *self.uptime_calls.lock().expect("uptime calls") += 1;
         *self.uptime.lock().expect("uptime")
     }
 
