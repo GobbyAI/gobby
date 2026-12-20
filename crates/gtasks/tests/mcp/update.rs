@@ -84,7 +84,7 @@ pub(super) fn update_registry(url: &str, evaluator: &Arc<Vacated>) -> Result<Too
 
 /// [`update_registry`] over a pool armed with the write fence, as the daemon's pool is: the
 /// vacated-parent close runs in a fenced transaction, which an unarmed pool refuses.
-async fn armed_update_registry(
+pub(super) async fn armed_update_registry(
     client: &Client,
     url: &str,
     evaluator: &Arc<Vacated>,

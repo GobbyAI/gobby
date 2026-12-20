@@ -13,6 +13,7 @@ use gobby_sessions::{
         settle_confirmed_compact,
     },
     tail_cursor::TailCursor,
+    transcript_service::HubTranscripts,
 };
 use tokio::{sync::watch, time::sleep};
 use uuid::Uuid;
@@ -39,6 +40,8 @@ pub struct StagedDelivery<C, B, N> {
     pub codex_readiness: Option<CodexReadiness>,
     pub continuation_owner: Arc<ContinuationOwner>,
     pub continuation_target: N,
+    /// The hub's transcripts, where a rollout can confirm the compact.
+    pub transcripts: Option<HubTranscripts>,
 }
 
 pub struct ContinuationTarget {
@@ -56,6 +59,7 @@ impl Owner {
         &self,
         pool: &Arc<Pool>,
         machine_id: Uuid,
+        transcripts: Option<&HubTranscripts>,
         mut resolve: impl FnMut(Uuid, String) -> Resolved,
     ) -> Result<(), DomainError>
     where
@@ -84,7 +88,8 @@ impl Owner {
                     session_id,
                     attempt_id,
                 } => {
-                    self.schedule_expiry(pool.clone(), session_id, attempt_id)
+                    let transcripts = transcripts.cloned();
+                    self.schedule_expiry(pool.clone(), session_id, attempt_id, transcripts)
                         .await;
                 }
             }
@@ -147,9 +152,11 @@ impl Owner {
         pool: Arc<Pool>,
         session_id: Uuid,
         attempt_id: String,
+        transcripts: Option<HubTranscripts>,
     ) -> bool {
         self.enqueue(move |mut shutdown| async move {
-            expire_retry_gate(&pool, session_id, &attempt_id, &mut shutdown).await
+            let transcripts = transcripts.as_ref();
+            expire_retry_gate(&pool, session_id, &attempt_id, transcripts, &mut shutdown).await
         })
         .await
     }
@@ -223,6 +230,7 @@ where
         codex_readiness,
         continuation_owner,
         continuation_target,
+        transcripts,
     } = delivery;
     let is_codex = binding.source == "codex";
     let Some(command) = command_for_source(&binding.source) else {
@@ -235,7 +243,9 @@ where
     };
     let claim = Arc::new(claim);
     let recovered = match claim.reclaimed_dispatch_started_at {
-        Some(started) => inspect_reclaimed_compact(&pool, &claim, started).await?,
+        Some(started) => {
+            inspect_reclaimed_compact(&pool, &claim, started, transcripts.as_ref()).await?
+        }
         None => RecoveredCompact::Undispatched,
     };
     let continuation = match recovered {
@@ -249,7 +259,7 @@ where
             if claim.reclaimed_dispatch_started_at.is_some_and(|started| {
                 reclaim_dispatch(started, Utc::now(), false, confirm_only) == Reclaim::Expired
             }) {
-                settle_failure(&pool, &claim, true, &mut shutdown).await?;
+                settle_failure(&pool, &claim, true, transcripts.as_ref(), &mut shutdown).await?;
                 return Ok(());
             }
             let Some(mut receipt) = boundary.register(binding, claim.clone()).await else {
@@ -300,6 +310,7 @@ where
                     &pool,
                     &claim,
                     submission != Submission::Refused,
+                    transcripts.as_ref(),
                     &mut shutdown,
                 )
                 .await?;
@@ -379,6 +390,7 @@ async fn settle_failure(
     pool: &Pool,
     claim: &DeliveryClaim,
     unconfirmed: bool,
+    transcripts: Option<&HubTranscripts>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), DomainError> {
     let (code, reason) = if unconfirmed {
@@ -390,7 +402,8 @@ async fn settle_failure(
         ("dispatch_failed", "compact command was not dispatched")
     };
     if fail_staged_compact(pool, claim, code, reason).await? && unconfirmed {
-        expire_retry_gate(pool, claim.session_id, &claim.attempt_id, shutdown).await?;
+        let (session_id, attempt_id) = (claim.session_id, &claim.attempt_id);
+        expire_retry_gate(pool, session_id, attempt_id, transcripts, shutdown).await?;
     }
     Ok(())
 }
@@ -399,10 +412,11 @@ async fn expire_retry_gate(
     pool: &Pool,
     session_id: Uuid,
     attempt_id: &str,
+    transcripts: Option<&HubTranscripts>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), DomainError> {
     while let CompactExpiry::DueAt(deadline) =
-        expire_unconfirmed_compact(pool, session_id, attempt_id, Utc::now()).await?
+        expire_unconfirmed_compact(pool, session_id, attempt_id, Utc::now(), transcripts).await?
     {
         let delay = (deadline - Utc::now()).to_std().unwrap_or_default();
         tokio::select! {

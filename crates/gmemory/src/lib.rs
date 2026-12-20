@@ -26,7 +26,7 @@ use axum::{
     http::{Method, request::Parts},
 };
 use gobby_core::{
-    admission::{Admission, BrowserScope, Caller, ObjectScope},
+    admission::{Admission, BrowserScope, ObjectScope},
     family::{
         FamilyContext,
         lifecycle::{Activation, FamilyMode, HookError},
@@ -405,12 +405,10 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
         self.records_bound
             && self.state().get().is_some()
             && self.gate.get().is_some_and(Gate::admits)
-            && matches!(
-                parts.extensions.get::<Admission>(),
-                Some(Admission::Admitted(Caller::BreakGlass))
-            )
-            && parts.method == Method::GET
-            && http::record_request(&parts.uri)
+            // Any attached admission: the handlers answer each caller class as Python does.
+            // With none, Python answers and checks credentials itself.
+            && parts.extensions.get::<Admission>().is_some()
+            && http::record_request(&parts.method, &parts.uri)
     }
 
     fn router(&self) -> Router<S> {
@@ -457,6 +455,13 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
 
 impl BrowserScope for MemoryFamily {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        dream_http::status_request(method, path).then_some(ObjectScope::ProjectSelector)
+        // A managed browser reads the record rows with its own project selector, or none, as
+        // Python allows; its writes have no scope and are refused at the door.
+        let record_read = !matches!(
+            http::record_row(method, path),
+            None | Some(http::Row::Write)
+        );
+        (record_read || dream_http::status_request(method, path))
+            .then_some(ObjectScope::ProjectSelector)
     }
 }

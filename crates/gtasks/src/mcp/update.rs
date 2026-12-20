@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::descriptors::{UPDATE_TASK_BRIEF, UPDATE_TASK_DESCRIPTION, UPDATE_TASK_SCHEMA};
 use super::labels::refusal_answer;
 use super::{Arguments, pool_failure, raised, recorded, scope, tool, write_failure};
+use crate::close::envelope::archive_closed_plans;
 use crate::closure::ClosureEvaluator;
 use crate::targets::{TargetCheck, declared_targets};
 use crate::write::WriteError;
@@ -229,8 +230,22 @@ async fn update_task(
         targets: declared,
         current_machine,
     });
-    match update::update_checked_with_close(&pool, &task, &patch, &check, evaluator.as_ref()).await
-    {
+    let updated =
+        update::update_checked_with_close(&pool, &task, &patch, &check, evaluator.as_ref()).await;
+    let updated = match updated {
+        Ok((updated, vacated)) => {
+            // Python archives the plans of the epics the walk closed after its commit
+            // (`_close.py:223`).
+            if let Some(vacated) = vacated {
+                let machine = current_machine.to_string();
+                archive_closed_plans(Arc::clone(&pool), vacated.closed, vacated.stamp, machine)
+                    .await;
+            }
+            Ok(updated)
+        }
+        Err(error) => Err(error),
+    };
+    match updated {
         Ok(Updated {
             targets_not_found, ..
         }) if targets_not_found.is_empty() => Ok(json!({})),

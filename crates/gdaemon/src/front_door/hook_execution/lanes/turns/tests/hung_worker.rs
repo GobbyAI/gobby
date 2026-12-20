@@ -36,6 +36,7 @@ fn unreduced_over(
         Arc::new(pool),
         WorkerOps::new(current),
         Arc::new(|_| {}),
+        Arc::new(|| None),
     ))
 }
 

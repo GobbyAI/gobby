@@ -9,6 +9,7 @@ pub mod attachment_send;
 pub mod attachments;
 pub mod commands;
 pub mod decision_store;
+pub mod discord;
 pub mod family;
 mod http;
 pub mod inbound_access;

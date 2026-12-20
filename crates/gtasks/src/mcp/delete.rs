@@ -16,6 +16,7 @@ use super::descriptors::{DELETE_TASK_BRIEF, DELETE_TASK_DESCRIPTION};
 use super::update::{Speaker, speaker};
 use super::write::DeleteTask;
 use super::{Arguments, pool_failure, raised, scope, tool, write_failure};
+use crate::close::envelope::archive_closed_plans;
 use crate::closure::ClosureEvaluator;
 use crate::write::WriteError;
 use crate::write::claims::ClaimAuthorityRefusal;
@@ -97,7 +98,16 @@ async fn delete_task(
         current_machine,
     };
     let outcome = match crud::delete_claimed(&pool, &delete, evaluator.as_ref()).await {
-        Ok(outcome) => outcome,
+        Ok((outcome, vacated)) => {
+            // Python archives the plans of the epics the walk closed after its commit
+            // (`_close.py:223`).
+            if let Some(vacated) = vacated {
+                let machine = current_machine.to_string();
+                archive_closed_plans(Arc::clone(&pool), vacated.closed, vacated.stamp, machine)
+                    .await;
+            }
+            outcome
+        }
         // A UUID resolves in any project, as Python's does; a task gone before its row lock
         // answers as a task that does not exist.
         Err(WriteWithCloseError::Write(WriteError::NotFound(_))) => {

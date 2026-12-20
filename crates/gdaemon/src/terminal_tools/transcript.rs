@@ -2,21 +2,38 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use gobby_sessions::transcript_service::HubTranscripts;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 const MAX_BYTES: u64 = 256 * 1024;
 
-pub(super) async fn capture(path: Option<Option<&str>>, lines: i64) -> Result<Value, String> {
-    let path = path.ok_or("session_not_found")?;
-    let path = path
+/// A session's transcript as its row stores it.
+pub(super) struct Stored<'a> {
+    pub(super) machine: Uuid,
+    pub(super) source: &'a str,
+    pub(super) path: Option<&'a str>,
+}
+
+/// The tail of the session's transcript. It is read only for a row of this hub's machine and
+/// inside its source's own folder; every refusal is the same `transcript_not_found`.
+pub(super) async fn capture(
+    stored: Option<Stored<'_>>,
+    lines: i64,
+    transcripts: Option<HubTranscripts>,
+) -> Result<Value, String> {
+    let stored = stored.ok_or("session_not_found")?;
+    let path = stored
+        .path
         .filter(|path| !path.is_empty())
-        .ok_or("missing_transcript_path")?;
-    let path = path.to_owned();
+        .ok_or("missing_transcript_path")?
+        .to_owned();
+    let transcripts = transcripts.ok_or("transcript_not_found")?;
+    let (machine, source) = (stored.machine, stored.source.to_owned());
     tokio::task::spawn_blocking(move || {
-        let file = Path::new(&path);
-        if !file.is_file() {
-            return Err("transcript_not_found".into());
-        }
+        let file = transcripts
+            .open(machine, &source, Path::new(&path))
+            .map_err(|_| "transcript_not_found".to_owned())?;
         let output = read_tail(file, lines.max(1) as usize)
             .map_err(|error| format!("transcript_read_failed: {error}"))?;
         Ok(json!({
@@ -31,8 +48,7 @@ pub(super) async fn capture(path: Option<Option<&str>>, lines: i64) -> Result<Va
     .map_err(|error| format!("transcript_read_failed: {error}"))?
 }
 
-fn read_tail(path: &Path, lines: usize) -> std::io::Result<String> {
-    let mut file = File::open(path)?;
+fn read_tail(mut file: File, lines: usize) -> std::io::Result<String> {
     let size = file.seek(SeekFrom::End(0))?;
     let start = size.saturating_sub(MAX_BYTES);
     file.seek(SeekFrom::Start(start))?;
