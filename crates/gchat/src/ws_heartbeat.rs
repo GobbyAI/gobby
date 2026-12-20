@@ -82,6 +82,12 @@ impl ChatRuntime {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The hook pipeline's lifecycle port, evaluated at each lifecycle moment of a turn.
+    /// RED stub: the port is not stored yet.
+    pub fn with_lifecycle(self, _lifecycle: Arc<dyn crate::lifecycle::LifecyclePort>) -> Self {
+        self
+    }
+
     /// Store a newly opened conversation without replacing an existing binding.
     pub fn register_conversation(&self, id: String, conversation: LiveConversation) {
         self.register_configured_conversation(id, conversation, LiveConfig::default());
