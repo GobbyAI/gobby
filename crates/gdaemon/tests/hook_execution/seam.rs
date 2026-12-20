@@ -796,7 +796,8 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         }
         lanes.background_waits().clear(binding).await?;
 
-        // A hook that carries no report asks nothing (_agent.py:98-100); a dropped request errs.
+        // A hook that carries no report asks nothing (_agent.py:98-100); a malformed report is
+        // dropped and the hook still answers (_agent.py:101-103).
         let unbound = |message: &str| {
             Err(HandlerError::SeamUnavailable {
                 message: message.to_owned(),
@@ -810,10 +811,7 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         assert_eq!(agent_host.report_attention(binding, &event).await, Ok(()));
         for (report, answer) in [
             (json!(null), Ok(())),
-            (
-                json!({"synthetic": "report"}),
-                unbound("the agent lane's attention report is unbound"),
-            ),
+            (json!({"synthetic": "report"}), Ok(())),
         ] {
             event.data.insert("attention_metadata".to_owned(), report);
             assert_eq!(agent_host.report_attention(binding, &event).await, answer);
