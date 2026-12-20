@@ -589,7 +589,7 @@ impl CallEntry {
             intent,
             timeout,
             body,
-            call: canonical,
+            call: mut canonical,
             caller_server,
         } = call;
         let caller = CanonicalCall {
@@ -622,6 +622,9 @@ impl CallEntry {
                 &CompatError::Unavailable,
             ));
         };
+        // Only a call bound for a Native target is rewritten; Python rewrites its own.
+        let pool = self.metrics_pool.as_ref().filter(|_| native);
+        super::session_argument::rewrite(pool, &*policy, &context, &mut canonical.arguments).await;
         let (canonical, target) = if pass_runs {
             let (server, tool) = (canonical.server.clone(), canonical.tool.clone());
             match intercept::policy_route(table, &*policy, &context, canonical, proxy.is_some())
