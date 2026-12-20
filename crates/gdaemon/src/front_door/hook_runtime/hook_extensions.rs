@@ -16,19 +16,23 @@ use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome, AdmittedDelivery,
 };
 use gobby_workflows::engine::native_driver::RuleHelpers;
+use gobby_workflows::engine::receipt_effects::StagedEffects;
 use uuid::Uuid;
 
 use super::super::hook_execution::{
     RulePass, claude_projects_root, grok_sessions_root, receipt_store, session_codex_observations,
 };
 use super::allow_audit::AllowAuditCounts;
+use super::command_effects::command_host;
+use super::gateway_slot::GatewaySlot;
 use super::observer_host::ObserverHost;
 use super::policy::{
     PolicySeams, UnboundActivation, UnboundPendingContexts, UnboundRunTermination,
-    adapter_execution, rule_pass,
+    adapter_execution, rule_pass_with_commands,
 };
 use super::proxy_hooks::native_proxy_hooks;
 use crate::hook_flip_lifecycle::HookFlipLifecycle;
+use crate::mcp::dispatch::PreDispatch;
 use crate::mcp::registry_hook::NativeToolsSlot;
 
 /// Everything the composition reads, supplied by the caller. No field has a default.
@@ -61,6 +65,12 @@ pub struct HookDoor {
 }
 
 impl HookDoor {
+    /// The door's execution as the web-chat lifecycle port reads it: lazily, through the adapter
+    /// port's own slot, so it answers unbound until [`Self::bind`] and again once this door drops.
+    pub fn lifecycle_execution(&self) -> Arc<dyn AdapterExecution> {
+        Arc::new(AdapterExecutionSlot(Arc::clone(&self.slot)))
+    }
+
     /// Fills the adapter execution port from the final family context. The first fill stays.
     pub fn bind(&self, context: &FamilyContext) {
         let bound = self
@@ -100,10 +110,39 @@ impl AdapterExecution for AdapterExecutionSlot {
             }
         })
     }
+
+    fn execute_lifecycle(
+        &self,
+        delivery: AdmittedDelivery,
+        trusted_session: Uuid,
+    ) -> BoxFut<'_, Result<(AdapterOutcome, Option<StagedEffects>), AdapterExecutionError>> {
+        let bound = self.0.get().and_then(Weak::upgrade);
+        Box::pin(async move {
+            match bound {
+                Some(execution) => execution.execute_lifecycle(delivery, trusted_session).await,
+                None => Err(AdapterExecutionError::Unavailable {
+                    message: "adapter execution is not bound".to_owned(),
+                }),
+            }
+        })
+    }
 }
 
 /// Inserts the hook door's extensions into `extensions` and returns their owner.
 pub async fn hook_extensions(inputs: HookExtensionInputs, extensions: &mut Extensions) -> HookDoor {
+    let watchdog = std::env::current_exe().ok();
+    if watchdog.is_none() {
+        tracing::warn!(target: "gobby.hooks", "could not locate the hook command watchdog executable");
+    }
+    hook_extensions_with_watchdog(inputs, extensions, watchdog).await
+}
+
+/// Compose the hook door with an explicit executable for child watchdog dispatch.
+pub async fn hook_extensions_with_watchdog(
+    inputs: HookExtensionInputs,
+    extensions: &mut Extensions,
+    watchdog: Option<PathBuf>,
+) -> HookDoor {
     let HookExtensionInputs {
         pool,
         hub,
@@ -114,14 +153,20 @@ pub async fn hook_extensions(inputs: HookExtensionInputs, extensions: &mut Exten
         tools,
     } = inputs;
     let user_home = user_home.as_deref();
-    // One admission table for the live hooks and the replayed ones.
-    extensions.insert(Door::default());
     extensions.insert(receipt_store(Arc::clone(&pool)));
     extensions.insert(grok_sessions_root(user_home));
     extensions.insert(session_codex_observations(user_home));
     extensions.insert(claude_projects_root(user_home));
     extensions.insert(crate::cwd_marker_checkouts::extension(Arc::clone(&pool), &home).await);
-    let passes = rule_pass(
+    let commands = watchdog.map(|watchdog| {
+        command_host(
+            Arc::clone(&pool),
+            home,
+            environment.iter().cloned().collect(),
+            watchdog,
+        )
+    });
+    let passes = rule_pass_with_commands(
         pool,
         hub,
         PolicySeams {
@@ -140,7 +185,14 @@ pub async fn hook_extensions(inputs: HookExtensionInputs, extensions: &mut Exten
             pending_tool_contexts: Arc::new(UnboundPendingContexts),
             activation: Arc::new(UnboundActivation),
         },
+        commands,
     );
+    // One admission table for the live hooks, the replayed ones and the gateway's rule pass.
+    extensions.insert(Door::new(Arc::clone(&passes.admission)));
+    // Serve published the slot when hooks resolve Native; the gateway answers through it.
+    if let Some(gateway) = extensions.get::<GatewaySlot>() {
+        gateway.fill(Arc::clone(&passes.gateway) as Arc<dyn PreDispatch>);
+    }
     extensions.insert(RulePass {
         driver: Arc::clone(&passes.hook.driver),
         tools: Arc::clone(&passes.hook.tools),

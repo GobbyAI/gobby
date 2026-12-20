@@ -88,10 +88,7 @@ fn lanes(fixture: &Fixture, overrides: Option<Arc<dyn LaneOverrides>>) -> Lanes 
 }
 
 fn receipts(lanes: &Lanes, scope: HookMutationScope) -> ShellReceiptOwner<LaneShellLedger> {
-    lanes
-        .tool_attribution(scope)
-        .receipts
-        .expect("the lane binds a shell receipt owner")
+    lanes.tool_attribution(scope).receipts
 }
 
 /// A hook in the fixture checkout, 150 seconds after the epoch.

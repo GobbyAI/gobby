@@ -53,3 +53,8 @@ pub fn decode_definition_yaml_bounded(
 
 /// Family key shared by routing and native work admission.
 pub const ROUTE_FAMILY: &str = "templates";
+
+/// The bundled skill files, keyed `skills/<folder>/<path>`.
+pub fn bundled_skill_files() -> impl Iterator<Item = (&'static str, &'static [u8])> {
+    gobby_assets::BUNDLED.under("skills")
+}

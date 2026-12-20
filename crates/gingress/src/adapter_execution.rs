@@ -13,6 +13,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_credential::SessionCredential;
 use gobby_workflows::engine::driver::AdmissionRelease;
+use gobby_workflows::engine::receipt_effects::StagedEffects;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -191,6 +192,19 @@ pub trait AdapterExecution: Send + Sync {
         &self,
         delivery: AdmittedDelivery,
     ) -> BoxFut<'_, Result<AdapterOutcome, AdapterExecutionError>>;
+
+    /// Runs one web-chat lifecycle delivery for `trusted_session`, the session the in-process
+    /// chat runtime owns, and hands back the pass's staged effects once. Only the daemon's own
+    /// lifecycle port calls it: no route, header or payload field reaches it. A binding without
+    /// a lifecycle route runs the delivery as any other and stages nothing.
+    fn execute_lifecycle(
+        &self,
+        delivery: AdmittedDelivery,
+        _trusted_session: Uuid,
+    ) -> BoxFut<'_, Result<(AdapterOutcome, Option<StagedEffects>), AdapterExecutionError>> {
+        let run = self.execute(delivery);
+        Box::pin(async move { run.await.map(|outcome| (outcome, None)) })
+    }
 }
 
 /// Explicit dormant binding. No adapter execution service is available.

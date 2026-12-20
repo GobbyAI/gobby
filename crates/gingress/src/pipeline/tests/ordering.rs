@@ -93,6 +93,9 @@ struct Script {
     startup_staged: Option<Value>,
     /// The delivery's own rule pass stages these.
     rule_staged: StagedEffects,
+    /// The rule driver runs the pass for no session, clearing the event's binding as the door's
+    /// admission does for a session it does not admit.
+    rule_unbinds: bool,
     /// What the activation leaves as the startup pass's staged effects on a non-prompt event.
     held_startup_staged: Option<Value>,
     /// The post-activation step answers this.
@@ -131,6 +134,7 @@ impl Script {
             activate_deferred: false,
             startup_staged: None,
             rule_staged: StagedEffects::default(),
+            rule_unbinds: false,
             held_startup_staged: None,
             post_activation_response: None,
             activation_error: None,
@@ -484,6 +488,9 @@ impl RuleDriver for Script {
                     .tool_classes
                     .is_operator_tool(Some("synthetic_other_tool"))
             );
+            if self.rule_unbinds {
+                input.event.metadata.remove("_platform_session_id");
+            }
             if let Some(rule) = &self.recorded_rule {
                 return Ok(rule.evaluate(input).await);
             }
@@ -1273,6 +1280,7 @@ impl ProjectReads for Script {
 }
 
 mod corpus;
+mod handler_effects;
 mod replay;
 mod scope;
 
@@ -1746,6 +1754,77 @@ fn startup_staged_effects_without_a_receipt_route_refuse() {
         "{result:?}"
     );
     assert!(staged.is_none());
+    script.finished();
+}
+
+/// Dispatch `delivery` for a caller that prepares its own receipt: a receipt owner is bound
+/// but the delivery names no receipt route. Returns the result, what was handed to the caller,
+/// and the staged effects the bound owner was asked to prepare, if any.
+fn carried_delivery(
+    script: &Script,
+    delivery: &mut HookEvent,
+) -> (
+    Result<HookResponse, DispatchError>,
+    StagedEffects,
+    Option<StagedEffects>,
+) {
+    let receipt = Arc::new(InventoryReceipt::default());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let mut release = Release;
+    let mut carried = StagedEffects::default();
+    let result = ready(manager.dispatch_carrying(
+        &script.ports(),
+        AdmittedDelivery {
+            event: delivery,
+            receipt_delivery_id: None,
+            scope: EpochScope::Local,
+            caller: Some(HookCallerScope::Operator),
+            received_at: OffsetDateTime::UNIX_EPOCH,
+            deadline: script.deadline,
+            admission: &mut release,
+        },
+        &mut carried,
+    ));
+    let staged = receipt.0.lock().unwrap().take();
+    (result, carried, staged)
+}
+
+/// A caller that prepares the delivery's one receipt itself gets the effects the delivery
+/// would have settled under a receipt, startup first and the delivery's own winning, instead
+/// of a refusal. Nothing is prepared here, and `dispatch` still refuses the same input
+/// (`startup_staged_effects_without_a_receipt_route_refuse`).
+#[test]
+fn dispatch_carrying_hands_out_unsettled_startup_effects() {
+    use Action::*;
+    let mut calls = activated_prompt_calls();
+    calls.extend([BlockingWebhook, Handle, Enrich, Process, Broadcast, Webhook]);
+    let mut script = Script::new(calls);
+    script.activate_deferred = true;
+    script.startup_staged = Some(json!({
+        "session_variables": {"started": true, "shared": "startup"},
+        "pending_message_ids": ["startup-message"],
+    }));
+    script.rule_staged = StagedEffects {
+        session_variables: Some(json!({"shared": "delivery"})),
+        ..Default::default()
+    };
+    let mut delivery = event(HookEventType::BeforeAgent);
+    let (result, carried, prepared) = carried_delivery(&script, &mut delivery);
+    assert_eq!(
+        carried.session_variables,
+        Some(json!({"started": true, "shared": "delivery"})),
+        "the merged set is handed out, startup first and the delivery winning: {result:?}"
+    );
+    assert_eq!(
+        carried.pending_message_ids,
+        Some(json!(["startup-message"]))
+    );
+    assert!(prepared.is_none(), "no receipt is prepared here");
+    assert!(
+        result.is_ok(),
+        "a carried delivery is not refused: {result:?}"
+    );
+    assert!(!delivery.metadata.contains_key(STARTUP_STAGED));
     script.finished();
 }
 

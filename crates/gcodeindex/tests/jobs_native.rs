@@ -34,6 +34,7 @@ fn context(home: &Path) -> NativeContext<'_> {
         home,
         fence: None,
         family: None,
+        native_families: None,
         clock: None,
     }
 }

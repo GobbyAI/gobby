@@ -288,7 +288,7 @@ impl ReplayNative<'_> {
             pool,
             turns: &turns,
             edits: &edits,
-            receipts: Some(&receipts),
+            receipts: &receipts,
             git: GitOperationOwnership::new(&git_host),
             services: &host,
             skills: &host,
@@ -314,7 +314,7 @@ impl ReplayNative<'_> {
             status: &status,
             processor: self.processor,
             services: &host,
-            receipts: &receipts,
+            receipts: Some(&receipts),
             binding: binding.zip(row.as_ref()).map(|(owner, row)| {
                 (
                     owner,

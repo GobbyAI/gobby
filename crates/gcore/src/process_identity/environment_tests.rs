@@ -1,7 +1,10 @@
 //! One environment variable of another process, compared without its value leaving here.
 
 use super::table::{EnvironmentMatch, settled_match};
-use super::{environ_block_match, procargs_environment_match};
+use super::{
+    environ_block_match, environ_block_value, procargs_environment_match,
+    procargs_environment_value,
+};
 
 const NAME: &str = "GOBBY_SESSION_ID";
 const WANTED: &str = "session-one";
@@ -155,6 +158,52 @@ fn a_read_counts_only_while_one_live_process_held_the_pid() {
         }
         assert_eq!(settled_match(Some(10.0), read, None, false), Gone);
     }
+}
+
+#[test]
+fn an_identity_value_is_read_only_from_a_whole_environment() {
+    const PANE: &str = "GOBBY_PANE_REF";
+    for (strings, expected) in [
+        (
+            &b"PATH=/bin\0GOBBY_PANE_REF=pane-1\0\0"[..],
+            Some(Some("pane-1")),
+        ),
+        // psutil's environ() is a dict, so a repeated name keeps its last value.
+        (
+            b"GOBBY_PANE_REF=old\0GOBBY_PANE_REF=new\0\0",
+            Some(Some("new")),
+        ),
+        (b"GOBBY_PANE_REF_OLD=pane-1\0\0", Some(None)),
+        (b"PATH=/bin\0\0", Some(None)),
+        (b"", None),
+        (b"GOBBY_PANE_REF=pane-1\0", None),
+    ] {
+        let label = String::from_utf8_lossy(strings);
+        let expected = expected.map(|value| value.map(str::to_owned));
+        assert_eq!(
+            procargs_environment_value(&procargs(strings), PANE),
+            expected,
+            "{label}"
+        );
+    }
+    assert_eq!(
+        environ_block_value(b"PATH=/bin\0GOBBY_PANE_REF=pane-1\0", PANE),
+        Some(Some("pane-1".to_owned()))
+    );
+    assert_eq!(environ_block_value(b"PATH=/bin\0", PANE), Some(None));
+    assert_eq!(environ_block_value(b"", PANE), None);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn only_an_identity_variable_leaves_the_process_table() {
+    use super::table::{EnvironmentValue, identity_variable};
+
+    let own = std::process::id();
+    assert_eq!(identity_variable(own, "PATH"), EnvironmentValue::Unreadable);
+    let expected =
+        std::env::var("GOBBY_PANE_REF").map_or(EnvironmentValue::Unset, EnvironmentValue::Set);
+    assert_eq!(identity_variable(own, "GOBBY_PANE_REF"), expected);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -65,6 +65,7 @@ fn built(
         home: fixture.home(true),
         fence: None,
         family: Some(family),
+        native_families: None,
         clock: None,
     })
     .expect("a lease with a family context builds the step")

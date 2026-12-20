@@ -29,7 +29,9 @@ use serde_json::{Map, Value};
 use super::authority::{AuthorityClass, AuthorizedScope, DaemonOwnedAuthority, EffectAuthority};
 use super::call_tool;
 use super::compat_client::{CallReq, CompatError};
-use super::dispatch::{CallContext, CanonicalCall, PolicyError, PreDispatch, ToolScopeEvaluation};
+use super::dispatch::{
+    CallContext, CanonicalCall, InstalledScope, PolicyError, PreDispatch, ToolScopeEvaluation,
+};
 use super::intercept::{self, Invoked, NativeTools};
 use super::registry_hook::NativeToolsSlot;
 use super::routing::Dispatch;
@@ -231,6 +233,16 @@ impl<'a> VerifiedScopeCaller<'a> {
     pub(super) fn run_id(&self) -> Option<&'a str> {
         self.run_id
     }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(session_id: &'a str, project_id: &'a str, machine_id: &'a str) -> Self {
+        Self {
+            session_id,
+            project_id,
+            machine_id,
+            run_id: None,
+        }
+    }
 }
 
 /// Binds the ordinary receipt and evaluates scope for this native invocation's final call.
@@ -278,12 +290,7 @@ pub(super) async fn bind_native_dispatch(
         if tokio::time::Instant::now() >= *deadline {
             return Err(PolicyError::Unavailable);
         }
-        if matches!(
-            tool_scope,
-            ToolScopeEvaluation::NoMatch | ToolScopeEvaluation::Decision(ToolScope::Restrict)
-        ) || (tool_scope == ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal)
-            && visible_global_memory_policy(call).is_some())
-        {
+        if admits(tool_scope, call) {
             bound.authority = DispatchAuthority::new(Lease(
                 Arc::downgrade(&bound.receipt),
                 Some((call.clone(), tool_scope)),
@@ -296,6 +303,15 @@ pub(super) async fn bind_native_dispatch(
     } else {
         Ok(Some(bound))
     }
+}
+
+/// Whether the evaluation `tool_scope` of `call` admits it, and so is stamped on its lease.
+fn admits(tool_scope: ToolScopeEvaluation, call: &CanonicalCall) -> bool {
+    matches!(
+        tool_scope,
+        ToolScopeEvaluation::NoMatch | ToolScopeEvaluation::Decision(ToolScope::Restrict)
+    ) || (tool_scope == ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal)
+        && visible_global_memory_policy(call).is_some())
 }
 
 pub(super) fn requires_memory_write_scope(server: &str, tool: &str) -> bool {
@@ -365,39 +381,111 @@ pub(crate) fn bind_daemon_owned(
 /// caller makes no call. Arguments the tool does not declare are stripped
 /// (tool_execution.py:556-560). The caller has already refused a remote delivery, and a verified
 /// agent that is not the row's.
+///
+/// A memory write the table serves Native is classified here by `installed`, as the bound
+/// session, on its final arguments and by `deadline`, and its handler gets that classification.
+/// Every other call, a Proxy- or Compare-selected memory write included, dispatches unchanged.
 pub(crate) async fn call_for_hook_session(
     db: &Pool,
     slot: &NativeToolsSlot,
     session: &SessionBinding,
     (server, tool): (&str, &str),
     mut args: Map<String, Value>,
+    (installed, deadline): (&InstalledScope, tokio::time::Instant),
 ) -> Result<Value, InProcessDispatchError> {
     let tools = slot.get().ok_or(InProcessDispatchError::SeamUnavailable)?;
     let authority = EffectAuthority::hook_session(db, session)
         .await
         .ok_or(InProcessDispatchError::SeamUnavailable)?;
-    let project = Some(session.project_id.to_string());
+    let (session_id, project_id) = (
+        session.session_id.to_string(),
+        session.project_id.to_string(),
+    );
     let scope = AuthorizedScope::new(
         authority,
-        Some(session.session_id.to_string()),
-        project.clone(),
-        project,
+        Some(session_id.clone()),
+        Some(project_id.clone()),
+        Some(project_id.clone()),
     );
-    let bound = BoundDispatch::mint(&scope, Outbound::NativeOnly);
+    let mut bound = BoundDispatch::mint(&scope, Outbound::NativeOnly);
     let routed = super::resolve::routed(tools.table(), server, tool);
-    if let Some(registered) = tools.registry().tool(&routed, tool) {
+    let registered = tools.registry().tool(&routed, tool);
+    if let Some(registered) = registered {
         let declared = registered
             .input_schema()
             .get("properties")
             .and_then(Value::as_object);
         args.retain(|name, _| declared.is_some_and(|declared| declared.contains_key(name)));
     }
-    dispatch(
-        Some(tools),
+    let native_write = requires_memory_write_scope(&routed, tool)
+        && matches!(
+            tools.table().resolved_dispatch(&routed, tool),
+            Dispatch::Native(_)
+        );
+    if !native_write {
+        return dispatch(
+            Some(tools),
+            Some(db),
+            (server, tool),
+            args,
+            bound.authority(),
+        )
+        .await;
+    }
+    // The handler's own inject is then a no-op, so the classified call is the call it runs.
+    if let Some(registered) = registered {
+        super::argument_check::inject(
+            &mut args,
+            registered.input_schema(),
+            Some(&session_id),
+            Some(&project_id),
+        );
+    }
+    let call = CanonicalCall {
+        server: routed.clone(),
+        tool: tool.to_owned(),
+        arguments: args.clone(),
+    };
+    let run = match scope.authority().tool_caller() {
+        ToolCaller::Agent { agent_run_id, .. } => agent_run_id,
+        ToolCaller::Session { .. }
+        | ToolCaller::ApiKey { .. }
+        | ToolCaller::Browser { .. }
+        | ToolCaller::DaemonOwned { .. } => None,
+    };
+    let machine = session.machine_id.to_string();
+    let caller = VerifiedScopeCaller {
+        session_id: &session_id,
+        project_id: &project_id,
+        machine_id: &machine,
+        run_id: run.as_deref(),
+    };
+    let tool_scope =
+        match tokio::time::timeout_at(deadline, installed.memory_write_scope(&caller, &call)).await
+        {
+            Ok(Ok(tool_scope)) => tool_scope,
+            Ok(Err(PolicyError::Refused)) => return Err(InProcessDispatchError::Unauthorized),
+            Ok(Err(PolicyError::Unavailable)) | Err(_) => {
+                return Err(InProcessDispatchError::SeamUnavailable);
+            }
+        };
+    if tokio::time::Instant::now() >= deadline {
+        return Err(InProcessDispatchError::SeamUnavailable);
+    }
+    if !admits(tool_scope, &call) {
+        return Err(InProcessDispatchError::Unauthorized);
+    }
+    bound.authority = DispatchAuthority::new(Lease(
+        Arc::downgrade(&bound.receipt),
+        Some((call, tool_scope)),
+    ));
+    invoke_native(
+        &tools,
         Some(db),
-        (server, tool),
+        (&routed, tool),
         args,
-        bound.authority(),
+        &bound.receipt,
+        bound.authority().clone(),
     )
     .await
 }
@@ -450,12 +538,7 @@ pub(crate) async fn bind_daemon_owned_step(
     if tokio::time::Instant::now() >= deadline {
         return Err(PolicyError::Unavailable);
     }
-    if matches!(
-        tool_scope,
-        ToolScopeEvaluation::NoMatch | ToolScopeEvaluation::Decision(ToolScope::Restrict)
-    ) || (tool_scope == ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal)
-        && visible_global_memory_policy(call).is_some())
-    {
+    if admits(tool_scope, call) {
         bound.authority = DispatchAuthority::new(Lease(
             Arc::downgrade(&bound.receipt),
             Some((call.clone(), tool_scope)),
@@ -567,28 +650,39 @@ async fn dispatch(
             Err(InProcessDispatchError::Unauthorized)
         }
         Dispatch::Native(_) => {
-            let context = ToolContext {
-                session_id: receipt.session_id.clone(),
-                project_id: receipt.dispatch_project_id.clone(),
-                principal: receipt.principal.clone(),
-                caller: Some(receipt.caller.clone()),
-                // A nested call keeps the underlying identity, but starts a new operation.
-                dispatch_authority: Some(if lease.1.is_some() {
-                    DispatchAuthority::new(Lease(lease.0.clone(), None))
-                } else {
-                    authority.clone()
-                }),
-                ..ToolContext::default()
+            // A nested call keeps the underlying identity, but starts a new operation.
+            let handler = if lease.1.is_some() {
+                DispatchAuthority::new(Lease(lease.0.clone(), None))
+            } else {
+                authority.clone()
             };
-            let arguments = Value::Object(args);
-            match intercept::invoke(tools.registry(), server, tool, context, arguments, metrics)
-                .await
-            {
-                Invoked::Dispatched(result) => Ok(result),
-                Invoked::Refused(refusal) => Err(InProcessDispatchError::ArgumentsRefused(refusal)),
-            }
+            invoke_native(&tools, metrics, (server, tool), args, &receipt, handler).await
         }
         Dispatch::Proxy => proxy(&tools, (server, tool), args, &receipt).await,
+    }
+}
+
+/// Runs the Native handler of `server`/`tool` as the receipt's caller, under `authority`.
+async fn invoke_native(
+    tools: &NativeTools,
+    metrics: Option<&Pool>,
+    (server, tool): (&str, &str),
+    args: Map<String, Value>,
+    receipt: &Receipt,
+    authority: DispatchAuthority,
+) -> Result<Value, InProcessDispatchError> {
+    let context = ToolContext {
+        session_id: receipt.session_id.clone(),
+        project_id: receipt.dispatch_project_id.clone(),
+        principal: receipt.principal.clone(),
+        caller: Some(receipt.caller.clone()),
+        dispatch_authority: Some(authority),
+        ..ToolContext::default()
+    };
+    let arguments = Value::Object(args);
+    match intercept::invoke(tools.registry(), server, tool, context, arguments, metrics).await {
+        Invoked::Dispatched(result) => Ok(result),
+        Invoked::Refused(refusal) => Err(InProcessDispatchError::ArgumentsRefused(refusal)),
     }
 }
 

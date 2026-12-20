@@ -39,8 +39,11 @@ use crate::{
     hook_skill_metadata::HubSkillMetadata,
 };
 
+mod delivery;
 #[cfg(test)]
 mod tests;
+
+pub(super) use delivery::ToolDelivery;
 
 /// The task edit ledger the lane's shell receipt owner writes through.
 pub struct LaneShellLedger;
@@ -186,12 +189,12 @@ pub(super) fn bundle<'a>(
 ) -> AttributionBundle<'a> {
     AttributionBundle {
         services,
-        receipts: Some(ShellReceiptOwner::new(
+        receipts: ShellReceiptOwner::new(
             Arc::clone(&handles.pool),
             LaneShellLedger,
             scope,
             handles.hub,
-        )),
+        ),
         notify_index: None,
         skills: services,
     }

@@ -1,0 +1,216 @@
+//! Dormant daemon composition for the native communications owner.
+
+mod inbound_store;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, OnceLock, Weak};
+
+use gobby_comms::adapter::{AdapterCall, AdapterError, ChannelAdapter, SecretLookup};
+use gobby_comms::inbound::{HubInboundSink, InboundComms};
+use gobby_comms::model::ChannelConfig;
+use gobby_comms::polling::{DEFAULT_POLL_INTERVAL, PollingManager, SinkError};
+use gobby_comms::runtime::{
+    ActiveChannel, ActiveChannels, AdapterFactory, ChannelRuntime, RetryPolicy,
+};
+use gobby_comms::webhook_ingress::BASE_URL_KEY;
+use gobby_core::family::ConfigEpoch;
+use gobby_core::postgres_pool::Pool;
+use gobby_runtime::secrets::SecretStore;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use self::inbound_store::HubInboundStore;
+
+/// Daemon dependencies for a native owner. The adapters and action ports are supplied by
+/// the composition layers that admit those surfaces.
+pub struct NativeCommsInputs {
+    pub pool: Arc<Pool>,
+    pub machine_id: Uuid,
+    pub adapters: Arc<dyn AdapterFactory>,
+    pub secrets: Arc<SecretStore>,
+    pub actions: Arc<dyn InboundComms>,
+}
+
+/// The prepared sink has no worker lifecycle of its own.
+pub struct PreparedComms(Arc<HubInboundSink>);
+
+impl PreparedComms {
+    fn new(
+        files_home: &Path,
+        store: Arc<dyn InboundComms>,
+        channels: Arc<dyn ActiveChannels>,
+        config: watch::Receiver<ConfigEpoch>,
+    ) -> Result<Self, SinkError> {
+        Ok(Self(Arc::new(HubInboundSink::new(
+            store, channels, config, files_home,
+        )?)))
+    }
+
+    /// The inbound sink prepared with the configured file root.
+    pub fn inbound(&self) -> &HubInboundSink {
+        &self.0
+    }
+}
+
+/// The daemon's composed native communications owner.
+pub struct CommsActivation {
+    inbound: PreparedComms,
+    runtime: Arc<ChannelRuntime>,
+    store: Arc<HubInboundStore>,
+}
+
+impl CommsActivation {
+    /// Prepare the native owner with the configured attachment root.
+    pub fn prepare(
+        native_owner: bool,
+        files_home: &Path,
+        store: Arc<dyn InboundComms>,
+        channels: Arc<dyn ActiveChannels>,
+        config: watch::Receiver<ConfigEpoch>,
+    ) -> Result<Option<PreparedComms>, SinkError> {
+        if !native_owner {
+            return Ok(None);
+        }
+        PreparedComms::new(files_home, store, channels, config).map(Some)
+    }
+
+    /// Compose the hub-backed owner without connecting adapters or looking up credentials.
+    pub fn compose(
+        native_owner: bool,
+        files_home: &Path,
+        config: watch::Receiver<ConfigEpoch>,
+        inputs: NativeCommsInputs,
+    ) -> Result<Option<Self>, SinkError> {
+        if !native_owner {
+            return Ok(None);
+        }
+        let store = Arc::new(HubInboundStore::new(
+            Arc::clone(&inputs.pool),
+            inputs.machine_id,
+            inputs.actions,
+        ));
+        let view = Arc::new(RuntimeView::default());
+        let adapter_config = config.clone();
+        let inbound = PreparedComms::new(files_home, store.clone(), view.clone(), config)?;
+        let policy = RetryPolicy::default();
+        let polling = Arc::new(PollingManager::new(
+            inbound.0.clone(),
+            DEFAULT_POLL_INTERVAL,
+            policy,
+        ));
+        let runtime = Arc::new(ChannelRuntime::new(
+            inputs.pool,
+            Arc::new(StoreAdapterFactory {
+                adapters: inputs.adapters,
+                secrets: inputs.secrets,
+                config: adapter_config,
+            }),
+            Arc::new(PreparedSecrets::default()),
+            policy,
+            polling,
+        ));
+        view.bind(&runtime)?;
+        Ok(Some(Self {
+            inbound,
+            runtime,
+            store,
+        }))
+    }
+
+    /// The inbound sink prepared with the configured file root.
+    pub fn inbound(&self) -> &HubInboundSink {
+        self.inbound.inbound()
+    }
+
+    /// The single active-channel registry and lifecycle owner for the daemon's composed sink.
+    pub fn runtime(&self) -> &ChannelRuntime {
+        &self.runtime
+    }
+
+    /// Last observed platform thread for this channel and session.
+    pub fn platform_thread(&self, channel: Uuid, session: Uuid) -> Option<String> {
+        self.store.platform_thread(channel, session)
+    }
+}
+
+#[derive(Default)]
+struct RuntimeView(OnceLock<Weak<ChannelRuntime>>);
+
+impl RuntimeView {
+    fn bind(&self, runtime: &Arc<ChannelRuntime>) -> Result<(), SinkError> {
+        self.0
+            .set(Arc::downgrade(runtime))
+            .map_err(|_| "communications runtime already bound".into())
+    }
+}
+
+impl ActiveChannels for RuntimeView {
+    fn active_channel(&self, name: &str) -> Option<ActiveChannel> {
+        self.0.get()?.upgrade()?.active_channel(name)
+    }
+
+    fn active_channels(&self) -> Vec<ActiveChannel> {
+        self.0
+            .get()
+            .and_then(Weak::upgrade)
+            .map_or_else(Vec::new, |runtime| runtime.active_channels())
+    }
+}
+
+struct StoreAdapterFactory {
+    adapters: Arc<dyn AdapterFactory>,
+    secrets: Arc<SecretStore>,
+    config: watch::Receiver<ConfigEpoch>,
+}
+
+#[derive(Default)]
+struct PreparedSecrets(HashMap<String, String>);
+
+impl SecretLookup for PreparedSecrets {
+    fn resolve(&self, name: &str) -> Option<String> {
+        self.0.get(name).cloned()
+    }
+}
+
+impl AdapterFactory for StoreAdapterFactory {
+    fn adapter(&self, channel_type: &str) -> Option<Arc<dyn ChannelAdapter>> {
+        self.adapters.adapter(channel_type)
+    }
+
+    fn webhook_base_url(&self) -> String {
+        self.config
+            .borrow()
+            .active_values
+            .get(BASE_URL_KEY)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn connect<'a>(
+        &'a self,
+        adapter: &'a dyn ChannelAdapter,
+        channel: &'a ChannelConfig,
+        _secrets: &'a dyn SecretLookup,
+    ) -> AdapterCall<'a, ()> {
+        Box::pin(async move {
+            let mut resolved = PreparedSecrets::default();
+            for name in self.adapters.credential_names(channel) {
+                if resolved.0.contains_key(name) {
+                    continue;
+                }
+                let Some(value) = self.secrets.secret(name).await.map_err(|_| {
+                    AdapterError::Transient("communications credential storage unavailable".into())
+                })?
+                else {
+                    return Err(AdapterError::Config(
+                        "required communications credential is missing".into(),
+                    ));
+                };
+                resolved.0.insert(name.to_owned(), value);
+            }
+            self.adapters.connect(adapter, channel, &resolved).await
+        })
+    }
+}

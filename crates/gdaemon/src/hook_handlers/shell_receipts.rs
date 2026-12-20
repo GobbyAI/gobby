@@ -3,11 +3,12 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use gobby_core::{
     deployment::resolve_links,
+    hook_ledger::EpochScope,
     postgres_pool::{Pool, Transaction},
     process_identity::{process_birth_identity, process_matches_record},
 };
@@ -19,6 +20,16 @@ use gobby_workflows::{
 };
 use serde_json::{Map, Value};
 use uuid::Uuid;
+
+use crate::{
+    front_door::{
+        hook_execution::UnboundCheckoutBackend,
+        hook_runtime::git_operation_ownership::{
+            GitOperationOwnership, GitOperationScope, HubGitOperationHost,
+        },
+    },
+    hook_fact_reads::HookFactReads,
+};
 
 mod job_tree;
 mod registration;
@@ -32,6 +43,9 @@ pub(crate) use registration::HOLD_REGISTRATION;
 pub use store::OwnedPath;
 #[cfg(unix)]
 pub(crate) use store::held_fingerprint;
+
+/// Bounds one stopped Git call's checkout reads and write.
+const GIT_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 pub struct ShellCheckout<'a> {
@@ -202,6 +216,7 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                             now: now(),
                             edited_at,
                         },
+                        store::Completion::Reported,
                     )
                     .await
             }
@@ -227,11 +242,16 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
             return Ok(());
         };
         store
-            .adopt_snapshot(call_id, event_receipt(event).as_ref(), job_tree)
+            .adopt_snapshot(
+                call_id,
+                event_receipt(event).as_ref(),
+                job_tree,
+                store::Completion::Reported,
+            )
             .await
     }
 
-    /// Return only IDs backed by a stored, verified job tree that is now empty.
+    /// Settle and return only IDs backed by a stored, verified job tree that is now empty.
     /// The composer must admit terminal identity and restrict authorship of stored proof
     /// before enabling this effect. On macOS the final birth read cannot pin a numeric PID
     /// through the signal syscall.
@@ -239,9 +259,91 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         let Some(store) = self.store(*session) else {
             return Ok(BTreeSet::new());
         };
-        store
+        let stopped = store
             .stop_waiting(&job_tree::HostJobProcesses, std::process::id())
+            .await?;
+        if !stopped.is_empty() {
+            self.settle_stopped(&store, &stopped).await?;
+        }
+        Ok(stopped)
+    }
+
+    /// Settles each stopped call on its own, so one that fails leaves only itself waiting.
+    async fn settle_stopped(
+        &self,
+        store: &store::Store<'_>,
+        stopped: &BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        let calls = store::stopped_calls(&store.read().await?.variables, stopped);
+        let mut failed = 0_usize;
+        for call_id in &calls.snapshots {
+            failed += usize::from(
+                store
+                    .adopt_snapshot(call_id, None, None, store::Completion::JobsStopped)
+                    .await
+                    .is_err(),
+            );
+        }
+        for (call_id, root) in &calls.shell {
+            failed += usize::from(self.settle_shell(store, call_id, root).await.is_err());
+        }
+        for call_id in &calls.git {
+            failed += usize::from(self.finish_git(store.session, call_id).await.is_err());
+        }
+        anyhow::ensure!(failed == 0, "{failed} stopped calls could not be settled");
+        Ok(())
+    }
+
+    async fn settle_shell(
+        &self,
+        store: &store::Store<'_>,
+        call_id: &str,
+        root: &str,
+    ) -> anyhow::Result<()> {
+        let started = now();
+        // A checkout that is no longer registered is never read; its call still settles.
+        let after = if store.registered(root).await? {
+            dirty_digests(root.to_owned()).await?
+        } else {
+            None
+        };
+        store
+            .settle_recorded(
+                &self.ledger,
+                root,
+                call_id,
+                after.as_ref(),
+                store::ShellEditTime {
+                    now: started,
+                    edited_at: now(),
+                },
+                store::Completion::JobsStopped,
+            )
             .await
+    }
+
+    /// The store admits only this machine's sessions, so the checkout reads are local.
+    async fn finish_git(&self, session: Uuid, call_id: &str) -> anyhow::Result<()> {
+        let deadline = Instant::now() + GIT_SETTLE_TIMEOUT;
+        let reads = HookFactReads::new(
+            Arc::clone(&self.pool),
+            EpochScope::Local,
+            self.scope.project_id,
+            session,
+            Some(self.local_machine),
+            deadline,
+            || UnboundCheckoutBackend,
+        );
+        let scope = GitOperationScope {
+            session_id: session,
+            machine_id: self.scope.machine_id,
+        };
+        let host = HubGitOperationHost::new(Arc::clone(&self.pool), &reads, scope, deadline);
+        // Finishing skips Git in a folder that is no longer registered, and drops its claim.
+        GitOperationOwnership::new(&host)
+            .finish_git_operation_call(scope, call_id)
+            .await?;
+        Ok(())
     }
 }
 

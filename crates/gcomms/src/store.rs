@@ -6,7 +6,10 @@ use gobby_core::postgres_pool::{Pool, PoolError, Transaction, TransactionError};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::model::{ChannelConfig, CommsIdentity, CommsMessage, Direction};
+use crate::inbound::files::StoredInboundAttachment;
+use crate::inbound::{InboundIdentity, OperatorQuestionClaim, insert_with_attachments};
+use crate::inbound_access::allowed_senders;
+use crate::model::{ChannelConfig, CommsIdentity, CommsMessage, Direction, without_sink_metadata};
 
 /// The filters and page of a message list, as Python's `list_messages` takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +43,8 @@ pub enum StoreError {
     /// A stored direction outside `comms_messages_direction_check`.
     #[error("a communications message has an unknown direction")]
     Direction,
+    #[error("could not encode an operator question claim")]
+    QuestionClaim(#[source] serde_json::Error),
     /// A statement inside a transaction failed, or its commit did; the transaction is rolled
     /// back.
     #[error(transparent)]
@@ -70,6 +75,32 @@ pub async fn channel_id_by_name(pool: &Pool, name: &str) -> Result<Option<Uuid>,
 }
 
 const CHANNEL_COLUMNS: &str = "id, channel_type, name, enabled, config_json, webhook_secret";
+
+/// Bind the first Telegram sender without replacing another writer's channel settings.
+pub async fn bind_first_sender(
+    pool: &Pool,
+    channel_id: Uuid,
+    sender: &str,
+) -> Result<(), StoreError> {
+    let allow_from = serde_json::json!([sender]);
+    pool.transaction(None, async |tx| {
+        let row = tx.query_opt(
+            "SELECT config_json FROM comms_channels WHERE id = $1 AND enabled AND channel_type = 'telegram' FOR UPDATE",
+            &[&channel_id],
+        ).await?.ok_or(StoreError::Insert)?;
+        let config: Value = row.try_get("config_json")?;
+        let allowed = allowed_senders(config.as_object().ok_or(StoreError::Insert)?);
+        if allowed.is_empty() {
+            tx.execute(
+                "UPDATE comms_channels SET config_json = jsonb_set(config_json, '{allow_from}', $2), updated_at = now() WHERE id = $1",
+                &[&channel_id, &allow_from],
+            ).await?;
+        } else if !allowed.contains(sender) && !allowed.contains("*") {
+            return Err(StoreError::Insert);
+        }
+        Ok(())
+    }).await
+}
 
 /// The channel named `name`, as Python's `get_channel_by_name` reads it.
 pub async fn channel_by_name(pool: &Pool, name: &str) -> Result<Option<ChannelConfig>, StoreError> {
@@ -159,6 +190,63 @@ pub async fn list_identities(
             })
         })
         .collect()
+}
+
+/// Fetch an identity and its adapter metadata by the same key as the inbound upsert.
+pub async fn inbound_identity(
+    pool: &Pool,
+    channel_id: Uuid,
+    sender: &str,
+) -> Result<Option<InboundIdentity>, StoreError> {
+    let client = pool.get().await?;
+    let row = client
+        .query_opt(
+            "SELECT id, channel_id, external_user_id, external_username, session_id, metadata_json \
+         FROM comms_identities WHERE channel_id = $1 AND external_user_id = $2",
+            &[&channel_id, &sender],
+        )
+        .await?;
+    row.map(|row| {
+        let metadata: Value = row.try_get("metadata_json")?;
+        Ok(InboundIdentity {
+            identity: CommsIdentity {
+                id: row.try_get("id")?,
+                channel_id: row.try_get("channel_id")?,
+                external_user_id: row.try_get("external_user_id")?,
+                external_username: row.try_get("external_username")?,
+                session_id: row.try_get("session_id")?,
+            },
+            metadata: metadata.as_object().cloned().ok_or(StoreError::Insert)?,
+        })
+    })
+    .transpose()
+}
+
+/// Merge a metadata patch and retain the independent DM session link for scoped messages.
+pub async fn upsert_inbound_identity(
+    pool: &Pool,
+    inbound: InboundIdentity,
+    link_session: bool,
+) -> Result<Uuid, StoreError> {
+    let identity = inbound.identity;
+    let metadata = Value::Object(inbound.metadata);
+    let session = if link_session {
+        identity.session_id
+    } else {
+        None
+    };
+    let client = pool.get().await?;
+    let row = client.query_one(
+        "INSERT INTO comms_identities (id, channel_id, external_user_id, external_username, session_id, metadata_json) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (channel_id, external_user_id) DO UPDATE SET \
+         external_username = COALESCE(EXCLUDED.external_username, comms_identities.external_username), \
+         session_id = CASE WHEN $7 THEN EXCLUDED.session_id ELSE comms_identities.session_id END, \
+         metadata_json = comms_identities.metadata_json || EXCLUDED.metadata_json, updated_at = now() \
+         RETURNING id",
+        &[&identity.id, &identity.channel_id, &identity.external_user_id, &identity.external_username, &session, &metadata, &link_session],
+    ).await?;
+    Ok(row.try_get("id")?)
 }
 
 /// Link the identity `identity_id` to `session_id`, or unlink it with `None`, as Python's
@@ -312,6 +400,78 @@ pub async fn get_message(pool: &Pool, id: Uuid) -> Result<Option<CommsMessage>, 
     row.as_ref().map(message).transpose()
 }
 
+/// Settles committed mailbox deliveries and retrieves pending inbound rows in order.
+pub async fn recover_operator_messages(
+    pool: &Pool,
+    channel_id: Uuid,
+) -> Result<Vec<CommsMessage>, StoreError> {
+    let client = pool.get().await?;
+    client
+        .execute(
+            "UPDATE comms_messages AS msg
+             SET session_id = mailbox.to_session,
+                 metadata_json = msg.metadata_json - 'operator_pending'
+             FROM inter_session_messages AS mailbox
+             WHERE msg.channel_id = $1 AND msg.id = mailbox.id
+               AND mailbox.message_type = 'telegram_message'
+               AND msg.metadata_json @> '{\"operator_pending\":true}'::jsonb",
+            &[&channel_id],
+        )
+        .await?;
+    let rows = client
+        .query(
+            &format!(
+                "SELECT {MESSAGE_COLUMNS} FROM comms_messages
+                 WHERE channel_id = $1 AND direction = 'inbound'
+                   AND metadata_json @> '{{\"operator_pending\":true}}'::jsonb
+                 ORDER BY created_at, id"
+            ),
+            &[&channel_id],
+        )
+        .await?;
+    rows.iter().map(message).collect()
+}
+
+/// Completes an operator row against its effective session.
+pub async fn complete_operator_message(
+    pool: &Pool,
+    message_id: Uuid,
+    session_id: Uuid,
+) -> Result<(), StoreError> {
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE comms_messages
+             SET session_id = $2, metadata_json = metadata_json - 'operator_pending'
+             WHERE id = $1",
+            &[&message_id, &session_id],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Records the first question disposition of a pending inbound row.
+pub async fn claim_operator_question(
+    pool: &Pool,
+    claim: &OperatorQuestionClaim,
+) -> Result<bool, StoreError> {
+    let (message_id, channel_id) = claim.row_ids();
+    let marker = serde_json::to_value(claim).map_err(StoreError::QuestionClaim)?;
+    let written = pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE comms_messages
+             SET metadata_json = jsonb_set(metadata_json, '{operator_question}', $3)
+             WHERE id = $1 AND channel_id = $2 AND direction = 'inbound'
+               AND metadata_json @> '{\"operator_pending\":true}'::jsonb
+               AND NOT metadata_json ? 'operator_question'",
+            &[&message_id, &channel_id, &marker],
+        )
+        .await?;
+    Ok(written == 1)
+}
+
 /// Python's `get_message_by_platform_id` statement with its optional filters written as
 /// `$n IS NULL OR ...`. The channel is matched through its unique name, as Python's join
 /// does; `LIMIT 1` is Python's `fetchone`.
@@ -362,13 +522,43 @@ INSERT INTO comms_messages (\
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
 ON CONFLICT (channel_id, (COALESCE(metadata_json->>'platform_destination', '')), \
              platform_message_id) \
-WHERE platform_message_id IS NOT NULL DO NOTHING";
+WHERE platform_message_id IS NOT NULL DO NOTHING RETURNING *";
 
 /// Python's read of the platform duplicate a skipped insert yielded to.
 const PLATFORM_DUPLICATE: &str = "\
-FROM comms_messages \
+SELECT * FROM comms_messages \
 WHERE channel_id = $1 AND platform_message_id = $2 \
   AND COALESCE(metadata_json->>'platform_destination', '') = $3";
+
+/// Find the incumbent for the unique delivery key in either direction.
+pub async fn message_by_delivery_key(
+    pool: &Pool,
+    channel: Uuid,
+    destination: &str,
+    platform_message_id: &str,
+) -> Result<Option<CommsMessage>, StoreError> {
+    let client = pool.get().await?;
+    let row = client
+        .query_opt(
+            PLATFORM_DUPLICATE,
+            &[&channel, &platform_message_id, &destination],
+        )
+        .await?;
+    row.as_ref().map(message).transpose()
+}
+
+/// Commit the inbound row and its attachment metadata under one hub transaction.
+pub async fn persist_inbound_message(
+    pool: &Pool,
+    machine_id: Uuid,
+    message: &CommsMessage,
+    attachments: &[StoredInboundAttachment],
+) -> Result<Option<CommsMessage>, StoreError> {
+    pool.transaction(None, async |tx| {
+        insert_with_attachments(tx, machine_id, message, attachments).await
+    })
+    .await
+}
 
 /// Insert `message` in the caller's transaction, or yield to the platform duplicate already
 /// stored, as Python's `_insert_message` (`storage/communications.py:415`) does: the
@@ -382,10 +572,20 @@ pub async fn insert_message_in(
     tx: &Transaction<'_>,
     message: &CommsMessage,
 ) -> Result<(CommsMessage, bool), StoreError> {
+    let metadata = without_sink_metadata(&message.metadata_json);
+    insert_message_with_metadata_in(tx, message, &metadata).await
+}
+
+/// The inbound attachment transaction supplies its own trusted metadata after taking custody.
+pub(crate) async fn insert_message_with_metadata_in(
+    tx: &Transaction<'_>,
+    message: &CommsMessage,
+    metadata: &Value,
+) -> Result<(CommsMessage, bool), StoreError> {
     let direction = message.direction.as_str();
     let inserted = tx
         .query_opt(
-            &format!("{INSERT_MESSAGE} RETURNING {MESSAGE_COLUMNS}"),
+            INSERT_MESSAGE,
             &[
                 &message.id,
                 &message.channel_id,
@@ -398,7 +598,7 @@ pub async fn insert_message_in(
                 &message.session_id,
                 &message.status,
                 &message.error,
-                &message.metadata_json,
+                metadata,
             ],
         )
         .await?;
@@ -408,10 +608,10 @@ pub async fn insert_message_in(
     let Some(platform_message_id) = &message.platform_message_id else {
         return Err(StoreError::Insert);
     };
-    let destination_key = destination_key(message.metadata_json.get("platform_destination"));
+    let destination_key = destination_key(metadata.get("platform_destination"));
     let duplicate = tx
         .query_opt(
-            &format!("SELECT {MESSAGE_COLUMNS} {PLATFORM_DUPLICATE}"),
+            PLATFORM_DUPLICATE,
             &[&message.channel_id, platform_message_id, &destination_key],
         )
         .await?;

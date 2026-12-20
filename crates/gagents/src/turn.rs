@@ -17,10 +17,12 @@ pub mod end_turn;
 pub mod provider_failure;
 mod queued_prompt;
 mod reducer;
+mod replay;
 
 use queued_prompt::QueuedPromptDecision;
 pub use queued_prompt::QueuedPromptObservation;
 pub use reducer::{DatabaseTurnReducer, current_turn};
+pub use replay::KeylessBeginReplay;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnSnapshot {
@@ -66,6 +68,27 @@ pub async fn begin_turn(
     evidence: TurnEvidence,
     status_sink: StatusSink,
 ) -> Result<TurnTransition, DomainError> {
+    begin_turn_with_replay(pool, session_id, evidence, status_sink, None).await
+}
+
+/// Begin a turn for a detached delivery, using its original enqueue time for freshness.
+pub async fn begin_replayed_turn(
+    pool: &Pool,
+    session_id: Uuid,
+    evidence: TurnEvidence,
+    status_sink: StatusSink,
+    replay: KeylessBeginReplay,
+) -> Result<TurnTransition, DomainError> {
+    begin_turn_with_replay(pool, session_id, evidence, status_sink, Some(replay)).await
+}
+
+async fn begin_turn_with_replay(
+    pool: &Pool,
+    session_id: Uuid,
+    evidence: TurnEvidence,
+    status_sink: StatusSink,
+    replay: Option<KeylessBeginReplay>,
+) -> Result<TurnTransition, DomainError> {
     let session_key = session_id.to_string();
     let entry_id = format!("session:{session_key}");
     pool.transaction(None, async |tx| -> Result<_, TurnWriteError> {
@@ -79,12 +102,7 @@ pub async fn begin_turn(
         let reason = match status.as_deref() {
             None => Some(TransitionReason::SessionNotFound),
             Some("expired" | "deleted") => Some(TransitionReason::SessionTerminal),
-            Some(_)
-                if text_field(fields, "turn_state") == Some("open")
-                    && evidence.provider_turn_key.as_deref().is_some_and(|key| {
-                        text_field(fields, "provider_turn_key") == Some(key)
-                    }) =>
-            {
+            Some(_) if replay::duplicate_begin(fields, generation, &evidence, replay) => {
                 Some(TransitionReason::Duplicate)
             }
             Some(_) => None,

@@ -34,6 +34,17 @@ const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const BOOTSTRAP: &str = "tests/e2e/recovery_park_bootstrap.py";
 const SEED_SCRIPT: &str = "tests/e2e/recovery_seed.py";
+/// `gobby` with the restart preflight's Docker health check answered healthy: the isolated hub
+/// has no managed services, and GOBBY_TEST_PROTECT refuses a real Docker call.
+const ISOLATED_CLI: &str = "\
+import sys
+from unittest.mock import patch
+
+from gobby.cli import cli
+
+with patch('gobby.cli.service_preflight.managed_services_refusal', return_value=None):
+    cli(sys.argv[1:], prog_name='gobby')
+";
 /// The files the park bootstrap and the seed write in the daemon's home.
 const BOOTED: &str = "recovery-booted";
 const BOOTS: &str = "recovery-boots.jsonl";
@@ -453,7 +464,7 @@ impl Drain {
 fn gobby_cli(home: &Path, bin_dir: &Path, args: &[&str]) -> Result<Output, String> {
     let repo = Path::new(REPO_ROOT);
     Command::new(checkout_python(repo))
-        .args(["-m", "gobby.cli"])
+        .args(["-c", ISOLATED_CLI])
         .args(args)
         .current_dir(repo)
         .env_clear()

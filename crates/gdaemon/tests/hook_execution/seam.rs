@@ -234,9 +234,10 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "trait LaneOverrides",
         "use LaneShellLedger",
         "use {PromptEffects, effects}",
+        "use installed_catalog",
         "use LaneToolServices",
         "struct Lanes",
-        "use ObservationLane",
+        "use {DoorLifecycle, ObservationLane}",
         "trait PendingReceiptSweep",
         "struct PromptPorts",
         "trait RuleBypass",
@@ -256,13 +257,17 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
 
     let mut accessors: Vec<&str> = body(&lanes, "impl Lanes {")?
         .lines()
-        .filter_map(|line| line.strip_prefix("    pub fn "))
+        .filter_map(|line| {
+            line.strip_prefix("    pub fn ")
+                .or_else(|| line.strip_prefix("    pub async fn "))
+        })
         .filter_map(|line| line.split(['(', '<']).next())
         .collect();
     accessors.sort_unstable();
     let mut declared = [
         "agent_host",
         "agent_instructions",
+        "agent_prompts",
         "background_waits",
         "broadcast",
         "build",
@@ -279,6 +284,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "remaining_preparation",
         "rule_bypass",
         "server_names",
+        "skill_hints",
         "startup_claim_commit",
         "stop_runtime",
         "tool_attribution",
@@ -341,6 +347,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
             "preparation",
             "project_reads",
             "prompt",
+            "queued_calls",
             "rule_driver",
             "session_end",
             "session_start",
@@ -465,6 +472,7 @@ fn only_the_door_and_its_lanes_name_the_built_lanes() -> Result<()> {
         ("/lanes/composition/native.rs", 0),
         ("/lanes/prompt/effects.rs", 0),
         ("/lanes/rule_driver.rs", 0),
+        ("/lanes/tool_attribution/delivery.rs", 0),
     ]
     .map(|(file, reads)| (format!("{hook}{file}"), reads));
     assert_eq!(named, expected);
@@ -510,7 +518,7 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
     let flat = squeezed(&door);
     for signature in [
         "fnrecovery_steps(_ctx:&FamilyContext,_parts:&mutContextParts)->Option<Arc<HubInboxDrain>>{None}",
-        "fnlifecycle_feeds(_ctx:&FamilyContext,_parts:&mutContextParts,_door:&HookDoor){}",
+        "fnlifecycle_feeds(ctx:&FamilyContext,parts:&mutContextParts,door:&HookDoor){",
         "asyncfninteractions(_ctx:&FamilyContext,_parts:&mutContextParts)->Option<Arc<dynInteractions>>{None}",
         "asyncfnstop_recovery(_drain:Option<Arc<HubInboxDrain>>){}",
         "pub(super)fnbind(ctx:&FamilyContext)->Option<ServedDoor>",
@@ -797,7 +805,7 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         let agent_host = lanes.agent_host();
         assert_eq!(
             agent_host.dispatch_summary(binding).await,
-            unbound("the compaction lane's summary scheduler is unbound")
+            unbound("The session services are not bound")
         );
         assert_eq!(agent_host.report_attention(binding, &event).await, Ok(()));
         for (report, answer) in [
@@ -859,7 +867,6 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
             .services
             .schedule_handoff(binding, &event)
             .await?;
-        assert!(attribution.receipts.is_some());
         assert!(attribution.notify_index.is_none());
         assert!(attribution.skills.installed(None, true).await?.is_empty());
         assert!(
@@ -921,13 +928,16 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         }
         assert_eq!(format!("{response:?}"), format!("{expected:?}"));
 
+        // Bound: the session is not stored in the admitted scope, so the turn read refuses; the
+        // door admits the ended run, so the lane admits none.
         let end = lanes.end_services();
         assert!(matches!(
             end.attested_turns(binding).await,
-            Err(HandlerError::SeamUnavailable { .. })
+            Err(HandlerError::SeamUnavailable { message })
+                if message == "the session-end lane could not read the turn generation"
         ));
-        assert!(end.admit_run(binding).await.is_err());
-        assert!(end.workflow_cleanup_available().is_err());
+        assert!(matches!(end.admit_run(binding).await, Ok(None)));
+        assert!(matches!(end.workflow_cleanup_available(), Ok(true)));
 
         let compaction = lanes.compaction();
         let now = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;

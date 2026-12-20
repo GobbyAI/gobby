@@ -47,33 +47,14 @@ impl From<GraphQueryError> for ReadError {
     }
 }
 
-/// Which graph rows a read may show.
-pub(crate) enum Scope {
-    /// The caller's selector: one project's own rows, or global rows when absent.
-    Selector(Option<String>),
-    /// A confined caller: its project's rows and global rows.
-    Confined(String),
+/// The entity scope parameters for the caller's selector: one project's own rows, or global
+/// rows when absent.
+fn params(project: Option<&str>) -> Value {
+    json!({"project_id": project, "is_global": project.is_none()})
 }
 
-impl Scope {
-    fn project(&self) -> Option<&str> {
-        match self {
-            Self::Selector(project) => project.as_deref(),
-            Self::Confined(project) => Some(project),
-        }
-    }
-
-    fn params(&self) -> Value {
-        json!({
-            "project_id": self.project(),
-            "is_global": self.project().is_none(),
-            "include_global": matches!(self, Self::Confined(_)),
-        })
-    }
-}
-
-/// The entity `n` predicate over `$is_global`, `$include_global` and `$project_id`.
-const ENTITY_SCOPE: &str = "((($is_global OR $include_global) AND n.is_global = true)
+/// The entity `n` predicate over `$is_global` and `$project_id`.
+const ENTITY_SCOPE: &str = "(($is_global AND n.is_global = true)
                OR (NOT $is_global AND n.project_id = $project_id AND n.is_global = false))";
 
 #[derive(Default)]
@@ -85,12 +66,12 @@ struct EntityGraph {
 pub(crate) async fn entities(
     store: &MemoryStore,
     config: GraphRead,
-    scope: Scope,
+    project: Option<String>,
     limit: i64,
     relationship_limit: i64,
 ) -> Result<Value> {
-    visualize(store, config, scope, move |client, scope| {
-        let mut params = scope.params();
+    visualize(store, config, project, move |client, project| {
+        let mut params = params(project);
         params["limit"] = json!(limit);
         let rows = run_cypher(
             client,
@@ -149,11 +130,11 @@ pub(crate) async fn entities(
 pub(crate) async fn neighbors(
     store: &MemoryStore,
     config: GraphRead,
-    scope: Scope,
+    project: Option<String>,
     key: String,
 ) -> Result<Value> {
-    visualize(store, config, scope, move |client, scope| {
-        let mut params = scope.params();
+    visualize(store, config, project, move |client, project| {
+        let mut params = params(project);
         params["key"] = json!(key);
         let rows = run_cypher(
             client,
@@ -226,15 +207,12 @@ pub(crate) async fn neighbors(
 async fn visualize(
     store: &MemoryStore,
     config: GraphRead,
-    scope: Scope,
-    read: impl FnOnce(&mut GraphClient, &Scope) -> Result<EntityGraph> + Send + 'static,
+    project_id: Option<String>,
+    read: impl FnOnce(&mut GraphClient, Option<&str>) -> Result<EntityGraph> + Send + 'static,
 ) -> Result<Value> {
-    // A confined caller never sees entities whose active backing could not be checked.
-    let confined = matches!(scope, Scope::Confined(_));
     let (mut graph, backing, project_id) = blocking(move || {
         let mut client = open_graph(&config, CONNECT_TIMEOUT).map_err(ReadError::Unreachable)?;
-        let graph = read(&mut client, &scope)?;
-        let project_id = scope.project().map(str::to_owned);
+        let graph = read(&mut client, project_id.as_deref())?;
         let keys: Vec<_> = graph
             .entities
             .iter()
@@ -253,22 +231,20 @@ async fn visualize(
         Ok((graph, backing, project_id))
     })
     .await?;
+    // No caller sees entities whose active backing could not be checked: the memory store
+    // decides visibility. Python serves the unfiltered graph here; Rust refuses instead.
     match backing {
         Ok(backing) => {
             if let Err(error) =
                 filter_active(store, project_id.as_deref(), &mut graph, &backing).await
             {
                 log::warn!("Active backing lookup failed for memory graph: {error}");
-                if confined {
-                    return Err(ReadError::Backing);
-                }
+                return Err(ReadError::Backing);
             }
         }
         Err(failure) => {
-            log::warn!("Graph backing lookup failed for memory graph");
-            if confined {
-                return Err(failure.into());
-            }
+            log::warn!("Graph backing lookup failed for memory graph: {failure:?}");
+            return Err(ReadError::Backing);
         }
     }
     Ok(json!({"entities": graph.entities, "relationships": graph.relationships}))
@@ -345,9 +321,19 @@ async fn filter_active(
     Ok(())
 }
 
+/// Whitespace as Python's `str.isspace` sees it: Unicode White_Space plus the information
+/// separators U+001C..U+001F.
+fn is_python_space(ch: char) -> bool {
+    ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch)
+}
+
 fn preview(content: &str) -> Option<String> {
     const LIMIT: usize = 200;
-    let collapsed = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = content
+        .split(is_python_space)
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     if collapsed.is_empty() {
         return None;
     }
@@ -391,37 +377,29 @@ fn clean_props(props: &Value) -> Value {
     )
 }
 
-pub(crate) async fn counts(config: GraphRead, scope: Scope) -> Result<Value> {
+pub(crate) async fn counts(config: GraphRead, project_id: Option<String>) -> Result<Value> {
     blocking(move || {
         const NODE: &str = "WHERE n.project_id = $project_id OR n.project = $project_id";
-        // Each count's pattern, its selector filter, the counted variable, and the
-        // endpoints a confined caller must be able to see.
-        let counts: [(&str, &str, &str, &str, &[&str]); 8] = [
-            ("total_nodes", "MATCH (n)", NODE, "n", &["n"]),
-            ("memory_nodes", "MATCH (n:Memory)", NODE, "n", &["n"]),
-            ("entity_nodes", "MATCH (n:_Entity)", NODE, "n", &["n"]),
-            ("code_symbol_nodes", "MATCH (n:CodeSymbol)", "WHERE n.project = $project_id", "n", &["n"]),
+        // Each count's pattern, its selector filter, and the counted variable.
+        let counts: [(&str, &str, &str, &str); 8] = [
+            ("total_nodes", "MATCH (n)", NODE, "n"),
+            ("memory_nodes", "MATCH (n:Memory)", NODE, "n"),
+            ("entity_nodes", "MATCH (n:_Entity)", NODE, "n"),
+            ("code_symbol_nodes", "MATCH (n:CodeSymbol)", "WHERE n.project = $project_id", "n"),
             ("relationships", "MATCH (a)-[r]->(b)",
-                "WHERE a.project_id = $project_id OR b.project_id = $project_id OR a.project = $project_id OR b.project = $project_id", "r", &["a", "b"]),
+                "WHERE a.project_id = $project_id OR b.project_id = $project_id OR a.project = $project_id OR b.project = $project_id", "r"),
             ("entity_relationships", "MATCH (a:_Entity)-[r]->(b:_Entity)",
-                "WHERE a.project_id = $project_id AND b.project_id = $project_id", "r", &["a", "b"]),
+                "WHERE a.project_id = $project_id AND b.project_id = $project_id", "r"),
             ("mentioned_in_relationships", "MATCH (e:_Entity)-[r:MENTIONED_IN]->(m:Memory)",
-                "WHERE e.project_id = $project_id AND m.project_id = $project_id", "r", &["e", "m"]),
+                "WHERE e.project_id = $project_id AND m.project_id = $project_id", "r"),
             ("relates_to_code_relationships", "MATCH (e:_Entity)-[r:RELATES_TO_CODE]->(c:CodeSymbol)",
-                "WHERE e.project_id = $project_id OR c.project_id = $project_id OR c.project = $project_id", "r", &["e", "c"]),
+                "WHERE e.project_id = $project_id OR c.project_id = $project_id OR c.project = $project_id", "r"),
         ];
         let mut client = open_graph(&config, CONNECT_TIMEOUT).map_err(ReadError::Unreachable)?;
-        let project_id = scope.project();
         let params = if project_id.is_some() { json!({"project_id": project_id}) } else { json!({}) };
         let mut result = json!({"graph": config.name, "project_id": project_id});
-        for (key, pattern, selector, counted, endpoints) in counts {
-            let filter = match &scope {
-                Scope::Selector(None) => String::new(),
-                Scope::Selector(Some(_)) => selector.to_owned(),
-                Scope::Confined(_) => format!("WHERE {}", endpoints.iter().map(|node| format!(
-                    "({node}.is_global = true OR {node}.project_id = $project_id OR {node}.project = $project_id)"
-                )).collect::<Vec<_>>().join(" AND ")),
-            };
+        for (key, pattern, selector, counted) in counts {
+            let filter = if project_id.is_some() { selector } else { "" };
             let rows = run_cypher(&mut client, &format!("{pattern} {filter} RETURN count({counted}) AS total"), &params, None)?;
             result[key] = json!(rows.first().and_then(|row| row["total"].as_i64()).unwrap_or(0));
         }
@@ -520,3 +498,7 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(|_| ReadError::Failed(GraphQueryError::Unavailable))?
 }
+
+#[cfg(test)]
+#[path = "reads/tests.rs"]
+mod tests;

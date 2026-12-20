@@ -246,17 +246,17 @@ async fn rollback_owned(
 }
 
 /// Machine and project scope come from the admitted workspace operation.
-struct PlacementLifecycle<'a> {
-    pool: &'a Pool,
-    locks: &'a Registry,
-    owner: &'a SpawnOccupancy,
-    machine_id: Uuid,
-    project_id: Uuid,
+pub(crate) struct PlacementLifecycle<'a> {
+    pub(crate) pool: &'a Pool,
+    pub(crate) locks: &'a Registry,
+    pub(crate) owner: &'a SpawnOccupancy,
+    pub(crate) machine_id: Uuid,
+    pub(crate) project_id: Uuid,
     // The admitted caller supplies its host dispatch budget.
-    spawn_budget: Duration,
+    pub(crate) spawn_budget: Duration,
 }
 
-enum SpawnPlacement {
+pub(crate) enum SpawnPlacement {
     Bound,
     RolledBack(storage::PlacementRemoval),
     Retained,
@@ -357,7 +357,7 @@ impl PlacementLifecycle<'_> {
             .await
     }
 
-    async fn spawn(
+    pub(crate) async fn spawn(
         &self,
         attempt: PlacementAttempt,
         terminal: &Terminal,

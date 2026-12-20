@@ -8,6 +8,9 @@
 //!
 //! The raw download also takes `source=archive`, which Python's route lacks: it serves only
 //! the gunzipped archive, marked as such, for `gobby sessions restore --path`.
+//!
+//! `POST /api/sessions/restore-transcripts` is `gobby sessions restore --all`, which Python runs
+//! in its CLI: it proves this machine first, then restores every archive in one batch.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,11 +29,18 @@ use super::mutations::{PREFIX, unavailable};
 use super::{admit, detail, internal_error, json_response, transcript_bodies};
 use crate::family::SessionsHost;
 use crate::refs::python_uuid;
+use crate::transcript_restore_all::{owned_row_by_external_id, restore_all};
 use crate::transcript_service::{Owned, TranscriptHost, rich_status};
 use crate::transcript_store::{literal_row, reset_processing};
 use crate::transcripts::raw_read::{TranscriptReferenceError, open_regular};
 
 const FOREIGN: &str = "Session belongs to another machine";
+
+/// `gobby sessions restore --all`: every archive restored in one batch.
+const BATCH: &str = "/api/sessions/restore-transcripts";
+
+/// Marks the batch's list, so a route that answered something else cannot pass for it.
+const BATCH_MARKER: &str = "x-gobby-restore-batch";
 
 pub(super) fn router<S: SessionsHost>() -> Router<S> {
     Router::new()
@@ -43,21 +53,25 @@ pub(super) fn router<S: SessionsHost>() -> Router<S> {
             "/api/sessions/{session_id}/restore-transcript",
             post(restore::<S>),
         )
+        .route(BATCH, post(restore_batch::<S>))
 }
 
 pub(super) fn claims(parts: &Parts) -> bool {
-    let Some((_, action)) = parts
-        .uri
-        .path()
-        .strip_prefix(PREFIX)
-        .and_then(|rest| rest.split_once('/'))
-    else {
-        return false;
-    };
-    let routed = match action {
-        "transcript/status" | "transcript" => parts.method == Method::GET,
-        "restore-transcript" => parts.method == Method::POST,
-        _ => false,
+    let path = parts.uri.path();
+    let routed = if path == BATCH {
+        parts.method == Method::POST
+    } else {
+        let Some((_, action)) = path
+            .strip_prefix(PREFIX)
+            .and_then(|rest| rest.split_once('/'))
+        else {
+            return false;
+        };
+        match action {
+            "transcript/status" | "transcript" => parts.method == Method::GET,
+            "restore-transcript" => parts.method == Method::POST,
+            _ => false,
+        }
     };
     // Python serves a confined browser through its own route list.
     routed
@@ -289,4 +303,64 @@ async fn restore_answer<S: SessionsHost>(
             Err(Box::new(internal_error()))
         }
     }
+}
+
+async fn restore_batch<S: SessionsHost>(State(host): State<S>, request: Request) -> Response<Body> {
+    let (parts, _) = request.into_parts();
+    batch_answer(&host, &parts)
+        .await
+        .unwrap_or_else(|refused| *refused)
+}
+
+/// The machine is proven before the archive folder is listed or any row is read. A failed row
+/// read answers 500; what was restored before it stays, and is not reported.
+async fn batch_answer<S: SessionsHost>(host: &S, parts: &Parts) -> Result<Response<Body>, Refused> {
+    let (transcripts, config) = transcript_host(host, parts)?;
+    // The shared check admits a confined browser, which the batch, spanning every project,
+    // never serves.
+    if admit(admission::of(parts))
+        .map_err(Refusal::into_response)?
+        .is_some()
+    {
+        let code = Some("browser_authority_refused");
+        return Err(Box::new(
+            Refusal::new(StatusCode::FORBIDDEN, code).into_response(),
+        ));
+    }
+    let machine = transcripts
+        .machine()
+        .ok_or_else(|| detail(StatusCode::FORBIDDEN, FOREIGN))?;
+    // The lookup and each read own what they hold, so the route's future is provably `Send`
+    // for every `&str` the batch passes.
+    let host = Arc::clone(&transcripts);
+    let lookup = move |external_id: &str| {
+        let (external_id, host) = (external_id.to_owned(), Arc::clone(&host));
+        async move {
+            let read = owned_row_by_external_id(host.pool(), &external_id, machine).await;
+            if read.is_err() {
+                tracing::error!(
+                    target: "gobby.sessions",
+                    external_id = %external_id,
+                    "transcript restore batch stopped at a failed row read"
+                );
+            }
+            read
+        }
+    };
+    let items = restore_all(&transcripts, Some(&config), machine, lookup)
+        .await
+        .map_err(|error| {
+            tracing::error!(
+                target: "gobby.sessions",
+                error = %error,
+                "transcript restore batch stopped"
+            );
+            internal_error()
+        })?;
+    let list = items.iter().map(|item| item.to_json()).collect();
+    let mut response = json_response(StatusCode::OK, &serde_json::Value::Array(list));
+    response
+        .headers_mut()
+        .insert(BATCH_MARKER, HeaderValue::from_static("native"));
+    Ok(response)
 }

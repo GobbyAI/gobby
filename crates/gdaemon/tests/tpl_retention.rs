@@ -163,6 +163,7 @@ async fn purge(database_url: &str, epoch: i64) -> NativeOutcome {
         home: family.home(),
         fence: Some(&fence),
         family: Some(&family),
+        native_families: None,
         clock: None,
     };
     let native =
@@ -217,6 +218,7 @@ async fn tpl_retention_uses_the_admitted_pool_without_opening_its_own() {
         home: family.home(),
         fence: Some(&fence),
         family: Some(&family),
+        native_families: None,
         clock: None,
     };
     let native = (entry().construct)(&context)
@@ -349,6 +351,7 @@ async fn tpl_retention_stale_lease_leaves_all_kinds_and_revisions_intact() {
         home: family.home(),
         fence: Some(&stale_fence),
         family: Some(&family),
+        native_families: None,
         clock: None,
     };
     let native = (entry().construct)(&context).expect("construct the stale retention owner");

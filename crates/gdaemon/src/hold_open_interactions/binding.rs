@@ -14,9 +14,11 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use gobby_agents::turn::TurnReducer;
+
 use super::{
-    ConnectionFrames, ConversationLookup, NewInteraction, PendingContext, PendingInteractionStore,
-    PendingToolFrames, pending_tool_frame,
+    ConnectionFrames, ConversationLookup, Held, NewInteraction, PendingContext,
+    PendingInteractionStore, PendingToolFrames, pending_tool_frame,
 };
 use crate::front_door::hook_execution::lanes::Interactions;
 use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
@@ -25,8 +27,8 @@ use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 const TIMEOUT_SECONDS: u32 = 300;
 
 /// Holds a web-chat tool or question in the store until it is answered, a port of the create,
-/// broadcast and wait steps of `hook_hold_open.py`. Answers are the store's, unchanged: the lane
-/// maps the decision, and the delivery resolves its turn wait from the same answer.
+/// broadcast and wait steps of `hook_hold_open.py`. Answers are the store's, unchanged, and the
+/// lane maps the decision. The store enters and resolves the session's turn wait itself.
 ///
 /// An error is fixed text. The store's cause stays out of it, because the lane's caller may
 /// log or return it.
@@ -43,7 +45,7 @@ impl NativeInteractions {
         Self { store, frames }
     }
 
-    async fn create(&self, request: NewInteraction<'_>) -> anyhow::Result<Uuid> {
+    async fn create(&self, request: NewInteraction<'_>) -> anyhow::Result<Held> {
         self.store
             .create(request)
             .await
@@ -70,10 +72,10 @@ impl Interactions for NativeInteractions {
         interaction: Interaction<'a>,
     ) -> BoxFut<'a, anyhow::Result<Value>> {
         Box::pin(async move {
-            let id = match interaction {
+            let held = match interaction {
                 Interaction::Tool { name, arguments } => {
                     let payload = json!({"tool_name": name, "arguments": arguments});
-                    let id = self
+                    let held = self
                         .create(NewInteraction {
                             session_id: session,
                             kind: "tool",
@@ -83,9 +85,9 @@ impl Interactions for NativeInteractions {
                             timeout_seconds: TIMEOUT_SECONDS,
                         })
                         .await?;
-                    let frame = pending_tool_frame(session, id, name, arguments);
+                    let frame = pending_tool_frame(session, held.id(), name, arguments);
                     self.frames.publish(session, &frame);
-                    id
+                    held
                 }
                 Interaction::Question { question } => {
                     let payload = json!({"question": question});
@@ -100,7 +102,7 @@ impl Interactions for NativeInteractions {
                     .await?
                 }
             };
-            Ok(self.store.wait(id).await)
+            Ok(held.wait().await)
         })
     }
 
@@ -119,7 +121,7 @@ impl Interactions for NativeInteractions {
 /// What [`bind`] built.
 pub struct Bound {
     pub interactions: Arc<NativeInteractions>,
-    /// The rows the startup expiry expired, for the caller to resolve their turn waits (N2).
+    /// The rows the startup expiry expired. The store has already abandoned their turn waits.
     pub expired: Vec<PendingContext>,
 }
 
@@ -137,10 +139,11 @@ pub async fn bind(
     pool: Arc<Pool>,
     connections: Arc<dyn ConnectionFrames>,
     lookup: Option<Arc<dyn ConversationLookup>>,
+    turns: Arc<dyn TurnReducer>,
     extensions: &mut Extensions,
 ) -> Option<Bound> {
     let lookup = lookup?;
-    let store = PendingInteractionStore::new(pool);
+    let store = PendingInteractionStore::new(pool, turns);
     let expired = store.expire_all_pending().await.unwrap_or_else(|_| {
         tracing::warn!("pending interactions could not be expired at startup");
         Vec::new()

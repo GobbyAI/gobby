@@ -1,6 +1,10 @@
 #[path = "common/fake_http.rs"]
 mod fake_http;
 
+#[cfg(unix)]
+#[path = "common/inbound_sink.rs"]
+pub mod inbound_support;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,6 +17,7 @@ use gobby_comms::polling::{InboundSink, SinkError};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::handshake::server::{
@@ -40,6 +45,7 @@ impl SecretLookup for Secrets {
 
 #[derive(Default)]
 struct Sink {
+    delegate: Option<(Arc<dyn InboundSink>, UnboundedSender<bool>)>,
     seen: Mutex<Vec<String>>,
     stored: Mutex<Vec<InboundMessage>>,
 }
@@ -47,9 +53,16 @@ struct Sink {
 impl InboundSink for Sink {
     fn handle_inbound<'a>(
         &'a self,
-        _channel: &'a str,
+        channel: &'a str,
         batch: Vec<InboundMessage>,
     ) -> BoxFut<'a, Result<Vec<InboundMessage>, SinkError>> {
+        if let Some((sink, outcomes)) = &self.delegate {
+            return Box::pin(async move {
+                let result = sink.handle_inbound(channel, batch).await;
+                let _ = outcomes.send(result.is_ok());
+                result
+            });
+        }
         Box::pin(async move {
             let mut seen = self.seen.lock().unwrap();
             for message in &batch {
@@ -117,6 +130,10 @@ impl Drop for Harness {
 
 impl Harness {
     async fn start(replies: Vec<Reply>) -> Self {
+        Self::start_with_sink(replies, Arc::new(Sink::default())).await
+    }
+
+    async fn start_with_sink(replies: Vec<Reply>, sink: Arc<Sink>) -> Self {
         let discovery = FakeHttp::serve(replies);
         let rest_address = discovery
             .root()
@@ -137,7 +154,6 @@ impl Harness {
             webhook_secret: None,
         };
         adapter.connect(&config, &Secrets).await.unwrap();
-        let sink = Arc::new(Sink::default());
         let target = Arc::clone(&sink);
         let gateway_run =
             tokio::spawn(async move { adapter.run_gateway("fixture", target.as_ref()).await });
@@ -488,6 +504,77 @@ fn chat(seq: u64, id: &str, sender: &str, bot: bool) -> Value {
     json!({"op":0, "t":"MESSAGE_CREATE", "s":seq, "d":{
         "id": id, "channel_id":"channel", "content":"Hello", "author":{"id":sender,"bot":bot}
     }})
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn native_sink_failure_leaves_the_gateway_cursor_for_durable_retry() {
+    use inbound_support::{Effect, Fixture, Insert};
+
+    ticking(async {
+        let inbound = Fixture::new("discord", json!({}), false);
+        inbound.state.lock().unwrap().insert = Some(Insert::Fail("durable-retry".into()));
+        let (outcomes, mut handled) = tokio::sync::mpsc::unbounded_channel();
+        let sink = Arc::new(Sink {
+            delegate: Some((inbound.sink.clone(), outcomes)),
+            ..Sink::default()
+        });
+        let mut harness = Harness::start_with_sink(discovery(), sink).await;
+        let (mut initial, _) = harness.accept().await;
+        hello(&mut initial, 60_000).await;
+        assert_eq!(recv(&mut initial).await["op"], 2);
+        ready(&mut initial, "storage-session", 10, RESUME_URL).await;
+        frame(&mut initial, chat(11, "durable-retry", "human", false)).await;
+        expect_termination(&mut initial, true).await;
+        assert!(
+            !handled
+                .try_recv()
+                .expect("first dispatch reaches the inbound sink")
+        );
+        assert!(inbound.state.lock().unwrap().rows.is_empty());
+
+        let (mut retry, _) = harness.accept().await;
+        hello(&mut retry, 60_000).await;
+        assert_resume(recv(&mut retry).await, "storage-session", 10);
+        frame(&mut retry, chat(11, "durable-retry", "human", false)).await;
+        assert_eq!(
+            timeout(BUDGET, handled.recv())
+                .await
+                .expect("replay must reach the inbound sink"),
+            Some(true),
+            "the native sink must accept the replay after the transient insert failure"
+        );
+        frame(&mut retry, json!({"op": 7})).await;
+        let (mut resumed, _) = harness.accept().await;
+        hello(&mut resumed, 60_000).await;
+        assert_resume(recv(&mut resumed).await, "storage-session", 11);
+        provider_close(&mut resumed, 4014).await;
+        assert!(harness.stopped().await.is_err());
+
+        let state = inbound.state.lock().unwrap();
+        assert_eq!(state.rows.len(), 1);
+        assert_eq!(
+            state.rows[0].platform_message_id.as_deref(),
+            Some("durable-retry")
+        );
+        assert_eq!(
+            state
+                .effects
+                .iter()
+                .filter(|effect| **effect == Effect::Insert("durable-retry".into()))
+                .count(),
+            2
+        );
+        assert_eq!(
+            state
+                .effects
+                .iter()
+                .filter(|effect| **effect == Effect::Event("durable-retry".into()))
+                .count(),
+            1
+        );
+    })
+    .await;
 }
 
 fn reaction(seq: u64, sender: &str) -> Value {

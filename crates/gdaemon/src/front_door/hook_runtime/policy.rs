@@ -9,6 +9,7 @@ use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::SessionAdmission;
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
 use gobby_ingress::pending_tool_context::PendingToolContexts as IngressPendingContexts;
 use gobby_sessions::SessionServices;
@@ -16,6 +17,7 @@ use gobby_sessions::mutate::StatusSink;
 use gobby_workflows::engine::compiled::HubRuleSource;
 use gobby_workflows::engine::driver::{DriverError, RuleDriver};
 use gobby_workflows::engine::eval_context::RuleConfig;
+use gobby_workflows::engine::external_commands::RunCommandHost;
 use gobby_workflows::engine::hub_enforcement::{
     HubToolEnforcement, RunTermination, ToolRegistrations,
 };
@@ -37,7 +39,7 @@ use super::allow_audit::{AllowAudit, AllowAuditSettings, AuditedDriver};
 use super::gateway::GatewayPolicy;
 use super::observer_host::{ComposedObserverReads, ObserverHost};
 use super::path_host::{HubPathFacts, path_host};
-use crate::mcp::dispatch::PreDispatch;
+use crate::mcp::dispatch::{InstalledScope, PreDispatch};
 use crate::mcp::registry_hook::NativeToolsSlot;
 use lending::LendingDriver;
 
@@ -198,12 +200,23 @@ pub struct RulePasses {
     pub gateway: Arc<dyn PreDispatch>,
     /// The writer of both passes' allow audit lines. Its owner drains it at shutdown.
     pub allow_audit: AllowAudit,
+    /// The per-session admission the gateway pass takes, shared with the hook door.
+    pub admission: Arc<SessionAdmission>,
 }
 
 /// The rule passes over the hub at `pool`, reading projects as the hub machine `hub` sees
 /// them and the rule config from the observer host's config epoch. Build them once: the
 /// driver orders each session's passes.
 pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
+    rule_pass_with_commands(pool, hub, seams, None)
+}
+
+pub(super) fn rule_pass_with_commands(
+    pool: Arc<Pool>,
+    hub: Uuid,
+    seams: PolicySeams,
+    commands: Option<Arc<dyn RunCommandHost>>,
+) -> RulePasses {
     let PolicySeams {
         hub_paths,
         proxies,
@@ -252,19 +265,28 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     .with_rule_config({
         let config = config.clone();
         move || RuleConfig::from_values(&config.borrow().active_values)
-    })
-    .with_inline_mcp({
+    });
+    // One installed-scope evaluator over the driver's own pass, for the gateway and for a
+    // rule's inline calls.
+    let scope = Arc::new(InstalledScope::new(driver.pass(), Arc::clone(&pool)));
+    let driver = driver.with_inline_mcp({
         let pool = Arc::clone(&pool);
+        let scope = Arc::clone(&scope);
         let results = Arc::default();
         move |delivery| {
             Some(Box::new(InlineMcpPort::new(
                 Arc::clone(&pool),
                 inline_tools.clone(),
+                Arc::clone(&scope),
                 Arc::clone(&results),
                 &delivery,
             )))
         }
     });
+    let driver = match commands {
+        Some(commands) => driver.with_run_commands(commands),
+        None => driver,
+    };
     let pending = Arc::new(IngressPendingContexts::default());
     let driver: Arc<dyn RuleDriver> = Arc::new(AuditedDriver {
         driver: LendingDriver {
@@ -280,6 +302,7 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         },
         audit: allow_audit.clone(),
     });
+    let admission = Arc::new(SessionAdmission::default());
     RulePasses {
         allow_audit,
         gateway: Arc::new(GatewayPolicy {
@@ -288,9 +311,12 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
             pending: pending_tool_contexts,
             provider_contexts: pending,
             activation: Arc::clone(&activation),
+            admission: Arc::clone(&admission),
+            scope,
             pool,
             hub,
         }),
+        admission,
         hook: RulePass {
             driver,
             tools: registrations,

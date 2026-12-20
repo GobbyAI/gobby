@@ -29,6 +29,7 @@ pub mod dispatch_mutex;
 pub mod labels;
 pub mod observed_files;
 pub mod ops;
+pub mod run_claim_release;
 pub mod sweep;
 pub(crate) mod task_history;
 pub mod transitions;

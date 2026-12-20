@@ -1,40 +1,44 @@
-//! The door's handlers for one delivery. The stop family, BeforeAgent and the two worktree
-//! hooks run their native handlers; every other family answers as [`UnboundHandlers`] until its
-//! lane binds it.
+//! The door's handlers for one delivery. The stop family, the agent family (BeforeAgent and the
+//! subagent start and stop), the two worktree hooks, the two tool hooks and the observation arm
+//! (the neutral events, the model reports and the permission events) run their native handlers;
+//! every other family answers as [`UnboundHandlers`] until its lane binds it.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use chrono::Utc;
 use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use gobby_ingress::handlers::agent::skill_hint::HubSkillHintSource;
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_ingress::seams::{HandlerError, HookHandlers};
 use gobby_ingress::sessions::coordinator::register_startup;
 use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::model::SessionRow;
+use gobby_sessions::status_sink_from;
 use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::super::Lanes;
+use super::super::super::replay_evidence::AdmittedHookDelivery;
+use super::super::tool_attribution::ToolDelivery;
+use super::super::{Lanes, effects};
 use super::chain::UnboundHandlers;
 use super::refusal::refusal;
-use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_dispatch_composition::registered_checkout;
 use crate::hook_handlers::agent::{self, AgentPorts};
-use crate::hook_handlers::composer::agent_ports::{
-    AgentPromptEffects, NativeAgent, NativeAgentHost,
-};
+use crate::hook_handlers::composer::agent_ports::{NativeAgent, NativeAgentHost};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::composer::stop_ports::{NativeStop, StopBinding};
+use crate::hook_handlers::observation;
 use crate::hook_handlers::session_start::materialize::LifecycleRow;
 use crate::hook_handlers::session_start::response::StartEffect;
 use crate::hook_handlers::session_start::response::native::SessionStartRuntime;
+use crate::hook_handlers::session_start::response::reported_model::resolve_reported_model;
 use crate::hook_handlers::stop::{self, MirrorTargets};
 use crate::hook_handlers::worktree::native::Owner;
-use crate::hook_handlers::worktree::{worktree_create, worktree_remove};
+use crate::hook_handlers::worktree::{worktree_create_recovering, worktree_remove};
 use crate::hook_startup_registration::HookStartupRegistration;
 
 const DEBUG_ECHO_KEY: &str = "workflow.debug_echo_context";
@@ -99,61 +103,28 @@ impl Lanes {
     }
 }
 
-/// What a prompt changes besides its turn, through the lanes' own parts.
-struct PromptEffects<'a>(&'a Lanes);
+/// A prompt's or model switch's reported model, resolved against the source's provider catalog on
+/// the hub. Neither schedules a compact continuation.
+struct CatalogModels<'a>(&'a Pool);
 
-impl AgentPromptEffects for PromptEffects<'_> {
-    fn composer_submitted<'a>(
-        &'a self,
-        binding: WakeBinding<'a>,
-        _event: &'a HookEvent,
-    ) -> BoxFut<'a, Result<(), HandlerError>> {
-        Box::pin(async move {
-            self.0
-                .turns
-                .submitted(binding)
-                .await
-                .map_err(|_| HandlerError::Handler {
-                    message: "the composer submission was not recorded".to_owned(),
-                })
-        })
-    }
-
-    fn bind_task_turn<'a>(
-        &'a self,
-        _binding: WakeBinding<'a>,
-        _event: &'a HookEvent,
-    ) -> BoxFut<'a, Result<(), HandlerError>> {
-        Box::pin(async { Err(unbound("the task turn binding")) })
-    }
-
-    fn clear_background_waits<'a>(
-        &'a self,
-        binding: WakeBinding<'a>,
-    ) -> BoxFut<'a, Result<(), HandlerError>> {
-        self.0.background_waits.clear(binding)
-    }
-}
-
-/// No model resolver is bound: a reported model is not recorded.
-struct UnboundModels;
-
-impl SessionStartRuntime for UnboundModels {
+impl SessionStartRuntime for CatalogModels<'_> {
     fn schedule_compact_continuation<'a>(&'a self, _row: &'a LifecycleRow) -> StartEffect<'a> {
         Box::pin(async { Err(unbound("the compact continuation")) })
     }
 
     fn resolve_model<'a>(
         &'a self,
-        _source: SessionSource,
-        _model: &'a str,
+        source: SessionSource,
+        model: &'a str,
     ) -> BoxFut<'a, Option<String>> {
-        Box::pin(async { None })
+        Box::pin(resolve_reported_model(self.0, source, model))
     }
 }
 
 /// One delivery's handlers.
 pub(super) struct DoorHandlers<'a> {
+    pub delivery: &'a AdmittedHookDelivery,
+    pub skipped_begin: &'a OnceLock<()>,
     pub lanes: &'a Lanes,
     pub rows: &'a HookRows<'a>,
     /// The row the door bound.
@@ -167,6 +138,8 @@ pub(super) struct DoorHandlers<'a> {
     pub scope: EpochScope,
     /// Whether the daemon was stopping when the delivery was dispatched.
     pub shutting_down: bool,
+    /// The delivery's blocking deadline.
+    pub deadline: Instant,
     pub rest: UnboundHandlers,
 }
 
@@ -181,15 +154,17 @@ impl DoorHandlers<'_> {
             .ok_or_else(|| unbound("the stop runtime"))
     }
 
-    async fn before_agent(&self, event: &mut HookEvent) -> Result<HookResponse, HandlerError> {
+    /// The agent family: a prompt, and a subagent's start and stop, which move the bound row's
+    /// subagent count (`_agent.py:737-799`).
+    async fn agent_hook(&self, event: &mut HookEvent) -> Result<HookResponse, HandlerError> {
         let stop = self.stop()?;
         let pool = &self.lanes.handles.pool;
-        let effects = PromptEffects(self.lanes);
+        let effects = effects(self.lanes);
         let agent = NativeAgent {
             pool,
             rows: self.rows,
             status: &stop.runtime.status,
-            models: &UnboundModels,
+            models: &CatalogModels(pool),
             prompts: &effects,
             binding: self.row().map(wake_binding),
         };
@@ -198,9 +173,8 @@ impl DoorHandlers<'_> {
             stop: &stop,
             services: &*self.lanes.agent_host,
         };
-        // No installed capability catalog is bound, so help lists none.
-        let prompts = HubAgentPrompts::new(Arc::clone(pool), None);
-        let skills = HubSkillHintSource::new(Arc::clone(pool));
+        let prompts = self.lanes.agent_prompts().await;
+        let skills = self.lanes.skill_hints();
         let instructions = self.lanes.agent_instructions();
         let ports = AgentPorts {
             session: self.row(),
@@ -209,12 +183,24 @@ impl DoorHandlers<'_> {
             host: &host,
             turns: &agent,
             prompts: &prompts,
-            skills: Some(&skills),
+            skills: Some(&*skills),
             instructions: Some(&*instructions),
             debug_echo_enabled: stop.debug_echo,
             shutting_down: self.shutting_down,
         };
-        agent::before_agent(event, &ports).await
+        match event.event_type {
+            HookEventType::SubagentStart => return agent::subagent_start(event, &ports).await,
+            HookEventType::SubagentStop => return agent::subagent_stop(event, &ports).await,
+            _ => {}
+        }
+        let Some(replay) = self.delivery.turn_replay() else {
+            return agent::before_agent(event, &ports).await;
+        };
+        if let Some(response) = agent::before_agent_replay(event, &ports, replay).await? {
+            return Ok(response);
+        }
+        let _ = self.skipped_begin.set(());
+        Ok(HookResponse::default())
     }
 
     /// The repository a local worktree hook acts in: the project's registered checkout the hook
@@ -245,6 +231,52 @@ impl DoorHandlers<'_> {
         .map_err(|_| failed())
     }
 
+    /// An observation event, a model report or a permission event, through the lane's native
+    /// observation ports for the bound row (composer.rs `DormantHookHandlers`, the same table).
+    async fn observation(&self, event: &mut HookEvent) -> Result<HookResponse, HandlerError> {
+        use HookEventType::*;
+        let handles = &self.lanes.handles;
+        // The status sink the turns lane builds: published, handed to the status worker, and
+        // fencing the activity pulse.
+        let status = status_sink_from(
+            Arc::clone(&handles.publisher),
+            Some(Arc::clone(&handles.status)),
+            Some(Arc::clone(&handles.activity)),
+        );
+        let models = CatalogModels(&handles.pool);
+        let ports = self.lanes.observation().ports(
+            self.rows,
+            &status,
+            self.row().map(wake_binding),
+            &models,
+        );
+        match event.event_type {
+            Setup => observation::setup(event, &ports).await,
+            UserPromptExpansion => observation::user_prompt_expansion(event, &ports).await,
+            BeforeToolSelection => observation::before_tool_selection(event, &ports).await,
+            PostToolBatch => observation::post_tool_batch(event, &ports).await,
+            BeforeModel => observation::before_model(event, &ports).await,
+            AfterModel => observation::after_model(event, &ports).await,
+            PreModelSwitch => observation::pre_model_switch(event, &ports).await,
+            PostModelSwitch => observation::post_model_switch(event, &ports).await,
+            PermissionRequest => observation::permission_request(event, &ports).await,
+            PermissionDenied => observation::permission_denied(event, &ports).await,
+            Notification => observation::notification(event, &ports).await,
+            MessageDisplay => observation::message_display(event, &ports).await,
+            DirectoryAdded => observation::directory_added(event, &ports).await,
+            TaskCreated => observation::task_created(event, &ports).await,
+            TaskCompleted => observation::task_completed(event, &ports).await,
+            TeammateIdle => observation::teammate_idle(event, &ports).await,
+            InstructionsLoaded => observation::instructions_loaded(event, &ports).await,
+            ConfigChange => observation::config_change(event, &ports).await,
+            CwdChanged => observation::cwd_changed(event, &ports).await,
+            FileChanged => observation::file_changed(event, &ports).await,
+            Elicitation => observation::elicitation(event, &ports).await,
+            ElicitationResult => observation::elicitation_result(event, &ports).await,
+            _ => self.rest.handle_event(event).await,
+        }
+    }
+
     async fn worktree(&self, event: &mut HookEvent) -> Result<HookResponse, HandlerError> {
         let repository = self.repository(event).await?;
         let owner = Owner {
@@ -258,7 +290,11 @@ impl DoorHandlers<'_> {
         }
         let ports = self.lanes.worktree.ports(admitted);
         if event.event_type == HookEventType::WorktreeCreate {
-            worktree_create(event, &ports).await
+            let recovery = self.lanes.worktree.recovery(
+                self.delivery.spool_key().map(|key| key.as_str()),
+                self.delivery.is_detached_replay(),
+            );
+            worktree_create_recovering(event, &ports, recovery.as_ref()).await
         } else {
             worktree_remove(event, &ports).await
         }
@@ -312,7 +348,13 @@ impl HookHandlers for DoorHandlers<'_> {
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
         Box::pin(async move {
             use HookEventType::{
-                BeforeAgent, Interrupt, Stop, StopFailure, WorktreeCreate, WorktreeRemove,
+                AfterModel, AfterTool, BeforeAgent, BeforeModel, BeforeTool, BeforeToolSelection,
+                ConfigChange, CwdChanged, DirectoryAdded, Elicitation, ElicitationResult,
+                FileChanged, InstructionsLoaded, Interrupt, MessageDisplay, Notification,
+                PermissionDenied, PermissionRequest, PostModelSwitch, PostToolBatch,
+                PreModelSwitch, Setup, Stop, StopFailure, SubagentStart, SubagentStop,
+                TaskCompleted, TaskCreated, TeammateIdle, UserPromptExpansion, WorktreeCreate,
+                WorktreeRemove,
             };
             if let Some(refused) = refusal(event, !self.local) {
                 return Ok(refused);
@@ -321,8 +363,24 @@ impl HookHandlers for DoorHandlers<'_> {
                 Stop => stop::stop(event, &self.stop()?).await,
                 Interrupt => stop::interrupt(event, &self.stop()?).await,
                 StopFailure => stop::stop_failure(event, &self.stop()?).await,
-                BeforeAgent => self.before_agent(event).await,
+                BeforeAgent | SubagentStart | SubagentStop => self.agent_hook(event).await,
                 WorktreeCreate | WorktreeRemove => self.worktree(event).await,
+                BeforeTool | AfterTool => {
+                    let delivery = ToolDelivery {
+                        binding: self.row().map(wake_binding),
+                        project: self.project,
+                        scope: self.scope,
+                        deadline: self.deadline,
+                    };
+                    self.lanes.tool_hook(delivery, event).await
+                }
+                Setup | UserPromptExpansion | BeforeToolSelection | PostToolBatch | BeforeModel
+                | AfterModel | PreModelSwitch | PostModelSwitch | PermissionRequest
+                | PermissionDenied | Notification | MessageDisplay | DirectoryAdded
+                | TaskCreated | TaskCompleted | TeammateIdle | InstructionsLoaded
+                | ConfigChange | CwdChanged | FileChanged | Elicitation | ElicitationResult => {
+                    self.observation(event).await
+                }
                 _ => self.rest.handle_event(event).await,
             }
         })

@@ -44,6 +44,7 @@ libc = "0.2"
 winapi-util = "0.1.11"
 
 [dev-dependencies]
+gobby-ai = { path = ".", features = ["test-seams"] }
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["fake-child"] }
 gobby-test-support = { path = "../gtest-support" }
 http-body-util = "0.1"

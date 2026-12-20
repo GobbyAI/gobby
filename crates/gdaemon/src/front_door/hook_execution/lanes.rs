@@ -20,6 +20,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapters::help_routing::HelpRouting;
+use gobby_ingress::handlers::agent::skill_hint::SkillHintSource;
 use gobby_ingress::handlers::skill_interceptor::SkillMetadataSource;
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::compaction::CompactionReader;
@@ -32,8 +33,11 @@ use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::model::SessionRow;
+use gobby_sessions::ports::AutomaticTerminalRepair;
 use gobby_sessions::processor::Processor;
+use gobby_sessions::status_sink_from;
 use gobby_sessions::transcript_service::TranscriptHost;
+use gobby_terminals::WorkspaceRead;
 use gobby_terminals::composer_ledger::BlockReason;
 use gobby_workflows::event::{HookEvent, HookResponse, TurnDisposition, WaitKind, WaitResolution};
 use serde_json::{Map, Value};
@@ -42,6 +46,7 @@ use uuid::Uuid;
 
 use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use crate::front_door::hook_runtime::policy::RegisteredTools;
+use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_deferred_activation::{AgentInstructions, StartupClaimCommit};
 use crate::hook_edit_owners::IndexNotification;
 use crate::hook_handlers::compaction::{CompactionPorts, CompactionTarget};
@@ -54,6 +59,7 @@ use crate::hook_inbox_drain::HubInboxDrain;
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::registry_hook::NativeToolsSlot;
+use crate::native_seat_repair::{NativeSeatRepair, SystemProbe};
 use crate::websocket::broker::BroadcastBroker;
 
 mod agent;
@@ -66,6 +72,7 @@ mod observation;
 mod preparation;
 mod project_reads;
 mod prompt;
+mod queued_calls;
 mod rule_driver;
 mod session_end;
 mod session_start;
@@ -82,10 +89,11 @@ pub use composition::DeliveryOwners;
 pub(super) use composition::DoorPass;
 pub use inline_mcp::BoundCallError;
 pub(in crate::front_door) use inline_mcp::InlineMcpPort;
-pub use observation::ObservationLane;
+pub use observation::{DoorLifecycle, ObservationLane};
 #[cfg(test)]
 pub(crate) use preparation::tests::handles as fixture_handles;
 pub(super) use project_reads::resolve_project;
+pub use prompt::catalog::installed_catalog;
 pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
 pub use tool::LaneToolServices;
@@ -336,7 +344,7 @@ pub trait ToolAttribution: SkillMetadataSource + Sync {
 /// The tool attribution owners for one delivery.
 pub struct AttributionBundle<'a> {
     pub services: &'a dyn ToolAttribution,
-    pub receipts: Option<ShellReceiptOwner<LaneShellLedger>>,
+    pub receipts: ShellReceiptOwner<LaneShellLedger>,
     pub notify_index: Option<IndexNotification<'a>>,
     pub skills: &'a dyn SkillMetadataSource,
 }
@@ -355,6 +363,7 @@ pub struct PromptPorts {
     pub rule_bypass: Arc<dyn RuleBypass>,
     pub server_names: Arc<dyn ServerNameSuggestions>,
     pub agent_instructions: Arc<dyn AgentInstructions>,
+    pub skill_hints: Arc<dyn SkillHintSource>,
 }
 
 /// The webhook lane's ports.
@@ -419,6 +428,10 @@ pub trait LaneOverrides: Send + Sync {
     fn receipt_inbox(&self) -> Option<PathBuf> {
         None
     }
+    /// The repair a Codex terminal hook runs on its saved native seat.
+    fn terminal_repair(&self) -> Option<Arc<dyn AutomaticTerminalRepair>> {
+        None
+    }
 }
 
 /// Every lane's part, built once from the shared handles.
@@ -442,6 +455,7 @@ pub struct Lanes {
     compaction: Arc<dyn CompactionPart>,
     stop_runtime: Option<Arc<StopRuntime>>,
     receipt_inbox: Option<PathBuf>,
+    terminal_repair: TerminalRepair,
     worktree: WorktreeLane,
 }
 
@@ -519,6 +533,10 @@ impl Lanes {
             receipt_inbox: swap
                 .and_then(LaneOverrides::receipt_inbox)
                 .or_else(|| stop::receipt_inbox(&handles)),
+            terminal_repair: TerminalRepair::bind(
+                &handles,
+                swap.and_then(LaneOverrides::terminal_repair),
+            ),
             turns,
             worker_handoff,
             worktree,
@@ -557,6 +575,18 @@ impl Lanes {
 
     pub fn agent_instructions(&self) -> Arc<dyn AgentInstructions> {
         Arc::clone(&self.prompt.agent_instructions)
+    }
+
+    /// The agent prompt reads over the installed help catalog, which each call reads again.
+    pub async fn agent_prompts(&self) -> HubAgentPrompts {
+        HubAgentPrompts::new(
+            Arc::clone(&self.handles.pool),
+            installed_catalog(&self.handles.pool).await,
+        )
+    }
+
+    pub fn skill_hints(&self) -> Arc<dyn SkillHintSource> {
+        Arc::clone(&self.prompt.skill_hints)
     }
 
     pub fn receipt_sweep(&self) -> &dyn PendingReceiptSweep {
@@ -630,5 +660,99 @@ impl Lanes {
 
     pub fn worktree(&self) -> &WorktreeLane {
         &self.worktree
+    }
+
+    /// The native terminal repair announces the pane labels its rebinds clear through
+    /// `workspaces`; an overridden repair is kept as it is. Without a reader a rebind still
+    /// clears the label and announces nothing.
+    pub(crate) fn announcing_labels(mut self, workspaces: Option<Arc<WorkspaceRead>>) -> Self {
+        if let Some(workspaces) = workspaces {
+            self.terminal_repair = self.terminal_repair.announcing_labels(workspaces);
+        }
+        self
+    }
+}
+
+/// The automatic terminal repair a Codex terminal hook runs: the terminal domain's native seat
+/// repair, or the one a test seam put in its place.
+enum TerminalRepair {
+    Native(NativeSeatRepair),
+    Override(Arc<dyn AutomaticTerminalRepair>),
+}
+
+impl TerminalRepair {
+    /// The override, or else the native seat repair over serve's handles.
+    fn bind(handles: &LaneHandles, swap: Option<Arc<dyn AutomaticTerminalRepair>>) -> Self {
+        match swap {
+            Some(repair) => Self::Override(repair),
+            None => Self::Native(NativeSeatRepair::new(
+                Arc::clone(&handles.pool),
+                handles.hub,
+                status_sink_from(
+                    Arc::clone(&handles.publisher),
+                    Some(Arc::clone(&handles.status)),
+                    Some(Arc::clone(&handles.activity)),
+                ),
+                Arc::new(SystemProbe),
+            )),
+        }
+    }
+
+    fn announcing_labels(self, workspaces: Arc<WorkspaceRead>) -> Self {
+        match self {
+            Self::Native(repair) => Self::Native(repair.announcing_labels(workspaces)),
+            kept @ Self::Override(_) => kept,
+        }
+    }
+
+    fn get(&self) -> &dyn AutomaticTerminalRepair {
+        match self {
+            Self::Native(repair) => repair,
+            Self::Override(repair) => &**repair,
+        }
+    }
+}
+
+#[cfg(test)]
+mod terminal_repair_tests {
+    use gobby_core::domain_error::DomainError;
+    use gobby_terminals::{
+        WorkspaceEventScope, WorkspaceOpError, WorkspaceReadPorts, WorkspaceReadSelection,
+        WorkspaceReadSnapshot,
+    };
+
+    use super::*;
+
+    struct Untouched;
+
+    impl AutomaticTerminalRepair for Untouched {
+        fn repair<'a>(&'a self, _: &'a SessionRow) -> BoxFut<'a, Result<(), DomainError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct NoPorts;
+
+    impl WorkspaceReadPorts for NoPorts {
+        fn publish(&self, _: &str, _: WorkspaceEventScope<'_>, _: Value) {}
+
+        fn read(
+            &self,
+            _: WorkspaceReadSelection,
+            _: bool,
+        ) -> BoxFut<'_, Result<WorkspaceReadSnapshot, WorkspaceOpError>> {
+            panic!("binding the label reader reads nothing")
+        }
+    }
+
+    #[test]
+    fn announcing_labels_keeps_an_override() {
+        let swap: Arc<dyn AutomaticTerminalRepair> = Arc::new(Untouched);
+        let repair = TerminalRepair::Override(Arc::clone(&swap))
+            .announcing_labels(Arc::new(WorkspaceRead::new(Arc::new(NoPorts))));
+        let TerminalRepair::Override(kept) = repair else {
+            panic!("the override is replaced");
+        };
+        assert!(Arc::ptr_eq(&kept, &swap));
     }
 }

@@ -16,6 +16,7 @@ use super::Lanes;
 use crate::hook_dispatch_composition::HookDispatchComposition;
 
 mod chain;
+mod checks;
 mod native;
 mod refusal;
 

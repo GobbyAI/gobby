@@ -5,9 +5,9 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 use uuid::Uuid;
 
 use crate::hook_handlers::worktree::{
-    CreateCheckout, CreateProject, Effect, HookScope, PinnedBase, Record, RemoveCheckout,
-    WorktreeFailure, WorktreePorts,
-    native::{LocalScope, LocalWorktrees, Registry},
+    CreateCheckout, CreateProject, Effect, HookScope, PinnedBase, Record, Recovered, Recovery,
+    RemoveCheckout, Stage, WitnessUpdate, WorktreeFailure, WorktreePorts,
+    native::{LocalScope, LocalWorktrees, Registry, recovery::Recovering},
     setup::{IndexPin, ProviderHookInstaller, ProviderHookSetup},
 };
 
@@ -76,6 +76,108 @@ impl<R: WorktreeServices, I> NativeWorktrees<'_, R, I> {
     fn local(&self) -> Effect<LocalWorktrees<'_, R>> {
         let scope = self.scope.ok_or_else(unavailable)?;
         Ok(LocalWorktrees::new(scope, self.registry))
+    }
+
+    /// The witness that authorizes this replay, held under the checkout lock.
+    fn open_recovery(
+        &self,
+        request: &CreateCheckout<'_>,
+        recovery: &Recovery<'_>,
+    ) -> Option<(LocalWorktrees<'_, R>, Recovering)> {
+        let local = self.local().ok()?;
+        match blocking(|| local.open_recovery(request, recovery)) {
+            Ok(held) => held.map(|held| (local, held)),
+            Err(error) => {
+                tracing::warn!(target: "gobby.hooks", %error, "WORKTREE_CREATE witness grants no recovery");
+                None
+            }
+        }
+    }
+
+    /// Before each pending step, still under the lock: no other live session occupies the
+    /// checkout, and it is still the witnessed instance.
+    async fn may_continue(&self, held: &Recovering, path: &Path, record: Uuid) -> bool {
+        let leaving = self.scope.and_then(|scope| scope.owner.session);
+        match self.registry.occupied(path, Some(record), leaving).await {
+            Ok(false) => {}
+            Ok(true) => {
+                tracing::warn!(target: "gobby.hooks", "WORKTREE_CREATE recovery stopped for a live occupant");
+                return false;
+            }
+            Err(error) => {
+                tracing::warn!(target: "gobby.hooks", %error, "WORKTREE_CREATE recovery occupancy check failed");
+                return false;
+            }
+        }
+        match blocking(|| held.prove()) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(target: "gobby.hooks", %error, "WORKTREE_CREATE recovery stopped");
+                false
+            }
+        }
+    }
+}
+
+/// Record a finished step; a lost flag only makes the idempotent step run again.
+fn mark(held: &mut Recovering, stage: Stage) {
+    if let Err(error) = blocking(|| held.mark(stage)) {
+        tracing::warn!(target: "gobby.hooks", %error, "WORKTREE_CREATE witness step was not recorded");
+    }
+}
+
+impl<R: WorktreeServices, I: ProviderHookInstaller> NativeWorktrees<'_, R, I> {
+    /// Run the witnessed checkout's pending setup and pin, then consume the witness once every
+    /// step has finished. A setup failure is logged, as on a first run, and keeps the witness.
+    async fn complete(
+        &self,
+        mut held: Recovering,
+        request: &CreateCheckout<'_>,
+        record: Uuid,
+    ) -> Recovered {
+        if !held.stages().setup {
+            if !self.may_continue(&held, request.path, record).await {
+                return Recovered::Refused;
+            }
+            if blocking(|| held.setup_present(request)) {
+                mark(&mut held, Stage::Setup);
+            } else {
+                let setup = match self.copy_project_metadata(request).await {
+                    Ok(()) => self.install_provider_hooks(request.path).await,
+                    Err(error) => Err(error),
+                };
+                match setup {
+                    Ok(()) => mark(&mut held, Stage::Setup),
+                    Err(error) => {
+                        tracing::warn!(target: "gobby.hooks", %error, "WORKTREE_CREATE post-setup failed");
+                    }
+                }
+            }
+        }
+        if !held.stages().pin {
+            if !self.may_continue(&held, request.path, record).await {
+                return Recovered::Refused;
+            }
+            // The pin has no effect this lane can read back; re-pinning the same checkout
+            // leaves the index pin as it was.
+            if let Err(error) = self.pin_index(request.path).await {
+                return Recovered::PinFailed(error);
+            }
+            mark(&mut held, Stage::Pin);
+        }
+        if let Err(error) = blocking(|| held.prove()) {
+            tracing::warn!(target: "gobby.hooks", %error, "WORKTREE_CREATE recovery stopped");
+            return Recovered::Refused;
+        }
+        let stages = held.stages();
+        if stages.row
+            && stages.setup
+            && stages.pin
+            && let Err(error) = blocking(|| held.consume())
+        {
+            tracing::warn!(target: "gobby.hooks", %error, "WORKTREE_CREATE witness was not consumed");
+        }
+        Recovered::Completed
     }
 }
 
@@ -229,6 +331,86 @@ impl<R: WorktreeServices, I: ProviderHookInstaller> WorktreePorts for NativeWork
     async fn remove_checkout(&self, request: &RemoveCheckout<'_>) -> Effect<()> {
         let local = self.local()?;
         blocking(|| local.remove_checkout(request))
+    }
+
+    async fn create_witnessed_checkout(
+        &self,
+        request: &CreateCheckout<'_>,
+        recovery: Option<&Recovery<'_>>,
+    ) -> Effect<()> {
+        let local = self.local()?;
+        blocking(|| local.create_witnessed_checkout(request, recovery))
+    }
+
+    async fn record_witness(
+        &self,
+        request: &CreateCheckout<'_>,
+        recovery: &Recovery<'_>,
+        update: WitnessUpdate,
+    ) {
+        let Ok(local) = self.local() else {
+            return;
+        };
+        if let Err(error) = blocking(|| local.record_witness(request, recovery, update)) {
+            tracing::warn!(target: "gobby.hooks", %error, "WORKTREE_CREATE witness was not updated");
+        }
+    }
+
+    async fn adopt_partial(
+        &self,
+        request: &CreateCheckout<'_>,
+        recovery: &Recovery<'_>,
+    ) -> Recovered {
+        let Some((local, mut held)) = self.open_recovery(request, recovery) else {
+            return Recovered::Unwitnessed;
+        };
+        // A recorded row that is gone was removed on purpose; adoption never restores it.
+        if held.stages().row {
+            return Recovered::Refused;
+        }
+        let record = match blocking(|| local.adopt(&held, request)) {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(target: "gobby.hooks", %error, "WORKTREE_CREATE adoption refused");
+                return Recovered::Refused;
+            }
+        };
+        mark(&mut held, Stage::Row);
+        self.complete(held, request, record).await
+    }
+
+    async fn continue_registered(
+        &self,
+        request: &CreateCheckout<'_>,
+        record: &Record,
+        recovery: &Recovery<'_>,
+    ) -> Recovered {
+        let owner = self.scope.map(|scope| scope.owner);
+        if record.path != request.path
+            || record.branch != request.name
+            || owner.is_none_or(|owner| owner.project != record.project_id)
+        {
+            return Recovered::Unwitnessed;
+        }
+        let Some((_, mut held)) = self.open_recovery(request, recovery) else {
+            return Recovered::Unwitnessed;
+        };
+        // Under the checkout lock: the row at the path is still the one this replay found.
+        match self.registry.record(request.path).await {
+            Ok(current) if current.as_ref() == Some(record) => {}
+            Ok(_) => {
+                tracing::warn!(target: "gobby.hooks", "WORKTREE_CREATE recovery stopped for a changed row");
+                return Recovered::Refused;
+            }
+            Err(error) => {
+                tracing::warn!(target: "gobby.hooks", %error, "WORKTREE_CREATE recovery row check failed");
+                return Recovered::Refused;
+            }
+        }
+        if !held.stages().row {
+            mark(&mut held, Stage::Row);
+        }
+        self.complete(held, request, record.id).await
     }
 }
 

@@ -178,6 +178,36 @@ fn context_limit_floor_uses_ingress_minimum() -> Result<()> {
     port_cases_match("hooks_floor", port_is("hooks_floor"))
 }
 
+/// hooks.blocking_call_reserve is `ge=0` (hooks.py:83). The per-key stage reads a bare float,
+/// so the whole-candidate model is where a negative or NaN reserve is refused.
+#[test]
+fn blocking_call_reserve_refuses_negative_and_nan() -> Result<()> {
+    const MODEL: &str = "gobby.config.hooks.HookTimeoutConfig";
+    let reserve = |value: Json| Json::Object(vec![("blocking_call_reserve".to_string(), value)]);
+    for accepted in ["0", "0.0", "2.5"] {
+        let value = reserve(parse(accepted)?);
+        ensure!(
+            validation::validate_model(MODEL, &value).is_ok(),
+            "{accepted} refused"
+        );
+    }
+    let refusal = validation::validate_model(MODEL, &reserve(parse("-1")?))
+        .err()
+        .context("-1 accepted")?
+        .to_string();
+    ensure!(
+        refusal.contains("blocking_call_reserve")
+            && refusal.contains("Input should be greater than or equal to 0"),
+        "{refusal}"
+    );
+    // JSON text carries no NaN; a value built in memory still meets the bound.
+    ensure!(
+        validation::validate_model(MODEL, &reserve(Json::Float(f64::NAN))).is_err(),
+        "NaN accepted"
+    );
+    Ok(())
+}
+
 /// V74 never runs its own message: the Literal check refuses first.
 #[test]
 fn injection_format_answers_the_literal_message() -> Result<()> {

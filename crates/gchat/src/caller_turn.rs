@@ -222,6 +222,9 @@ impl ChatRuntime {
         conversation_id: &str,
         target: &TurnIdentity,
     ) -> Result<(), String> {
+        // A caller reset stops the runtime without SessionEnd, as Python's
+        // reset_chat_session does (_streaming.py:442-448); SessionEnd belongs to clear, delete
+        // and idle cleanup (session_lifecycle.py:134, :180, :241).
         self.interrupt(target).await;
         host.end(target, TurnEnd::Reset)?;
         self.state().conversations.remove(conversation_id);

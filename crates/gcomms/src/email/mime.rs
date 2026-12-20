@@ -24,7 +24,7 @@ const MAX_HEADER_VALUE_BYTES: usize = 998;
 const MAX_RECIPIENTS: usize = 100;
 const ATTACHMENT_PREPARATION_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn validate_body(body: &str) -> Result<(), AdapterError> {
+pub(super) fn validate_body(body: &str) -> Result<(), AdapterError> {
     if body.len() > MAX_BODY_BYTES || body.chars().count() > MAX_BODY_CHARACTERS {
         return Err(AdapterError::Config(
             "email body exceeds 100,000 characters".to_owned(),

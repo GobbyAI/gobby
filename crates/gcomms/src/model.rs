@@ -1,10 +1,15 @@
 //! Row types of the communications tables, as Python's `communications/models.py` reads them.
 
+use std::borrow::Cow;
+
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use uuid::Uuid;
+
+use crate::inbound::OPERATOR_QUESTION_KEY;
+use crate::inbound::files::ATTACHMENT_SHA256_KEY;
 
 /// The direction a message travelled, `comms_messages_direction_check`'s two values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -40,7 +45,39 @@ pub struct CommsMessage {
     pub session_id: Option<Uuid>,
     pub status: String,
     pub error: Option<String>,
+    #[serde(serialize_with = "serialize_message_metadata")]
     pub metadata_json: Value,
+}
+
+pub(crate) const SINK_METADATA_KEYS: [&str; 2] = [ATTACHMENT_SHA256_KEY, OPERATOR_QUESTION_KEY];
+
+pub(crate) fn strip_sink_metadata(metadata: &mut Map<String, Value>) {
+    for key in SINK_METADATA_KEYS {
+        metadata.remove(key);
+    }
+}
+
+/// Exclude sink-owned metadata from untrusted writes and public projections.
+pub(crate) fn without_sink_metadata(metadata: &Value) -> Cow<'_, Value> {
+    match metadata.as_object() {
+        Some(values)
+            if SINK_METADATA_KEYS
+                .iter()
+                .any(|key| values.contains_key(*key)) =>
+        {
+            let mut values = values.clone();
+            strip_sink_metadata(&mut values);
+            Cow::Owned(Value::Object(values))
+        }
+        _ => Cow::Borrowed(metadata),
+    }
+}
+
+fn serialize_message_metadata<S: Serializer>(
+    metadata: &Value,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    without_sink_metadata(metadata).serialize(serializer)
 }
 
 /// The `comms_identities` columns Python's `list_identities` answers with.

@@ -28,6 +28,7 @@ pub use facts::reads::{
 pub use facts::{CheckoutChanges, git_changed_paths, git_conflicted_paths, read_status_paths};
 mod git_lone_command;
 pub mod hub_enforcement;
+pub mod incomplete_step;
 pub mod lifecycle;
 pub mod mcp_injection_cache;
 pub mod native_driver;

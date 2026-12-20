@@ -127,6 +127,24 @@ fn project_json_marker(cwd: &Path) -> Option<CwdMarker> {
     })
 }
 
+/// The row of the web-chat runtime's trusted `session`, for the in-process lifecycle route
+/// alone: only on the hub's own scope, owned by `machine` and served by `source`. No CLI
+/// session id is compared, because the trusted runtime names the row itself, and nothing the
+/// payload names binds it.
+pub(super) async fn trusted_row(
+    rows: &HookRows<'_>,
+    scope: EpochScope,
+    session: Uuid,
+    machine: Uuid,
+    source: SessionSource,
+) -> Option<SessionRow> {
+    if scope != EpochScope::Local {
+        return None;
+    }
+    let row = rows.get(session).await.ok().flatten()?;
+    (row.machine_id == machine && row.source == source.as_str()).then_some(row)
+}
+
 /// The row of the session `id` names, only when it belongs to `machine` and carries this
 /// hook's CLI session id and source.
 pub(super) async fn bound_session(

@@ -9,6 +9,7 @@ use std::time::Instant;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::SessionAdmission;
 use gobby_ingress::pending_tool_context::{
     ContextScope, PendingMatch, PendingToolContexts as IngressPendingContexts,
 };
@@ -32,7 +33,11 @@ use crate::front_door::hook_execution::row_binding;
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_rule_queries::HookRuleSessionQueries;
 use crate::mcp::authority::AuthorizedScope;
-use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch};
+use crate::mcp::dispatch::{
+    CallContext, CanonicalCall, InstalledScope, PolicyError, PolicyOutcome, PreDispatch,
+    ToolScopeEvaluation,
+};
+use crate::mcp::in_process::VerifiedScopeCaller;
 use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
 
 /// The wrapper tool a direct gateway call is evaluated as.
@@ -47,6 +52,11 @@ pub(super) struct GatewayPolicy {
     pub(super) pending: Arc<dyn PendingToolContexts>,
     pub(super) provider_contexts: Arc<IngressPendingContexts>,
     pub(super) activation: Arc<dyn SessionActivation>,
+    /// The hook door's per-session admission, so a session's pass and its hooks queue as one.
+    pub(super) admission: Arc<SessionAdmission>,
+    /// The installed-scope evaluator a native memory write is classified by, shared with the
+    /// hook pass's inline calls.
+    pub(super) scope: Arc<InstalledScope>,
     pub(super) pool: Arc<Pool>,
     pub(super) hub: Uuid,
 }
@@ -63,7 +73,41 @@ impl PreDispatch for GatewayPolicy {
         ctx: &'a CallContext,
         call: &'a CanonicalCall,
     ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
-        Box::pin(async move { self.decide(ctx, call).await })
+        Box::pin(async move {
+            // A malformed session or project id is refused before it can name or wait in a
+            // queue.
+            let session_id = Uuid::parse_str(&ctx.session_id).map_err(|_| PolicyError::Refused)?;
+            let project = ctx
+                .project_id
+                .as_deref()
+                .map(Uuid::parse_str)
+                .transpose()
+                .map_err(|_| PolicyError::Refused)?;
+            let deadline = ctx
+                .policy_not_after
+                .get()
+                .copied()
+                .unwrap_or_else(|| tokio::time::Instant::now() + PREFLIGHT_TIMEOUT);
+            // Held for this pass only, behind the session's in-flight hook.
+            let _slot = self
+                .admission
+                .acquire(&ctx.session_id, PREFLIGHT_TIMEOUT, deadline)
+                .await
+                .ok_or(PolicyError::Unavailable)?;
+            self.decide(ctx, call, session_id, project).await
+        })
+    }
+
+    /// A memory write's installed scope; any other call is not evaluated. It takes no
+    /// admission slot: it only reads the hub, and the dispatcher bounds it by the one policy
+    /// deadline.
+    fn evaluate_tool_scope<'a>(
+        &'a self,
+        _context: &'a CallContext,
+        caller: &'a VerifiedScopeCaller<'_>,
+        call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<ToolScopeEvaluation, PolicyError>> {
+        Box::pin(self.scope.memory_write_scope(caller, call))
     }
 }
 
@@ -72,14 +116,9 @@ impl GatewayPolicy {
         &self,
         ctx: &CallContext,
         call: &CanonicalCall,
+        session_id: Uuid,
+        project: Option<Uuid>,
     ) -> Result<PolicyOutcome, PolicyError> {
-        let session_id = Uuid::parse_str(&ctx.session_id).map_err(|_| PolicyError::Refused)?;
-        let project = ctx
-            .project_id
-            .as_deref()
-            .map(Uuid::parse_str)
-            .transpose()
-            .map_err(|_| PolicyError::Refused)?;
         // One project for the event and the rule pass: the caller's, else its session's.
         let row = self.session(session_id).await;
         let project = project.or(row.as_ref().map(|row| row.project_id));

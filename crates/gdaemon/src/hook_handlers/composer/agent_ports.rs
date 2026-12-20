@@ -1,4 +1,7 @@
-use gobby_agents::turn::{TurnEvidence, TurnTransition, begin_turn, end_turn::end_turn};
+use gobby_agents::turn::{
+    KeylessBeginReplay, TurnEvidence, TurnTransition, begin_replayed_turn, begin_turn,
+    end_turn::end_turn,
+};
 use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::{
@@ -177,7 +180,7 @@ impl AgentSessionEffects for NativeAgent<'_> {
                         .map_err(|_| unavailable())?;
                 }
                 EnsureNativeSubagent => {
-                    count_inherited_tty_subagent(self.pool, session.id)
+                    count_inherited_tty_subagent(self.pool, session.id, None)
                         .await
                         .map_err(|_| unavailable())?;
                 }
@@ -215,6 +218,23 @@ impl AgentTurns for NativeAgent<'_> {
                 return Ok(None);
             }
             begin_turn(self.pool, session, evidence, self.status.clone())
+                .await
+                .map(Some)
+                .map_err(|_| unavailable())
+        })
+    }
+
+    fn begin_replay(
+        &self,
+        session: Uuid,
+        evidence: TurnEvidence,
+        replay: KeylessBeginReplay,
+    ) -> BoxFut<'_, Result<Option<TurnTransition>, HandlerError>> {
+        Box::pin(async move {
+            if self.checked_binding(session).await?.is_none() {
+                return Ok(None);
+            }
+            begin_replayed_turn(self.pool, session, evidence, self.status.clone(), replay)
                 .await
                 .map(Some)
                 .map_err(|_| unavailable())

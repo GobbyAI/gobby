@@ -21,6 +21,7 @@ pub mod ws_config;
 pub mod ws_decisions;
 pub mod ws_handoff;
 pub mod ws_heartbeat;
+mod ws_lifecycle;
 pub mod ws_observe;
 pub mod ws_reconnect;
 pub mod ws_turn;

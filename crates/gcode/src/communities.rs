@@ -347,7 +347,7 @@ fn community_boundaries(
     boundary
 }
 
-fn stored_content_changed(left: &StoredCommunity, right: &StoredCommunity) -> bool {
+pub(crate) fn stored_content_changed(left: &StoredCommunity, right: &StoredCommunity) -> bool {
     left.members != right.members
         || left.representatives != right.representatives
         || left.internal_edges != right.internal_edges

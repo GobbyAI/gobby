@@ -10,8 +10,34 @@ use serde_json::{Map, Value, json};
 
 use crate::corpus_v2::{RESPONSE_HEADER_ALLOWLIST, is_json, normalized_response, request_target};
 
-/// Per-request timeout, the same ten seconds the gdaemon replay uses.
+/// Per-request timeout, the same ten seconds the gdaemon replay uses, for every route but the
+/// hook POST.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The hook client's window for an ordinary hook POST: ghook's `POST_TIMEOUT`
+/// (crates/ghook/src/transport.rs), mirrored by `HOOK_TRANSPORT_WINDOW_SECONDS` in
+/// src/gobby/config/hooks.py. The daemon's own hook deadlines expire inside it.
+pub const HOOK_POST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The hook client's window for a `permission-request` hook POST: ghook's
+/// `PERMISSION_REQUEST_POST_TIMEOUT` (crates/ghook/src/transport.rs).
+pub const PERMISSION_REQUEST_POST_TIMEOUT: Duration = Duration::from_secs(115);
+
+const HOOKS_ENDPOINT: &str = "/api/hooks/execute";
+
+/// The read timeout for one replayed request. A POST to the hook endpoint waits as long as the
+/// real hook client does; every other route keeps [`SEND_TIMEOUT`]. `path` may carry a query
+/// string; `hook_type` is the hook body's `hook_type` field, when there is one.
+pub fn request_timeout(method: &str, path: &str, hook_type: Option<&str>) -> Duration {
+    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    if method != "POST" || route != HOOKS_ENDPOINT {
+        return SEND_TIMEOUT;
+    }
+    match hook_type {
+        Some("permission-request") => PERMISSION_REQUEST_POST_TIMEOUT,
+        _ => HOOK_POST_TIMEOUT,
+    }
+}
 
 /// The credentials a case's `credential` names: `none`, `operator` or `grant`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -71,7 +97,9 @@ pub fn send_case(
     let method = request["method"]
         .as_str()
         .ok_or_else(|| SendError::Case(format!("{name}: request method")))?;
-    let url = format!("{front_door}{}", request_target(request));
+    let target = request_target(request);
+    let timeout = request_timeout(method, &target, request["body"]["hook_type"].as_str());
+    let url = format!("{front_door}{target}");
     let headers_object = request["headers"]
         .as_object()
         .ok_or_else(|| SendError::Case(format!("{name}: request headers")))?;
@@ -98,7 +126,7 @@ pub fn send_case(
             .ok_or_else(|| SendError::Case(format!("{name}: header {header:?} value")))?;
         merge_header(&mut headers, header, value);
     }
-    let mut outgoing = agent.request(method, &url);
+    let mut outgoing = agent.request(method, &url).timeout(timeout);
     for (header, value) in &headers {
         outgoing = outgoing.set(header, value);
     }
@@ -110,7 +138,10 @@ pub fn send_case(
         Ok(response) => response,
         Err(ureq::Error::Status(_, response)) => response,
         Err(ureq::Error::Transport(error)) => {
-            return Err(SendError::Transport(format!("{name}: {error}")));
+            return Err(SendError::Transport(format!(
+                "{name}: {error} (timeout {}s)",
+                timeout.as_secs()
+            )));
         }
     };
     capture(&name, response)
@@ -229,4 +260,62 @@ pub fn post_json(url: &str, bearer: Option<&str>, body: &Value) -> Result<(u16, 
     let status = response.status();
     let captured = capture(url, response)?;
     Ok((status, captured["response"]["body"].clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ordinary_hook_post_gets_the_hook_client_window() {
+        assert_eq!(
+            request_timeout("POST", "/api/hooks/execute", Some("session-start")),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            request_timeout("POST", "/api/hooks/execute", None),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn a_hook_post_with_a_query_string_gets_the_hook_client_window() {
+        assert_eq!(
+            request_timeout(
+                "POST",
+                "/api/hooks/execute?source=claude",
+                Some("pre-tool-use")
+            ),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn a_permission_request_hook_gets_the_long_window() {
+        assert_eq!(
+            request_timeout("POST", "/api/hooks/execute", Some("permission-request")),
+            Duration::from_secs(115)
+        );
+    }
+
+    #[test]
+    fn every_other_route_keeps_the_send_timeout() {
+        assert_eq!(
+            request_timeout("GET", "/api/hooks/execute", None),
+            SEND_TIMEOUT
+        );
+        assert_eq!(request_timeout("POST", "/api/tasks", None), SEND_TIMEOUT);
+        assert_eq!(
+            request_timeout(
+                "POST",
+                "/api/hooks/execute/extra",
+                Some("permission-request")
+            ),
+            SEND_TIMEOUT
+        );
+        assert_eq!(
+            request_timeout("POST", "/api/tasks?x=1", Some("permission-request")),
+            SEND_TIMEOUT
+        );
+    }
 }

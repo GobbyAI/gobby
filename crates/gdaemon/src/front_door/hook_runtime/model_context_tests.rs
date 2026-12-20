@@ -27,7 +27,9 @@ use super::gateway::GatewayPolicy;
 use super::policy::{PendingToolContexts, UnboundActivation};
 use crate::front_door::hook_execution::lanes::{LaneHandles, fixture_handles};
 use crate::front_door::hook_execution::{HookExecution, RulePass};
-use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome, PreDispatch};
+use crate::mcp::dispatch::{
+    CallContext, CanonicalCall, InstalledScope, PolicyOutcome, PreDispatch,
+};
 use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
@@ -191,6 +193,8 @@ fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
         pending: Arc::new(NoPending),
         provider_contexts: Arc::default(),
         activation: Arc::new(UnboundActivation),
+        admission: Arc::default(),
+        scope: Arc::new(InstalledScope::fixture(Arc::clone(&pool))),
         pool,
         hub,
     };

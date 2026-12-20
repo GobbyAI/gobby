@@ -1,6 +1,5 @@
 //! The compaction lane: help routing, the compaction owners, the transcript reader and the summary
 //! scheduler. Every owner acts only on a session admitted to the delivery's machine and project.
-//! The summary scheduler is unbound: it refuses.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -10,7 +9,6 @@ use gobby_agents::attention::AttentionStore;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Pool;
 use gobby_ingress::pipeline::compaction::CompactionReader;
-use gobby_ingress::seams::HandlerError;
 use gobby_ingress::sessions::lookup::BoundSession;
 use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::mutate::StatusSink;
@@ -34,6 +32,7 @@ use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_pre_compact::publish_pre_compact_attention;
 
 mod help;
+pub(super) use help::router_source_path;
 mod reader;
 mod summaries;
 mod task_context;
@@ -76,17 +75,7 @@ pub(super) fn help_routing(handles: &LaneHandles) -> Arc<dyn HelpRoutingSource> 
 }
 
 pub(super) fn summary_scheduler(_handles: &LaneHandles) -> Arc<dyn SummaryScheduler> {
-    Arc::new(UnboundSummaries)
-}
-
-struct UnboundSummaries;
-
-impl SummaryScheduler for UnboundSummaries {
-    fn schedule(&self, _target: CompactionTarget) -> Result<(), HandlerError> {
-        Err(HandlerError::SeamUnavailable {
-            message: "the compaction lane's summary scheduler is unbound".to_owned(),
-        })
-    }
+    Arc::new(summaries::Summaries { services })
 }
 
 struct Compaction {

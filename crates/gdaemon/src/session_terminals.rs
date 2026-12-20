@@ -117,24 +117,24 @@ impl ExpiryHost for HostExpiry {
 
 /// The process a live row records, as the host must still list it.
 #[derive(PartialEq)]
-struct SlotIdentity {
-    epoch: String,
-    slot: String,
-    terminal: String,
-    pgid: i64,
-    born: Birth,
+pub(crate) struct SlotIdentity {
+    pub(crate) epoch: String,
+    pub(crate) slot: String,
+    pub(crate) terminal: String,
+    pub(crate) pgid: i64,
+    pub(crate) born: Birth,
 }
 
 /// The durable birth at the precision the row stores it: Python's integer rows match the
 /// host's whole second, and a fractional durable value matches exactly.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Birth {
+pub(crate) enum Birth {
     Second(i64),
     Exact(f64),
 }
 
 impl Birth {
-    fn durable(value: &Value) -> Option<Self> {
+    pub(crate) fn durable(value: &Value) -> Option<Self> {
         if let Some(second) = value.as_i64() {
             return Some(Self::Second(second));
         }
@@ -144,7 +144,7 @@ impl Birth {
             .map(Self::Exact)
     }
 
-    fn matches(self, host: &Value) -> bool {
+    pub(crate) fn matches(self, host: &Value) -> bool {
         match self {
             Self::Second(second) => birth_second(host) == Some(second),
             Self::Exact(born) => host.as_f64() == Some(born),
@@ -197,7 +197,7 @@ impl SlotIdentity {
 
     /// Exactly one entry claims this slot or terminal, and it is this slot, terminal and
     /// process, committed.
-    fn listed_by(&self, inventory: &Inventory) -> bool {
+    pub(crate) fn listed_by(&self, inventory: &Inventory) -> bool {
         let Some(claimants) = self.claimants(inventory) else {
             return false;
         };
@@ -214,7 +214,7 @@ impl SlotIdentity {
     }
 
     /// A well-formed inventory in this epoch in which no entry claims this slot or terminal.
-    fn proven_absent(&self, inventory: &Inventory) -> bool {
+    pub(crate) fn proven_absent(&self, inventory: &Inventory) -> bool {
         self.claimants(inventory)
             .is_some_and(|claimants| claimants.is_empty())
     }

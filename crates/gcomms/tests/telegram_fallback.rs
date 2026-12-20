@@ -35,11 +35,14 @@
 //! | `remove_if_held_refuses_dm_and_managed_keys` | native-only, the disjointness of the raw pop (120-123) and the gated switch |
 
 use std::collections::{HashMap, HashSet};
+use std::future::{Future, poll_fn};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 
 use gobby_comms::attachments::{
     BindingComms, BindingError, BindingSession, ConversationBindings, TELEGRAM_AGENT_TARGETS,
 };
+use gobby_comms::inbound::OperatorSessions;
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::send::SendError;
 use gobby_comms::store::StoreError;
@@ -85,6 +88,7 @@ enum Call {
     Session(Uuid),
     Children(Uuid),
     LiveSessions(usize),
+    LiveProjectSessions(Uuid, usize),
     ClearAttempt(Uuid),
     Channel(Uuid),
     SetTarget {
@@ -127,6 +131,7 @@ struct World {
     failing: HashSet<Fail>,
     failing_channels: HashSet<Uuid>,
     channel_hook: Option<Hook>,
+    project_list_hook: Option<Hook>,
     calls: Vec<Call>,
 }
 
@@ -333,6 +338,34 @@ impl FallbackComms for Fake {
     }
 }
 
+impl OperatorSessions for Fake {
+    fn live_project_sessions(
+        &self,
+        project_id: Uuid,
+        limit: usize,
+    ) -> BoxFut<'_, Result<Vec<FallbackSession>, StoreError>> {
+        Box::pin(async move {
+            self.record(
+                Call::LiveProjectSessions(project_id, limit),
+                Fail::LiveSessions,
+            )?;
+            let (ids, hook) = {
+                let mut world = lock(&self.world);
+                (world.live.clone(), world.project_list_hook.take())
+            };
+            if let Some(hook) = hook {
+                hook().await;
+            }
+            Ok(self
+                .sessions_of(&ids)
+                .into_iter()
+                .filter(|session| session.project_id == Some(project_id))
+                .take(limit)
+                .collect())
+        })
+    }
+}
+
 /// A Telegram channel whose operator project is [`PROJECT_ID`].
 fn telegram_channel(id: Uuid, name: &str) -> ChannelConfig {
     let mut config_json = Map::new();
@@ -526,6 +559,139 @@ async fn group_and_managed_held_by_ended(resumable: bool) -> Harness {
         .await;
     harness.end(resumable);
     harness
+}
+
+#[tokio::test]
+async fn operator_reconcile_keeps_live_terminal_holder_without_listing_candidates() {
+    let h = Harness::new();
+    h.attach(DM, ENDED).await;
+    h.clear_calls();
+    assert_eq!(
+        h.bindings
+            .reconcile_operator(&h.channel(), Some(DM), h.fake.as_ref())
+            .await
+            .unwrap(),
+        Some(ENDED)
+    );
+    assert!(!h.called(&Call::LiveProjectSessions(PROJECT_ID, LIVE_SESSION_LIMIT)));
+    assert!(h.writes().is_empty());
+}
+
+#[tokio::test]
+async fn operator_reconcile_keeps_holder_that_resumes_during_project_listing() {
+    let h = dm_held_by_ended().await;
+    h.clear_calls();
+    let fake = h.fake.clone();
+    h.world().project_list_hook = Some(Box::new(move || {
+        Box::pin(async move {
+            lock(&fake.world).sessions.get_mut(&ENDED).unwrap().status = "active".into();
+        })
+    }));
+    assert_eq!(
+        h.bindings
+            .reconcile_operator(&h.channel(), Some(DM), h.fake.as_ref())
+            .await
+            .unwrap(),
+        Some(ENDED)
+    );
+    assert!(h.called(&Call::LiveProjectSessions(PROJECT_ID, LIVE_SESSION_LIMIT)));
+    assert!(h.writes().is_empty());
+}
+
+#[tokio::test]
+async fn operator_reconcile_clears_stale_holder_and_attaches_first_eligible_candidate() {
+    let h = dm_held_by_ended().await;
+    h.add(live_session(OTHER, OTHER_PROJECT_ID));
+    h.add(live_session(CANDIDATE, PROJECT_ID));
+    h.add(live_session(SECOND_CANDIDATE, PROJECT_ID));
+    h.add(live_session(THIRD_CANDIDATE, PROJECT_ID));
+    h.world().ineligible.insert(CANDIDATE);
+    h.set_live(&[OTHER, CANDIDATE, SECOND_CANDIDATE, THIRD_CANDIDATE]);
+    h.clear_calls();
+    assert_eq!(
+        h.bindings
+            .reconcile_operator(&h.channel(), Some(DM), h.fake.as_ref())
+            .await
+            .unwrap(),
+        Some(SECOND_CANDIDATE)
+    );
+    assert_eq!(h.holder(DM), Some(SECOND_CANDIDATE));
+    assert!(h.called(&Call::Cancel(ENDED)));
+    assert!(h.called(&Call::SetTarget {
+        channel_id: CHANNEL_ID,
+        conversation_id: DM.into(),
+        session_id: None
+    }));
+    assert_eq!(h.targets()[DM], json!(SECOND_CANDIDATE));
+}
+
+#[tokio::test]
+async fn operator_reconcile_distinguishes_no_conversation_no_candidate_and_store_error() {
+    let h = dm_held_by_ended().await;
+    h.clear_calls();
+    assert_eq!(
+        h.bindings
+            .reconcile_operator(&h.channel(), None, h.fake.as_ref())
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(h.holder(DM), Some(ENDED));
+    assert!(h.calls().is_empty());
+    h.world().failing.insert(Fail::LiveSessions);
+    assert!(
+        h.bindings
+            .reconcile_operator(&h.channel(), Some(DM), h.fake.as_ref())
+            .await
+            .is_err()
+    );
+    assert_eq!(h.holder(DM), Some(ENDED));
+    h.world().failing.remove(&Fail::LiveSessions);
+    assert_eq!(
+        h.bindings
+            .reconcile_operator(&h.channel(), Some(DM), h.fake.as_ref())
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(h.holder(DM), None);
+    assert!(h.called(&Call::Cancel(ENDED)));
+}
+
+#[tokio::test]
+async fn operator_reconcile_holds_binding_gate_across_project_listing() {
+    let h = dm_held_by_ended().await;
+    h.add(live_session(CANDIDATE, PROJECT_ID));
+    h.add(live_session(SECOND_CANDIDATE, PROJECT_ID));
+    h.set_live(&[CANDIDATE, SECOND_CANDIDATE]);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (list_entered, finish_list) = (entered.clone(), release.clone());
+    h.world().project_list_hook = Some(Box::new(move || {
+        Box::pin(async move {
+            list_entered.notify_one();
+            finish_list.notified().await;
+        })
+    }));
+    let channel = h.channel();
+    let mut reconcile = std::pin::pin!(h.bindings.reconcile_operator(
+        &channel,
+        Some(DM),
+        h.fake.as_ref()
+    ));
+    tokio::select! {
+        _ = entered.notified() => {},
+        result = &mut reconcile => panic!("reconcile returned before listing candidates: {result:?}"),
+    }
+    let mut attach = std::pin::pin!(
+        h.bindings
+            .attach_conversation(CHANNEL, DM, SECOND_CANDIDATE)
+    );
+    assert!(poll_fn(|cx| Poll::Ready(attach.as_mut().poll(cx).is_pending())).await);
+    release.notify_one();
+    assert_eq!(reconcile.await.unwrap(), Some(CANDIDATE));
+    assert!(attach.await.is_err());
+    assert_eq!(h.holder(DM), Some(CANDIDATE));
 }
 
 #[tokio::test]

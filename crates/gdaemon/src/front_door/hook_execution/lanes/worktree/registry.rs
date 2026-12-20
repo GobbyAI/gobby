@@ -12,6 +12,7 @@ use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::project::read_isolation_marker;
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use crate::agent_effects::cargo_target::{build_root, cleanup_checkout_cargo_target_dir};
@@ -89,17 +90,7 @@ impl PgWorktreeRegistry {
         let client = self.pool.get().await.map_err(unavailable)?;
         let rows = client
             .query(
-                "WITH bound AS (SELECT agent_session_id FROM worktrees WHERE id = $1)
-                 SELECT s.workspace_path,
-                        COALESCE(s.id IN (SELECT agent_session_id FROM bound), FALSE)
-                 FROM sessions s
-                 WHERE s.status = ANY($2) AND s.machine_id = $3
-                   AND s.id IS DISTINCT FROM $5
-                   AND (s.workspace_path IS NOT NULL
-                        OR s.id IN (SELECT agent_session_id FROM bound))
-                   AND (NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.child_session_id = s.id)
-                        OR EXISTS (SELECT 1 FROM agent_runs r
-                                   WHERE r.child_session_id = s.id AND r.status = ANY($4)))",
+                OCCUPANTS,
                 &[
                     &record,
                     &&LIVE_SESSION_STATUSES[..],
@@ -110,21 +101,68 @@ impl PgWorktreeRegistry {
             )
             .await
             .map_err(unavailable)?;
-        let mut workspaces = Vec::new();
-        for row in rows {
-            if row.try_get(1).map_err(unavailable)? {
-                return Ok(true);
-            }
-            workspaces.extend(row.try_get::<_, Option<String>>(0).map_err(unavailable)?);
-        }
+        let Some(workspaces) = workspaces(rows)? else {
+            return Ok(true);
+        };
         let path = path.to_owned();
-        on_blocking_pool(move || {
-            let root = resolve_user_path(&path);
-            Ok(workspaces.iter().any(|workspace| {
-                !workspace.is_empty() && resolve_user_path(Path::new(workspace)).starts_with(&root)
-            }))
-        })
-        .await
+        on_blocking_pool(move || Ok(holds(&workspaces, &path))).await
+    }
+}
+
+/// The live sessions of this machine that may occupy a checkout: `$1` the row, `$2` live session
+/// statuses, `$3` the machine, `$4` active run statuses, `$5` the leaving session.
+const OCCUPANTS: &str = "WITH bound AS (SELECT agent_session_id FROM worktrees WHERE id = $1)
+     SELECT s.workspace_path,
+            COALESCE(s.id IN (SELECT agent_session_id FROM bound), FALSE)
+     FROM sessions s
+     WHERE s.status = ANY($2) AND s.machine_id = $3
+       AND s.id IS DISTINCT FROM $5
+       AND (s.workspace_path IS NOT NULL
+            OR s.id IN (SELECT agent_session_id FROM bound))
+       AND (NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.child_session_id = s.id)
+            OR EXISTS (SELECT 1 FROM agent_runs r
+                       WHERE r.child_session_id = s.id AND r.status = ANY($4)))";
+
+/// The occupants' workspaces, or `None` when one of them claims the row itself.
+fn workspaces(rows: Vec<tokio_postgres::Row>) -> Effect<Option<Vec<String>>> {
+    let mut workspaces = Vec::new();
+    for row in rows {
+        if row.try_get(1).map_err(unavailable)? {
+            return Ok(None);
+        }
+        workspaces.extend(row.try_get::<_, Option<String>>(0).map_err(unavailable)?);
+    }
+    Ok(Some(workspaces))
+}
+
+/// Whether any workspace lies in the checkout at `path`.
+fn holds(workspaces: &[String], path: &Path) -> bool {
+    let root = resolve_user_path(path);
+    workspaces.iter().any(|workspace| {
+        !workspace.is_empty() && resolve_user_path(Path::new(workspace)).starts_with(&root)
+    })
+}
+
+/// `create` (`storage/worktrees.py:148`).
+const INSERT_ROW: &str = "INSERT INTO worktrees (id, project_id, machine_id, task_id, branch_name,
+         worktree_path, base_branch, agent_session_id, status, last_activity_at, workspace_role)
+     VALUES ($1, $2, $3, NULL, $4, $5, $6, NULL, 'active', now(), 'task')";
+
+/// Why an adoption's transaction ended without a row.
+enum Adoption {
+    Refused(&'static str),
+    Failed(TransactionError),
+}
+
+impl From<TransactionError> for Adoption {
+    fn from(error: TransactionError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<tokio_postgres::Error> for Adoption {
+    fn from(error: tokio_postgres::Error) -> Self {
+        Self::Failed(error.into())
     }
 }
 
@@ -268,12 +306,8 @@ impl Registry for PgWorktreeRegistry {
             if let Some(record) = existing {
                 delete_row(txn, self.hub, record.id).await?;
             }
-            // `create` (`storage/worktrees.py:148`).
             txn.execute(
-                "INSERT INTO worktrees (id, project_id, machine_id, task_id, branch_name,
-                     worktree_path, base_branch, agent_session_id, status, last_activity_at,
-                     workspace_role)
-                 VALUES ($1, $2, $3, NULL, $4, $5, $6, NULL, 'active', now(), 'task')",
+                INSERT_ROW,
                 &[
                     &id,
                     &owner.project,
@@ -287,6 +321,82 @@ impl Registry for PgWorktreeRegistry {
             Ok::<_, TransactionError>(id)
         }))
         .map_err(unavailable)
+    }
+
+    /// One transaction: no row of another machine at the path, none of this machine, and no
+    /// live occupant other than the owner's session, then a plain insert. A row another writer
+    /// commits first, or while this insert waits on it, fails the insert on
+    /// `idx_worktrees_path` or `idx_worktrees_branch` (23505), which refuses. Nothing is ever
+    /// deleted or replaced.
+    fn adopt(&self, owner: Owner, request: &CreateCheckout<'_>) -> Effect<Uuid> {
+        if owner.machine != self.hub {
+            return Err(WorktreeFailure("Worktree machine scope mismatch".into()));
+        }
+        let id = Uuid::new_v4();
+        let path = text(request.path)?;
+        let adopted = wait(self.pool.transaction(None, async |txn| {
+            let foreign: bool = txn
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM worktrees
+                     WHERE worktree_path = $1 AND machine_id <> $2)",
+                    &[&path, &self.hub],
+                )
+                .await?
+                .try_get(0)?;
+            if foreign {
+                return Err(Adoption::Refused("Checkout belongs to another machine"));
+            }
+            if txn
+                .query_opt(
+                    "SELECT 1 FROM worktrees WHERE worktree_path = $1 AND machine_id = $2",
+                    &[&path, &self.hub],
+                )
+                .await?
+                .is_some()
+            {
+                return Err(Adoption::Refused("Checkout is already registered"));
+            }
+            let occupants = txn
+                .query(
+                    OCCUPANTS,
+                    &[
+                        &None::<Uuid>,
+                        &&LIVE_SESSION_STATUSES[..],
+                        &self.hub,
+                        &&ACTIVE_AGENT_RUN_STATUSES[..],
+                        &owner.session,
+                    ],
+                )
+                .await?;
+            let held = workspaces(occupants)
+                .map_err(|_| Adoption::Refused("Worktree registry is unavailable"))?;
+            if held.is_none_or(|workspaces| holds(&workspaces, request.path)) {
+                return Err(Adoption::Refused("Checkout is in use by a live session"));
+            }
+            let params: [&(dyn tokio_postgres::types::ToSql + Sync); 6] = [
+                &id,
+                &owner.project,
+                &self.hub,
+                &request.name,
+                &path,
+                &request.base.branch,
+            ];
+            match txn.execute(INSERT_ROW, &params).await {
+                Ok(_) => Ok(id),
+                Err(TransactionError::Server(error))
+                    if error.code() == Some(&SqlState::UNIQUE_VIOLATION) =>
+                {
+                    Err(Adoption::Refused(
+                        "Checkout or branch is already registered",
+                    ))
+                }
+                Err(error) => Err(error.into()),
+            }
+        }));
+        adopted.map_err(|refusal| match refusal {
+            Adoption::Refused(why) => WorktreeFailure(why.into()),
+            Adoption::Failed(error) => unavailable(error),
+        })
     }
 }
 

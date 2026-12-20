@@ -3,6 +3,7 @@
 //! unavailable, as discovery answers today.
 
 mod bypass;
+pub(super) mod catalog;
 pub(super) mod effects;
 #[cfg(test)]
 mod tests;
@@ -10,6 +11,7 @@ mod tests;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use gobby_ingress::handlers::agent::skill_hint::HubSkillHintSource;
 use gobby_ingress::pipeline::DispatchError;
 
 use self::bypass::HelpBypass;
@@ -21,6 +23,7 @@ pub(super) fn ports(handles: &LaneHandles) -> PromptPorts {
         rule_bypass: Arc::new(HelpBypass::new(Arc::clone(&handles.pool))),
         server_names: Arc::new(UnboundPrompt),
         agent_instructions: Arc::new(HubAgentInstructions::new(Arc::clone(&handles.pool))),
+        skill_hints: Arc::new(HubSkillHintSource::new(Arc::clone(&handles.pool))),
     }
 }
 

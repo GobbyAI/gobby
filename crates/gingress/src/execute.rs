@@ -8,6 +8,25 @@
 //! An answer that waits on a person is held here, after its adapter has ended and outside that
 //! deadline. The AGY startup preflight, which Python also runs, stays on the commit 26 readiness
 //! list.
+//!
+//! A hook runs in the write-fence capture its request took at admission, so a revoke while it
+//! runs leaves its writes on the admitted epoch. A guarded transaction of that capture refused
+//! for ended authority (revoked, or the epoch risen) sets the capture's flag; the door then
+//! releases the claim and answers the retry `authority_ended` in place of any result, and the
+//! hook starts no further rule tool call or command. Named limits:
+//! 1. On a replay, rule tool calls, commands and blocking webhooks may run twice, as after an
+//!    evaluation timeout.
+//! 2. An epoch raised after the hook's last guarded transaction leaves the flag clear, and the
+//!    verdict made under valid authority is answered. Snapshot reads check only a revoke.
+//! 3. A refusal on a pool other than the serve pool does not set the flag.
+//! 4. A late replay of a turn-begin hook without a provider turn key opens a new turn (#27016).
+//! 5. A replay of a worktree creation whose first run created the checkout but whose row write
+//!    was refused blocks on the checkout still present (#27016).
+//! 6. Worker-op writes (terminal write and terminate, composer wait) run outside the fence.
+//! 7. Webhooks and other effects than rule tool calls and commands still start after a refusal;
+//!    on a replay they may run twice (limit 1).
+//! 8. A task the hook spawns without `FenceCapture::carry` runs outside the capture: its writes
+//!    use the pool binding and its refusals do not set the flag.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::{Future, poll_fn};
@@ -24,6 +43,7 @@ use gobby_core::admission::{self as front_door, Caller};
 use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::machine::read_machine_id_from_home;
+use gobby_core::postgres_pool::FenceCapture;
 use gobby_core::session_credential::{SESSION_CREDENTIAL_FIELD, SessionCredential};
 use gobby_workflows::engine::driver::AdmissionRelease;
 use serde_json::{Map, Value, json};
@@ -58,11 +78,26 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const RENEW_INTERVAL: Duration = Duration::from_secs(5);
 const LOG: &str = "gobby.hooks";
 const ALREADY_PROCESSING: &str = "duplicate envelope already processing";
+/// The retry for a hook whose write fence refused it: its lease lifetime's authority ended.
+/// Never `adapter_timeout`, on which the hook client lets a tool run.
+const AUTHORITY_ENDED: &str = "authority_ended";
 
 /// The door's state: one admission table for the sessions it serves, live and replayed.
 #[derive(Default)]
 pub struct Door {
-    admission: Arc<Admission>,
+    admission: Arc<SessionAdmission>,
+}
+
+impl Door {
+    /// A door over an admission table the daemon also hands to the gateway's rule pass.
+    pub fn new(admission: Arc<SessionAdmission>) -> Self {
+        Self { admission }
+    }
+
+    /// The table this door admits its sessions through.
+    pub fn admission(&self) -> &Arc<SessionAdmission> {
+        &self.admission
+    }
 }
 
 /// Answers one hook delivery.
@@ -132,6 +167,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
             lease: None,
             worker: None,
             hook_type: hook_type.clone(),
+            fence: None,
         },
         Some(id) => match claim_detached(&ledger, id, scope).await {
             Ok(Taken::Owned(mut pending)) => {
@@ -146,6 +182,8 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
             }
         },
     };
+    // The request's capture: a refusal anywhere in its handling ends its authority.
+    pending.fence = FenceCapture::current();
     // The claim renews from here, through queued admission, until its worker ends.
     let renewal = pending.lease.as_ref().map(Lease::renewal);
 
@@ -211,6 +249,11 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     let execution = async move { port.execute(delivery).await };
     let Some((_renewal, result)) = run(&mut pending, renewal, slot, execution, deadline).await
     else {
+        // The late finalizer releases a refused worker's claim.
+        if pending.refused() {
+            tracing::warn!(target: LOG, "retrying hook after its authority ended");
+            return answer::retry(AUTHORITY_ENDED);
+        }
         tracing::warn!(target: LOG, "retrying hook after adapter timeout");
         return answer::retry("adapter_timeout");
     };
@@ -229,13 +272,20 @@ type Ran = (
 async fn run(
     pending: &mut Pending,
     renewal: Option<Renewal>,
-    slot: Option<Slot>,
+    slot: Option<SessionSlot>,
     execution: impl Future<Output = Result<AdapterOutcome, AdapterExecutionError>> + Send + 'static,
     deadline: Instant,
 ) -> Option<Ran> {
+    let fence = pending.fence.clone();
     let worker = pending.worker.insert(tokio::spawn(async move {
-        let _slot = slot;
-        (renewal, execution.await)
+        let work = async move {
+            let _slot = slot;
+            (renewal, execution.await)
+        };
+        match fence {
+            Some(fence) => fence.scope(work).await,
+            None => work.await,
+        }
     }));
     let joined = tokio::time::timeout_at(deadline, worker).await.ok()?;
     pending.worker = None;
@@ -253,6 +303,9 @@ struct Pending {
     lease: Option<Lease>,
     worker: Option<JoinHandle<Ran>>,
     hook_type: String,
+    /// The write-fence capture the worker runs in; a refusal it records ends the request's
+    /// authority.
+    fence: Option<FenceCapture>,
 }
 
 impl Pending {
@@ -260,6 +313,21 @@ impl Pending {
     fn disarm(&mut self) -> Option<Lease> {
         self.worker = None;
         self.lease.take()
+    }
+
+    /// Whether a transaction bound by the request's capture was refused for ended authority.
+    fn refused(&self) -> bool {
+        self.fence.as_ref().is_some_and(FenceCapture::refused)
+    }
+
+    /// Releases the claim when authority ended, and returns the retry that answers it.
+    async fn ended(&mut self) -> Option<Response<Body>> {
+        if !self.refused() {
+            return None;
+        }
+        tracing::warn!(target: LOG, "retrying hook after its authority ended");
+        self.release().await;
+        Some(answer::retry(AUTHORITY_ENDED))
     }
 
     /// Whether the claim, if there is one, is still this request's.
@@ -306,7 +374,7 @@ impl Drop for Pending {
         match self.worker.take() {
             Some(worker) => {
                 let hook_type = std::mem::take(&mut self.hook_type);
-                runtime.spawn(lease.finalize_late(worker, hook_type));
+                runtime.spawn(lease.finalize_late(worker, hook_type, self.fence.take()));
             }
             None => {
                 runtime.spawn(lease.release());
@@ -323,6 +391,10 @@ async fn settle(
     critical: bool,
     live: bool,
 ) -> Response<Body> {
+    // Ended authority outranks every result, a swallowed refusal's allow or block included.
+    if let Some(retry) = pending.ended().await {
+        return retry;
+    }
     match result {
         Ok(mut outcome) => {
             let denies = answer::encodes_denial(&outcome.response);
@@ -341,6 +413,10 @@ async fn settle(
                         // Not an adapter timeout: the hook client lets a tool run on that one.
                         return answer::retry("hold_failed");
                     }
+                }
+                // A hold can last minutes, and its own writes run under the request's capture.
+                if let Some(retry) = pending.ended().await {
+                    return retry;
                 }
                 if !pending.owned().await {
                     pending.disarm();
@@ -524,6 +600,7 @@ async fn claim_detached(ledger: &Ledger, id: &str, scope: EpochScope) -> std::io
                     lease: Some(Lease { ledger, id, token }),
                     worker: None,
                     hook_type: String::new(),
+                    fence: None,
                 }),
                 Claimed::Answered(response) => Taken::Answered(response),
                 Claimed::Duplicate { status, reason } => Taken::Duplicate { status, reason },
@@ -611,10 +688,19 @@ impl Lease {
     /// The one finalizer of a worker that outlived its request: an answer is recorded for
     /// replay, and a failure releases the claim so a redelivery runs again. So does an answer
     /// that still waits on a person, because no one is left to hold it for.
-    async fn finalize_late(self, worker: JoinHandle<Ran>, hook_type: String) {
-        match worker.await {
+    async fn finalize_late(
+        self,
+        worker: JoinHandle<Ran>,
+        hook_type: String,
+        fence: Option<FenceCapture>,
+    ) {
+        let ran = worker.await;
+        // A worker whose authority ended runs again on redelivery.
+        let refused = fence.as_ref().is_some_and(FenceCapture::refused);
+        match ran {
             Ok((_renewal, Ok(outcome)))
-                if outcome.hold.is_none() || answer::encodes_denial(&outcome.response) =>
+                if !refused
+                    && (outcome.hold.is_none() || answer::encodes_denial(&outcome.response)) =>
             {
                 let response = Some(Value::Object(outcome.response));
                 if let Err(error) = self
@@ -638,9 +724,18 @@ impl Drop for Renewal {
     }
 }
 
-/// Per-session admission: a session's hooks take the adapter one at a time.
+/// Per-session admission: a session's hooks take the adapter one at a time. The daemon
+/// shares one table between this door and the gateway's rule pass, so one CLI session has
+/// one FIFO across both.
+///
+/// A slot is held by a hook's rule pass and by a gateway policy pass. Nothing that runs
+/// inside a hook's rule pass may send a same-session call through the gateway's policy:
+/// it would wait on its own session's slot until its deadline. The rule pass's inline MCP
+/// calls dispatch below that policy and take no slot (security ruling R23319-C6V3, I1); the
+/// chunk that binds them carries the row proving an inline call takes no slot and makes no
+/// gateway call.
 #[derive(Default)]
-struct Admission {
+pub struct SessionAdmission {
     state: Mutex<Sessions>,
 }
 
@@ -688,7 +783,7 @@ struct Waiter {
 
 /// Owns a queue entry even if the request is dropped after notification.
 struct Waiting<'a> {
-    admission: &'a Admission,
+    admission: &'a SessionAdmission,
     session: &'a str,
     waiter: Option<Arc<Waiter>>,
 }
@@ -725,9 +820,10 @@ struct Holder {
     abandon_at: Instant,
 }
 
-/// A session's admission, held by the worker until its adapter run returns.
-struct Slot {
-    admission: Arc<Admission>,
+/// A session's admission, held until it is dropped: by a hook's worker until its adapter run
+/// returns, or by a gateway policy pass until it answers.
+pub struct SessionSlot {
+    admission: Arc<SessionAdmission>,
     session: String,
     generation: u64,
 }
@@ -736,10 +832,10 @@ struct Slot {
 /// slot. It frees the slot only while this delivery still holds it, so a second release, or
 /// the worker's end after an early release, gives up nothing. A delivery with no session
 /// holds no slot and releases nothing.
-struct AdmissionHandle(Option<(Arc<Admission>, String, u64)>);
+struct AdmissionHandle(Option<(Arc<SessionAdmission>, String, u64)>);
 
 impl AdmissionHandle {
-    fn of(slot: Option<&Slot>) -> Self {
+    fn of(slot: Option<&SessionSlot>) -> Self {
         Self(slot.map(|slot| {
             (
                 Arc::clone(&slot.admission),
@@ -759,16 +855,23 @@ impl AdmissionRelease for AdmissionHandle {
     }
 }
 
-impl Admission {
+impl SessionAdmission {
     /// Waits for the session's slot until `deadline`. A holder older than two timeouts is
     /// abandoned when a hook arrives or is woken, never at its abandon time, so a hook
     /// queued behind it times out on its own deadline.
-    async fn acquire(
+    ///
+    /// Every spelling of one session UUID shares that session's queue, because callers pass the
+    /// id as they received it (the door its header, the gateway its call context); text that is
+    /// not a UUID keys its queue as written.
+    pub async fn acquire(
         self: &Arc<Self>,
         session: &str,
         timeout: Duration,
         deadline: Instant,
-    ) -> Option<Slot> {
+    ) -> Option<SessionSlot> {
+        let key =
+            uuid::Uuid::parse_str(session).map_or_else(|_| session.to_owned(), |id| id.to_string());
+        let session = key.as_str();
         let mut waiting = Waiting {
             admission: self,
             session,
@@ -806,7 +909,7 @@ impl Admission {
                         abandon_at: now + timeout * ABANDON_TIMEOUTS,
                     });
                     sessions.next_generation += 1;
-                    return Some(Slot {
+                    return Some(SessionSlot {
                         admission: Arc::clone(self),
                         session: session.to_owned(),
                         generation,
@@ -851,7 +954,7 @@ impl Admission {
     }
 }
 
-impl Drop for Slot {
+impl Drop for SessionSlot {
     fn drop(&mut self) {
         self.admission
             .release_slot(&self.session, self.generation, true);

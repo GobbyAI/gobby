@@ -278,8 +278,19 @@ fn replace_pins(
         .iter()
         .map(|pin| pin.git_blob_id.as_deref())
         .collect::<Vec<_>>();
-    // One DELETE and one unnest INSERT per table, whatever the row count.
+    // One overlay lock, then one DELETE and one unnest INSERT per table, whatever the row count.
+    // A row equal to its replacement on the full pin identity stays in place with its projection
+    // state; any other prior row is deleted, and only the rows no stored row equals are inserted.
     let mut tx = conn.transaction()?;
+    // The DELETE leaves an equal row unlocked, so two concurrent replacements would otherwise
+    // both commit their disjoint inserts. One replacement per machine and overlay at a time.
+    execute_counted(
+        &mut tx,
+        "SELECT pg_advisory_xact_lock(
+            hashtextextended('code_overlay_pins:' || $1::uuid::text || ':' || $2::uuid::text, 0)
+         )",
+        &[&machine_id, &overlay_project_id],
+    )?;
     let new_pins: BTreeSet<(&str, &str)> = file_paths
         .iter()
         .copied()
@@ -287,9 +298,27 @@ fn replace_pins(
         .collect();
     let unpinned: BTreeSet<String> = query_counted(
         &mut tx,
-        "DELETE FROM code_overlay_pins WHERE machine_id = $1 AND overlay_project_id = $2
-         RETURNING file_path, content_hash",
-        &[&machine_id, &overlay_project_id],
+        "DELETE FROM code_overlay_pins AS stored
+         WHERE stored.machine_id = $1 AND stored.overlay_project_id = $2
+           AND NOT EXISTS (
+               SELECT 1
+               FROM unnest(
+                  $3::text[], $4::uuid[], $5::text[], $6::text[]
+               ) AS pins(file_path, source_project_id, content_hash, git_blob_id)
+               WHERE pins.file_path = stored.file_path
+                 AND pins.source_project_id = stored.source_project_id
+                 AND pins.content_hash = stored.content_hash
+                 AND pins.git_blob_id IS NOT DISTINCT FROM stored.git_blob_id
+           )
+         RETURNING stored.file_path, stored.content_hash",
+        &[
+            &machine_id,
+            &overlay_project_id,
+            &file_paths,
+            &source_project_ids,
+            &content_hashes,
+            &git_blob_ids,
+        ],
     )?
     .iter()
     .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
@@ -298,8 +327,9 @@ fn replace_pins(
     .collect();
     execute_counted(
         &mut tx,
-        "DELETE FROM code_overlay_pin_gaps WHERE machine_id = $1 AND overlay_project_id = $2",
-        &[&machine_id, &overlay_project_id],
+        "DELETE FROM code_overlay_pin_gaps
+         WHERE machine_id = $1 AND overlay_project_id = $2 AND file_path <> ALL($3::text[])",
+        &[&machine_id, &overlay_project_id, &gaps],
     )?;
     execute_counted(
         &mut tx,
@@ -311,7 +341,16 @@ fn replace_pins(
                 pins.content_hash, pins.git_blob_id
          FROM unnest(
             $3::text[], $4::uuid[], $5::text[], $6::text[]
-         ) AS pins(file_path, source_project_id, content_hash, git_blob_id)",
+         ) AS pins(file_path, source_project_id, content_hash, git_blob_id)
+         WHERE NOT EXISTS (
+             SELECT 1
+             FROM code_overlay_pins AS stored
+             WHERE stored.machine_id = $1 AND stored.overlay_project_id = $2
+               AND stored.file_path = pins.file_path
+               AND stored.source_project_id = pins.source_project_id
+               AND stored.content_hash = pins.content_hash
+               AND stored.git_blob_id IS NOT DISTINCT FROM pins.git_blob_id
+         )",
         &[
             &machine_id,
             &overlay_project_id,
@@ -325,7 +364,8 @@ fn replace_pins(
         &mut tx,
         "INSERT INTO code_overlay_pin_gaps (machine_id, overlay_project_id, file_path)
          SELECT $1::uuid, $2::uuid, gaps.file_path
-         FROM unnest($3::text[]) AS gaps(file_path)",
+         FROM unnest($3::text[]) AS gaps(file_path)
+         ON CONFLICT (machine_id, overlay_project_id, file_path) DO NOTHING",
         &[&machine_id, &overlay_project_id, &gaps],
     )?;
     tx.commit()?;

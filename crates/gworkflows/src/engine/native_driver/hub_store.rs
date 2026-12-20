@@ -573,23 +573,18 @@ impl DriverStore for HubDriverStore<'_> {
         reason: &'a str,
     ) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            let written = match self.pool.get().await {
-                Ok(client) => client
-                    .execute(
+            // Fenced: an audit row is never written under another owner's epoch.
+            let session = session_id.to_string();
+            let written: Result<u64, TransactionError> = self
+                .pool
+                .transaction(None, async |txn| {
+                    txn.execute(
                         INSERT_SUPPRESSION,
-                        &[
-                            &session_id.to_string(),
-                            &step,
-                            &rule_name,
-                            &tool_name,
-                            &reason,
-                        ],
+                        &[&session, &step, &rule_name, &tool_name, &reason],
                     )
                     .await
-                    .map(drop)
-                    .map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
-            };
+                })
+                .await;
             if let Err(error) = written {
                 tracing::warn!("Workflow suppression audit failed: {error}");
             }
@@ -616,9 +611,10 @@ impl DriverStore for HubDriverStore<'_> {
                         }
                     },
                 };
-                let written = match self.pool.get().await {
-                    Ok(client) => client
-                        .execute(
+                let written: Result<u64, TransactionError> = self
+                    .pool
+                    .transaction(None, async |txn| {
+                        txn.execute(
                             INSERT_BLOCK,
                             &[
                                 &id,
@@ -630,10 +626,8 @@ impl DriverStore for HubDriverStore<'_> {
                             ],
                         )
                         .await
-                        .map(drop)
-                        .map_err(|error| error.to_string()),
-                    Err(error) => Err(error.to_string()),
-                };
+                    })
+                    .await;
                 if let Err(error) = written {
                     // block_audit.py:62-63.
                     tracing::warn!("Workflow block audit failed: {error}");

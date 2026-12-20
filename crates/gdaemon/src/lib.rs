@@ -22,6 +22,7 @@ pub mod checkout_create_effects;
 pub mod closure_evaluator;
 pub mod codex_thread_credential;
 pub mod codex_thread_hosts;
+pub mod comms_activation;
 #[cfg(unix)]
 pub mod comms_send_ops;
 pub mod completion_delivery;
@@ -69,6 +70,7 @@ pub mod logging;
 pub mod mcp;
 pub mod mcp_client;
 pub mod native_pools;
+pub mod native_seat_repair;
 pub mod node_commands;
 pub mod nodes;
 pub mod pane_detection;
@@ -76,6 +78,8 @@ pub mod periodic;
 pub mod pipeline_host;
 pub mod provider_project_hooks;
 mod retention;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod run_terminal;
 pub mod serve;
 #[cfg(unix)]
 pub mod session_terminals;
@@ -87,6 +91,8 @@ pub mod startup;
 pub mod state;
 #[cfg(unix)]
 mod state_services;
+#[cfg(unix)]
+pub mod task_candidates;
 #[cfg(unix)]
 pub mod task_checkout_probe;
 pub mod task_session_activity;

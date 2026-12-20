@@ -10,6 +10,8 @@ mod claim_merge_parity;
 mod dirty_facts;
 #[path = "support/driver_cases.rs"]
 pub mod driver_cases;
+#[path = "driver_hub/fence_audit.rs"]
+mod fence_audit;
 #[path = "driver_hub/ledger_reconcile.rs"]
 mod ledger_reconcile;
 #[path = "support/lifecycle_fixtures.rs"]
@@ -43,6 +45,8 @@ mod stop_refusal;
 #[path = "driver_hub/stop_wait.rs"]
 mod stop_wait;
 mod support;
+#[path = "driver_hub/tool_error_replay.rs"]
+mod tool_error_replay;
 #[path = "driver_hub/unclaimed_work.rs"]
 mod unclaimed_work;
 

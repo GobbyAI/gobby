@@ -15,9 +15,11 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::lifecycle::LifecycleEvent;
 use crate::speech::ChatSpeech;
 use crate::ws_config::{ConfigTarget, LiveConfig, PendingChatConfig};
 use crate::ws_heartbeat::{ChatBinding, ChatRuntime, LiveConversation, caller_permits};
+use crate::ws_lifecycle::{LifecycleCall, blocked_reason};
 
 pub(crate) const fn turn_claim(message_type: &'static str) -> WsClaim {
     WsClaim {
@@ -327,7 +329,26 @@ impl ChatRuntime {
         if superseded {
             host.end(&request.target, TurnEnd::Superseded)?;
         }
+        // A session the runtime does not hold yet is launched (Python _session_launch.py:310).
+        let launched = self
+            .state()
+            .conversations
+            .get(&id)
+            .is_none_or(|(live, _)| live.session_id != request.target.session_id);
         let session = host.prepare(&request)?;
+        let lifecycle = self.lifecycle_call(&request.target, &session.config);
+        if launched && let Some(lifecycle) = &lifecycle {
+            let pending_agent = request
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.agent_name.is_some());
+            let data = if pending_agent {
+                json!({"skip_default_agent_activation": true})
+            } else {
+                json!({})
+            };
+            lifecycle.evaluate(LifecycleEvent::SessionStart, data).await;
+        }
         let mut state = self.state();
         state.conversations.insert(
             id.clone(),
@@ -364,6 +385,7 @@ impl ChatRuntime {
                 host.as_ref(),
                 sender.as_ref(),
                 speech,
+                lifecycle,
                 request,
                 session,
             ));
@@ -433,10 +455,13 @@ impl ChatRuntime {
             {
                 continue;
             }
-            if let Some(target) = self
+            let Some(target) = self
                 .live_target(&id)
                 .filter(|target| permits(connection, frame, &id, target))
-                && self.interrupt(&target).await
+            else {
+                continue;
+            };
+            if self.interrupt(&target).await
                 && let Err(message) = host.end(&target, TurnEnd::Stop)
             {
                 return error(
@@ -446,6 +471,13 @@ impl ChatRuntime {
                 )
                 .await;
             }
+            // Python session_lifecycle.py:59, :68: each stopped conversation is interrupted.
+            self.notify_lifecycle(
+                &target,
+                LifecycleEvent::Interrupt,
+                json!({"reason": "user_stop"}),
+            )
+            .await;
         }
         Ok(())
     }
@@ -482,6 +514,9 @@ impl ChatRuntime {
             return error(sender, request_id, "Chat target is unavailable").await;
         }
         if let Some(target) = target {
+            // SessionEnd runs before teardown (Python session_lifecycle.py:134, :180).
+            self.notify_lifecycle(&target, LifecycleEvent::SessionEnd, json!({}))
+                .await;
             self.interrupt(&target).await;
             if let Err(message) = host.end(&target, reason) {
                 return error(sender, request_id, &message).await;
@@ -613,6 +648,7 @@ async fn run_turn(
     host: &dyn TurnHost,
     sender: &dyn WsSender,
     speech: Option<&dyn ChatSpeech>,
+    lifecycle: Option<LifecycleCall>,
     request: TurnRequest,
     session: TurnSession,
 ) -> Result<(), WsHandlerError> {
@@ -634,13 +670,26 @@ async fn run_turn(
         info["available_commands"] = json!(commands);
     }
     send(sender, info).await?;
+    // BeforeAgent runs before the prompt is sent; a block ends the turn unstreamed. The
+    // delivery it reserves stays owed: acknowledging it waits on CHAT-2's prompt-delivered
+    // contract (G-b), so it is dropped with the turn.
+    let mut reserved = None;
+    if let Some(lifecycle) = &lifecycle {
+        let data = json!({"prompt": request.content, "source": lifecycle.source()});
+        if let Some(pass) = lifecycle.evaluate(LifecycleEvent::BeforeAgent, data).await {
+            if let Some(reason) = blocked_reason(&pass.decision) {
+                return error(sender, &request.request_id, &reason).await;
+            }
+            reserved = pass.prompt_delivery;
+        }
+    }
     let mut output = TurnOutput {
         sender,
         request: &request,
         session: &session,
         text: String::new(),
     };
-    match host.stream(&request, &mut output).await {
+    let result = match host.stream(&request, &mut output).await {
         Ok(completion) => {
             if let Some(speech) = speech
                 && !output.text.trim().is_empty()
@@ -653,10 +702,19 @@ async fn run_turn(
                     )
                     .await;
             }
-            output.done(completion).await
+            let done = output.done(completion).await;
+            // Stop follows the done frame (Python _stream_events.py:458).
+            if let Some(lifecycle) = &lifecycle {
+                lifecycle
+                    .evaluate(LifecycleEvent::Stop, json!({"reason": "completed"}))
+                    .await;
+            }
+            done
         }
         Err(message) => error(sender, &request.request_id, &message).await,
-    }
+    };
+    drop(reserved);
+    result
 }
 
 pub(crate) async fn error(

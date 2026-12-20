@@ -116,6 +116,9 @@ mod child_watchdog;
 mod cli_contract;
 
 #[cfg(unix)]
+mod comms_activation_lifecycle;
+mod comms_activation_logging;
+#[cfg(unix)]
 mod comms_send_ops;
 
 #[path = "compare.rs"]
@@ -573,6 +576,11 @@ mod startup_sequence;
 #[path = "tasks_read.rs"]
 mod tasks_read;
 
+#[path = "tasks_operator.rs"]
+mod tasks_operator;
+
+#[cfg(unix)]
+mod task_candidates;
 #[cfg(unix)]
 mod task_checkout_probe;
 mod task_session_activity;

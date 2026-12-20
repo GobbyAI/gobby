@@ -1,9 +1,11 @@
+use std::collections::{HashMap, HashSet};
+
 use anyhow::{Context as _, anyhow};
 use postgres::{Client, GenericClient, Row, Transaction, types::ToSql};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::communities::{LabelSource, StoredCommunity};
+use crate::communities::{LabelSource, StoredCommunity, stored_content_changed};
 
 use super::id_param;
 
@@ -193,6 +195,9 @@ pub struct ReplaceTxn<'a> {
     machine_id: Uuid,
     project_id: Uuid,
     prior: Vec<StoredCommunity>,
+    /// Set when `prior` holds the parent's rows for id matching, so the project has no stored
+    /// rows of its own and every refreshed row is inserted.
+    seeded: bool,
     watermark: i32,
     partition_signature: Option<String>,
     input_digest: Option<String>,
@@ -223,6 +228,7 @@ pub fn begin_community_refresh<'a>(
         machine_id,
         project_id,
         prior: Vec::new(),
+        seeded: false,
         watermark,
         partition_signature,
         input_digest,
@@ -296,6 +302,7 @@ impl ReplaceTxn<'_> {
             .filter(|row| row.get::<_, Option<i32>>(3).is_some())
             .map(|row| stored_community_from_row(row, 1))
             .collect::<anyhow::Result<_>>()?;
+        self.seeded = true;
         self.watermark = self.watermark.max(parent_watermark);
         Ok(())
     }
@@ -307,11 +314,35 @@ impl ReplaceTxn<'_> {
         partition_signature: &str,
         input_digest: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.tx.execute(
-            "DELETE FROM code_communities WHERE machine_id = $1 AND project_id = $2",
-            &[&self.machine_id, &self.project_id],
-        )?;
-        for batch in rows.chunks(COMMUNITY_INSERT_BATCH_SIZE) {
+        // Rows equal to their locked stored version stay in place; retired and changed rows are
+        // deleted, and changed and new rows are inserted.
+        let stored: HashMap<i32, &StoredCommunity> = if self.seeded {
+            HashMap::new()
+        } else {
+            self.prior
+                .iter()
+                .map(|prior| (prior.community_id, prior))
+                .collect()
+        };
+        let (kept, writes): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| {
+            stored
+                .get(&row.community_id)
+                .is_some_and(|prior| !stored_content_changed(prior, row))
+        });
+        let kept_ids: HashSet<i32> = kept.iter().map(|row| row.community_id).collect();
+        let deleted_ids: Vec<i32> = stored
+            .keys()
+            .filter(|id| !kept_ids.contains(id))
+            .copied()
+            .collect();
+        if !deleted_ids.is_empty() {
+            self.tx.execute(
+                "DELETE FROM code_communities
+                 WHERE machine_id = $1 AND project_id = $2 AND community_id = ANY($3)",
+                &[&self.machine_id, &self.project_id, &deleted_ids],
+            )?;
+        }
+        for batch in writes.chunks(COMMUNITY_INSERT_BATCH_SIZE) {
             insert_community_batch(&mut self.tx, &self.machine_id, &self.project_id, batch)?;
         }
         self.tx.execute(

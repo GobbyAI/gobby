@@ -2,7 +2,9 @@
 //! dormant: serve.rs binds none of it until the joint switch leaves Proxy.
 
 pub mod allow_audit;
+mod command_effects;
 mod gateway;
+pub mod gateway_slot;
 pub mod git_operation_ownership;
 pub mod helper_queries;
 pub mod hold_open;

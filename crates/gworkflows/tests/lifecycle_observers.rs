@@ -8556,9 +8556,58 @@ mod eval_context {
                 statement_ms: 5000,
             },
             checkout_root_cache_max_entries: 1024,
+            blocking_call_reserve: std::time::Duration::from_secs(2),
         };
         assert_eq!(read(json!({})), defaults);
         assert_eq!(RuleConfig::default(), defaults);
+
+        // hooks.blocking_call_reserve is seconds, read as a Duration.
+        let reserve = "hooks.blocking_call_reserve";
+        assert_eq!(
+            read(json!({reserve: 0.25})).blocking_call_reserve,
+            std::time::Duration::from_millis(250)
+        );
+        assert_eq!(
+            read(json!({reserve: 0})).blocking_call_reserve,
+            std::time::Duration::ZERO
+        );
+        // A valid reserve too large for a Duration saturates and fails closed, never the default.
+        assert_eq!(
+            read(json!({reserve: 1e30})).blocking_call_reserve,
+            std::time::Duration::MAX
+        );
+        // Config validation refuses these at write (ge=0; JSON carries no NaN, so NaN arrives
+        // as null). One that reaches the read anyway keeps the default with one WARN naming
+        // the key: never a negative Duration, never a panic.
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for value in [json!(-1), json!(-0.5), json!("2"), json!(null), json!([2])] {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let config =
+                tracing::subscriber::with_default(subscriber, || read(json!({reserve: value})));
+            assert_eq!(config, defaults, "{value}");
+            let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            let warnings = output
+                .lines()
+                .filter(|line| line.contains("WARN") && line.contains(reserve))
+                .count();
+            assert_eq!(warnings, 1, "{value}: {output}");
+        }
 
         // Each release bound is a positive integer of milliseconds; anything else keeps its
         // default.
