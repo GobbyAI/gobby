@@ -33,6 +33,9 @@ HOST_BUDGET_SECONDS = 15.0
 REQUEST_TIMEOUT_SECONDS = 10.0
 # The host cannot start an attempt right now; the next tick asks again.
 _ASK_LATER = frozenset({"host_busy", "upgrade_in_progress", "host_draining"})
+# Answers that get one warning per candidate, naming the code and hashes only:
+# a detail can carry a local executable path.
+_LOGGED = _ASK_LATER | {"upgrade_refused"}
 
 logger = logging.getLogger(__name__)
 
@@ -178,14 +181,13 @@ class HostUpgradeCoordinator:
             return
         except HostCommandError as exc:
             self._close()
-            if (exc.code, installed) not in self._logged:
+            if exc.code in _LOGGED and (exc.code, installed) not in self._logged:
                 self._logged.add((exc.code, installed))
                 logger.warning(
-                    "gterm host did not take upgrade to %s (running %s): %s %s",
+                    "gterm host did not take upgrade to %s (running %s): %s",
                     installed,
                     ping.binary_sha256,
                     exc.code,
-                    exc.detail or "",
                 )
             if exc.code in _ASK_LATER:
                 return
