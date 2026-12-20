@@ -3,7 +3,7 @@ pub mod adapters;
 pub mod cwd_marker_checkout;
 pub mod envelope;
 mod execute;
-pub use execute::{Door, SessionAdmission, SessionSlot};
+pub use execute::{SessionAdmission, SessionSlot};
 pub mod family;
 pub mod handlers;
 mod hook_responses;

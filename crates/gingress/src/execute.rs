@@ -241,7 +241,7 @@ type Ran = (
 async fn run(
     pending: &mut Pending,
     renewal: Option<Renewal>,
-    slot: Option<Slot>,
+    slot: Option<SessionSlot>,
     execution: impl Future<Output = Result<AdapterOutcome, AdapterExecutionError>> + Send + 'static,
     deadline: Instant,
 ) -> Option<Ran> {
