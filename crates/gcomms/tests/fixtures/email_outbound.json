@@ -1,0 +1,226 @@
+{
+  "oauth": {
+    "form_keys": [
+      "client_id",
+      "client_secret",
+      "grant_type",
+      "refresh_token"
+    ],
+    "grant_type": "refresh_token",
+    "initial_expiry_delta_seconds": 3540,
+    "refreshed_expiry_delta_seconds": 60,
+    "rejects_http_201": true,
+    "smtp_auth_mechanism": "XOAUTH2"
+  },
+  "outbound": {
+    "attachment": {
+      "envelope": {
+        "from": "bot@example.test",
+        "to": [
+          "default@example.test"
+        ]
+      },
+      "headers": {
+        "From": "bot@example.test",
+        "In-Reply-To": "<thread@example.test>",
+        "References": "<thread@example.test>",
+        "Subject": "Message from Gobby",
+        "To": "default@example.test"
+      },
+      "message_id_domain": "example.test",
+      "mime": {
+        "mime": "multipart/mixed",
+        "parts": [
+          {
+            "mime": "text/plain",
+            "text": "Body stays plain"
+          },
+          {
+            "bytes_base64": "ZW0xAP8K",
+            "filename": "note.bin",
+            "mime": "application/octet-stream"
+          }
+        ]
+      }
+    },
+    "attachment_bare_major": {
+      "envelope": {
+        "from": "bot@example.test",
+        "to": [
+          "default@example.test"
+        ]
+      },
+      "headers": {
+        "From": "bot@example.test",
+        "In-Reply-To": "<thread@example.test>",
+        "References": "<thread@example.test>",
+        "Subject": "Message from Gobby",
+        "To": "default@example.test"
+      },
+      "message_id_domain": "example.test",
+      "mime": {
+        "mime": "multipart/mixed",
+        "parts": [
+          {
+            "mime": "text/plain",
+            "text": "Body stays plain"
+          },
+          {
+            "bytes_base64": "ZW0xAP8K",
+            "filename": "note.bin",
+            "mime": "application/octet-stream"
+          }
+        ]
+      }
+    },
+    "attachment_default_type": {
+      "envelope": {
+        "from": "bot@example.test",
+        "to": [
+          "default@example.test"
+        ]
+      },
+      "headers": {
+        "From": "bot@example.test",
+        "In-Reply-To": "<thread@example.test>",
+        "References": "<thread@example.test>",
+        "Subject": "Message from Gobby",
+        "To": "default@example.test"
+      },
+      "message_id_domain": "example.test",
+      "mime": {
+        "mime": "multipart/mixed",
+        "parts": [
+          {
+            "mime": "text/plain",
+            "text": "Body stays plain"
+          },
+          {
+            "bytes_base64": "ZW0xAP8K",
+            "filename": "note.bin",
+            "mime": "application/octet-stream"
+          }
+        ]
+      }
+    },
+    "default_recipient": {
+      "envelope": {
+        "from": "bot@example.test",
+        "to": [
+          "default@example.test"
+        ]
+      },
+      "headers": {
+        "From": "bot@example.test",
+        "In-Reply-To": null,
+        "References": null,
+        "Subject": "Message from Gobby",
+        "To": "default@example.test"
+      },
+      "message_id_domain": "example.test",
+      "mime": {
+        "mime": "text/plain",
+        "text": "Default"
+      }
+    },
+    "html_bare_thread": {
+      "envelope": {
+        "from": "bot@example.test",
+        "to": [
+          "default@example.test"
+        ]
+      },
+      "headers": {
+        "From": "bot@example.test",
+        "In-Reply-To": "thread-123",
+        "References": "thread-123",
+        "Subject": "Message from Gobby",
+        "To": "default@example.test"
+      },
+      "message_id_domain": "example.test",
+      "mime": {
+        "mime": "multipart/alternative",
+        "parts": [
+          {
+            "mime": "text/plain",
+            "text": "html"
+          },
+          {
+            "mime": "text/html",
+            "text": "<b>html</b>"
+          }
+        ]
+      }
+    },
+    "html_reply": {
+      "envelope": {
+        "from": "bot@example.test",
+        "to": [
+          "default@example.test"
+        ]
+      },
+      "headers": {
+        "From": "bot@example.test",
+        "In-Reply-To": "<thread@example.test>",
+        "References": "<thread@example.test>",
+        "Subject": "Re: Example",
+        "To": "default@example.test"
+      },
+      "message_id_domain": "example.test",
+      "mime": {
+        "mime": "multipart/alternative",
+        "parts": [
+          {
+            "mime": "text/plain",
+            "text": "Hello & link\nnext"
+          },
+          {
+            "mime": "text/html",
+            "text": "<p>Hello &amp; <a href='https://example.test/'>link</a><br>next</p>"
+          }
+        ]
+      }
+    },
+    "legacy_recipient": {
+      "envelope": {
+        "from": "bot@example.test",
+        "to": [
+          "legacy@example.test"
+        ]
+      },
+      "headers": {
+        "From": "bot@example.test",
+        "In-Reply-To": null,
+        "References": null,
+        "Subject": "Message from Gobby",
+        "To": "legacy@example.test"
+      },
+      "message_id_domain": "example.test",
+      "mime": {
+        "mime": "text/plain",
+        "text": "Legacy"
+      }
+    },
+    "plain": {
+      "envelope": {
+        "from": "bot@example.test",
+        "to": [
+          "primary@example.test",
+          "second@example.test"
+        ]
+      },
+      "headers": {
+        "From": "bot@example.test",
+        "In-Reply-To": null,
+        "References": null,
+        "Subject": "Message from Gobby",
+        "To": "primary@example.test, second@example.test"
+      },
+      "message_id_domain": "example.test",
+      "mime": {
+        "mime": "text/plain",
+        "text": "Hello\n.second line"
+      }
+    }
+  }
+}
