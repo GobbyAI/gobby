@@ -578,6 +578,50 @@ fn r28_a_run_bound_while_the_release_waits_keeps_the_claim() -> Result<()> {
     })
 }
 
+/// R28 on a pool with no write fence, which therefore keeps its connections' isolation default,
+/// set here to REPEATABLE READ: the guarded release must still read after its lock wait.
+#[test]
+fn r28rr_a_run_bound_while_the_release_waits_keeps_the_claim_under_a_repeatable_read_default()
+-> Result<()> {
+    with_database_url(async |client, url| {
+        let (_armed, parent) = guard_setup(&client, &url).await?;
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let pool = Pool::build(
+            &format!(
+                "{url}{separator}options=-cdefault_transaction_isolation%3Drepeatable%5C%20read"
+            ),
+            PoolSettings {
+                max_size: 2,
+                application_name: GUARD_APPLICATION.into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?;
+        let isolation: String = pool
+            .transaction(None, async |tx| {
+                Ok::<_, anyhow::Error>(tx.query("SHOW transaction_isolation", &[]).await?[0].get(0))
+            })
+            .await?;
+        assert_eq!(
+            isolation, "repeatable read",
+            "the pool's default is in force"
+        );
+        let (session, task) = runless_claim(&client, 100).await?;
+        let locker = lock_task(&url, task).await?;
+        let outcome = sweep_across(&pool, &client, locker, async |client| {
+            guard_run(client, parent, Some(session), "running").await?;
+            Ok(())
+        })
+        .await?;
+        assert_eq!(
+            claimant(&client, task).await?,
+            Some(session),
+            "a binding committed while the release waited keeps the claim under repeatable read"
+        );
+        assert_eq!(outcome.released, 0);
+        Ok(())
+    })
+}
+
 #[test]
 fn r34_guard_on_keeps_the_claim_of_an_expired_session_whose_run_still_runs() -> Result<()> {
     with_database_url(async |client, url| {
