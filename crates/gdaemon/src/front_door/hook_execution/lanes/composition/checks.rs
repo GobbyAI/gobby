@@ -6,10 +6,12 @@
 
 use std::time::Duration;
 
+use gobby_core::process_identity::process_descends_from;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::health::{HealthMonitor, HealthStatus};
 use gobby_ingress::sessions::lookup::{BindingRow, TerminalChecks};
+use gobby_sessions::ports::recorded_cli_runs;
 use gobby_workflows::event::HookEvent;
 use serde_json::Value;
 
@@ -45,35 +47,73 @@ impl HealthMonitor for DoorHealth {
 pub(in crate::front_door::hook_execution) struct DoorTerminal;
 
 impl TerminalChecks for DoorTerminal {
-    fn recorded_process_is_alive<'a>(&'a self, _row: &'a BindingRow) -> BoxFut<'a, bool> {
-        Box::pin(async { false })
+    fn recorded_process_is_alive<'a>(&'a self, row: &'a BindingRow) -> BoxFut<'a, bool> {
+        Box::pin(async move { recorded_cli_runs(row.terminal_context.as_ref()) })
     }
 
     fn sender_belongs_to_seat<'a>(
         &'a self,
-        _event: &'a HookEvent,
-        _row: &'a BindingRow,
+        event: &'a HookEvent,
+        row: &'a BindingRow,
     ) -> BoxFut<'a, bool> {
-        Box::pin(async { false })
+        Box::pin(async move {
+            sender_in_seat(
+                event.data.get("terminal_context"),
+                row.terminal_context.as_ref(),
+                process_descends_from,
+            )
+        })
     }
 }
 
 /// Whether the hook's `sender` terminal context names a process inside the `seat` context's
 /// recorded CLI, asking `walk` with the parsed pids and start times: (sender pid, sender start,
 /// seat pid, seat start). Values parse as Python's `hook_sender_belongs_to_seat` does.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "RED 5147 skeleton; GREEN 5148 asks it from DoorTerminal"
-    )
-)]
 fn sender_in_seat(
-    _sender: Option<&Value>,
-    _seat: Option<&Value>,
-    _walk: impl FnOnce(u32, Option<f64>, u32, f64) -> bool,
+    sender: Option<&Value>,
+    seat: Option<&Value>,
+    walk: impl FnOnce(u32, Option<f64>, u32, f64) -> bool,
 ) -> bool {
-    false
+    let (Some(Value::Object(sender)), Some(Value::Object(seat))) = (sender, seat) else {
+        return false;
+    };
+    let (Some(sender_pid), Some(seat_pid)) = (
+        recorded_pid(sender.get("parent_pid")),
+        recorded_pid(seat.get("parent_pid")),
+    ) else {
+        return false;
+    };
+    let sender_start = match sender.get("parent_create_time") {
+        None | Some(Value::Null) => None,
+        Some(value) => match recorded_start(value) {
+            Some(start) => Some(start),
+            None => return false,
+        },
+    };
+    let Some(seat_start) = seat.get("parent_create_time").and_then(recorded_start) else {
+        return false;
+    };
+    walk(sender_pid, sender_start, seat_pid, seat_start)
+}
+
+/// A recorded pid: a JSON integer, or text holding one, above zero and within `u32`.
+fn recorded_pid(value: Option<&Value>) -> Option<u32> {
+    let pid = match value? {
+        Value::Number(number) => number.as_i64()?,
+        Value::String(text) => text.trim().parse::<i64>().ok()?,
+        _ => return None,
+    };
+    u32::try_from(pid).ok().filter(|pid| *pid > 0)
+}
+
+/// A recorded start time: a JSON number, or text holding one, that is finite.
+fn recorded_start(value: &Value) -> Option<f64> {
+    let start = match value {
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => text.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    start.is_finite().then_some(start)
 }
 
 #[cfg(test)]
