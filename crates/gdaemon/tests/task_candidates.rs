@@ -6,11 +6,12 @@
 //! active, `create_task` reads the live `gobby-tasks.show_result_on_create`, and an escalation
 //! publishes its `task_progress` frame. The checkout probe is built with the candidates.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use gobby_core::family::{
     ConfigEpoch, ConfigEpochPublisher, ContextParts, DegradedServices, Extensions, FamilyContext,
     FramePublisher, PublishRefused, config_channel,
@@ -421,10 +422,20 @@ async fn bound_seams_reach_the_daemon() -> Result<()> {
     .await;
     assert_eq!(escalated, json!({}));
     let frames = publisher.filters();
-    assert_eq!(frames.len(), 1, "{frames:?}");
-    assert_eq!(frames[0]["event"], "task_progress");
-    assert_eq!(frames[0]["task_id"], ESCALATED);
-    assert_eq!(frames[0]["parent_session_id"], PARENT);
+    // The activity's status changes reach subscribers through the start context too.
+    let updated: Vec<&Value> = frames
+        .iter()
+        .filter(|frame| frame["event"] == "session_updated")
+        .map(|frame| &frame["session_id"])
+        .collect();
+    assert_eq!(updated, [PAUSED, PARENT], "{frames:?}");
+    let progress: Vec<&Value> = frames
+        .iter()
+        .filter(|frame| frame["event"] == "task_progress")
+        .collect();
+    assert_eq!(progress.len(), 1, "{frames:?}");
+    assert_eq!(progress[0]["task_id"], ESCALATED);
+    assert_eq!(progress[0]["parent_session_id"], PARENT);
     Ok(())
 }
 
@@ -502,19 +513,80 @@ async fn forwarding_ends_when_either_side_closes() -> Result<()> {
     Ok(())
 }
 
-/// The checkout probe is built with the candidates, so a coordinator releases a claim whose
-/// holder has no uncommitted work before anything is bound.
+/// Git for the fixture repository, with no user or system configuration.
+fn git(directory: &Path, args: &[&str]) -> Result<()> {
+    let output = Command::new("git")
+        .current_dir(directory)
+        .args(args)
+        .env_clear()
+        .envs([
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_AUTHOR_NAME", "Synthetic Checkout"),
+            ("GIT_AUTHOR_EMAIL", "checkout@example.test"),
+            ("GIT_COMMITTER_NAME", "Synthetic Checkout"),
+            ("GIT_COMMITTER_EMAIL", "checkout@example.test"),
+        ])
+        .envs(std::env::var("PATH").map(|path| ("PATH", path)))
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "fixture git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// The Git checkout probe is built with the candidates, before anything is bound, over this
+/// machine's registrations: the holder's file recorded without a root is read in the project's
+/// checkout on [`MACHINE`]. Its uncommitted change refuses a coordinator's release, and once
+/// committed the release goes through.
 #[tokio::test]
 async fn the_checkout_probe_is_built_with_the_candidates() -> Result<()> {
     let hub = Hub::open().await?;
+    let temp = tempfile::tempdir()?;
+    let checkout = temp.path().canonicalize()?;
+    git(&checkout, &["init", "--initial-branch=main"])?;
+    std::fs::write(checkout.join("a.rs"), b"committed\n")?;
+    git(&checkout, &["add", "."])?;
+    git(&checkout, &["commit", "-m", "Synthetic base"])?;
+    let root = checkout.to_str().context("fixture path")?;
+    hub.pool
+        .get()
+        .await?
+        .batch_execute(&format!(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+             VALUES ('{MACHINE}', '{PROJECT}', '{root}');
+             UPDATE session_variables
+             SET variables = variables || '{{\"task_edited_files\": {{\"{HELD}\": [\"a.rs\"]}}}}'
+             WHERE session_id = '{HOLDER}'"
+        ))
+        .await?;
     let (registry, _services) = assembled(&hub.pool)?;
-    let released = call(
-        &registry,
-        "release_task_claim",
-        COORDINATOR,
-        json!({"task_id": "#1", "holder_session_ref": HOLDER, "reason": "stalled holder"}),
-    )
-    .await;
+    let release = || {
+        call(
+            &registry,
+            "release_task_claim",
+            COORDINATOR,
+            json!({"task_id": "#1", "holder_session_ref": HOLDER, "reason": "stalled holder"}),
+        )
+    };
+
+    std::fs::write(checkout.join("a.rs"), b"uncommitted\n")?;
+    let refused = release().await;
+    assert_eq!(
+        refused,
+        json!({
+            "error": "Task has uncommitted attributed files",
+            "error_code": "task_has_uncommitted_changes",
+            "paths": [format!("{root}/a.rs")],
+        })
+    );
+    assert_eq!(hub.holder(HELD).await?, Some(HOLDER.to_owned()));
+
+    git(&checkout, &["commit", "-am", "Synthetic work"])?;
+    let released = release().await;
     assert_eq!(released["released_from_session_id"], HOLDER, "{released}");
     assert_eq!(hub.holder(HELD).await?, None);
     Ok(())
