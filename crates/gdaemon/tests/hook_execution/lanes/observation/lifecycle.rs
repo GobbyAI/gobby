@@ -269,6 +269,82 @@ fn an_owned_web_chat_event_returns_the_door_pass_decision() -> Result<()> {
     Ok(())
 }
 
+/// L-5256c: an owned BeforeAgent through the real door runs the live (non-replay) agent turn. A
+/// lifecycle call is in process: it carries no spool key and is never a detached replay, so the
+/// native BeforeAgent injects a spawned session's first-turn preamble (A15) and its staged
+/// effects come back as the prompt delivery. The replay branch would answer an empty response
+/// and stage nothing.
+#[test]
+fn an_owned_before_agent_through_the_real_door_runs_the_live_agent_turn() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "UPDATE sessions SET turn_count = 0 WHERE id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::text::jsonb)",
+        &[
+            &SESSION,
+            &json!({"is_spawned_agent": true, "_agent_type": "fixture-agent"}).to_string(),
+        ],
+    )?;
+    let body = json!({
+        "name": "fixture-agent",
+        "prompts": {"agent": "Synthetic role preamble"},
+        "workflows": {"rule_selectors": {}}
+    });
+    admin.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+         VALUES (gen_random_uuid(), $1::text::uuid, 'fixture-agent', $2::text::jsonb, true)",
+        &[&PROJECT, &body.to_string()],
+    )?;
+    let session = chat_session("claude")?;
+
+    let pass = Recorder::new(allow);
+    let door: Arc<dyn AdapterExecution> = Arc::new(binding(&hub, Parts::with(&pass)));
+    let answered = evaluate(
+        &port(&hub, door)?,
+        &session,
+        LifecycleEvent::BeforeAgent,
+        Map::from_iter([("prompt".to_owned(), json!("hello"))]),
+        soon(),
+    )?;
+    assert!(pass.seen().is_some(), "the door's pass ran");
+    let LifecycleDecision::Response(response) = &answered.decision else {
+        return Err(anyhow!(
+            "an allowed BeforeAgent answers a response: {:?}",
+            answered.decision
+        ));
+    };
+    assert_eq!(
+        response.get("decision").and_then(Value::as_str),
+        Some("allow"),
+        "{response:?}"
+    );
+    assert_eq!(
+        response.get("context").and_then(Value::as_str),
+        Some("Synthetic role preamble"),
+        "the live BeforeAgent injected the first-turn preamble: {response:?}"
+    );
+    let staged = answered
+        .prompt_delivery
+        .as_ref()
+        .and_then(PromptDelivery::pending)
+        .map(|pending| pending.staged.clone())
+        .ok_or_else(|| anyhow!("the live BeforeAgent's staged effects come back as a delivery"))?;
+    assert_eq!(
+        staged
+            .get("session_variables")
+            .and_then(|variables| variables.get("_agent_context_injected")),
+        Some(&json!(true)),
+        "{staged:?}"
+    );
+    Ok(())
+}
+
 /// A4b: an event web chat does not own for the provider dispatches nothing and answers no
 /// decision (LifecycleEvent::is_owned_by_web_chat; AGY's own hook ingress owns them). Cases:
 /// AGY SessionStart and AGY BeforeTool.
