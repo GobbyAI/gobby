@@ -92,6 +92,9 @@ mod help_context;
 #[path = "hook_execution/approval_hold.rs"]
 mod approval_hold;
 
+#[path = "hook_execution/discovery.rs"]
+mod discovery;
+
 /// Each lane's own rows.
 #[path = "hook_execution/lanes"]
 mod lanes {
@@ -531,6 +534,8 @@ struct Parts<D = Recorder> {
     interactions: Option<Arc<dyn Interactions>>,
     /// The broker the lanes broadcast hook frames on.
     broker: BroadcastBroker,
+    /// The native tools serve fills; empty, as before serve fills it, unless a row fills it.
+    tools: NativeToolsSlot,
 }
 
 impl<D> Parts<D> {
@@ -550,6 +555,7 @@ impl<D> Parts<D> {
             lanes: None,
             interactions: None,
             broker: BroadcastBroker::default(),
+            tools: NativeToolsSlot::default(),
         }
     }
 }
@@ -566,7 +572,7 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
     if let Some(driver) = parts.pass {
         extensions.insert(RulePass {
             driver,
-            tools: Arc::new(NativeToolsSlot::default()),
+            tools: Arc::new(parts.tools.clone()),
             activation: Arc::new(UnboundActivation),
         });
     }
@@ -605,6 +611,7 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
             publisher: Arc::new(BroadcastBrokerPublisher::new(parts.broker.clone())),
             broker: parts.broker,
             hold_open_interactions: parts.interactions,
+            tools: Arc::new(parts.tools),
             ..handles
         };
         // A row that replaces a lane hands the door its built lanes.
@@ -4601,6 +4608,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         receipts: None,
         lanes: None,
         interactions: None,
+        tools: NativeToolsSlot::default(),
     };
     let delivery = Delivery::claude(
         "pre-tool-use",
