@@ -5,7 +5,12 @@ use gobby_sessions::SessionServices;
 use gobby_sessions::hook_summary::HookSummaryOutcome;
 use gobby_workflows::event::HookEvent;
 
+use super::SummaryScheduler;
 use crate::hook_handlers::compaction::{CompactionEffect, CompactionSummaries, CompactionTarget};
+
+#[cfg(test)]
+#[path = "summaries/tests.rs"]
+mod tests;
 
 pub(super) struct Summaries {
     /// Reads the daemon's one shared session services, bound once serve is up.
@@ -31,6 +36,14 @@ impl CompactionSummaries for Summaries {
                 }
             });
             Ok(())
+        })
+    }
+}
+
+impl SummaryScheduler for Summaries {
+    fn schedule(&self, _target: CompactionTarget) -> Result<(), HandlerError> {
+        Err(HandlerError::SeamUnavailable {
+            message: "the compaction lane's summary scheduler is unbound".to_owned(),
         })
     }
 }
