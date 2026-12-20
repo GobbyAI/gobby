@@ -14,8 +14,11 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
-use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio_tungstenite::tungstenite::handshake::server::{
+    Callback, ErrorResponse, Request, Response,
+};
+use tokio_tungstenite::tungstenite::http::Response as HttpResponse;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error, Message, error::ProtocolError, protocol::CloseFrame};
 use tokio_tungstenite::{WebSocketStream, accept_hdr_async};
@@ -72,6 +75,31 @@ struct Upgrade {
     host: String,
     path: String,
     had_authorization: bool,
+}
+
+struct RecordUpgrade<'a>(&'a mut Option<Upgrade>);
+
+impl Callback for RecordUpgrade<'_> {
+    fn on_request(self, request: &Request, response: Response) -> Result<Response, ErrorResponse> {
+        *self.0 = Some(Upgrade {
+            host: request.headers()["host"].to_str().unwrap().into(),
+            path: request.uri().to_string(),
+            had_authorization: request.headers().contains_key("authorization"),
+        });
+        Ok(response)
+    }
+}
+
+struct RedirectUpgrade(&'static str);
+
+impl Callback for RedirectUpgrade {
+    fn on_request(self, _: &Request, _: Response) -> Result<Response, ErrorResponse> {
+        Err(HttpResponse::builder()
+            .status(302)
+            .header("location", self.0)
+            .body(None)
+            .unwrap())
+    }
 }
 
 struct Harness {
@@ -131,20 +159,10 @@ impl Harness {
     async fn accept(&mut self) -> (Socket, Upgrade) {
         let tcp = self.tcp().await;
         let mut event = None;
-        let socket = timeout(
-            BUDGET,
-            accept_hdr_async(tcp, |request: &Request, response: Response| {
-                event = Some(Upgrade {
-                    host: request.headers()["host"].to_str().unwrap().into(),
-                    path: request.uri().to_string(),
-                    had_authorization: request.headers().contains_key("authorization"),
-                });
-                Ok(response)
-            }),
-        )
-        .await
-        .expect("bounded handshake")
-        .unwrap();
+        let socket = timeout(BUDGET, accept_hdr_async(tcp, RecordUpgrade(&mut event)))
+            .await
+            .expect("bounded handshake")
+            .unwrap();
         (socket, event.expect("record upgrade"))
     }
 
@@ -402,15 +420,7 @@ async fn refuses_untrusted_resume_and_redirect() {
         let location = "wss://gateway-us-east1-b.discord.gg/redirect?v=10&encoding=json";
         provider_close(&mut restarted, 1000).await;
         let tcp = harness.tcp().await;
-        let rejected = accept_hdr_async(tcp, |_: &Request, _: Response| {
-            use tokio_tungstenite::tungstenite::http::Response as HttpResponse;
-            Err(HttpResponse::builder()
-                .status(302)
-                .header("location", location)
-                .body(None)
-                .unwrap())
-        })
-        .await;
+        let rejected = accept_hdr_async(tcp, RedirectUpgrade(location)).await;
         assert!(rejected.is_err());
         let (_, next) = timeout(BUDGET, harness.accept())
             .await
@@ -436,9 +446,13 @@ async fn recovers_and_stops_on_gateway_failures() {
         assert_eq!(recv(&mut initial).await["op"], 2);
         ready(&mut initial, "session", 7, RESUME_URL).await;
         assert_eq!(recv(&mut initial).await["op"], 1);
-        let close = timeout(BUDGET, initial.next())
+        let first_heartbeat = Instant::now();
+        sleep(Duration::from_secs(2)).await;
+        frame(&mut initial, json!({"op": 1})).await;
+        assert_eq!(recv(&mut initial).await, json!({"op": 1, "d": 7}));
+        let close = timeout_at(first_heartbeat + Duration::from_secs(5), initial.next())
             .await
-            .unwrap()
+            .expect("the server request must not extend the outstanding ACK deadline")
             .unwrap()
             .unwrap();
         assert!(matches!(close, Message::Close(Some(frame)) if u16::from(frame.code) == 4000));
