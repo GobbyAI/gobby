@@ -295,10 +295,11 @@ async fn a_node_run_attests_its_childs_turn_generation() -> Result<()> {
 
 /// Python's four guards: an interactive run, a provider with SessionEnd, no child bound to
 /// the run, and a lifecycle that is not a terminal turn with a disposition at a generation
-/// past 0. Each dies, with no completion.
+/// past 0. Each dies, with no completion. A child id whose session row is gone (N1) is no
+/// bound child either; the fixture's own database drops the key that forbids it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_outside_pythons_four_guards_died() -> Result<()> {
-    let cases: [(&str, String, Option<serde_json::Value>); 7] = [
+    let cases: [(&str, String, Option<serde_json::Value>); 8] = [
         (
             "interactive",
             format!(
@@ -315,6 +316,15 @@ async fn a_run_outside_pythons_four_guards_died() -> Result<()> {
         (
             "no child",
             format!("UPDATE agent_runs SET child_session_id = NULL WHERE id = '{RUN}'"),
+            None,
+        ),
+        (
+            "child session row gone",
+            format!(
+                "ALTER TABLE agent_runs DROP CONSTRAINT agent_runs_child_session_id_fkey;
+                 UPDATE agent_runs SET child_session_id = '51400000-0000-4000-8000-0000000000ee'
+                 WHERE id = '{RUN}'"
+            ),
             None,
         ),
         (

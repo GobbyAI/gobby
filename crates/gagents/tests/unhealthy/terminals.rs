@@ -47,6 +47,41 @@ fn a_run_whose_dead_terminal_is_held_gets_no_dead_terminal_end() {
     });
 }
 
+/// F1 (sec-23402-5140): the daemon asks about its terminals before the pass reads its runs, so
+/// a run whose dead terminal came after that read was never asked about. Its spawn may still
+/// be in doubt, so it is left that pass, as a held one is. The next pass, which asked about
+/// it and holds nothing, ends it.
+#[test]
+fn a_run_whose_dead_terminal_the_pass_never_asked_about_is_left() {
+    fixture(async |world| {
+        let control = world.control().await;
+        let asked = world.active_terminals().await;
+        let run = world.run(1, healthy()).await;
+        world.terminal(run, Pane::new(Presence::Gone)).await;
+        let mut sweep = UnhealthySweep::default();
+
+        let pass = world.pass_checking(&mut sweep, &[], &asked).await;
+
+        assert_eq!(pass.ended, vec![control], "only the asked terminal ends");
+        let stored = world.stored(run).await;
+        assert_eq!(
+            (stored.status.as_str(), stored.error, stored.action),
+            ("running", None, None)
+        );
+        assert_eq!(world.terminal_state(run).await, "live");
+
+        let pass = world.pass(&mut sweep).await;
+
+        assert_eq!(pass.ended, vec![run], "asked and not held, it ends");
+        let stored = world.stored(run).await;
+        assert_eq!(
+            (stored.status.as_str(), stored.error),
+            ("error", ended_for(DIED))
+        );
+        assert_eq!(world.terminal_state(run).await, "exited");
+    });
+}
+
 #[test]
 fn a_run_past_its_own_timeout_is_stopped_and_times_out() {
     fixture(async |world| {

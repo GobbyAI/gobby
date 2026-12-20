@@ -98,6 +98,11 @@ pub struct Sweep<'a> {
     pub processes: &'a dyn ProcessTable,
     /// Terminals whose spawn is still in doubt, which keep their state.
     pub held_terminals: &'a [Uuid],
+    /// The terminals whose spawn the pass asked about, read before the pass reads its runs.
+    /// A dead terminal outside them is left, as a held one is.
+    ///
+    /// RED 5139a: stub, set and unread; GREEN 5140 reads it.
+    pub checked_terminals: &'a [Uuid],
 }
 
 /// What one pass did.

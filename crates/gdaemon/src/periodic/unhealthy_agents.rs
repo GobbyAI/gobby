@@ -20,15 +20,17 @@ use std::io;
 use std::sync::Arc;
 
 use gobby_agents::runs::RunReadError;
+use gobby_agents::spawn_occupancy::SpawnOccupancy;
 use gobby_agents::unhealthy::{SweepPass, UnhealthyPorts};
 use gobby_sessions::mutate::StatusSink;
-use gobby_terminals::SpawnOwners;
+use gobby_terminals::{SpawnOwners, Uncertain};
 use uuid::Uuid;
 
 use super::natives::NativeContext;
 use super::{NativeOutcome, NativeStep};
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
+use crate::workspace_effects::owners::CoexistingOwners;
 
 /// The loop-list step the sweep replaces.
 pub(crate) const STEP: &str = "unhealthy-agents";
@@ -86,6 +88,44 @@ pub(crate) async fn held_terminals<S: SpawnOwners>(
     _terminals: &[Uuid],
 ) -> Vec<Uuid> {
     unimplemented!("GREEN 5140")
+}
+
+/// The owner set the sweep asks: the worker's answer alone while the daemon has no native
+/// spawn occupancy, since no native spawn exists then; the worker's answer joined with that
+/// occupancy when it has one. Without worker ops there is none, so every terminal is held.
+pub(crate) enum SweepOwners<P> {
+    Worker(P),
+    Coexisting(CoexistingOwners<P>),
+}
+
+impl<P: SpawnOwners> SpawnOwners for SweepOwners<P> {
+    async fn workspace_spawns_in_flight(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, Uncertain> {
+        match self {
+            Self::Worker(python) => python.workspace_spawns_in_flight(ids).await,
+            Self::Coexisting(owners) => owners.workspace_spawns_in_flight(ids).await,
+        }
+    }
+
+    async fn terminal_spawns_in_doubt(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, Uncertain> {
+        match self {
+            Self::Worker(python) => python.terminal_spawns_in_doubt(ids).await,
+            Self::Coexisting(owners) => owners.terminal_spawns_in_doubt(ids).await,
+        }
+    }
+}
+
+/// Builds the [`SweepOwners`] from the worker ops and the native spawn occupancy the family
+/// context carries, either of which may be absent.
+///
+/// RED 5139a: stub keeping the RED 5139 rule (both, or none); GREEN 5140 falls back to the
+/// worker alone when the occupancy is absent.
+pub(crate) fn sweep_owners<P>(
+    python: Option<P>,
+    native: Option<Arc<SpawnOccupancy>>,
+) -> Option<SweepOwners<P>> {
+    python
+        .zip(native)
+        .map(|(python, native)| SweepOwners::Coexisting(CoexistingOwners { python, native }))
 }
 
 /// One monitor pass: `pass`, then [`RECONCILE_OP`] through `ops` when the pass read its runs.

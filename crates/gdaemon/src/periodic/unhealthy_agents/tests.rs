@@ -20,7 +20,9 @@ use tempfile::TempDir;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::{PASS_FAILED, RECONCILE_OP, SweepHost, held_terminals, monitor_pass, step};
+use super::{
+    PASS_FAILED, RECONCILE_OP, SweepHost, held_terminals, monitor_pass, step, sweep_owners,
+};
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig};
@@ -489,6 +491,60 @@ async fn native_occupancy_holds_a_terminal_the_worker_does_not() {
             worker.asked(),
             vec![ASKED.to_vec()],
             "{case}: asked once, exactly"
+        );
+    }
+}
+
+/// One owner-set case: its name, the worker's answer (`None`: no worker ops), the native
+/// occupancy (`None`: absent; `Some(None)`: present but uninitialized) and the held terminals.
+type OwnerCase = (
+    &'static str,
+    Option<Vec<Uuid>>,
+    Option<Option<&'static [Uuid]>>,
+    Vec<Uuid>,
+);
+
+/// O1 and O3: with the occupancy absent no native spawn exists, so the worker's answer alone
+/// decides; an occupancy present but not ready holds every terminal, and so does a sweep
+/// without worker ops.
+#[tokio::test]
+async fn the_owner_set_falls_back_to_the_worker_only_while_the_occupancy_is_absent() {
+    let cases: [OwnerCase; 4] = [
+        (
+            "occupancy absent",
+            Some(vec![TERMINAL]),
+            None,
+            vec![TERMINAL],
+        ),
+        (
+            "occupancy present but uninitialized",
+            Some(vec![TERMINAL]),
+            Some(None),
+            ASKED.to_vec(),
+        ),
+        (
+            "occupancy present and ready",
+            Some(vec![TERMINAL]),
+            Some(Some(&[OTHER_TERMINAL])),
+            ASKED.to_vec(),
+        ),
+        ("no worker ops", None, Some(Some(&[])), ASKED.to_vec()),
+    ];
+    for (case, answer, native, expected) in cases {
+        let worker = answer
+            .clone()
+            .map(|answer| WorkerHalf::answering(Some(answer)));
+        let owners = sweep_owners(worker.as_ref(), native.map(occupancy));
+        assert_eq!(owners.is_some(), worker.is_some(), "{case}: an owner set");
+
+        let held = held_terminals(owners.as_ref(), &ASKED).await;
+
+        assert_eq!(sorted(held), sorted(expected), "{case}");
+        let asked = worker.as_ref().map(WorkerHalf::asked);
+        assert_eq!(
+            asked,
+            answer.map(|_| vec![ASKED.to_vec()]),
+            "{case}: the worker is asked once, exactly"
         );
     }
 }
