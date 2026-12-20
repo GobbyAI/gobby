@@ -14,26 +14,26 @@ const SESSION: Uuid = Uuid::from_u128(0x1111_1111_1111_4111_8111_1111_1111_1111)
 const OTHER_SESSION: Uuid = Uuid::from_u128(0x3333_3333_3333_4333_8333_3333_3333_3333);
 const INTERACTION: Uuid = Uuid::from_u128(0x2222_2222_2222_4222_8222_2222_2222_2222);
 
-const UNSET: WsConnectionId = WsConnectionId::new(1);
-const EQUAL: WsConnectionId = WsConnectionId::new(2);
+pub(super) const UNSET: WsConnectionId = WsConnectionId::new(1);
+pub(super) const EQUAL: WsConnectionId = WsConnectionId::new(2);
 const OTHER: WsConnectionId = WsConnectionId::new(3);
 
 /// The broker double: three connected clients. Records each publish and the clients its
 /// selector kept, or refuses every publish.
-struct Connections {
+pub(super) struct Connections {
     refuse: bool,
     published: Mutex<Vec<(String, Vec<WsConnectionId>)>>,
 }
 
 impl Connections {
-    fn new(refuse: bool) -> Arc<Self> {
+    pub(super) fn new(refuse: bool) -> Arc<Self> {
         Arc::new(Self {
             refuse,
             published: Mutex::new(Vec::new()),
         })
     }
 
-    fn published(&self) -> Vec<(String, Vec<WsConnectionId>)> {
+    pub(super) fn published(&self) -> Vec<(String, Vec<WsConnectionId>)> {
         self.published
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -63,10 +63,10 @@ impl ConnectionFrames for Connections {
 }
 
 /// The chat runtime double: one client unbound, one on the session, one on another session.
-struct Bindings(HashMap<WsConnectionId, String>);
+pub(super) struct Bindings(HashMap<WsConnectionId, String>);
 
 impl Bindings {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self(HashMap::from([
             (EQUAL, SESSION.to_string()),
             (OTHER, OTHER_SESSION.to_string()),
@@ -80,7 +80,7 @@ impl ConversationLookup for Bindings {
     }
 }
 
-fn arguments() -> Map<String, Value> {
+pub(super) fn arguments() -> Map<String, Value> {
     let Value::Object(arguments) = json!({"command": "ls", "timeout": 5}) else {
         unreachable!("an object literal");
     };

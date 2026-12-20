@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::family::lifecycle::SpawnKind;
 use gobby_core::family::{ConfigEpoch, FamilyContext, config_channel};
@@ -23,6 +24,7 @@ use gobby_daemon::hook_inbox_drain::{
     DispatchOutcome, HubInboxDrain, ReplayBinding, ReplayDispatch,
 };
 use gobby_daemon::hook_receipt_ack::{ReceiptAck, ReceiptAckOutcome};
+use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::lifecycle::worker_ops::WorkerOps;
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
@@ -58,6 +60,12 @@ fn handles(hub: &Hub, drain: Option<Arc<HubInboxDrain>>) -> Result<LaneHandles> 
         coordinator: Arc::new(SessionCoordinator::default()),
         broker: BroadcastBroker::default(),
         hold_open_interactions: None,
+        stop: StopControl::new().0,
+        attention: Arc::new(AttentionStore::new(
+            Arc::clone(&hub.pool),
+            || (chrono::Utc::now(), Instant::now()),
+            |_frame| Box::pin(async {}),
+        )),
     })
 }
 

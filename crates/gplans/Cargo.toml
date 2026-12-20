@@ -14,8 +14,10 @@ workspace = true
 [dependencies]
 chrono = "0.4"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool"] }
+postgres = { version = "0.19", features = ["with-uuid-1"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = { package = "yaml_serde", version = "0.10.4" }
 sha1 = "0.10"
 sha2 = "0.11"

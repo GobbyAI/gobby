@@ -18,6 +18,7 @@ pub use compose::lint_plan_document;
 pub use consumers::collect_unchanged_consumers;
 pub use coverage::{lint_table_row_decomposition, lint_target_coverage};
 pub use delete_lines::{DeleteLinesProof, DeleteLinesProofError, parse_delete_lines_proof};
+pub(crate) use delete_lines::{escape_unprintable, py_str_repr};
 pub use growth::{is_delete_lines_entry, is_whole_file_delete_entry, lint_production_size_growth};
 pub use inventory::{
     collect_description_target_inventory, collect_strict_target_inventory,

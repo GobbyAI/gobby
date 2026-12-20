@@ -162,6 +162,10 @@ mod front_door;
 #[path = "full_daemon.rs"]
 mod full_daemon;
 
+#[cfg(unix)]
+#[path = "full_daemon_hook_claims.rs"]
+mod full_daemon_hook_claims;
+
 #[path = "full_daemon_session_token.rs"]
 mod full_daemon_session_token;
 
@@ -392,6 +396,10 @@ mod mcp_runtime;
 #[cfg(unix)]
 mod mcp_session;
 
+#[cfg(unix)]
+#[path = "mcp_session_argument.rs"]
+mod mcp_session_argument;
+
 #[path = "native_ws_transport.rs"]
 mod native_ws_transport;
 
@@ -565,8 +573,14 @@ mod startup_sequence;
 #[path = "tasks_read.rs"]
 mod tasks_read;
 
+#[path = "tasks_operator.rs"]
+mod tasks_operator;
+
+#[cfg(unix)]
+mod task_candidates;
 #[cfg(unix)]
 mod task_checkout_probe;
+mod task_session_activity;
 mod task_write_replay;
 #[path = "tasks_write.rs"]
 mod tasks_write;

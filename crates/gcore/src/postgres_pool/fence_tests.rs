@@ -1145,3 +1145,113 @@ async fn transaction_until_closes_a_connection_cancelled_in_its_body() -> Result
     assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn bounded_scope_tightens_both_timeouts_and_puts_them_back() -> Result<()> {
+    /// Both timeouts in ms; 0 is unlimited.
+    const TIMEOUTS: &str =
+        "SELECT (extract(epoch FROM current_setting('lock_timeout')::interval) * 1000)::bigint,
+                (extract(epoch FROM current_setting('statement_timeout')::interval) * 1000)::bigint";
+    let url = gobby_test_support::hub_guard::database_url_for_tests()?;
+    let scratch = Scratch::open(&url, false).await?;
+    let pool = dormant_pool(&scratch, "gobby-gdaemon-bounded-scope")?;
+    let pair = |row: &tokio_postgres::Row| -> (i64, i64) { (row.get(0), row.get(1)) };
+    let mut seen = Vec::new();
+    for local in [
+        "SET LOCAL lock_timeout = '40s'; SET LOCAL statement_timeout = 0",
+        "SET LOCAL lock_timeout = 0; SET LOCAL statement_timeout = '2s'",
+    ] {
+        seen.push(
+            pool.transaction_with_local(Some(local), None, async |txn| {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let inside = txn
+                    .bounded_scope(deadline, async |scope| {
+                        // The second query starts from the first one's bounds.
+                        scope.query_opt(TIMEOUTS, &[]).await?;
+                        scope.query_opt(TIMEOUTS, &[]).await
+                    })
+                    .await?;
+                let after = txn.query_one(TIMEOUTS, &[]).await?;
+                Ok::<_, TransactionError>((inside.as_ref().map(pair), pair(&after)))
+            })
+            .await?,
+        );
+    }
+    scratch.close().await?;
+
+    let [(Some(loose), loose_after), (Some(strict), strict_after)] = seen[..] else {
+        panic!("a scope query returned no row: {seen:?}");
+    };
+    assert!((1..=5000).contains(&loose.0) && (1..=5000).contains(&loose.1));
+    assert_eq!(loose_after, (40_000, 0));
+    assert!((2001..=5000).contains(&strict.0), "{strict:?}");
+    assert!((1..=2000).contains(&strict.1), "{strict:?}");
+    assert_eq!(strict_after, (0, 2000));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_scope_keeps_stricter_timeouts_under_a_transaction_deadline() -> Result<()> {
+    let url = gobby_test_support::hub_guard::database_url_for_tests()?;
+    let scratch = Scratch::open(&url, false).await?;
+    let pool = dormant_pool(&scratch, "gobby-gdaemon-bounded-scope-until")?;
+    let now = tokio::time::Instant::now();
+    let inside = pool
+        .transaction_until(now + Duration::from_secs(10), None, async |txn| {
+            txn.query_one(
+                "SELECT set_config('lock_timeout', '2s', true),
+                        set_config('statement_timeout', '3s', true)",
+                &[],
+            )
+            .await?;
+            txn.bounded_scope(now + Duration::from_secs(9), async |scope| {
+                scope
+                    .query_opt(
+                        "SELECT current_setting('lock_timeout')::interval <= '2s'::interval,
+                                current_setting('statement_timeout')::interval <= '3s'::interval",
+                        &[],
+                    )
+                    .await
+            })
+            .await
+        })
+        .await?;
+    scratch.close().await?;
+
+    let inside: Option<(bool, bool)> = inside.map(|row| (row.get(0), row.get(1)));
+    assert_eq!(inside, Some((true, true)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_bounded_scope_dropped_after_a_query_rolls_its_transaction_back() -> Result<()> {
+    let url = gobby_test_support::hub_guard::database_url_for_tests()?;
+    let scratch = Scratch::open(&url, false).await?;
+    let pool = dormant_pool(&scratch, "gobby-gdaemon-bounded-scope-dropped")?;
+    let queried = tokio::sync::Notify::new();
+    let outcome = pool
+        .transaction(None, async |txn| {
+            txn.execute("INSERT INTO writes (id) VALUES ('dropped')", &[])
+                .await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let scope = txn.bounded_scope(deadline, async |scope| {
+                scope.query_opt("SELECT 1", &[]).await?;
+                queried.notify_one();
+                std::future::pending::<Result<(), TransactionError>>().await
+            });
+            tokio::select! {
+                ended = scope => ended,
+                () = queried.notified() => Ok(()),
+            }
+        })
+        .await;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    assert!(
+        matches!(outcome, Err(TransactionError::Aborted)),
+        "{outcome:?}"
+    );
+    assert!(written.is_empty(), "{written:?}");
+    Ok(())
+}

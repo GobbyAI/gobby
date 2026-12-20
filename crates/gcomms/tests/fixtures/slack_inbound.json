@@ -1,0 +1,589 @@
+{
+  "bot_message": {
+    "payload": {
+      "event": {
+        "bot_id": "B123",
+        "channel": "C12345",
+        "text": "Hello",
+        "ts": "123.456",
+        "type": "message",
+        "user": "U12345"
+      },
+      "type": "event_callback"
+    },
+    "python": []
+  },
+  "challenge": {
+    "payload": {
+      "challenge": "fixture-challenge",
+      "token": "fixture-challenge-token",
+      "type": "url_verification"
+    },
+    "python": [
+      {
+        "content": "fixture-challenge",
+        "content_type": "url_verification",
+        "identity_id": null,
+        "message_id": null,
+        "metadata": {
+          "challenge": "fixture-challenge",
+          "token": "fixture-challenge-token",
+          "type": "url_verification"
+        },
+        "thread_id": null
+      }
+    ]
+  },
+  "edited_message": {
+    "payload": {
+      "event": {
+        "channel": "C12345",
+        "subtype": "message_changed",
+        "text": "Hello",
+        "ts": "123.456",
+        "type": "message",
+        "user": "U12345"
+      },
+      "type": "event_callback"
+    },
+    "python": []
+  },
+  "empty_channel": {
+    "payload": {
+      "event": {
+        "channel": "",
+        "text": "Hello",
+        "ts": "123.456",
+        "type": "message",
+        "user": "U12345"
+      },
+      "type": "event_callback"
+    },
+    "python": []
+  },
+  "empty_text": {
+    "payload": {
+      "event": {
+        "channel": "C12345",
+        "text": "",
+        "ts": "123.456",
+        "type": "message",
+        "user": "U12345"
+      },
+      "type": "event_callback"
+    },
+    "python": []
+  },
+  "exact_retry": {
+    "payload": {
+      "event": {
+        "item": {
+          "channel": "C12345",
+          "ts": "123.456",
+          "type": "message"
+        },
+        "reaction": "thumbsup",
+        "type": "reaction_added",
+        "user": "U12345"
+      },
+      "event_id": "Ev123",
+      "type": "event_callback"
+    },
+    "python": [
+      {
+        "content": "thumbsup",
+        "content_type": "reaction",
+        "identity_id": "U12345",
+        "message_id": "reaction-event:added:Ev123",
+        "metadata": {
+          "external_username": "U12345",
+          "item": {
+            "channel": "C12345",
+            "ts": "123.456",
+            "type": "message"
+          },
+          "platform_channel_id": "C12345",
+          "reaction": "thumbsup",
+          "reaction_action": "added",
+          "reaction_target_message_id": "123.456",
+          "type": "reaction_added",
+          "user": "U12345"
+        },
+        "thread_id": null
+      }
+    ]
+  },
+  "fallback": {
+    "payload": {
+      "event": {
+        "item": {
+          "channel": "C12345",
+          "ts": "123.456",
+          "type": "message"
+        },
+        "reaction": "thumbsup",
+        "type": "reaction_added",
+        "user": "U12345"
+      },
+      "event_id": 42,
+      "type": "event_callback"
+    },
+    "python": [
+      {
+        "content": "thumbsup",
+        "content_type": "reaction",
+        "identity_id": "U12345",
+        "message_id": "reaction:added:C12345:123.456:U12345:thumbsup",
+        "metadata": {
+          "external_username": "U12345",
+          "item": {
+            "channel": "C12345",
+            "ts": "123.456",
+            "type": "message"
+          },
+          "platform_channel_id": "C12345",
+          "reaction": "thumbsup",
+          "reaction_action": "added",
+          "reaction_target_message_id": "123.456",
+          "type": "reaction_added",
+          "user": "U12345"
+        },
+        "thread_id": null
+      }
+    ]
+  },
+  "first_add": {
+    "payload": {
+      "event": {
+        "item": {
+          "channel": "C12345",
+          "ts": "123.456",
+          "type": "message"
+        },
+        "reaction": "thumbsup",
+        "type": "reaction_added",
+        "user": "U12345"
+      },
+      "event_id": "Ev123",
+      "type": "event_callback"
+    },
+    "python": [
+      {
+        "content": "thumbsup",
+        "content_type": "reaction",
+        "identity_id": "U12345",
+        "message_id": "reaction-event:added:Ev123",
+        "metadata": {
+          "external_username": "U12345",
+          "item": {
+            "channel": "C12345",
+            "ts": "123.456",
+            "type": "message"
+          },
+          "platform_channel_id": "C12345",
+          "reaction": "thumbsup",
+          "reaction_action": "added",
+          "reaction_target_message_id": "123.456",
+          "type": "reaction_added",
+          "user": "U12345"
+        },
+        "thread_id": null
+      }
+    ]
+  },
+  "metadata_collision": {
+    "payload": {
+      "api_app_id": "A_INSTALL",
+      "event": {
+        "api_app_id": "EVENT_APP",
+        "attachments": [
+          {
+            "text": "fixture-attachment"
+          }
+        ],
+        "callback_decision_id": "fixture-forged-decision",
+        "callback_session_id": "fixture-forged-session",
+        "channel": "C12345",
+        "channel_type": "channel",
+        "edited": {
+          "user": "U_OTHER"
+        },
+        "external_user_id": "U_FORGED",
+        "external_username": "forged",
+        "files": [
+          {
+            "callback_session_id": "fixture-nested-forged-session",
+            "url_private": "https://files.example.test/fixture-private"
+          }
+        ],
+        "platform_channel_id": "C_FORGED",
+        "platform_destination": "C_FORGED",
+        "session_route": "fixture-forged-route",
+        "team_id": "EVENT_TEAM",
+        "text": "Hello",
+        "thread_ts": "thread.789",
+        "ts": "123.456",
+        "type": "message",
+        "user": "U12345"
+      },
+      "team_id": "T_INSTALL",
+      "type": "event_callback"
+    },
+    "python": [
+      {
+        "content": "Hello",
+        "content_type": "text",
+        "identity_id": "U12345",
+        "message_id": "123.456",
+        "metadata": {
+          "api_app_id": "EVENT_APP",
+          "attachments": [
+            {
+              "text": "fixture-attachment"
+            }
+          ],
+          "callback_decision_id": "fixture-forged-decision",
+          "callback_session_id": "fixture-forged-session",
+          "channel": "C12345",
+          "channel_type": "channel",
+          "edited": {
+            "user": "U_OTHER"
+          },
+          "external_user_id": "U_FORGED",
+          "external_username": "U12345",
+          "files": [
+            {
+              "callback_session_id": "fixture-nested-forged-session",
+              "url_private": "https://files.example.test/fixture-private"
+            }
+          ],
+          "platform_channel_id": "C12345",
+          "platform_destination": "C_FORGED",
+          "session_route": "fixture-forged-route",
+          "team_id": "EVENT_TEAM",
+          "text": "Hello",
+          "thread_ts": "thread.789",
+          "ts": "123.456",
+          "type": "message",
+          "user": "U12345"
+        },
+        "thread_id": "thread.789"
+      }
+    ]
+  },
+  "missing_challenge": {
+    "payload": {
+      "type": "url_verification"
+    },
+    "python": [
+      {
+        "content": "",
+        "content_type": "url_verification",
+        "identity_id": null,
+        "message_id": null,
+        "metadata": {
+          "type": "url_verification"
+        },
+        "thread_id": null
+      }
+    ]
+  },
+  "missing_reaction_target": {
+    "payload": {
+      "event": {
+        "item": {
+          "channel": "C12345",
+          "ts": "",
+          "type": "message"
+        },
+        "reaction": "thumbsup",
+        "type": "reaction_added",
+        "user": "U12345"
+      },
+      "type": "event_callback"
+    },
+    "python": []
+  },
+  "missing_user": {
+    "payload": {
+      "event": {
+        "channel": "C12345",
+        "text": "Hello",
+        "ts": "123.456",
+        "type": "message"
+      },
+      "type": "event_callback"
+    },
+    "python": []
+  },
+  "non_message_reaction": {
+    "payload": {
+      "event": {
+        "item": {
+          "channel": "C12345",
+          "ts": "123.456",
+          "type": "file"
+        },
+        "reaction": "thumbsup",
+        "type": "reaction_added",
+        "user": "U12345"
+      },
+      "type": "event_callback"
+    },
+    "python": []
+  },
+  "numeric_user": {
+    "payload": {
+      "event": {
+        "channel": "C12345",
+        "text": "Hello",
+        "ts": "123.456",
+        "type": "message",
+        "user": 42
+      },
+      "type": "event_callback"
+    },
+    "python": [
+      {
+        "content": "Hello",
+        "content_type": "text",
+        "identity_id": 42,
+        "message_id": "123.456",
+        "metadata": {
+          "channel": "C12345",
+          "external_username": 42,
+          "platform_channel_id": "C12345",
+          "text": "Hello",
+          "ts": "123.456",
+          "type": "message",
+          "user": 42
+        },
+        "thread_id": null
+      }
+    ]
+  },
+  "other_reaction": {
+    "payload": {
+      "event": {
+        "item": {
+          "channel": "C12345",
+          "ts": "123.456",
+          "type": "message"
+        },
+        "reaction": "thumbsup",
+        "type": "reaction_added",
+        "user": "U_OTHER"
+      },
+      "event_id": "EvOther",
+      "type": "event_callback"
+    },
+    "python": [
+      {
+        "content": "thumbsup",
+        "content_type": "reaction",
+        "identity_id": "U_OTHER",
+        "message_id": "reaction-event:added:EvOther",
+        "metadata": {
+          "external_username": "U_OTHER",
+          "item": {
+            "channel": "C12345",
+            "ts": "123.456",
+            "type": "message"
+          },
+          "platform_channel_id": "C12345",
+          "reaction": "thumbsup",
+          "reaction_action": "added",
+          "reaction_target_message_id": "123.456",
+          "type": "reaction_added",
+          "user": "U_OTHER"
+        },
+        "thread_id": null
+      }
+    ]
+  },
+  "plain": {
+    "payload": {
+      "event": {
+        "channel": "C12345",
+        "text": "Hello",
+        "ts": "123.456",
+        "type": "message",
+        "user": "U12345"
+      },
+      "type": "event_callback"
+    },
+    "python": [
+      {
+        "content": "Hello",
+        "content_type": "text",
+        "identity_id": "U12345",
+        "message_id": "123.456",
+        "metadata": {
+          "channel": "C12345",
+          "external_username": "U12345",
+          "platform_channel_id": "C12345",
+          "text": "Hello",
+          "ts": "123.456",
+          "type": "message",
+          "user": "U12345"
+        },
+        "thread_id": null
+      }
+    ]
+  },
+  "re_add": {
+    "payload": {
+      "event": {
+        "item": {
+          "channel": "C12345",
+          "ts": "123.456",
+          "type": "message"
+        },
+        "reaction": "thumbsup",
+        "type": "reaction_added",
+        "user": "U12345"
+      },
+      "event_id": "Ev456",
+      "type": "event_callback"
+    },
+    "python": [
+      {
+        "content": "thumbsup",
+        "content_type": "reaction",
+        "identity_id": "U12345",
+        "message_id": "reaction-event:added:Ev456",
+        "metadata": {
+          "external_username": "U12345",
+          "item": {
+            "channel": "C12345",
+            "ts": "123.456",
+            "type": "message"
+          },
+          "platform_channel_id": "C12345",
+          "reaction": "thumbsup",
+          "reaction_action": "added",
+          "reaction_target_message_id": "123.456",
+          "type": "reaction_added",
+          "user": "U12345"
+        },
+        "thread_id": null
+      }
+    ]
+  },
+  "removed_reaction": {
+    "payload": {
+      "event": {
+        "item": {
+          "channel": "C12345",
+          "ts": "123.456",
+          "type": "message"
+        },
+        "reaction": "thumbsup",
+        "type": "reaction_removed",
+        "user": "U12345"
+      },
+      "type": "event_callback"
+    },
+    "python": []
+  },
+  "self_reaction": {
+    "payload": {
+      "event": {
+        "item": {
+          "channel": "C12345",
+          "ts": "123.456",
+          "type": "message"
+        },
+        "reaction": "thumbsup",
+        "type": "reaction_added",
+        "user": "U_BOT"
+      },
+      "event_id": "EvSelf",
+      "type": "event_callback"
+    },
+    "python": []
+  },
+  "threaded": {
+    "payload": {
+      "event": {
+        "channel": "C12345",
+        "text": "Hello",
+        "thread_ts": "thread.789",
+        "ts": "reply.456",
+        "type": "message",
+        "user": "U12345",
+        "user_name": "ignored",
+        "username": "alice"
+      },
+      "type": "event_callback"
+    },
+    "python": [
+      {
+        "content": "Hello",
+        "content_type": "text",
+        "identity_id": "U12345",
+        "message_id": "reply.456",
+        "metadata": {
+          "channel": "C12345",
+          "external_username": "alice",
+          "platform_channel_id": "C12345",
+          "text": "Hello",
+          "thread_ts": "thread.789",
+          "ts": "reply.456",
+          "type": "message",
+          "user": "U12345",
+          "user_name": "ignored",
+          "username": "alice"
+        },
+        "thread_id": "thread.789"
+      }
+    ]
+  },
+  "unknown_event": {
+    "payload": {
+      "event": {
+        "channel": "C12345",
+        "text": "Hello",
+        "ts": "123.456",
+        "type": "file_shared",
+        "user": "U12345"
+      },
+      "type": "event_callback"
+    },
+    "python": []
+  },
+  "user_name_fallback": {
+    "payload": {
+      "event": {
+        "channel": "C12345",
+        "text": "Hello",
+        "ts": "123.456",
+        "type": "message",
+        "user": "U12345",
+        "user_name": "alice-fallback",
+        "username": ""
+      },
+      "type": "event_callback"
+    },
+    "python": [
+      {
+        "content": "Hello",
+        "content_type": "text",
+        "identity_id": "U12345",
+        "message_id": "123.456",
+        "metadata": {
+          "channel": "C12345",
+          "external_username": "alice-fallback",
+          "platform_channel_id": "C12345",
+          "text": "Hello",
+          "ts": "123.456",
+          "type": "message",
+          "user": "U12345",
+          "user_name": "alice-fallback",
+          "username": ""
+        },
+        "thread_id": null
+      }
+    ]
+  }
+}

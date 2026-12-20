@@ -15,7 +15,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::annotations::{ClaimedWrite, ClaimedWriteError};
-use super::claims::{ClaimAuthorityRefusal, require_claim_authority_locked, session_role};
+use super::claims::{
+    ClaimAuthorityRefusal, ClaimedTransition, require_claim_authority_locked, session_role,
+};
 use super::update::OPERATOR_DEFINITION;
 use super::{WriteError, column};
 
@@ -150,7 +152,7 @@ async fn session_facts(
 async fn role(tx: &Transaction<'_>, session: Uuid) -> Result<Option<String>, WriteError> {
     Ok(session_role(tx, session)
         .await
-        .map_err(|error| WriteError::PolicyUnavailable(error.to_string()))?
+        .map_err(|_| WriteError::DefinitionUnavailable)?
         .filter(|role| !role.is_empty()))
 }
 
@@ -167,7 +169,7 @@ async fn removal_grant(
             Ok(definition.map(|definition| definition.body.holds(REMOVE_SECURITY_REVIEW)))
         }
         Err(FencedReadError::Invalid) => Ok(None),
-        Err(error) => Err(WriteError::PolicyUnavailable(error.to_string())),
+        Err(_) => Err(WriteError::DefinitionUnavailable),
     }
 }
 
@@ -277,9 +279,10 @@ pub(crate) async fn storage_rule(
 }
 
 /// `add_label` or `remove_label` (`_lifecycle_labels.py:22-90`, `_lifecycle.py:235-269`) of
-/// `label` by `write`'s caller, in one transaction: the claim authority check and its first lock,
-/// the tool's rules, storage's removal rule for a removal, then the write. Adding a label the
-/// task has, or removing one it lacks, changes nothing, `updated_at` included.
+/// `label` by `write`'s caller, in one transaction: the claim authority check behind its locks and
+/// the caller's session row, the tool's rules, storage's removal rule for a removal, then the
+/// write. Adding a label the task has, or removing one it lacks, changes nothing, `updated_at`
+/// included.
 pub(crate) async fn change_label(
     pool: &Pool,
     write: &ClaimedWrite,
@@ -287,6 +290,20 @@ pub(crate) async fn change_label(
     add: bool,
 ) -> Result<Result<(), LabelRefusal>, ClaimedWriteError> {
     pool.transaction(None, async |tx| {
+        // The authority check may hold the caller's session variables, and the rules below lock
+        // the caller's session row. An edit record locks the session before its variables, so the
+        // session row is locked first here too, after the transition lock and the task row as
+        // `update_checked` orders them.
+        if let Some(caller) = write.caller {
+            tx.acquire_lock(&ClaimedTransition).await?;
+            tx.query_opt(
+                "SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE",
+                &[&write.task_id],
+            )
+            .await?;
+            tx.query_opt("SELECT 1 FROM sessions WHERE id = $1 FOR SHARE", &[&caller])
+                .await?;
+        }
         require_claim_authority_locked(
             tx,
             write.project_id,

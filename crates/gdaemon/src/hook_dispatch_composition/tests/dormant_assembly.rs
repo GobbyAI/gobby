@@ -1,5 +1,6 @@
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_sessions::activity_pulse::ActivityPulse;
+use gobby_sessions::transcripts::paths::TranscriptFolders;
 use tokio::sync::Semaphore;
 
 use super::{
@@ -67,6 +68,7 @@ fn dormant_dispatch_composes_all_opted_in_owners() -> anyhow::Result<()> {
     });
     std::fs::write(&transcript, format!("{failure}\n"))?;
     let path = transcript.to_str().expect("fixture uses a UTF-8 path");
+    let folders = TranscriptFolders::new(&root, None);
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -185,7 +187,7 @@ fn dormant_dispatch_composes_all_opted_in_owners() -> anyhow::Result<()> {
                     delivery_event.data.insert("tool_input".into(), json!({"session_id": FOREIGN_SESSION}));
                 }
                 let response = composition.dispatch_with_owners(
-                    &mut manager,
+                    &manager,
                     AdmittedDelivery {
                         event: &mut delivery_event,
                         receipt_delivery_id: None,
@@ -203,6 +205,7 @@ fn dormant_dispatch_composes_all_opted_in_owners() -> anyhow::Result<()> {
                         activity_pulse: &pulse,
                         native_bindings: &reads,
                         activation: &activation,
+                        transcript_folders: &folders,
                         test_discovery: None,
                     },
                 ).await;
@@ -282,7 +285,7 @@ fn dormant_dispatch_composes_all_opted_in_owners() -> anyhow::Result<()> {
                 post.metadata.insert("_native_hook_type".into(), json!("PostToolUse"));
                 post.data.insert("verification_execution_id".into(), json!(execution));
                 let response = composition.dispatch_with_owners(
-                    &mut manager,
+                    &manager,
                     AdmittedDelivery {
                         event: &mut post,
                         receipt_delivery_id: None,
@@ -300,6 +303,7 @@ fn dormant_dispatch_composes_all_opted_in_owners() -> anyhow::Result<()> {
                         activity_pulse: &pulse,
                         native_bindings: &reads,
                         activation: &activation,
+                        transcript_folders: &folders,
                         test_discovery: None,
                     },
                 ).await?;

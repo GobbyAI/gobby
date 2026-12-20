@@ -14,6 +14,8 @@ use crate::pipeline::{
     },
 };
 
+mod overlap;
+
 struct Reader(Mutex<VecDeque<(BoundaryQuery, Option<BoundaryScan>)>>);
 
 impl Reader {
@@ -77,7 +79,7 @@ fn compaction_lifecycle_holds_then_replays_before_settling_event() {
     let cases = manager_cases();
     let expected = &cases["compaction"];
     let mut held_kinds = Vec::new();
-    let mut manager = CompactionOwnership::default();
+    let manager = CompactionOwnership::default();
     let clock = OffsetDateTime::UNIX_EPOCH;
     let reader = Reader::new([
         (BoundaryQuery::Newest, scan("old", false)),
@@ -127,7 +129,7 @@ fn compaction_lifecycle_holds_then_replays_before_settling_event() {
 #[test]
 fn compaction_manual_precompact_routes_once_and_suppresses_held_pre() {
     use HookEventType::*;
-    let mut manager = CompactionOwnership::default();
+    let manager = CompactionOwnership::default();
     let clock = OffsetDateTime::UNIX_EPOCH;
     let reader = Reader::new([
         (BoundaryQuery::Newest, scan("old", false)),
@@ -165,7 +167,7 @@ fn compaction_manual_precompact_routes_once_and_suppresses_held_pre() {
 
 #[test]
 fn compaction_unknown_baseline_retries_unreadable_and_floors_millisecond() {
-    let mut manager = CompactionOwnership::default();
+    let manager = CompactionOwnership::default();
     let start_at = OffsetDateTime::UNIX_EPOCH + Duration::microseconds(1_234);
     let since = OffsetDateTime::UNIX_EPOCH + Duration::milliseconds(1);
     let reader = Reader::new([
@@ -199,7 +201,7 @@ fn compaction_unknown_baseline_retries_unreadable_and_floors_millisecond() {
 
 #[test]
 fn compaction_grace_restarts_on_start_and_readable_empty_expires() {
-    let mut manager = CompactionOwnership::default();
+    let manager = CompactionOwnership::default();
     let start_at = OffsetDateTime::UNIX_EPOCH;
     let reader = Reader::new([
         (BoundaryQuery::Newest, scan("old", false)),
@@ -282,7 +284,7 @@ fn compaction_remote_same_path_never_reads_hub_transcript() {
     let fixture = Fixture(path);
     file.write_all(b"{\"subtype\":\"compact_boundary\",\"uuid\":\"new\",\"timestamp\":\"1970-01-01T00:00:00Z\"}\n").unwrap();
     drop(file);
-    let mut manager = CompactionOwnership::default();
+    let manager = CompactionOwnership::default();
     let clock = OffsetDateTime::UNIX_EPOCH;
     let reader = Reader::new([]);
     let remote = EpochScope::Remote("c2b817b1-c444-4748-aa6d-c817ffa76a9e".parse().unwrap());
@@ -395,7 +397,7 @@ fn guarded_session_transcript_settles_only_local_regular_files() {
             reader: SessionTranscriptReader::new(&row, local_machine, &roots),
             calls: AtomicUsize::new(0),
         };
-        let mut manager = CompactionOwnership::default();
+        let manager = CompactionOwnership::default();
         let hook = |kind, trigger| {
             let mut hook = event(kind, trigger);
             hook.data.insert("transcript_path".into(), json!(path));

@@ -22,6 +22,10 @@ use super::row::RowError;
 use super::{Pool, PoolError};
 use crate::write_fence::{self, StaleAuthority, WriteFence};
 
+mod bounded_scope;
+
+pub use bounded_scope::BoundedScope;
+
 /// A synchronous after-commit callback. One that needs database work signals
 /// an async task (a channel send or `Notify`) instead of blocking a worker.
 type Callback = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;

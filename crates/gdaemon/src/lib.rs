@@ -88,7 +88,10 @@ pub mod state;
 #[cfg(unix)]
 mod state_services;
 #[cfg(unix)]
+pub mod task_candidates;
+#[cfg(unix)]
 pub mod task_checkout_probe;
+pub mod task_session_activity;
 #[cfg(unix)]
 mod terminal_tools;
 #[cfg(unix)]

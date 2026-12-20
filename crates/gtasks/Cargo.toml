@@ -27,7 +27,7 @@ schemars = "1.2"
 serde = "1"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.11"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
 toml = "1"
 tracing = "0.1"
@@ -95,6 +95,10 @@ name = "write_ops"
 path = "tests/write_ops.rs"
 
 [[test]]
+name = "backup_replay"
+path = "tests/backup_replay.rs"
+
+[[test]]
 name = "write_annotation_tools"
 path = "tests/write_annotation_tools.rs"
 
@@ -113,3 +117,11 @@ path = "tests/close_decision.rs"
 [[test]]
 name = "close_snapshot"
 path = "tests/close_snapshot.rs"
+
+[[test]]
+name = "landing_freeze"
+path = "tests/landing_freeze.rs"
+
+[[test]]
+name = "landing_freeze_tool"
+path = "tests/landing_freeze_tool.rs"

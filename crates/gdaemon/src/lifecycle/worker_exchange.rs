@@ -10,7 +10,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -180,8 +180,8 @@ pub enum Request<C = WorkerLink> {
     ReadOnly(ReadOnlyRequest),
     /// A lent sequence, held to [`LEND_DEADLINE`] as a whole.
     Lend(Lend<C>),
-    /// A lent sequence for a caller whose credential is not yet proven, held to
-    /// [`UNADMITTED_BOUND`] as a whole.
+    /// A lent sequence for a caller whose credential is not yet proven, or for a composer op,
+    /// held to [`UNADMITTED_BOUND`] as a whole.
     Unadmitted(Unadmitted<C>),
 }
 
@@ -260,11 +260,22 @@ fn mark_retired(state: &SharedState) -> bool {
     first
 }
 
+/// Holds a frame's id as the one in flight until the driver is done with the frame or its task
+/// ends. A caller that goes away does not end it.
+struct OnLink(Arc<AtomicU64>);
+
+impl Drop for OnLink {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::SeqCst);
+    }
+}
+
 /// A cloneable handle to one generation's exchange.
 pub struct ExchangeClient<C = WorkerLink> {
     generation: u64,
     queue: mpsc::Sender<Item<C>>,
     state: SharedState,
+    in_flight: Arc<AtomicU64>,
     #[cfg(test)]
     read_only_ops: &'static [&'static str],
 }
@@ -275,6 +286,7 @@ impl<C> Clone for ExchangeClient<C> {
             generation: self.generation,
             queue: self.queue.clone(),
             state: Arc::clone(&self.state),
+            in_flight: Arc::clone(&self.in_flight),
             #[cfg(test)]
             read_only_ops: self.read_only_ops,
         }
@@ -290,6 +302,11 @@ impl<C> ExchangeClient<C> {
     /// Whether this client's exchange still admits requests.
     pub fn is_open(&self) -> bool {
         read(&self.state) == ExchangeState::Open
+    }
+
+    /// The frame now on the link, if any. Its id is never reused within this generation.
+    pub(crate) fn frame_in_flight(&self) -> Option<u64> {
+        Some(self.in_flight.load(Ordering::SeqCst)).filter(|id| *id != 0)
     }
 
     #[cfg(test)]
@@ -488,6 +505,9 @@ struct Core<C> {
     retire: mpsc::UnboundedSender<Retire>,
     /// The generation's stop fence, checked at each dispatch.
     fence: StopFlag,
+    /// Frames begun, and the id of the one in flight, or 0.
+    frames: u64,
+    in_flight: Arc<AtomicU64>,
 }
 
 impl<C> Core<C> {
@@ -678,7 +698,12 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
                 (sequence.into_lend()(channel, session), UNADMITTED_BOUND)
             }
         };
+        core.frames += 1;
+        core.in_flight.store(core.frames, Ordering::SeqCst);
+        let on_link = OnLink(Arc::clone(&core.in_flight));
         let flight = core.fly(call, dispatched_at + deadline).await;
+        // Before the reply, so its receiver never reads a finished frame as in flight.
+        drop(on_link);
         let received_at = Instant::now();
         // The retire cause, when the outcome is ambiguous.
         let (outcome, retire) = match flight {
@@ -739,6 +764,7 @@ impl ExchangeDriver {
     ) -> (Self, ExchangeClient<C>) {
         let generation = session.generation();
         let state: SharedState = Arc::new(Mutex::new(ExchangeState::Open));
+        let in_flight = Arc::new(AtomicU64::new(0));
         let (queue, requests) = mpsc::channel(QUEUE_DEPTH);
         let (control, controls) = watch::channel(Control::Run);
         let task = Task {
@@ -751,6 +777,8 @@ impl ExchangeDriver {
                 state: Arc::clone(&state),
                 retire: retire.clone(),
                 fence,
+                frames: 0,
+                in_flight: Arc::clone(&in_flight),
             },
         };
         let task = tokio::spawn(task.run());
@@ -758,6 +786,7 @@ impl ExchangeDriver {
             generation,
             queue,
             state: Arc::clone(&state),
+            in_flight,
             #[cfg(test)]
             read_only_ops: READ_ONLY_OPS,
         };

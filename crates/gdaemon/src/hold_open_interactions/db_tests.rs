@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::{NewInteraction, PendingContext, PendingInteractionStore};
 
-const SESSION: Uuid = Uuid::from_u128(0x1111_1111_1111_4111_8111_1111_1111_1111);
+pub(super) const SESSION: Uuid = Uuid::from_u128(0x1111_1111_1111_4111_8111_1111_1111_1111);
 const OTHER_SESSION: Uuid = Uuid::from_u128(0x3333_3333_3333_4333_8333_3333_3333_3333);
 
 /// baseline.sql `pending_interactions` with both of its indexes.
@@ -29,9 +29,10 @@ const TABLE: &str = "CREATE TABLE pending_interactions ( \
     CREATE INDEX idx_pending_interactions_session ON pending_interactions \
     USING btree (session_id, status);";
 
-struct Fixture {
-    admin: Client,
-    store: Arc<PendingInteractionStore>,
+pub(super) struct Fixture {
+    pub(super) admin: Client,
+    pub(super) pool: Arc<Pool>,
+    pub(super) store: Arc<PendingInteractionStore>,
     schema: String,
     database_url: String,
     admin_pid: i32,
@@ -39,7 +40,7 @@ struct Fixture {
 
 impl Fixture {
     /// The isolated test hub. An unset or refused `DATABASE_URL` fails the row; no row skips.
-    async fn new() -> Result<Self> {
+    pub(super) async fn new() -> Result<Self> {
         let database_url = database_url_for_tests()?;
         let config: tokio_postgres::Config = database_url.parse()?;
         anyhow::ensure!(
@@ -65,17 +66,18 @@ impl Fixture {
             .await?;
         let separator = if database_url.contains('?') { '&' } else { '?' };
         let scoped = format!("{database_url}{separator}options=-csearch_path%3D{schema}");
-        let pool = Pool::build(
+        let pool = Arc::new(Pool::build(
             &scoped,
             PoolSettings {
                 max_size: 4,
                 application_name: "gobby-gdaemon-pending-interactions-test".to_owned(),
                 acquire_timeout: Duration::from_secs(5),
             },
-        )?;
+        )?);
         Ok(Self {
             admin,
-            store: PendingInteractionStore::new(Arc::new(pool)),
+            store: PendingInteractionStore::new(Arc::clone(&pool)),
+            pool,
             schema,
             database_url,
             admin_pid,
@@ -83,7 +85,10 @@ impl Fixture {
     }
 
     /// `(status, decision, response_json, resolved_at IS NOT NULL)` of one row.
-    async fn row(&self, id: Uuid) -> Result<(String, Option<String>, Option<Value>, bool)> {
+    pub(super) async fn row(
+        &self,
+        id: Uuid,
+    ) -> Result<(String, Option<String>, Option<Value>, bool)> {
         let row = self
             .admin
             .query_one(
@@ -100,7 +105,12 @@ impl Fixture {
         ))
     }
 
-    async fn create(&self, session_id: Uuid, kind: &str, timeout_seconds: u32) -> Result<Uuid> {
+    pub(super) async fn create(
+        &self,
+        session_id: Uuid,
+        kind: &str,
+        timeout_seconds: u32,
+    ) -> Result<Uuid> {
         let payload = json!({"tool_name": "Bash", "arguments": {"command": "ls"}});
         self.store
             .create(NewInteraction {
@@ -328,8 +338,9 @@ impl std::io::Write for Captured {
     }
 }
 
-/// H2: a timeout whose expire fails still wakes the waiter with timeout, and its log line
-/// names the interaction id and never the payload.
+/// H2: a timeout whose expire fails still wakes the waiter with timeout. Its log line is fixed
+/// text and the interaction id, never the payload and never the database error, whose text can
+/// name the hub's address.
 #[tokio::test]
 async fn serial_db_failed_timeout_expire_wakes_and_logs_no_payload() -> Result<()> {
     const SENTINEL: &str = "sentinel-payload-7f3a";
@@ -370,10 +381,12 @@ async fn serial_db_failed_timeout_expire_wakes_and_logs_no_payload() -> Result<(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let logs = String::from_utf8(bytes)?;
+    let warning =
+        format!("pending interaction timeout could not expire its row interaction_id={id}");
     assert!(
         logs.lines()
-            .any(|line| line.contains("WARN") && line.contains(&id.to_string())),
-        "the failed expire is logged with its interaction id"
+            .any(|line| line.contains("WARN") && line.ends_with(&warning)),
+        "the failed expire is logged as fixed text ending with its interaction id"
     );
     assert!(!logs.contains(SENTINEL), "no log line carries the payload");
     Ok(())

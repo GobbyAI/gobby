@@ -27,14 +27,16 @@ use crate::mcp::cancel::{
     CallEntry, EntryCall, InProcessCall, Registry as CancelRegistry, Upstream,
 };
 use crate::mcp::dispatch::ToolScopeEvaluation;
-use crate::mcp::in_process::memory::MemoryWriteFamily;
+use crate::mcp::in_process::memory::{MemoryToolsFamily, MemoryWriteFamily};
 use crate::mcp::in_process::review_learning::ReviewLearningFamily;
 use crate::mcp::in_process::{
     DecisionsFamily, VerifiedScopeCaller, bind_daemon_owned_step, bind_native_dispatch, dispatch,
     dispatch_memory_write, dispatch_tool_scope, memory_write_policy, shared_dispatch,
 };
 use crate::mcp::intercept::{self, Interception};
-use crate::mcp::registry_hook::{NativeToolsSlot, fill_native_tools};
+use crate::mcp::registry_hook::{
+    NativeToolsSlot, ServeDeps, fill_native_tools, production_registry,
+};
 use crate::mcp::resolve::{AliasTable, PROXY_NAMESPACE};
 use crate::mcp::runtime::{self, NativeRuntime};
 use crate::mcp::session::OwnerKey;
@@ -1279,6 +1281,72 @@ async fn review_learning_routes_to_memory_handlers_only_when_selected_native() {
     );
 }
 
+/// Production's Memory binds no records and no dream service, so each tool a harness selects
+/// Native refuses, through the gateway's own policy pass, without a store to reach.
+#[tokio::test]
+async fn production_memory_tools_refuse_when_selected_native_while_unbound() {
+    const SERVER: &str = "gobby-memory";
+    let registry = || {
+        let mut services = Extensions::new();
+        let mut deps = ServeDeps {
+            composer_release: None,
+            pool: Arc::new(failing_pool()),
+            services: &mut services,
+            #[cfg(unix)]
+            worker_ops: crate::lifecycle::worker_ops::WorkerOps::new(watch::channel(None).1),
+        };
+        production_registry(&mut deps).expect("compose the production registry")
+    };
+    assert_eq!(
+        registry().tools(SERVER).count(),
+        descriptors().len(),
+        "production registers every Memory tool"
+    );
+
+    for descriptor in descriptors() {
+        let tool = descriptor.name;
+        // Every required Memory argument is a string, and one is an enum: the call must pass the
+        // gateway's argument check to reach the handler.
+        let arguments = descriptor.input_schema["required"]
+            .as_array()
+            .expect("required arguments")
+            .iter()
+            .map(|name| {
+                let name = name.as_str().expect("argument name").to_owned();
+                let value = descriptor.input_schema["properties"][&name]["enum"]
+                    .get(0)
+                    .cloned()
+                    .unwrap_or_else(|| json!("00000000-0000-4000-8000-000000000001"));
+                (name, value)
+            })
+            .collect();
+        let answer = call_registry_entry(
+            registry(),
+            CanonicalCall {
+                server: SERVER.into(),
+                tool: tool.into(),
+                arguments,
+            },
+            Backend::Native,
+            Arc::new(UnusedUpstream),
+        )
+        .await;
+        let expected = if MemoryFamily::dream_tool_read_only(tool).is_some() {
+            json!({"success": false, "error": "memory dream coordinator is unavailable"})
+        } else {
+            json!({
+                "success": false,
+                "error": "Memory tools are not active",
+                "error_code": "unavailable",
+                "server_name": SERVER,
+                "tool_name": tool,
+                "fallback_suggestions": [],
+            })
+        };
+        assert_eq!(answer, expected, "{tool}");
+    }
+}
+
 async fn stored_memory(hub: &Hub, memory_id: &Value) -> Option<Value> {
     let memory_id = memory_id
         .as_str()
@@ -1293,6 +1361,32 @@ async fn stored_memory(hub: &Hub, memory_id: &Value) -> Option<Value> {
         .await
         .expect("read isolated memory row")
         .map(|row| row.get(0))
+}
+
+#[tokio::test]
+async fn native_memory_gateway_answers_the_recorded_get_memory() {
+    const RECORDED_PROJECT: &str = "104d557a-790e-509b-9c4d-7123a700d558";
+    let hub = Hub::open().await.expect("isolated test hub");
+    let (memory, _pool) = memory_gateway_store(&hub).await;
+    // The registered family borrows its Memory for the life of the daemon.
+    let memory: &'static Arc<MemoryFamily> = Box::leak(Box::new(memory));
+    hub.client
+        .batch_execute(&memory_seed!("get_memory_ok").replace(RECORDED_PROJECT, PROJECT))
+        .await
+        .expect("seed the recorded Memory row under the admitted project");
+    let (mut call, expected) = recorded_memory_call(
+        &memory_recording!("get_memory_ok").replace(RECORDED_PROJECT, PROJECT),
+    );
+    call.arguments.insert("session_id".into(), json!(SESSION));
+    let id = call.arguments["memory_id"].clone();
+    let registry = ToolRegistry::new(vec![Box::new(MemoryToolsFamily::new(memory))])
+        .expect("construct the Memory tools registry");
+
+    let answer =
+        call_registry_entry(registry, call, Backend::Native, Arc::new(UnusedUpstream)).await;
+    assert_eq!(answer, expected["result"]);
+    let row = stored_memory(&hub, &id).await.expect("stored row");
+    assert_eq!(row["access_count"], 1);
 }
 
 #[tokio::test]
@@ -2717,8 +2811,8 @@ impl StepRun {
 }
 
 /// A restricted step's local create of content a live global row of `owner` holds leaves
-/// that row as it was and lands its own local row in the run project.
-async fn restricted_create_beside_a_global_duplicate(run: &StepRun, owner: Uuid) {
+/// that row as it was. Returns the step's own local row.
+async fn restricted_create_beside_a_global_duplicate(run: &StepRun, owner: Uuid) -> Value {
     let entry = run.restricted_entry().await;
     let (session, project) = (run.session.to_string(), run.project());
     let content = "Content a global memory already holds.";
@@ -2760,8 +2854,8 @@ async fn restricted_create_beside_a_global_duplicate(run: &StepRun, owner: Uuid)
         .iter()
         .find(|row| row["id"] == reply["memory"]["id"])
         .unwrap_or_else(|| panic!("the step's own row; reply {reply}"));
-    assert_eq!(created["project_id"], json!(project), "the run project");
     assert_eq!(created["is_global"], json!(false), "a local row");
+    created.clone()
 }
 
 #[tokio::test]
@@ -2769,7 +2863,12 @@ async fn a_restricted_step_create_leaves_a_foreign_global_duplicate_alone() {
     let Some(run) = StepRun::open().await else {
         return;
     };
-    restricted_create_beside_a_global_duplicate(&run, run.hub.other_project).await;
+    let created = restricted_create_beside_a_global_duplicate(&run, run.hub.other_project).await;
+    assert_eq!(
+        created["project_id"],
+        json!(run.project()),
+        "the run project"
+    );
 }
 
 #[tokio::test]
@@ -2777,7 +2876,12 @@ async fn a_restricted_step_create_leaves_its_projects_global_duplicate_alone() {
     let Some(run) = StepRun::open().await else {
         return;
     };
-    restricted_create_beside_a_global_duplicate(&run, run.hub.project).await;
+    let created = restricted_create_beside_a_global_duplicate(&run, run.hub.project).await;
+    assert_eq!(
+        created["project_id"],
+        json!(run.project()),
+        "the run project"
+    );
 }
 
 #[tokio::test]

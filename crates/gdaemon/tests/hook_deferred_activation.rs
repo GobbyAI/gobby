@@ -1163,6 +1163,7 @@ fn deferred_activation_carries_the_delivery_binding() -> Result<()> {
         project_id: uuid(PROJECT)?,
         source: "grok".into(),
         external_id: "admitted-external".into(),
+        agent_matches: false,
     };
     for binding in [Some(&admitted), None] {
         let mut work = event(HookEventType::BeforeTool, json!({"tool_name": "Read"}));

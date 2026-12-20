@@ -1,18 +1,21 @@
 pub(crate) mod admission;
 mod graph_reads;
+mod query;
 mod writes;
 
 use std::sync::{Arc, OnceLock};
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
-    http::{StatusCode, Uri},
+    extract::{Path, State},
+    http::{Method, StatusCode, Uri},
+    middleware,
     routing::get,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use self::query::Fields;
 use crate::{
     search::Search,
     store::{ListFilter, MemoryLookup, MemoryStore, MemoryType, Visibility},
@@ -25,20 +28,59 @@ const SEARCH: &str = "/api/memories/search";
 type StoreState = Arc<OnceLock<MemoryStore>>;
 type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
-pub(crate) fn record_request(uri: &Uri) -> bool {
-    if uri.path() == PREFIX {
-        return Query::<ListQuery>::try_from_uri(uri).is_ok();
-    }
-    if uri.path() == SEARCH {
-        return Query::<SearchQuery>::try_from_uri(uri).is_ok();
-    }
-    let member = uri
-        .path()
-        .strip_prefix(PREFIX)
-        .and_then(|suffix| suffix.strip_prefix('/'))
-        .is_some_and(|id| !id.is_empty() && !id.contains('/') && !matches!(id, "graph" | "search"));
-    member && Query::<ProjectQuery>::try_from_uri(uri).is_ok()
+/// Which of the 11 record rows a method and path name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Row {
+    List,
+    Search,
+    Stats,
+    One,
+    Write,
 }
+
+/// The record row a method and path name, if any. A first segment that names another
+/// memory route is a literal, never a record id, whatever the method.
+pub(crate) fn record_row(method: &Method, path: &str) -> Option<Row> {
+    let read = *method == Method::GET;
+    match path {
+        PREFIX if read => return Some(Row::List),
+        PREFIX if *method == Method::POST => return Some(Row::Write),
+        SEARCH if read => return Some(Row::Search),
+        STATS if read => return Some(Row::Stats),
+        _ => {}
+    }
+    let tail = path.strip_prefix(PREFIX)?.strip_prefix('/')?;
+    let (id, action) = match tail.split_once('/') {
+        Some((id, action)) => (id, Some(action)),
+        None => (tail, None),
+    };
+    if id.is_empty() || LITERALS.contains(&id) {
+        return None;
+    }
+    match (method, action) {
+        (&Method::GET, None) => Some(Row::One),
+        (&Method::PUT | &Method::DELETE, None) => Some(Row::Write),
+        (&Method::POST, Some("restore" | "promote" | "demote" | "move")) => Some(Row::Write),
+        _ => None,
+    }
+}
+
+/// Whether the request is a record row. The family answers every record row; a read whose
+/// query fails Python's validation gets Python's 422 (`query.rs`).
+pub(crate) fn record_request(method: &Method, uri: &Uri) -> bool {
+    record_row(method, uri.path()).is_some()
+}
+
+/// The first segments of the other memory routes under the prefix.
+const LITERALS: [&str; 7] = [
+    "graph",
+    "search",
+    "stats",
+    "reconcile",
+    "invalidate",
+    "embeddings",
+    "crossrefs",
+];
 
 pub(crate) fn router<S: Clone + Send + Sync + 'static>(state: StoreState) -> Router<S> {
     Router::new()
@@ -46,30 +88,54 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(state: StoreState) -> Rou
         .route(STATS, get(stats))
         .route(SEARCH, get(search))
         .route("/api/memories/{memory_id}", get(one))
+        .route_layer(middleware::from_fn(admission::admit_read))
         .merge(writes::router())
         .merge(graph_reads::router())
         .with_state(state)
 }
 
+/// The graph reads' project selector (`graph_reads.rs`).
 #[derive(Deserialize)]
 struct ProjectQuery {
     project_id: Option<String>,
 }
 
-#[derive(Deserialize)]
+/// The `project_id` of stats and one, which never fails validation.
+fn project_query(uri: &Uri) -> Option<String> {
+    Fields::of(uri).string("project_id")
+}
+
 struct ListQuery {
     project_id: Option<String>,
     memory_type: Option<MemoryType>,
     limit: Option<i64>,
     offset: Option<i64>,
+    visibility: Visibility,
     tags_all: Option<String>,
     tags_any: Option<String>,
     tags_none: Option<String>,
-    #[serde(default)]
-    visibility: Visibility,
 }
 
-async fn list(State(state): State<StoreState>, Query(query): Query<ListQuery>) -> Reply {
+impl ListQuery {
+    /// Python's `list_memories` signature order; the tag filters (#26683) never fail.
+    fn parse(uri: &Uri) -> Result<Self, (StatusCode, Json<Value>)> {
+        let mut fields = Fields::of(uri);
+        let query = Self {
+            project_id: fields.string("project_id"),
+            memory_type: fields.memory_type(),
+            limit: fields.int("limit"),
+            offset: fields.int("offset"),
+            visibility: fields.visibility(),
+            tags_all: fields.string("tags_all"),
+            tags_any: fields.string("tags_any"),
+            tags_none: fields.string("tags_none"),
+        };
+        fields.finish().map(|()| query)
+    }
+}
+
+async fn list(State(state): State<StoreState>, uri: Uri) -> Reply {
+    let query = ListQuery::parse(&uri)?;
     let store = state.get().ok_or_else(unavailable)?;
     store
         .list_with_tags(
@@ -99,14 +165,11 @@ fn parse_tags(value: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-async fn one(
-    State(state): State<StoreState>,
-    Path(id): Path<String>,
-    Query(query): Query<ProjectQuery>,
-) -> Reply {
+async fn one(State(state): State<StoreState>, Path(id): Path<String>, uri: Uri) -> Reply {
+    let project_id = project_query(&uri);
     let store = state.get().ok_or_else(unavailable)?;
     match store
-        .get_live_reference(&id, query.project_id.as_deref())
+        .get_live_reference(&id, project_id.as_deref())
         .await
         .map_err(|_| internal_error())?
     {
@@ -118,16 +181,16 @@ async fn one(
     }
 }
 
-async fn stats(State(state): State<StoreState>, Query(query): Query<ProjectQuery>) -> Reply {
+async fn stats(State(state): State<StoreState>, uri: Uri) -> Reply {
+    let project_id = project_query(&uri);
     let store = state.get().ok_or_else(unavailable)?;
     store
-        .stats(query.project_id.as_deref())
+        .stats(project_id.as_deref())
         .await
         .map(Json)
         .map_err(|_| internal_error())
 }
 
-#[derive(Deserialize)]
 struct SearchQuery {
     q: String,
     project_id: Option<String>,
@@ -135,7 +198,22 @@ struct SearchQuery {
     limit: Option<i64>,
 }
 
-async fn search(State(state): State<StoreState>, Query(query): Query<SearchQuery>) -> Reply {
+impl SearchQuery {
+    /// Python's `search_memories` signature order.
+    fn parse(uri: &Uri) -> Result<Self, (StatusCode, Json<Value>)> {
+        let mut fields = Fields::of(uri);
+        let query = Self {
+            q: fields.required("q"),
+            project_id: fields.string("project_id"),
+            memory_type: fields.memory_type(),
+            limit: fields.int("limit"),
+        };
+        fields.finish().map(|()| query)
+    }
+}
+
+async fn search(State(state): State<StoreState>, uri: Uri) -> Reply {
+    let query = SearchQuery::parse(&uri)?;
     let store = state.get().ok_or_else(unavailable)?;
     let results = crate::search::search(
         store,

@@ -26,7 +26,7 @@ use axum::{
     http::{Method, request::Parts},
 };
 use gobby_core::{
-    admission::{Admission, BrowserScope, Caller, ObjectScope},
+    admission::{Admission, BrowserScope, ObjectScope},
     family::{
         FamilyContext,
         lifecycle::{Activation, FamilyMode, HookError},
@@ -294,6 +294,10 @@ impl MemoryFamily {
             let store = self.state().get().filter(|_| self.records_bound)?;
             return Some(mcp::surface::surface_memories(store, context, &arguments).await);
         }
+        if tool == mcp::get::GET_MEMORY {
+            let store = self.state().get().filter(|_| self.records_bound)?;
+            return Some(mcp::get::get_memory(store, context, arguments).await);
+        }
         if tool == mcp::review_closure::REVIEW_TASK_MEMORIES {
             let store = self.state().get().filter(|_| self.records_bound)?;
             return Some(
@@ -401,12 +405,10 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
         self.records_bound
             && self.state().get().is_some()
             && self.gate.get().is_some_and(Gate::admits)
-            && matches!(
-                parts.extensions.get::<Admission>(),
-                Some(Admission::Admitted(Caller::BreakGlass))
-            )
-            && parts.method == Method::GET
-            && http::record_request(&parts.uri)
+            // Any attached admission: the handlers answer each caller class as Python does.
+            // With none, Python answers and checks credentials itself.
+            && parts.extensions.get::<Admission>().is_some()
+            && http::record_request(&parts.method, &parts.uri)
     }
 
     fn router(&self) -> Router<S> {
@@ -453,6 +455,23 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
 
 impl BrowserScope for MemoryFamily {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        dream_http::status_request(method, path).then_some(ObjectScope::ProjectSelector)
+        // A managed browser reads the record rows with its own project selector, or none, as
+        // Python allows; its writes have no scope and are refused at the door.
+        let record_read = !matches!(
+            http::record_row(method, path),
+            None | Some(http::Row::Write)
+        );
+        // The graph and rebuild-status reads take the same selector, as Python serves them.
+        let graph_read = *method == Method::GET
+            && match path.strip_prefix("/api/memories/graph") {
+                Some("" | "/counts" | "/entities" | "/rebuild/status") => true,
+                Some(rest) => rest
+                    .strip_prefix("/entities/")
+                    .and_then(|tail| tail.strip_suffix("/neighbors"))
+                    .is_some_and(|key| !key.is_empty() && !key.contains('/')),
+                None => false,
+            };
+        (record_read || graph_read || dream_http::status_request(method, path))
+            .then_some(ObjectScope::ProjectSelector)
     }
 }

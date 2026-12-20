@@ -16,6 +16,8 @@ mod service;
 pub(crate) mod test_support;
 
 pub(crate) use authority::normalize_checkout_root;
+pub(crate) use authority::task_commit::normalize_commit_sha;
+pub(crate) use authority::{Verified, session_provenance, verified};
 pub use authority::{auto_link_commits, auto_link_session_commits};
 pub use service::{link_task_commit, unlink_task_commit};
 
@@ -74,6 +76,8 @@ pub enum CommitError {
         details: Option<serde_json::Value>,
     },
     Git(String),
+    /// The scan could not read the history (`RuntimeError` in Python, which no tool catches).
+    History(String),
 }
 
 impl fmt::Display for CommitError {
@@ -81,7 +85,9 @@ impl fmt::Display for CommitError {
         match self {
             Self::Database(_) => f.write_str("PostgreSQL statement failed"),
             Self::Transaction(error) => error.fmt(f),
-            Self::Refused { message, .. } | Self::Git(message) => f.write_str(message),
+            Self::Refused { message, .. } | Self::Git(message) | Self::History(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -91,7 +97,7 @@ impl std::error::Error for CommitError {
         match self {
             Self::Database(error) => Some(error),
             Self::Transaction(error) => Some(error),
-            Self::Refused { .. } | Self::Git(_) => None,
+            Self::Refused { .. } | Self::Git(_) | Self::History(_) => None,
         }
     }
 }

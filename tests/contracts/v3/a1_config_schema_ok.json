@@ -1945,6 +1945,16 @@
           "default": 1048576,
           "description": "Maximum rollout tail size for completed commands and reasoning effort"
         },
+        "communications.attachment_max_bytes": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 65536,
+          "description": "Largest content, in UTF-8 bytes, that POST /api/comms/attachment sends"
+        },
         "communications.auto_create_sessions": {
           "type": "boolean",
           "namespace": "communications",
@@ -2025,6 +2035,36 @@
           "activation": "live",
           "machineExport": false,
           "default": ""
+        },
+        "communications.webhook_max_body_bytes": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1048576,
+          "description": "Largest webhook body, in bytes, that the native webhook route reads"
+        },
+        "communications.webhook_max_verifications": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16,
+          "description": "Webhook signature checks the native webhook route runs at once"
+        },
+        "communications.webhook_read_timeout_seconds": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 10,
+          "description": "Seconds a webhook body may take to reach the native webhook route"
         },
         "context_handoff.block_tokens": {
           "type": "integer",

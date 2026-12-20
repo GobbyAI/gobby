@@ -1,0 +1,356 @@
+//! The door's handlers for one delivery. The stop family, BeforeAgent and the two worktree
+//! hooks run their native handlers; every other family answers as [`UnboundHandlers`] until its
+//! lane binds it.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use chrono::Utc;
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::route_family::BoxFut;
+use gobby_ingress::handlers::agent::skill_hint::HubSkillHintSource;
+use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
+use gobby_ingress::seams::{HandlerError, HookHandlers};
+use gobby_ingress::sessions::coordinator::register_startup;
+use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
+use gobby_sessions::model::SessionRow;
+use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
+use serde_json::Value;
+use uuid::Uuid;
+
+use super::super::Lanes;
+use super::chain::UnboundHandlers;
+use super::refusal::refusal;
+use crate::hook_agent_prompts::HubAgentPrompts;
+use crate::hook_dispatch_composition::registered_checkout;
+use crate::hook_handlers::agent::{self, AgentPorts};
+use crate::hook_handlers::composer::agent_ports::{
+    AgentPromptEffects, NativeAgent, NativeAgentHost,
+};
+use crate::hook_handlers::composer::provider_recovery::WakeBinding;
+use crate::hook_handlers::composer::stop_ports::{NativeStop, StopBinding};
+use crate::hook_handlers::session_start::materialize::LifecycleRow;
+use crate::hook_handlers::session_start::response::StartEffect;
+use crate::hook_handlers::session_start::response::native::SessionStartRuntime;
+use crate::hook_handlers::stop::{self, MirrorTargets};
+use crate::hook_handlers::worktree::native::Owner;
+use crate::hook_handlers::worktree::{worktree_create, worktree_remove};
+use crate::hook_startup_registration::HookStartupRegistration;
+
+const DEBUG_ECHO_KEY: &str = "workflow.debug_echo_context";
+
+fn unbound(part: &str) -> HandlerError {
+    HandlerError::SeamUnavailable {
+        message: format!("{part} is unbound"),
+    }
+}
+
+/// A bound row as its own turn writes name it: a write for another row, machine or project
+/// matches nothing.
+fn wake_binding(row: &SessionRow) -> WakeBinding<'_> {
+    WakeBinding {
+        session: row.id,
+        scope: HookMutationScope {
+            machine_id: row.machine_id,
+            project_id: row.project_id,
+        },
+        source: &row.source,
+        external_id: &row.external_id,
+    }
+}
+
+impl Lanes {
+    /// The stop owners of one delivery for its `bound` row; `None` without a stop runtime.
+    pub(in crate::front_door::hook_execution) fn native_stop(
+        &self,
+        bound: Option<&SessionRow>,
+        shutting_down: bool,
+    ) -> Option<NativeStop> {
+        Some(NativeStop {
+            runtime: Arc::clone(self.stop_runtime.as_ref()?),
+            binding: bound.map(|row| {
+                let WakeBinding { session, scope, .. } = wake_binding(row);
+                StopBinding {
+                    session,
+                    scope,
+                    source: row.source.clone(),
+                    external_id: row.external_id.clone(),
+                }
+            }),
+            jobs: Arc::downgrade(&self.handles.recovery),
+            // No listener read is bound, so every completed turn counts as listened to, as a
+            // failed read does (hook_mirror_targets.rs): its final text is never dropped.
+            mirror_targets: MirrorTargets {
+                telegram: true,
+                voice: false,
+            },
+            // Python writes no session status while the daemon stops (_base.py:292-306).
+            suppress_status: shutting_down,
+            debug_echo: self
+                .handles
+                .config
+                .borrow()
+                .active_values
+                .get(DEBUG_ECHO_KEY)
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            now: Utc::now(),
+        })
+    }
+}
+
+/// What a prompt changes besides its turn, through the lanes' own parts.
+struct PromptEffects<'a>(&'a Lanes);
+
+impl AgentPromptEffects for PromptEffects<'_> {
+    fn composer_submitted<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+        _event: &'a HookEvent,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        Box::pin(async move {
+            self.0
+                .turns
+                .submitted(binding)
+                .await
+                .map_err(|_| HandlerError::Handler {
+                    message: "the composer submission was not recorded".to_owned(),
+                })
+        })
+    }
+
+    fn bind_task_turn<'a>(
+        &'a self,
+        _binding: WakeBinding<'a>,
+        _event: &'a HookEvent,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        Box::pin(async { Err(unbound("the task turn binding")) })
+    }
+
+    fn clear_background_waits<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        self.0.background_waits.clear(binding)
+    }
+}
+
+/// No model resolver is bound: a reported model is not recorded.
+struct UnboundModels;
+
+impl SessionStartRuntime for UnboundModels {
+    fn schedule_compact_continuation<'a>(&'a self, _row: &'a LifecycleRow) -> StartEffect<'a> {
+        Box::pin(async { Err(unbound("the compact continuation")) })
+    }
+
+    fn resolve_model<'a>(
+        &'a self,
+        _source: SessionSource,
+        _model: &'a str,
+    ) -> BoxFut<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+}
+
+/// One delivery's handlers.
+pub(super) struct DoorHandlers<'a> {
+    pub lanes: &'a Lanes,
+    pub rows: &'a HookRows<'a>,
+    /// The row the door bound.
+    pub bound: Option<&'a SessionRow>,
+    /// The row of the session the dispatcher picked when the door bound none.
+    pub picked: &'a OnceLock<SessionRow>,
+    pub project: Uuid,
+    /// Whether the hook ran on the hub itself.
+    pub local: bool,
+    /// The admitted scope, for registering a session the door found unbound at its start.
+    pub scope: EpochScope,
+    /// Whether the daemon was stopping when the delivery was dispatched.
+    pub shutting_down: bool,
+    pub rest: UnboundHandlers,
+}
+
+impl DoorHandlers<'_> {
+    fn row(&self) -> Option<&SessionRow> {
+        self.bound.or_else(|| self.picked.get())
+    }
+
+    fn stop(&self) -> Result<NativeStop, HandlerError> {
+        self.lanes
+            .native_stop(self.row(), self.shutting_down)
+            .ok_or_else(|| unbound("the stop runtime"))
+    }
+
+    async fn before_agent(&self, event: &mut HookEvent) -> Result<HookResponse, HandlerError> {
+        let stop = self.stop()?;
+        let pool = &self.lanes.handles.pool;
+        let effects = PromptEffects(self.lanes);
+        let agent = NativeAgent {
+            pool,
+            rows: self.rows,
+            status: &stop.runtime.status,
+            models: &UnboundModels,
+            prompts: &effects,
+            binding: self.row().map(wake_binding),
+        };
+        let host = NativeAgentHost {
+            agent: &agent,
+            stop: &stop,
+            services: &*self.lanes.agent_host,
+        };
+        // No installed capability catalog is bound, so help lists none.
+        let prompts = HubAgentPrompts::new(Arc::clone(pool), None);
+        let skills = HubSkillHintSource::new(Arc::clone(pool));
+        let instructions = self.lanes.agent_instructions();
+        let ports = AgentPorts {
+            session: self.row(),
+            project: Some(self.project),
+            session_effects: &agent,
+            host: &host,
+            turns: &agent,
+            prompts: &prompts,
+            skills: Some(&skills),
+            instructions: Some(&*instructions),
+            debug_echo_enabled: stop.debug_echo,
+            shutting_down: self.shutting_down,
+        };
+        agent::before_agent(event, &ports).await
+    }
+
+    /// The repository a local worktree hook acts in: the project's registered checkout the hook
+    /// ran in. A removal from outside every registered checkout acts in the project's only one,
+    /// because the hook may run in the worktree it removes.
+    async fn repository(&self, event: &HookEvent) -> Result<Option<PathBuf>, HandlerError> {
+        if !self.local {
+            return Ok(None);
+        }
+        let handles = &self.lanes.handles;
+        let failed = || HandlerError::Handler {
+            message: "the project's checkouts could not be read".to_owned(),
+        };
+        let rows = checkouts_for_machine(&handles.pool, handles.hub)
+            .await
+            .map_err(|_| failed())?;
+        let project = self.project;
+        let cwd = event.cwd.as_deref().map(PathBuf::from);
+        let removal = event.event_type == HookEventType::WorktreeRemove;
+        tokio::task::spawn_blocking(move || {
+            let cwd = cwd.filter(|cwd| cwd.is_absolute())?;
+            let only = removal
+                .then(|| only_checkout(&cwd, &rows, project))
+                .flatten();
+            registered_checkout(&cwd, rows, project).or(only)
+        })
+        .await
+        .map_err(|_| failed())
+    }
+
+    async fn worktree(&self, event: &mut HookEvent) -> Result<HookResponse, HandlerError> {
+        let repository = self.repository(event).await?;
+        let owner = Owner {
+            project: self.project,
+            machine: self.lanes.handles.hub,
+            session: self.row().map(|row| row.id),
+        };
+        let admitted = repository.as_deref().map(|root: &Path| (owner, root));
+        if self.local && admitted.is_none() {
+            tracing::warn!(target: "gobby.hooks", "worktree hook names no registered checkout");
+        }
+        let ports = self.lanes.worktree.ports(admitted);
+        if event.event_type == HookEventType::WorktreeCreate {
+            worktree_create(event, &ports).await
+        } else {
+            worktree_remove(event, &ports).await
+        }
+    }
+}
+
+impl HookHandlers for DoorHandlers<'_> {
+    fn has_handler(&self, event_type: HookEventType) -> bool {
+        self.rest.has_handler(event_type)
+    }
+
+    fn handle_session_start<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        Box::pin(async move {
+            if self.rest.session.is_some() {
+                return self.rest.handle_session_start(event).await;
+            }
+            // hook_manager.py:570-582: the start handler looks up or registers the session
+            // before the start rules run, so an unbound start still evaluates with one.
+            let owner = HookStartupRegistration::new(&self.lanes.handles.pool, self.rows);
+            let hub = self.lanes.handles.hub.to_string();
+            let row = register_startup(&owner, event, self.scope, &hub)
+                .await
+                .map_err(|error| HandlerError::SeamUnavailable {
+                    message: format!("session start registration failed: {error}"),
+                })?;
+            let mut response = HookResponse::default();
+            if let Some(row) = row {
+                let id = Value::String(row.id);
+                event
+                    .metadata
+                    .insert("_platform_session_id".to_owned(), id.clone());
+                response.metadata.insert("session_id".to_owned(), id);
+            }
+            Ok(response)
+        })
+    }
+
+    fn handle_session_end<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        self.rest.handle_session_end(event)
+    }
+
+    fn handle_event<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        Box::pin(async move {
+            use HookEventType::{
+                BeforeAgent, Interrupt, Stop, StopFailure, WorktreeCreate, WorktreeRemove,
+            };
+            if let Some(refused) = refusal(event, !self.local) {
+                return Ok(refused);
+            }
+            match event.event_type {
+                Stop => stop::stop(event, &self.stop()?).await,
+                Interrupt => stop::interrupt(event, &self.stop()?).await,
+                StopFailure => stop::stop_failure(event, &self.stop()?).await,
+                BeforeAgent => self.before_agent(event).await,
+                WorktreeCreate | WorktreeRemove => self.worktree(event).await,
+                _ => self.rest.handle_event(event).await,
+            }
+        })
+    }
+}
+
+/// The project's only checkout, for a directory that lies in no registered checkout of any
+/// project. A removed directory is placed by the nearest folder above it that still exists.
+fn only_checkout(cwd: &Path, rows: &[CheckoutRow], project: Uuid) -> Option<PathBuf> {
+    let resolved = cwd.ancestors().find_map(|path| path.canonicalize().ok())?;
+    let holds = |row: &CheckoutRow| {
+        let root = Path::new(&row.root_path);
+        cwd.starts_with(root)
+            || root
+                .canonicalize()
+                .is_ok_and(|root| resolved.starts_with(root))
+    };
+    if rows.iter().any(holds) {
+        return None;
+    }
+    let mut own = rows
+        .iter()
+        .filter(|row| row.project_id.parse() == Ok(project));
+    match (own.next(), own.next()) {
+        (Some(row), None) => Path::new(&row.root_path).canonicalize().ok(),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests;

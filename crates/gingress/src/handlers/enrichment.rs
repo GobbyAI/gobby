@@ -1,8 +1,7 @@
-//! Response metadata enrichment, the metadata half of Python's `EventEnricher`.
+//! Response enrichment, the metadata and workflow-context halves of Python's `EventEnricher`.
 //!
-//! The daemon's observation lane constructs it. The workflow-context merge
-//! and inter-session message piggyback halves of the Python enricher are not
-//! ported here.
+//! The daemon's observation lane constructs it. The inter-session message
+//! piggyback half of the Python enricher is not ported here.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
@@ -54,7 +53,7 @@ impl<R: SessionRefRead> ResponseObservers for ResponseEnricher<R> {
         &'a self,
         event: &'a HookEvent,
         response: &'a mut HookResponse,
-        _workflow_context: &'a [ContextPart],
+        workflow_context: &'a [ContextPart],
     ) -> BoxFut<'a, Result<(), DispatchError>> {
         Box::pin(async move {
             let metadata = &mut response.metadata;
@@ -98,6 +97,10 @@ impl<R: SessionRefRead> ResponseObservers for ResponseEnricher<R> {
                     metadata.insert(key.into(), value.clone());
                 }
             }
+            // The pass's context reaches the agent after the metadata (event_enrichment.py:136-138).
+            // A help prompt's caller passes none, so its context waits for the next work turn
+            // (event_enrichment.py:130-134).
+            response.add_context(workflow_context.iter().cloned(), false);
             Ok(())
         })
     }

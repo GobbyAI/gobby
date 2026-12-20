@@ -3,8 +3,10 @@
 //! the served tools slot, as the door reads them today.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use chrono::Utc;
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::family::{ConfigEpoch, FramePublisher, config_channel};
 use gobby_core::mcp::{ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
@@ -19,6 +21,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::hook_handlers::composer::provider_recovery::RecoveryJobs;
+use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::caller_sessions::HubCallerSessions;
 use crate::mcp::intercept::NativeTools;
@@ -42,14 +45,17 @@ pub(in crate::front_door::hook_execution::lanes) fn unconnected_pool() -> Arc<Po
 }
 
 /// The lanes' shared handles over `pool` and `publisher`, as serve's `lane_handles` builds them.
-pub(in crate::front_door::hook_execution::lanes) fn handles(
-    pool: Arc<Pool>,
-    publisher: Arc<dyn FramePublisher>,
-) -> LaneHandles {
+pub(crate) fn handles(pool: Arc<Pool>, publisher: Arc<dyn FramePublisher>) -> LaneHandles {
     let home = PathBuf::from("/nonexistent/synthetic-l9-home");
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     LaneHandles {
         transcripts: Arc::new(TranscriptHost::new(Arc::clone(&pool), home.clone())),
+        stop: StopControl::new().0,
+        attention: Arc::new(AttentionStore::new(
+            Arc::clone(&pool),
+            || (Utc::now(), Instant::now()),
+            |_| Box::pin(async {}),
+        )),
         pool,
         user_home: home.clone(),
         home,

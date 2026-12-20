@@ -6,6 +6,7 @@
 //! one project is served the reads only: the writes declare no browser scope yet, so under a
 //! native class B owner they answer that caller 403.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
@@ -28,6 +29,7 @@ pub struct TasksFamily {
     publisher: Mutex<Option<Arc<dyn FramePublisher>>>,
     assignment: Mutex<Option<Arc<AssignmentNotifierPort>>>,
     closure_evaluator: Mutex<Option<Arc<dyn ClosureEvaluator>>>,
+    home: Mutex<Option<PathBuf>>,
 }
 
 /// The one Tasks family the daemon registers.
@@ -46,6 +48,7 @@ impl TasksFamily {
             publisher: Mutex::new(None),
             assignment: Mutex::new(None),
             closure_evaluator: Mutex::new(None),
+            home: Mutex::new(None),
         }
     }
 
@@ -127,6 +130,7 @@ fn write(method: &Method, path: &str) -> bool {
                     | "escalate"
                     | "de-escalate"
                     | "reopen"
+                    | "close"
             ]
         ) | (&Method::PATCH, [_])
             | (&Method::DELETE, [_] | [_, "dependencies" | "comments", _])
@@ -155,6 +159,11 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
             publisher,
             assignment: self.assignment(),
             closure: self.closure_evaluator(),
+            home: self
+                .home
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
         })
     }
 
@@ -191,6 +200,8 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
                 .unwrap_or_else(PoisonError::into_inner) = ctx
                 .extension::<ClosureEvaluatorPort>()
                 .map(|port| Arc::clone(&port.0));
+            *self.home.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(ctx.home().to_path_buf());
             Ok(())
         })
     }

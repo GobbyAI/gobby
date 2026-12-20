@@ -4,8 +4,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use chrono::Utc;
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{ContextParts, Extensions, FamilyContext};
@@ -13,7 +15,9 @@ use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::transcript_service::TranscriptHost;
+use tokio::runtime::Handle;
 
+use crate::admin_lifecycle::ports::AdminLifecyclePorts;
 use crate::front_door::hook_execution::lanes::{Interactions, LaneHandles};
 use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions,
@@ -35,8 +39,33 @@ const AUDIT_DRAIN_BOUND: Duration = Duration::from_secs(5);
 /// The composed door and the hub inbox drain its recovery step bound, kept by serve for the
 /// daemon's lifetime.
 pub(super) struct ServedDoor {
-    door: HookDoor,
+    /// None once [`shutdown`] or the drop has taken it.
+    door: Option<HookDoor>,
     drain: Option<Arc<HubInboxDrain>>,
+    /// Rebuilt by the drop for its one spawned shutdown.
+    dropped: bool,
+}
+
+/// A door that never reached [`shutdown`] still shuts down, on the current runtime if there is
+/// one. A runtime that is itself stopping drops that shutdown unrun, and `dropped` keeps the
+/// door inside it from spawning another.
+impl Drop for ServedDoor {
+    fn drop(&mut self) {
+        if self.dropped {
+            return;
+        }
+        let Some(door) = self.door.take() else {
+            return;
+        };
+        let drain = self.drain.take();
+        if let Ok(runtime) = Handle::try_current() {
+            runtime.spawn(shutdown(Some(ServedDoor {
+                door: Some(door),
+                drain,
+                dropped: true,
+            })));
+        }
+    }
 }
 
 /// Carries the composed door from family start to serve, which takes it once. After the take
@@ -65,8 +94,9 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
     parts
         .extensions
         .insert(HookDoorHandoff(Mutex::new(Some(ServedDoor {
-            door,
+            door: Some(door),
             drain,
+            dropped: false,
         }))));
 }
 
@@ -116,7 +146,8 @@ fn inputs(ctx: &FamilyContext, parts: &ContextParts) -> Option<HookExtensionInpu
 /// The lanes' shared handles from values already in hand: no I/O and no await. The daemon's
 /// one wake dispatcher, recovery owner and session coordinator are built here. None when serve
 /// published no worker operations, activity pulse, transcript host, native tools slot, status
-/// worker or broadcast broker; each missing handle is warned by type name.
+/// worker, broadcast broker or lifecycle ports, which only Rust mode has; each missing handle is
+/// warned by type name.
 fn lane_handles(
     ctx: &FamilyContext,
     parts: &ContextParts,
@@ -148,6 +179,11 @@ fn lane_handles(
         LANES_UNBOUND,
         "BroadcastBroker",
     );
+    let lifecycle = present(
+        ctx.extension::<AdminLifecyclePorts>(),
+        LANES_UNBOUND,
+        "AdminLifecyclePorts",
+    );
     Some(LaneHandles {
         pool: Arc::clone(&inputs.pool),
         home: inputs.home.clone(),
@@ -162,10 +198,16 @@ fn lane_handles(
         status: status?,
         wake: Arc::new(LiveWakeDispatcher::default()),
         recovery: Arc::new(RecoveryJobs::new()),
+        stop: lifecycle?.stop.clone(),
         drain: None,
         coordinator: Arc::new(SessionCoordinator::default()),
         hold_open_interactions: None,
         broker: BroadcastBroker::clone(&*broker?),
+        attention: Arc::new(AttentionStore::with_frame_publisher(
+            Arc::clone(&inputs.pool),
+            || (Utc::now(), Instant::now()),
+            Arc::clone(&parts.publisher),
+        )),
     })
 }
 
@@ -210,14 +252,18 @@ pub fn gateway(
 /// keeps the door for the daemon's lifetime.
 pub(super) fn bind(ctx: &FamilyContext) -> Option<ServedDoor> {
     let served = ctx.extension::<HookDoorHandoff>()?.0.lock().ok()?.take()?;
-    served.door.bind(ctx);
+    served.door.as_ref()?.bind(ctx);
     Some(served)
 }
 
 /// Drains the allow audit once the doors have closed, then stops the hub's recovery. Logs
 /// counts only.
 pub(super) async fn shutdown(served: Option<ServedDoor>) {
-    if let Some(ServedDoor { door, drain }) = served {
+    let Some(mut served) = served else {
+        return;
+    };
+    let drain = served.drain.take();
+    if let Some(door) = served.door.take() {
         let counts = door.shutdown(AUDIT_DRAIN_BOUND).await;
         tracing::info!(target: TARGET, ?counts, "hook door allow audit drained");
         stop_recovery(drain).await;
@@ -226,3 +272,6 @@ pub(super) async fn shutdown(served: Option<ServedDoor>) {
 
 /// Stops the hub inbox drain after the allow audit. Unbound: nothing to stop.
 async fn stop_recovery(_drain: Option<Arc<HubInboxDrain>>) {}
+
+#[cfg(test)]
+mod tests;

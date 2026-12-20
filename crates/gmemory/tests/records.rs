@@ -1,5 +1,7 @@
 //! HTTP record contract probes against a private, migrated PostgreSQL database.
 
+#[path = "admission.rs"]
+mod admission;
 #[path = "backup.rs"]
 mod backup;
 #[path = "graph_reads.rs"]
@@ -8,6 +10,8 @@ mod graph_reads;
 mod mark_due;
 #[path = "mcp_descriptors.rs"]
 mod mcp_descriptors;
+#[path = "mcp_memory.rs"]
+mod mcp_memory;
 #[path = "mcp_reads.rs"]
 mod mcp_reads;
 #[path = "mcp_review.rs"]

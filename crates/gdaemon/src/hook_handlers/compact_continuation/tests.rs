@@ -580,6 +580,7 @@ fn staged_owner_releases_hold_then_waits_for_receipt_and_codex_readiness() -> an
                                 proof: None,
                             })
                         },
+                        transcripts: None,
                     }
                 )
                 .await

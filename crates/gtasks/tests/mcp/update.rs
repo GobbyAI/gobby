@@ -9,6 +9,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use gobby_core::mcp::ToolError;
 use gobby_tasks::mcp::update_candidate_fragment;
 
 use super::*;
@@ -37,7 +38,7 @@ macro_rules! update_case {
 /// The holder every policy recording seeds with a fixed id; the spawned refusal names it.
 const UPDATE_HOLDER: &str = "badb532f-6283-50ed-aa5e-4b3ddb74fc63";
 /// The session id given to each other recorded principal, by label.
-const UPDATE_PRINCIPALS: [(&str, &str); 13] = [
+const UPDATE_PRINCIPALS: [(&str, &str); 14] = [
     ("writer", "d9000000-0000-4000-8000-000000000001"),
     ("plain", "d9000000-0000-4000-8000-000000000002"),
     ("visitor", "d9000000-0000-4000-8000-000000000003"),
@@ -51,6 +52,7 @@ const UPDATE_PRINCIPALS: [(&str, &str); 13] = [
     ("filer", "d9000000-0000-4000-8000-00000000000b"),
     ("receiver", "d9000000-0000-4000-8000-00000000000c"),
     ("claimer", "d9000000-0000-4000-8000-00000000000d"),
+    ("child", "d9000000-0000-4000-8000-00000000000e"),
 ];
 const UPDATE_ROOT: &str = "d9000000-0000-4000-8000-000000000011";
 const UPDATE_MOVED: &str = "d9000000-0000-4000-8000-000000000012";
@@ -82,7 +84,7 @@ pub(super) fn update_registry(url: &str, evaluator: &Arc<Vacated>) -> Result<Too
 
 /// [`update_registry`] over a pool armed with the write fence, as the daemon's pool is: the
 /// vacated-parent close runs in a fenced transaction, which an unarmed pool refuses.
-async fn armed_update_registry(
+pub(super) async fn armed_update_registry(
     client: &Client,
     url: &str,
     evaluator: &Arc<Vacated>,
@@ -524,6 +526,38 @@ fn update_task_applies_the_policy_to_the_new_parent() -> Result<()> {
                 .await?,
             json!({})
         );
+        Ok(())
+    })
+}
+
+/// Python raises when it cannot read the caller's definition. Native raises a fixed text, never
+/// the storage error's.
+#[test]
+fn update_task_raises_a_fixed_text_when_the_definition_cannot_be_read() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        client
+            .batch_execute("ALTER TABLE session_variables RENAME TO session_variables_away")
+            .await?;
+        let before = titles(&client).await?;
+        let raised = update_registry(&url, &Vacated::new(true))?
+            .call(
+                TASKS,
+                "update_task",
+                session_context(LINK_OWNER, LINK_PROJECT),
+                json!({"task_id": "#1", "title": "Synthetic new title"}),
+            )
+            .await;
+        assert!(
+            matches!(
+                &raised,
+                Err(ToolError::Failed { code, message })
+                    if code == "EXECUTION_ERROR"
+                        && message == "The caller's definition could not be read"
+            ),
+            "{raised:?}"
+        );
+        assert_eq!(titles(&client).await?, before);
         Ok(())
     })
 }

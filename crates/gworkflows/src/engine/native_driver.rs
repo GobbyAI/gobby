@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use gobby_core::git_child::GitExit;
+use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
@@ -16,30 +16,31 @@ use uuid::Uuid;
 use super::PassError;
 use super::compiled::{CompiledRuleSource, CompiledRules, rule_functions};
 use super::driver::{
-    AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
-    RuleDriver, SessionBinding, StopAnalysisHost,
+    AdmissionRelease, BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot,
+    PassProject, RuleDriver, SessionBinding, StopAnalysisHost,
 };
 use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
 use super::lifecycle::tool_identity;
 use super::mcp_injection_cache::InlineMcp;
 pub use super::pass::PassMode;
 use super::pass::{
-    BlockGate, CheckoutHelpers, GATE_HEADER, HelperContext, HelperHost, LoopScope, Outcome,
-    PassDriver, PassInput, PassObservations, PassOutcome,
+    BlockGate, CheckoutHelpers, GATE_HEADER, LoopScope, Outcome, PassDriver, PassInput,
+    PassObservations, PassOutcome,
 };
 use super::receipt_effects::StepTransitionNotice;
 use super::tool_class::ToolClassPolicy;
 use super::{CleanLedgerRelease, FactReads};
+use crate::condition::HelperError;
+use crate::condition::helpers::paths::PathHost;
 use crate::condition::helpers::sessions::HelperQueries;
-use crate::condition::helpers::{call_argument_helper, has_argument_helper, paths::PathHost};
 use crate::condition::rule_queries::AgentDefinitions;
-use crate::condition::{Args, HelperError, HelperFuture};
 use crate::definitions::RuleTriggerEvent;
 use crate::event::{HookDecision, HookEvent, HookEventType, SessionSource};
 use crate::matching::selectors::Selection;
 use crate::normalize::normalize_tool_fields;
 use crate::seams::{
-    CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
+    CheckoutReadError, CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply,
+    NodeRequest,
 };
 use crate::templates::Templates;
 
@@ -53,9 +54,11 @@ mod project;
 mod project_path;
 mod release_bounds;
 mod root_cache;
+mod rule_helpers;
 mod stop;
 
 pub use hub_store::{HubDriverStore, OwnedHubDriverStore};
+pub use rule_helpers::{InlineMcpDelivery, RuleHelpers};
 
 /// The event metadata key rule conditions read the session id from.
 const PLATFORM_SESSION_ID: &str = "_platform_session_id";
@@ -350,6 +353,7 @@ pub struct CheckoutRoots {
 
 type OpenNodeCheckout = Box<dyn Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync>;
 type ReadRuleConfig = Box<dyn Fn() -> RuleConfig + Send + Sync>;
+type OpenInlineMcp = Box<dyn Fn(InlineMcpDelivery) -> Option<Box<dyn InlineMcp>> + Send + Sync>;
 
 pub struct NativeRuleDriver<S, T> {
     pass: PassDriver,
@@ -358,6 +362,7 @@ pub struct NativeRuleDriver<S, T> {
     definitions: DefinitionReads,
     lifecycle: Arc<dyn DriverLifecycle>,
     open_node_checkout: Option<OpenNodeCheckout>,
+    open_inline_mcp: Option<OpenInlineMcp>,
     rule_config: ReadRuleConfig,
     roots: Mutex<root_cache::RootCache>,
     sessions: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
@@ -381,6 +386,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             definitions,
             lifecycle,
             open_node_checkout: None,
+            open_inline_mcp: None,
             rule_config: Box::new(RuleConfig::default),
             roots: Mutex::default(),
             sessions: Mutex::default(),
@@ -419,6 +425,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         input: DriverInput<'_>,
         stop_analysis: Option<StopAnalysisHost<'_>>,
         path_host: Option<&PathHost>,
+        budget: Option<&BlockingBudget>,
     ) -> Result<DriverOutcome, DriverError> {
         let DriverInput {
             event,
@@ -439,10 +446,15 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         let started = Instant::now();
         // Same-session FIFO: tokio's mutex queues waiters in order; the guard drops on cancel.
         let slot = session_id.map(|id| self.slot(id));
+        let waiting = Instant::now();
         let _held = match &slot {
             Some(slot) => Some(slot.lock().await),
             None => None,
         };
+        if let Some(budget) = budget {
+            // hooks.py:306-313: the wait for the session's turn spends none of the budget.
+            budget.extend(waiting.elapsed());
+        }
         // hooks.py:385-412: a timeout re-raises on every event; otherwise stop refuses, and any
         // other event continues on empty variables with no merge (:838).
         let (snapshot, loaded) = match session_id {
@@ -493,6 +505,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         let resolved_path =
             project_path::resolve(&self.store, &mut checkout, checkout_origin, project, root)
                 .await?;
+        let inline_path = resolved_path.clone();
         let prepared = prepare_event(
             &mut checkout,
             event,
@@ -570,6 +583,21 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                 .map(|queries| queries as &mut (dyn HelperQueries + Send)),
             release_bounds: config.release_bounds,
             variables_loaded: loaded,
+            inline_mcp: self.open_inline_mcp.as_ref().and_then(|open| {
+                open(InlineMcpDelivery {
+                    session_id,
+                    binding: session_binding.clone(),
+                    project,
+                    checkout_origin,
+                    deadline: budget.map_or(deadline, |budget| budget.instant(deadline)),
+                    prompt: event
+                        .data
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    project_path: inline_path,
+                })
+            }),
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
@@ -668,7 +696,15 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
         &'a self,
         input: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        self.evaluate_with_optional_stop_analysis(input, None)
+        self.evaluate_within(input, None)
+    }
+
+    fn evaluate_within<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+        budget: Option<&'a BlockingBudget>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.evaluate_delivery(input, None, None, budget)
     }
 
     fn outcome_snapshot(&self) -> OutcomeSnapshot {
@@ -706,9 +742,15 @@ struct Runner<'d, S, T> {
     release_bounds: ReleaseBounds,
     /// The session's variables loaded; a degraded load reconciles nothing (hooks.py:721).
     variables_loaded: bool,
+    /// The delivery's own port, which its passes and its late delivery share.
+    inline_mcp: Option<Box<dyn InlineMcp>>,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
+    fn inline_mcp(&self) -> Option<&dyn InlineMcp> {
+        self.inline_mcp.as_deref()
+    }
+
     fn stop_analysis_host(&self) -> Option<StopAnalysisHost<'_>> {
         self.stop_analysis
     }
@@ -877,16 +919,23 @@ fn checkout_git<const N: usize>(
     args: [&str; N],
     deadline: Instant,
 ) -> Option<Vec<u8>> {
+    checkout_output(deadline, |timeout| {
+        checkout.run_git(cwd, &args.map(OsString::from), None, timeout)
+    })
+}
+
+/// The output of one successful Git read, within `deadline` and five seconds.
+fn checkout_output(
+    deadline: Instant,
+    read: impl FnOnce(Duration) -> Result<Result<GitOutput, GitChildError>, CheckoutReadError>,
+) -> Option<Vec<u8>> {
     let timeout = deadline
         .saturating_duration_since(Instant::now())
         .min(Duration::from_secs(5));
     if timeout.as_millis() == 0 {
         return None;
     }
-    let output = checkout
-        .run_git(cwd, &args.map(OsString::from), None, timeout)
-        .ok()?
-        .ok()?;
+    let output = read(timeout).ok()?.ok()?;
     (output.status == GitExit::Code(0)).then_some(output.stdout)
 }
 
@@ -926,47 +975,6 @@ impl NodeCheckoutBackend for DeliveryNode {
             .as_mut()
             .ok_or(NodeReadError::TransportClosed)?
             .read(machine_id, request)
-    }
-}
-
-/// The production helper host for the rule pass and the step check: it admits the shared
-/// argument-only helpers, so a handler's `when` sees the rule pass's helper set
-/// (templating.py:292-301). An unbound name fails with `HelperError`.
-#[derive(Debug, Default)]
-pub struct RuleHelpers;
-
-impl RuleHelpers {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-impl HelperHost for RuleHelpers {
-    fn task_id<'a>(
-        &'a self,
-        _reference: &'a str,
-    ) -> crate::condition::rule_queries::QueryFuture<'a, Option<String>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    /// `datetime.now(UTC)`, read on each call (`time_windows.py:95`).
-    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
-        Ok(chrono::Utc::now())
-    }
-
-    fn has_function(&self, name: &str) -> bool {
-        has_argument_helper(name)
-    }
-
-    fn call<'a>(
-        &'a self,
-        _context: HelperContext<'a>,
-        name: &'a str,
-        args: Args,
-    ) -> HelperFuture<'a> {
-        Box::pin(
-            async move { call_argument_helper(name, &args).unwrap_or(Err(HelperError::Exception)) },
-        )
     }
 }
 

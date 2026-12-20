@@ -11,8 +11,11 @@
 //! with their owner, `crate::hold_open_interactions`.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::Result;
+use chrono::Utc;
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::hook_ledger::EpochScope;
@@ -23,6 +26,7 @@ use gobby_daemon::front_door::hook_execution::lanes::{
 };
 use gobby_daemon::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use gobby_daemon::hook_handlers::composer::provider_recovery::RecoveryJobs;
+use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::lifecycle::worker_ops::WorkerOps;
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
@@ -57,6 +61,12 @@ fn handles(
         worker_ops: Arc::new(WorkerOps::new(tokio::sync::watch::channel(None).1)),
         activity: Arc::new(ActivityPulse::default()),
         transcripts: Arc::new(hub.transcripts.clone()),
+        stop: StopControl::new().0,
+        attention: Arc::new(AttentionStore::new(
+            Arc::clone(&hub.pool),
+            || (Utc::now(), Instant::now()),
+            |_| Box::pin(async {}),
+        )),
         tools: Arc::new(NativeToolsSlot::default()),
         status: Arc::new(StatusWorker(Arc::new(|_, _| {}))),
         wake: Arc::new(LiveWakeDispatcher::default()),

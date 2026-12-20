@@ -1,16 +1,18 @@
 //! The hook lanes context: the shared handles every lane reads, the cross-lane ports each lane
 //! owner supplies, and the builder that asks every lane for its part.
 //!
-//! Dormant: serve inserts [`LaneHandles`] and nothing reads them yet. Every lane answers with its
-//! Unbound part, which behaves as the door does today: a no-op where the door does nothing, a
-//! refusal only where the door refuses, and never an admission where the door refuses. A lane
-//! replaces the body of its own constructor in `lanes/<lane>.rs`; no lane imports another's file.
+//! The door builds them once, from the [`LaneHandles`] serve inserts, and dispatches every
+//! delivery through them. A lane that is not bound answers with its Unbound part: a no-op where
+//! the door does nothing, a refusal only where the door refuses, and never an admission where the
+//! door refuses. A lane replaces the body of its own constructor in `lanes/<lane>.rs`; no lane
+//! imports another's file.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_agents::turn::{ResumedTool, TurnEvidence, TurnTransition};
 use gobby_core::family::{ConfigEpoch, FramePublisher};
@@ -42,23 +44,29 @@ use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::hook_deferred_activation::{AgentInstructions, StartupClaimCommit};
 use crate::hook_edit_owners::IndexNotification;
-use crate::hook_handlers::compaction::CompactionPorts;
+use crate::hook_handlers::compaction::{CompactionPorts, CompactionTarget};
+use crate::hook_handlers::composer::agent_ports::AgentHostServices;
 use crate::hook_handlers::composer::end_ports::EndServices;
 use crate::hook_handlers::composer::provider_recovery::{RecoveryJobs, WakeBinding};
 use crate::hook_handlers::composer::stop_ports::StopRuntime;
 use crate::hook_handlers::shell_receipts::ShellReceiptOwner;
 use crate::hook_inbox_drain::HubInboxDrain;
+use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::websocket::broker::BroadcastBroker;
 
 mod agent;
 mod compaction;
+mod composition;
 mod continuation;
 mod hold_open;
+mod inline_mcp;
 mod observation;
 mod preparation;
+mod project_reads;
 mod prompt;
+mod rule_driver;
 mod session_end;
 mod session_start;
 mod session_start_response;
@@ -70,9 +78,20 @@ mod webhooks;
 mod worker_handoff;
 mod worktree;
 
+pub use composition::DeliveryOwners;
+pub(super) use composition::DoorPass;
+pub use inline_mcp::BoundCallError;
+pub(in crate::front_door) use inline_mcp::InlineMcpPort;
 pub use observation::ObservationLane;
+#[cfg(test)]
+pub(crate) use preparation::tests::handles as fixture_handles;
+pub(super) use project_reads::resolve_project;
+pub use prompt::effects::{PromptEffects, effects};
+pub use rule_driver::DoorRuleDriver;
 pub use tool::LaneToolServices;
 pub use tool_attribution::LaneShellLedger;
+#[cfg(test)]
+pub(crate) use turns::composer_without_worker;
 pub use worktree::WorktreeLane;
 
 /// The handles serve hands every lane, inserted once by the hook door's install and cloned
@@ -105,6 +124,8 @@ pub struct LaneHandles {
     pub wake: Arc<LiveWakeDispatcher>,
     /// The daemon's one owner of delayed provider recovery.
     pub recovery: Arc<RecoveryJobs>,
+    /// The daemon's stop control: whether a stop is in progress is read once per delivery.
+    pub stop: StopControl,
     /// The hub inbox drain; `None` until its recovery step binds it.
     pub drain: Option<Arc<HubInboxDrain>>,
     /// The daemon's one hook session coordinator.
@@ -113,6 +134,8 @@ pub struct LaneHandles {
     pub hold_open_interactions: Option<Arc<dyn Interactions>>,
     /// The WebSocket broadcast broker.
     pub broker: BroadcastBroker,
+    /// The daemon's one native attention store, publishing through `publisher`.
+    pub attention: Arc<AttentionStore>,
 }
 
 /// The turn reducer and composer ledger half of each turn transition. Every write takes the
@@ -256,6 +279,12 @@ pub trait CompactionDelivery: Send + Sync {
     fn ports(&self) -> CompactionPorts<'_>;
 }
 
+/// Starts a session's boundary summaries in the background. An error means none was started; the
+/// caller logs it and the hook goes on (_agent.py:210-216).
+pub trait SummaryScheduler: Send + Sync {
+    fn schedule(&self, target: CompactionTarget) -> Result<(), HandlerError>;
+}
+
 /// Loads the help routing for one delivery. A failed read answers routing that leaves every
 /// prompt as sent.
 pub trait HelpRoutingSource: Send + Sync {
@@ -275,6 +304,11 @@ pub struct HoldInput<'a> {
 
 /// Holds a translated answer open for an interactive decision. `None` keeps the answer.
 pub trait HoldOpen: Send + Sync {
+    /// Whether an answer within `scope` can be held at all; `false` leaves every answer final.
+    fn can_hold(&self, _scope: &EpochScope) -> bool {
+        true
+    }
+
     fn hold<'a>(
         &'a self,
         input: HoldInput<'a>,
@@ -337,6 +371,9 @@ pub trait LaneOverrides: Send + Sync {
     fn background_waits(&self) -> Option<Arc<dyn BackgroundWaits>> {
         None
     }
+    fn agent_host(&self) -> Option<Arc<dyn AgentHostServices>> {
+        None
+    }
     fn prompt(&self) -> Option<PromptPorts> {
         None
     }
@@ -389,6 +426,7 @@ pub struct Lanes {
     handles: LaneHandles,
     turns: Arc<dyn TurnComposer>,
     background_waits: Arc<dyn BackgroundWaits>,
+    agent_host: Arc<dyn AgentHostServices>,
     prompt: PromptPorts,
     receipt_sweep: Arc<dyn PendingReceiptSweep>,
     webhooks: WebhookPorts,
@@ -435,10 +473,12 @@ impl Lanes {
             )
         });
         Self {
-            turns,
             background_waits: swap
                 .and_then(LaneOverrides::background_waits)
                 .unwrap_or_else(|| agent::background_waits(&handles)),
+            agent_host: swap.and_then(LaneOverrides::agent_host).unwrap_or_else(|| {
+                agent::agent_host(&handles, compaction::summary_scheduler(&handles))
+            }),
             prompt: swap
                 .and_then(LaneOverrides::prompt)
                 .unwrap_or_else(|| prompt::ports(&handles)),
@@ -456,7 +496,6 @@ impl Lanes {
                 .unwrap_or_else(|| {
                     tool_attribution::services(&handles, Arc::clone(&worker_handoff))
                 }),
-            worker_handoff,
             help_routing: swap
                 .and_then(LaneOverrides::help_routing)
                 .unwrap_or_else(|| compaction::help_routing(&handles)),
@@ -473,13 +512,15 @@ impl Lanes {
             end_services: swap
                 .and_then(LaneOverrides::end_services)
                 .unwrap_or_else(|| session_end::end_services(&handles)),
-            compaction: swap
-                .and_then(LaneOverrides::compaction)
-                .unwrap_or_else(|| compaction::part(&handles)),
+            compaction: swap.and_then(LaneOverrides::compaction).unwrap_or_else(|| {
+                compaction::part(&handles, Arc::clone(&turns), Arc::clone(&worker_handoff))
+            }),
             stop_runtime,
             receipt_inbox: swap
                 .and_then(LaneOverrides::receipt_inbox)
                 .or_else(|| stop::receipt_inbox(&handles)),
+            turns,
+            worker_handoff,
             worktree,
             handles,
         }
@@ -500,6 +541,10 @@ impl Lanes {
 
     pub fn background_waits(&self) -> &dyn BackgroundWaits {
         &*self.background_waits
+    }
+
+    pub fn agent_host(&self) -> &dyn AgentHostServices {
+        &*self.agent_host
     }
 
     pub fn rule_bypass(&self) -> &dyn RuleBypass {

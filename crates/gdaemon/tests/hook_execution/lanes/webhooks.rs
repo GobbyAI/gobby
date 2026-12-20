@@ -13,12 +13,15 @@ use axum::extract::State;
 use axum::http::{StatusCode, Uri};
 use axum::routing::post;
 use axum::{Json, Router};
+use chrono::Utc;
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::admission::Confinement;
 use gobby_core::family::{ConfigEpoch, ConfigEpochPublisher, config_channel};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneHandles, Lanes};
 use gobby_daemon::hook_handlers::composer::provider_recovery::RecoveryJobs;
+use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::lifecycle::worker_ops::WorkerOps;
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{
@@ -116,6 +119,12 @@ fn lanes_over(hub: &Hub, broker: BroadcastBroker) -> Result<(Lanes, Arc<ConfigEp
         coordinator: Arc::new(SessionCoordinator::default()),
         hold_open_interactions: None,
         broker,
+        stop: StopControl::new().0,
+        attention: Arc::new(AttentionStore::new(
+            Arc::clone(&hub.pool),
+            || (Utc::now(), Instant::now()),
+            |_| Box::pin(async {}),
+        )),
     };
     Ok((Lanes::build(handles, None), publisher))
 }
@@ -345,7 +354,7 @@ const FOREIGN_SESSION: &str = "22222222-3333-4444-8555-666666666666";
 const LAST: &str = "last";
 
 /// One WebSocket observer on the broker, with the frames its connection was sent.
-struct Observer {
+pub(crate) struct Observer {
     registration: Registration,
     frames: mpsc::UnboundedReceiver<Message>,
 }
@@ -374,7 +383,12 @@ impl Observer {
     }
 
     /// An observer whose cookie is bound to one session of one project.
-    fn confined(broker: &BroadcastBroker, id: u64, project: &str, session: &str) -> Result<Self> {
+    pub(crate) fn confined(
+        broker: &BroadcastBroker,
+        id: u64,
+        project: &str,
+        session: &str,
+    ) -> Result<Self> {
         let observer = Self::register(broker, id, true)?;
         let confinement = Confinement {
             user_id: "fixture-user".to_owned(),
@@ -391,7 +405,7 @@ impl Observer {
     }
 
     /// Every frame sent to this observer so far.
-    async fn received(&mut self, broker: &BroadcastBroker) -> Result<Vec<Value>> {
+    pub(crate) async fn received(&mut self, broker: &BroadcastBroker) -> Result<Vec<Value>> {
         let last = Batch::text(LAST.into()).ok().context("a small batch")?;
         broker.reply(&self.registration, last);
         let mut received = Vec::new();

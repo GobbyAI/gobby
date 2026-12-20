@@ -3,42 +3,37 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::{
-    hook_handlers::{
-        agent::AgentPrompts,
-        compaction::{
-            CompactionAttention, CompactionEffect, CompactionSession, CompactionSummaries,
-            CompactionTarget, CompactionTerminal,
-        },
-        composer::{
-            agent_ports::{AgentHostServices, AgentPromptEffects},
-            compaction_ports::CompactTaskContext,
-            end_ports::{EndRun, EndServices},
-            observation_ports::UsageBroadcast,
-            provider_recovery::WakeBinding,
-            stop_ports::{ProviderResumeWake, StopTerminal},
-            tool_ports::ToolServices,
-            worktree_ports::WorktreeServices,
-        },
-        session_end::{SessionEndStep, SessionEndTerminal},
-        session_start::response::{StartEffect, context_variables::UserProfileReader},
-        shell_receipts::{OwnedPath, ShellCheckout, ShellEdits, ShellWriteLedger},
-        stop::WakeOutcome,
-        tool::BeforeToolOwnershipError,
-        worktree::{
-            CreateCheckout, CreateProject, Effect, PinnedBase, Record, WorktreeFailure,
-            native::{Owner, Registry},
-            setup::{
-                ProviderHookError, ProviderHookInstalled, ProviderHookInstaller,
-                ProviderHookRequest,
-            },
+use crate::hook_handlers::{
+    agent::AgentPrompts,
+    compaction::{
+        CompactionAttention, CompactionEffect, CompactionSession, CompactionSummaries,
+        CompactionTarget, CompactionTerminal,
+    },
+    composer::{
+        agent_ports::{AgentHostServices, AgentPromptEffects},
+        compaction_ports::CompactTaskContext,
+        end_ports::{EndDecision, EndRun, EndServices},
+        observation_ports::UsageBroadcast,
+        provider_recovery::WakeBinding,
+        stop_ports::{ProviderResumeWake, StopTerminal},
+        tool_ports::ToolServices,
+        worktree_ports::WorktreeServices,
+    },
+    session_end::{SessionEndStep, SessionEndTerminal},
+    session_start::response::{StartEffect, context_variables::UserProfileReader},
+    shell_receipts::{OwnedPath, ShellCheckout, ShellEdits, ShellWriteLedger},
+    stop::WakeOutcome,
+    tool::BeforeToolOwnershipError,
+    worktree::{
+        CreateCheckout, CreateProject, Effect, PinnedBase, Record, WorktreeFailure,
+        native::{Owner, Registry},
+        setup::{
+            ProviderHookError, ProviderHookInstalled, ProviderHookInstaller, ProviderHookRequest,
         },
     },
-    hook_session_end::SessionEndTermination,
 };
 use gobby_agents::{
-    messaging::mailbox::provider_resume::ProviderErrorResume, termination::EndedRunAction,
-    turn::QueuedPromptObservation,
+    messaging::mailbox::provider_resume::ProviderErrorResume, turn::QueuedPromptObservation,
 };
 use gobby_core::postgres_pool::Transaction;
 use gobby_ingress::{
@@ -305,15 +300,13 @@ impl EndServices for ReplayHost<'_> {
     ) -> BoxFut<'a, Result<Option<EndRun<'a>>, HandlerError>> {
         Box::pin(async { Ok(None) })
     }
-    fn termination(&self, _: Option<u32>) -> SessionEndTermination<'_> {
-        SessionEndTermination {
-            action: EndedRunAction::Complete,
-            result: None,
-            tool_calls_count: 0,
-            turns_used: 0,
-            sandbox_violations: None,
-            held_terminals: &[],
-        }
+    fn decision<'a>(
+        &'a self,
+        _: WakeBinding<'a>,
+        _: Uuid,
+        _: Option<u32>,
+    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
+        Box::pin(async { Err(unavailable()) })
     }
 }
 

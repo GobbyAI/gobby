@@ -85,6 +85,7 @@ struct Seen {
     principal: Option<String>,
     agent_run_id: Option<String>,
     carried: bool,
+    authority: Option<DispatchAuthority>,
     args: Value,
 }
 
@@ -103,6 +104,7 @@ fn record(log: &SeenLog, tool: &'static str, ctx: &ToolContext, args: Value) {
         principal: ctx.principal.clone(),
         agent_run_id: ctx.agent_run_id.clone(),
         carried: ctx.dispatch_authority.is_some(),
+        authority: ctx.dispatch_authority.clone(),
         args,
     });
 }
@@ -1783,5 +1785,7 @@ async fn only_the_trusted_pipeline_binding_carries_step_provenance() {
     );
 }
 
+#[path = "tests/hook_session.rs"]
+mod hook_session;
 #[path = "route_tests.rs"]
 mod route;

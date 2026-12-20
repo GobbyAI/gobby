@@ -51,19 +51,35 @@ enum StartRequest {
     Snapshot(Option<String>),
 }
 
-/// Start a binding for the admitted session on the machine resolving its checkouts.
-/// The caller supplies `execution_machine_id` from trusted local configuration.
+/// The session a delivery was admitted to, with the identity its admission verified.
+#[derive(Clone, Copy)]
+pub struct AdmittedSession<'a> {
+    pub session_id: Uuid,
+    /// The machine resolving the session's checkouts, from trusted local configuration.
+    pub execution_machine_id: Uuid,
+    pub project_id: Uuid,
+    pub source: &'a str,
+    pub external_id: &'a str,
+}
+
+/// Start a binding for the admitted session. A session that no longer matches its admission
+/// writes nothing and answers [`BindingStart::CheckoutSnapshotUnavailable`]; Python checks none
+/// of it.
 pub async fn start(
     pool: &Pool,
-    session_id: Uuid,
-    execution_machine_id: Uuid,
+    admitted: AdmittedSession<'_>,
     event: &HookEvent,
 ) -> Result<BindingStart, SessionVariableError> {
+    let AdmittedSession {
+        session_id,
+        execution_machine_id,
+        project_id,
+        ..
+    } = admitted;
     pool.transaction(None, async |txn| {
-        let Some(project_id) = admitted_project(txn, session_id, execution_machine_id).await?
-        else {
+        if !still_admitted(txn, admitted).await? {
             return Ok(BindingStart::CheckoutSnapshotUnavailable);
-        };
+        }
         let request = mutate_in(txn, session_id, &[BINDINGS, CLAIMED], false, |variables| {
             let plan = plan_start(variables, event);
             if matches!(plan, StartPlan::Insert { .. }) {
@@ -82,7 +98,7 @@ pub async fn start(
         };
         // The first scoped mutation keeps the session-variable lock through checkout lookup
         // and insertion. A concurrent task selection cannot change the snapshot in between.
-        let facts = match project_facts(txn, project_id, execution_machine_id, selected.as_deref())
+        let facts = match checkout_facts(txn, project_id, execution_machine_id, selected.as_deref())
             .await?
         {
             Ok(facts) => facts,
@@ -97,27 +113,31 @@ pub async fn start(
 }
 
 /// Record a Codex turn's task selection and checkout snapshot for the admitted session
-/// (task_tool_bindings.py:234-249). Any other event writes nothing. The caller supplies
-/// `execution_machine_id` from trusted local configuration, as for [`start`].
+/// (task_tool_bindings.py:234-249). Any other event writes nothing, and neither does a session
+/// that no longer matches its admission, as for [`start`].
 pub async fn begin_turn(
     pool: &Pool,
-    session_id: Uuid,
-    execution_machine_id: Uuid,
+    admitted: AdmittedSession<'_>,
     event: &HookEvent,
 ) -> Result<BindingStart, SessionVariableError> {
     if turn_id(event).is_none() {
         return Ok(BindingStart::Accepted);
     }
+    let AdmittedSession {
+        session_id,
+        execution_machine_id,
+        project_id,
+        ..
+    } = admitted;
     pool.transaction(None, async |txn| {
-        let Some(project_id) = admitted_project(txn, session_id, execution_machine_id).await?
-        else {
+        if !still_admitted(txn, admitted).await? {
             return Ok(BindingStart::CheckoutSnapshotUnavailable);
-        };
+        }
         let selected = mutate_in(txn, session_id, &[TURN, CLAIMED], false, |variables| {
             (claimed_selection(variables, event.timestamp), false)
         })
         .await?;
-        let facts = match project_facts(txn, project_id, execution_machine_id, selected.as_deref())
+        let facts = match checkout_facts(txn, project_id, execution_machine_id, selected.as_deref())
             .await?
         {
             Ok(facts) => facts,
@@ -134,35 +154,31 @@ pub async fn begin_turn(
     .await
 }
 
-/// Lock the session's variables and keep its admitted project stable through publication,
-/// including a project move. `None` when the session's checkouts resolve on another machine.
-async fn admitted_project(
+/// Lock the session's variables, then check its row against the admission. The share lock keeps
+/// a matching row as admitted until the transaction ends, so no project move lands before the
+/// write.
+async fn still_admitted(
     txn: &Transaction<'_>,
-    session_id: Uuid,
-    execution_machine_id: Uuid,
-) -> Result<Option<Option<Uuid>>, SessionVariableError> {
-    txn.acquire_lock(&SessionVariableMutation { session_id })
-        .await?;
-    let scope = txn
-        .query_one(
-            "SELECT project_id, machine_id FROM sessions WHERE id = $1 FOR SHARE",
-            &[&session_id],
+    admitted: AdmittedSession<'_>,
+) -> Result<bool, SessionVariableError> {
+    txn.acquire_lock(&SessionVariableMutation {
+        session_id: admitted.session_id,
+    })
+    .await?;
+    let row = txn
+        .query_opt(
+            "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3
+             AND source = $4 AND external_id = $5 FOR SHARE",
+            &[
+                &admitted.session_id,
+                &admitted.execution_machine_id,
+                &admitted.project_id,
+                &admitted.source,
+                &admitted.external_id,
+            ],
         )
         .await?;
-    Ok((scope.get::<_, Uuid>(1) == execution_machine_id).then(|| scope.get(0)))
-}
-
-/// The checkout snapshot for a session's project; a session without one has no checkouts.
-async fn project_facts(
-    txn: &Transaction<'_>,
-    project_id: Option<Uuid>,
-    execution_machine_id: Uuid,
-    selected: Option<&str>,
-) -> Result<Result<CheckoutFacts, BindingStart>, SessionVariableError> {
-    match project_id {
-        Some(project_id) => checkout_facts(txn, project_id, execution_machine_id, selected).await,
-        None => Ok(Ok(CheckoutFacts::default())),
-    }
+    Ok(row.is_some())
 }
 
 /// Complete a binding for the admitted session, including a before-tool refusal.
@@ -403,6 +419,23 @@ pub(super) fn complete_in(variables: &mut Map<String, Value>, event: &HookEvent)
     call.insert("pending".into(), json!(pending));
     call.insert("background".into(), json!(pending));
     variables.insert(BINDINGS.into(), Value::Object(calls));
+    true
+}
+
+/// Completes the binding of a call the CLI denied, as a failure that returned nothing.
+/// Only the exact `source:call_id` key counts. An alias or an anonymous match could end a
+/// different call that is still running.
+pub fn complete_denied(variables: &mut Map<String, Value>, source: &str, call_id: &str) -> bool {
+    let Some(call) = variables
+        .get_mut(BINDINGS)
+        .and_then(|calls| calls.get_mut(format!("{source}:{call_id}")))
+        .filter(|call| is_true(call, "pending") && !is_true(call, "abandoned"))
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    call.insert("pending".into(), json!(false));
+    call.insert("background".into(), json!(false));
     true
 }
 

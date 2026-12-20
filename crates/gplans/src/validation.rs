@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, path::Path, sync::LazyLock};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    path::Path,
+    sync::LazyLock,
+};
 
 use regex::Regex;
 
@@ -23,8 +27,8 @@ static DEPENDENCY_ANNOTATION: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, PartialEq, Eq)]
 pub struct PlanStructure<'a> {
     pub plan_id: &'a str,
-    /// Titles keyed by decimal phase number with leading zeros removed.
-    pub phases: BTreeMap<&'a str, String>,
+    /// Private, so that only the parser sets the numbers, which become JSON object keys.
+    phases: Vec<(&'a str, String)>,
     pub deliverable_count: usize,
     /// Acceptance details of the accepted deliverable sections.
     pub details: PlanSectionDetails<'a>,
@@ -32,6 +36,17 @@ pub struct PlanStructure<'a> {
     pub lines: Vec<&'a str>,
     /// Every outlined section in document order, the input to semantic lint.
     pub sections: Vec<PlanSection<'a>>,
+    /// Whether the plan has a task manifest, which makes consumer coverage blocking.
+    pub has_manifest_entries: bool,
+}
+
+impl PlanStructure<'_> {
+    /// Phase numbers, as ASCII digits without leading zeros, and titles in document order. A
+    /// repeated number keeps its first place and takes the last title.
+    #[must_use]
+    pub fn phases(&self) -> &[(&str, String)] {
+        &self.phases
+    }
 }
 
 #[derive(Debug)]
@@ -81,12 +96,24 @@ pub fn validate_implementation_structure<'a>(
         errors.push(Error::UnclosedFence { line });
     }
     errors.extend(identity.error.map(Error::Identity));
-    errors.extend(outline.errors.into_iter().map(Error::Outline));
-    errors.extend(
+    // Python reports outline and section errors in one pass over the headings.
+    let heading_lines: HashMap<_, _> = outline
+        .sections
+        .iter()
+        .map(|section| (section.section_id, section.source_span.0))
+        .collect();
+    let mut by_heading: Vec<_> = outline
+        .errors
+        .into_iter()
+        .map(|error| (error.line(), Error::Outline(error)))
+        .collect();
+    by_heading.extend(
         std::mem::take(&mut details.errors)
             .into_iter()
-            .map(Error::Detail),
+            .map(|error| (heading_lines[error.section_id], Error::Detail(error))),
     );
+    by_heading.sort_by_key(|&(heading_line, _)| heading_line);
+    errors.extend(by_heading.into_iter().map(|(_, error)| error));
     errors.extend(manifest.errors.into_iter().map(Error::Manifest));
     errors.extend(invariants.into_iter().map(Error::ManifestInvariant));
     if !errors.is_empty() {
@@ -109,14 +136,21 @@ pub fn validate_implementation_structure<'a>(
     if deliverable_count == 0 {
         return Err(vec![Error::NoDeliverables]);
     }
-    let phases: BTreeMap<_, _> = outline
-        .sections
-        .iter()
-        .filter_map(|section| {
-            phase_number(section.section_id)
-                .map(|number| (number, clean_phase_title(section.title)))
-        })
-        .collect();
+    let mut phases: Vec<(&str, String)> = Vec::new();
+    let mut places: HashMap<&str, usize> = HashMap::new();
+    for section in &outline.sections {
+        let Some(number) = phase_number(section.section_id) else {
+            continue;
+        };
+        let title = clean_phase_title(section.title);
+        match places.entry(number) {
+            Entry::Occupied(place) => phases[*place.get()].1 = title,
+            Entry::Vacant(place) => {
+                place.insert(phases.len());
+                phases.push((number, title));
+            }
+        }
+    }
     if phases.is_empty() {
         return Err(vec![Error::NoPhases]);
     }
@@ -144,6 +178,7 @@ pub fn validate_implementation_structure<'a>(
         details,
         lines: source.lines,
         sections: outline.sections,
+        has_manifest_entries: !manifest.entries.is_empty(),
     })
 }
 

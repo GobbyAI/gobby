@@ -9,7 +9,8 @@ use uuid::Uuid;
 use crate::admission::AdmissionPolicy;
 use crate::attestations::{AttestationRefusal, record_attestation};
 use crate::close::envelope::{
-    CloseEnvelope, ForeignClosePaths, finalize, prepare_close_envelope_with_ownership,
+    CloseEnvelope, ForeignClosePaths, archive_closed_plans, finalize,
+    prepare_close_envelope_with_ownership,
 };
 use crate::close::repair::{RepairRefusal, RepairRequest, repair_closed_candidate};
 use crate::close::{CloseRefusal, validate_reason};
@@ -129,7 +130,8 @@ fn refuse(mut response: Value, code: &str, message: impl ToString) -> Value {
 fn close_refusal(response: Value, error: &CloseRefusal) -> Value {
     match error {
         CloseRefusal::Transaction(_) => {
-            tracing::warn!(target: "gobby.tasks", %error, "close storage failed");
+            // A storage error can name the hub's endpoint, so no log line here quotes one.
+            tracing::warn!(target: "gobby.tasks", "close storage failed");
             refuse(
                 response,
                 error.code(),
@@ -229,8 +231,8 @@ async fn close(
         .await
     {
         Ok(decision) => decision,
-        Err(error) => {
-            tracing::warn!(target: "gobby.tasks", %error, "close policy evaluation failed");
+        Err(_) => {
+            tracing::warn!(target: "gobby.tasks", "close policy evaluation failed");
             return Ok(close_refusal(response, &CloseRefusal::Unevaluated));
         }
     };
@@ -266,16 +268,22 @@ async fn close(
     )
     .await
     {
-        Ok(closed) => {
+        Ok(committed) => {
             response["closed"] = json!(true);
+            let Some((closed, stamp)) = committed else {
+                return Ok(response);
+            };
+            let mut tasks = closed.closed_ancestors.clone();
+            tasks.push(closed.task_id);
+            archive_closed_plans(Arc::clone(&pool), tasks, stamp, machine).await;
             if !closed.closed_ancestors.is_empty() {
                 match closed_ancestor_summaries(&pool, &closed.closed_ancestors).await {
                     Ok(summaries) if !summaries.is_empty() => {
                         response["closed_ancestors"] = json!(summaries);
                     }
                     Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(target: "gobby.tasks", %error, "closed ancestor summaries unavailable")
+                    Err(_) => {
+                        tracing::warn!(target: "gobby.tasks", "closed ancestor summaries unavailable")
                     }
                 }
             }
@@ -338,12 +346,12 @@ async fn repair(
     match repair_closed_candidate(&pool, &machine.to_string(), caller, &request).await {
         Ok(result) => Ok(result),
         Err(RepairRefusal::Refused(message)) => Ok(refusal(message)),
-        Err(RepairRefusal::Database(error)) => Err(storage_error(&error)),
+        Err(RepairRefusal::Database) => Err(storage_failure()),
     }
 }
 
-fn storage_error(error: &impl std::fmt::Display) -> ToolError {
-    tracing::warn!(target: "gobby.tasks", %error, "task tool storage failed");
+fn storage_failure() -> ToolError {
+    tracing::warn!(target: "gobby.tasks", "task tool storage failed");
     raised("Task storage is temporarily unavailable.")
 }
 
@@ -382,7 +390,7 @@ async fn attest(
     match record_attestation(&pool, policy.as_ref(), caller, &task_id, submission).await {
         Ok(result) => Ok(result),
         Err(AttestationRefusal::Refused(message)) => Ok(json!({"error": message})),
-        Err(AttestationRefusal::Database(error)) => Err(storage_error(&error)),
+        Err(AttestationRefusal::Database) => Err(storage_failure()),
     }
 }
 

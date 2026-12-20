@@ -181,6 +181,15 @@ pub(super) fn cmdline(pid: u32) -> Option<Vec<String>> {
     }
 }
 
+/// No environment is read here, so no identity rests on one.
+pub(super) fn environment_match(
+    _pid: u32,
+    _name: &str,
+    _expected: &str,
+) -> super::EnvironmentMatch {
+    super::EnvironmentMatch::Unreadable
+}
+
 pub(super) fn cwd(pid: u32) -> Option<PathBuf> {
     let path = read_text(pid, |parameters| &parameters.current_directory)?;
     Some(PathBuf::from(OsString::from_wide(&path)))

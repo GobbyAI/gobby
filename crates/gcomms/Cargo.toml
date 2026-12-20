@@ -16,10 +16,12 @@ axum = { version = "0.8", default-features = false }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 form_urlencoded = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 gobby-core = { path = "../gcore", features = ["route-family"] }
 hex = "0.4"
 hmac = "0.12"
 http-body = "1.0.1"
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "ring", "webpki-roots"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "socks"] }
 ring = "0.17"
@@ -33,6 +35,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "rt", "sync", "time"] }
 tracing = "0.1.44"
 tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 unicode-normalization = "0.1.25"
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 uuid = { version = "1", features = ["serde"] }
@@ -41,4 +44,6 @@ uuid = { version = "1", features = ["serde"] }
 anyhow = "1"
 gobby-core = { path = "../gcore", features = ["postgres"] }
 gobby-test-support = { path = "../gtest-support" }
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
+tower-service = "0.3"

@@ -5,6 +5,8 @@
 use std::sync::Arc;
 
 use gobby_sessions::status_sink_from;
+use gobby_sessions::transcript_service::HubTranscripts;
+use gobby_sessions::transcripts::paths::TranscriptFolders;
 
 use super::{LaneHandles, TurnComposer};
 
@@ -21,9 +23,27 @@ pub(super) fn composer(handles: &LaneHandles) -> Arc<dyn TurnComposer> {
         Some(Arc::clone(&handles.status)),
         Some(Arc::clone(&handles.activity)),
     );
+    let (hub, user_home) = (handles.hub, handles.user_home.clone());
+    let config = handles.config.clone();
     Arc::new(worker::WorkerTurnComposer::new(
         Arc::clone(&handles.pool),
         (*handles.worker_ops).clone(),
         status,
+        Arc::new(move || {
+            let folders = TranscriptFolders::new(&user_home, Some(&config.borrow()));
+            Some(HubTranscripts { hub, folders })
+        }),
     ))
+}
+
+/// The real composer with no worker, for the recorded replay: the reducer runs, and each
+/// composer op logs its fixed warning and succeeds. It holds no transcripts, so no queued prompt.
+#[cfg(test)]
+pub(crate) fn composer_without_worker(
+    pool: Arc<gobby_core::postgres_pool::Pool>,
+    status: gobby_sessions::mutate::StatusSink,
+) -> impl TurnComposer {
+    let no_worker: crate::lifecycle::worker_ops::WorkerOps =
+        crate::lifecycle::worker_ops::WorkerOps::new(tokio::sync::watch::channel(None).1);
+    worker::WorkerTurnComposer::new(pool, no_worker, status, Arc::new(|| None))
 }

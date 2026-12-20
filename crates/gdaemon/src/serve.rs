@@ -487,9 +487,10 @@ where
             extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
         }
         let delivery = recovery.as_ref().map(|(_, progress)| {
-            let pending = crate::completion_delivery::hub_pending(Arc::clone(&pool));
+            let url = bootstrap.database_url.as_deref();
+            let ports = crate::completion_delivery::hub_ports(&pool, home, url);
             let (ops, progress) = (supervisor.worker_ops(), progress.clone());
-            crate::completion_delivery::serve_completion(&mut extensions, ops, pending, progress)
+            crate::completion_delivery::serve_completion(&mut extensions, ops, ports, progress)
         });
         // The admin lifecycle claim is live only when the families see Rust mode here.
         extensions.insert(runner);

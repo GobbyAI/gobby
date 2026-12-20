@@ -9,10 +9,11 @@ use crate::engine::driver::{DriverOutcome, RuleAuditRecord, RuleResult};
 use crate::event::HookEvent;
 
 use super::path_host::DeliveryPaths;
+use super::rule_helpers::DeliveryHelpers;
 use super::{
     CompiledRuleSource, DriverError, DriverStore, HelperError, HelperQueries, LoopScope, PassInput,
-    PassMode, PassOutcome, PassProject, RuleHelpers, RuleTriggerEvent, Runner, Selection,
-    normalize_tool_fields, pass_error, tool_identity,
+    PassMode, PassOutcome, PassProject, RuleTriggerEvent, Runner, Selection, normalize_tool_fields,
+    pass_error, tool_identity,
 };
 
 impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
@@ -81,7 +82,7 @@ impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
             is_spawned_agent: self.is_spawned_agent,
             agent: agent.as_ref(),
             tool_classes: self.classes,
-            host: &RuleHelpers,
+            host: &DeliveryHelpers(self.inline_mcp.as_deref()),
             path_host,
             can_rewrite_input,
         };

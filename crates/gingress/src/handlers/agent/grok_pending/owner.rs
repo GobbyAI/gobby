@@ -10,14 +10,13 @@ use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookRespons
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::paging::{PreparedFlush, page_origin, prepare_flush};
+use super::paging::{
+    PreparedFlush, component_parts, enqueue_within_caps, page_origin, prepare_flush,
+};
 use super::state::{
     BRIEFING_VARIABLE, DELIVERY_VARIABLE, PendingState, QueueCodecError, TURN_CONTEXT_VARIABLE,
 };
 use super::{PendingComponent, PendingQueue};
-use crate::adapters::context_delivery::{
-    ADDITIONAL_CONTEXT_LIMIT, render_staged_context, split_context_piece,
-};
 use crate::envelope::python_strip;
 use crate::seams::{GrokPendingContext, PendingContextError};
 
@@ -191,16 +190,7 @@ fn prepare_response(
         (before_tool && !denied && response.permission_decision != Some(PermissionDecision::Deny))
             || (stop && (denied || !state.briefing.pending().is_empty()));
     if can_deliver && delivery_id(event).is_some() {
-        let prepared = prepare_flush(
-            &mut state,
-            ADDITIONAL_CONTEXT_LIMIT,
-            split_context_piece,
-            |pieces, queued_after, limit| {
-                let delivery = render_staged_context(pieces, queued_after, limit)?;
-                Ok((delivery.text, delivery.shipped_ids))
-            },
-        )
-        .map_err(|_| PendingContextError::QueueUnavailable)?;
+        let prepared = prepare_flush(&state).map_err(|_| PendingContextError::QueueUnavailable)?;
         if let Some(prepared) = prepared {
             apply_prepared(response, prepared, session)?;
             changed = true;
@@ -310,31 +300,54 @@ fn stash_response(
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
     let envelope = delivery_id(event).unwrap_or("direct");
-    let (queue, id) = if event.metadata.get(JUST_MATERIALIZED) == Some(&Value::Bool(true)) {
-        (&mut state.briefing, format!("startup:{session}"))
+    let (queue, id, briefing) = if event.metadata.get(JUST_MATERIALIZED) == Some(&Value::Bool(true))
+    {
+        (&mut state.briefing, format!("startup:{session}"), true)
     } else if event.event_type == HookEventType::SessionStart {
-        (&mut state.briefing, format!("session_start:{envelope}"))
+        (
+            &mut state.briefing,
+            format!("session_start:{envelope}"),
+            true,
+        )
     } else if event.metadata.get(BRIEFING_TURN) == Some(&Value::Bool(true))
         || !staged_effects.is_empty()
     {
-        (&mut state.briefing, format!("turn:{envelope}"))
+        (&mut state.briefing, format!("turn:{envelope}"), true)
     } else {
         let id = next_turn_id(&state.turn_context, envelope);
-        (&mut state.turn_context, id)
+        (&mut state.turn_context, id, false)
     };
-    let previous = queue.pending().len();
-    queue.enqueue(PendingComponent {
+    let plan_directive = stashed_plan_directive(&staged_effects, &parts);
+    let component = PendingComponent {
         id,
         text,
         message_ids: Vec::new(),
         parts,
         staged_effects,
-        plan_directive: None,
-    });
+        plan_directive,
+    };
     response.context = None;
     response.context_parts.clear();
     response.system_message = None;
-    queue.pending().len() != previous
+    enqueue_within_caps(queue, component, briefing)
+}
+
+/// grok_pending_context.py:412-413: a stash whose staged updates mark the plan directive
+/// delivered records that directive. Python names the plan reference (:206-207); the directive
+/// here is the first `skill:` part the rule's load effect contributed, so no code names it.
+fn stashed_plan_directive(
+    staged: &Map<String, Value>,
+    parts: &[(String, String)],
+) -> Option<String> {
+    staged
+        .get("session_variables")
+        .and_then(|updates| updates.get(PLAN_DELIVERED))
+        .and_then(Value::as_bool)
+        .filter(|delivered| *delivered)?;
+    parts
+        .iter()
+        .find(|(label, _)| label.starts_with("skill:"))
+        .map(|(_, text)| text.clone())
 }
 
 fn next_turn_id(queue: &PendingQueue, envelope: &str) -> String {
@@ -356,10 +369,11 @@ fn apply_prepared(
     prepared: PreparedFlush,
     session: Uuid,
 ) -> Result<(), PendingContextError> {
-    if !prepared.text.is_empty() {
-        response.context = Some(prepared.text);
-        response.context_parts.clear();
-    }
+    // grok_pending_context.py:737-738: the represented components' labelled parts replace the
+    // context; the adapter's renderer pages them.
+    response.context = None;
+    response.context_parts.clear();
+    response.add_context(component_parts(&prepared.represented), false);
     if prepared.represented.is_empty() {
         return Ok(());
     }
