@@ -9,6 +9,7 @@ use super::materialize::{LifecycleRow, LifecycleScope, MaterializedStart};
 
 pub mod context_variables;
 pub mod native;
+pub mod reported_model;
 pub mod startup_claim;
 
 pub type StartEffect<'a, T = ()> = BoxFut<'a, Result<T, HandlerError>>;

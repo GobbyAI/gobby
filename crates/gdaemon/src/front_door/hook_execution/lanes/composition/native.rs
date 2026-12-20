@@ -1,7 +1,7 @@
-//! The door's handlers for one delivery. The stop family, BeforeAgent, the two worktree hooks,
-//! the two tool hooks and the observation arm (the neutral events, the model reports and the
-//! permission events) run their native handlers; every other family answers as
-//! [`UnboundHandlers`] until its lane binds it.
+//! The door's handlers for one delivery. The stop family, the agent family (BeforeAgent and the
+//! subagent start and stop), the two worktree hooks, the two tool hooks and the observation arm
+//! (the neutral events, the model reports and the permission events) run their native handlers;
+//! every other family answers as [`UnboundHandlers`] until its lane binds it.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use chrono::Utc;
 use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_ingress::seams::{HandlerError, HookHandlers};
@@ -34,6 +35,7 @@ use crate::hook_handlers::observation;
 use crate::hook_handlers::session_start::materialize::LifecycleRow;
 use crate::hook_handlers::session_start::response::StartEffect;
 use crate::hook_handlers::session_start::response::native::SessionStartRuntime;
+use crate::hook_handlers::session_start::response::reported_model::resolve_reported_model;
 use crate::hook_handlers::stop::{self, MirrorTargets};
 use crate::hook_handlers::worktree::native::Owner;
 use crate::hook_handlers::worktree::{worktree_create, worktree_remove};
@@ -118,6 +120,24 @@ impl SessionStartRuntime for UnboundModels {
     }
 }
 
+/// A prompt's reported model, resolved against the source's provider catalog on the hub. A prompt
+/// schedules no compact continuation.
+struct CatalogModels<'a>(&'a Pool);
+
+impl SessionStartRuntime for CatalogModels<'_> {
+    fn schedule_compact_continuation<'a>(&'a self, _row: &'a LifecycleRow) -> StartEffect<'a> {
+        Box::pin(async { Err(unbound("the compact continuation")) })
+    }
+
+    fn resolve_model<'a>(
+        &'a self,
+        source: SessionSource,
+        model: &'a str,
+    ) -> BoxFut<'a, Option<String>> {
+        Box::pin(resolve_reported_model(self.0, source, model))
+    }
+}
+
 /// One delivery's handlers.
 pub(super) struct DoorHandlers<'a> {
     pub delivery: &'a AdmittedHookDelivery,
@@ -151,7 +171,9 @@ impl DoorHandlers<'_> {
             .ok_or_else(|| unbound("the stop runtime"))
     }
 
-    async fn before_agent(&self, event: &mut HookEvent) -> Result<HookResponse, HandlerError> {
+    /// The agent family: a prompt, and a subagent's start and stop, which move the bound row's
+    /// subagent count (`_agent.py:737-799`).
+    async fn agent_hook(&self, event: &mut HookEvent) -> Result<HookResponse, HandlerError> {
         let stop = self.stop()?;
         let pool = &self.lanes.handles.pool;
         let effects = effects(self.lanes);
@@ -159,7 +181,7 @@ impl DoorHandlers<'_> {
             pool,
             rows: self.rows,
             status: &stop.runtime.status,
-            models: &UnboundModels,
+            models: &CatalogModels(pool),
             prompts: &effects,
             binding: self.row().map(wake_binding),
         };
@@ -183,6 +205,11 @@ impl DoorHandlers<'_> {
             debug_echo_enabled: stop.debug_echo,
             shutting_down: self.shutting_down,
         };
+        match event.event_type {
+            HookEventType::SubagentStart => return agent::subagent_start(event, &ports).await,
+            HookEventType::SubagentStop => return agent::subagent_stop(event, &ports).await,
+            _ => {}
+        }
         let Some(replay) = self.delivery.turn_replay() else {
             return agent::before_agent(event, &ports).await;
         };
@@ -337,8 +364,9 @@ impl HookHandlers for DoorHandlers<'_> {
                 ConfigChange, CwdChanged, DirectoryAdded, Elicitation, ElicitationResult,
                 FileChanged, InstructionsLoaded, Interrupt, MessageDisplay, Notification,
                 PermissionDenied, PermissionRequest, PostModelSwitch, PostToolBatch,
-                PreModelSwitch, Setup, Stop, StopFailure, TaskCompleted, TaskCreated, TeammateIdle,
-                UserPromptExpansion, WorktreeCreate, WorktreeRemove,
+                PreModelSwitch, Setup, Stop, StopFailure, SubagentStart, SubagentStop,
+                TaskCompleted, TaskCreated, TeammateIdle, UserPromptExpansion, WorktreeCreate,
+                WorktreeRemove,
             };
             if let Some(refused) = refusal(event, !self.local) {
                 return Ok(refused);
@@ -347,7 +375,7 @@ impl HookHandlers for DoorHandlers<'_> {
                 Stop => stop::stop(event, &self.stop()?).await,
                 Interrupt => stop::interrupt(event, &self.stop()?).await,
                 StopFailure => stop::stop_failure(event, &self.stop()?).await,
-                BeforeAgent => self.before_agent(event).await,
+                BeforeAgent | SubagentStart | SubagentStop => self.agent_hook(event).await,
                 WorktreeCreate | WorktreeRemove => self.worktree(event).await,
                 BeforeTool | AfterTool => {
                     let delivery = ToolDelivery {
