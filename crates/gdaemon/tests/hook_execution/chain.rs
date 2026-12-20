@@ -33,8 +33,10 @@ use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome,
 };
 use gobby_ingress::encodes_denial;
+use gobby_ingress::handlers::agent::skill_hint::{InstalledSkillTriggers, SkillHintSource};
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::compaction::{BoundaryQuery, BoundaryScan, CompactionReader};
+use gobby_ingress::seams::HandlerError;
 use gobby_ingress::sessions::lookup::BoundSession;
 use gobby_ingress::{Door, Replay, ReplayOutcome};
 use gobby_sessions::execution_chain::validate_functions_exec_wrapper;
@@ -288,12 +290,34 @@ impl ServerNameSuggestions for Bypassing {
     }
 }
 
+impl SkillHintSource for Bypassing {
+    fn installed_skills(
+        &self,
+        _project: Option<Uuid>,
+    ) -> BoxFut<'_, Result<Vec<InstalledSkillTriggers>, HandlerError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn render_hint<'a>(
+        &'a self,
+        _project: Option<Uuid>,
+        _skill_name: &'a str,
+    ) -> BoxFut<'a, Result<String, HandlerError>> {
+        Box::pin(async {
+            Err(HandlerError::Handler {
+                message: "skill hints are not bound".into(),
+            })
+        })
+    }
+}
+
 impl LaneOverrides for Bypassing {
     fn prompt(&self) -> Option<PromptPorts> {
         Some(PromptPorts {
             rule_bypass: Arc::new(Self),
             server_names: Arc::new(Self),
             agent_instructions: Arc::new(UnboundStep),
+            skill_hints: Arc::new(Self),
         })
     }
 }

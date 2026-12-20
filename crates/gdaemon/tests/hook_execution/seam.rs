@@ -234,6 +234,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "trait LaneOverrides",
         "use LaneShellLedger",
         "use {PromptEffects, effects}",
+        "use installed_catalog",
         "use LaneToolServices",
         "struct Lanes",
         "use ObservationLane",
@@ -256,13 +257,17 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
 
     let mut accessors: Vec<&str> = body(&lanes, "impl Lanes {")?
         .lines()
-        .filter_map(|line| line.strip_prefix("    pub fn "))
+        .filter_map(|line| {
+            line.strip_prefix("    pub fn ")
+                .or_else(|| line.strip_prefix("    pub async fn "))
+        })
         .filter_map(|line| line.split(['(', '<']).next())
         .collect();
     accessors.sort_unstable();
     let mut declared = [
         "agent_host",
         "agent_instructions",
+        "agent_prompts",
         "background_waits",
         "broadcast",
         "build",
@@ -279,6 +284,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "remaining_preparation",
         "rule_bypass",
         "server_names",
+        "skill_hints",
         "startup_claim_commit",
         "stop_runtime",
         "tool_attribution",

@@ -13,6 +13,11 @@ use super::super::HelpRoutingSource;
 /// The router's installed folder, which is also its route and its `<name>`.
 const ROUTER: &str = "gobby";
 
+/// The source path bundled sync records for the installed router skill.
+pub(in crate::front_door::hook_execution::lanes) fn router_source_path() -> String {
+    format!("gobby/install/shared/skills/{ROUTER}/SKILL.md")
+}
+
 pub(super) struct InstalledHelp {
     pub(super) pool: Arc<Pool>,
 }
@@ -20,7 +25,7 @@ pub(super) struct InstalledHelp {
 impl HelpRoutingSource for InstalledHelp {
     fn load(&self) -> BoxFut<'_, Arc<dyn HelpRouting + Send + Sync>> {
         Box::pin(async {
-            let path = format!("gobby/install/shared/skills/{ROUTER}/SKILL.md");
+            let path = router_source_path();
             let body = installed_bundled_body(&self.pool, &path)
                 .await
                 .unwrap_or_else(|error| {

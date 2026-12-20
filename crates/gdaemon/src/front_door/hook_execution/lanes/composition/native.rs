@@ -8,7 +8,6 @@ use std::sync::{Arc, OnceLock};
 use chrono::Utc;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
-use gobby_ingress::handlers::agent::skill_hint::HubSkillHintSource;
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_ingress::seams::{HandlerError, HookHandlers};
 use gobby_ingress::sessions::coordinator::register_startup;
@@ -19,15 +18,12 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::super::super::replay_evidence::AdmittedHookDelivery;
-use super::super::Lanes;
+use super::super::{Lanes, effects};
 use super::chain::UnboundHandlers;
 use super::refusal::refusal;
-use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_dispatch_composition::registered_checkout;
 use crate::hook_handlers::agent::{self, AgentPorts};
-use crate::hook_handlers::composer::agent_ports::{
-    AgentPromptEffects, NativeAgent, NativeAgentHost,
-};
+use crate::hook_handlers::composer::agent_ports::{NativeAgent, NativeAgentHost};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::composer::stop_ports::{NativeStop, StopBinding};
 use crate::hook_handlers::session_start::materialize::LifecycleRow;
@@ -100,42 +96,6 @@ impl Lanes {
     }
 }
 
-/// What a prompt changes besides its turn, through the lanes' own parts.
-struct PromptEffects<'a>(&'a Lanes);
-
-impl AgentPromptEffects for PromptEffects<'_> {
-    fn composer_submitted<'a>(
-        &'a self,
-        binding: WakeBinding<'a>,
-        _event: &'a HookEvent,
-    ) -> BoxFut<'a, Result<(), HandlerError>> {
-        Box::pin(async move {
-            self.0
-                .turns
-                .submitted(binding)
-                .await
-                .map_err(|_| HandlerError::Handler {
-                    message: "the composer submission was not recorded".to_owned(),
-                })
-        })
-    }
-
-    fn bind_task_turn<'a>(
-        &'a self,
-        _binding: WakeBinding<'a>,
-        _event: &'a HookEvent,
-    ) -> BoxFut<'a, Result<(), HandlerError>> {
-        Box::pin(async { Err(unbound("the task turn binding")) })
-    }
-
-    fn clear_background_waits<'a>(
-        &'a self,
-        binding: WakeBinding<'a>,
-    ) -> BoxFut<'a, Result<(), HandlerError>> {
-        self.0.background_waits.clear(binding)
-    }
-}
-
 /// No model resolver is bound: a reported model is not recorded.
 struct UnboundModels;
 
@@ -187,7 +147,7 @@ impl DoorHandlers<'_> {
     async fn before_agent(&self, event: &mut HookEvent) -> Result<HookResponse, HandlerError> {
         let stop = self.stop()?;
         let pool = &self.lanes.handles.pool;
-        let effects = PromptEffects(self.lanes);
+        let effects = effects(self.lanes);
         let agent = NativeAgent {
             pool,
             rows: self.rows,
@@ -201,9 +161,8 @@ impl DoorHandlers<'_> {
             stop: &stop,
             services: &*self.lanes.agent_host,
         };
-        // No installed capability catalog is bound, so help lists none.
-        let prompts = HubAgentPrompts::new(Arc::clone(pool), None);
-        let skills = HubSkillHintSource::new(Arc::clone(pool));
+        let prompts = self.lanes.agent_prompts().await;
+        let skills = self.lanes.skill_hints();
         let instructions = self.lanes.agent_instructions();
         let ports = AgentPorts {
             session: self.row(),
@@ -212,7 +171,7 @@ impl DoorHandlers<'_> {
             host: &host,
             turns: &agent,
             prompts: &prompts,
-            skills: Some(&skills),
+            skills: Some(&*skills),
             instructions: Some(&*instructions),
             debug_echo_enabled: stop.debug_echo,
             shutting_down: self.shutting_down,
