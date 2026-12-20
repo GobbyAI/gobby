@@ -6,6 +6,7 @@
 //! stable identity. This mirrors `_stable_cli_process` in the Python hook tooling.
 
 mod birth;
+mod seat;
 pub mod table;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -15,6 +16,7 @@ pub use birth::{
     ProcessBirthIdentity, process_birth_identity, process_matches_record,
     recorded_process_is_alive, terminate_matching_process,
 };
+pub use seat::{process_descends_from, process_descends_from_with};
 
 /// What the process table reports for one process.
 #[derive(Debug, Clone, PartialEq, Eq)]

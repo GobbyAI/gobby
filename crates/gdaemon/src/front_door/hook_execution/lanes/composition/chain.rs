@@ -1,7 +1,7 @@
 //! The owners the door's dispatch runs with until a lane binds its own.
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gobby_core::admission::AgentClaims;
 use gobby_core::hook_ledger::EpochScope;
@@ -10,13 +10,11 @@ use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapters::capabilities::hook_supports_model_context;
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
 use gobby_ingress::pipeline::DispatchError;
-use gobby_ingress::pipeline::health::{HealthMonitor, HealthStatus};
 use gobby_ingress::pipeline::ordering::{
     AdmittedDelivery, HookCallerScope, HookManager, ResponseObservers,
 };
 use gobby_ingress::pipeline::project::{ProjectCheckout, ProjectReads, ProjectSession};
 use gobby_ingress::seams::{HandlerError, HookHandlers};
-use gobby_ingress::sessions::lookup::{BindingRow, TerminalChecks};
 use gobby_sessions::hook_rows::HookRows;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
@@ -39,55 +37,13 @@ use super::super::super::{
 use super::super::Lanes;
 use super::super::session_start::deferred_startup;
 use super::DeliveryOwners;
+use super::checks::{DoorHealth, DoorTerminal};
 use super::native::DoorHandlers;
 use crate::front_door::hook_runtime::helper_queries::HookRuleHelperQueries;
 use crate::front_door::hook_runtime::policy::reconcile_ahead;
 use crate::hook_deferred_activation::StartupAdmission;
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_rule_queries::HookRuleSessionQueries;
-
-/// No readiness check: every delivery finds the daemon ready.
-pub(in crate::front_door::hook_execution) struct UnboundHealth;
-
-impl HealthMonitor for UnboundHealth {
-    fn cached_status(&self) -> Result<HealthStatus, DispatchError> {
-        Ok(HealthStatus {
-            ready: true,
-            status: "ready".to_owned(),
-            reason: None,
-        })
-    }
-
-    fn check_now(&self) -> BoxFut<'_, Result<bool, DispatchError>> {
-        Box::pin(async { Ok(true) })
-    }
-
-    fn sleep(&self, duration: Duration) -> BoxFut<'_, ()> {
-        Box::pin(tokio::time::sleep(duration))
-    }
-
-    fn restart_source(&self, _max_age: Duration) -> Result<Option<String>, DispatchError> {
-        Ok(None)
-    }
-}
-
-/// No terminal check: no recorded process is taken for a live one. The end lane binds the real
-/// checks no later than its end services.
-pub(in crate::front_door::hook_execution) struct UnboundTerminal;
-
-impl TerminalChecks for UnboundTerminal {
-    fn recorded_process_is_alive<'a>(&'a self, _row: &'a BindingRow) -> BoxFut<'a, bool> {
-        Box::pin(async { false })
-    }
-
-    fn sender_belongs_to_seat<'a>(
-        &'a self,
-        _event: &'a HookEvent,
-        _row: &'a BindingRow,
-    ) -> BoxFut<'a, bool> {
-        Box::pin(async { false })
-    }
-}
 
 /// The help routing of a delivery that carries no prompt: the deferred start consults routing
 /// only for a prompt, so nothing here is ever asked.
@@ -609,10 +565,10 @@ impl Lanes {
         let mut composition = self.composition(DeliveryOwners {
             rows,
             project: PassProject::Project(project),
-            terminal: &UnboundTerminal,
+            terminal: &DoorTerminal,
             refs: None,
             project_reads: &PinnedProject,
-            health: &UnboundHealth,
+            health: &DoorHealth,
             transcript: &*transcript,
             deferred: &deferral,
             handlers: &handlers,

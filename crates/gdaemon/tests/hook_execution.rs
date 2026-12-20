@@ -95,6 +95,9 @@ mod approval_hold;
 #[path = "hook_execution/turn_begin_replay.rs"]
 mod turn_begin_replay;
 
+#[path = "hook_execution/live_seat.rs"]
+mod live_seat;
+
 /// Each lane's own rows.
 #[path = "hook_execution/lanes"]
 mod lanes {
