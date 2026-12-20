@@ -2,10 +2,13 @@
 //! unescalated claim whose owner session is no longer live and may not resume. The periodic
 //! step that runs it stays on Python until its cut binds the native one.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Duration, SecondsFormat, Timelike, Utc};
 use gobby_core::postgres_pool::Pool;
 use uuid::Uuid;
 
+use super::run_claim_release::runs_of_session;
 use super::{WriteError, column, isoformat};
 
 /// `LIVE_SESSION_STATUS_ORDER` (src/gobby/storage/sessions/_constants.py:43-52).
@@ -85,22 +88,127 @@ const RELEASE: &str = "UPDATE tasks SET claimed_by_session_id = NULL, updated_at
              AND sv.variables -> 'operator_claim_hold' ->> 'created_at' >= $9
              AND sv.variables -> 'operator_claim_hold' ->> 'created_at' <= $10)";
 
+/// How long after its session stopped being live a claim the guard keeps is warned about.
+const HELD_WARNING_HOURS: i64 = 1;
+
+/// The filter of the held-claim read: open, unescalated claims without the `live-session` label
+/// whose session is not live and was last updated before `$2`.
+const HELD_WHERE: &str = "WHERE tasks.closed_at IS NULL
+       AND tasks.escalated_at IS NULL
+       AND COALESCE(tasks.is_escalated, FALSE) IS FALSE
+       AND NOT COALESCE((tasks.labels @> '[\"live-session\"]'::jsonb), FALSE)
+       AND NOT COALESCE(owner.status = ANY($1), FALSE)
+       AND owner.updated_at < $2
+     ORDER BY tasks.id";
+
+/// The guarded release's first statement: wait for the task row while it still has this owner.
+const LOCK_TASK: &str =
+    "SELECT 1 FROM tasks WHERE id = $1 AND claimed_by_session_id = $2 FOR UPDATE";
+
+/// The guarded release reads with a snapshot taken after its lock wait, which only READ
+/// COMMITTED gives; the pool sets it only on an armed pool, so the release sets it itself.
+const READ_COMMITTED: &str = "SET LOCAL transaction_isolation = 'read committed'";
+
 /// `contested_expiry_stamp` (src/gobby/sessions/contested_expiry.py:60-66).
 fn stamp(moment: DateTime<Utc>) -> String {
     moment.to_rfc3339_opts(SecondsFormat::Micros, false)
 }
 
-/// Release every stale claim as of `now` and return how many were released. Each release is
+/// Whether the sweep leaves the claims of an agent run's sessions to run recovery, which
+/// releases them only once the agent is proven gone. Off is Python's sweep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunSessionGuard {
+    Off,
+    On,
+}
+
+/// A claim the guard kept although its session stopped being live more than an hour ago.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldClaim {
+    pub task_id: Uuid,
+    pub session_id: Uuid,
+    /// The latest run the session belongs to.
+    pub run_id: Uuid,
+    pub run_status: String,
+}
+
+/// What one sweep did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepOutcome {
+    pub released: u64,
+    pub held: Vec<HeldClaim>,
+}
+
+/// The claims already warned about in this daemon's lifetime.
+#[derive(Debug, Default)]
+pub struct HeldClaimWarnings {
+    warned: HashSet<(Uuid, Uuid)>,
+}
+
+impl HeldClaimWarnings {
+    /// Log one warning for each held claim not warned about before, naming its run, task and
+    /// reason, and return those claims.
+    pub fn warn(&mut self, held: &[HeldClaim]) -> Vec<HeldClaim> {
+        let mut warned = Vec::new();
+        for claim in held {
+            if !self.warned.insert((claim.task_id, claim.session_id)) {
+                continue;
+            }
+            tracing::warn!(
+                target: "gobby.tasks",
+                "Task claim held until its agent is proven gone task_id={} session_id={} \
+                 run_id={} run_status={} reason=owner session belongs to an agent run; \
+                 release it by hand if the agent is gone",
+                claim.task_id,
+                claim.session_id,
+                claim.run_id,
+                claim.run_status
+            );
+            warned.push(claim.clone());
+        }
+        warned
+    }
+}
+
+/// Release every stale claim as of `now` and report how many were released. Each release is
 /// its own guarded transaction that clears only the task's claim: no session projection,
 /// session link or lifecycle event changes, as in Python.
-pub async fn sweep_stale_claims(pool: &Pool, now: DateTime<Utc>) -> Result<u64, WriteError> {
+pub async fn sweep_stale_claims(
+    pool: &Pool,
+    now: DateTime<Utc>,
+    guard: RunSessionGuard,
+) -> Result<SweepOutcome, WriteError> {
     // Python's clock has microsecond precision; isoformat drops a zero fraction.
     let now = now
         .with_nanosecond(now.timestamp_subsec_micros() * 1_000)
         .unwrap_or(now);
-    let candidates = pool
+    let guarded = guard == RunSessionGuard::On;
+    let (candidates_sql, release_sql) = if guarded {
+        let clause = format!(
+            "\n       AND NOT EXISTS ({})",
+            runs_of_session("tasks.claimed_by_session_id")
+        );
+        (
+            format!("{CANDIDATES}{clause}"),
+            format!("{RELEASE}{clause}"),
+        )
+    } else {
+        (CANDIDATES.to_owned(), RELEASE.to_owned())
+    };
+    // Each held claim names the latest run of its session.
+    let held_sql = format!(
+        "SELECT tasks.id, owner.id, run.id, run.status
+     FROM tasks
+     JOIN sessions owner ON owner.id = tasks.claimed_by_session_id
+     CROSS JOIN LATERAL ({} ORDER BY r.created_at DESC, r.id DESC LIMIT 1) run
+     {HELD_WHERE}",
+        runs_of_session("owner.id")
+    );
+    let held_before = now - Duration::hours(HELD_WARNING_HOURS);
+    let (candidates, held) = pool
         .transaction(None, async |tx| {
-            tx.query(CANDIDATES, &[&LIVE_STATUSES])
+            let candidates = tx
+                .query(&candidates_sql, &[&LIVE_STATUSES])
                 .await?
                 .iter()
                 .map(|row| {
@@ -110,20 +218,44 @@ pub async fn sweep_stale_claims(pool: &Pool, now: DateTime<Utc>) -> Result<u64, 
                         column::<Option<String>>(row, 2)?,
                     ))
                 })
-                .collect::<Result<Vec<_>, WriteError>>()
+                .collect::<Result<Vec<_>, WriteError>>()?;
+            if !guarded {
+                return Ok((candidates, Vec::new()));
+            }
+            let held = tx
+                .query(&held_sql, &[&LIVE_STATUSES, &held_before])
+                .await?
+                .iter()
+                .map(|row| {
+                    Ok(HeldClaim {
+                        task_id: column(row, 0)?,
+                        session_id: column(row, 1)?,
+                        run_id: column(row, 2)?,
+                        run_status: column(row, 3)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, WriteError>>()?;
+            Ok::<_, WriteError>((candidates, held))
         })
         .await?;
     let compact_from = isoformat(now - Duration::seconds(COMPACT_FRESH_SECONDS));
     let compact_to = isoformat(now);
     let earliest = stamp(now - Duration::hours(REVIVAL_HORIZON_HOURS));
     let latest = stamp(now);
+    let local = guarded.then_some(READ_COMMITTED);
     let mut released = 0;
     for (task_id, owner, status) in candidates {
         let updated = pool
-            .transaction(None, async |tx| {
+            .transaction_with_local(local, None, async |tx| {
+                // Under the guard, wait for the task row first: the release then reads with a
+                // snapshot taken after the wait, so a run binding or an operator hold committed
+                // meanwhile is seen. One statement would keep the snapshot from before it.
+                if guarded && tx.query(LOCK_TASK, &[&task_id, &owner]).await?.is_empty() {
+                    return Ok(0);
+                }
                 Ok::<_, WriteError>(
                     tx.execute(
-                        RELEASE,
+                        &release_sql,
                         &[
                             &now,
                             &task_id,
@@ -155,5 +287,5 @@ pub async fn sweep_stale_claims(pool: &Pool, now: DateTime<Utc>) -> Result<u64, 
              actor=sweep_stale_claims reason={reason}"
         );
     }
-    Ok(released)
+    Ok(SweepOutcome { released, held })
 }
