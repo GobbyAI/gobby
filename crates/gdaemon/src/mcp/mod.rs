@@ -79,6 +79,7 @@ pub mod intercept;
 pub mod leases;
 mod listed_servers;
 mod metrics;
+mod native_tools;
 pub mod preflight;
 pub mod proxy_backend;
 mod py_text;

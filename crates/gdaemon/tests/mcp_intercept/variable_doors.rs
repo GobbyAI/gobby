@@ -63,13 +63,8 @@ fn readings(first: u64, server: &str, tool: &str) -> Vec<(u64, Reading)> {
         }
         arguments
     };
-    let nested = |inner: Value| {
-        let mut payload = route();
-        for (key, value) in inner.as_object().into_iter().flatten() {
-            payload[key] = value.clone();
-        }
-        json!({"session_id": CALLER_REF, "arguments": payload})
-    };
+    let nested =
+        |inner: Value| json!({"session_id": CALLER_REF, "arguments": routed(server, tool, inner)});
     let text_route = |extra: &str| {
         format!(r#"{{"server_name": "{server}", "tool_name": "{tool}", "x": {extra}}}"#)
     };
@@ -192,6 +187,127 @@ fn readings(first: u64, server: &str, tool: &str) -> Vec<(u64, Reading)> {
             Ping::Result,
         ));
     }
+    numbered(first, rows)
+}
+
+/// The route of a call to `tool` on `server`, with the keys of `inner` added.
+fn routed(server: &str, tool: &str, inner: Value) -> Value {
+    let mut payload = json!({"server_name": server, "tool_name": tool});
+    for (key, value) in inner.as_object().into_iter().flatten() {
+        payload[key] = value.clone();
+    }
+    payload
+}
+
+/// The readings whose route only the wrapper's `args` alias carries, as an object or as
+/// text.
+fn alias_rows(server: &str, tool: &str) -> Vec<PendingReading> {
+    let unreadable = routed(server, tool, json!({"arguments": 5}));
+    let nesting_args = routed(server, tool, json!({"args": 5}));
+    let alias = |args: Value| json!({"session_id": CALLER_REF, "args": args});
+    let text = |payload: &Value| Value::String(payload.to_string());
+    let mut beside_null = alias(unreadable.clone());
+    beside_null["arguments"] = Value::Null;
+    let mut rows: Vec<PendingReading> = Vec::new();
+    for (label, parameters) in [
+        (
+            "(ix) wrapper args alias as an object",
+            alias(unreadable.clone()),
+        ),
+        ("(ix) wrapper args alias as text", alias(text(&unreadable))),
+        ("(ix) wrapper args alias beside null arguments", beside_null),
+        (
+            "(ix) wrapper args alias nesting args",
+            alias(nesting_args.clone()),
+        ),
+        (
+            "(ix) wrapper args alias as text nesting args",
+            alias(text(&nesting_args)),
+        ),
+    ] {
+        rows.push((
+            label,
+            Box::new(move |id| Probe::post(&call_tool(id, parameters.clone()))),
+            Ping::Result,
+        ));
+    }
+    rows
+}
+
+/// A call to `tool` on `server` whose route is readable but whose body is not UTF-8: one
+/// target-argument string carries the byte 0xFF.
+fn not_utf8(id: u64, server: &str, tool: &str) -> Probe {
+    let mut body = format!(
+        r#"{{"jsonrpc": "2.0", "id": {id}, "method": "tools/call", "params": {{"name": "call_tool", "arguments": {{"server_name": "{server}", "tool_name": "{tool}", "session_id": "{CALLER_REF}", "arguments": {{"x": ""#
+    )
+    .into_bytes();
+    body.push(0xff);
+    body.extend_from_slice(br#""}}}}"#);
+    Probe::post(&Value::Null).raw(&body)
+}
+
+/// The start of the message Python's SDK gives a body that is not UTF-8; the rest names
+/// the line and column.
+const NOT_UTF8_MESSAGE: &str = "Parse error: invalid unicode code point at line 1 column ";
+
+/// While a closed tool's door is Native, a body that is not UTF-8 is answered as Python's
+/// SDK answers it, before any gate: HTTP 400 carrying the request's MCP session, with a
+/// JSON-RPC parse error (-32700) and a null id. Held or unheld, whatever closed tool it
+/// names, nothing is passed to the policy, dispatched or relayed.
+#[tokio::test]
+async fn a_body_not_utf8_is_answered_with_pythons_parse_error_and_never_relayed() {
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (index, (tool, (server, door_tool))) in (0u64..).zip(CLOSED) {
+        let gateway = Gateway::with_native(&[(server, door_tool)]).await;
+        let door = gateway.door(GatewayMount::Native, "key-1");
+        for (held, session) in [(true, SESSION), (false, UNHELD_SESSION)] {
+            let probe = not_utf8(950 + index, server, tool).set("mcp-session-id", session);
+            gateway.ensure_entry(api_key_owner("key-1"));
+            let answer = send(&door, &probe).await;
+            let body: Value = serde_json::from_str(&answer.body).unwrap_or(Value::Null);
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            let header = |wanted: &str| {
+                answer
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name == wanted)
+                    .map(|(_, value)| value.clone())
+            };
+            let label = format!("{server}:{door_tool} held={held}");
+            observed.push((
+                label.clone(),
+                answer.status,
+                header("content-type"),
+                header("mcp-session-id"),
+                body["jsonrpc"].clone(),
+                body["id"].clone(),
+                body["error"]["code"].clone(),
+                message.starts_with(NOT_UTF8_MESSAGE),
+                take(&gateway.passes).len(),
+                take(&gateway.dispatched).len(),
+                take(&gateway.relayed).len(),
+            ));
+            wanted.push((
+                label,
+                400,
+                Some("application/json".to_owned()),
+                Some(session.to_owned()),
+                json!("2.0"),
+                Value::Null,
+                json!(-32700),
+                true,
+                0,
+                0,
+                0,
+            ));
+        }
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// `rows` numbered from `first`.
+fn numbered(first: u64, rows: Vec<PendingReading>) -> Vec<(u64, Reading)> {
     (first..)
         .zip(rows)
         .map(|(id, (label, build, ping))| {
@@ -330,6 +446,41 @@ async fn an_unheld_call_naming_a_closed_tool_is_refused_with_the_held_body() {
             relayed,
         ));
         wanted.push((label, native(id, &refusal(tool), true), true, 0, 0, 0));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// Python's `/mcp` `call_tool` takes no `args` parameter and its SDK drops the unknown
+/// key, so a route only `args` carries names no tool there. Native door or not, held or
+/// unheld, such a call relays whole: nothing is passed to the policy or dispatched.
+#[tokio::test]
+async fn a_route_only_the_args_alias_carries_relays_whole() {
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for native_door in [false, true] {
+        for (index, (tool, (server, door_tool))) in (0u64..).zip(CLOSED) {
+            let gateway = if native_door {
+                Gateway::with_native(&[(server, door_tool)]).await
+            } else {
+                Gateway::new().await
+            };
+            let door = gateway.door(GatewayMount::Native, "key-1");
+            for (id, (label, build, _)) in (700 + 10 * index..).zip(alias_rows(server, tool)) {
+                for held in [true, false] {
+                    let probe = if held {
+                        build(id)
+                    } else {
+                        build(id).set("mcp-session-id", UNHELD_SESSION)
+                    };
+                    let (body, passes, dispatched, relayed, _) =
+                        serve(&gateway, &door, &probe).await;
+                    let label =
+                        format!("native={native_door} {server}:{door_tool} held={held} {label}");
+                    observed.push((label.clone(), body, passes.len(), dispatched.len(), relayed));
+                    wanted.push((label, probe.relayed(), 0, 0, 1));
+                }
+            }
+        }
     }
     assert_eq!(observed, wanted);
 }
