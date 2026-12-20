@@ -10,13 +10,28 @@
 //! It writes nothing: the connection is read only, each file is opened and closed unread,
 //! and the report names no path, folder, database address or credential.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::io;
 use std::path::Path;
 
+use gobby_core::machine::read_machine_id_from_home;
+use gobby_core::postgres::connect_readonly;
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::register::LIVE_STATUSES;
+use crate::transcript_service::MISSING_TRANSCRIPT_PATH;
 use crate::transcripts::paths::TranscriptFolders;
+use crate::transcripts::raw_read::{TranscriptReferenceError, resolve_root};
+
+/// This hub's rows that are not expired or deleted and store a transcript path. The only
+/// statement the check runs.
+const CHECKED_ROWS: &str = "SELECT id, source, status, transcript_path FROM sessions \
+     WHERE machine_id = $1 \
+     AND status IS DISTINCT FROM 'expired' AND status IS DISTINCT FROM 'deleted' \
+     AND transcript_path IS NOT NULL AND transcript_path <> '' AND transcript_path <> $2 \
+     ORDER BY id";
 
 /// What opening one row's stored path through its source's folder gave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -151,6 +166,94 @@ pub fn check(
     gobby_home: &Path,
     folders: &TranscriptFolders,
 ) -> Result<Report, CheckError> {
-    let _ = (database_url, gobby_home, folders);
-    Ok(Report::default())
+    let hub = hub_id(gobby_home)?;
+    let mut client = connect_readonly(database_url).map_err(|_| CheckError::DatabaseUnreachable)?;
+    let rows = client
+        .query(CHECKED_ROWS, &[&hub, &MISSING_TRANSCRIPT_PATH])
+        .map_err(|_| CheckError::DatabaseUnreachable)?;
+    let mut roots: HashMap<String, Option<Outcome>> = HashMap::new();
+    let mut counts: BTreeMap<(String, Outcome), (u64, u64)> = BTreeMap::new();
+    let mut stale = Vec::new();
+    for row in &rows {
+        let unreadable = |_| CheckError::DatabaseUnreachable;
+        let session_id: Uuid = row.try_get(0).map_err(unreadable)?;
+        let source: String = row.try_get(1).map_err(unreadable)?;
+        let status: Option<String> = row.try_get(2).map_err(unreadable)?;
+        let path: String = row.try_get(3).map_err(unreadable)?;
+        let status = status.unwrap_or_default();
+        let refused_root = *roots
+            .entry(source.clone())
+            .or_insert_with(|| root_refusal(folders, &source));
+        let outcome = refused_root.unwrap_or_else(|| opened(folders, &source, Path::new(&path)));
+        let tally = counts.entry((source.clone(), outcome)).or_default();
+        if LIVE_STATUSES.contains(&status.as_str()) {
+            tally.0 += 1;
+        } else {
+            tally.1 += 1;
+        }
+        if outcome.is_stale() {
+            stale.push(StaleRow {
+                session_id,
+                source,
+                status,
+                outcome,
+            });
+        }
+    }
+    let counts = counts
+        .into_iter()
+        .map(|((source, outcome), (live, other))| Count {
+            source,
+            outcome,
+            live,
+            other,
+        })
+        .collect();
+    Ok(Report { counts, stale })
+}
+
+/// The hub's machine id from `gobby_home`: present, a UUID, and not nil.
+fn hub_id(gobby_home: &Path) -> Result<Uuid, CheckError> {
+    read_machine_id_from_home(gobby_home)
+        .ok()
+        .and_then(|id| Uuid::parse_str(&id).ok())
+        .filter(|id| !id.is_nil())
+        .ok_or(CheckError::NoHubId)
+}
+
+/// Why no row of `source` can open, or `None` when its configured folder is usable. Only the
+/// configured folder is examined here; a stored path is touched only through confine.
+fn root_refusal(folders: &TranscriptFolders, source: &str) -> Option<Outcome> {
+    let Some(root) = folders.of(source) else {
+        return Some(Outcome::NoRoot);
+    };
+    match resolve_root(root) {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(Outcome::NoRoot),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Outcome::NoRoot),
+        Err(_) => Some(Outcome::Unreadable),
+    }
+}
+
+/// Confines `path` to `source`'s usable folder and opens it through the held folder, reading
+/// nothing; the file is closed at once.
+fn opened(folders: &TranscriptFolders, source: &str, path: &Path) -> Outcome {
+    let confined = match folders.confine(source, path) {
+        Ok(confined) => confined,
+        Err(TranscriptReferenceError::OutsideRoots) => return Outcome::OutsideRoot,
+        Err(TranscriptReferenceError::Missing) => return Outcome::Missing,
+        Err(_) => return Outcome::Unreadable,
+    };
+    match confined.open() {
+        Ok(_file) => Outcome::Ok,
+        Err(TranscriptReferenceError::Missing) => Outcome::Missing,
+        // The held open refuses a link, a hard-linked file and anything not regular as
+        // invalid input; a system error keeps its own kind.
+        Err(TranscriptReferenceError::Unreadable(error))
+            if error.kind() == io::ErrorKind::InvalidInput =>
+        {
+            Outcome::RefusedFile
+        }
+        Err(_) => Outcome::Unreadable,
+    }
 }

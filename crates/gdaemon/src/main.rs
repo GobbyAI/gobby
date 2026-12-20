@@ -260,6 +260,12 @@ fn active_epoch(database_url: &str, gobby_home: &Path) -> Result<ConfigEpoch, Ch
             },
         )
         .map_err(|_| CheckError::DatabaseUnreachable)?;
+        // A hub that cannot be reached is told apart from a configuration that cannot be read.
+        drop(
+            pool.get()
+                .await
+                .map_err(|_| CheckError::DatabaseUnreachable)?,
+        );
         let source = ActiveConfigSource {
             pool: Arc::new(pool),
             token: gobby_core::grant::deployment_token(gobby_home),
