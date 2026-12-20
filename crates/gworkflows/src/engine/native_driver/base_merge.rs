@@ -13,7 +13,9 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::super::git_lone_command::{GitOperation, lone_git_command};
-use super::{CheckoutReads, DeliveryNode, DriverStore, checkout_git, checkout_revision};
+use super::{
+    CheckoutReads, DeliveryNode, DriverStore, checkout_git, checkout_output, checkout_revision,
+};
 use crate::event::{HookEvent, HookEventType};
 use crate::normalize::pyre::{py_splitlines, py_strip};
 use crate::normalize::{compact_tool_name, original_tool_input_paths, tool_input_error};
@@ -165,9 +167,9 @@ pub(super) async fn git_step(
         let commit = format!("{reference}^{{commit}}");
         let commit = checkout_revision(checkout, &root, &commit, deadline)?;
         is_branch_tip(checkout, &root, &branch, &commit, deadline)?;
-        let status = ["status", "--porcelain", "--untracked-files=no"];
-        let status = checkout_git(checkout, &root, status, deadline)?;
-        return status.trim_ascii().is_empty().then_some(());
+        let changes =
+            checkout_output(deadline, |timeout| checkout.tracked_changes(&root, timeout))?;
+        return changes.trim_ascii().is_empty().then_some(());
     };
     is_branch_tip(checkout, &root, &branch, &merge_head, deadline)?;
     match call.operation {
@@ -256,8 +258,12 @@ fn listed_paths<const N: usize>(
     args: [&str; N],
     deadline: Instant,
 ) -> Option<HashSet<String>> {
-    let output = checkout_git(checkout, root, args, deadline)?;
-    let listed = std::str::from_utf8(&output).ok()?;
+    nul_paths(&checkout_git(checkout, root, args, deadline)?)
+}
+
+/// The names in NUL-terminated Git output; `None` when it is cut short or not UTF-8.
+fn nul_paths(output: &[u8]) -> Option<HashSet<String>> {
+    let listed = std::str::from_utf8(output).ok()?;
     (listed.is_empty() || listed.ends_with('\0')).then(|| {
         listed
             .split('\0')
@@ -273,8 +279,8 @@ fn conflicted_paths(
     root: &Path,
     deadline: Instant,
 ) -> Option<HashSet<String>> {
-    let args = ["diff", "-z", "--name-only", "--diff-filter=U"];
-    listed_paths(checkout, root, args, deadline).filter(|paths| !paths.is_empty())
+    let output = checkout_output(deadline, |timeout| checkout.conflicted_paths(root, timeout))?;
+    nul_paths(&output).filter(|paths| !paths.is_empty())
 }
 
 /// The conflicted path that `path` names.

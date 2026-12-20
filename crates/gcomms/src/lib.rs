@@ -27,6 +27,7 @@ pub mod send;
 pub mod slack;
 pub mod sms;
 pub mod store;
+pub mod teams;
 pub mod teams_webhook;
 pub mod telegram_actions;
 pub mod telegram_adapter;

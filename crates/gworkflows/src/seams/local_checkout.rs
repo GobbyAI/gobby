@@ -1,5 +1,33 @@
 //! The hub's own disk, read for a hub-local delivery.
 
+#[cfg(unix)]
+pub(super) mod changes;
+/// The private copy needs Unix descriptors, so no other platform has an answer.
+#[cfg(not(unix))]
+pub(super) mod changes {
+    use std::time::Instant;
+
+    use super::{GitChildError, GitOutput};
+    use crate::engine::CheckoutChanges;
+
+    pub async fn local_changed_paths(
+        _: &str,
+        _: CheckoutChanges<'_>,
+        _: Instant,
+    ) -> Result<GitOutput, GitChildError> {
+        Err(GitChildError::SpawnFailed)
+    }
+
+    pub async fn local_conflicted_paths(_: &str, _: Instant) -> Result<GitOutput, GitChildError> {
+        Err(GitChildError::SpawnFailed)
+    }
+
+    pub(in crate::seams) fn wait(
+        _: impl Future<Output = Result<GitOutput, GitChildError>> + Send,
+    ) -> Result<GitOutput, GitChildError> {
+        Err(GitChildError::SpawnFailed)
+    }
+}
 mod prefix;
 mod probes;
 mod uv;
@@ -198,7 +226,7 @@ impl LocalCheckout {
         if let Some(run) = &self.git_runner {
             return run(cwd, args, stdin, timeout);
         }
-        git_child::run_git(cwd, args, stdin, timeout)
+        git_child::run_git_without_fetching(cwd, args, stdin, timeout)
     }
 
     pub(super) fn validated_patch_bytes(&self, root: &Path, operand: &Path) -> LocalProof<Vec<u8>> {
