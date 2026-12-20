@@ -323,6 +323,8 @@ impl NativeSessionStartResponse<'_> {
                 project_id: row.project_id,
                 source: row.source.as_str().to_owned(),
                 external_id: row.external_id.clone(),
+                // A claim repair runs no tool for an agent.
+                agent_matches: false,
             }),
             ..ClaimMerge::default()
         };

@@ -13,7 +13,8 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::telemetry::Telemetry;
 use gobby_workflows::engine::allow_audit;
 use gobby_workflows::engine::driver::{
-    DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver, RuleResult,
+    BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
+    RuleResult,
 };
 use serde_json::{Map, Value};
 use tokio::sync::watch;
@@ -269,8 +270,16 @@ impl<D: RuleDriver> RuleDriver for AuditedDriver<D> {
         &'a self,
         input: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.evaluate_within(input, None)
+    }
+
+    fn evaluate_within<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+        budget: Option<&'a BlockingBudget>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
-            let outcome = self.driver.evaluate(input).await?;
+            let outcome = self.driver.evaluate_within(input, budget).await?;
             let telemetry = Telemetry::global();
             for record in &outcome.audit_records {
                 let result = match record.result {

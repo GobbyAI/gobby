@@ -25,7 +25,10 @@ use serde_json::{Map, Value};
 use super::*;
 use crate::{
     front_door::{
-        hook_execution::{HookExecution, ReceiptStore, RulePass},
+        hook_execution::{
+            HookExecution, ReceiptStore, RulePass,
+            lanes::{LaneHandles, fixture_handles},
+        },
         hook_runtime::policy::UnboundActivation,
     },
     hook_deferred_activation::{
@@ -338,11 +341,11 @@ fn deferred_activation_error_prepares_staged_startup_effects() -> Result<()> {
                 requests: Mutex::default(),
                 prepared: Mutex::default(),
             });
-            let mut manager = HookManager::default().with_receipt_preparation(probe.clone());
+            let manager = HookManager::default().with_receipt_preparation(probe.clone());
             let mut delivery = event(LOCAL_SESSION);
             let response = composition
                 .dispatch(
-                    &mut manager,
+                    &manager,
                     AdmittedDelivery {
                         event: &mut delivery,
                         receipt_delivery_id: Some(DORMANT_DELIVERY_ID),
@@ -492,7 +495,7 @@ fn dormant_native_receipt(
                 requests: Mutex::default(),
                 prepared: Mutex::default(),
             });
-            let mut manager = HookManager::default().with_receipt_preparation(probe.clone());
+            let manager = HookManager::default().with_receipt_preparation(probe.clone());
             let mut delivery = before_tool(LOCAL_SESSION);
             delivery.data = serde_json::from_value(case["event"]["data"].clone())?;
             delivery.data.insert(
@@ -501,7 +504,7 @@ fn dormant_native_receipt(
             );
             let result = composition
                 .dispatch(
-                    &mut manager,
+                    &manager,
                     AdmittedDelivery {
                         event: &mut delivery,
                         receipt_delivery_id: Some(DORMANT_DELIVERY_ID),
@@ -610,6 +613,11 @@ async fn execute_recorded_after_tool(
         Arc::clone(pool),
         Arc::new(chrono::Utc::now),
     ))));
+    let publisher = Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default()));
+    extensions.insert(LaneHandles {
+        hub: HUB,
+        ..fixture_handles(Arc::clone(pool), publisher)
+    });
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let execution = HookExecution::new(FamilyContext::new(ContextParts {
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
@@ -657,7 +665,9 @@ async fn execute_recorded_after_tool(
             live_decision_id: None,
             platform_session_id: Some(LOCAL_SESSION.to_string()),
             verified_agent: None,
+            key_machine: None,
             agent_run: false,
+            replayed: false,
             peer: None,
             scope: EpochScope::Local,
             hub: Some(HUB),

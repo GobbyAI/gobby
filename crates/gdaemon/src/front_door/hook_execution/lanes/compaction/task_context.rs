@@ -47,6 +47,7 @@ impl ClaimedTasks {
                 project_id: row.project_id,
                 source: row.source.clone(),
                 external_id: row.external_id.clone(),
+                agent_matches: false,
             }),
             ..ClaimMerge::default()
         };

@@ -21,6 +21,7 @@ use gobby_core::family::{ConfigEpoch, FramePublisher, PublishRefused, config_cha
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::front_door::hook_execution::lanes::{LaneHandles, LaneOverrides, Lanes};
 use gobby_daemon::hook_handlers::composer::provider_recovery::RecoveryJobs;
+use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::lifecycle::worker_ops::WorkerOps;
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::BroadcastBroker;
@@ -74,6 +75,7 @@ fn handles(hub: &Hub, frames: Arc<Frames>) -> Result<LaneHandles> {
         status: Arc::new(StatusWorker(Arc::new(|_, _| {}))),
         wake: Arc::new(LiveWakeDispatcher::default()),
         recovery: Arc::new(RecoveryJobs::new()),
+        stop: StopControl::new().0,
         drain: None,
         coordinator: Arc::new(SessionCoordinator::default()),
         hold_open_interactions: None,

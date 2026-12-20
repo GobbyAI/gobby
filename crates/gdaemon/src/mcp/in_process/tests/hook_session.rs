@@ -1,0 +1,237 @@
+//! Calls a hook's rules make as the session the hook is bound to.
+
+use gobby_workflows::engine::driver::SessionBinding;
+
+use super::*;
+use crate::mcp::in_process::call_for_hook_session;
+use crate::mcp::registry_hook::NativeToolsSlot;
+
+/// The seeded rows: two sessions of one machine and project, the second owned by a run.
+struct Rows {
+    owner: Uuid,
+    machine: Uuid,
+    other_machine: Uuid,
+    run: Uuid,
+    plain: SessionBinding,
+    owned: SessionBinding,
+}
+
+async fn rows(hub: &Hub) -> Rows {
+    let id = Uuid::new_v4;
+    let (owner, machine, other_machine, run) = (id(), id(), id(), id());
+    let (plain, owned) = (id(), id());
+    let seed = format!(
+        "INSERT INTO users (id, email, name, password_hash)
+             VALUES ('{owner}', 'hook-session@example.invalid', 'Fixture', 'unused');
+         INSERT INTO machines (id, owner_user_id)
+             VALUES ('{machine}', '{owner}'), ('{other_machine}', '{owner}');
+         INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+             VALUES ('{plain}', 'plain', '{machine}', 'codex', '{project}'),
+                    ('{owned}', 'owned', '{machine}', 'codex', '{project}');
+         INSERT INTO agent_runs
+                 (id, machine_id, parent_session_id, child_session_id, provider, prompt, status)
+             VALUES ('{run}', '{machine}', '{plain}', '{owned}', 'codex', 'fixture', 'running');
+         UPDATE sessions SET agent_run_id = '{run}' WHERE id = '{owned}';",
+        project = hub.project,
+    );
+    hub.client.batch_execute(&seed).await.expect("seeded rows");
+    let binding = |session_id: Uuid| SessionBinding {
+        session_id,
+        machine_id: machine,
+        project_id: hub.project,
+        source: "codex".to_owned(),
+        external_id: "synthetic".to_owned(),
+        agent_matches: true,
+    };
+    Rows {
+        owner,
+        machine,
+        other_machine,
+        run,
+        plain: binding(plain),
+        owned: binding(owned),
+    }
+}
+
+fn slot(fixture: &Fixture) -> NativeToolsSlot {
+    let slot = NativeToolsSlot::default();
+    slot.fill(fixture.tools.as_ref().expect("the fixture holds its tools"));
+    slot
+}
+
+fn arguments(value: Value) -> Map<String, Value> {
+    let Value::Object(arguments) = value else {
+        panic!("fixture arguments are an object")
+    };
+    arguments
+}
+
+#[tokio::test]
+async fn a_hooks_call_runs_as_its_stored_row() {
+    let Some(hub) = Hub::open().await else {
+        return;
+    };
+    let rows = rows(&hub).await;
+    let db = hub_pool(hub.url());
+    let fixture = Fixture::new().await;
+    let slot = slot(&fixture);
+
+    let call = |session: SessionBinding, args: Value| {
+        let (db, slot) = (&db, &slot);
+        async move {
+            call_for_hook_session(db, slot, &session, (INNER, "record"), arguments(args)).await
+        }
+    };
+    let plain = call(
+        rows.plain.clone(),
+        json!({"note": "kept", "session_id": OTHER_SESSION, "undeclared": 1}),
+    )
+    .await;
+    assert!(plain.is_ok(), "a session's call: {plain:?}");
+    let owned = call(rows.owned.clone(), json!({})).await;
+    assert!(owned.is_ok(), "an agent session's call: {owned:?}");
+
+    let calls = seen(&fixture.seen);
+    let [plain, owned] = calls.as_slice() else {
+        panic!("two calls ran: {calls:?}")
+    };
+    assert_eq!(
+        plain.caller,
+        Some(ToolCaller::Session {
+            session_id: rows.plain.session_id.to_string(),
+            user_id: Some(rows.owner.to_string()),
+            project_id: hub.project.to_string(),
+        })
+    );
+    assert_eq!(
+        plain.session_id.as_deref(),
+        Some(rows.plain.session_id.to_string().as_str()),
+        "an argument never names the session"
+    );
+    assert_eq!(
+        plain.project_id.as_deref(),
+        Some(hub.project.to_string().as_str())
+    );
+    assert_eq!(plain.args, json!({"note": "kept"}));
+    assert_eq!(
+        owned.caller,
+        Some(ToolCaller::Agent {
+            session_id: rows.owned.session_id.to_string(),
+            user_id: Some(rows.owner.to_string()),
+            project_id: hub.project.to_string(),
+            agent_run_id: Some(rows.run.to_string()),
+        })
+    );
+    fixture.assert_bypassed("a hook's call");
+}
+
+#[tokio::test]
+async fn a_row_that_moved_or_cannot_be_read_makes_no_call() {
+    let Some(hub) = Hub::open().await else {
+        return;
+    };
+    let rows = rows(&hub).await;
+    let db = hub_pool(hub.url());
+    let fixture = Fixture::new().await;
+    let slot = slot(&fixture);
+
+    let cases = [
+        (
+            "the row is in another project",
+            &db,
+            SessionBinding {
+                project_id: hub.other_project,
+                ..rows.plain.clone()
+            },
+        ),
+        (
+            "the row is on another machine",
+            &db,
+            SessionBinding {
+                machine_id: rows.other_machine,
+                ..rows.plain.clone()
+            },
+        ),
+        (
+            "there is no such row",
+            &db,
+            SessionBinding {
+                session_id: Uuid::new_v4(),
+                ..rows.plain.clone()
+            },
+        ),
+        ("the read fails", &fixture.db, rows.plain.clone()),
+    ];
+    for (case, db, session) in cases {
+        let answer =
+            call_for_hook_session(db, &slot, &session, (INNER, "record"), Map::new()).await;
+        assert_eq!(
+            answer,
+            Err(InProcessDispatchError::SeamUnavailable),
+            "{case}"
+        );
+    }
+    assert!(seen(&fixture.seen).is_empty(), "no tool ran");
+
+    // Control: the same row, unchanged.
+    assert_eq!(rows.plain.machine_id, rows.machine);
+    let answer =
+        call_for_hook_session(&db, &slot, &rows.plain, (INNER, "record"), Map::new()).await;
+    assert!(answer.is_ok(), "{answer:?}");
+}
+
+#[tokio::test]
+async fn a_hook_sends_no_call_to_the_python_backend() {
+    let Some(hub) = Hub::open().await else {
+        return;
+    };
+    let rows = rows(&hub).await;
+    let db = hub_pool(hub.url());
+    let fixture = Fixture::new().await;
+
+    let answer = call_for_hook_session(
+        &db,
+        &slot(&fixture),
+        &rows.plain,
+        (REMOTE, "remote"),
+        Map::new(),
+    )
+    .await;
+    assert_eq!(answer, Err(InProcessDispatchError::SeamUnavailable));
+    assert!(received(&fixture.inbox).is_empty(), "no request was sent");
+}
+
+#[tokio::test]
+async fn a_hook_calls_authority_ends_with_the_call() {
+    let Some(hub) = Hub::open().await else {
+        return;
+    };
+    let rows = rows(&hub).await;
+    let db = hub_pool(hub.url());
+    let fixture = Fixture::new().await;
+
+    let relayed = call_for_hook_session(
+        &db,
+        &slot(&fixture),
+        &rows.plain,
+        (OUTER, "relay"),
+        Map::new(),
+    )
+    .await
+    .expect("the relaying call");
+    assert!(
+        relayed.get("nested").is_some(),
+        "control: the authority serves while the call runs: {:?}",
+        relayed.get("nested_error")
+    );
+    let kept = seen(&fixture.seen)
+        .pop()
+        .and_then(|call| call.authority)
+        .expect("the tool kept its authority");
+    assert_eq!(
+        fixture.call(INNER, "record", json!({}), &kept).await,
+        Err(InProcessDispatchError::Unauthorized),
+        "the kept authority serves nothing once the call has ended"
+    );
+    assert_eq!(seen(&fixture.seen).len(), 1, "no second tool ran");
+}

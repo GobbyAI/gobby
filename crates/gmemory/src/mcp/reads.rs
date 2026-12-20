@@ -15,9 +15,13 @@ pub(crate) async fn invoke(
     project_id: Option<&str>,
     arguments: Value,
 ) -> Option<Value> {
+    // Python's `get_current_project_id()` reads an empty context id as no project. List and
+    // search then fall back to `PERSONAL_PROJECT_ID`; stats keeps no project.
+    let project_id = project_id.filter(|id| !id.is_empty());
+    let current = project_id.unwrap_or(gobby_core::project::PERSONAL_PROJECT_ID);
     let result = match tool {
-        ReadTool::List => list(store, project_id?, arguments).await,
-        ReadTool::Search => search(store, project_id?, arguments).await,
+        ReadTool::List => list(store, current, arguments).await,
+        ReadTool::Search => search(store, current, arguments).await,
         ReadTool::Stats => store
             .stats_for_mcp(project_id)
             .await

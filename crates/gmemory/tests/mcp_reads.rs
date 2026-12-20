@@ -232,15 +232,18 @@ async fn stats_without_project_count_all_active_memories() {
         .await
         .unwrap();
 
-    let actual = family
-        .read_tool_fixture("memory_stats", None, json!({}))
-        .await;
-    assert_eq!(
-        actual,
-        Some(json!({"success":true,"stats":{
-            "total_count":2,"by_type":{"fact":1,"pattern":1},"recent_count":1,"project_id":null
-        }}))
-    );
+    // An empty context id is no project in Python's `get_current_project_id`.
+    let mut actual = Vec::new();
+    for project in [None, Some("")] {
+        let reply = family
+            .read_tool_fixture("memory_stats", project, json!({}))
+            .await;
+        actual.push((project, reply));
+    }
+    let all = Some(json!({"success":true,"stats":{
+        "total_count":2,"by_type":{"fact":1,"pattern":1},"recent_count":1,"project_id":null
+    }}));
+    assert_eq!(actual, [(None, all.clone()), (Some(""), all)]);
 }
 
 #[tokio::test]
@@ -360,4 +363,70 @@ async fn tags_filter_before_limiting_plain_reads() {
             }
         }
     }
+}
+
+/// `gobby_core::project::PERSONAL_PROJECT_ID`, Python's `get_current_project_id() or
+/// PERSONAL_PROJECT_ID` fallback for list and search.
+const PERSONAL: &str = "00000000-0000-0000-0000-000000060887";
+const PERSONAL_ROW: &str = "00000000-0000-4000-8000-0000000060a1";
+const ELSEWHERE_ROW: &str = "00000000-0000-4000-8000-0000000060a2";
+
+fn ids(reply: &Value) -> Vec<String> {
+    reply["memories"]
+        .as_array()
+        .unwrap_or_else(|| panic!("memories in {reply}"))
+        .iter()
+        .map(|row| row["id"].as_str().expect("a row id").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn list_and_search_without_project_use_personal() {
+    let db = database(false).await;
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id,name) VALUES ('{PERSONAL}','personal') ON CONFLICT (id) DO NOTHING;
+             INSERT INTO projects (id,name) VALUES ('{LIST_PROJECT}','list');
+             INSERT INTO memories (id,project_id,memory_type,content,created_at) VALUES
+             ('{PERSONAL_ROW}','{PERSONAL}','fact','Fallback marker personal',now()),
+             ('{ELSEWHERE_ROW}','{LIST_PROJECT}','fact','Fallback marker elsewhere',now());"
+        ),
+    )
+    .await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .unwrap();
+    // Every tool and context outcome is collected first, so one failing case hides no other.
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (tool, arguments) in [
+        ("list_memories", json!({})),
+        ("search_memories", json!({"query": "Fallback marker"})),
+    ] {
+        let personal = family
+            .read_tool_fixture(tool, Some(PERSONAL), arguments.clone())
+            .await;
+        let personal_ids = personal.as_ref().map(ids);
+        actual.push((tool, "Some(PERSONAL) ids", json!(personal_ids)));
+        expected.push((tool, "Some(PERSONAL) ids", json!([PERSONAL_ROW])));
+        for (context, project) in [("None", None), ("Some(\"\")", Some(""))] {
+            let reply = family
+                .read_tool_fixture(tool, project, arguments.clone())
+                .await;
+            actual.push((tool, context, json!(reply)));
+            expected.push((tool, context, json!(personal)));
+        }
+        let elsewhere = family
+            .read_tool_fixture(tool, Some(LIST_PROJECT), arguments.clone())
+            .await;
+        actual.push((
+            tool,
+            "Some(LIST_PROJECT) ids",
+            json!(elsewhere.as_ref().map(ids)),
+        ));
+        expected.push((tool, "Some(LIST_PROJECT) ids", json!([ELSEWHERE_ROW])));
+    }
+    assert_eq!(actual, expected);
 }

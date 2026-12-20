@@ -23,4 +23,5 @@ pub mod seams;
 pub mod sessions;
 pub mod webhooks;
 
+pub use execute::{Door, REPLAYED_HOLD_REASON, Replay, ReplayOutcome};
 pub use hook_responses::encodes_denial;
