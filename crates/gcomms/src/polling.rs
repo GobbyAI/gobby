@@ -35,13 +35,24 @@ pub type SinkError = Box<dyn Error + Send + Sync>;
 /// Where polled messages go (Python's `handle_inbound_messages` and
 /// `drain_operator_messages`).
 pub trait InboundSink: Send + Sync {
-    /// Store and route one poll's messages. Answers the messages it stored, which the
-    /// adapter then acknowledges.
+    /// Return the handled deliveries, including definitive refusals and durable duplicates.
+    /// A retryable failure returns an error, even if other messages in the batch were stored.
+    /// Callers must withhold acknowledgment or cursor advance on that error.
     fn handle_inbound<'a>(
         &'a self,
         channel_name: &'a str,
         messages: Vec<InboundMessage>,
     ) -> BoxFut<'a, Result<Vec<InboundMessage>, SinkError>>;
+
+    /// Admit a webhook against the same channel identity used for verification.
+    fn handle_verified_inbound<'a>(
+        &'a self,
+        _channel_name: &'a str,
+        _channel_id: uuid::Uuid,
+        _messages: Vec<InboundMessage>,
+    ) -> BoxFut<'a, Result<Vec<InboundMessage>, SinkError>> {
+        Box::pin(async { Err("verified inbound storage unavailable".into()) })
+    }
 
     /// A poll found nothing new: deliver what waits for the channel's operator.
     fn idle<'a>(&'a self, channel_name: &'a str) -> BoxFut<'a, Result<(), SinkError>>;

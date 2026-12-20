@@ -392,6 +392,11 @@ async fn deliver(
     headers: Vec<(String, String)>,
     teams_app: Option<String>,
 ) -> Response<Body> {
+    match admits_verified_delivery(&ingress, &channel.config, &payload, teams_app.as_deref()) {
+        Ok(true) => {}
+        Ok(false) => return refused(&name, &WebhookRefusal::VerificationFailed(name.clone())),
+        Err(_) => return malformed(&name),
+    }
     let received = match teams_app.as_deref() {
         Some(app_id) => {
             channel
@@ -431,7 +436,11 @@ async fn deliver(
             _ => {}
         }
     }
-    let Ok(stored) = ingress.sink.handle_inbound(&name, messages).await else {
+    let Ok(stored) = ingress
+        .sink
+        .handle_verified_inbound(&name, channel.config.id, messages)
+        .await
+    else {
         return failed(&name, "communications.webhook_store");
     };
     if !stored.is_empty() && channel.adapter.acknowledge(&stored).await.is_err() {
@@ -441,6 +450,53 @@ async fn deliver(
         StatusCode::OK,
         &json!({"status": "ok", "messages": stored.len()}),
     )
+}
+
+fn admits_verified_delivery(
+    ingress: &WebhookIngress,
+    channel: &ChannelConfig,
+    payload: &[u8],
+    verified_teams_app: Option<&str>,
+) -> Result<bool, serde_json::Error> {
+    let kind = channel.channel_type.as_str();
+    if kind == "teams" {
+        let Some(verified_app) = verified_teams_app else {
+            return Ok(false);
+        };
+        let mut selected = false;
+        for active in ingress.channels.active_channels() {
+            if active.config.channel_type != "teams"
+                || teams_app_id(&active.config, ingress.secrets.as_ref()).as_deref()
+                    != Some(verified_app)
+            {
+                continue;
+            }
+            if active.config.id != channel.id {
+                return Ok(false);
+            }
+            selected = true;
+        }
+        return Ok(selected);
+    }
+    let keys: &[&str] = match kind {
+        "slack" => &["team_id", "api_app_id"],
+        "discord" => &["application_id"],
+        _ => return Ok(true),
+    };
+    let envelope = serde_json::from_slice::<Value>(payload)?;
+    if kind == "slack" && envelope.get("type").and_then(Value::as_str) == Some("url_verification") {
+        return Ok(true);
+    }
+    Ok(keys.iter().all(|key| {
+        channel
+            .config_json
+            .get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|installed| {
+                !installed.is_empty()
+                    && envelope.get(*key).and_then(Value::as_str) == Some(installed)
+            })
+    }))
 }
 
 /// Python's `dict(request.headers)` values, which Starlette decodes as Latin-1. Repeated

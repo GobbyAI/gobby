@@ -14,6 +14,7 @@ mod discord_gateway;
 pub mod email;
 pub mod family;
 mod http;
+pub mod inbound;
 pub mod inbound_access;
 pub mod mcp;
 pub mod message_chunks;
