@@ -361,3 +361,62 @@ async fn tags_filter_before_limiting_plain_reads() {
         }
     }
 }
+
+/// `gobby_core::project::PERSONAL_PROJECT_ID`, Python's `get_current_project_id() or
+/// PERSONAL_PROJECT_ID` fallback for list and search.
+const PERSONAL: &str = "00000000-0000-0000-0000-000000060887";
+const PERSONAL_ROW: &str = "00000000-0000-4000-8000-0000000060a1";
+const ELSEWHERE_ROW: &str = "00000000-0000-4000-8000-0000000060a2";
+
+fn ids(reply: &Value) -> Vec<String> {
+    reply["memories"]
+        .as_array()
+        .unwrap_or_else(|| panic!("memories in {reply}"))
+        .iter()
+        .map(|row| row["id"].as_str().expect("a row id").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn list_and_search_without_project_use_personal() {
+    let db = database(false).await;
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id,name) VALUES ('{PERSONAL}','personal') ON CONFLICT (id) DO NOTHING;
+             INSERT INTO projects (id,name) VALUES ('{LIST_PROJECT}','list');
+             INSERT INTO memories (id,project_id,memory_type,content,created_at) VALUES
+             ('{PERSONAL_ROW}','{PERSONAL}','fact','Fallback marker personal',now()),
+             ('{ELSEWHERE_ROW}','{LIST_PROJECT}','fact','Fallback marker elsewhere',now());"
+        ),
+    )
+    .await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .unwrap();
+    for (tool, arguments) in [
+        ("list_memories", json!({})),
+        ("search_memories", json!({"query": "Fallback marker"})),
+    ] {
+        let personal = family
+            .read_tool_fixture(tool, Some(PERSONAL), arguments.clone())
+            .await
+            .expect("an answer for the personal project");
+        assert_eq!(ids(&personal), [PERSONAL_ROW], "{tool}: {personal}");
+        for project in [None, Some("")] {
+            assert_eq!(
+                family
+                    .read_tool_fixture(tool, project, arguments.clone())
+                    .await,
+                Some(personal.clone()),
+                "{tool} with context project {project:?} reads the personal project"
+            );
+        }
+        let elsewhere = family
+            .read_tool_fixture(tool, Some(LIST_PROJECT), arguments.clone())
+            .await
+            .expect("an answer for the named project");
+        assert_eq!(ids(&elsewhere), [ELSEWHERE_ROW], "{tool}: {elsewhere}");
+    }
+}
