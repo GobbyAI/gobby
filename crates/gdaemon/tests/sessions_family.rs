@@ -4268,3 +4268,23 @@ fn variable_route_refuses_turn_end_state() -> anyhow::Result<()> {
         Ok(())
     })
 }
+
+/// `gobby sessions restore --all` (#26880): the batch route admits no agent bearer and no
+/// confined browser, so neither gets a restore list.
+#[test]
+fn restore_all_admits_no_agent_or_confined_browser() -> anyhow::Result<()> {
+    with_sessions_hub(async |door, _pool, agent, confined| {
+        for (header, value) in [("authorization", agent), ("cookie", confined)] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/sessions/restore-transcripts")
+                .header("host", "localhost")
+                .header(header, value)
+                .body(Body::empty())?;
+            let (status, body) = answer(door, request).await;
+            assert_ne!(status, 200, "{header}: {body}");
+            assert!(!body.is_array(), "{header}: {body}");
+        }
+        Ok(())
+    })
+}

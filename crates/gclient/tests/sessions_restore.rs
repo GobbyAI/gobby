@@ -1,8 +1,8 @@
 //! `gobby sessions restore`, ported dormant from `src/gobby/cli/sessions.py`.
 //!
 //! The reference resolves through the daemon's session lookup and the restore runs on the
-//! native restore-transcript route. `--all` is an owed feature, refused before any request;
-//! `--path` and its three recorded goldens live in `sessions_restore_path.rs`. Every session
+//! native restore-transcript route. `--path` and its three recorded goldens live in
+//! `sessions_restore_path.rs`, and `--all` in `sessions_restore_all.rs`. Every session
 //! and daemon here is synthetic; nothing reaches a live daemon.
 
 use super::mock_daemon::MockDaemon;
@@ -80,26 +80,6 @@ fn assert_lookup(daemon: &MockDaemon, reference: &str, total: usize) {
     assert_eq!(requests[0].method, "POST");
     assert_eq!(requests[0].target, LOOKUP_PATH);
     assert_eq!(requests[0].body, Some(json!({"session_id": reference})));
-}
-
-#[tokio::test]
-async fn restore_refuses_all_before_any_request_and_names_it_first() {
-    let daemon = MockDaemon::start("operator").await;
-    for args in [
-        &["--all"][..],
-        &["--all", "--json"],
-        &[SESSION, "--path", TRANSCRIPT, "--all"],
-    ] {
-        let output = restore(args, &daemon).await;
-        assert_eq!(output.exit, 2, "{args:?}");
-        assert_eq!(
-            output.stderr,
-            usage_error("Option '--all' is not yet supported."),
-            "{args:?}"
-        );
-        assert_eq!(output.stdout, "");
-    }
-    assert!(daemon.requests().is_empty(), "refusals sent no request");
 }
 
 #[tokio::test]
