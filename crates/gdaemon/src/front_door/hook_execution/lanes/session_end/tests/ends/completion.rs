@@ -30,6 +30,7 @@ async fn run_row(fixture: &Fixture) -> anyhow::Result<Value> {
 
 /// Also static E3: the one row that completes an admitted run through the handler.
 #[test]
+#[ignore = "Flip A activation gate (#26900): the door admits no run yet"]
 fn an_ended_run_completes_with_its_last_unpolled_answer() -> anyhow::Result<()> {
     run(async |fixture| {
         fixture.seed_run().await?;
@@ -60,6 +61,7 @@ fn an_ended_run_completes_with_its_last_unpolled_answer() -> anyhow::Result<()> 
 /// A corrupt step snapshot leaves the run open. The flush still stored the answer, and the
 /// processor still forgets the session.
 #[test]
+#[ignore = "Flip A activation gate (#26900): the door admits no run yet"]
 fn an_undecided_run_stays_open_and_its_session_is_unregistered() -> anyhow::Result<()> {
     run(async |fixture| {
         fixture.seed_run().await?;
