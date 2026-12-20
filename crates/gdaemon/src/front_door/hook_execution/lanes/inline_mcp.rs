@@ -274,8 +274,13 @@ impl InlineMcp for InlineMcpPort {
         })
     }
 
-    fn format(&self, _server: &str, _tool: &str, _result: &Value) -> Option<String> {
-        None
+    fn format<'a>(
+        &'a self,
+        _server: &'a str,
+        _tool: &'a str,
+        _result: &'a Value,
+    ) -> BoxFut<'a, Result<Option<String>, String>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Only a hook that may call as the session is given the session's late results.

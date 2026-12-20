@@ -509,7 +509,9 @@ impl NativeLifecycle {
                             .insert(name.clone(), Value::Bool(true));
                     }
                 }
-                response.add_context(injected(port, &late.call, &late.result), false);
+                // RED: a format error injects nothing and is not logged yet.
+                let part = injected(port, &late.call, &late.result).await;
+                response.add_context(part.ok().flatten(), false);
             }
         }
 
