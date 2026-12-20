@@ -10,6 +10,7 @@ use std::time::Duration;
 use gobby_core::git_child::{GitExit, run_git};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
@@ -20,11 +21,13 @@ use uuid::Uuid;
 
 use super::WorktreeLane;
 use super::registry::PgWorktreeRegistry;
-use crate::hook_handlers::composer::worktree_ports::WorktreeServices;
-use crate::hook_handlers::worktree::native::{Owner, Registry};
+use crate::hook_handlers::composer::worktree_ports::{
+    CheckoutPin, NativeWorktrees, WorktreeServices,
+};
+use crate::hook_handlers::worktree::native::{LocalScope, Owner, Registry};
 use crate::hook_handlers::worktree::{
-    BranchMode, CreateCheckout, CreateProject, HookScope, PinnedBase, Record, WorktreePorts,
-    worktree_create,
+    BranchMode, CreateCheckout, CreateProject, Effect, HookScope, PinnedBase, Record, Recovered,
+    Recovery, Stage, WitnessUpdate, WorktreePorts, worktree_create,
 };
 
 const HUB: Uuid = Uuid::from_u128(0x81f7_0000_0000_4000_8000_0000_0000_0001);
@@ -507,16 +510,8 @@ fn seed(url: &str, root: &Path) -> anyhow::Result<()> {
 }
 
 fn hub_registry(database: &RunDatabase, home: &Path) -> anyhow::Result<PgWorktreeRegistry> {
-    let pool = Pool::build(
-        database.url(),
-        PoolSettings {
-            max_size: 2,
-            application_name: "gobby-gdaemon-worktree-lane-test".into(),
-            acquire_timeout: Duration::from_secs(5),
-        },
-    )?;
     Ok(PgWorktreeRegistry::new(
-        Arc::new(pool),
+        Arc::new(hub_pool(database)?),
         home.to_path_buf(),
         HUB,
     ))
@@ -683,5 +678,356 @@ fn replace_swaps_the_expected_row_for_python_create_fields() -> anyhow::Result<(
     )?;
     assert_eq!(bound.get::<_, Option<String>>(0), None);
     assert_eq!(bound.get::<_, i32>(1), 1);
+    Ok(())
+}
+
+const CLAIM: &str = "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path,
+         base_branch)
+     VALUES ($1, $2, $3, $4, $5, 'main')";
+
+/// The rows at `path` on this hub, as `(branch, id)`.
+fn rows_at(url: &str, path: &Path) -> anyhow::Result<Vec<(String, Uuid)>> {
+    Ok(connect_readwrite_without_grant(url)?
+        .query(
+            "SELECT branch_name, id FROM worktrees WHERE worktree_path = $1 AND machine_id = $2",
+            &[&path.display().to_string(), &HUB],
+        )?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect())
+}
+
+#[test]
+fn adopt_refuses_a_committed_claimant_on_23505() -> anyhow::Result<()> {
+    let database = database()?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    seed(database.url(), &root)?;
+    let (project, base) = (
+        CreateProject {
+            repo: root.join("repo"),
+            project_id: Some(PROJECT),
+        },
+        PinnedBase {
+            branch: "main".into(),
+            commit: "0".repeat(40),
+        },
+    );
+    let path = root.join("vacant");
+    let request = CreateCheckout {
+        project: &project,
+        name: "feat/new",
+        path: &path,
+        base: &base,
+        mode: BranchMode::Reuse,
+    };
+    // A competitor committed the branch at another path first: only idx_worktrees_branch
+    // stands between it and the adoption.
+    let competitor = Uuid::new_v4();
+    connect_readwrite_without_grant(database.url())?.execute(
+        CLAIM,
+        &[
+            &competitor,
+            &PROJECT,
+            &HUB,
+            &"feat/new",
+            &root.join("competitor").display().to_string(),
+        ],
+    )?;
+
+    let refused = on_runtime(async {
+        let registry = hub_registry(&database, &root).expect("a registry");
+        Registry::adopt(&registry, OWNER, &request)
+    })?;
+    assert_eq!(
+        refused.expect_err("the claimant's branch refuses").0,
+        "Checkout or branch is already registered"
+    );
+    assert!(rows_at(database.url(), &path)?.is_empty());
+    assert_eq!(
+        rows_at(database.url(), &root.join("competitor"))?,
+        [("feat/new".to_owned(), competitor)]
+    );
+    Ok(())
+}
+
+#[test]
+fn adopt_refuses_a_path_claim_arriving_after_its_checks_on_23505() -> anyhow::Result<()> {
+    let database = database()?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    seed(database.url(), &root)?;
+    let (project, base) = (
+        CreateProject {
+            repo: root.join("repo"),
+            project_id: Some(PROJECT),
+        },
+        PinnedBase {
+            branch: "main".into(),
+            commit: "0".repeat(40),
+        },
+    );
+    let path = root.join("vacant");
+    let request = CreateCheckout {
+        project: &project,
+        name: "feat/new",
+        path: &path,
+        base: &base,
+        mode: BranchMode::Reuse,
+    };
+    // Another branch's row claims the same path after adoption's own checks passed: the
+    // trigger writes it inside adoption's transaction, just before adoption's insert, so only
+    // idx_worktrees_path stands between them.
+    connect_readwrite_without_grant(database.url())?.batch_execute(
+        "CREATE FUNCTION fixture_claim_path() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.branch_name = 'feat/new' THEN
+                 INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path,
+                                        base_branch)
+                 VALUES (gen_random_uuid(), NEW.project_id, NEW.machine_id, 'other/claim',
+                         NEW.worktree_path, 'main');
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER fixture_claim_path BEFORE INSERT ON worktrees
+             FOR EACH ROW EXECUTE FUNCTION fixture_claim_path();",
+    )?;
+
+    let refused = on_runtime(async {
+        let registry = hub_registry(&database, &root).expect("a registry");
+        Registry::adopt(&registry, OWNER, &request)
+    })?;
+    assert_eq!(
+        refused.expect_err("the path claim refuses").0,
+        "Checkout or branch is already registered"
+    );
+    // The refused transaction rolled back whole: neither row stays.
+    assert!(rows_at(database.url(), &path)?.is_empty());
+    Ok(())
+}
+
+/// A pin with the real pin's replace semantics: `gcode pin` replaces the overlay's pin rows
+/// with the checkout's current selection (crates/gcode/src/commands/pin.rs:40-44), as one
+/// DELETE and one INSERT per table (`replace_pins`, pin.rs:256 and :281-290). Each pin here
+/// replaces the checkout's one pin state with its current HEAD and counts the call.
+#[derive(Default)]
+struct ReplacingPin {
+    calls: std::sync::Mutex<usize>,
+    state: std::sync::Mutex<std::collections::BTreeMap<PathBuf, String>>,
+}
+
+impl CheckoutPin for ReplacingPin {
+    fn pin<'a>(&'a self, path: &'a Path) -> BoxFut<'a, Effect<()>> {
+        *self.calls.lock().expect("the pin count") += 1;
+        let head = git(path, &["rev-parse", "HEAD"]);
+        self.state
+            .lock()
+            .expect("the pin state")
+            .insert(path.to_path_buf(), head);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A hub-backed lane whose first, keyed run created `feat/x` and committed its row.
+struct Witnessed {
+    database: RunDatabase,
+    repo: Repo,
+    lane: WorktreeLane,
+    project: CreateProject,
+    base: PinnedBase,
+    path: PathBuf,
+    id: Uuid,
+}
+
+impl Witnessed {
+    fn new() -> anyhow::Result<Self> {
+        let database = database()?;
+        let repo = Repo::new(&metadata());
+        seed(database.url(), repo.home.parent().expect("a fixture root"))?;
+        let lane = WorktreeLane::new(Arc::new(hub_pool(&database)?), &repo.home, HUB);
+        let project = repo.project();
+        let base = PinnedBase {
+            branch: "main".into(),
+            commit: repo.head.clone(),
+        };
+        let path = lane
+            .ports(Some((OWNER, &repo.root)))
+            .create_path(&project, "feat/x");
+        let mut witnessed = Self {
+            database,
+            repo,
+            lane,
+            project,
+            base,
+            path,
+            id: Uuid::nil(),
+        };
+        witnessed.id = on_runtime(async {
+            let ports = witnessed.lane.ports(Some((OWNER, &witnessed.repo.root)));
+            let request = witnessed.request();
+            let first = witnessed.recovery(false);
+            ports
+                .create_witnessed_checkout(&request, Some(&first))
+                .await
+                .expect("a witnessed checkout");
+            let id = ports
+                .create_record(&request, PROJECT)
+                .await
+                .expect("its row");
+            ports
+                .record_witness(&request, &first, WitnessUpdate::Done(Stage::Row))
+                .await;
+            id
+        })?;
+        Ok(witnessed)
+    }
+
+    fn request(&self) -> CreateCheckout<'_> {
+        CreateCheckout {
+            project: &self.project,
+            name: "feat/x",
+            path: &self.path,
+            base: &self.base,
+            mode: BranchMode::Create,
+        }
+    }
+
+    fn recovery(&self, detached_replay: bool) -> Recovery<'_> {
+        self.lane
+            .recovery(Some("fixture-key"), detached_replay)
+            .expect("a keyed delivery")
+    }
+
+    fn record(&self) -> Record {
+        Record {
+            id: self.id,
+            project_id: PROJECT,
+            path: self.path.clone(),
+            branch: "feat/x".into(),
+            base_branch: "main".into(),
+        }
+    }
+
+    /// The stages of each witness in the lane's witness folder.
+    fn witness_stages(&self) -> anyhow::Result<Vec<serde_json::Value>> {
+        let mut stages = Vec::new();
+        for entry in fs::read_dir(&self.lane.witnesses)? {
+            let witness: serde_json::Value = serde_json::from_slice(&fs::read(entry?.path())?)?;
+            stages.push(witness["stages"].clone());
+        }
+        Ok(stages)
+    }
+}
+
+fn hub_pool(database: &RunDatabase) -> anyhow::Result<Pool> {
+    Ok(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-worktree-lane-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?)
+}
+
+/// Plan §7: under the checkout lock, a continuation re-reads the row at its path and stops,
+/// marking and running nothing, when another writer replaced it.
+#[test]
+fn a_continuation_stops_when_its_row_was_replaced_before_the_lock() -> anyhow::Result<()> {
+    let witnessed = Witnessed::new()?;
+    let found = witnessed.record();
+    let mut client = connect_readwrite_without_grant(witnessed.database.url())?;
+    client.execute("DELETE FROM worktrees WHERE id = $1", &[&witnessed.id])?;
+    let replacement = Uuid::new_v4();
+    client.execute(
+        CLAIM,
+        &[
+            &replacement,
+            &PROJECT,
+            &HUB,
+            &"feat/x",
+            &witnessed.path.display().to_string(),
+        ],
+    )?;
+
+    let outcome = on_runtime(async {
+        let ports = witnessed.lane.ports(Some((OWNER, &witnessed.repo.root)));
+        ports
+            .continue_registered(&witnessed.request(), &found, &witnessed.recovery(true))
+            .await
+    })?;
+
+    assert!(matches!(outcome, Recovered::Refused), "{outcome:?}");
+    assert_eq!(
+        witnessed.witness_stages()?,
+        [serde_json::json!({"row": true, "setup": false, "pin": false})],
+        "nothing was marked"
+    );
+    assert!(
+        !witnessed.path.join(".gobby/project.json").exists(),
+        "setup did not run"
+    );
+    assert_eq!(
+        rows_at(witnessed.database.url(), &witnessed.path)?,
+        [("feat/x".to_owned(), replacement)]
+    );
+    Ok(())
+}
+
+/// Item 13 and the accepted pin deviation: a continuation whose pin flag was lost after the pin
+/// ran pins once more under stable inputs, leaving the same single pin state and no pending pin,
+/// and a later replay finds nothing left to run.
+#[test]
+fn a_lost_pin_flag_re_pins_once_and_leaves_no_pending_pin() -> anyhow::Result<()> {
+    let witnessed = Witnessed::new()?;
+    let pins = ReplacingPin::default();
+    let ports = NativeWorktrees {
+        scope: Some(LocalScope {
+            owner: OWNER,
+            repository: &witnessed.repo.root,
+            checkout_root: &witnessed.lane.root,
+        }),
+        registry_enabled: true,
+        registry: &witnessed.lane.registry,
+        hooks: &witnessed.lane.hooks,
+        index: &pins,
+    };
+    let (request, record) = (witnessed.request(), witnessed.record());
+    let replay = witnessed.recovery(true);
+
+    let (first_pin, completed, again) = on_runtime(async {
+        // The first run's setup and pin both ran; the reply and the pin flag were lost.
+        ports
+            .copy_project_metadata(&request)
+            .await
+            .expect("setup ran");
+        ports
+            .record_witness(&request, &replay, WitnessUpdate::Done(Stage::Setup))
+            .await;
+        ports.pin_index(&witnessed.path).await.expect("pin ran");
+        let first_pin = pins.state.lock().expect("the pin state").clone();
+        let completed = ports.continue_registered(&request, &record, &replay).await;
+        let again = ports.continue_registered(&request, &record, &replay).await;
+        (first_pin, completed, again)
+    })?;
+
+    assert!(matches!(completed, Recovered::Completed), "{completed:?}");
+    assert!(matches!(again, Recovered::Unwitnessed), "{again:?}");
+    assert_eq!(*pins.calls.lock().expect("the pin count"), 2, "one re-pin");
+    let pinned = pins.state.lock().expect("the pin state").clone();
+    assert_eq!(
+        pinned,
+        std::collections::BTreeMap::from([(witnessed.path.clone(), witnessed.repo.head.clone())]),
+        "one pin state, at the checkout's commit"
+    );
+    assert_eq!(pinned, first_pin, "the re-pin left the first pin's state");
+    assert!(
+        witnessed.witness_stages()?.is_empty(),
+        "no pending pin stays"
+    );
+    assert_eq!(
+        rows_at(witnessed.database.url(), &witnessed.path)?,
+        [("feat/x".to_owned(), witnessed.id)]
+    );
     Ok(())
 }
