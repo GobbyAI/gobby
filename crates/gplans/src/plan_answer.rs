@@ -2,7 +2,8 @@
 //!
 //! Differences from Python: every string has its non-printable characters escaped, and the texts
 //! for an unreadable plan file and for a failed completion lookup are fixed, so no message of the
-//! operating system or the database reaches the answer. Nothing here logs.
+//! operating system or the database reaches the answer. A plan path outside the checkout, missing
+//! or not, and one through a symlink each get a fixed text with no path. Nothing here logs.
 
 use std::path::Path;
 
@@ -79,7 +80,14 @@ fn raw_answer(plan_path: &Path, outcome: &PlanFileOutcome<'_>) -> Value {
             vec!["Plan file is not contract-conforming: the plan file cannot be read".to_owned()],
             Vec::new(),
         ),
-        PlanFileOutcome::OutsideCheckout | PlanFileOutcome::SymlinkedPath => Value::Null,
+        PlanFileOutcome::OutsideCheckout => failure(
+            vec!["Plan file is outside the project checkout".to_owned()],
+            Vec::new(),
+        ),
+        PlanFileOutcome::SymlinkedPath => failure(
+            vec!["Plan file path contains a symlink".to_owned()],
+            Vec::new(),
+        ),
         PlanFileOutcome::Structural(errors) => {
             let texts = structural_errors(plan_path, errors);
             // Python's parser reports a missing plan ID as a warning, which then fails the plan.
