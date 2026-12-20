@@ -82,6 +82,8 @@ def main(argv: list[str]) -> None:
         patch("gobby.cli.daemon_start._services_start", return_value=skipped),
         patch("gobby.cli.daemon_start._start_dependency_errors", return_value=[]),
         patch("gobby.cli.daemon_start._launch_direct_runner", recorded_launch),
+        # The restart preflight's Docker health check: the isolated hub has no managed services.
+        patch("gobby.cli.service_preflight.managed_services_refusal", return_value=None),
     ):
         cli(argv, prog_name="gobby")
 
