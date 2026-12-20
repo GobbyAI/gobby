@@ -14,6 +14,8 @@ mod gateway_agreement;
 mod gateway_boundary;
 #[path = "hooks_policy/host_lending.rs"]
 mod host_lending;
+#[path = "hooks_policy/injected_text.rs"]
+mod injected_text;
 #[path = "hooks_policy/inline_mcp.rs"]
 mod inline_mcp;
 #[path = "hooks_policy/inline_memory_scope.rs"]
@@ -55,7 +57,8 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneOverrides, Lanes};
 use gobby_daemon::front_door::hook_execution::{
-    CwdMarkerCheckouts, RulePass, UnboundCheckoutBackend, session_codex_observations,
+    CwdMarkerCheckouts, ReceiptStore, RulePass, UnboundCheckoutBackend, receipt_store,
+    session_codex_observations,
 };
 use gobby_daemon::front_door::hook_runtime::helper_queries::HookRuleHelperQueries;
 use gobby_daemon::front_door::hook_runtime::observer_host::ObserverHost;
@@ -1244,6 +1247,25 @@ fn context_with_config(
     context_with_lanes(hub, frames, worker, pass, config, None)
 }
 
+/// [`context`] with the production receipt store over the hub pool, so a bound delivery that
+/// names its envelope gets a receipt, and with `tools` as the lanes' tools, so the calls a pass
+/// queues run on them.
+fn context_with_receipts(
+    hub: &Hub,
+    pass: RulePass,
+    tools: &NativeToolsSlot,
+) -> Result<FamilyContext> {
+    let receipts = receipt_store(Arc::clone(&hub.pool));
+    context_parts(
+        hub,
+        &Arc::default(),
+        &Arc::default(),
+        pass,
+        config_channel(ConfigEpoch::unpublished()),
+        (None, Some(tools.clone()), Some(receipts)),
+    )
+}
+
 /// [`context_with_config`] with the lane parts `lanes` replaces.
 fn context_with_lanes(
     hub: &Hub,
@@ -1253,7 +1275,7 @@ fn context_with_lanes(
     config: (Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>),
     lanes: Option<Arc<dyn LaneOverrides>>,
 ) -> Result<FamilyContext> {
-    context_parts(hub, frames, worker, pass, config, (lanes, None))
+    context_parts(hub, frames, worker, pass, config, (lanes, None, None))
 }
 
 /// [`context`] whose lanes call through `tools`, as serve's lanes share the pass's native tools:
@@ -1271,9 +1293,17 @@ fn context_with_tools(
         worker,
         pass,
         config_channel(ConfigEpoch::unpublished()),
-        (None, Some(tools)),
+        (None, Some(tools), None),
     )
 }
+
+/// The lane parts: replaced lanes, the lanes' tools, and a receipt store. With a receipt store
+/// the context also carries the tools, as serve's does for a delivery that gets a receipt.
+type LaneParts = (
+    Option<Arc<dyn LaneOverrides>>,
+    Option<NativeToolsSlot>,
+    Option<ReceiptStore>,
+);
 
 fn context_parts(
     hub: &Hub,
@@ -1281,7 +1311,7 @@ fn context_parts(
     worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
     pass: RulePass,
     (config_publisher, config): (Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>),
-    (lanes, tools): (Option<Arc<dyn LaneOverrides>>, Option<NativeToolsSlot>),
+    (lanes, tools, receipts): LaneParts,
 ) -> Result<FamilyContext> {
     let mut extensions = ContextExtensions::new();
     extensions.insert(pass);
@@ -1290,7 +1320,11 @@ fn context_parts(
     extensions.insert(CwdMarkerCheckouts(Checkouts::new(admitted)));
     let mut handles = lane_handles(&hub.pool, &hub.transcripts, &hub.home, uuid(HUB)?);
     if let Some(tools) = tools {
-        handles.tools = Arc::new(tools);
+        handles.tools = Arc::new(tools.clone());
+        if let Some(receipts) = receipts {
+            extensions.insert(receipts);
+            extensions.insert(tools);
+        }
     }
     if let Some(lanes) = lanes {
         extensions.insert(Lanes::build(handles.clone(), Some(lanes)));

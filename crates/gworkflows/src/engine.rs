@@ -29,6 +29,7 @@ pub use facts::{CheckoutChanges, git_changed_paths, git_conflicted_paths, read_s
 mod git_lone_command;
 pub mod hub_enforcement;
 pub mod incomplete_step;
+pub mod injected_text;
 pub mod lifecycle;
 pub mod mcp_injection_cache;
 pub mod native_driver;
@@ -40,6 +41,7 @@ pub use pass::config_patch::{
 };
 pub mod receipt_effects;
 mod selection;
+pub mod shown_items;
 mod skill_loading;
 pub mod step_audit;
 mod step_handlers;

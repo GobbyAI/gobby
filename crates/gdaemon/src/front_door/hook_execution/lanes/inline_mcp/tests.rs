@@ -1,6 +1,12 @@
 //! Which deliveries may call as their session, and what the hook fills into a call.
 
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use gobby_workflows::definitions::Delivery;
+use gobby_workflows::engine::receipt_effects::StagedEffects;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -205,6 +211,220 @@ async fn only_a_hook_that_may_call_is_given_late_results() {
     };
     assert_eq!(port(&unmatched()).take_late().await, []);
     assert_eq!(port(&delivery()).take_late().await.len(), 1);
+}
+
+/// Text that must never reach an error or a log line.
+const PAYLOAD: &str = "synthetic-payload-text";
+
+/// One delivery's port over a pool that never connects, so every record read fails.
+fn unread_port(delivery: &InlineMcpDelivery) -> InlineMcpPort {
+    InlineMcpPort::new(
+        unconnected_pool(),
+        NativeToolsSlot::default(),
+        no_scope(),
+        Arc::new(InlineResults::default()),
+        delivery,
+    )
+}
+
+fn surfaced() -> Value {
+    json!({"memories": [
+        {"id": "memory-a", "content": "First memory."},
+        {"id": "memory-b", "content": "Second memory."},
+    ]})
+}
+
+/// RED 5160 row 18, C5 (FAIL at RED: text missing). The record read fails: the memories still
+/// show, and nothing at all is staged.
+#[tokio::test]
+async fn row_18_a_failed_record_read_shows_the_items_and_stages_nothing() {
+    let port = unread_port(&delivery());
+    let text = port
+        .format("gobby-memory", "surface_memories", &surfaced())
+        .await
+        .expect("formats")
+        .unwrap_or_default();
+    assert!(text.contains("First memory."), "{text:?}");
+    assert!(text.contains("Second memory."), "{text:?}");
+    assert!(port.take_staged() == StagedEffects::default());
+}
+
+/// RED 5160 row 19 at the port, C1 (FAIL at RED: text missing). A hook whose agent does not
+/// match calls as nobody: it reads no record and stages nothing, and its items still show.
+#[tokio::test]
+async fn row_19_a_hook_whose_agent_does_not_match_reads_and_stages_nothing() {
+    let port = unread_port(&unmatched());
+    let text = port
+        .format("gobby-memory", "surface_memories", &surfaced())
+        .await
+        .expect("formats")
+        .unwrap_or_default();
+    assert!(text.contains("First memory."), "{text:?}");
+    assert!(port.take_staged() == StagedEffects::default());
+}
+
+/// A migrated test-hub database whose session row carries `variables`.
+async fn seeded_hub(variables: &Value) -> anyhow::Result<(RunDatabase, Arc<Pool>)> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = tokio::task::spawn_blocking(move || {
+        let identity = schema_identity();
+        start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut client = connect_readwrite_without_grant(url)?;
+                SchemaRunner::new(&mut client, "public")?.apply()?;
+                Ok(())
+            },
+        )
+    })
+    .await??;
+    let pool = Arc::new(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-inline-mcp-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?);
+    let client = pool.get().await?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO users (id, email, name, password_hash) VALUES
+                 ('00000000-0000-0000-0000-000000000001', 'inline-mcp@example.test', 'Fixture',
+                  'fixture');
+             INSERT INTO machines (id, hostname, owner_user_id) VALUES
+                 ('{MACHINE}', 'inline-mcp', '00000000-0000-0000-0000-000000000001');
+             INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'inline-mcp-home');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                 status) VALUES
+                 ('{SESSION}', 'synthetic-conversation', '{MACHINE}', 'codex', '{PROJECT}', 1,
+                  'active');"
+        ))
+        .await?;
+    client
+        .execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2::text::jsonb)",
+            &[&SESSION, &variables.to_string()],
+        )
+        .await?;
+    drop(client);
+    Ok((database, pool))
+}
+
+/// RED 5160 row 19 on the hub, C1 and H1 (FAIL at RED: text missing). The record is one the read
+/// can reach: the matching hook leaves out the memory shown one surfacing ago and stages its
+/// record, which proves the read; the hook whose agent does not match shows both memories,
+/// stages nothing, and leaves the row as seeded.
+#[tokio::test]
+async fn row_19_on_the_hub_only_the_matching_hook_reads_and_stages_the_record() -> anyhow::Result<()>
+{
+    let seeded = json!({"surfaced_memory_ids": ["memory-a@1"], "_memory_surface_seq": 1});
+    let (_database, pool) = seeded_hub(&seeded).await?;
+    let port = |delivery: &InlineMcpDelivery| {
+        InlineMcpPort::new(
+            Arc::clone(&pool),
+            NativeToolsSlot::default(),
+            no_scope(),
+            Arc::new(InlineResults::default()),
+            delivery,
+        )
+    };
+
+    let matched = port(&delivery());
+    let text = matched
+        .format("gobby-memory", "surface_memories", &surfaced())
+        .await
+        .map_err(anyhow::Error::msg)?
+        .unwrap_or_default();
+    assert!(text.contains("Second memory."), "{text:?}");
+    assert!(
+        !text.contains("First memory."),
+        "the record was read: {text:?}"
+    );
+    assert!(
+        matched.take_staged() != StagedEffects::default(),
+        "the matching hook stages its record"
+    );
+
+    let unmatched = port(&unmatched());
+    let text = unmatched
+        .format("gobby-memory", "surface_memories", &surfaced())
+        .await
+        .map_err(anyhow::Error::msg)?
+        .unwrap_or_default();
+    assert!(text.contains("First memory."), "{text:?}");
+    assert!(text.contains("Second memory."), "{text:?}");
+    assert!(unmatched.take_staged() == StagedEffects::default());
+
+    let stored: String = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT variables::text FROM session_variables WHERE session_id = $1",
+            &[&SESSION],
+        )
+        .await?
+        .get(0);
+    assert_eq!(serde_json::from_str::<Value>(&stored)?, seeded);
+    Ok(())
+}
+
+/// Collects what the port logs.
+#[derive(Clone, Default)]
+struct LogOutput(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// RED 5160 row 2 at the port (FAIL at RED: no error). A malformed result is an error that names
+/// the tool, and neither the error nor the log quotes the payload.
+#[tokio::test]
+async fn row_2_a_malformed_result_errors_and_logs_without_payload_text() {
+    let output = LogOutput::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer({
+            let output = output.clone();
+            move || output.clone()
+        })
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let port = unread_port(&delivery());
+    let malformed = json!({"tools": [PAYLOAD]});
+    let lessons = json!({"lessons": [{"memory_id": "lesson-a", "do": [PAYLOAD]}]});
+    let tools = port.format("synthetic", "list_tools", &malformed).await;
+    let review = port
+        .format(
+            "gobby-review-learning",
+            "recall_review_lessons_for_files",
+            &lessons,
+        )
+        .await;
+    drop(guard);
+
+    for (tool, outcome) in [
+        ("list_tools", tools),
+        ("recall_review_lessons_for_files", review),
+    ] {
+        let error = outcome.expect_err(tool);
+        assert!(error.contains(tool), "{error}");
+        assert!(!error.contains(PAYLOAD), "{error}");
+    }
+    let logged = String::from_utf8(output.0.lock().expect("log").clone()).expect("utf-8");
+    assert!(logged.contains("list_tools"), "{logged}");
+    assert!(!logged.contains(PAYLOAD), "{logged}");
 }
 
 /// 10e: a memory write's scope evaluation is bounded by the policy limit, and a shorter call
