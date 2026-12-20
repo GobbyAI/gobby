@@ -38,6 +38,26 @@ const OUTAGE_SQLSTATES: [&str; 4] = ["57P01", "57P02", "57P03", "57P05"];
 pub trait AdapterFactory: Send + Sync {
     /// A new adapter, or `None` when no adapter serves `channel_type`.
     fn adapter(&self, channel_type: &str) -> Option<Arc<dyn ChannelAdapter>>;
+
+    /// Stored credential names required by this channel's adapter. Values are never supplied here.
+    fn credential_names<'a>(&self, _channel: &'a ChannelConfig) -> Vec<&'a str> {
+        Vec::new()
+    }
+
+    /// The trusted local webhook base for this activation, if one is configured.
+    fn webhook_base_url(&self) -> String {
+        String::new()
+    }
+
+    /// Prepare credentials and connect the selected instance before publication.
+    fn connect<'a>(
+        &'a self,
+        adapter: &'a dyn ChannelAdapter,
+        channel: &'a ChannelConfig,
+        secrets: &'a dyn SecretLookup,
+    ) -> crate::adapter::AdapterCall<'a, ()> {
+        adapter.connect(channel, secrets)
+    }
 }
 
 /// The activation retry's backoff (`src/gobby/communications/polling.py:19-20`).
@@ -111,8 +131,11 @@ struct State {
     active: HashMap<String, Active>,
     init_errors: HashMap<String, String>,
     generations: HashMap<Uuid, u64>,
+    selected: HashMap<String, Uuid>,
+    connecting: HashMap<String, (Uuid, u64)>,
     retries: HashMap<String, Retry>,
     next_retry_id: u64,
+    next_connect_id: u64,
 }
 
 impl State {
@@ -125,6 +148,7 @@ impl State {
     fn retry_live(&self, name: &str, channel_id: Uuid, generation: u64, id: u64) -> bool {
         !self.stopping
             && self.generation(channel_id) == generation
+            && self.selected.get(name) == Some(&channel_id)
             && self.retries.get(name).is_some_and(|retry| retry.id == id)
     }
 
@@ -142,6 +166,8 @@ struct Inner {
     secrets: Arc<dyn SecretLookup>,
     policy: RetryPolicy,
     polling: Arc<PollingManager>,
+    /// Serialize publication and retirement; connecting adapters do not hold this lock.
+    transition: tokio::sync::Mutex<()>,
     state: Mutex<State>,
 }
 
@@ -162,6 +188,21 @@ pub trait ActiveChannels: Send + Sync {
 #[derive(Clone)]
 pub struct ChannelRuntime {
     inner: Arc<Inner>,
+}
+
+struct ConnectAttempt<'a> {
+    runtime: &'a ChannelRuntime,
+    name: &'a str,
+    key: (Uuid, u64),
+}
+
+impl Drop for ConnectAttempt<'_> {
+    fn drop(&mut self) {
+        let mut state = self.runtime.state();
+        if state.connecting.get(self.name) == Some(&self.key) {
+            state.connecting.remove(self.name);
+        }
+    }
 }
 
 impl ActiveChannels for ChannelRuntime {
@@ -199,6 +240,7 @@ impl ChannelRuntime {
                 secrets,
                 policy,
                 polling,
+                transition: tokio::sync::Mutex::new(()),
                 state: Mutex::new(State::default()),
             }),
         }
@@ -244,38 +286,121 @@ impl ChannelRuntime {
         generation: u64,
         retry: Option<u64>,
     ) -> Result<(), ActivationError> {
+        let eligible = |state: &State| {
+            !state.stopping
+                && state.generation(channel.id) == generation
+                && retry
+                    .is_none_or(|id| state.retry_live(&channel.name, channel.id, generation, id))
+        };
+        let attempt = {
+            let _transition = self.inner.transition.lock().await;
+            let mut state = self.state();
+            if !eligible(&state)
+                || state
+                    .connecting
+                    .get(&channel.name)
+                    .is_some_and(|(id, _)| *id == channel.id)
+            {
+                return Err(ActivationError::Superseded);
+            }
+            if retry.is_none()
+                && let Some(previous) = state.selected.insert(channel.name.clone(), channel.id)
+                && previous != channel.id
+            {
+                // A retry may already hold a snapshot from before the replacement.
+                // Invalidate that snapshot and wake the retry without losing its join handle.
+                *state.generations.entry(previous).or_default() += 1;
+                if let Some(stale) = state.retries.get(&channel.name)
+                    && stale.channel_id == previous
+                {
+                    stale.cancel.notify_one();
+                }
+            }
+            let key = (channel.id, state.next_connect_id);
+            state.next_connect_id += 1;
+            state.connecting.insert(channel.name.clone(), key);
+            ConnectAttempt {
+                runtime: self,
+                name: &channel.name,
+                key,
+            }
+        };
+        let live = |state: &State| {
+            eligible(state) && state.connecting.get(&channel.name) == Some(&attempt.key)
+        };
         let adapter = self
             .inner
             .factory
             .adapter(&channel.channel_type)
             .ok_or_else(|| ActivationError::NoAdapter(channel.channel_type.clone()))?;
-        if let Err(error) = adapter.connect(channel, self.inner.secrets.as_ref()).await {
+        let webhook_base_url = self.inner.factory.webhook_base_url();
+        let selected = crate::inbound_access::channel_for_adapter(
+            channel,
+            adapter.as_ref(),
+            &webhook_base_url,
+        );
+        if let Err(error) = self
+            .inner
+            .factory
+            .connect(adapter.as_ref(), &selected, self.inner.secrets.as_ref())
+            .await
+        {
             // Python suppresses the shutdown's own failure (`lifecycle.py:283-288`).
             drop(adapter.disconnect().await);
-            return Err(error.into());
+            return if live(&self.state()) {
+                Err(error.into())
+            } else {
+                Err(ActivationError::Superseded)
+            };
         }
-        let published = {
+        let transition = self.inner.transition.lock().await;
+        let (still_live, retired) = {
             let mut state = self.state();
-            let owned = retry.is_none_or(|id| {
-                state
-                    .retries
-                    .get(&channel.name)
-                    .is_some_and(|pending| pending.id == id)
-            });
-            if state.stopping || state.generation(channel.id) != generation || !owned {
+            let still_live = live(&state);
+            let retired = if still_live {
+                state.active.remove(&channel.name)
+            } else {
+                None
+            };
+            (still_live, retired)
+        };
+        if still_live {
+            self.inner.polling.stop_polling(&channel.name).await;
+        }
+        if let Some(retired) = retired {
+            drop(retired.adapter.disconnect().await);
+        }
+        let should_poll = crate::inbound_access::should_poll(adapter.as_ref(), &webhook_base_url);
+        let interval = channel
+            .config_json
+            .get("poll_interval")
+            .and_then(Value::as_f64)
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
+        let published = still_live && {
+            let mut state = self.state();
+            if !live(&state) {
                 false
             } else {
                 state.active.insert(
                     channel.name.clone(),
                     Active {
-                        channel: channel.clone(),
+                        channel: selected.into_owned(),
                         adapter: Arc::clone(&adapter),
                     },
                 );
                 state.init_errors.remove(&channel.name);
+                if should_poll {
+                    self.inner.polling.start_verified_polling(
+                        &channel.name,
+                        channel.id,
+                        Arc::clone(&adapter),
+                        interval,
+                    );
+                }
                 true
             }
         };
+        drop(transition);
         if published {
             Ok(())
         } else {
@@ -302,7 +427,10 @@ impl ChannelRuntime {
             Err(error) => error,
         };
         let mut state = self.state();
-        if state.stopping || state.generation(channel.id) != generation {
+        if state.stopping
+            || state.generation(channel.id) != generation
+            || state.selected.get(&channel.name) != Some(&channel.id)
+        {
             return false;
         }
         state.record_init_failure(&channel.name, &activation_detail(&error));
@@ -387,6 +515,7 @@ impl ChannelRuntime {
     /// supersedes any activation still connecting it; a pending retry's activation is
     /// superseded either way.
     pub async fn deactivate(&self, name: &str, channel: Option<&ChannelConfig>) {
+        let transition = self.inner.transition.lock().await;
         let (retry, active) = {
             let mut state = self.state();
             let retry = state.retries.remove(name);
@@ -398,35 +527,42 @@ impl ChannelRuntime {
             for channel_id in superseded {
                 *state.generations.entry(channel_id).or_default() += 1;
             }
+            state.selected.remove(name);
+            state.connecting.remove(name);
             state.init_errors.remove(name);
             (retry, state.active.remove(name))
         };
-        if let Some(retry) = retry {
-            retry.drain().await;
-        }
         self.inner.polling.stop_polling(name).await;
         if let Some(active) = active {
             drop(active.adapter.disconnect().await);
+        }
+        drop(transition);
+        if let Some(retry) = retry {
+            retry.drain().await;
         }
     }
 
     /// Cancel every retry, stop every poll, disconnect every adapter and clear the runtime
     /// state (Python's `stop`).
     pub async fn stop(&self) {
+        let transition = self.inner.transition.lock().await;
         let (retries, active) = {
             let mut state = self.state();
             state.stopping = true;
+            state.selected.clear();
+            state.connecting.clear();
             state.init_errors.clear();
             let retries: Vec<Retry> = state.retries.drain().map(|(_, retry)| retry).collect();
             let active: Vec<Active> = state.active.drain().map(|(_, active)| active).collect();
             (retries, active)
         };
-        for retry in retries {
-            retry.drain().await;
-        }
         self.inner.polling.stop_all().await;
         for active in active {
             drop(active.adapter.disconnect().await);
+        }
+        drop(transition);
+        for retry in retries {
+            retry.drain().await;
         }
     }
 
@@ -595,36 +731,4 @@ pub(crate) fn python_repr(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use gobby_core::postgres_pool::{PoolError, TransactionError};
-    use uuid::Uuid;
-
-    use super::store_outage;
-    use crate::store::StoreError;
-
-    /// A pool outage stays an outage, a closed pool and a bad row stay final, a transaction
-    /// is an outage only when its pool was, and the decision store's own failures are final.
-    #[test]
-    fn store_outage_classifies_each_kind() {
-        let cases = [
-            (StoreError::Pool(PoolError::AcquireTimeout), true),
-            (StoreError::Pool(PoolError::Closed), false),
-            (StoreError::Direction, false),
-            (
-                StoreError::Transaction(TransactionError::Pool(PoolError::AcquireTimeout)),
-                true,
-            ),
-            (
-                StoreError::Transaction(TransactionError::Pool(PoolError::Closed)),
-                false,
-            ),
-            (StoreError::Transaction(TransactionError::Aborted), false),
-            (StoreError::Insert, false),
-            (StoreError::Generation(Uuid::nil()), false),
-            (StoreError::MailboxConflict, false),
-        ];
-        for (error, outage) in cases {
-            assert_eq!(store_outage(&error), outage, "{error:?}");
-        }
-    }
-}
+mod tests;

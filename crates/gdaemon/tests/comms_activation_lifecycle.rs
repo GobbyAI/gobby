@@ -28,7 +28,8 @@ use gobby_comms::telegram_actions::{ActionSession, OperatorConversation};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres_pool::{Pool, PoolError, PoolSettings};
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::comms_activation::CommsActivation;
+use gobby_daemon::comms_activation::{CommsActivation, NativeCommsInputs};
+use gobby_runtime::secrets::SecretStore;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -489,6 +490,7 @@ async fn native_lifecycle_replaces_and_stops_owned_tasks() -> Result<()> {
     let failed = channel(Uuid::new_v4(), "failed");
     let superseded = channel(Uuid::new_v4(), "superseded");
     let first = channel(Uuid::new_v4(), CHANNEL);
+    let overtaken = channel(Uuid::new_v4(), CHANNEL);
     let replacement = channel(Uuid::new_v4(), CHANNEL);
     let mut failed_adapter =
         ProbeAdapter::new(failed.id, &events, PollResponse::WaitForCancellation);
@@ -501,6 +503,9 @@ async fn native_lifecycle_replaces_and_stops_owned_tasks() -> Result<()> {
         &events,
         PollResponse::WaitForCancellation,
     ));
+    let mut late = ProbeAdapter::new(overtaken.id, &events, PollResponse::WaitForCancellation);
+    late.connect_release = Some(Notify::new());
+    let late = Arc::new(late);
     let replacement_adapter = Arc::new(ProbeAdapter::new(
         replacement.id,
         &events,
@@ -510,6 +515,7 @@ async fn native_lifecycle_replaces_and_stops_owned_tasks() -> Result<()> {
         Arc::new(failed_adapter) as Arc<dyn ChannelAdapter>,
         slow.clone(),
         first_adapter.clone(),
+        late.clone(),
         replacement_adapter.clone(),
     ]);
     let sink = Arc::new(IdentitySink {
@@ -572,6 +578,12 @@ async fn native_lifecycle_replaces_and_stops_owned_tasks() -> Result<()> {
         "already-active channel opened twice"
     );
 
+    let late_connect = tokio::spawn({
+        let runtime = runtime.clone();
+        let overtaken = overtaken.clone();
+        async move { runtime.activate(&overtaken).await }
+    });
+    assert_eq!(next(&mut observed).await, Event::Connect(overtaken.id));
     runtime.activate(&replacement).await?;
     let mut retired = Vec::new();
     loop {
@@ -591,6 +603,15 @@ async fn native_lifecycle_replaces_and_stops_owned_tasks() -> Result<()> {
         retired,
         [Event::PollCancelled(first.id), Event::Disconnect(first.id)]
     );
+    late.connect_release
+        .as_ref()
+        .expect("fixture release")
+        .notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(3), late_connect).await??,
+        Err(ActivationError::Superseded)
+    );
+    assert_eq!(next(&mut observed).await, Event::Disconnect(overtaken.id));
     let active = runtime
         .active_channel(CHANNEL)
         .context("published replacement")?;
@@ -773,5 +794,25 @@ async fn native_owner_requires_the_configured_root() -> Result<(), SinkError> {
         "invalid root or dormant preparation started adapter work"
     );
     assert!(channels.active_channels().is_empty());
+
+    let compose = |owner, files: &Path| {
+        let pool = unused_pool()?;
+        CommsActivation::compose(
+            owner,
+            files,
+            config.clone(),
+            NativeCommsInputs {
+                machine_id: Uuid::new_v4(),
+                secrets: Arc::new(SecretStore::new(pool.clone(), home.path().to_owned())),
+                pool,
+                adapters: Arc::new(QueueFactory(Mutex::default())),
+                actions: store.clone(),
+            },
+        )
+    };
+    assert!(compose(false, &invalid)?.is_none());
+    let composed = compose(true, &root)?.expect("composed native owner");
+    assert!(composed.runtime().active_channels().is_empty());
+    assert!(compose(true, &invalid).is_err());
     Ok(())
 }

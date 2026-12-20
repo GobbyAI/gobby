@@ -94,12 +94,11 @@ impl PollingManager {
     pub fn start_verified_polling(
         &self,
         channel_name: &str,
-        _channel_id: uuid::Uuid,
+        channel_id: uuid::Uuid,
         adapter: Arc<dyn ChannelAdapter>,
         interval: Option<Duration>,
     ) -> bool {
-        // Keep the existing poll behavior until the verified identity is carried through it.
-        self.start_polling(channel_name, adapter, interval)
+        self.start(channel_name, Some(channel_id), adapter, interval)
     }
 
     fn loops(&self) -> MutexGuard<'_, HashMap<String, JoinHandle<()>>> {
@@ -115,6 +114,16 @@ impl PollingManager {
         adapter: Arc<dyn ChannelAdapter>,
         interval: Option<Duration>,
     ) -> bool {
+        self.start(channel_name, None, adapter, interval)
+    }
+
+    fn start(
+        &self,
+        channel_name: &str,
+        channel_id: Option<uuid::Uuid>,
+        adapter: Arc<dyn ChannelAdapter>,
+        interval: Option<Duration>,
+    ) -> bool {
         let mut loops = self.loops();
         if loops
             .get(channel_name)
@@ -125,6 +134,7 @@ impl PollingManager {
         }
         let poll = Poll {
             channel_name: channel_name.to_owned(),
+            channel_id,
             adapter,
             sink: Arc::clone(&self.sink),
             interval: interval
@@ -203,6 +213,7 @@ impl Error for PollError {
 /// One channel's poll loop (Python's `_poll_loop`).
 struct Poll {
     channel_name: String,
+    channel_id: Option<uuid::Uuid>,
     adapter: Arc<dyn ChannelAdapter>,
     sink: Arc<dyn InboundSink>,
     interval: Duration,
@@ -242,17 +253,21 @@ impl Poll {
             .await
             .map_err(PollError::Adapter)?;
         if messages.is_empty() {
-            return self
-                .sink
-                .idle(&self.channel_name)
-                .await
-                .map_err(PollError::Sink);
-        }
-        let stored = self
-            .sink
-            .handle_inbound(&self.channel_name, messages)
+            return match self.channel_id {
+                Some(id) => self.sink.idle_verified(&self.channel_name, id),
+                None => self.sink.idle(&self.channel_name),
+            }
             .await
-            .map_err(PollError::Sink)?;
+            .map_err(PollError::Sink);
+        }
+        let stored = match self.channel_id {
+            Some(id) => self
+                .sink
+                .handle_verified_inbound(&self.channel_name, id, messages),
+            None => self.sink.handle_inbound(&self.channel_name, messages),
+        }
+        .await
+        .map_err(PollError::Sink)?;
         if !stored.is_empty() {
             self.adapter
                 .acknowledge(&stored)
