@@ -14,6 +14,8 @@ mod host_lending;
 mod observer_host;
 #[path = "hooks_policy/proxy_block_audit.rs"]
 mod proxy_block_audit;
+#[path = "hooks_policy/runtime_state.rs"]
+mod runtime_state;
 #[path = "hooks_policy/step_helper_reads.rs"]
 mod step_helper_reads;
 #[path = "hooks_policy/terminal_denial_recheck.rs"]
