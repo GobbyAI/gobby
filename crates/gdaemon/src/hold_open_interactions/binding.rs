@@ -141,8 +141,10 @@ pub async fn bind(
     lookup: Option<Arc<dyn ConversationLookup>>,
     turns: Arc<dyn TurnReducer>,
     extensions: &mut Extensions,
-) -> Option<Bound> {
-    let lookup = lookup?;
+) -> Result<Option<Bound>, StartupExpiryFailed> {
+    let Some(lookup) = lookup else {
+        return Ok(None);
+    };
     let store = PendingInteractionStore::new(pool, turns);
     let expired = store.expire_all_pending().await.unwrap_or_else(|_| {
         tracing::warn!("pending interactions could not be expired at startup");
@@ -150,8 +152,21 @@ pub async fn bind(
     });
     extensions.insert_shared(Arc::clone(&store));
     let frames = PendingToolFrames::new(connections, Some(lookup));
-    Some(Bound {
+    Ok(Some(Bound {
         interactions: Arc::new(NativeInteractions::new(store, frames)),
         expired,
-    })
+    }))
 }
+
+/// The startup expiry failed, so nothing was bound or published. Fixed text: the store's cause
+/// stays out of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupExpiryFailed;
+
+impl std::fmt::Display for StartupExpiryFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("pending interactions could not be expired at startup")
+    }
+}
+
+impl std::error::Error for StartupExpiryFailed {}

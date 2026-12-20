@@ -39,6 +39,7 @@
 
 pub mod binding;
 pub mod publish;
+pub mod startup;
 pub mod store;
 
 pub use binding::{Bound, NativeInteractions, bind};
@@ -49,6 +50,8 @@ pub use store::{Held, NewInteraction, PendingContext, PendingInteractionStore, w
 mod binding_tests;
 #[cfg(test)]
 mod db_tests;
+#[cfg(all(test, unix))]
+mod startup_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
