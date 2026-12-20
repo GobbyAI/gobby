@@ -675,6 +675,12 @@ struct Effects {
 
 impl Gateway {
     async fn new() -> Self {
+        Self::with_native(&[]).await
+    }
+
+    /// [`Gateway::new`] with each `server:tool` in `native` also compiled Native, whether or
+    /// not the fixture registers it.
+    async fn with_native(native: &[(&str, &str)]) -> Self {
         let delete = Arc::new(Mutex::new(200));
         let (backend, relayed) = stub_backend(Arc::clone(&delete)).await;
         let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
@@ -710,6 +716,11 @@ impl Gateway {
                 SESSION_TOOLS
                     .iter()
                     .map(|&tool| (ToolKey::new(SESSIONS_SERVER, tool), Backend::Native)),
+            )
+            .chain(
+                native
+                    .iter()
+                    .map(|&(server, tool)| (ToolKey::new(server, tool), Backend::Native)),
             )
             .collect();
         let table = BackendTable::new(entries, Some(Arc::clone(&policy) as Arc<dyn PreDispatch>))
@@ -3078,3 +3089,6 @@ async fn an_aliased_call_is_served_natively_under_its_target_and_the_namespace_r
     }
     assert_eq!(observed, wanted);
 }
+
+#[path = "mcp_intercept/variable_doors.rs"]
+mod variable_doors;

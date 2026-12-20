@@ -47,6 +47,16 @@ impl FixtureDefinitionWorkspaceBinding {
     pub fn take_calls(&self) -> Vec<BindingCall> {
         std::mem::take(&mut *self.calls.lock().unwrap())
     }
+
+    /// The next scripted reply; an empty script answers unavailable, so an
+    /// unexpected binding call reaches the row's own assertions.
+    fn next_reply(&self) -> Result<WorkspaceRebind<String>, WorkspaceUnavailable> {
+        self.replies.lock().unwrap().pop_front().unwrap_or_else(|| {
+            Err(WorkspaceUnavailable {
+                reason: "no scripted reply".to_string(),
+            })
+        })
+    }
 }
 
 impl DefinitionWorkspaceBinding for FixtureDefinitionWorkspaceBinding {
@@ -62,12 +72,7 @@ impl DefinitionWorkspaceBinding for FixtureDefinitionWorkspaceBinding {
                 .lock()
                 .unwrap()
                 .push(BindingCall::BindUnchanged(request.clone()));
-            self.replies
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("scripted reply")
-                .map(|reply| reply.dir)
+            self.next_reply().map(|reply| reply.dir)
         })
     }
 
@@ -85,11 +90,7 @@ impl DefinitionWorkspaceBinding for FixtureDefinitionWorkspaceBinding {
                 self.entered.notify_one();
                 self.release.notified().await;
             }
-            self.replies
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("scripted reply")
+            self.next_reply()
         })
     }
 
