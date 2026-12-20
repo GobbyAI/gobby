@@ -69,6 +69,7 @@ pub mod logging;
 pub mod mcp;
 pub mod mcp_client;
 pub mod native_pools;
+pub mod native_seat_repair;
 pub mod node_commands;
 pub mod nodes;
 pub mod pane_detection;

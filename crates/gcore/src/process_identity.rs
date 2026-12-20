@@ -237,6 +237,43 @@ fn environ_block_match(block: &[u8], name: &str, expected: &str) -> table::Envir
     }
 }
 
+/// The value of `name` in a `KERN_PROCARGS2` buffer read whole, the last entry winning as
+/// in psutil's `environ()`; `None` when the environment is not read whole.
+#[cfg(any(target_os = "macos", test))]
+fn procargs_environment_value(buffer: &[u8], name: &str) -> Option<Option<String>> {
+    let (_, mut rest) = split_procargs2(buffer)?;
+    let mut value = None;
+    let mut any = false;
+    while let Some(end) = rest.iter().position(|&byte| byte == 0) {
+        if end == 0 {
+            return any.then_some(value);
+        }
+        value = entry_value(&rest[..end], name).or(value);
+        any = true;
+        rest = &rest[end + 1..];
+    }
+    None
+}
+
+/// The value of `name` in a `/proc/<pid>/environ` block, the last entry winning.
+#[cfg(any(target_os = "linux", test))]
+fn environ_block_value(block: &[u8], name: &str) -> Option<Option<String>> {
+    let entries = block.strip_suffix(&[0]).filter(|block| !block.is_empty())?;
+    Some(
+        entries
+            .split(|&byte| byte == 0)
+            .filter_map(|entry| entry_value(entry, name))
+            .next_back(),
+    )
+}
+
+/// The value of one `name=value` environment entry, when the entry is `name`'s.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn entry_value(entry: &[u8], name: &str) -> Option<String> {
+    let value = entry.strip_prefix(name.as_bytes())?.strip_prefix(b"=")?;
+    Some(String::from_utf8_lossy(value).into_owned())
+}
+
 /// Whether one environment entry is exactly `name=expected`.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn holds(entry: &[u8], name: &str, expected: &str) -> bool {

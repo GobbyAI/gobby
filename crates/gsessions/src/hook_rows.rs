@@ -7,6 +7,7 @@ mod preparation_reads;
 mod registration;
 pub mod resume;
 pub mod start_refresh;
+mod terminal_backfill;
 mod transcript;
 
 pub use compact_recovery::CompactRecovery;
@@ -41,6 +42,7 @@ use crate::refs::{SessionReference, resolve_session_ref};
 use crate::register::{revive_terminal, revive_terminal_row};
 use crate::store::{RowLock, SELECT_SESSIONS, SessionSelector, session_row, session_rows};
 use crate::usage_ledger::{write_context_usage, write_session_usage};
+use terminal_backfill::{terminal_backfill, terminal_fields};
 
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const CACHE_LIMIT: usize = 4096;
@@ -933,25 +935,6 @@ fn status_succeeded(session_id: Uuid, status: &str, result: Row) -> bool {
             false
         }
     }
-}
-
-fn terminal_backfill(context: Option<&Map<String, Value>>, current: &SessionRow) -> Option<Value> {
-    let incoming = terminal_fields(context.into_iter().flatten());
-    let stored = terminal_context(current.terminal_context.as_ref());
-    incoming
-        .iter()
-        .any(|(key, value)| stored.as_ref().and_then(|ctx| ctx.get(key)) != Some(value))
-        .then_some(Value::Object(incoming))
-}
-
-fn terminal_fields<'a>(
-    incoming: impl IntoIterator<Item = (&'a String, &'a Value)>,
-) -> Map<String, Value> {
-    incoming
-        .into_iter()
-        .filter(|(_, value)| !value.is_null())
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
 }
 
 fn recovery_score(row: &SessionRow) -> (bool, bool, bool) {

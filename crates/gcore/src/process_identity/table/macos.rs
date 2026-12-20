@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::ptr;
 
 use crate::process_identity::macos::{argv, basic_info, pid_info, procargs};
-use crate::process_identity::procargs_environment_match;
+use crate::process_identity::{procargs_environment_match, procargs_environment_value};
 
 pub(super) fn process_facts(pid: u32) -> Option<super::ProcessFacts> {
     super::collect_process_facts(pid, |pid| basic_info(pid).ok().map(|info| info.pbi_ppid))
@@ -30,14 +30,52 @@ pub(super) fn start_time(pid: u32) -> Option<f64> {
     Some(info.pbi_start_tvsec as f64 + info.pbi_start_tvusec as f64 / 1e6)
 }
 
+/// `SZOMB` of `sys/proc.h`, the status of an exited process its parent has not reaped.
+const ZOMBIE_STATUS: u32 = 5;
+
+pub(super) fn process_state(pid: u32) -> super::ProcessState {
+    bsd_state(basic_info(pid).map(|info| {
+        let started = info.pbi_start_tvsec as f64 + info.pbi_start_tvusec as f64 / 1e6;
+        (info.pbi_status, started)
+    }))
+}
+
+/// The state in a `proc_bsdinfo` read of status and start time. The kernel answers ESRCH
+/// for a pid with no process, and for a zombie too; another user's process is EPERM.
+pub(super) fn bsd_state(read: io::Result<(u32, f64)>) -> super::ProcessState {
+    match read {
+        Ok((ZOMBIE_STATUS, _)) => super::ProcessState::Zombie,
+        Ok((_, started)) => super::ProcessState::Running(started),
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => super::ProcessState::Absent,
+        Err(_) => super::ProcessState::Unreadable,
+    }
+}
+
 pub(super) fn cmdline(pid: u32) -> Option<Vec<String>> {
     argv(pid)
+}
+
+pub(super) fn terminal_facts(pid: u32) -> Option<super::TerminalFacts> {
+    let info = basic_info(pid).ok()?;
+    // Without a controlling terminal the kernel reports NODEV, which is all ones.
+    let attached = info.e_tdev != u32::MAX;
+    Some(super::TerminalFacts {
+        pgid: info.pbi_pgid,
+        foreground_group: (attached && info.e_tpgid != 0).then_some(info.e_tpgid),
+        tty: attached
+            .then(|| super::terminal_path(u64::from(info.e_tdev)))
+            .flatten(),
+    })
 }
 
 pub(super) fn environment_match(pid: u32, name: &str, expected: &str) -> super::EnvironmentMatch {
     procargs(pid).map_or(super::EnvironmentMatch::Unreadable, |buffer| {
         procargs_environment_match(&buffer, name, expected)
     })
+}
+
+pub(super) fn environment_value(pid: u32, name: &str) -> Option<Option<String>> {
+    procargs_environment_value(&procargs(pid)?, name)
 }
 
 pub(super) fn cwd(pid: u32) -> Option<PathBuf> {

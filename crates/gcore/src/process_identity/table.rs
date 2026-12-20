@@ -21,6 +21,66 @@ mod platform;
 #[path = "process_facts_tests.rs"]
 mod process_facts_tests;
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "terminal_tests.rs"]
+mod terminal_tests;
+
+#[cfg(all(test, unix))]
+#[path = "process_state_tests.rs"]
+mod process_state_tests;
+
+/// What the kernel reports for one pid, keeping a definite absence apart from a refusal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProcessState {
+    /// A running process, with its start time in seconds since the Unix epoch.
+    Running(f64),
+    /// The process has exited and waits for its parent to reap it.
+    Zombie,
+    /// The kernel definitely holds no process under the pid.
+    Absent,
+    /// The kernel refused the read or it failed: nothing is known about the pid.
+    Unreadable,
+}
+
+/// The kernel's answer for `pid`. Only `Zombie` and `Absent` prove that no process runs.
+pub fn process_state(pid: u32) -> ProcessState {
+    platform::process_state(pid)
+}
+
+/// The state in a `/proc/<pid>/stat` read, given the boot time in seconds since the Unix
+/// epoch and the clock ticks per second, when both are known.
+///
+/// A failed read says only that the path was not visible: procfs may be unmounted or the
+/// process directory hidden. So a failed read is `Absent` only when `signal_probe`, a
+/// `kill(pid, 0)`, fails with ESRCH. Any other answer is `Unreadable`.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(super) fn linux_process_state(
+    read: std::io::Result<String>,
+    timing: Option<(f64, u32)>,
+    signal_probe: impl FnOnce() -> std::io::Result<()>,
+) -> ProcessState {
+    let stat = match read {
+        Ok(stat) => stat,
+        Err(_) => {
+            return match signal_probe() {
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => ProcessState::Absent,
+                _ => ProcessState::Unreadable,
+            };
+        }
+    };
+    let Some((_, fields)) = stat.rsplit_once(')') else {
+        return ProcessState::Unreadable;
+    };
+    match fields.split_whitespace().next() {
+        Some("Z") => ProcessState::Zombie,
+        Some("X" | "x") => ProcessState::Absent,
+        _ => timing
+            .filter(|(_, ticks)| *ticks > 0)
+            .and_then(|(boot, ticks)| linux_start_time(&stat, boot, ticks))
+            .map_or(ProcessState::Unreadable, ProcessState::Running),
+    }
+}
+
 /// Complete observations of a single live process.
 pub struct ProcessFacts {
     pub birth: ProcessBirthIdentity,
@@ -54,6 +114,46 @@ pub fn environment_match(pid: u32, name: &str, expected: &str) -> EnvironmentMat
     let before = start_time(pid);
     let read = platform::environment_match(pid, name, expected);
     settled_match(before, read, start_time(pid), is_alive(pid))
+}
+
+/// The environment variables whose values are pane identity, not secrets, and so may leave
+/// the process table.
+const IDENTITY_VARIABLES: [&str; 1] = ["GOBBY_PANE_REF"];
+
+/// One identity variable of another process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvironmentValue {
+    /// The environment was read whole and holds the variable.
+    Set(String),
+    /// The environment was read whole and the variable is unset.
+    Unset,
+    /// The process table holds no live process under the pid.
+    Gone,
+    /// The environment could not be read whole, the pid changed hands while it was read,
+    /// or `name` is not an identity variable.
+    Unreadable,
+}
+
+/// Read `pid`'s variable `name`, which must be one of the pane identity variables. No other
+/// variable's value is ever returned, so no caller can read another process's secrets.
+pub fn identity_variable(pid: u32, name: &str) -> EnvironmentValue {
+    if !IDENTITY_VARIABLES.contains(&name) {
+        return EnvironmentValue::Unreadable;
+    }
+    let before = start_time(pid);
+    let read = platform::environment_value(pid, name);
+    let after = start_time(pid);
+    if !is_alive(pid) {
+        EnvironmentValue::Gone
+    } else if before.is_some() && before == after {
+        match read {
+            Some(Some(value)) => EnvironmentValue::Set(value),
+            Some(None) => EnvironmentValue::Unset,
+            None => EnvironmentValue::Unreadable,
+        }
+    } else {
+        EnvironmentValue::Unreadable
+    }
 }
 
 /// The answer once the process table has spoken: a process that is not alive is gone, and a
@@ -118,6 +218,47 @@ pub fn cwd(pid: u32) -> Option<PathBuf> {
 pub fn children_recursive(pid: u32) -> Option<Vec<u32>> {
     start_time(pid)?;
     Some(descendants(pid, &platform::parents()?, start_time))
+}
+
+/// The process group and controlling terminal the kernel reports for one process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalFacts {
+    /// The process group `pid` belongs to.
+    pub pgid: u32,
+    /// The foreground process group of its controlling terminal, or `None` when it has none.
+    pub foreground_group: Option<u32>,
+    /// The controlling terminal's device path, such as `/dev/ttys012`, or `None`.
+    pub tty: Option<String>,
+}
+
+/// The group and terminal facts of `pid`, or `None` when they cannot be read.
+pub fn terminal_facts(pid: u32) -> Option<TerminalFacts> {
+    platform::terminal_facts(pid)
+}
+
+/// The `/dev` path of the character device `rdev`, found the way psutil finds a process
+/// terminal: by scanning `/dev/tty*` and then `/dev/pts/*` for that device number.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn terminal_path(rdev: u64) -> Option<String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let ttys = std::fs::read_dir("/dev")
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(b"tty"));
+    let pts = std::fs::read_dir("/dev/pts")
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok);
+    ttys.chain(pts)
+        .map(|entry| entry.path())
+        .find(|path| {
+            std::fs::metadata(path).is_ok_and(|metadata| {
+                metadata.file_type().is_char_device() && metadata.rdev() == rdev
+            })
+        })
+        .and_then(|path| path.to_str().map(str::to_owned))
 }
 
 /// Whether `pid` is running. A zombie is not.
