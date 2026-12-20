@@ -434,18 +434,51 @@ fn process_groups(pid: u32) -> Option<i32> {
 
 #[test]
 fn owned_command_cleanup_reaps_only_its_group() {
-    let ordinary_child = r#"/bin/sleep 60 &
-printf '%s\n' "$!" > command-descendant
-exit 0
+    let waiting_leader = r#"/bin/sleep 60 &
+child=$!
+printf '%s\n' "$child" > command-descendant
+wait "$child"
 "#;
-    let overflowing_child = r#"/bin/sh -c '/bin/sleep 0.5; /usr/bin/head -c 262145 /dev/zero; exec /bin/sleep 60' &
-printf '%s\n' "$!" > command-descendant
-exit 0
+    let release_gate = r#"attempts=0
+while [ ! -f command-release ] && [ "$attempts" -lt 200 ]; do
+    /bin/sleep 0.02
+    attempts=$((attempts + 1))
+done
+[ -f command-release ] || exit 1
 "#;
-    for (script, timeout, status) in [
-        (ordinary_child, 2, Some("timeout")),
-        (overflowing_child, 5, Some("output_limit")),
-        (ordinary_child, 15, None),
+    let overflowing_child = format!(
+        r#"/bin/sh -c '{release_gate}
+/usr/bin/head -c 262145 /dev/zero
+exec /bin/sleep 60' &
+child=$!
+printf '%s\n' "$child" > command-descendant
+wait "$child"
+"#,
+    );
+    let exiting_leader = format!(
+        r#"/bin/sleep 60 &
+printf '%s\n' "$!" > command-descendant
+{release_gate}
+exit 0
+"#,
+    );
+    for (case, script, timeout, status, release) in [
+        ("timeout", waiting_leader, 6, Some("timeout"), false),
+        (
+            "overflow",
+            overflowing_child.as_str(),
+            8,
+            Some("output_limit"),
+            true,
+        ),
+        ("cancellation", waiting_leader, 8, None, false),
+        (
+            "natural exit",
+            exiting_leader.as_str(),
+            8,
+            Some("success"),
+            true,
+        ),
     ] {
         run_case(
             script,
@@ -455,8 +488,9 @@ exit 0
                     .arg("60")
                     .kill_on_drop(true)
                     .spawn()
-                    .expect("spawn the unrelated control process");
-                let own_group = process_groups(std::process::id()).expect("test process group");
+                    .unwrap_or_else(|error| panic!("{case}: start unrelated control: {error}"));
+                let own_group = process_groups(std::process::id())
+                    .unwrap_or_else(|| panic!("{case}: read the test process group"));
                 let marker = Path::new(root).join("command-descendant");
                 let mut call = Box::pin(prompt(
                     door,
@@ -464,31 +498,41 @@ exit 0
                     "descendant",
                     "start synthetic command tree",
                 ));
-                let observed = tokio::select! {
-                    witness = wait_for_file(&marker) => {
-                        let pid = witness.trim().parse::<u32>().expect("fixture descendant PID");
-                        Some((pid, process_groups(pid)))
-                    },
-                    _ = &mut call => None,
-                };
-                if let Some(status) = status {
-                    if observed.is_some() {
-                        call.await;
+                let witness = tokio::select! {
+                    biased;
+                    witness = tokio::time::timeout(Duration::from_secs(3), wait_for_file(&marker)) => {
+                        witness.unwrap_or_else(|_| panic!("{case}: descendant marker missing after 3 s"))
                     }
+                    _ = &mut call => panic!("{case}: hook completed before the live group was observed"),
+                };
+                let pid = witness
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap_or_else(|error| panic!("{case}: invalid descendant PID: {error}"));
+                let group = process_groups(pid)
+                    .unwrap_or_else(|| panic!("{case}: descendant exited before its trigger"));
+                assert!(
+                    group > 0 && group != own_group,
+                    "{case}: descendant group {group} must differ from test group {own_group}"
+                );
+                if release {
+                    std::fs::write(Path::new(root).join("command-release"), b"")
+                        .unwrap_or_else(|error| panic!("{case}: release the fixture: {error}"));
+                }
+                if let Some(status) = status {
+                    tokio::time::timeout(Duration::from_secs(10), &mut call)
+                        .await
+                        .unwrap_or_else(|_| panic!("{case}: hook did not complete within 10 s"));
                     let rows = audits(url).await;
                     assert_eq!(
                         rows.len(),
                         1,
-                        "command-owned-group-audit: command cleanup audit missing"
+                        "{case}: command-owned-group-audit: command cleanup audit missing"
                     );
-                    assert_eq!(rows[0]["result"], status);
+                    assert_eq!(rows[0]["result"], status, "{case}: audited result");
                 } else {
                     drop(call);
                 }
-                let (pid, group) =
-                    observed.expect("fixture observed the descendant while the leader exited");
-                let group = group.expect("the grandchild is running before timeout");
-                assert!(group > 0 && group != own_group);
                 tokio::time::timeout(Duration::from_secs(5), async {
                     let mut probes = tokio::time::interval(Duration::from_millis(20));
                     while process_groups(pid).is_some() {
@@ -496,13 +540,20 @@ exit 0
                     }
                 })
                 .await
-                .expect("owned command descendant was reaped");
-                assert_eq!(process_groups(std::process::id()), Some(own_group));
-                assert!(control.try_wait().expect("probe control exit").is_none());
+                .unwrap_or_else(|_| panic!("{case}: owned descendant still present after 5 s"));
+                assert_eq!(
+                    process_groups(std::process::id()),
+                    Some(own_group),
+                    "{case}: test process group changed"
+                );
+                let control_exit = control
+                    .try_wait()
+                    .unwrap_or_else(|error| panic!("{case}: probe unrelated control: {error}"));
+                assert!(control_exit.is_none(), "{case}: unrelated control exited");
                 control
                     .kill()
                     .await
-                    .expect("stop the test-owned control process");
+                    .unwrap_or_else(|error| panic!("{case}: stop unrelated control: {error}"));
             },
         );
     }
