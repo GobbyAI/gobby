@@ -395,13 +395,17 @@ esac
 }
 
 async fn wait_for_file(path: &Path) -> String {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    wait_for_fixture_file(path, "fixture", Duration::from_secs(5)).await
+}
+
+async fn wait_for_fixture_file(path: &Path, case: &str, bound: Duration) -> String {
+    tokio::time::timeout(bound, async {
         loop {
             match tokio::fs::read_to_string(path).await {
                 Ok(text) if !text.is_empty() => return text,
                 Ok(_) => (),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(error) => panic!("fixture could not read {}: {error}", path.display()),
+                Err(error) => panic!("{case}: could not read {}: {error}", path.display()),
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -409,7 +413,7 @@ async fn wait_for_file(path: &Path) -> String {
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "fixture marker {} did not arrive within five seconds",
+            "{case}: marker {} did not arrive within {bound:?}",
             path.display()
         )
     })
@@ -462,8 +466,9 @@ printf '%s\n' "$!" > command-descendant
 exit 0
 "#,
     );
+    let mut failed = Vec::new();
     for (case, script, timeout, status, release) in [
-        ("timeout", waiting_leader, 6, Some("timeout"), false),
+        ("timeout", waiting_leader, 8, Some("timeout"), false),
         (
             "overflow",
             overflowing_child.as_str(),
@@ -480,7 +485,7 @@ exit 0
             true,
         ),
     ] {
-        run_case(
+        if std::panic::catch_unwind(|| run_case(
             script,
             json!({"timeout_seconds": timeout}),
             async move |door, root, url, _| {
@@ -492,6 +497,9 @@ exit 0
                 let own_group = process_groups(std::process::id())
                     .unwrap_or_else(|| panic!("{case}: read the test process group"));
                 let marker = Path::new(root).join("command-descendant");
+                let command_cap = Duration::from_secs(timeout);
+                let marker_bound = command_cap - Duration::from_secs(2);
+                let call_started = tokio::time::Instant::now();
                 let mut call = Box::pin(prompt(
                     door,
                     root,
@@ -500,9 +508,7 @@ exit 0
                 ));
                 let witness = tokio::select! {
                     biased;
-                    witness = tokio::time::timeout(Duration::from_secs(3), wait_for_file(&marker)) => {
-                        witness.unwrap_or_else(|_| panic!("{case}: descendant marker missing after 3 s"))
-                    }
+                    witness = wait_for_fixture_file(&marker, case, marker_bound) => witness,
                     _ = &mut call => panic!("{case}: hook completed before the live group was observed"),
                 };
                 let pid = witness
@@ -519,7 +525,7 @@ exit 0
                     std::fs::write(Path::new(root).join("command-release"), b"")
                         .unwrap_or_else(|error| panic!("{case}: release the fixture: {error}"));
                 }
-                if let Some(status) = status {
+                let reap_deadline = if let Some(status) = status {
                     tokio::time::timeout(Duration::from_secs(10), &mut call)
                         .await
                         .unwrap_or_else(|_| panic!("{case}: hook did not complete within 10 s"));
@@ -530,17 +536,42 @@ exit 0
                         "{case}: command-owned-group-audit: command cleanup audit missing"
                     );
                     assert_eq!(rows[0]["result"], status, "{case}: audited result");
+                    tokio::time::Instant::now() + Duration::from_secs(5)
                 } else {
                     drop(call);
-                }
-                tokio::time::timeout(Duration::from_secs(5), async {
+                    // The ingress worker retains a disconnected delivery to finish its receipt.
+                    // Use two extra seconds for group cleanup and async audit persistence.
+                    call_started + command_cap + Duration::from_secs(2)
+                };
+                tokio::time::timeout_at(reap_deadline, async {
                     let mut probes = tokio::time::interval(Duration::from_millis(20));
                     while process_groups(pid).is_some() {
                         probes.tick().await;
                     }
                 })
                 .await
-                .unwrap_or_else(|_| panic!("{case}: owned descendant still present after 5 s"));
+                .unwrap_or_else(|_| panic!("{case}: owned descendant still present at the reap deadline"));
+                if status.is_none() {
+                    let rows = tokio::time::timeout_at(reap_deadline, async {
+                        let period = Duration::from_millis(20);
+                        let mut probes = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                        loop {
+                            let rows = audits(url).await;
+                            if !rows.is_empty() {
+                                break rows;
+                            }
+                            probes.tick().await;
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: detached worker did not audit by the cap plus 2 s"));
+                    assert_eq!(rows.len(), 1, "{case}: expected exactly one audit");
+                    assert_eq!(rows[0]["result"], "timeout", "{case}: audited result");
+                    assert_eq!(rows[0]["context"]["phase"], "execution", "{case}: audited phase");
+                    let allowance = rows[0]["context"]["timeout_seconds"].as_f64()
+                        .unwrap_or_else(|| panic!("{case}: missing audited command allowance"));
+                    assert!(allowance > 0.0 && allowance <= command_cap.as_secs_f64(), "{case}: audited allowance {allowance} s exceeds cap {command_cap:?}");
+                }
                 assert_eq!(
                     process_groups(std::process::id()),
                     Some(own_group),
@@ -555,8 +586,14 @@ exit 0
                     .await
                     .unwrap_or_else(|error| panic!("{case}: stop unrelated control: {error}"));
             },
-        );
+        )).is_err() {
+            failed.push(case);
+        }
     }
+    assert!(
+        failed.is_empty(),
+        "command cleanup subcases failed: {failed:?}"
+    );
 }
 
 #[test]
