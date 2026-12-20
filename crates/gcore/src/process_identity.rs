@@ -6,6 +6,8 @@
 //! stable identity. This mirrors `_stable_cli_process` in the Python hook tooling.
 
 mod birth;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod group;
 mod seat;
 pub mod table;
 
@@ -533,3 +535,7 @@ mod tests;
 #[cfg(test)]
 #[path = "process_identity/environment_tests.rs"]
 mod environment_tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "process_identity/group_tests.rs"]
+mod group_tests;

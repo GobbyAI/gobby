@@ -78,6 +78,8 @@ pub mod periodic;
 pub mod pipeline_host;
 pub mod provider_project_hooks;
 mod retention;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod run_terminal;
 pub mod serve;
 #[cfg(unix)]
 pub mod session_terminals;
