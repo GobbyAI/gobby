@@ -20,7 +20,9 @@ use gobby_workflows::engine::mcp_injection_cache::{
 use gobby_workflows::engine::native_driver::InlineMcpDelivery;
 use serde_json::{Map, Value};
 
+use crate::mcp::dispatch::InstalledScope;
 use crate::mcp::in_process::call_for_hook_session;
+use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
 use crate::mcp::registry_hook::NativeToolsSlot;
 
 mod results;
@@ -46,6 +48,8 @@ const NO_CALLER: &str = "the hook has no session to call as";
 pub(in crate::front_door) struct BoundCalls {
     pool: Arc<Pool>,
     tools: NativeToolsSlot,
+    /// The gateway's installed-scope evaluator, which classifies a Native memory write.
+    scope: Arc<InstalledScope>,
     /// The row the calls run as. Absent, every call fails.
     session: Option<SessionBinding>,
     prompt: Option<String>,
@@ -56,6 +60,7 @@ impl BoundCalls {
     pub(in crate::front_door) fn new(
         pool: Arc<Pool>,
         tools: NativeToolsSlot,
+        scope: Arc<InstalledScope>,
         delivery: &InlineMcpDelivery,
     ) -> Self {
         // A caller is named only for a hook of this machine, in the row's own project, whose
@@ -69,6 +74,7 @@ impl BoundCalls {
         Self {
             pool,
             tools,
+            scope,
             session,
             prompt: delivery.prompt.clone(),
             project_path: delivery.project_path.clone(),
@@ -93,8 +99,17 @@ impl BoundCalls {
             return Err(out_of_time());
         }
         let arguments = self.filled(session, arguments);
-        let call =
-            call_for_hook_session(&self.pool, &self.tools, session, (server, tool), arguments);
+        let call = call_for_hook_session(
+            &self.pool,
+            &self.tools,
+            session,
+            (server, tool),
+            arguments,
+            (
+                &self.scope,
+                tokio::time::Instant::now() + scope_budget(timeout),
+            ),
+        );
         let answer = match timeout {
             // Dropping the call at its limit cancels it, as Python does.
             Some(limit) => tokio::time::timeout(limit, call)
@@ -164,6 +179,12 @@ pub enum BoundCallError {
     NoResult(&'static str),
 }
 
+/// How long a memory write's scope evaluation may take: the policy's own limit, or the call's
+/// `timeout` when that is shorter.
+fn scope_budget(timeout: Option<Duration>) -> Duration {
+    timeout.map_or(PREFLIGHT_TIMEOUT, |limit| limit.min(PREFLIGHT_TIMEOUT))
+}
+
 /// One delivery's inline tool port.
 pub(in crate::front_door) struct InlineMcpPort {
     calls: BoundCalls,
@@ -175,11 +196,12 @@ impl InlineMcpPort {
     pub(in crate::front_door) fn new(
         pool: Arc<Pool>,
         tools: NativeToolsSlot,
+        scope: Arc<InstalledScope>,
         results: Arc<InlineResults>,
         delivery: &InlineMcpDelivery,
     ) -> Self {
         Self {
-            calls: BoundCalls::new(pool, tools, delivery),
+            calls: BoundCalls::new(pool, tools, scope, delivery),
             results,
             deadline: delivery.deadline,
         }

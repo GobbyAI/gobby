@@ -16,6 +16,8 @@ mod gateway_boundary;
 mod host_lending;
 #[path = "hooks_policy/inline_mcp.rs"]
 mod inline_mcp;
+#[path = "hooks_policy/inline_memory_scope.rs"]
+mod inline_memory_scope;
 #[path = "hooks_policy/observer_host.rs"]
 mod observer_host;
 #[path = "hooks_policy/proxy_block_audit.rs"]
