@@ -556,6 +556,10 @@ fn restore_all_stops_at_a_failed_row_read_and_a_rerun_goes_on() -> Result<()> {
                     acquire_timeout: Duration::from_secs(2),
                 },
             )?);
+            anyhow::ensure!(
+                fs::read_to_string(&b_path).ok().as_deref() == Some(text.as_str()),
+                "the rerun did not write b's archived bytes"
+            );
             // The rerun restored b; a batch that restored nothing leaves no file to remove.
             match fs::remove_file(&b_path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
