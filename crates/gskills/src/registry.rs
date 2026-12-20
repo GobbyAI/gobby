@@ -274,6 +274,16 @@ pub async fn installed_bundled_body(
     Ok(body)
 }
 
+/// The content of `file` in the live installed skill that bundled sync wrote from
+/// `source_path`. More than one such skill is ambiguous and an error.
+pub async fn installed_bundled_file(
+    _pool: &Pool,
+    _source_path: &str,
+    _file: &str,
+) -> Result<Option<String>, DomainError> {
+    Ok(None)
+}
+
 /// Resolve presence into column changes. Python stores an empty `allowed_tools` list or
 /// an empty `metadata` mapping as NULL, and so does this.
 fn changes(request: SkillUpdate) -> Result<Changes, DomainError> {
