@@ -1712,11 +1712,13 @@ fn a_foreign_machine_session_row_is_not_the_pass_session() -> Result<()> {
 /// The foreign-owner check reads the admitted machine's row first (gsessions hook_rows.rs
 /// find_by_external_id_any_project, ORDER BY machine_id = admitted DESC): with the hub's own
 /// row for this external id in another project, a newer foreign row in the payload's project
-/// does not turn register's refusal into an unbound pass. The refusal stands, no pass runs,
-/// and neither row changes.
+/// does not turn register's refusal into an unbound pass. The refusal stands as the
+/// fail-closed deny, no pass runs, and neither row changes. Under an updated_at-only lookup
+/// the newer foreign row would win and the pass would run unbound and allow.
 #[test]
 fn the_hub_machines_row_outranks_a_newer_foreign_row_and_the_refusal_stands() -> Result<()> {
     const HUB_ROW: &str = "33333333-4444-4555-8666-777777777777";
+    const SEAM: &str = "Workflow evaluation failed; blocking tool call for safety: SeamUnavailable";
     let hub = Hub::new(Some(HUB))?;
     hub.session(HUB_ROW, EXTERNAL, HUB, "claude", NODE_PROJECT)?;
     hub.session(SESSION, EXTERNAL, NODE, "claude", PROJECT)?;
@@ -1729,7 +1731,19 @@ fn the_hub_machines_row_outranks_a_newer_foreign_row_and_the_refusal_stands() ->
     )
     .header(SESSION);
     let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
-    assert!(outcome.is_err(), "register's refusal stands: {outcome:?}");
+    let answer = outcome.as_ref().map(|outcome| {
+        let output = &outcome.response["hookSpecificOutput"];
+        (
+            outcome.evaluated,
+            output["permissionDecision"].as_str(),
+            output["permissionDecisionReason"].as_str(),
+        )
+    });
+    assert_eq!(
+        answer,
+        Ok((false, Some("deny"), Some(SEAM))),
+        "register's refusal stands as the fail-closed deny: {outcome:?}"
+    );
     assert!(
         pass.seen().is_none(),
         "no pass runs on a refused registration"

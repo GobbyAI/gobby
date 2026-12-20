@@ -88,6 +88,8 @@ pub struct DormantHookOwners<'a> {
     pub activity_pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
     pub native_bindings: &'a crate::front_door::hook_runtime::observer_host::ComposedObserverReads,
     pub activation: &'a dyn SessionActivation,
+    /// The configured, confined transcript folders a stored transcript must open inside.
+    pub transcript_folders: &'a gobby_sessions::transcripts::paths::TranscriptFolders,
     #[cfg(test)]
     pub(crate) test_discovery: Option<&'a dyn HookDiscovery>,
 }
@@ -150,17 +152,18 @@ impl HookDispatchComposition<'_> {
                 .await?;
 
             let hub_machine = self.hub_machine.to_string();
-            let owner = ComposedPreparationOwner::new(
-                HookPreparationOwner::new(
-                    self.pool,
-                    self.rows,
-                    self.coordinator,
-                    self.hub_machine,
-                    self.project,
-                ),
-                self.remaining_preparation,
-            )
-            .with_receipt_inbox(self.receipt_inbox);
+            let mut sessions = HookPreparationOwner::new(
+                self.pool,
+                self.rows,
+                self.coordinator,
+                self.hub_machine,
+                self.project,
+            );
+            if let Some(owners) = &owners {
+                sessions.attach_transcript_folders(owners.transcript_folders);
+            }
+            let owner = ComposedPreparationOwner::new(sessions, self.remaining_preparation)
+                .with_receipt_inbox(self.receipt_inbox);
             #[cfg(test)]
             let test_discovery = owners.as_ref().and_then(|owners| owners.test_discovery);
             let owner = match owners {
