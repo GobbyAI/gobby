@@ -10,6 +10,7 @@ use super::{
 };
 use crate::condition::helpers::{call_argument_helper, has_argument_helper};
 use crate::condition::{Args, HelperError, HelperFuture};
+use crate::engine::external_commands::RunCommandScope;
 use crate::engine::pass::{HelperContext, HelperHost};
 
 /// The production helper host for the rule pass and the step check: it admits the shared
@@ -82,7 +83,10 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
 }
 
 /// The production helpers with one delivery's inline MCP port.
-pub(super) struct DeliveryHelpers<'a>(pub(super) Option<&'a dyn InlineMcp>);
+pub(super) struct DeliveryHelpers<'a> {
+    pub(super) inline_mcp: Option<&'a dyn InlineMcp>,
+    pub(super) commands: Option<&'a RunCommandScope>,
+}
 
 impl HelperHost for DeliveryHelpers<'_> {
     fn task_id<'a>(
@@ -110,6 +114,10 @@ impl HelperHost for DeliveryHelpers<'_> {
     }
 
     fn inline_mcp(&self) -> Option<&dyn InlineMcp> {
-        self.0
+        self.inline_mcp
+    }
+
+    fn run_commands(&self) -> Option<&RunCommandScope> {
+        self.commands
     }
 }
