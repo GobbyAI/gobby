@@ -195,7 +195,7 @@ fn prompt(
 fn the_door_lends_the_served_registry_to_first_turn_discovery() -> Result<()> {
     let tools = served()?;
     let prompted = prompt(Some(&tools), first_turn, None)?;
-    assert!(prompted.evaluated && prompted.pass_ran);
+    assert!(prompted.pass_ran && !prompted.evaluated);
     assert!(prompted.answer.contains(INVENTORY), "{}", prompted.answer);
     assert!(prompted.answer.contains(LISTED), "{}", prompted.answer);
     assert_eq!(
@@ -219,7 +219,7 @@ fn the_door_lends_the_served_registry_to_first_turn_discovery() -> Result<()> {
 fn first_turn_discovery_rides_the_deliverys_one_receipt() -> Result<()> {
     let tools = served()?;
     let prompted = prompt(Some(&tools), first_turn_marking, None)?;
-    assert!(prompted.evaluated && prompted.pass_ran);
+    assert!(prompted.pass_ran && !prompted.evaluated);
     assert_eq!(
         prompted.staged_variables(),
         [json!({ MARK: true, "servers_listed": true })]
@@ -233,7 +233,7 @@ fn first_turn_discovery_rides_the_deliverys_one_receipt() -> Result<()> {
 #[test]
 fn with_no_served_tools_first_turn_discovery_makes_no_call_and_no_refusal() -> Result<()> {
     let prompted = prompt(None, first_turn, None)?;
-    assert!(prompted.evaluated && prompted.pass_ran);
+    assert!(prompted.pass_ran && !prompted.evaluated);
     assert!(!prompted.answer.contains(INVENTORY), "{}", prompted.answer);
     assert!(!prompted.answer.contains(LISTED), "{}", prompted.answer);
     Ok(())
@@ -250,7 +250,7 @@ fn a_listed_session_gets_no_discovery() -> Result<()> {
         later_turn,
         Some(json!({"servers_listed": true})),
     )?;
-    assert!(prompted.evaluated && prompted.pass_ran);
+    assert!(prompted.pass_ran && !prompted.evaluated);
     assert!(!prompted.answer.contains(INVENTORY), "{}", prompted.answer);
     assert!(
         prompted
@@ -270,7 +270,7 @@ fn a_listed_session_gets_no_discovery() -> Result<()> {
 #[test]
 fn with_no_served_tools_the_first_turn_still_marks_servers_listed() -> Result<()> {
     let prompted = prompt(None, first_turn, None)?;
-    assert!(prompted.evaluated && prompted.pass_ran);
+    assert!(prompted.pass_ran && !prompted.evaluated);
     assert!(!prompted.answer.contains(INVENTORY), "{}", prompted.answer);
     assert_eq!(
         prompted.staged_variables(),
