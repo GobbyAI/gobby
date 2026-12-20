@@ -4,6 +4,7 @@ use gobby_core::mcp::{
     LauncherScope, ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolServer,
 };
 use gobby_core::postgres_pool::Pool;
+use gobby_sessions::transcript_service::{HubTranscripts, HubTranscriptsSource};
 use gobby_terminals::repository::{self, Backend, State, Terminal};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -21,9 +22,19 @@ pub(crate) fn family<C: WorkerChannel + Send + 'static>(
     pool: Arc<Pool>,
     ops: WorkerOps<C>,
 ) -> Box<dyn ToolFamily> {
+    family_with(pool, ops, Arc::new(HubTranscripts::bound))
+}
+
+/// The family over a given source of the hub's transcripts.
+fn family_with<C: WorkerChannel + Send + 'static>(
+    pool: Arc<Pool>,
+    ops: WorkerOps<C>,
+    transcripts: HubTranscriptsSource,
+) -> Box<dyn ToolFamily> {
     Box::new(TerminalTools(Arc::new(TerminalService {
         pool,
         effects: TerminalToolEffects(ops),
+        transcripts,
     })))
 }
 
@@ -32,6 +43,7 @@ struct TerminalTools<C>(Arc<TerminalService<C>>);
 struct TerminalService<C> {
     pool: Arc<Pool>,
     effects: TerminalToolEffects<C>,
+    transcripts: HubTranscriptsSource,
 }
 
 #[derive(Deserialize)]
@@ -228,6 +240,8 @@ struct Session {
     project_id: Option<Uuid>,
     session_type: String,
     terminal_context: Option<Value>,
+    machine_id: Uuid,
+    source: String,
     transcript_path: Option<String>,
 }
 
@@ -243,7 +257,8 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         };
         client
             .query_opt(
-                "SELECT project_id, session_type, terminal_context::text, transcript_path
+                "SELECT project_id, session_type, terminal_context::text, transcript_path,
+                        machine_id, source
                  FROM sessions WHERE id = $1::text::uuid",
                 &[&id],
             )
@@ -259,6 +274,8 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                         .map(serde_json::from_str)
                         .transpose()?,
                     transcript_path: row.try_get(3)?,
+                    machine_id: row.try_get(4)?,
+                    source: row.try_get(5)?,
                 })
             })
             .transpose()
@@ -349,8 +366,13 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             });
         }
         let transcript_error = match transcript::capture(
-            session.as_ref().map(|row| row.transcript_path.as_deref()),
+            session.as_ref().map(|row| transcript::Stored {
+                machine: row.machine_id,
+                source: &row.source,
+                path: row.transcript_path.as_deref(),
+            }),
             args.lines,
+            (self.transcripts)(),
         )
         .await
         {

@@ -442,10 +442,13 @@ impl<'a> HookPreparationOwner<'a> {
             .ok_or(DispatchError::CallerScopeRefused)?;
         if let Some(stored) = row.transcript_path.as_deref()
             && {
-                let path = Path::new(stored).to_owned();
-                tokio::task::spawn_blocking(move || usable_hook_transcript(&path))
-                    .await
-                    .map_err(storage_unavailable)?
+                let folders = self.transcript_folders.cloned();
+                let (source, path) = (row.source.clone(), Path::new(stored).to_owned());
+                tokio::task::spawn_blocking(move || {
+                    usable_hook_transcript(folders.as_ref(), &source, &path)
+                })
+                .await
+                .map_err(storage_unavailable)?
             }
         {
             if let Some(processor) = self.processor {
