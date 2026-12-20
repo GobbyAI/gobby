@@ -186,12 +186,12 @@ pub(super) fn bundle<'a>(
 ) -> AttributionBundle<'a> {
     AttributionBundle {
         services,
-        receipts: Some(ShellReceiptOwner::new(
+        receipts: ShellReceiptOwner::new(
             Arc::clone(&handles.pool),
             LaneShellLedger,
             scope,
             handles.hub,
-        )),
+        ),
         notify_index: None,
         skills: services,
     }

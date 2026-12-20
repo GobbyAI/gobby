@@ -336,7 +336,7 @@ pub trait ToolAttribution: SkillMetadataSource + Sync {
 /// The tool attribution owners for one delivery.
 pub struct AttributionBundle<'a> {
     pub services: &'a dyn ToolAttribution,
-    pub receipts: Option<ShellReceiptOwner<LaneShellLedger>>,
+    pub receipts: ShellReceiptOwner<LaneShellLedger>,
     pub notify_index: Option<IndexNotification<'a>>,
     pub skills: &'a dyn SkillMetadataSource,
 }
