@@ -20,10 +20,9 @@ use super::session::SESSION_HEADER;
 pub enum Door {
     /// `POST /api/sessions/{id}/variables/set`, served by the sessions family.
     HttpSetVariable,
-    /// `gobby:set_variable`.
+    /// `gobby:set_variable`. `gobby-workflows` serves no `set_variable`, so no door is one:
+    /// a call naming it is closed by the tool's name (see `CLOSED_TOOLS`).
     GobbySetVariable,
-    /// `gobby-workflows:set_variable`.
-    WorkflowsSetVariable,
     /// `gobby-agents:apply_persona`.
     ApplyPersona,
     /// `gobby-agents:apply_agent_definition`.
@@ -36,10 +35,9 @@ pub enum Door {
 
 impl Door {
     /// Every door, in the order a refusal names them.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::HttpSetVariable,
         Self::GobbySetVariable,
-        Self::WorkflowsSetVariable,
         Self::ApplyPersona,
         Self::ApplyAgentDefinition,
         Self::HoldSessionClaims,
@@ -51,7 +49,6 @@ impl Door {
         match self {
             Self::HttpSetVariable | Self::DirtyPathApprovals => None,
             Self::GobbySetVariable => Some(("gobby", "set_variable")),
-            Self::WorkflowsSetVariable => Some(("gobby-workflows", "set_variable")),
             Self::ApplyPersona => Some(("gobby-agents", "apply_persona")),
             Self::ApplyAgentDefinition => Some(("gobby-agents", "apply_agent_definition")),
             Self::HoldSessionClaims => Some(("gobby-sessions", "hold_session_claims")),
@@ -124,10 +121,7 @@ pub fn admits_native_hook_ingress(
 /// Native, a call naming the tool is served natively or refused, never relayed. The tool
 /// name alone decides; the server a call names does not.
 const CLOSED_TOOLS: [(&str, &[Door]); 3] = [
-    (
-        "set_variable",
-        &[Door::GobbySetVariable, Door::WorkflowsSetVariable],
-    ),
+    ("set_variable", &[Door::GobbySetVariable]),
     ("apply_persona", &[Door::ApplyPersona]),
     ("apply_agent_definition", &[Door::ApplyAgentDefinition]),
 ];
