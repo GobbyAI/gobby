@@ -19,6 +19,10 @@ use crate::hook_handlers::composer::observation_ports::{NativeObservation, Usage
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::session_start::response::native::SessionStartRuntime;
 
+mod lifecycle;
+
+pub use lifecycle::DoorLifecycle;
+
 /// The lane's bound observation services, built once per door.
 pub struct ObservationLane {
     pool: Arc<Pool>,
