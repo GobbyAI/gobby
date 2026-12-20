@@ -3,7 +3,7 @@
 //! work. No process implementation lives here; effect policy lives in the rule pass.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,30 @@ pub const STDERR_LIMIT_BYTES: usize = 64 * 1024;
 pub struct ScriptTarget {
     pub scripts_dir: PathBuf,
     pub script: String,
+}
+
+impl ScriptTarget {
+    /// Resolve a regular file without following links at or below the scripts directory.
+    /// Materialization supplies the published directory. The runner repeats this check
+    /// while holding the cache root lock through spawn.
+    pub fn checked_path(&self) -> Option<PathBuf> {
+        let mut path = self.scripts_dir.clone();
+        if !path.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+        let mut components = std::path::Path::new(&self.script).components().peekable();
+        while let Some(Component::Normal(component)) = components.next() {
+            path.push(component);
+            let metadata = path.symlink_metadata().ok()?;
+            if components.peek().is_none() {
+                return metadata.is_file().then_some(path);
+            }
+            if !metadata.is_dir() {
+                return None;
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +225,7 @@ pub enum BackgroundKey {
 }
 
 /// The in-flight background commands, kept by the host across passes.
+/// As in Python, jobs are deduplicated per key with no global cap across keys.
 #[derive(Debug, Default)]
 pub struct BackgroundCommands {
     pub(super) live: Mutex<HashSet<BackgroundKey>>,
@@ -217,4 +242,6 @@ pub struct RunCommandScope {
     /// The hook's shared blocking-effect deadline (`effect_deadline.py`); `None` leaves each
     /// effect its own cap.
     pub blocking_deadline: Option<Instant>,
+    /// A verified local checkout supplied by the native hook owner.
+    pub checkout: Option<String>,
 }

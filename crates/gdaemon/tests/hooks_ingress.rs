@@ -33,7 +33,7 @@ use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavai
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::hook_runtime::hook_extensions::{
-    HookDoor, HookExtensionInputs, hook_extensions,
+    HookDoor, HookExtensionInputs, hook_extensions_with_watchdog,
 };
 use gobby_daemon::front_door::hook_runtime::observer_host::ObserverHost;
 use gobby_daemon::front_door::registry::selectable;
@@ -61,6 +61,8 @@ mod delivery_facts;
 mod door_composition;
 #[path = "hooks_ingress/replay.rs"]
 mod replay;
+#[path = "hooks_ingress/run_command.rs"]
+mod run_command;
 #[path = "hooks_ingress/session_admission.rs"]
 mod session_admission;
 #[path = "hooks_ingress/session_credential.rs"]
@@ -192,7 +194,24 @@ async fn compose(home: &Path, pool: Arc<Pool>) -> (HookDoor, Arc<FamilyContext>)
 async fn compose_seeded(
     home: &Path,
     pool: Arc<Pool>,
+    extensions: ContextExtensions,
+) -> (HookDoor, Arc<FamilyContext>) {
+    compose_with_inputs(home, pool, extensions, Vec::new()).await
+}
+
+async fn compose_with_environment(
+    home: &Path,
+    pool: Arc<Pool>,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> (HookDoor, Arc<FamilyContext>) {
+    compose_with_inputs(home, pool, ContextExtensions::default(), environment).await
+}
+
+async fn compose_with_inputs(
+    home: &Path,
+    pool: Arc<Pool>,
     mut extensions: ContextExtensions,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) -> (HookDoor, Arc<FamilyContext>) {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let user_home = home.join("user-home");
@@ -204,13 +223,13 @@ async fn compose_seeded(
     let hub: Uuid = HUB_MACHINE_ID.parse().expect("the hub machine id");
     let lanes = lane_handles(&pool, &transcripts, home, hub);
     extensions.insert(transcripts);
-    let hook_door = hook_extensions(
+    let hook_door = hook_extensions_with_watchdog(
         HookExtensionInputs {
             pool: Arc::clone(&pool),
             hub,
             home: home.to_path_buf(),
             user_home: Some(user_home.clone()),
-            environment: Vec::new(),
+            environment,
             observer: ObserverHost {
                 user_home,
                 archive_dir,
@@ -221,6 +240,7 @@ async fn compose_seeded(
             tools: NativeToolsSlot::default(),
         },
         &mut extensions,
+        Some(PathBuf::from(env!("CARGO_BIN_EXE_gdaemon"))),
     )
     .await;
     extensions.insert(lanes);
