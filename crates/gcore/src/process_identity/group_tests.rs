@@ -318,8 +318,11 @@ fn a_start_time_that_changes_before_killpg_sends_nothing() {
 }
 
 /// Row 18: a group holding only its unreaped zombie leader. The table reads the zombie's
-/// birth equal to the record (Linux, and macOS after GREEN 5148), so SIGTERM is sent and the
-/// group stays alive until the reap.
+/// birth equal to the record (Linux, and macOS after GREEN 5148), so the leader matches and
+/// SIGTERM is attempted; the group stays alive until the reap. Linux delivers `killpg` to a
+/// zombie-only group (`Sent`). macOS answers `EPERM` for it, as it does for the signal-0
+/// probe, so the result is `Denied`, which
+/// `eperm_proves_a_member_and_a_denied_signal_is_not_escalated` pins as not escalated.
 #[test]
 fn a_group_holding_only_its_zombie_leader() {
     let mut group = OwnGroup::spawn("sleep 0.5; exit 0");
@@ -332,10 +335,11 @@ fn a_group_holding_only_its_zombie_leader() {
     );
     let matches = move |start: f64| start == born;
     assert_eq!(recorded_group(pgid, &matches, &[]), GroupState::Alive);
-    assert_eq!(
-        signal_recorded_group(pgid, &matches, &[], false),
-        GroupSignal::Sent
-    );
+    #[cfg(target_os = "linux")]
+    let expected = GroupSignal::Sent;
+    #[cfg(target_os = "macos")]
+    let expected = GroupSignal::Denied;
+    assert_eq!(signal_recorded_group(pgid, &matches, &[], false), expected);
     assert_eq!(recorded_group(pgid, &matches, &[]), GroupState::Alive);
     group.reap_leader();
     assert_eq!(recorded_group(pgid, &matches, &[]), GroupState::Dead);
