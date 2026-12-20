@@ -40,43 +40,25 @@ fn receipts(fixture: &Fixture) -> ShellReceiptOwner<NoLedger> {
     ShellReceiptOwner::new(Arc::clone(&fixture.pool), NoLedger, scope(), uuid(HUB))
 }
 
-/// A repository in the middle of a merge, whose own configuration names a program that Git
-/// runs when it inspects the changed file. Returns the file that program leaves.
-fn merging_repo(root: &Path) -> anyhow::Result<std::path::PathBuf> {
+/// A repository in the middle of a merge.
+fn merging_repo(root: &Path) -> anyhow::Result<()> {
     tagged_repo(root)?;
-    let ran = root.with_extension("ran");
-    std::fs::write(root.join("probe.txt"), "before\n")?;
-    std::fs::write(root.join(".gitattributes"), "probe.txt filter=probe\n")?;
-    let clean = format!("touch '{}'; cat", ran.display());
-    for args in [&["add", "."][..], &["config", "filter.probe.clean", &clean]] {
-        let output = std::process::Command::new("/usr/bin/git")
-            .args(args)
-            .current_dir(root)
-            .env_clear()
-            .envs([
-                ("PATH", "/usr/bin:/bin"),
-                ("GIT_CONFIG_NOSYSTEM", "1"),
-                ("GIT_CONFIG_GLOBAL", "/dev/null"),
-            ])
-            .output()?;
-        anyhow::ensure!(output.status.success(), "fixture git {args:?} failed");
-    }
-    std::fs::write(root.join("probe.txt"), "after the index\n")?;
     let head = std::fs::read(root.join(".git/refs/heads/trunk"))?;
     std::fs::write(root.join(".git/MERGE_HEAD"), head)?;
-    anyhow::ensure!(!ran.exists(), "the fixture itself must not run the filter");
-    Ok(ran)
+    Ok(())
 }
 
-/// Security G1. The registered checkout is the control: there Git does run the repository's
-/// program, and the operation in progress keeps its completed entry.
+/// Security G1, differential. Git's reads run no repository program, so no file can witness
+/// them; their outcome can. The registered checkout is the control: a reached checkout keeps a
+/// Git-read identity and no pending call. The unregistered one is left with neither, under any
+/// key that names it.
 #[test]
 fn a_stopped_git_call_runs_no_git_in_an_unregistered_folder() -> anyhow::Result<()> {
     run(async |fixture| {
         let known = fixture.homes.user_home.join("known");
         let unknown = fixture.homes.user_home.join("unknown");
-        let known_ran = merging_repo(&known)?;
-        let unknown_ran = merging_repo(&unknown)?;
+        merging_repo(&known)?;
+        merging_repo(&unknown)?;
         register_checkout(&fixture, &known).await?;
         let (known, unknown) = (known.canonicalize()?, unknown.canonicalize()?);
         let key = |root: &Path| root.to_str().map(str::to_owned).context("a UTF-8 checkout");
@@ -92,21 +74,21 @@ fn a_stopped_git_call_runs_no_git_in_an_unregistered_folder() -> anyhow::Result<
         fixture
             .end_with(Ended::new("logout"), Some(&receipts))
             .await?;
-        let entries = &fixture.variables().await?["git_operation_ownership"];
+        let variables = fixture.variables().await?;
+        let entries = &variables["git_operation_ownership"];
+        let finished = &entries[key(&known)?];
+        assert!(
+            finished["identity"].is_string(),
+            "control: the reached merge records its Git-read identity: {entries}"
+        );
+        assert_eq!(finished.get("pending"), None, "control: {entries}");
         assert!(
             entries.get(key(&unknown)?).is_none(),
             "the entry is removed, and the earlier one is not restored: {entries}"
         );
         assert!(
-            !unknown_ran.exists(),
-            "no Git ran in the unregistered folder"
-        );
-        let finished = &entries[key(&known)?];
-        assert!(finished["identity"].is_string(), "the merge is still open");
-        assert_eq!(finished.get("pending"), None);
-        assert!(
-            known_ran.exists(),
-            "the control proves the program is reachable"
+            !variables.to_string().contains(&key(&unknown)?),
+            "no identity is stored for the unregistered folder: {variables}"
         );
         Ok(())
     })

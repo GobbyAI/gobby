@@ -5,6 +5,8 @@ use gobby_agents::{
     spawned_clear::{ClearedSession, schedule_spawned_clear},
     termination::{EndedRunAction, SandboxViolations},
 };
+use std::time::Duration;
+
 use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::{
     handlers::session_end::SessionEndStatus, seams::HandlerError,
@@ -107,8 +109,7 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
             };
             let session_id = owner.session;
             match step {
-                SessionEndStep::MarkRecentlyHandled => {
-                    self.services.apply(owner, step).await?;
+                SessionEndStep::UnregisterProcessor => {
                     unregister_session_end_processor(self.processor, session_id);
                 }
                 SessionEndStep::CancelSpawnedClear => {
@@ -154,6 +155,7 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
                         .await?
                         .filter(|run| run.admission.session_id() == session_id)
                         .ok_or_else(unavailable)?;
+                    flush_before_decision(self.processor, session_id).await;
                     let EndDecision {
                         decision,
                         sandbox_violations,
@@ -230,6 +232,19 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
         })
     }
 }
+
+/// The decision reads the transcript's counts, so the unread tail is processed first. As in
+/// Python, a refused, failed or slow flush is only logged and the decision goes on.
+async fn flush_before_decision(processor: &Processor, session_id: Uuid) {
+    match tokio::time::timeout(FLUSH_BOUND, processor.flush(session_id)).await {
+        Ok(Ok(result)) if result.flushed => {}
+        Ok(Ok(_)) => tracing::warn!(%session_id, "SessionEnd flush was refused"),
+        Ok(Err(_)) => tracing::warn!(%session_id, "SessionEnd flush failed"),
+        Err(_) => tracing::warn!(%session_id, "SessionEnd flush timed out"),
+    }
+}
+
+const FLUSH_BOUND: Duration = Duration::from_secs(5);
 
 fn unavailable() -> HandlerError {
     HandlerError::SeamUnavailable {

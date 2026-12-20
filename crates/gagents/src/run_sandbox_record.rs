@@ -52,16 +52,7 @@ pub(crate) fn sandbox_list_record(
     );
     record.insert("runtime_version".into(), stored("runtime_version"));
     record.insert("policy_hash".into(), stored("policy_hash"));
-    let log = active
-        .then(|| {
-            trusted_live_violation_log(raw.get("violation_path"), gobby_home).or_else(|| {
-                let root = gobby_home.join("logs").join("sandbox-violations");
-                trusted_log(raw.get("retained_violation_path"), &resolve(&root), |_| {
-                    true
-                })
-            })
-        })
-        .flatten();
+    let log = active.then(|| violation_log(raw, gobby_home)).flatten();
     let (count, truncated) = match log {
         Some((_, log)) => {
             let (count, truncated) = count_violation_lines(log.get(), budget);
@@ -316,6 +307,28 @@ pub fn retained_violation_count(gobby_home: &Path, retained_path: &str) -> Sandb
         count: u32::try_from(count).unwrap_or(u32::MAX),
         truncated,
     }
+}
+
+/// The trusted log a run's count comes from: the live one, else the retained one.
+fn violation_log(raw: &Map<String, Value>, gobby_home: &Path) -> Option<TrustedLog> {
+    trusted_live_violation_log(raw.get("violation_path"), gobby_home).or_else(|| {
+        let root = gobby_home.join("logs").join("sandbox-violations");
+        trusted_log(raw.get("retained_violation_path"), &resolve(&root), |_| {
+            true
+        })
+    })
+}
+
+/// The count an ending run stores, from its stored `resume_metadata_json -> 'sandbox'`. `None`
+/// without a trusted log, which leaves the stored count to the ending.
+pub fn ending_violation_count(gobby_home: &Path, raw: Option<&Value>) -> Option<SandboxViolations> {
+    let (_, log) = violation_log(raw?.as_object()?, gobby_home)?;
+    let mut budget = LISTING_READ_BUDGET_BYTES;
+    let (count, truncated) = count_violation_lines(log.get(), &mut budget);
+    Some(SandboxViolations {
+        count: u32::try_from(count).unwrap_or(u32::MAX),
+        truncated,
+    })
 }
 
 #[cfg(test)]

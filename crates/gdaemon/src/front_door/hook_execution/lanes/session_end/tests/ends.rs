@@ -17,13 +17,13 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::{
-    HUB, Homes, PROJECT, SESSION, append, database, handles, homes, ops, processor_with, record,
-    uuid, worker,
+    HUB, Homes, PROJECT, SESSION, USER, append, database, handles, homes, ops, processor_with,
+    record, uuid, worker,
 };
 use crate::front_door::hook_execution::lanes::Lanes;
 use crate::hook_handlers::composer::end_ports::NativeEnd;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
-use crate::hook_handlers::session_end::{SessionEndBinding, session_end};
+use crate::hook_handlers::session_end::{SessionEndBinding, SessionEndStep, session_end};
 use crate::hook_handlers::shell_receipts::{
     OwnedPath, ShellCheckout, ShellEdits, ShellReceiptOwner, ShellWriteLedger,
 };
@@ -672,6 +672,61 @@ fn session_end_outside_the_project_links_nothing_and_still_ends() -> anyhow::Res
         assert_eq!(fixture.status().await?, "expired");
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(fixture.commits().await?, json!([]));
+        Ok(())
+    })
+}
+
+/// Git runs on this machine's checkouts only, so a session stored and admitted on another
+/// machine queues no link. Python's worker links whatever session ends on its daemon.
+#[test]
+fn a_session_on_another_machine_queues_no_commit_link() -> anyhow::Result<()> {
+    const ELSEWHERE: &str = "5e5d0000-0000-4000-8000-0000000000e2";
+    run(async |fixture| {
+        let root = fixture.homes.user_home.join("checkout");
+        tagged_repo(&root)?;
+        register_checkout(&fixture, &root).await?;
+        fixture.seed_task(json!([])).await?;
+        let link = async |machine: &str| {
+            let owner = WakeBinding {
+                session: uuid(SESSION),
+                scope: HookMutationScope {
+                    machine_id: uuid(machine),
+                    ..scope()
+                },
+                source: "claude",
+                external_id: "end-lane-live",
+            };
+            let cwd = root.to_str().context("a UTF-8 checkout path")?;
+            fixture
+                .lanes
+                .end_services()
+                .apply(owner, SessionEndStep::EnqueueAutoLink { cwd: Some(cwd) })
+                .await
+                .map_err(|error| anyhow::anyhow!("the link was refused: {error:?}"))
+        };
+        fixture
+            .sql(&format!(
+                "INSERT INTO machines (id, owner_user_id) VALUES ('{ELSEWHERE}', '{USER}');
+                 UPDATE sessions SET machine_id = '{ELSEWHERE}' WHERE id = '{SESSION}'"
+            ))
+            .await?;
+        link(ELSEWHERE).await?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(fixture.commits().await?, json!([]), "another machine");
+        fixture
+            .sql(&format!(
+                "UPDATE sessions SET machine_id = '{HUB}' WHERE id = '{SESSION}'"
+            ))
+            .await?;
+        link(HUB).await.context("control")?;
+        tokio::time::timeout(LINK_WAIT, async {
+            while fixture.commits().await? == json!([]) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .context("the control's commit was never linked")??;
         Ok(())
     })
 }
