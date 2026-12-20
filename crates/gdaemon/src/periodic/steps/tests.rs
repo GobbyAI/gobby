@@ -11,6 +11,10 @@ use crate::periodic::registry::{GroupSpec, SegmentSpec};
 
 const LOOP_LIST: &str = include_str!("../../../../../tests/contracts/periodic/loop_list.json");
 
+/// The one step, by group and name, that is registered and held back: its predicate refuses
+/// its own cut until the conditions A1 to A5 of #26965 hold. Whoever activates it removes this.
+const HELD_BACK: (&str, &str) = ("agent-monitor", "unhealthy-agents");
+
 fn slots(value: &Value) -> Vec<String> {
     value
         .as_array()
@@ -193,9 +197,10 @@ fn native_cuts_match_the_loop_list() {
                 cut.id
             ));
         }
-        if !(cut.active)(cut.id, &context) {
+        let active = (cut.active)(cut.id, &context);
+        if active == ((entry.group, entry.step) == HELD_BACK) {
             failures.push(format!(
-                "{key}: predicate rejects its declared cut {:?}",
+                "{key}: predicate answers {active} for its declared cut {:?}",
                 cut.id
             ));
         }

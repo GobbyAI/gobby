@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
+use gobby_core::domain_error::DomainError;
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneHandles, Lanes};
 use gobby_daemon::hook_handlers::composer::provider_recovery::RecoveryJobs;
 use gobby_daemon::lifecycle::worker_ops::WorkerOps;
@@ -25,6 +27,8 @@ use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::hook_rows::HookRows;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::ports::DefinitionCapabilities;
+use gobby_sessions::variables::{VariableScope, VariableWrite, set_variable};
 use gobby_workflows::engine::driver::{DriverInput, PassProject, RuleDriver};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
@@ -262,6 +266,65 @@ fn the_end_of_a_help_turn_skips_the_rule_pass() -> Result<()> {
     let hub = fixture(json!({"_current_user_prompt": "fix the synthetic bug"}), 1)?;
     let stop = event(HookEventType::Stop, SessionSource::Claude, json!({}));
     assert!(!bypass(&hub, &stop, true)?);
+    Ok(())
+}
+
+// H24: the prompt the bypass itself records is the one that ends the help turn.
+#[test]
+fn a_recorded_help_prompt_skips_the_end_of_its_turn() -> Result<()> {
+    let hub = fixture(json!({"_agent_context_injected": true}), 2)?;
+    let stop = event(HookEventType::Stop, SessionSource::Claude, json!({}));
+    assert!(!bypass(&hub, &stop, true)?);
+    assert!(bypass(
+        &hub,
+        &prompt(SessionSource::Claude, "/gobby help"),
+        true
+    )?);
+    assert!(bypass(&hub, &stop, true)?);
+    Ok(())
+}
+
+struct NoCapabilities;
+
+impl DefinitionCapabilities for NoCapabilities {
+    fn holds<'a>(&'a self, _: Uuid, _: &'a str) -> BoxFut<'a, Result<bool, DomainError>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+// A session may not replace its own work prompt, so the end of that turn runs the rule pass.
+#[test]
+fn a_refused_prompt_write_leaves_the_turn_end_to_the_rules() -> Result<()> {
+    let stored = json!({"_current_user_prompt": "fix the synthetic bug"});
+    let hub = fixture(stored.clone(), 2)?;
+    let write = |name: &'static str| -> Result<Value> {
+        let session = uuid(SESSION)?;
+        runtime()?
+            .block_on(set_variable(
+                &hub.pool,
+                &NoCapabilities,
+                Some(session),
+                VariableWrite {
+                    name,
+                    value: json!("/gobby help"),
+                    target: session,
+                    scope: VariableScope::Session,
+                },
+            ))
+            .map_err(|error| anyhow::anyhow!("{error:?}"))
+    };
+    let answer = write("_current_user_prompt")?;
+    let stop = event(HookEventType::Stop, SessionSource::Claude, json!({}));
+    assert_eq!(
+        (
+            &answer["success"],
+            bypass(&hub, &stop, true)?,
+            Value::Object(variables(&hub)?)
+        ),
+        (&json!(false), false, stored)
+    );
+    // The caller may write other variables, so the refusal came from the name.
+    assert_eq!(write("synthetic_flag")?["success"], true);
     Ok(())
 }
 

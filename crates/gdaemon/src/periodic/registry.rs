@@ -490,8 +490,35 @@ impl Registry {
         self.bind_step(step, BoundStep::Worker(native))
     }
 
-    fn bind_step(&self, step: &str, native: BoundStep) -> Result<(), BindRefused> {
+    /// Binds `native` to `step` of `group`, the row its owner declares, and adds the row when
+    /// the table lacks that group. A refused binding adds no row.
+    pub(crate) fn bind_generation(
+        &self,
+        group: GroupSpec,
+        step: &str,
+        native: Arc<dyn NativeStep>,
+    ) -> Result<(), BindRefused> {
         let mut state = self.state();
+        if !state.started
+            && group.has_native(step)
+            && !state.natives.contains_key(step)
+            && !state.groups.iter().any(|row| row.group == group.group)
+        {
+            state.statuses.push(GroupStatus::new(&group));
+            state.groups.push(group);
+        }
+        Self::bind_in(&mut state, step, BoundStep::Shared(native))
+    }
+
+    fn bind_step(&self, step: &str, native: BoundStep) -> Result<(), BindRefused> {
+        Self::bind_in(&mut self.state(), step, native)
+    }
+
+    fn bind_in(
+        state: &mut RegistryState,
+        step: &str,
+        native: BoundStep,
+    ) -> Result<(), BindRefused> {
         if state.started {
             state.refused_bindings.push(step.to_owned());
             return Err(BindRefused::Started);

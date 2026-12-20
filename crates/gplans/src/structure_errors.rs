@@ -3,8 +3,8 @@
 //! The text quotes untrusted plan content. Each finished string has its non-printable characters
 //! escaped, and nothing here logs. Differences from Python: that escape also covers the parts
 //! Python prints unquoted, invalid YAML is reported without the parser's message, missing covers
-//! labels keep a fixed order, and a non-empty list or mapping in a deferral's text field is an
-//! error.
+//! labels keep a fixed order, a non-empty list or mapping in a deferral's text field is an error,
+//! and the text for a plan without phases names the contract document.
 
 use std::path::Path;
 
@@ -84,7 +84,7 @@ fn describe(error: &PlanStructureError<'_>, path: &str) -> (Option<usize>, Strin
             "Plan has deliverable sections but no phase sections. Phases must use canonical IDs \
              matching ^P\\d+$ (e.g. `## P1: Setup`). Headings like `## Phase 1: Setup` or \
              `## 1: Setup` are silently dropped by the parser and cannot anchor expansion. See \
-             gobby:references/plan/coverage.md."
+             docs/contracts/plan-coverage.md."
                 .to_owned(),
         ),
         Error::InvalidTestArtifact {
@@ -282,7 +282,7 @@ fn invariant_text(kind: &PlanManifestInvariantErrorKind) -> String {
 
 /// The path as Python's `str(Path)` writes it. A byte that is not UTF-8 reads as the escape of
 /// the lone surrogate that stands for it in Python.
-fn python_path(path: &Path) -> String {
+pub(crate) fn python_path(path: &Path) -> String {
     let mut text = String::new();
     for chunk in path.as_os_str().as_encoded_bytes().utf8_chunks() {
         text.push_str(chunk.valid());

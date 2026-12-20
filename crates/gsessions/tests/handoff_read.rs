@@ -2,7 +2,7 @@ mod support;
 
 use std::sync::Mutex;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::Pool;
@@ -137,6 +137,31 @@ fn consumes_exactly_once_with_dispatch_and_turn_markers() -> Result<()> {
         assert_eq!(receipt.get::<_, String>(2), "compact");
         assert_eq!(receipt.get::<_, Uuid>(3), SESSION);
         assert_eq!(read().await?, answers[0]);
+        Ok(())
+    })
+}
+
+/// Open found work in a consumed handoff arms the gate in the stored variables.
+#[test]
+fn open_found_work_in_a_handoff_stores_the_arm_time() -> Result<()> {
+    with_session("active", async |pool| {
+        record(&pool, SESSION).await?;
+        seed(
+            &pool,
+            json!({
+                (PENDING): {"clear_session": false, "attempt_id": ATTEMPT, "handoff_record_id": HANDOFF},
+                "set_handoff_found_work":
+                    [{"finding": "Check output", "disposition": "filed-task", "ref": "#22"}],
+            }),
+        )
+        .await?;
+        let answer = get_handoff(&pool, Some(SESSION), HandoffRead::default(), None, None).await?;
+        assert_eq!(answer["found_work_gate_armed"], true);
+        let (variables, _) = state(&pool).await?;
+        let armed = variables["_found_work_gate_armed_at"]
+            .as_str()
+            .context("the stored arm time")?;
+        DateTime::parse_from_rfc3339(armed)?;
         Ok(())
     })
 }

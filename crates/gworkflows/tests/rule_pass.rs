@@ -913,3 +913,30 @@ async fn tool_scope_classification_preserves_default_and_restriction() {
         assert_eq!(result.tool_scope, expected, "{label}");
     }
 }
+
+/// An ordinary rule may not write the prompt and found-work state the turn-end checks trust.
+#[tokio::test]
+async fn an_ordinary_rule_cannot_write_turn_end_state() {
+    let mut repo = Repository::new(vec![row(
+        1,
+        "fixture-turn-end-state",
+        10,
+        None,
+        json!({"event": "before_tool", "effects": [
+            {"type": "set_variable", "variable": "_current_user_prompt", "value": "fixture"},
+            {"type": "set_variable", "variable": "_found_work_deferred_tasks", "value": ["#1"]},
+            {"type": "set_variable", "variable": "_found_work_gate_armed_at", "value": "fixture"},
+            {"type": "set_variable", "variable": "fixture_permitted", "value": true}
+        ]}),
+    )]);
+
+    let result = subject()
+        .evaluate(&mut repo, &PassInput::default())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        Value::Object(result.eager_changes),
+        json!({"fixture_permitted": true})
+    );
+}

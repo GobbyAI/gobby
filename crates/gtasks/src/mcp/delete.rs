@@ -7,14 +7,16 @@
 
 use std::sync::Arc;
 
-use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError};
+use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError};
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::descriptors::{DELETE_TASK_BRIEF, DELETE_TASK_DESCRIPTION};
+use super::update::{Speaker, speaker};
 use super::write::DeleteTask;
 use super::{Arguments, pool_failure, raised, scope, tool, write_failure};
+use crate::close::envelope::archive_closed_plans;
 use crate::closure::ClosureEvaluator;
 use crate::write::WriteError;
 use crate::write::claims::ClaimAuthorityRefusal;
@@ -41,41 +43,28 @@ pub(super) fn tools(
     )]
 }
 
-/// The verified session or agent caller's own session and its project, or no session for a call
-/// that carries none: no caller, an API key or an unconfined browser, with no session id, in the
-/// dispatched project. Python lets such a call delete only unclaimed tasks. A daemon-owned or
-/// bound caller, or a session id with no verified session behind it, is refused.
-fn caller(context: &ToolContext) -> Result<(Option<Uuid>, &str), ToolError> {
+/// The session the caller speaks for ([`speaker`]) and the dispatched project, or no session
+/// for a sessionless call in the dispatched project. Python lets such a call delete only
+/// unclaimed tasks. A daemon-owned caller, or no caller naming a session, is refused.
+async fn caller<'a>(
+    pool: &Pool,
+    context: &'a ToolContext,
+) -> Result<(Option<Uuid>, &'a str), ToolError> {
     const UNVERIFIED: &str = "delete_task requires the verified session and project";
-    match &context.caller {
-        Some(
-            ToolCaller::Session {
-                session_id,
-                project_id,
-                ..
-            }
-            | ToolCaller::Agent {
-                session_id,
-                project_id,
-                ..
-            },
-        ) => {
-            if context.session_id.as_deref() != Some(session_id.as_str())
-                || context.project_id.as_deref() != Some(project_id.as_str())
-            {
-                return Err(raised(UNVERIFIED));
-            }
-            let session = Uuid::parse_str(session_id).map_err(raised)?;
-            Ok((Some(session), project_id))
+    match speaker(pool, context, "delete_task").await? {
+        Speaker::Session(session) => {
+            let project = context
+                .project_id
+                .as_deref()
+                .ok_or_else(|| raised(UNVERIFIED))?;
+            Ok((Some(session), project))
         }
-        None | Some(ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. })
-            if context.session_id.is_none() =>
-        {
+        Speaker::Sessionless => {
             let project = scope::context_project(context)
                 .ok_or_else(|| raised("delete_task requires a project"))?;
             Ok((None, project))
         }
-        _ => Err(raised(UNVERIFIED)),
+        Speaker::Unbound => Err(raised(UNVERIFIED)),
     }
 }
 
@@ -86,7 +75,7 @@ async fn delete_task(
     context: ToolContext,
     arguments: Arguments<DeleteTask>,
 ) -> Result<Value, ToolError> {
-    let (caller, project_id) = caller(&context)?;
+    let (caller, project_id) = caller(&pool, &context).await?;
     let project = Uuid::parse_str(project_id).map_err(raised)?;
     let reference = arguments
         .str("task_id")
@@ -109,7 +98,16 @@ async fn delete_task(
         current_machine,
     };
     let outcome = match crud::delete_claimed(&pool, &delete, evaluator.as_ref()).await {
-        Ok(outcome) => outcome,
+        Ok((outcome, vacated)) => {
+            // Python archives the plans of the epics the walk closed after its commit
+            // (`_close.py:223`).
+            if let Some(vacated) = vacated {
+                let machine = current_machine.to_string();
+                archive_closed_plans(Arc::clone(&pool), vacated.closed, vacated.stamp, machine)
+                    .await;
+            }
+            outcome
+        }
         // A UUID resolves in any project, as Python's does; a task gone before its row lock
         // answers as a task that does not exist.
         Err(WriteWithCloseError::Write(WriteError::NotFound(_))) => {
