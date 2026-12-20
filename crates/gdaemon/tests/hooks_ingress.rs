@@ -61,6 +61,8 @@ mod delivery_facts;
 mod door_composition;
 #[path = "hooks_ingress/replay.rs"]
 mod replay;
+#[path = "hooks_ingress/run_command.rs"]
+mod run_command;
 #[path = "hooks_ingress/session_credential.rs"]
 mod session_credential;
 
@@ -183,6 +185,14 @@ async fn composed_door(
 /// The final context `hook_extensions` composes over `pool`, with its adapter port not yet
 /// bound.
 async fn compose(home: &Path, pool: Arc<Pool>) -> (HookDoor, Arc<FamilyContext>) {
+    compose_with_environment(home, pool, Vec::new()).await
+}
+
+async fn compose_with_environment(
+    home: &Path,
+    pool: Arc<Pool>,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> (HookDoor, Arc<FamilyContext>) {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let user_home = home.join("user-home");
     // Serve inserts the transcript host beside the door, and the door reads its permits and
@@ -200,7 +210,7 @@ async fn compose(home: &Path, pool: Arc<Pool>) -> (HookDoor, Arc<FamilyContext>)
             hub,
             home: home.to_path_buf(),
             user_home: Some(user_home.clone()),
-            environment: Vec::new(),
+            environment,
             observer: ObserverHost {
                 user_home,
                 archive_dir,
