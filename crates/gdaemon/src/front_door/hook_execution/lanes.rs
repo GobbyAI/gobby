@@ -19,6 +19,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapters::help_routing::HelpRouting;
+use gobby_ingress::handlers::agent::skill_hint::SkillHintSource;
 use gobby_ingress::handlers::skill_interceptor::SkillMetadataSource;
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::compaction::CompactionReader;
@@ -41,6 +42,7 @@ use uuid::Uuid;
 
 use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use crate::front_door::hook_runtime::policy::RegisteredTools;
+use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_deferred_activation::{AgentInstructions, StartupClaimCommit};
 use crate::hook_edit_owners::IndexNotification;
 use crate::hook_handlers::compaction::CompactionPorts;
@@ -75,6 +77,7 @@ mod worktree;
 
 pub use observation::ObservationLane;
 pub(super) use project_reads::resolve_project;
+pub use prompt::catalog::installed_catalog;
 pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
 pub use tool::LaneToolServices;
@@ -331,6 +334,7 @@ pub struct PromptPorts {
     pub rule_bypass: Arc<dyn RuleBypass>,
     pub server_names: Arc<dyn ServerNameSuggestions>,
     pub agent_instructions: Arc<dyn AgentInstructions>,
+    pub skill_hints: Arc<dyn SkillHintSource>,
 }
 
 /// The webhook lane's ports.
@@ -522,6 +526,18 @@ impl Lanes {
 
     pub fn agent_instructions(&self) -> Arc<dyn AgentInstructions> {
         Arc::clone(&self.prompt.agent_instructions)
+    }
+
+    /// The agent prompt reads over the installed help catalog, which each call reads again.
+    pub async fn agent_prompts(&self) -> HubAgentPrompts {
+        HubAgentPrompts::new(
+            Arc::clone(&self.handles.pool),
+            installed_catalog(&self.handles.pool).await,
+        )
+    }
+
+    pub fn skill_hints(&self) -> Arc<dyn SkillHintSource> {
+        Arc::clone(&self.prompt.skill_hints)
     }
 
     pub fn receipt_sweep(&self) -> &dyn PendingReceiptSweep {

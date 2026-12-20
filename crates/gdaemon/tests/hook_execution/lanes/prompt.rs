@@ -1,6 +1,8 @@
 //! Rows for the prompt lane through the production lanes context (RED-A): the help-prompt rule
 //! bypass body (H24) and the exported agent instructions (A15-A17). RED-B adds the door rows:
-//! each delivery runs through the production hook door with the production lanes.
+//! each delivery runs through the production hook door with the production lanes. GREEN-B adds
+//! the lane's installed catalog read and its agent prompt and skill hint accessors; its hint row
+//! stores a synthetic template under the hint prompt's name, `agent/skill-hint`.
 //!
 //! Rule-16 exemption (operator, scope named): the literals `/gobby` and `$gobby` in the
 //! help-prompt check, and the router skill's name with its relative path `catalog.json`, the
@@ -17,11 +19,14 @@ use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_daemon::front_door::hook_execution::lanes::{LaneHandles, Lanes};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_daemon::front_door::hook_execution::lanes::{LaneHandles, Lanes, installed_catalog};
 use gobby_daemon::hook_handlers::composer::provider_recovery::RecoveryJobs;
 use gobby_daemon::lifecycle::worker_ops::WorkerOps;
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
+use gobby_ingress::handlers::skill_interceptor::prompt::help_unavailable;
+use gobby_ingress::seams::HandlerError;
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
@@ -442,10 +447,7 @@ fn help_skills(hub: &Hub) -> Result<()> {
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     admin.execute(
         "UPDATE skills SET source_type = 'filesystem', source_path = $2 WHERE id = $1",
-        &[
-            &router,
-            &format!("gobby/install/shared/skills/{ROUTER}/SKILL.md"),
-        ],
+        &[&router, &router_path()],
     )?;
     admin.execute(
         "INSERT INTO skill_files (id, skill_id, path, file_type, content, content_hash, size_bytes)
@@ -785,4 +787,174 @@ fn a_blocked_codex_prompt_at_the_door_opens_no_task_tool_turn() -> Result<()> {
     assert!(answer.denied(), "{:?}", answer.response);
     assert_eq!(variables(&hub)?.get("task_tool_turn"), None);
     Ok(())
+}
+
+// GREEN-B: the lane's installed catalog read and its agent prompt and skill hint accessors.
+
+/// The router skill's installed source path, as bundled sync records it.
+fn router_path() -> String {
+    format!("gobby/install/shared/skills/{ROUTER}/SKILL.md")
+}
+
+/// Installs global skill `name` as bundled sync records it at the router's source path.
+fn router_row(hub: &Hub, name: &str) -> Result<Uuid> {
+    let id = skill(hub, name, "Router fixture.", &json!({}))?;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "UPDATE skills SET source_type = 'filesystem', source_path = $2 WHERE id = $1",
+        &[&id, &router_path()],
+    )?;
+    Ok(id)
+}
+
+/// Adds the synthetic help catalog to skill `skill`.
+fn catalog_file(hub: &Hub, skill: Uuid) -> Result<()> {
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "INSERT INTO skill_files (id, skill_id, path, file_type, content, content_hash, size_bytes)
+         VALUES (gen_random_uuid(), $1, 'catalog.json', 'resource', $2,
+                 encode(sha256(convert_to($2, 'UTF8')), 'hex'), octet_length($2))",
+        &[&skill, &CATALOG],
+    )?;
+    Ok(())
+}
+
+fn catalog(pool: &Pool) -> Result<Option<String>> {
+    Ok(runtime()?.block_on(installed_catalog(pool)))
+}
+
+// G3: the installed router's catalog file.
+#[test]
+fn the_installed_catalog_is_the_routers_catalog_file() -> Result<()> {
+    let hub = fixture(json!({}), 0)?;
+    help_skills(&hub)?;
+    assert_eq!(catalog(&hub.pool)?.as_deref(), Some(CATALOG));
+    Ok(())
+}
+
+// G4: no catalog without the router row, or without its catalog file.
+#[test]
+fn there_is_no_installed_catalog_without_the_router_or_its_file() -> Result<()> {
+    let hub = fixture(json!({}), 0)?;
+    assert_eq!(catalog(&hub.pool)?, None);
+    router_row(&hub, ROUTER)?;
+    assert_eq!(catalog(&hub.pool)?, None);
+    Ok(())
+}
+
+// G5: no catalog when the registry cannot be read. The warning it logs is checked by reading
+// the source only: this suite has no tracing capture.
+#[test]
+fn there_is_no_installed_catalog_when_the_registry_is_unreadable() -> Result<()> {
+    let pool = Pool::build(
+        "postgresql://gobby_test:gobby_test@127.0.0.1:1/gobby_test",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-prompt-lane-tests".to_owned(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )?;
+    assert_eq!(catalog(&pool)?, None);
+    Ok(())
+}
+
+// G8c: two live router rows at the router's source path are ambiguous, so there is no catalog,
+// whether both or only one of them has the file.
+#[test]
+fn there_is_no_installed_catalog_when_two_rows_hold_the_router_path() -> Result<()> {
+    let mut catalogs = Vec::new();
+    for both in [true, false] {
+        let hub = fixture(json!({}), 0)?;
+        let first = router_row(&hub, ROUTER)?;
+        let second = router_row(&hub, "fixture-router-copy")?;
+        catalog_file(&hub, first)?;
+        if both {
+            catalog_file(&hub, second)?;
+        }
+        catalogs.push((both, catalog(&hub.pool)?));
+    }
+    assert_eq!(catalogs, [(true, None), (false, None)]);
+    Ok(())
+}
+
+// G6: one lanes context reads the catalog again on every agent_prompts call. Without one, help
+// is the typed unavailable error and a help prompt gets the unavailable text; once it is
+// installed, help renders from it.
+#[test]
+fn agent_prompts_read_the_installed_catalog_on_every_call() -> Result<()> {
+    let hub = fixture(json!({"_agent_context_injected": true}), 2)?;
+    let lanes = Lanes::build(handles(&hub)?, None);
+    let (project, session) = (Some(uuid(PROJECT)?), Some(uuid(SESSION)?));
+    let runtime = runtime()?;
+    runtime.block_on(async {
+        let prompts = lanes.agent_prompts().await;
+        let help = prompts.help_text(project, session, "/gobby").await;
+        assert!(
+            matches!(
+                &help,
+                Err(HandlerError::Handler { message })
+                    if message == "Gobby skill metadata is unavailable"
+            ),
+            "{help:?}"
+        );
+        let intercepted = prompts.intercept(project, session, "/gobby help").await;
+        assert!(
+            matches!(&intercepted, Ok(Some(text)) if *text == help_unavailable()),
+            "{intercepted:?}"
+        );
+    });
+    help_skills(&hub)?;
+    runtime.block_on(async {
+        let help = lanes
+            .agent_prompts()
+            .await
+            .help_text(project, session, "/gobby")
+            .await;
+        assert!(
+            matches!(&help, Ok(text) if text.contains(CAPABILITIES_SLASH)),
+            "{help:?}"
+        );
+    });
+    Ok(())
+}
+
+// G7: the lane's skill hints list an installed trigger skill and render its hint.
+#[test]
+fn skill_hints_list_an_installed_trigger_skill_and_render_its_hint() -> Result<()> {
+    let hub = fixture(json!({}), 0)?;
+    skill(
+        &hub,
+        "fixture-quarantine",
+        "Quarantine skill.",
+        &json!({"gobby": {"triggers": "quarantine synthetic widgets"}}),
+    )?;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "INSERT INTO prompts (id, name, content, scope, enabled)
+         VALUES (gen_random_uuid(), 'agent/skill-hint', 'Synthetic hint: {{ skill_name }}',
+                 'global', TRUE)",
+        &[],
+    )?;
+    let lanes = Lanes::build(handles(&hub)?, None);
+    let hints = lanes.skill_hints();
+    let project = Some(uuid(PROJECT)?);
+    runtime()?.block_on(async {
+        let installed = hints
+            .installed_skills(project)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert!(
+            installed
+                .iter()
+                .any(|skill| skill.name == "fixture-quarantine"),
+            "{:?}",
+            installed
+                .iter()
+                .map(|skill| &skill.name)
+                .collect::<Vec<_>>()
+        );
+        let hint = hints
+            .render_hint(project, "fixture-quarantine")
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert_eq!(hint, "Synthetic hint: fixture-quarantine");
+        anyhow::Ok(())
+    })
 }

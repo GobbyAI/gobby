@@ -10,7 +10,8 @@ use gobby_core::schema::SchemaRunner;
 use gobby_skills::delivery::{Completion, DeliveryTool};
 use gobby_skills::model::{RegistryEvent, SkillMetadata, SkillUpdate};
 use gobby_skills::registry::{
-    Registry, installed_bundled_body, installed_trigger_metadata, visible_skill_metadata,
+    Registry, installed_bundled_body, installed_bundled_file, installed_trigger_metadata,
+    visible_skill_metadata,
 };
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
@@ -453,6 +454,166 @@ async fn installed_bundled_body_reads_only_the_live_global_synced_row() -> Resul
     }
     let nested = format!("gobby/{}", path("body-live"));
     assert_eq!(installed_bundled_body(&pool, &nested).await?, None);
+    Ok(())
+}
+
+impl Fixture {
+    /// Installs global skill `name` as bundled sync records it from `source_path`.
+    async fn synced(&self, name: &str, source_path: &str) -> Result<Uuid> {
+        let id = self.skill(name, None).await?;
+        self.client
+            .execute(
+                "UPDATE skills SET source_type = 'filesystem', source_path = $2 WHERE id = $1",
+                &[&id, &source_path],
+            )
+            .await?;
+        Ok(id)
+    }
+
+    /// Adds `path` with `content` to skill `skill`, and answers the file row's id.
+    async fn bundled_file(&self, skill: Uuid, path: &str, content: &str) -> Result<Uuid> {
+        let id = Uuid::new_v4();
+        self.client
+            .execute(
+                "INSERT INTO skill_files (id, skill_id, path, file_type, content, content_hash,
+                                          size_bytes)
+                 VALUES ($1, $2, $3, 'resource', $4,
+                         encode(sha256(convert_to($4, 'UTF8')), 'hex'), octet_length($4))",
+                &[&id, &skill, &path, &content],
+            )
+            .await?;
+        Ok(id)
+    }
+}
+
+// G1: the file of the live global synced row.
+#[tokio::test]
+async fn installed_bundled_file_reads_the_live_global_synced_rows_file() -> Result<()> {
+    database_url_for_tests()?;
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let pool = fixture.pool()?;
+    let id = fixture
+        .synced("file-live", "synthetic/file-live/SKILL.md")
+        .await?;
+    fixture
+        .bundled_file(id, "index.json", "{\"rows\": 1}")
+        .await?;
+    assert_eq!(
+        installed_bundled_file(&pool, "synthetic/file-live/SKILL.md", "index.json").await?,
+        Some("{\"rows\": 1}".to_owned())
+    );
+    Ok(())
+}
+
+// G2: no file for a deleted file row, a deleted skill, a project-scoped skill, another source
+// type or another file name.
+#[tokio::test]
+async fn installed_bundled_file_reads_nothing_outside_the_live_global_synced_row() -> Result<()> {
+    database_url_for_tests()?;
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let pool = fixture.pool()?;
+    let project = fixture.project("bundled-file-project").await?;
+    let path = |name: &str| format!("synthetic/{name}/SKILL.md");
+
+    let id = fixture
+        .synced("file-row-deleted", &path("file-row-deleted"))
+        .await?;
+    let file = fixture.bundled_file(id, "index.json", "{}").await?;
+    fixture
+        .client
+        .execute(
+            "UPDATE skill_files SET deleted_at = now() WHERE id = $1",
+            &[&file],
+        )
+        .await?;
+
+    let id = fixture
+        .synced("file-skill-deleted", &path("file-skill-deleted"))
+        .await?;
+    fixture.bundled_file(id, "index.json", "{}").await?;
+    fixture
+        .client
+        .execute("UPDATE skills SET deleted_at = now() WHERE id = $1", &[&id])
+        .await?;
+
+    let id = fixture
+        .synced("file-project", &path("file-project"))
+        .await?;
+    fixture.bundled_file(id, "index.json", "{}").await?;
+    fixture
+        .client
+        .execute(
+            "UPDATE skills SET project_id = $2, source = 'project' WHERE id = $1",
+            &[&id, &project],
+        )
+        .await?;
+
+    let id = fixture
+        .synced("file-other-source", &path("file-other-source"))
+        .await?;
+    fixture.bundled_file(id, "index.json", "{}").await?;
+    fixture
+        .client
+        .execute(
+            "UPDATE skills SET source_type = 'github' WHERE id = $1",
+            &[&id],
+        )
+        .await?;
+
+    let id = fixture
+        .synced("file-other-name", &path("file-other-name"))
+        .await?;
+    fixture.bundled_file(id, "other.json", "{}").await?;
+
+    for name in [
+        "file-row-deleted",
+        "file-skill-deleted",
+        "file-project",
+        "file-other-source",
+        "file-other-name",
+    ] {
+        assert_eq!(
+            installed_bundled_file(&pool, &path(name), "index.json").await?,
+            None,
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+// G8a and G8b: two live global synced rows at one source path are ambiguous, whether both or
+// only one of them has the file.
+#[tokio::test]
+async fn installed_bundled_file_refuses_two_live_rows_at_one_source_path() -> Result<()> {
+    database_url_for_tests()?;
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let pool = fixture.pool()?;
+    let mut reads = Vec::new();
+    for (name, both) in [("file-twice-both", true), ("file-twice-one", false)] {
+        let path = &format!("synthetic/{name}/SKILL.md");
+        let first = fixture.synced(&format!("{name}-first"), path).await?;
+        let second = fixture.synced(&format!("{name}-second"), path).await?;
+        fixture
+            .bundled_file(first, "index.json", "{\"rows\": 1}")
+            .await?;
+        if both {
+            fixture
+                .bundled_file(second, "index.json", "{\"rows\": 2}")
+                .await?;
+        }
+        let read = installed_bundled_file(&pool, path, "index.json").await;
+        reads.push((name, read.is_err(), format!("{read:?}")));
+    }
+    assert!(
+        reads.iter().all(|(_, refused, _)| *refused),
+        "every seed must be refused: {reads:?}"
+    );
     Ok(())
 }
 

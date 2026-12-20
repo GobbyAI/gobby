@@ -62,6 +62,7 @@ impl LaneOverrides for WithBypass {
             rule_bypass: self.bypass.clone(),
             server_names: Arc::new(OwnNames),
             agent_instructions: self.own.agent_instructions(),
+            skill_hints: self.own.skill_hints(),
         })
     }
 }
