@@ -33,7 +33,11 @@ use crate::front_door::hook_execution::row_binding;
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_rule_queries::HookRuleSessionQueries;
 use crate::mcp::authority::AuthorizedScope;
-use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch};
+use crate::mcp::dispatch::{
+    CallContext, CanonicalCall, InstalledScope, PolicyError, PolicyOutcome, PreDispatch,
+    ToolScopeEvaluation,
+};
+use crate::mcp::in_process::VerifiedScopeCaller;
 use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
 
 /// The wrapper tool a direct gateway call is evaluated as.
@@ -50,6 +54,9 @@ pub(super) struct GatewayPolicy {
     pub(super) activation: Arc<dyn SessionActivation>,
     /// The hook door's per-session admission, so a session's pass and its hooks queue as one.
     pub(super) admission: Arc<SessionAdmission>,
+    /// The installed-scope evaluator a native memory write is classified by, shared with the
+    /// hook pass's inline calls.
+    pub(super) scope: Arc<InstalledScope>,
     pub(super) pool: Arc<Pool>,
     pub(super) hub: Uuid,
 }
@@ -89,6 +96,18 @@ impl PreDispatch for GatewayPolicy {
                 .ok_or(PolicyError::Unavailable)?;
             self.decide(ctx, call, session_id, project).await
         })
+    }
+
+    /// A memory write's installed scope; any other call is not evaluated. It takes no
+    /// admission slot: it only reads the hub, and the dispatcher bounds it by the one policy
+    /// deadline.
+    fn evaluate_tool_scope<'a>(
+        &'a self,
+        _context: &'a CallContext,
+        caller: &'a VerifiedScopeCaller<'_>,
+        call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<ToolScopeEvaluation, PolicyError>> {
+        Box::pin(self.scope.memory_write_scope(caller, call))
     }
 }
 

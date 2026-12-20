@@ -38,7 +38,7 @@ use super::allow_audit::{AllowAudit, AllowAuditSettings, AuditedDriver};
 use super::gateway::GatewayPolicy;
 use super::observer_host::{ComposedObserverReads, ObserverHost};
 use super::path_host::{HubPathFacts, path_host};
-use crate::mcp::dispatch::PreDispatch;
+use crate::mcp::dispatch::{InstalledScope, PreDispatch};
 use crate::mcp::registry_hook::NativeToolsSlot;
 use lending::LendingDriver;
 
@@ -255,14 +255,19 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     .with_rule_config({
         let config = config.clone();
         move || RuleConfig::from_values(&config.borrow().active_values)
-    })
-    .with_inline_mcp({
+    });
+    // One installed-scope evaluator over the driver's own pass, for the gateway and for a
+    // rule's inline calls.
+    let scope = Arc::new(InstalledScope::new(driver.pass(), Arc::clone(&pool)));
+    let driver = driver.with_inline_mcp({
         let pool = Arc::clone(&pool);
+        let scope = Arc::clone(&scope);
         let results = Arc::default();
         move |delivery| {
             Some(Box::new(InlineMcpPort::new(
                 Arc::clone(&pool),
                 inline_tools.clone(),
+                Arc::clone(&scope),
                 Arc::clone(&results),
                 &delivery,
             )))
@@ -293,6 +298,7 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
             provider_contexts: pending,
             activation: Arc::clone(&activation),
             admission: Arc::clone(&admission),
+            scope,
             pool,
             hub,
         }),
