@@ -1,21 +1,383 @@
 //! Outbound email adapter on the communications runtime seam.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gobby_core::family::ConfigEpoch;
+use lettre::Message;
+use lettre::address::Envelope;
+use lettre::message::Mailbox;
+use lettre::transport::smtp::Error as SmtpError;
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
+use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
+use lettre::transport::smtp::commands::{Data, Mail, Noop, Quit, Rcpt};
+use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
+use lettre::transport::smtp::response::{Response, Severity};
+use serde_json::Value;
 use tokio::sync::watch;
+use tokio::time::{Instant, timeout_at};
 
 use crate::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
     InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, SecretLookup,
 };
+use crate::attachment_send::attachment_cap;
 use crate::model::ChannelConfig;
 
-pub struct EmailAdapter;
+mod mime;
+mod oauth;
+
+use oauth::{EndpointPolicy, OAuth, resolve_secret};
+
+const SMTP_TIMEOUT: Duration = Duration::from_secs(15);
+const QUIT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Outbound SMTP adapter. Each operation establishes its own authenticated session.
+pub struct EmailAdapter {
+    config: watch::Receiver<ConfigEpoch>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    generation: u64,
+    connection: Option<Arc<Connection>>,
+}
+
+struct Connection {
+    sender: Mailbox,
+    default_recipient: Option<String>,
+    host: String,
+    port: u16,
+    mode: SmtpMode,
+    auth: Auth,
+}
+
+enum Auth {
+    Password(String),
+    OAuth(Box<OAuth>),
+}
+
+enum SmtpMode {
+    ImplicitTls(TlsParameters),
+    StartTls(TlsParameters),
+    Plaintext,
+}
+
+impl SmtpMode {
+    fn configured(host: &str, port: u16, allow_plaintext: bool) -> Result<Self, AdapterError> {
+        let tls_parameters = || {
+            TlsParameters::new(host.to_owned())
+                .map_err(|_| AdapterError::Config("invalid email SMTP host".into()))
+        };
+        match port {
+            465 => Ok(Self::ImplicitTls(tls_parameters()?)),
+            587 => Ok(Self::StartTls(tls_parameters()?)),
+            _ if allow_plaintext => Ok(Self::Plaintext),
+            _ => Err(AdapterError::Config(
+                "email SMTP port requires plaintext opt-in".into(),
+            )),
+        }
+    }
+}
+
+impl Connection {
+    fn configured(
+        channel: &ChannelConfig,
+        secrets: &dyn SecretLookup,
+        endpoint_policy: EndpointPolicy,
+        #[cfg(test)] test_port: Option<u16>,
+    ) -> Result<Self, AdapterError> {
+        let settings = &channel.config_json;
+        let host = settings
+            .get("smtp_host")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty() && !value.chars().any(char::is_whitespace))
+            .ok_or_else(|| AdapterError::Config("invalid email SMTP host".into()))?;
+        mime::validate_header(host)?;
+        let port = match settings.get("smtp_port") {
+            None => 587,
+            Some(value) => value
+                .as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|&port| port != 0)
+                .ok_or_else(|| AdapterError::Config("invalid email SMTP port".into()))?,
+        };
+        let mode = SmtpMode::configured(
+            host,
+            port,
+            settings.get("allow_plaintext_credentials") == Some(&Value::Bool(true)),
+        )?;
+        let sender = settings
+            .get("from_address")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::Config("invalid email sender".into()))?;
+        mime::validate_header(sender)?;
+        let sender = sender
+            .parse::<Mailbox>()
+            .map_err(|_| AdapterError::Config("invalid email sender".into()))?;
+        let default_recipient = match mime::recipient_setting(settings, "default_recipient")? {
+            Some(recipient) => Some(recipient),
+            None => mime::recipient_setting(settings, "to_address")?,
+        }
+        .map(str::to_owned);
+        #[cfg(test)]
+        let port = test_port.unwrap_or(port);
+        let auth = match settings.get("auth_method").map(Value::as_str) {
+            None | Some(Some("password")) => Auth::Password(resolve_secret(
+                secrets,
+                settings.get("password"),
+                Some("EMAIL_PASSWORD"),
+            )?),
+            Some(Some("oauth2")) => Auth::OAuth(Box::new(OAuth::configured(
+                settings,
+                secrets,
+                endpoint_policy,
+            )?)),
+            _ => {
+                return Err(AdapterError::Config(
+                    "invalid email authentication method".into(),
+                ));
+            }
+        };
+        Ok(Self {
+            sender,
+            default_recipient,
+            host: host.to_owned(),
+            port,
+            mode,
+            auth,
+        })
+    }
+
+    async fn credentials(&self) -> Result<Credentials, AdapterError> {
+        let secret = match &self.auth {
+            Auth::Password(password) => password.clone(),
+            Auth::OAuth(oauth) => oauth.token().await?,
+        };
+        Ok(Credentials::new(self.sender.email.to_string(), secret))
+    }
+
+    async fn open_smtp(&self, credentials: &Credentials) -> Result<AsyncSmtpConnection, SmtpError> {
+        let hello = ClientId::default();
+        let implicit_tls = match &self.mode {
+            SmtpMode::ImplicitTls(parameters) => Some(parameters.clone()),
+            _ => None,
+        };
+        let mut smtp = AsyncSmtpConnection::connect_tokio1(
+            (self.host.as_str(), self.port),
+            Some(SMTP_TIMEOUT),
+            &hello,
+            implicit_tls,
+            None,
+        )
+        .await?;
+        if let SmtpMode::StartTls(parameters) = &self.mode {
+            smtp.starttls(parameters.clone(), &hello).await?;
+        }
+        let mechanisms: &[Mechanism] = match &self.auth {
+            Auth::Password(_) => &[Mechanism::Plain, Mechanism::Login],
+            Auth::OAuth(_) => &[Mechanism::Xoauth2],
+        };
+        smtp.auth(mechanisms, credentials).await?;
+        Ok(smtp)
+    }
+}
 
 impl EmailAdapter {
-    pub fn new(_config: watch::Receiver<ConfigEpoch>) -> Self {
-        Self
+    pub fn new(config: watch::Receiver<ConfigEpoch>) -> Self {
+        Self {
+            config,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    fn invalidate(&self) -> u64 {
+        let mut state = self.state.lock().expect("email state lock");
+        state.generation = state.generation.wrapping_add(1);
+        state.connection = None;
+        state.generation
+    }
+
+    fn connection(&self) -> Result<(u64, Arc<Connection>), AdapterError> {
+        let state = self.state.lock().expect("email state lock");
+        let connection = state
+            .connection
+            .clone()
+            .ok_or_else(|| AdapterError::Config("email is disconnected".into()))?;
+        Ok((state.generation, connection))
+    }
+
+    fn check_generation(&self, generation: u64) -> Result<(), AdapterError> {
+        let state = self.state.lock().expect("email state lock");
+        verify_generation(&state, generation)
+    }
+
+    async fn connect_with(
+        &self,
+        channel: &ChannelConfig,
+        secrets: &dyn SecretLookup,
+        endpoint_policy: EndpointPolicy,
+        #[cfg(test)] test_port: Option<u16>,
+    ) -> Result<(), AdapterError> {
+        let generation = self.invalidate();
+        let connection = Connection::configured(
+            channel,
+            secrets,
+            endpoint_policy,
+            #[cfg(test)]
+            test_port,
+        )?;
+        let credentials = connection.credentials().await?;
+        self.check_generation(generation)?;
+        let deadline = Instant::now() + SMTP_TIMEOUT;
+        let smtp = timeout_at(deadline, async {
+            let mut smtp = connection
+                .open_smtp(&credentials)
+                .await
+                .map_err(|error| smtp_failure(&error, true))?;
+            let reply = smtp
+                .command(Noop)
+                .await
+                .map_err(|error| smtp_failure(&error, false))?;
+            if !reply.has_code(250) {
+                return Err(AdapterError::Platform(
+                    "invalid email SMTP probe response".into(),
+                ));
+            }
+            Ok(smtp)
+        })
+        .await
+        .map_err(|_| smtp_timeout())??;
+        quit_smtp(smtp, deadline).await;
+        let mut state = self.state.lock().expect("email state lock");
+        verify_generation(&state, generation)?;
+        state.connection = Some(Arc::new(connection));
+        Ok(())
+    }
+
+    async fn submit(
+        &self,
+        generation: u64,
+        connection: &Connection,
+        id: String,
+        message: Message,
+    ) -> Result<Option<String>, AdapterError> {
+        self.check_generation(generation)?;
+        let credentials = connection.credentials().await?;
+        let envelope = message.envelope();
+        let formatted = message.formatted();
+        self.check_generation(generation)?;
+        let deadline = Instant::now() + SMTP_TIMEOUT;
+        let smtp = timeout_at(deadline, async {
+            let mut smtp = connection
+                .open_smtp(&credentials)
+                .await
+                .map_err(|error| smtp_failure(&error, false))?;
+            send_data(&mut smtp, envelope, &formatted).await?;
+            Ok::<_, AdapterError>(smtp)
+        })
+        .await
+        .map_err(|_| smtp_timeout())??;
+        quit_smtp(smtp, deadline).await;
+        Ok(Some(id))
+    }
+}
+
+async fn send_data(
+    smtp: &mut AsyncSmtpConnection,
+    envelope: &Envelope,
+    message: &[u8],
+) -> Result<(), AdapterError> {
+    // The public lettre connection API exposes the DATA reply before QUIT. Its
+    // partial-recipient setting is private, so submit the envelope using its typed commands.
+    let mut parameters = Vec::new();
+    if envelope
+        .from()
+        .into_iter()
+        .chain(envelope.to())
+        .any(|address| !AsRef::<str>::as_ref(address).is_ascii())
+    {
+        if !smtp.server_info().supports_feature(Extension::SmtpUtfEight) {
+            return Err(AdapterError::Platform(
+                "email SMTP server does not support SMTPUTF8".into(),
+            ));
+        }
+        parameters.push(MailParameter::SmtpUtfEight);
+    }
+    if !message.is_ascii() {
+        if !smtp.server_info().supports_feature(Extension::EightBitMime) {
+            return Err(AdapterError::Platform(
+                "email SMTP server does not support 8BITMIME".into(),
+            ));
+        }
+        parameters.push(MailParameter::Body(MailBodyParameter::EightBitMime));
+    }
+    let reply = smtp
+        .command(Mail::new(envelope.from().cloned(), parameters))
+        .await;
+    expect_smtp_reply(reply, Severity::PositiveCompletion)?;
+    let mut accepted = false;
+    let mut last_rejection = None;
+    for recipient in envelope.to() {
+        let reply = smtp.command(Rcpt::new(recipient.clone(), Vec::new())).await;
+        match reply {
+            Err(error) if error.is_transient() || error.is_permanent() => {
+                last_rejection = Some(smtp_failure(&error, false));
+            }
+            reply => {
+                expect_smtp_reply(reply, Severity::PositiveCompletion)?;
+                accepted = true;
+            }
+        }
+    }
+    if !accepted {
+        return Err(last_rejection
+            .unwrap_or_else(|| AdapterError::Config("email has no recipients".into())));
+    }
+    expect_smtp_reply(smtp.command(Data).await, Severity::PositiveIntermediate)?;
+    expect_smtp_reply(smtp.message(message).await, Severity::PositiveCompletion)
+}
+
+fn expect_smtp_reply(
+    reply: Result<Response, SmtpError>,
+    severity: Severity,
+) -> Result<(), AdapterError> {
+    let reply = reply.map_err(|error| smtp_failure(&error, false))?;
+    if reply.code().severity != severity {
+        return Err(AdapterError::Platform("invalid email SMTP reply".into()));
+    }
+    Ok(())
+}
+
+async fn quit_smtp(mut smtp: AsyncSmtpConnection, deadline: Instant) {
+    // DATA acceptance stands even when the server never answers QUIT.
+    let now = Instant::now();
+    if now < deadline {
+        let _ = timeout_at(deadline.min(now + QUIT_TIMEOUT), smtp.command(Quit)).await;
+    }
+}
+
+fn verify_generation(state: &State, generation: u64) -> Result<(), AdapterError> {
+    if state.generation != generation {
+        return Err(AdapterError::Config("email connection changed".into()));
+    }
+    Ok(())
+}
+
+fn smtp_timeout() -> AdapterError {
+    AdapterError::Transient("email SMTP operation timed out".into())
+}
+
+fn smtp_failure(error: &SmtpError, connecting: bool) -> AdapterError {
+    let message = "email SMTP operation failed".into();
+    if connecting && (error.is_permanent() || error.is_client()) {
+        AdapterError::Config(message)
+    } else if error.is_permanent() || error.is_response() {
+        AdapterError::Platform(message)
+    } else {
+        AdapterError::Transient(message)
     }
 }
 
@@ -30,14 +392,23 @@ impl ChannelAdapter for EmailAdapter {
 
     fn connect<'a>(
         &'a self,
-        _channel: &'a ChannelConfig,
-        _secrets: &'a dyn SecretLookup,
+        channel: &'a ChannelConfig,
+        secrets: &'a dyn SecretLookup,
     ) -> AdapterCall<'a, ()> {
-        Box::pin(async { Err(AdapterError::Unsupported) })
+        Box::pin(self.connect_with(
+            channel,
+            secrets,
+            EndpointPolicy::Https,
+            #[cfg(test)]
+            None,
+        ))
     }
 
     fn disconnect(&self) -> AdapterCall<'_, ()> {
-        Box::pin(async { Err(AdapterError::Unsupported) })
+        Box::pin(async {
+            self.invalidate();
+            Ok(())
+        })
     }
 
     fn inbound<'a>(
@@ -51,17 +422,32 @@ impl ChannelAdapter for EmailAdapter {
         Box::pin(async { Err(AdapterError::Unsupported) })
     }
 
-    fn outbound<'a>(&'a self, _message: &'a OutboundMessage) -> AdapterCall<'a, Option<String>> {
-        Box::pin(async { Err(AdapterError::Unsupported) })
+    fn outbound<'a>(&'a self, message: &'a OutboundMessage) -> AdapterCall<'a, Option<String>> {
+        Box::pin(async move {
+            let (generation, connection) = self.connection()?;
+            let (id, builder) = mime::envelope(&connection, message)?;
+            let message = mime::body(builder, message)?;
+            self.submit(generation, &connection, id, message).await
+        })
     }
 
     fn send_attachment<'a>(
         &'a self,
-        _message: &'a OutboundMessage,
-        _attachment: &'a OutboundAttachment,
-        _file: &'a Path,
+        message: &'a OutboundMessage,
+        attachment: &'a OutboundAttachment,
+        file: &'a Path,
     ) -> AdapterCall<'a, Option<String>> {
-        Box::pin(async { Err(AdapterError::Unsupported) })
+        Box::pin(async move {
+            let (generation, connection) = self.connection()?;
+            let (id, builder) = mime::envelope(&connection, message)?;
+            let content_type = mime::attachment_type(attachment)?;
+            let cap = attachment_cap(&self.config.borrow()).ok_or_else(|| {
+                AdapterError::Config("email attachment byte limit is unavailable".into())
+            })?;
+            let bytes = mime::read_attachment(file, cap).await?;
+            let message = mime::with_attachment(builder, message, attachment, content_type, bytes)?;
+            self.submit(generation, &connection, id, message).await
+        })
     }
 
     fn fetch_attachment<'a>(

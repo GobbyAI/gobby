@@ -12,6 +12,8 @@ pub(super) enum Scenario {
     NoStartTls,
     DropAfterData,
     RefuseData,
+    AcceptWithoutQuitReply,
+    RefuseFirstRecipient,
 }
 
 #[derive(Clone, Default)]
@@ -101,6 +103,12 @@ fn exchange(stream: TcpStream, scenario: Scenario, session: &mut Session) -> io:
                 b"535 raw-fixture-provider-text\r\n"
             }
             "AUTH" => b"235 authenticated\r\n",
+            "RCPT"
+                if matches!(scenario, Scenario::RefuseFirstRecipient)
+                    && line == "RCPT TO:<first@example.test>" =>
+            {
+                b"550 raw-fixture-provider-text\r\n"
+            }
             "MAIL" | "RCPT" | "RSET" | "NOOP" => b"250 OK\r\n",
             "DATA" => {
                 stream.get_mut().write_all(b"354 send data\r\n")?;
@@ -112,6 +120,17 @@ fn exchange(stream: TcpStream, scenario: Scenario, session: &mut Session) -> io:
                 }
             }
             "QUIT" => {
+                if matches!(scenario, Scenario::AcceptWithoutQuitReply) {
+                    // Keep the socket open beyond the client's delivery deadline.
+                    stream
+                        .get_mut()
+                        .set_read_timeout(Some(Duration::from_secs(20)))?;
+                    // The client should close the socket without sending another command.
+                    if stream.read_line(&mut String::new())? != 0 {
+                        return Err(io::Error::other("unexpected command after QUIT"));
+                    }
+                    return Ok(());
+                }
                 stream.get_mut().write_all(b"221 bye\r\n")?;
                 return Ok(());
             }

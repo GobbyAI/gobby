@@ -3,7 +3,6 @@ mod fake_http;
 
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
@@ -34,9 +33,8 @@ impl SecretLookup for Secrets {
             .push(name.to_owned());
         match name {
             "EMAIL_PASSWORD" | "TEST_PASSWORD" => Some(PASSWORD.to_owned()),
-            "TEST_CLIENT_ID" | "TEST_CLIENT_SECRET" | "TEST_REFRESH_TOKEN" => {
-                Some(format!("value-{name}"))
-            }
+            "TEST_CLIENT_ID" | "TEST_REFRESH_TOKEN" => Some(format!("value-{name}")),
+            "TEST_CLIENT_SECRET" => Some("value-TEST_CLIENT_SECRET\t".to_owned()),
             "$secret:ONCE" => Some(PASSWORD.to_owned()),
             "EMPTY_CREDENTIAL" => Some(String::new()),
             "BLANK_CREDENTIAL" => Some(" \t ".to_owned()),
@@ -696,7 +694,7 @@ async fn oauth_form_and_xoauth2() {
     );
     assert_eq!(form["grant_type"], "refresh_token");
     assert_eq!(form["client_id"], "value-TEST_CLIENT_ID");
-    assert_eq!(form["client_secret"], "value-TEST_CLIENT_SECRET");
+    assert_eq!(form["client_secret"], "value-TEST_CLIENT_SECRET\t");
     assert_eq!(form["refresh_token"], "value-TEST_REFRESH_TOKEN");
     let sessions = smtp.finish();
     assert_eq!(sessions.len(), 2);
@@ -794,7 +792,8 @@ async fn smtp_failure_is_redacted_and_never_replays_data() {
         Scenario::Accept,
         Scenario::DropAfterData,
         Scenario::RefuseData,
-        Scenario::Accept,
+        Scenario::RefuseFirstRecipient,
+        Scenario::AcceptWithoutQuitReply,
     ]);
     let email = adapter(64);
     email
@@ -808,15 +807,20 @@ async fn smtp_failure_is_redacted_and_never_replays_data() {
             .expect_err("failed SMTP attempt");
         assert_redacted(&error);
     }
-    assert!(
-        email
-            .outbound(&message("independent send"))
-            .await
-            .expect("fresh SMTP connection")
-            .is_some()
-    );
+    let mut partial = message("independent send");
+    partial.platform_destination = "first@example.test, accepted@example.test".to_owned();
+    let partial_id = email
+        .outbound(&partial)
+        .await
+        .expect("SMTP submission with one accepted recipient")
+        .expect("message ID");
+    let accepted_id = email
+        .outbound(&message("accepted before QUIT"))
+        .await
+        .expect("accepted DATA survives a stalled QUIT")
+        .expect("message ID");
     let sessions = smtp.finish();
-    assert_eq!(sessions.len(), 4);
+    assert_eq!(sessions.len(), 5);
     let sent = sessions[1..]
         .iter()
         .map(|session| String::from_utf8_lossy(session.data.as_deref().expect("SMTP DATA")))
@@ -824,6 +828,29 @@ async fn smtp_failure_is_redacted_and_never_replays_data() {
     assert!(sent[0].contains("ambiguous delivery"));
     assert!(sent[1].contains("refused delivery"));
     assert!(sent[2].contains("independent send"));
+    assert!(sent[2].contains(&partial_id));
+    assert_eq!(
+        sessions[3]
+            .commands
+            .iter()
+            .filter(|command| command.starts_with("RCPT"))
+            .count(),
+        2
+    );
+    assert!(sent[3].contains("accepted before QUIT"));
+    assert!(sent[3].contains(&accepted_id));
+    assert_eq!(
+        sessions[4]
+            .commands
+            .iter()
+            .filter(|command| *command == "DATA")
+            .count(),
+        1
+    );
+    assert_eq!(
+        sessions[4].commands.last().map(String::as_str),
+        Some("QUIT")
+    );
 }
 
 #[tokio::test]
@@ -868,32 +895,51 @@ async fn failed_or_superseded_connect_and_dormant_inbound() {
     assert_eq!(smtp.finish().len(), 1);
 }
 
-fn test_smtp_mode(_port: u16) -> Option<&'static str> {
-    None
+fn test_smtp_mode(port: u16) -> Option<&'static str> {
+    match SmtpMode::configured("127.0.0.1", port, false).ok()? {
+        SmtpMode::ImplicitTls(_) => Some("implicit-tls"),
+        SmtpMode::StartTls(_) => Some("starttls"),
+        SmtpMode::Plaintext => Some("plaintext"),
+    }
 }
 
 impl EmailAdapter {
     async fn connect_loopback_oauth(
         &self,
-        _channel: &ChannelConfig,
-        _secrets: &dyn SecretLookup,
+        channel: &ChannelConfig,
+        secrets: &dyn SecretLookup,
     ) -> Result<(), AdapterError> {
-        Err(AdapterError::Unsupported)
+        self.connect_with(channel, secrets, EndpointPolicy::LoopbackHttp, None)
+            .await
     }
 
     async fn probe_on_test_port(
         &self,
-        _channel: &ChannelConfig,
-        _secrets: &dyn SecretLookup,
+        channel: &ChannelConfig,
+        secrets: &dyn SecretLookup,
         port: u16,
     ) -> Result<(), AdapterError> {
-        let _address = SocketAddr::from(([127, 0, 0, 1], port));
-        Err(AdapterError::Unsupported)
+        assert_eq!(
+            channel.config_json.get("smtp_host"),
+            Some(&json!("127.0.0.1"))
+        );
+        self.connect_with(channel, secrets, EndpointPolicy::Https, Some(port))
+            .await
     }
 
-    async fn expire_test_token(&self) {}
+    async fn expire_test_token(&self) {
+        let (_, connection) = self.connection().expect("connected test adapter");
+        let Auth::OAuth(oauth) = &connection.auth else {
+            panic!("test requires OAuth");
+        };
+        oauth.expire().await;
+    }
 
     async fn remaining_test_token_seconds(&self) -> u64 {
-        0
+        let (_, connection) = self.connection().expect("connected test adapter");
+        let Auth::OAuth(oauth) = &connection.auth else {
+            panic!("test requires OAuth");
+        };
+        oauth.seconds_remaining().await
     }
 }

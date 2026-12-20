@@ -21,6 +21,7 @@ gobby-core = { path = "../gcore", features = ["route-family"] }
 hex = "0.4"
 hmac = "0.12"
 http-body = "1.0.1"
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "ring", "webpki-roots"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "socks"] }
 ring = "0.17"
