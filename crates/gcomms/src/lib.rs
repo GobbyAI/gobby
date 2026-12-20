@@ -11,6 +11,7 @@ pub mod commands;
 pub mod decision_store;
 pub mod discord;
 mod discord_gateway;
+pub mod email;
 pub mod family;
 mod http;
 pub mod inbound_access;

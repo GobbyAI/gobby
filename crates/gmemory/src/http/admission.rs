@@ -1,5 +1,5 @@
 use axum::{
-    Extension, Json,
+    Json,
     extract::Request,
     http::StatusCode,
     middleware::Next,
@@ -8,15 +8,17 @@ use axum::{
 use gobby_core::admission::{self, Admission, Caller, Refusal};
 use serde_json::json;
 
-/// The project a confined browser caller is held to, or `None` for every other caller,
-/// whose project selector keeps its existing meaning.
-pub(crate) fn confined(admission: Option<Extension<Admission>>) -> Option<String> {
-    match admission {
-        Some(Extension(Admission::Admitted(Caller::BrowserConfined(confinement)))) => {
-            Some(confinement.project_id)
-        }
-        _ => None,
+/// Python's read permission on the reads its agent capability matrix lists (graph counts
+/// and rebuild status): an agent reads as an operator does, and every other class meets
+/// `admit_read`.
+pub(crate) async fn admit_agent_read(request: Request, next: Next) -> Response {
+    if matches!(
+        request.extensions().get::<Admission>(),
+        Some(Admission::Admitted(Caller::Agent(_)))
+    ) {
+        return next.run(request).await;
     }
+    admit_read(request, next).await
 }
 
 /// Python's read permission on the record reads, one named answer per caller class: every
