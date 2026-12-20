@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use gobby_core::git_child::GitExit;
+use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
@@ -39,7 +39,8 @@ use crate::event::{HookDecision, HookEvent, HookEventType, SessionSource};
 use crate::matching::selectors::Selection;
 use crate::normalize::normalize_tool_fields;
 use crate::seams::{
-    CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
+    CheckoutReadError, CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply,
+    NodeRequest,
 };
 use crate::templates::Templates;
 
@@ -896,16 +897,23 @@ fn checkout_git<const N: usize>(
     args: [&str; N],
     deadline: Instant,
 ) -> Option<Vec<u8>> {
+    checkout_output(deadline, |timeout| {
+        checkout.run_git(cwd, &args.map(OsString::from), None, timeout)
+    })
+}
+
+/// The output of one successful Git read, within `deadline` and five seconds.
+fn checkout_output(
+    deadline: Instant,
+    read: impl FnOnce(Duration) -> Result<Result<GitOutput, GitChildError>, CheckoutReadError>,
+) -> Option<Vec<u8>> {
     let timeout = deadline
         .saturating_duration_since(Instant::now())
         .min(Duration::from_secs(5));
     if timeout.as_millis() == 0 {
         return None;
     }
-    let output = checkout
-        .run_git(cwd, &args.map(OsString::from), None, timeout)
-        .ok()?
-        .ok()?;
+    let output = read(timeout).ok()?.ok()?;
     (output.status == GitExit::Code(0)).then_some(output.stdout)
 }
 

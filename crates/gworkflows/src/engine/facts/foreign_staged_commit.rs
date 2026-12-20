@@ -3,12 +3,12 @@
 use gobby_core::git_child::GitExit;
 use serde_json::{Map, Value};
 
-use super::FactReads;
 use super::ownership_evidence::{
     Inspection, Paths, TIMEOUT, covers, current_owned_paths, dirty_paths, git_failure, git_paths,
-    operation_exemptions, operation_paths, overlaps, scope_owners, unavailable,
+    listed_paths, operation_exemptions, operation_paths, overlaps, scope_owners, unavailable,
 };
 use super::reads::{CleanLedgerRelease, ForeignPathOwner, OwnershipReadError, PathOwners};
+use super::{CheckoutChanges, FactReads};
 use crate::normalize::git_commit::{
     GitCommitInvocation, parse_git_commit_invocations, resolve_commit_inspect_cwd,
 };
@@ -19,13 +19,6 @@ use crate::seams::PathKind;
 const STAGED_DIFF: &[&str] = &[
     "diff",
     "--cached",
-    "--name-only",
-    "-z",
-    "--diff-filter=ACDMRTUXB",
-];
-const HEAD_DIFF: &[&str] = &[
-    "diff",
-    "HEAD",
     "--name-only",
     "-z",
     "--diff-filter=ACDMRTUXB",
@@ -184,7 +177,10 @@ async fn inspect_staged_commits(
             }
         }
         if invocation.all_tracked {
-            paths.extend(git_paths(reads, &checkout.root, HEAD_DIFF).await?);
+            let tracked = reads
+                .changed_paths(&checkout.root, CheckoutChanges::AgainstHead)
+                .await;
+            paths.extend(listed_paths(tracked, "diff HEAD")?);
         }
         checkout
             .candidates
