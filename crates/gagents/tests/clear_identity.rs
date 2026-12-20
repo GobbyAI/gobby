@@ -72,6 +72,7 @@ fn clear_identity_resets_owned_values_and_keeps_runtime_state() -> Result<()> {
             "_agent_definition_explicit_keys": null, "_agent_definition_hash": null,
             "_agent_definition_overlay": null, "_agent_workspace_name": null,
             "_persona_name": null, "_persona_unstored": 6, "_active_rule_names": [],
+            "_current_user_prompt": null, "_found_work_deferred_tasks": null,
             "_active_skill_names": null, "_skill_format": null, "_agent_blocked_tools": [],
             "_agent_blocked_mcp_tools": [], "_agent_context_injected": false,
             "_standing_directives_injected": false, "_agent_identity_reinject": true,
@@ -206,4 +207,35 @@ fn clear_identity_rolls_back_step_deletion_when_variable_write_fails() -> Result
         assert_eq!(rows_snapshot(&pool).await?, before);
         Ok(())
     })
+}
+
+/// Clears a session storing `name`, which no definition owns. The found-work arm time stays.
+fn clear_resets(name: &str, value: Value) -> Result<()> {
+    const ARMED_AT: &str = "_found_work_gate_armed_at";
+    const ARMED: &str = "2026-01-01T00:00:00+00:00";
+    with_db(async |pool| {
+        put_variables(
+            &pool,
+            &json!({(name): value, (ARMED_AT): ARMED, "fixture": "kept"}),
+        )
+        .await?;
+
+        reset_operator_identity(&pool, SCOPE).await?;
+
+        let stored = stored_variables(&pool).await?;
+        assert_eq!(stored[ARMED_AT], ARMED);
+        assert_eq!(stored["fixture"], "kept");
+        assert_eq!(stored.get(name), Some(&Value::Null));
+        Ok(())
+    })
+}
+
+#[test]
+fn clear_identity_resets_the_current_prompt() -> Result<()> {
+    clear_resets("_current_user_prompt", json!("fixture prompt"))
+}
+
+#[test]
+fn clear_identity_resets_the_deferred_found_work() -> Result<()> {
+    clear_resets("_found_work_deferred_tasks", json!(["#1"]))
 }
