@@ -2419,3 +2419,130 @@ fn cleanup_project(conn: &mut postgres::Client, project_id: &str) -> anyhow::Res
     )?;
     Ok(())
 }
+
+/// Each stored community's members and physical row version (`xmin`), keyed by id, so a test
+/// can tell an untouched row from one deleted and reinserted with equal values.
+fn community_row_versions(
+    conn: &mut postgres::Client,
+    project_id: &str,
+) -> BTreeMap<i32, (Vec<String>, String)> {
+    let project_id = db::id_param(project_id).expect("project uuid");
+    conn.query(
+        "SELECT community_id, members, xmin::text
+         FROM code_communities
+         WHERE project_id = $1",
+        &[&project_id],
+    )
+    .expect("read community row versions")
+    .iter()
+    .map(|row| (row.get(0), (row.get(1), row.get(2))))
+    .collect()
+}
+
+#[test]
+#[serial_test::serial(serial_db)]
+fn edge_change_inside_one_community_rewrites_only_that_row() {
+    let (mut conn, database_url, project_id, _cleanup) = seeded_project("edge-diff");
+    let root = Path::new("/tmp").join(&project_id);
+    seed_clique(&mut conn, &project_id, &root, "a", true);
+    seed_clique(&mut conn, &project_id, &root, "b", false);
+    let ctx = test_context(database_url, &project_id, ProjectIndexScope::Single);
+    refresh_project_communities(&mut conn, &ctx).expect("first refresh");
+    let before = community_row_versions(&mut conn, &project_id);
+    assert_eq!(before.len(), 2);
+
+    // a0 gains its missing import of a1: one more edge inside community a, none across.
+    let a0_imports = (1..5)
+        .map(|index| format!("pkg.a{index}"))
+        .collect::<Vec<_>>();
+    replace_imports(&mut conn, &project_id, "pkg/a0.py", &a0_imports);
+    let report = refresh_project_communities(&mut conn, &ctx).expect("edge-only refresh");
+    let after = community_row_versions(&mut conn, &project_id);
+
+    assert!(!report.skipped_unchanged);
+    assert_eq!(
+        (report.new_ids, report.retired_ids, report.changed),
+        (0, 0, 1)
+    );
+    assert_eq!(
+        before.keys().collect::<Vec<_>>(),
+        after.keys().collect::<Vec<_>>(),
+        "both community ids survive"
+    );
+    for (id, (members, version)) in &before {
+        let after_version = &after[id].1;
+        if members.iter().any(|member| member == "pkg/a0.py") {
+            assert_ne!(
+                version, after_version,
+                "community a changed, so its row is rewritten"
+            );
+        } else {
+            assert_eq!(
+                version, after_version,
+                "community b is unchanged, so its row version stays in place"
+            );
+        }
+    }
+}
+
+#[test]
+#[serial_test::serial(serial_db)]
+fn retired_community_is_deleted_and_project_state_advances() {
+    let (mut conn, database_url, project_id, _cleanup) = seeded_project("retire-diff");
+    let root = Path::new("/tmp").join(&project_id);
+    seed_clique(&mut conn, &project_id, &root, "a", false);
+    seed_file(&mut conn, &project_id, &root, "pkg/c.py", &["pkg.d"]);
+    seed_file(&mut conn, &project_id, &root, "pkg/d.py", &["pkg.c"]);
+    let ctx = test_context(database_url, &project_id, ProjectIndexScope::Single);
+    refresh_project_communities(&mut conn, &ctx).expect("first refresh");
+    let before = community_row_versions(&mut conn, &project_id);
+    assert_eq!(before.len(), 2);
+    let (watermark_before, signature_before) = project_state(&mut conn, &project_id);
+    let id_holding = |rows: &BTreeMap<i32, (Vec<String>, String)>, path: &str| {
+        rows.iter()
+            .find(|(_, (members, _))| members.iter().any(|member| member == path))
+            .map(|(id, _)| *id)
+            .expect("community holding path")
+    };
+    let a_id = id_holding(&before, "pkg/a0.py");
+    let cd_id = id_holding(&before, "pkg/c.py");
+
+    // c and d leave the tree, so the {c, d} community has no successor.
+    let machine_id = gobby_core::machine::read_local_machine_id().expect("machine id");
+    for path in ["pkg/c.py", "pkg/d.py"] {
+        let deleted = api::file_state::delete_file_state(
+            &mut conn,
+            &machine_id,
+            &project_id,
+            path,
+            &root,
+            IndexWriteMode::Overlay,
+        )
+        .expect("delete file state");
+        assert!(deleted, "{path} left the visible tree");
+    }
+    let report = refresh_project_communities(&mut conn, &ctx).expect("retire refresh");
+    let after = community_row_versions(&mut conn, &project_id);
+
+    assert!(!report.skipped_unchanged);
+    assert_eq!((report.new_ids, report.retired_ids), (0, 1));
+    assert_eq!(after.keys().copied().collect::<Vec<_>>(), vec![a_id]);
+    assert!(
+        !after.contains_key(&cd_id),
+        "the retired community's row is deleted"
+    );
+    let (watermark_after, signature_after) = project_state(&mut conn, &project_id);
+    assert_eq!(
+        watermark_after, watermark_before,
+        "no id is issued, and the watermark never recycles the retired one"
+    );
+    assert_ne!(
+        signature_after, signature_before,
+        "the new partition signature is stored with the rows"
+    );
+    assert!(
+        refresh_project_communities(&mut conn, &ctx)
+            .expect("settled refresh")
+            .skipped_unchanged
+    );
+}

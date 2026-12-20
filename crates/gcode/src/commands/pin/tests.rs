@@ -995,3 +995,141 @@ fn a_pathless_unpin_retire_failure_renders_as_its_message_alone() -> anyhow::Res
     );
     Ok(())
 }
+
+/// Pin and gap rows of one overlay with their physical row versions (`xmin`), so a test can
+/// tell an untouched row from one deleted and reinserted with equal values.
+fn pin_row_versions(fx: &mut Fixture, overlay: &str) -> Vec<(String, String, bool, bool)> {
+    fx.conn
+        .query(
+            "SELECT file_path, xmin::text, graph_projected, vector_projected
+             FROM code_overlay_pins
+             WHERE overlay_project_id = $1
+             ORDER BY file_path",
+            &[&db::id_param(overlay).expect("overlay id")],
+        )
+        .expect("read pin row versions")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect()
+}
+
+fn gap_row_versions(fx: &mut Fixture, overlay: &str) -> Vec<(String, String)> {
+    fx.conn
+        .query(
+            "SELECT file_path, xmin::text
+             FROM code_overlay_pin_gaps
+             WHERE overlay_project_id = $1
+             ORDER BY file_path",
+            &[&db::id_param(overlay).expect("overlay id")],
+        )
+        .expect("read gap row versions")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
+/// A child pinned to `clean.rs` with `never.rs` as its gap, then marked projected in both
+/// stages, as projection sync leaves it.
+fn pinned_and_projected_child(fx: &mut Fixture, repo: &Repo) -> (String, String) {
+    let ancestor = fx.project("pin-ancestor");
+    let child = fx.project("pin-child");
+    fx.checkout(&ancestor, repo.root());
+    fx.index_selector(
+        &ancestor,
+        repo.root(),
+        "src/clean.rs",
+        "hash-clean",
+        Some(&repo.blob("src/clean.rs")),
+    );
+    let machine_id = fx.machine_id.clone();
+    let first = apply_pin(
+        &mut fx.conn,
+        &machine_id,
+        &child,
+        Some(source_of(&ancestor, repo)),
+    )
+    .expect("first pin");
+    assert_eq!(first.pinned, vec!["src/clean.rs".to_string()]);
+    assert_eq!(first.gaps, vec!["src/never.rs".to_string()]);
+    fx.conn
+        .execute(
+            "UPDATE code_overlay_pins
+             SET graph_projected = true, vector_projected = true
+             WHERE overlay_project_id = $1",
+            &[&db::id_param(&child).expect("child id")],
+        )
+        .expect("mark pins projected");
+    (ancestor, child)
+}
+
+#[test]
+#[serial_test::serial(serial_db)]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+fn unchanged_repin_writes_no_pin_or_gap_rows() {
+    let repo = Repo::new(&[
+        ("src/clean.rs", "pub fn clean() {}\n"),
+        ("src/never.rs", "pub fn never() {}\n"),
+    ]);
+    let mut fx = Fixture::new();
+    let (ancestor, child) = pinned_and_projected_child(&mut fx, &repo);
+    let pins_before = pin_row_versions(&mut fx, &child);
+    let gaps_before = gap_row_versions(&mut fx, &child);
+    let machine_id = fx.machine_id.clone();
+
+    let again = apply_pin(
+        &mut fx.conn,
+        &machine_id,
+        &child,
+        Some(source_of(&ancestor, &repo)),
+    )
+    .expect("unchanged re-pin");
+
+    assert!(again.unpinned.is_empty(), "nothing was unpinned: {again:?}");
+    assert_eq!(
+        pin_row_versions(&mut fx, &child),
+        pins_before,
+        "an unchanged re-pin leaves every pin row version in place"
+    );
+    assert_eq!(
+        gap_row_versions(&mut fx, &child),
+        gaps_before,
+        "an unchanged re-pin leaves every gap row version in place"
+    );
+}
+
+#[test]
+#[serial_test::serial(serial_db)]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+fn unchanged_repin_keeps_projection_state() {
+    let repo = Repo::new(&[
+        ("src/clean.rs", "pub fn clean() {}\n"),
+        ("src/never.rs", "pub fn never() {}\n"),
+    ]);
+    let mut fx = Fixture::new();
+    let (ancestor, child) = pinned_and_projected_child(&mut fx, &repo);
+    let machine_id = fx.machine_id.clone();
+
+    apply_pin(
+        &mut fx.conn,
+        &machine_id,
+        &child,
+        Some(source_of(&ancestor, &repo)),
+    )
+    .expect("unchanged re-pin");
+
+    let state = pin_row_versions(&mut fx, &child)
+        .into_iter()
+        .map(|(path, _, graph, vector)| (path, graph, vector))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        state,
+        vec![("src/clean.rs".to_string(), true, true)],
+        "a pin naming the same version keeps graph_projected and vector_projected"
+    );
+}
