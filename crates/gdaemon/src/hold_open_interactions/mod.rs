@@ -33,7 +33,7 @@ pub mod store;
 
 pub use binding::{Bound, NativeInteractions, bind};
 pub use publish::{ConnectionFrames, ConversationLookup, PendingToolFrames, pending_tool_frame};
-pub use store::{NewInteraction, PendingContext, PendingInteractionStore};
+pub use store::{Held, NewInteraction, PendingContext, PendingInteractionStore, wait_resolution};
 
 #[cfg(test)]
 mod binding_tests;
@@ -41,3 +41,5 @@ mod binding_tests;
 mod db_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod turn_tests;

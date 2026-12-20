@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use gobby_agents::turn::{TurnReducer, WaitResolution};
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
@@ -134,6 +135,35 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
+/// Python's `_resolve_lifecycle_wait` table: how a settled interaction resolves its turn wait.
+pub fn wait_resolution(_kind: &str, _decision: &str) -> WaitResolution {
+    WaitResolution::Ambiguous
+}
+
+/// One created interaction, handed to its creator. [`Held::wait`] waits for its answer; dropping
+/// it unwaited forgets its waiter, so no answer channel outlives a creator that went away.
+pub struct Held {
+    store: Arc<PendingInteractionStore>,
+    id: Uuid,
+}
+
+impl Held {
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    /// Waits for the answer, as [`PendingInteractionStore::wait`] does.
+    pub async fn wait(self) -> Value {
+        self.store.wait(self.id).await
+    }
+
+    /// Keeps the waiter for a later [`PendingInteractionStore::wait`] by id.
+    #[cfg(test)]
+    pub(super) fn detach(self) -> Uuid {
+        self.id
+    }
+}
+
 fn unique_violation(error: &TransactionError) -> bool {
     matches!(error, TransactionError::Server(error)
         if error.code() == Some(&SqlState::UNIQUE_VIOLATION))
@@ -146,7 +176,7 @@ pub struct PendingInteractionStore {
 }
 
 impl PendingInteractionStore {
-    pub fn new(pool: Arc<Pool>) -> Arc<Self> {
+    pub fn new(pool: Arc<Pool>, _turns: Arc<dyn TurnReducer>) -> Arc<Self> {
         Arc::new(Self {
             pool,
             live: Mutex::new(Live::default()),
@@ -163,10 +193,23 @@ impl PendingInteractionStore {
         self.live().waiters.len()
     }
 
+    /// Callers queued on the turn gate: counted up just before an acquisition and down once
+    /// it is acquired.
+    #[cfg(test)]
+    pub(super) fn gate_contenders(&self) -> usize {
+        0
+    }
+
+    /// Interactions whose timeout could not expire their row and are not yet terminal.
+    #[cfg(test)]
+    pub(super) fn timed_out_count(&self) -> usize {
+        0
+    }
+
     /// Expires every pending row of the same session and kind, inserts the new row as
     /// `pending`, and starts its waiter and timeout task. A unique-index race is retried after
     /// superseding again, three tries at 50 ms times the attempt (Python's figures).
-    pub async fn create(self: &Arc<Self>, request: NewInteraction<'_>) -> anyhow::Result<Uuid> {
+    pub async fn create(self: &Arc<Self>, request: NewInteraction<'_>) -> anyhow::Result<Held> {
         let id = Uuid::new_v4();
         let timeout_seconds =
             i32::try_from(request.timeout_seconds).context("interaction timeout out of range")?;
@@ -198,7 +241,10 @@ impl PendingInteractionStore {
             Self::time_out(&store, id).await;
         });
         live.timeouts.insert(id, timeout.abort_handle());
-        Ok(id)
+        Ok(Held {
+            store: Arc::clone(self),
+            id,
+        })
     }
 
     /// Supersede and insert in one transaction; answers the superseded ids.

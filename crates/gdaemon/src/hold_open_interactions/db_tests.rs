@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
-use super::{NewInteraction, PendingContext, PendingInteractionStore};
+use super::tests::RecordingTurns;
+use super::{Held, NewInteraction, PendingContext, PendingInteractionStore};
 
 pub(super) const SESSION: Uuid = Uuid::from_u128(0x1111_1111_1111_4111_8111_1111_1111_1111);
 const OTHER_SESSION: Uuid = Uuid::from_u128(0x3333_3333_3333_4333_8333_3333_3333_3333);
@@ -33,6 +34,8 @@ pub(super) struct Fixture {
     pub(super) admin: Client,
     pub(super) pool: Arc<Pool>,
     pub(super) store: Arc<PendingInteractionStore>,
+    /// The turn reducer the store writes through.
+    pub(super) turns: Arc<RecordingTurns>,
     schema: String,
     database_url: String,
     admin_pid: i32,
@@ -74,9 +77,11 @@ impl Fixture {
                 acquire_timeout: Duration::from_secs(5),
             },
         )?);
+        let turns = RecordingTurns::new();
         Ok(Self {
             admin,
-            store: PendingInteractionStore::new(Arc::clone(&pool)),
+            store: PendingInteractionStore::new(Arc::clone(&pool), turns.clone()),
+            turns,
             pool,
             schema,
             database_url,
@@ -105,12 +110,26 @@ impl Fixture {
         ))
     }
 
+    /// Creates an interaction and keeps its waiter for a later wait by id.
     pub(super) async fn create(
         &self,
         session_id: Uuid,
         kind: &str,
         timeout_seconds: u32,
     ) -> Result<Uuid> {
+        Ok(self
+            .create_held(session_id, kind, timeout_seconds)
+            .await?
+            .detach())
+    }
+
+    /// Creates an interaction from provider `claude` and hands back its guard.
+    pub(super) async fn create_held(
+        &self,
+        session_id: Uuid,
+        kind: &str,
+        timeout_seconds: u32,
+    ) -> Result<Held> {
         let payload = json!({"tool_name": "Bash", "arguments": {"command": "ls"}});
         self.store
             .create(NewInteraction {
@@ -127,7 +146,7 @@ impl Fixture {
 
 /// A waiter already parked on `id`: on the current-thread test runtime the yield runs the
 /// spawned task up to its first pending await.
-async fn spawn_waiter(
+pub(super) async fn spawn_waiter(
     store: &Arc<PendingInteractionStore>,
     id: Uuid,
 ) -> tokio::task::JoinHandle<Value> {
@@ -322,7 +341,7 @@ async fn serial_db_cancelled_wait_leaves_no_waiter_once_settled() -> Result<()> 
 
 /// A log sink the test reads back.
 #[derive(Clone, Default)]
-struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(super) struct Captured(pub(super) Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Captured {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -368,7 +387,8 @@ async fn serial_db_failed_timeout_expire_wakes_and_logs_no_payload() -> Result<(
             payload: &payload,
             timeout_seconds: 1,
         })
-        .await?;
+        .await?
+        .detach();
     db.admin
         .batch_execute("DROP TABLE pending_interactions CASCADE")
         .await?;
@@ -476,7 +496,8 @@ async fn serial_db_rebroadcast_answers_pending_rows_per_kind() -> Result<()> {
             payload: &question,
             timeout_seconds: 300,
         })
-        .await?;
+        .await?
+        .detach();
     db.create(OTHER_SESSION, "tool", 300).await?;
 
     let rows: Vec<Value> = db

@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::binding::{NativeInteractions, bind};
 use super::db_tests::{Fixture, SESSION};
-use super::tests::{Bindings, Connections, EQUAL, UNSET, arguments};
+use super::tests::{Bindings, Connections, EQUAL, RecordingTurns, TurnCall, UNSET, arguments};
 use super::{
     ConversationLookup, PendingContext, PendingInteractionStore, PendingToolFrames,
     pending_tool_frame,
@@ -229,6 +229,7 @@ async fn serial_db_bind_shares_one_store_and_expires_leftover_rows() -> Result<(
         Arc::clone(&db.pool),
         Connections::new(false),
         Some(lookup()),
+        db.turns.clone(),
         &mut extensions,
     )
     .await
@@ -258,17 +259,25 @@ async fn serial_db_bind_shares_one_store_and_expires_leftover_rows() -> Result<(
 async fn serial_db_bind_without_a_lookup_touches_nothing() -> Result<()> {
     let db = Fixture::new().await?;
     let live = db.create(SESSION, "tool", 300).await?;
+    // A reducer of its own: the fixture's records the create above.
+    let turns = RecordingTurns::new();
     let mut extensions = Extensions::new();
     let bound = bind(
         Arc::clone(&db.pool),
         Connections::new(false),
         None,
+        turns.clone(),
         &mut extensions,
     )
     .await;
     assert!(bound.is_none());
     assert!(extensions.get::<PendingInteractionStore>().is_none());
     assert_eq!(db.row(live).await?, ("pending".into(), None, None, false));
+    assert_eq!(
+        turns.calls(),
+        Vec::new(),
+        "an unbound startup writes no turn wait"
+    );
     Ok(())
 }
 
@@ -285,11 +294,52 @@ async fn serial_db_bind_survives_a_failed_startup_expiry() -> Result<()> {
         Arc::clone(&db.pool),
         Connections::new(false),
         Some(lookup()),
+        db.turns.clone(),
         &mut extensions,
     )
     .await
     .context("a failed expiry still binds")?;
     assert_eq!(bound.expired, Vec::new());
     assert!(extensions.get::<PendingInteractionStore>().is_some());
+    Ok(())
+}
+
+/// Item 3, daemon startup through `bind`, Python pending_interactions.py:385-404: a row an
+/// earlier process left pending is expired, reported, and its turn wait abandoned with the row's
+/// own session and provider.
+#[tokio::test]
+async fn serial_db_startup_through_bind_abandons_leftover_turn_waits() -> Result<()> {
+    let db = Fixture::new().await?;
+    let leftover = db.create(SESSION, "tool", 300).await?;
+    // The new process's reducer: the fixture's records the earlier process's create.
+    let turns = RecordingTurns::new();
+    let mut extensions = Extensions::new();
+    let bound = bind(
+        Arc::clone(&db.pool),
+        Connections::new(false),
+        Some(lookup()),
+        turns.clone(),
+        &mut extensions,
+    )
+    .await
+    .context("bind with a conversation lookup builds the binding")?;
+    assert_eq!(
+        bound.expired.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![leftover]
+    );
+    assert_eq!(
+        db.row(leftover).await?,
+        ("expired".into(), Some("timeout".into()), None, true)
+    );
+    assert_eq!(
+        turns.calls(),
+        vec![TurnCall::Resolve {
+            session: SESSION,
+            token: leftover.to_string(),
+            resolution: gobby_agents::turn::WaitResolution::Abandoned,
+            source: "pending_interaction:claude".into(),
+            request_id: Some(leftover.to_string()),
+        }]
+    );
     Ok(())
 }
