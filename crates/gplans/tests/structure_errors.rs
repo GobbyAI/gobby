@@ -1,7 +1,8 @@
 //! The text of structural plan errors. Each row holds the `errors` list Python's
-//! `validate_plan_file` gives for the same plan and path. Rows whose name starts with E1 to E4
+//! `validate_plan_file` gives for the same plan and path. Rows whose name starts with E1 to E5
 //! are the named differences: hidden characters escaped outside quotes, no YAML parser text, a
-//! fixed label order, and structured deferral fields, which Python accepts.
+//! fixed label order, structured deferral fields, which Python accepts, and the contract
+//! document named for a plan without phases.
 
 use std::path::Path;
 
@@ -190,16 +191,16 @@ const CASES: &[Case] = &[
         &["Plan file has no kind: deliverable sections: plan.md"],
     ),
     (
-        "no phases",
+        "E5: no phases",
         "plan.md",
         b"**Plan ID:** task-1\n### A1 Work\nkind: deliverable\n**Acceptance:**\n- A1.1 - file: src/a.py\n",
-        &["Plan has deliverable sections but no phase sections. Phases must use canonical IDs matching ^P\\d+$ (e.g. `## P1: Setup`). Headings like `## Phase 1: Setup` or `## 1: Setup` are silently dropped by the parser and cannot anchor expansion. See gobby:references/plan/coverage.md."],
+        &["Plan has deliverable sections but no phase sections. Phases must use canonical IDs matching ^P\\d+$ (e.g. `## P1: Setup`). Headings like `## Phase 1: Setup` or `## 1: Setup` are silently dropped by the parser and cannot anchor expansion. See docs/contracts/plan-coverage.md."],
     ),
     (
-        "phase id with a letter",
+        "E5: phase id with a letter",
         "plan.md",
         b"**Plan ID:** task-1\n## P1a Setup\nkind: framing\n### A1 Work\nkind: deliverable\n**Acceptance:**\n- A1.1 - file: src/a.py\n",
-        &["Plan has deliverable sections but no phase sections. Phases must use canonical IDs matching ^P\\d+$ (e.g. `## P1: Setup`). Headings like `## Phase 1: Setup` or `## 1: Setup` are silently dropped by the parser and cannot anchor expansion. See gobby:references/plan/coverage.md."],
+        &["Plan has deliverable sections but no phase sections. Phases must use canonical IDs matching ^P\\d+$ (e.g. `## P1: Setup`). Headings like `## Phase 1: Setup` or `## 1: Setup` are silently dropped by the parser and cannot anchor expansion. See docs/contracts/plan-coverage.md."],
     ),
     (
         "test artifact 'tests/a.py'",
