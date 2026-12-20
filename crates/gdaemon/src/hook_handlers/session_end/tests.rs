@@ -140,6 +140,7 @@ fn ordinary_terminal() -> Vec<Call> {
         step(UnbindEpicWorkspace),
         Call::WorkflowCleanupAvailable,
         step(DeleteStepInstances),
+        step(UnregisterProcessor),
         step(ReleasePlanningLocks),
         step(WriteStatus(Expired)),
         Call::LiveTerminal,
@@ -150,6 +151,7 @@ fn ordinary_nonterminal(status: SessionEndStatus) -> Vec<Call> {
     vec![
         step(MarkRecentlyHandled),
         step(EnqueueAutoLink { cwd: None }),
+        step(UnregisterProcessor),
         step(ReleasePlanningLocks),
         step(WriteStatus(status)),
     ]
@@ -237,6 +239,7 @@ async fn session_end_spawned_clear_cancels_without_successor_or_duplicate_termin
         step(EnqueueAutoLink { cwd: None }),
         Call::WorkflowCleanupAvailable,
         step(DeleteStepInstances),
+        step(UnregisterProcessor),
         step(ReleasePlanningLocks),
         step(WriteStatus(Expired)),
     ];
@@ -402,6 +405,7 @@ async fn session_end_orders_all_graceful_exit_effects_and_preserves_the_response
         step(UnbindEpicWorkspace),
         Call::WorkflowCleanupAvailable,
         step(DeleteStepInstances),
+        step(UnregisterProcessor),
         step(ReleasePlanningLocks),
         step(WriteStatus(Expired)),
         Call::LiveTerminal,
@@ -435,7 +439,10 @@ async fn session_end_continues_after_best_effort_errors_and_stops_after_clear_er
                 session_end(&mut delivery(json!("exit")), &ports).await,
                 Err(failure())
             );
-            assert_eq!(ports.trace(), expected[..=index]);
+            // The processor is unregistered before the error returns.
+            let mut stopped = expected[..=index].to_vec();
+            stopped.push(step(UnregisterProcessor));
+            assert_eq!(ports.trace(), stopped);
         } else {
             let calls = if *effect == Call::LiveTerminal {
                 &expected[..expected.len() - 1]
@@ -460,7 +467,14 @@ async fn session_end_continues_after_best_effort_errors_and_stops_after_clear_er
             session_end(&mut delivery(json!("clear")), &ports).await,
             Err(failure())
         );
-        assert_eq!(ports.trace(), [step(MarkRecentlyHandled), step(effect)]);
+        assert_eq!(
+            ports.trace(),
+            [
+                step(MarkRecentlyHandled),
+                step(effect),
+                step(UnregisterProcessor)
+            ]
+        );
     }
 }
 
@@ -547,7 +561,9 @@ async fn session_end_replays_the_recorded_admitted_bodies() {
                     .iter()
                     .position(|call| *call == Call::WorkflowCleanupAvailable)
                     .expect("workflow guard");
-                assert_eq!(ports.trace(), calls[..=failure_index], "{label}");
+                let mut stopped = calls[..=failure_index].to_vec();
+                stopped.push(step(UnregisterProcessor));
+                assert_eq!(ports.trace(), stopped, "{label}");
             } else {
                 assert_allow!(label, hook, &ports, &calls).await;
             }

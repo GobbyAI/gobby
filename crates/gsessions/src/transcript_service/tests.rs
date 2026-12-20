@@ -5,11 +5,57 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    SessionRow, TranscriptReference, TranscriptRoots, WindowOrder, WindowRequest, render_reference,
+    Owned, SessionRow, TranscriptFolders, TranscriptReference, TranscriptRoots, WindowOrder,
+    WindowRequest, count_activity, render_reference,
 };
 
 #[path = "../../tests/support/session_row.rs"]
 pub(crate) mod session_row;
+
+/// The live transcript is counted while it is a file inside the transcript folders. One outside
+/// them is never read, and an archive that cannot be decompressed counts as no transcript.
+#[test]
+fn activity_is_counted_only_from_the_sessions_own_transcript() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let folders = || TranscriptFolders::new(&home, None);
+    let project = home.join(".claude/projects/project");
+    let outside = base.join("outside");
+    let archive_root = base.join("archives");
+    let user = json!({
+        "type": "user", "uuid": "one", "timestamp": "2026-01-01T00:00:00Z",
+        "message": {"role": "user", "content": "go"},
+    });
+    let assistant = json!({
+        "type": "assistant", "uuid": "two", "timestamp": "2026-01-01T00:00:01Z",
+        "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "reading"},
+            {"type": "tool_use", "id": "tool-1", "name": "Read", "input": {}},
+        ]},
+    });
+    for folder in [&project, &outside, &archive_root] {
+        fs::create_dir_all(folder).unwrap();
+        fs::write(folder.join("live.jsonl"), format!("{user}\n{assistant}\n")).unwrap();
+    }
+    let count = |recorded: &std::path::Path, external_id: &str| {
+        count_activity(&Owned {
+            row: session_row::row(Uuid::from_u128(7), Some(recorded), external_id),
+            archive_root: archive_root.clone(),
+            folders: Some(folders()),
+        })
+        .unwrap()
+    };
+
+    assert_eq!(
+        count(&project.join("live.jsonl"), "recorded"),
+        Some([1, 1]),
+        "tool calls, then turns"
+    );
+    assert_eq!(count(&outside.join("live.jsonl"), "outside"), None);
+    fs::write(archive_root.join("broken.jsonl.gz"), "not gzip").unwrap();
+    assert_eq!(count(&project.join("gone.jsonl"), "broken"), None);
+}
 
 /// Text comes from the transcript, the model from its settings file, and the input tokens are
 /// its own settings' count less its parent's.

@@ -337,10 +337,6 @@ fn live_tail(file: &mut File, max_records: usize) -> io::Result<(Vec<Vec<u8>>, b
     Ok((lines, truncated))
 }
 
-#[allow(
-    dead_code,
-    reason = "consumed by the local transcript service in the next port commit"
-)]
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ActivityCounts {
     pub(crate) message_count: usize,
@@ -348,10 +344,11 @@ pub(crate) struct ActivityCounts {
     pub(crate) tool_call_count: usize,
 }
 
-#[allow(
-    dead_code,
-    reason = "consumed by the local transcript service in the next port commit"
-)]
+/// The counts of an index that holds its own stored turn count.
+pub(crate) fn index_activity(index: &super::index::TranscriptIndex) -> ActivityCounts {
+    activity_counts(index, Some(index.session_stats.turn_count))
+}
+
 pub(crate) fn activity_counts(
     index: &super::index::TranscriptIndex,
     stored_turn_count: Option<usize>,
