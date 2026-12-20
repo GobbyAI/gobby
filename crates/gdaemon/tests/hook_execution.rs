@@ -98,6 +98,9 @@ mod turn_begin_replay;
 #[path = "hook_execution/live_seat.rs"]
 mod live_seat;
 
+#[path = "hook_execution/native_repair.rs"]
+mod native_repair;
+
 /// Each lane's own rows.
 #[path = "hook_execution/lanes"]
 mod lanes {

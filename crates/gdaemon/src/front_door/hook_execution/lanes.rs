@@ -33,6 +33,7 @@ use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::model::SessionRow;
+use gobby_sessions::ports::AutomaticTerminalRepair;
 use gobby_sessions::processor::Processor;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_terminals::composer_ledger::BlockReason;
@@ -422,6 +423,10 @@ pub trait LaneOverrides: Send + Sync {
         None
     }
     fn receipt_inbox(&self) -> Option<PathBuf> {
+        None
+    }
+    /// The repair a Codex terminal hook runs on its saved native seat.
+    fn terminal_repair(&self) -> Option<Arc<dyn AutomaticTerminalRepair>> {
         None
     }
 }
