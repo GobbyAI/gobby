@@ -460,7 +460,16 @@ enum Extra {
     Relay,
     TaskClaim,
     SessionArgument,
+    Operator,
 }
+
+/// The four operator tools an operating fixture composes Native on `gobby-tasks-ops`.
+pub(crate) const OPERATOR_TOOLS: [&str; 4] = [
+    "doctor_tasks",
+    "get_task_stats",
+    "get_validation_history",
+    "restore_tasks",
+];
 
 /// The synthetic configuration write a configuring fixture adds to the Native server.
 pub(crate) const CONFIG_WRITE: &str = "config_write";
@@ -623,7 +632,7 @@ impl ToolFamily for Family {
             ]
             .into_iter()
             .chain(match self.1 {
-                Extra::None | Extra::TaskClaim => Vec::new(),
+                Extra::None | Extra::TaskClaim | Extra::Operator => Vec::new(),
                 Extra::ConfigWrite => vec![Family::tool(&self.0, CONFIG_WRITE, |_, principal| {
                     config_write(principal)
                 })],
@@ -955,6 +964,11 @@ impl Fixture {
         Self::built(hub, GatewayMount::Native, None, Extra::TaskClaim).await
     }
 
+    /// The native mount with `operator_fragments` composed Native on `gobby-tasks-ops`.
+    pub(crate) async fn operating(hub: &Hub) -> Self {
+        Self::built(hub, GatewayMount::Native, None, Extra::Operator).await
+    }
+
     /// The native mount with [`SESSION_TOOL`] and [`UUID_TOOL`] compiled Native, `/mcp`
     /// callers resolved against the hub, and every probe answered.
     pub(crate) async fn session_argument(hub: &Hub) -> Self {
@@ -1016,6 +1030,24 @@ impl Fixture {
                 ),
             ));
         }
+        if extra == Extra::Operator {
+            let pool = Pool::build(
+                hub.run.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-operator-fixture".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )
+            .expect("the operator fixture pool")
+            .with_fence(gobby_core::write_fence::WriteFence::new(
+                "operator-fixture",
+                1,
+            ));
+            families.extend(gobby_tasks::mcp::compose(
+                gobby_tasks::mcp::operator_fragments(Arc::new(pool)),
+            ));
+        }
         let registry = ToolRegistry::new(families).expect("the fixture family composes");
         let entries = [
             "native_tool",
@@ -1037,6 +1069,15 @@ impl Fixture {
         .chain(
             (extra == Extra::TaskClaim)
                 .then_some((ToolKey::new("gobby-tasks", "claim_task"), Backend::Native)),
+        )
+        .chain(
+            OPERATOR_TOOLS
+                .into_iter()
+                .filter(|_| extra == Extra::Operator)
+                .map(|tool| {
+                    let server = gobby_tasks::mcp::OPS_SERVER;
+                    (ToolKey::new(server, tool), Backend::Native)
+                }),
         );
         let policy = Arc::new(Preflight::new(WorkerHandle::new(current.clone())));
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
