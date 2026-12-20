@@ -48,6 +48,9 @@ pub struct Fence {
 struct Authority {
     client: ClientWrapper,
     fence: Fence,
+    /// The lease session's server process and lock keys, which a lock check looks up.
+    pid: i32,
+    keys: (i32, i32),
 }
 
 /// Why [`ActiveDaemonLease::run_fenced`] did not return `f`'s value.
@@ -257,13 +260,17 @@ impl ActiveDaemonLease {
         let attempt = timeout(OPERATION_TIMEOUT, async {
             let mut client = self.connect(&self.application_name).await?;
             let keys = resolve_keys(&client).await?;
-            let acquired: bool = client
-                .query_one("SELECT pg_try_advisory_lock($1, $2)", &[&keys.0, &keys.1])
-                .await?
-                .try_get(0)?;
+            let row = client
+                .query_one(
+                    "SELECT pg_try_advisory_lock($1, $2), pg_backend_pid()",
+                    &[&keys.0, &keys.1],
+                )
+                .await?;
+            let acquired: bool = row.try_get(0)?;
             if !acquired {
                 return Ok(None);
             }
+            let pid: i32 = row.try_get(1)?;
             let mut bytes = [0u8; 32];
             rand::rngs::OsRng.try_fill_bytes(&mut bytes)?;
             let secret: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -286,13 +293,18 @@ impl ActiveDaemonLease {
                 signing_secret: row.try_get(1)?,
             };
             transaction.commit().await?;
-            anyhow::Ok(Some((client, fence)))
+            anyhow::Ok(Some(Authority {
+                client,
+                fence,
+                pid,
+                keys,
+            }))
         })
         .await??;
-        let Some((client, fence)) = attempt else {
+        let Some(authority) = attempt else {
             return Ok(false);
         };
-        self.authority = Some(Authority { client, fence });
+        self.authority = Some(authority);
         self.state.send_replace(LeaseState::Active);
         Ok(true)
     }
@@ -352,18 +364,21 @@ impl ActiveDaemonLease {
         };
         let mut loss = LossOnDrop(Some(self.loss()));
         let started = Instant::now();
-        let reply = owner.client.simple_query("SELECT 1");
-        if let Some(mut transition) = transition {
-            let reply = timeout(self.heartbeat_timeout, reply);
-            tokio::pin!(reply);
-            tokio::select! {
-                biased;
-                () = async { drop(transition.wait_for(|transition| *transition).await) } => {
-                    // Finish the same query inside its original answer window.
-                    timeout_at(started + OPERATION_TIMEOUT, &mut reply).await?
-                }
-                answer = &mut reply => answer,
-            }??;
+        let reply = async {
+            owner.client.simple_query("SELECT 1").await?;
+            anyhow::Ok(())
+        };
+        if let Some(transition) = transition {
+            let pool = Arc::clone(&self.pool);
+            let (pid, keys) = (owner.pid, owner.keys);
+            await_supervised_reply(
+                reply,
+                |deadline| lock_check(Arc::clone(&pool), pid, keys, deadline),
+                transition,
+                started,
+                self.heartbeat_timeout,
+            )
+            .await?;
         } else {
             timeout_at(started + OPERATION_TIMEOUT, reply).await??;
         }
@@ -505,6 +520,132 @@ async fn fenced<T, E>(
     }
 }
 
+/// Rounds of the heartbeat timeout after which an unanswered supervised heartbeat is lost,
+/// whatever the lock check says.
+const HEARTBEAT_HARD_ROUNDS: u32 = 4;
+
+/// Whether the lease session still holds the lease lock, as a fresh connection sees it.
+#[derive(Debug, PartialEq, Eq)]
+enum LockCheck {
+    Alive,
+    Absent,
+    /// The check did not answer; never read as absence.
+    Inconclusive(String),
+}
+
+/// Looks up the lease session's lock in `pg_locks` on a fresh pooled connection to the same
+/// database, with checkout and query bounded by `deadline`.
+async fn lock_check(pool: Arc<Pool>, pid: i32, keys: (i32, i32), deadline: Instant) -> LockCheck {
+    let check = async {
+        let client = pool.get().await?;
+        let row = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                 AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                 AND objsubid = 2 AND granted AND pid = $1 \
+                 AND classid = ($2::int4::int8 & 4294967295)::oid \
+                 AND objid = ($3::int4::int8 & 4294967295)::oid)",
+                &[&pid, &keys.0, &keys.1],
+            )
+            .await?;
+        anyhow::Ok(row.try_get::<_, bool>(0)?)
+    };
+    match timeout_at(deadline, check).await {
+        Ok(Ok(true)) => LockCheck::Alive,
+        Ok(Ok(false)) => LockCheck::Absent,
+        Ok(Err(error)) => LockCheck::Inconclusive(format!("{error:#}")),
+        Err(_) => LockCheck::Inconclusive("timed out".into()),
+    }
+}
+
+/// Waits for a supervised heartbeat's one reply. The query is never reissued. Each expired round
+/// of `round` starts a lock check, bounded by one round and by the deadline: a session that still
+/// holds the lock keeps waiting, a verified absence is a loss, and an inconclusive check keeps
+/// waiting. The hard deadline (`HEARTBEAT_HARD_ROUNDS` rounds from `started`) ends the wait in
+/// loss; a transition lowers it to `started + OPERATION_TIMEOUT`, the window the query had before
+/// it. A transition goes first, then an elapsed deadline, so no reply or verdict is accepted after
+/// the deadline.
+async fn await_supervised_reply<R, P, F>(
+    reply: R,
+    mut check: P,
+    mut transition: watch::Receiver<bool>,
+    started: Instant,
+    round: Duration,
+) -> Result<()>
+where
+    R: Future<Output = Result<()>>,
+    P: FnMut(Instant) -> F,
+    F: Future<Output = LockCheck>,
+{
+    let mut end = started + round * HEARTBEAT_HARD_ROUNDS;
+    let mut which = "hard";
+    let mut transitioned = false;
+    let mut next_round = started + round;
+    let mut pending: Option<std::pin::Pin<Box<F>>> = None;
+    tokio::pin!(reply);
+    let deadline = |which: &str| {
+        anyhow::anyhow!(
+            "lease heartbeat unanswered at its {which} deadline ({} ms)",
+            started.elapsed().as_millis()
+        )
+    };
+    loop {
+        tokio::select! {
+            biased;
+            () = async { drop(transition.wait_for(|transition| *transition).await) },
+                if !transitioned =>
+            {
+                transitioned = true;
+                let window = started + OPERATION_TIMEOUT;
+                if window < end {
+                    end = window;
+                    which = "transition";
+                }
+            }
+            () = tokio::time::sleep_until(end) => return Err(deadline(which)),
+            answer = &mut reply => {
+                if Instant::now() >= end {
+                    return Err(deadline(which));
+                }
+                return answer;
+            }
+            verdict = async { pending.as_mut().expect("guarded by is_some").await },
+                if pending.is_some() =>
+            {
+                pending = None;
+                if Instant::now() >= end {
+                    return Err(deadline(which));
+                }
+                let waited = started.elapsed().as_millis();
+                match verdict {
+                    LockCheck::Alive => tracing::warn!(
+                        target: "gobby.lease",
+                        "lease heartbeat unanswered after {waited} ms; \
+                         the lease session still holds the lock"
+                    ),
+                    LockCheck::Absent => {
+                        bail!("lease heartbeat unanswered after {waited} ms; \
+                               the lease session no longer holds the lock")
+                    }
+                    LockCheck::Inconclusive(kind) => tracing::warn!(
+                        target: "gobby.lease",
+                        "lease heartbeat unanswered after {waited} ms; \
+                         the lock check was inconclusive: {kind}"
+                    ),
+                }
+                let now = Instant::now();
+                while next_round <= now {
+                    next_round += round;
+                }
+            }
+            () = tokio::time::sleep_until(next_round), if pending.is_none() => {
+                let bound = (Instant::now() + OPERATION_TIMEOUT.min(round)).min(end);
+                pending = Some(Box::pin(check(bound)));
+            }
+        }
+    }
+}
+
 pub(crate) async fn resolve_keys(client: &ClientWrapper) -> Result<(i32, i32)> {
     let row = client
         .query_one(
@@ -513,4 +654,68 @@ pub(crate) async fn resolve_keys(client: &ClientWrapper) -> Result<(i32, i32)> {
         )
         .await?;
     Ok((row.try_get(0)?, row.try_get(1)?))
+}
+
+#[cfg(test)]
+mod supervised_reply_tests {
+    use super::*;
+
+    const ROUND: Duration = Duration::from_millis(300);
+
+    fn hard(started: Instant) -> Instant {
+        started + ROUND * HEARTBEAT_HARD_ROUNDS
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_ready_exactly_at_the_hard_deadline_is_a_loss() {
+        let (_transition, quiet) = watch::channel(false);
+        let started = Instant::now();
+        let end = hard(started);
+        let reply = async move {
+            tokio::time::sleep_until(end).await;
+            anyhow::Ok(())
+        };
+        let error =
+            await_supervised_reply(reply, |_| async { LockCheck::Alive }, quiet, started, ROUND)
+                .await
+                .expect_err("a reply at the deadline is not accepted");
+        assert!(error.to_string().contains("hard deadline"), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lock_check_verdict_ready_exactly_at_the_hard_deadline_is_not_handled() {
+        // Absent, not Alive: a verdict handled before the deadline would end in its own loss
+        // reason, so only the deadline's reason shows the deadline went first.
+        let (_transition, quiet) = watch::channel(false);
+        let started = Instant::now();
+        let end = hard(started);
+        let check = move |_| async move {
+            tokio::time::sleep_until(end).await;
+            LockCheck::Absent
+        };
+        let error = await_supervised_reply(
+            std::future::pending::<Result<()>>(),
+            check,
+            quiet,
+            started,
+            ROUND,
+        )
+        .await
+        .expect_err("a verdict at the deadline is not accepted");
+        assert!(error.to_string().contains("hard deadline"), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_just_before_the_hard_deadline_is_an_answer() {
+        let (_transition, quiet) = watch::channel(false);
+        let started = Instant::now();
+        let end = hard(started);
+        let reply = async move {
+            tokio::time::sleep_until(end - Duration::from_millis(1)).await;
+            anyhow::Ok(())
+        };
+        await_supervised_reply(reply, |_| async { LockCheck::Alive }, quiet, started, ROUND)
+            .await
+            .expect("a reply before the deadline is an answer");
+    }
 }
