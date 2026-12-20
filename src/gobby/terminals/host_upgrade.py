@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 import uuid
 from collections.abc import Awaitable, Callable
@@ -32,6 +33,8 @@ HOST_BUDGET_SECONDS = 15.0
 REQUEST_TIMEOUT_SECONDS = 10.0
 # The host cannot start an attempt right now; the next tick asks again.
 _ASK_LATER = frozenset({"host_busy", "upgrade_in_progress", "host_draining"})
+
+logger = logging.getLogger(__name__)
 
 Probe = Callable[[], Awaitable[tuple[Any, Any, PingResult]]]
 
@@ -72,6 +75,9 @@ class HostUpgradeCoordinator:
         # In memory on purpose: a daemon restart or a new install tries once more.
         self._refused: set[str] = set()
         self._finished: set[str] = set()
+        # (code, candidate) answers already logged, so a host that keeps
+        # answering host_busy logs once per candidate, not once per tick.
+        self._logged: set[tuple[str, str]] = set()
         self._hash_key: tuple[int, int] | None = None
         self._hash: str | None = None
         self._closed = asyncio.Event()
@@ -172,6 +178,15 @@ class HostUpgradeCoordinator:
             return
         except HostCommandError as exc:
             self._close()
+            if (exc.code, installed) not in self._logged:
+                self._logged.add((exc.code, installed))
+                logger.warning(
+                    "gterm host did not take upgrade to %s (running %s): %s %s",
+                    installed,
+                    ping.binary_sha256,
+                    exc.code,
+                    exc.detail or "",
+                )
             if exc.code in _ASK_LATER:
                 return
             # `upgrade_refused` names no candidate: the installed image is refused.
