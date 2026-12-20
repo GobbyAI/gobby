@@ -1,12 +1,12 @@
 //! A rule's inline tool calls, run in-process as the session the hook is bound to
 //! (`_build_inline_mcp_dispatcher`, src/gobby/hooks/factory.py:391-523).
 //!
-//! A successful call injects no text yet: `format` answers `None`. Missing are the discovery
-//! result format (src/gobby/hooks/dispatchers/mcp.py:150), the review lesson guidance and the
-//! memory index, the last two with their record of what a session was already shown
-//! (src/gobby/workflows/engine/delivery_formatting.py). No door is activated before they land.
+//! A successful call injects the text `_append_injected_mcp_result` would
+//! (mcp_injections.py:446-489), through one record of what the bound session was already shown.
+//! The record is read once per delivery, for the session the calls run as, and only that session
+//! stages it.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use gobby_core::admission::InProcessDispatchError;
@@ -18,6 +18,9 @@ use gobby_workflows::engine::mcp_injection_cache::{
     InlineMcp, InlineMcpCall, InlineMcpOutcome, LateMcpResult,
 };
 use gobby_workflows::engine::native_driver::InlineMcpDelivery;
+use gobby_workflows::engine::observers::{HubObserverReads, ObserverRead};
+use gobby_workflows::engine::receipt_effects::StagedEffects;
+use gobby_workflows::engine::shown_items::{RECORD_VARIABLES, ShownItems};
 use serde_json::{Map, Value};
 
 use crate::mcp::dispatch::InstalledScope;
@@ -63,19 +66,11 @@ impl BoundCalls {
         scope: Arc<InstalledScope>,
         delivery: &InlineMcpDelivery,
     ) -> Self {
-        // A caller is named only for a hook of this machine, in the row's own project, whose
-        // verified agent, if any, is the row's.
-        let session = delivery.binding.clone().filter(|bound| {
-            bound.agent_matches
-                && delivery.checkout_origin == EpochScope::Local
-                && delivery.session_id == Some(bound.session_id)
-                && delivery.project == PassProject::Project(bound.project_id)
-        });
         Self {
             pool,
             tools,
             scope,
-            session,
+            session: caller(delivery),
             prompt: delivery.prompt.clone(),
             project_path: delivery.project_path.clone(),
         }
@@ -158,6 +153,18 @@ impl BoundCalls {
     }
 }
 
+/// The row a delivery's calls run as, and the only one whose record they read and stage. A
+/// caller is named only for a hook of this machine, in the row's own project, whose verified
+/// agent, if any, is the row's.
+pub(in crate::front_door) fn caller(delivery: &InlineMcpDelivery) -> Option<SessionBinding> {
+    delivery.binding.clone().filter(|bound| {
+        bound.agent_matches
+            && delivery.checkout_origin == EpochScope::Local
+            && delivery.session_id == Some(bound.session_id)
+            && delivery.project == PassProject::Project(bound.project_id)
+    })
+}
+
 /// The fixed text of a call that got no answer. It never quotes the tool or the backend.
 fn refusal(error: &InProcessDispatchError) -> &'static str {
     match error {
@@ -190,6 +197,8 @@ pub(in crate::front_door) struct InlineMcpPort {
     calls: BoundCalls,
     results: Arc<InlineResults>,
     deadline: Instant,
+    /// What the bound session was already shown, read on the first formatted result.
+    shown: Mutex<Option<ShownItems>>,
 }
 
 impl InlineMcpPort {
@@ -204,6 +213,32 @@ impl InlineMcpPort {
             calls: BoundCalls::new(pool, tools, scope, delivery),
             results,
             deadline: delivery.deadline,
+            shown: Mutex::new(None),
+        }
+    }
+
+    /// The record, held only between awaits.
+    fn shown(&self) -> MutexGuard<'_, Option<ShownItems>> {
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The record of the session the calls run as. Without one, or when the read fails, every
+    /// item shows and nothing is staged (C1, C5).
+    async fn read_shown(&self) -> ShownItems {
+        let Some(session) = &self.calls.session else {
+            return ShownItems::sessionless();
+        };
+        let reads = HubObserverReads::new(Arc::clone(&self.calls.pool));
+        match reads
+            .variable_subset(session.session_id, &RECORD_VARIABLES)
+            .await
+        {
+            ObserverRead::Available(committed) => ShownItems::read(session.session_id, committed),
+            ObserverRead::Missing => ShownItems::read(session.session_id, Map::new()),
+            ObserverRead::Unavailable | ObserverRead::Deadline => {
+                tracing::debug!(target: "gobby.hooks", "the shown-item record could not be read");
+                ShownItems::unread(session.session_id)
+            }
         }
     }
 
@@ -276,11 +311,35 @@ impl InlineMcp for InlineMcpPort {
 
     fn format<'a>(
         &'a self,
-        _server: &'a str,
-        _tool: &'a str,
-        _result: &'a Value,
+        server: &'a str,
+        tool: &'a str,
+        result: &'a Value,
     ) -> BoxFut<'a, Result<Option<String>, String>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            if self.shown().is_none() {
+                let read = self.read_shown().await;
+                self.shown().get_or_insert(read);
+            }
+            let mut shown = self.shown();
+            let record = shown.get_or_insert_with(ShownItems::sessionless);
+            record.inline_text(server, tool, result).map_err(|error| {
+                // The error names the tool and never quotes the result.
+                tracing::warn!(
+                    target: "gobby.hooks",
+                    server = %server,
+                    tool = %tool,
+                    "inline tool result could not be formatted"
+                );
+                error.to_string()
+            })
+        })
+    }
+
+    fn take_staged(&self) -> StagedEffects {
+        self.shown()
+            .as_mut()
+            .map(ShownItems::take_staged)
+            .unwrap_or_default()
     }
 
     /// Only a hook that may call as the session is given the session's late results.

@@ -474,6 +474,7 @@ impl NativeLifecycle {
             {
                 Recheck::Unchanged => {}
                 Recheck::ProxyBlocked(mut denial) => {
+                    drop_shown_items(pass);
                     // No gate made the block, so its row takes the proxy stage's name.
                     pass.refused(PROXY_STAGE, &data, &state.vars);
                     let reason = proxy_reason(denial.reason.as_deref());
@@ -483,6 +484,7 @@ impl NativeLifecycle {
                     return Ok(outcome(*denial, state, Outcome::Block));
                 }
                 Recheck::EnforcementBlocked(denial) => {
+                    drop_shown_items(pass);
                     return Ok(refuse(denial, pass, &data, state, armed));
                 }
                 Recheck::Replayed(replayed) => {
@@ -509,9 +511,16 @@ impl NativeLifecycle {
                             .insert(name.clone(), Value::Bool(true));
                     }
                 }
-                // RED: a format error injects nothing and is not logged yet.
-                let part = injected(port, &late.call, &late.result).await;
-                response.add_context(part.ok().flatten(), false);
+                match injected(port, &late.call, &late.result).await {
+                    Ok(part) => response.add_context(part, false),
+                    // S6: logged without the result; nothing injected.
+                    Err(error) => tracing::warn!(
+                        "Late mcp_call result {}/{} (rule {}) was not injected: {error}",
+                        late.call.server,
+                        late.call.tool,
+                        late.call.rule_name
+                    ),
+                }
             }
         }
 
@@ -566,7 +575,23 @@ impl DriverLifecycle for NativeLifecycle {
         context: LifecycleContext<'a>,
         pass: &'a mut dyn PassRunner,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        Box::pin(self.evaluate(context, pass))
+        Box::pin(async move {
+            let session = context.session_id;
+            let mut outcome = self.evaluate(context, pass).await?;
+            // The shown-item record joins the receipt once, before the driver persists (S1). It
+            // belongs to the session the rules ran for; any other is refused, never written (C3).
+            if let Some(port) = pass.inline_mcp() {
+                let staged = port.take_staged();
+                if let Some(bound) = &staged.session_id {
+                    let ran_for = session.map(|session| Value::String(session.to_string()));
+                    if ran_for.as_ref() != Some(bound) {
+                        return Err(DriverError::SessionBindingRefused);
+                    }
+                    outcome.staged_effects = outcome.staged_effects.merge(&staged);
+                }
+            }
+            Ok(outcome)
+        })
     }
 
     fn enforces_tools(&self) -> bool {
@@ -631,6 +656,14 @@ fn refuse(
         &[],
     );
     outcome(denial.into_response(), state, Outcome::Block)
+}
+
+/// A block that answers without the first pass's context drops the record of what that context
+/// showed, so the items show again on the next hook (S1).
+fn drop_shown_items(pass: &dyn PassRunner) {
+    if let Some(port) = pass.inline_mcp() {
+        port.take_staged();
+    }
 }
 
 /// `ensure_block_reason` (blocked_tool_recovery.py:146-170) for the proxy-hook block
