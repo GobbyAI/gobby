@@ -129,5 +129,9 @@ gobby-workflows = { path = "../gworkflows", features = ["test-support"] }
 name = "suite"
 path = "tests/suite.rs"
 
+[[test]]
+name = "transcript_check"
+path = "tests/transcript_check/main.rs"
+
 # Native platform integrations keep their unsafe boundaries local.
 [lints]
