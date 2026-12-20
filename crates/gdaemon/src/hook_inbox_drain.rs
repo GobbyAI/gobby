@@ -425,6 +425,19 @@ impl Core {
         }
         let live = self.ledger.is_active(id, None).await.fatal()?;
         let processed = self.ledger.is_processed(id).await.fatal()?;
+        if self.ledger.is_refused(id).await.fatal()? {
+            // The live door refused this hook's claim as another CLI's. It never runs; its
+            // record is released only once the file has moved.
+            let expected = self.ledger.marker(id).await.fatal()?;
+            if !quarantine(path, "session_claimant_mismatch", &identity).await? {
+                return Ok(0);
+            }
+            self.ledger
+                .remove_spool_marker(id, expected, false, spool_gone(path))
+                .await
+                .fatal()?;
+            return Ok(1);
+        }
         let disposition = self.decide(hub, id, map, age, processed, live).await;
         if disposition != "execute" {
             return self.apply(id, path, disposition, &identity).await;
@@ -536,18 +549,8 @@ impl Core {
             "requeued" => {
                 let expected = self.ledger.marker(id).await.fatal()?;
                 if unlink(path, identity).await.fatal()? {
-                    let path = path.to_owned();
                     self.ledger
-                        .remove_spool_marker(
-                            id,
-                            expected,
-                            false,
-                            move || match fs::symlink_metadata(&path) {
-                                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-                                Ok(_) => Ok(false),
-                                Err(error) => Err(error),
-                            },
-                        )
+                        .remove_spool_marker(id, expected, false, spool_gone(path))
                         .await
                         .fatal()?;
                 }
@@ -902,6 +905,16 @@ fn restore_python_claim(inbox: &Path, path: &Path) -> io::Result<bool> {
 
 /// No test races the hub drain's spool boundaries.
 fn boundary(_path: &Path, _boundary: &'static str) {}
+
+/// A marker guard that holds only once the spool file at `path` is gone.
+fn spool_gone(path: &Path) -> impl FnOnce() -> io::Result<bool> + Send + 'static {
+    let path = path.to_owned();
+    move || match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Ok(_) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
 
 async fn unlink(path: &Path, identity: &SpoolIdentity) -> Result<bool> {
     hook_spool::unlink(path, identity, boundary).await

@@ -346,10 +346,16 @@ impl Pending {
         }
     }
 
-    /// Settles the claim after its refusal record was `written`.
-    /// RED 5070a stub: releases the claim, as every refusal did before.
-    async fn refused_with(&mut self, _written: std::io::Result<bool>) {
-        self.release().await;
+    /// Settles the claim after its refusal record was `written`; nothing is released. The record,
+    /// or another owner, holds the marker. A record that was not written leaves the claim
+    /// processing until its lease ends, since a release would let a replay run the refused hook.
+    async fn refused_with(&mut self, written: std::io::Result<bool>) {
+        let Some(lease) = self.disarm() else {
+            return;
+        };
+        if written.is_err() {
+            tracing::error!(target: LOG, "hook envelope {} refusal not recorded", lease.id);
+        }
     }
 
     /// Records `response` as the envelope's terminal answer; whether the claim took it.

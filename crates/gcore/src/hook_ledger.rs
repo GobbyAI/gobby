@@ -225,16 +225,25 @@ impl Ledger {
         self.mutate(id, token, |_| Ok(None)).await
     }
 
-    /// Replaces this owner's processing marker with the refusal of its claim.
-    /// RED 5070a stub: writes nothing and answers false.
-    pub async fn refuse(&self, _id: &str, _token: &str, _code: &str) -> io::Result<bool> {
-        Ok(false)
+    /// Replaces this owner's processing marker with the refusal of its claim, in the same locked
+    /// mutation that checks the status and the token. Replays then answer the duplicate refusal.
+    pub async fn refuse(&self, id: &str, token: &str, code: &str) -> io::Result<bool> {
+        let record = json!({
+            "envelope_id": id,
+            "status": "refused",
+            "refused": code,
+            "owner_token": token,
+        });
+        self.mutate(id, token, move |_| Ok(Some(record))).await
     }
 
-    /// Whether the marker records a refused claim, whatever code it names.
-    /// RED 5070a stub: answers false.
-    pub async fn is_refused(&self, _id: &str) -> io::Result<bool> {
-        Ok(false)
+    /// Whether the marker records a refused claim, whatever code it names. Bytes that are not
+    /// JSON read as processed, as every reader of the ledger reads them.
+    pub async fn is_refused(&self, id: &str) -> io::Result<bool> {
+        Ok(self
+            .marker(id)
+            .await?
+            .is_some_and(|record| record["status"] == "refused"))
     }
 
     /// Recheck the spool and the observed marker under the marker's write lock.
