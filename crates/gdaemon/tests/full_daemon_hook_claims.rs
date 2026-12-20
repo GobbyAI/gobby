@@ -353,11 +353,9 @@ impl Harness {
         registry
     }
 
-    /// Claims with `claim_task` through the assembled candidates as the seat's verified session,
-    /// and checks the answer and the stored claim and link before any hook runs.
-    fn claim_through_assembly(&self, seat: &Seat, task_id: &str) {
-        let registry = self.assembled();
-        let caller = ToolContext {
+    /// The seat's verified session, as the daemon hands it to a dispatched tool.
+    fn caller(seat: &Seat) -> ToolContext {
+        ToolContext {
             session_id: Some(seat.session.clone()),
             project_id: Some(seat.project.clone()),
             machine_id: Some(MACHINE_ID.to_owned()),
@@ -367,13 +365,18 @@ impl Harness {
                 user_id: None,
             }),
             ..Default::default()
-        };
+        }
+    }
+
+    /// Claims with `claim_task` through the assembled candidates as the seat's verified session,
+    /// and checks the answer and the stored claim and link before any hook runs.
+    fn claim_through_assembly(&self, seat: &Seat, task_id: &str) {
         let answer = self
             .runtime
-            .block_on(registry.call(
+            .block_on(self.assembled().call(
                 "gobby-tasks",
                 "claim_task",
-                caller,
+                Self::caller(seat),
                 json!({"task_id": task_id}),
             ))
             .expect("claim_task answers");
@@ -390,6 +393,57 @@ impl Harness {
             &seat.session,
         );
         assert_eq!(links, json!(["claimed"]), "{answer}");
+    }
+
+    /// Releases the seat's own claim with `release_task_claim` through the assembled candidates
+    /// as the seat's verified session. The seat's role, the case's synthetic agent, gets a
+    /// project definition: the recorded global body, rule selection included, plus
+    /// `release_own_claim`, the authority the tool reads. The answer and the cleared holder are
+    /// checked before any hook runs.
+    fn release_through_assembly(&self, seat: &Seat, task_id: &str) {
+        let role = seat.case["seed"][1]["principal"]["agent"]
+            .as_str()
+            .expect("the case names the seat's agent");
+        let granted = self.read(
+            &format!(
+                r#"WITH granted AS (
+                     INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+                     SELECT gen_random_uuid(), $1::text::uuid, name,
+                            definition_json || '{{"capabilities": ["release_own_claim"]}}', true
+                     FROM agent_definitions WHERE project_id IS NULL AND name = '{role}'
+                     RETURNING name
+                 )
+                 SELECT json_agg(name)::text FROM granted"#
+            ),
+            &seat.project,
+        );
+        assert_eq!(granted, json!([role]));
+        let answer = self
+            .runtime
+            .block_on(self.assembled().call(
+                "gobby-tasks",
+                "release_task_claim",
+                Self::caller(seat),
+                json!({
+                    "task_id": task_id,
+                    "holder_session_ref": seat.session,
+                    "reason": "the seat's work is done",
+                }),
+            ))
+            .expect("release_task_claim answers");
+        assert_eq!(answer["task_id"], task_id, "{answer}");
+        assert_eq!(
+            answer["released_from_session_id"],
+            json!(seat.session),
+            "{answer}"
+        );
+        assert_eq!(
+            answer["released_by_session_id"],
+            json!(seat.session),
+            "{answer}"
+        );
+        assert!(answer.get("error").is_none(), "{answer}");
+        assert_eq!(self.holder(task_id), Value::Null, "{answer}");
     }
 
     /// The task's holder, or null.
@@ -623,18 +677,13 @@ fn stop_is_blocked_after_a_claim_through_the_assembled_candidates() {
     harness.teardown();
 }
 
-/// The recorded case releases through the operator's release-claim route, which writes the
-/// release as gobby-tasks storage does; the claim is the assembled tool's.
+/// The claim and its release are both the assembled tools', called as the seat.
 #[test]
 fn stop_is_allowed_after_a_claim_through_the_assembled_candidates_and_release() {
     let harness = hub_harness();
     let (seat, task_id) = recorded_stop(&harness, "hooks_stop_released_allowed");
     harness.claim_through_assembly(&seat, &task_id);
-    harness
-        .runtime
-        .block_on(release_task_claim(&harness.pool, &task_id))
-        .expect("the release commits");
-    assert_eq!(harness.holder(&task_id), Value::Null);
+    harness.release_through_assembly(&seat, &task_id);
     harness.assert_recorded_stop(&seat);
     harness.teardown();
 }
