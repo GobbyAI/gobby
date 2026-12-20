@@ -636,6 +636,7 @@
         "hooks": {
           "adapter_timeout": 26.0,
           "additional_context_limit": 9950,
+          "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
           "provider_timeout": 120
         },
@@ -1806,6 +1807,7 @@
         "hooks": {
           "adapter_timeout": 26.0,
           "additional_context_limit": 9950,
+          "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
           "provider_timeout": 120
         },
