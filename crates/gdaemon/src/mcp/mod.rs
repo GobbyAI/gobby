@@ -95,3 +95,4 @@ pub mod session;
 pub mod session_argument;
 pub mod surface;
 pub mod task_close_candidate;
+pub mod variable_doors;
