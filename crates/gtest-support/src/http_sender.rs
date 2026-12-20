@@ -13,6 +13,12 @@ use crate::corpus_v2::{RESPONSE_HEADER_ALLOWLIST, is_json, normalized_response, 
 /// Per-request timeout, the same ten seconds the gdaemon replay uses.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The read timeout for one replayed request. `path` may carry a query string; `hook_type` is
+/// the hook body's `hook_type` field, when there is one.
+pub fn request_timeout(_method: &str, _path: &str, _hook_type: Option<&str>) -> Duration {
+    SEND_TIMEOUT
+}
+
 /// The credentials a case's `credential` names: `none`, `operator` or `grant`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Credentials {
@@ -229,4 +235,62 @@ pub fn post_json(url: &str, bearer: Option<&str>, body: &Value) -> Result<(u16, 
     let status = response.status();
     let captured = capture(url, response)?;
     Ok((status, captured["response"]["body"].clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ordinary_hook_post_gets_the_hook_client_window() {
+        assert_eq!(
+            request_timeout("POST", "/api/hooks/execute", Some("session-start")),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            request_timeout("POST", "/api/hooks/execute", None),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn a_hook_post_with_a_query_string_gets_the_hook_client_window() {
+        assert_eq!(
+            request_timeout(
+                "POST",
+                "/api/hooks/execute?source=claude",
+                Some("pre-tool-use")
+            ),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn a_permission_request_hook_gets_the_long_window() {
+        assert_eq!(
+            request_timeout("POST", "/api/hooks/execute", Some("permission-request")),
+            Duration::from_secs(115)
+        );
+    }
+
+    #[test]
+    fn every_other_route_keeps_the_send_timeout() {
+        assert_eq!(
+            request_timeout("GET", "/api/hooks/execute", None),
+            SEND_TIMEOUT
+        );
+        assert_eq!(request_timeout("POST", "/api/tasks", None), SEND_TIMEOUT);
+        assert_eq!(
+            request_timeout(
+                "POST",
+                "/api/hooks/execute/extra",
+                Some("permission-request")
+            ),
+            SEND_TIMEOUT
+        );
+        assert_eq!(
+            request_timeout("POST", "/api/tasks?x=1", Some("permission-request")),
+            SEND_TIMEOUT
+        );
+    }
 }
