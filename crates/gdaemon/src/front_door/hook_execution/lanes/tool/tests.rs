@@ -33,7 +33,7 @@ use crate::hook_fact_reads::HookFactReads;
 use crate::hook_handlers::after_tool::AfterToolPorts;
 use crate::hook_handlers::composer::tool_ports::NativeTools;
 use crate::hook_handlers::shell_receipts::{
-    OwnedPath, ShellCheckout, ShellEdits, ShellWriteLedger,
+    OwnedPath, ShellCheckout, ShellEdits, ShellReceiptOwner, ShellWriteLedger,
 };
 use crate::hook_handlers::tool::{BeforeToolAdmission, BeforeToolPorts, BeforeToolTurn};
 
@@ -619,7 +619,7 @@ impl TurnComposer for RecordedTurns {
     }
 }
 
-/// Run `case` over the tool ports with no receipt owner.
+/// Run `case` over the tool ports, with a receipt owner whose ledger holds nothing.
 async fn with_tools<T>(
     pool: &Arc<Pool>,
     turns: &dyn TurnComposer,
@@ -648,11 +648,12 @@ async fn with_tools<T>(
         deadline,
     );
     let services = services(pool, HUB);
+    let receipts = ShellReceiptOwner::new(Arc::clone(pool), NoLedger, owner().scope, HUB);
     let tools = NativeTools {
         pool,
         turns,
         edits: &edits,
-        receipts: None,
+        receipts: &receipts,
         git: GitOperationOwnership::new(&git),
         services: &services,
         skills: &NoAttribution,
@@ -669,8 +670,8 @@ async fn with_tools<T>(
     case(&tools).await
 }
 
-/// The answers of the four shell receipt ports, in delivery order, with no receipt owner.
-async fn answers_without_receipts(
+/// The answers of the four shell receipt ports, in delivery order.
+async fn receipt_answers(
     pool: &Arc<Pool>,
     binding: Option<WakeBinding<'_>>,
 ) -> [(&'static str, Result<Option<String>, HandlerError>); 4] {
@@ -709,21 +710,9 @@ async fn answers_without_receipts(
 }
 
 #[test]
-fn absent_receipt_owner_leaves_shell_receipts_untouched() -> anyhow::Result<()> {
+fn every_receipt_port_requires_the_admitted_session() -> anyhow::Result<()> {
     with_pool(json!({}), async |pool| {
-        assert_eq!(
-            answers_without_receipts(pool, Some(owner())).await,
-            ["begin", "job_tree", "record", "adopt"].map(|port| (port, Ok(None)))
-        );
-        assert_eq!(variables(pool).await?, json!({}));
-        Ok(())
-    })
-}
-
-#[test]
-fn absent_receipt_owner_still_requires_the_admitted_session() -> anyhow::Result<()> {
-    with_pool(json!({}), async |pool| {
-        for (port, answer) in answers_without_receipts(pool, None).await {
+        for (port, answer) in receipt_answers(pool, None).await {
             assert!(
                 matches!(answer, Err(HandlerError::SeamUnavailable { .. })),
                 "{port}: {answer:?}"
