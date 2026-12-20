@@ -16,9 +16,9 @@ use uuid::Uuid;
 use super::LaneHandles;
 use crate::checkout_create_effects::CheckoutCreateEffects;
 use crate::hook_handlers::composer::worktree_ports::NativeWorktrees;
-use crate::hook_handlers::worktree::WorktreePorts;
 use crate::hook_handlers::worktree::native::{LocalScope, Owner};
 use crate::hook_handlers::worktree::setup::ProviderHookSetup;
+use crate::hook_handlers::worktree::{Recovery, WorktreePorts};
 
 mod hooks;
 mod pin;
@@ -34,6 +34,8 @@ pub struct WorktreeLane {
     hooks: ProviderHookSetup<hooks::ProjectHooks>,
     /// Pins a new checkout, reading whether indexing runs on every call.
     pin: CheckoutCreateEffects,
+    /// The folder of create recovery witnesses, under the Gobby home with links resolved.
+    witnesses: PathBuf,
 }
 
 /// Builds the lane from serve's handles.
@@ -48,8 +50,23 @@ impl WorktreeLane {
             root: resolve_user_path(&home.join("worktrees")),
             registry: registry::PgWorktreeRegistry::new(Arc::clone(&pool), home.clone(), hub),
             hooks: hooks::setup(),
+            witnesses: home.join("hooks/worktree-create-recovery"),
             pin: CheckoutCreateEffects::new(home, pool),
         }
+    }
+
+    /// The recovery facts of a delivery the spool admitted under `spool_key`. A delivery with
+    /// no spool key can never recover a create.
+    pub fn recovery<'a>(
+        &'a self,
+        spool_key: Option<&'a str>,
+        detached_replay: bool,
+    ) -> Option<Recovery<'a>> {
+        spool_key.map(|spool_key| Recovery {
+            spool_key,
+            detached_replay,
+            witnesses: &self.witnesses,
+        })
     }
 
     /// The ports for one delivery. `admitted` carries the admitted owner and its repository;

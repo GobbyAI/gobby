@@ -70,6 +70,7 @@ enum Step {
     Deleted(&'static str, Effect<bool>),
     Occupied(Option<Uuid>, Effect<bool>),
     Remove(&'static str, Option<Uuid>, Effect<()>),
+    Adopt(Recovered),
 }
 
 struct Recording {
@@ -270,7 +271,19 @@ impl WorktreePorts for Recording {
             result
         })
     }
+
+    async fn adopt_partial(
+        &self,
+        request: &CreateCheckout<'_>,
+        recovery: &Recovery<'_>,
+    ) -> Recovered {
+        check_create(request, BranchMode::Reuse);
+        assert_eq!(recovery.spool_key, SPOOL_KEY);
+        step!(self, Step::Adopt(result) => result)
+    }
 }
+
+const SPOOL_KEY: &str = "fixture-spool-key";
 
 const LOCAL: HookScope = HookScope::Local {
     session_id: Some(LEAVING),
@@ -283,13 +296,25 @@ fn input(kind: HookEventType, data: Value, cwd: Option<&str>) -> HookEvent {
     event
 }
 
-async fn exercise(mut input: HookEvent, scope: HookScope, steps: Vec<Step>) -> HookResponse {
+async fn exercise(input: HookEvent, scope: HookScope, steps: Vec<Step>) -> HookResponse {
+    exercise_recovering(input, scope, steps, None).await
+}
+
+async fn exercise_recovering(
+    mut input: HookEvent,
+    scope: HookScope,
+    steps: Vec<Step>,
+    recovery: Option<&Recovery<'_>>,
+) -> HookResponse {
     let ports = Recording {
         scope,
         script: Mutex::new(steps.into()),
     };
     let before = input.clone();
     let actual = match input.event_type {
+        HookEventType::WorktreeCreate if recovery.is_some() => {
+            worktree_create_recovering(&mut input, &ports, recovery).await
+        }
         HookEventType::WorktreeCreate => worktree_create(&mut input, &ports).await,
         HookEventType::WorktreeRemove => worktree_remove(&mut input, &ports).await,
         other => panic!("unexpected fixture kind {other:?}"),
@@ -510,6 +535,73 @@ async fn create_branch_inspection_failure_blocks() {
         )
     );
 }
+/// A detached replay of a rowless branch at the base commit, as far as adoption.
+fn adoption(result: Recovered) -> Vec<Step> {
+    let mut steps = create_prefix(Some(PROJECT), true);
+    steps.extend([
+        Step::Tip(Ok(Some(BASE.into()))),
+        Step::Path,
+        Step::Adopt(result),
+    ]);
+    steps
+}
+
+async fn replay(steps: Vec<Step>) -> HookResponse {
+    let input = input(
+        HookEventType::WorktreeCreate,
+        json!({"name": NAME}),
+        Some(REPO),
+    );
+    let recovery = Recovery {
+        spool_key: SPOOL_KEY,
+        detached_replay: true,
+        witnesses: Path::new("fixture-witnesses"),
+    };
+    exercise_recovering(input, LOCAL, steps, Some(&recovery)).await
+}
+
+#[tokio::test]
+async fn an_adoption_refusal_runs_no_setup_or_pin() {
+    // The script ends at the refusal: any setup, pin, registration or rollback call fails.
+    assert_eq!(
+        replay(adoption(Recovered::Refused)).await,
+        blocked(
+            "Cannot recreate branch 'feature-parser': Branch checkout is still present; registration was preserved"
+        )
+    );
+}
+
+#[tokio::test]
+async fn an_adopted_checkout_answers_its_path() {
+    assert_eq!(
+        replay(adoption(Recovered::Completed)).await,
+        allowed_path(CREATED)
+    );
+}
+
+#[tokio::test]
+async fn an_adoption_pin_failure_blocks_without_rollback() {
+    assert_eq!(
+        replay(adoption(Recovered::PinFailed(WorktreeFailure(
+            "index offline".into()
+        ))))
+        .await,
+        blocked("Cannot pin code index for 'feature-parser': index offline")
+    );
+}
+
+#[tokio::test]
+async fn an_unwitnessed_replay_refuses_as_before() {
+    let mut steps = adoption(Recovered::Unwitnessed);
+    steps.push(Step::ClearRegistration(fault(PRESERVED)));
+    assert_eq!(
+        replay(steps).await,
+        blocked(
+            "Cannot recreate branch 'feature-parser': Branch checkout is still present; registration was preserved"
+        )
+    );
+}
+
 #[tokio::test]
 async fn create_branch_registration_failure_blocks() {
     let steps = {

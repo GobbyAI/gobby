@@ -33,7 +33,7 @@ use crate::hook_handlers::session_start::response::StartEffect;
 use crate::hook_handlers::session_start::response::native::SessionStartRuntime;
 use crate::hook_handlers::stop::{self, MirrorTargets};
 use crate::hook_handlers::worktree::native::Owner;
-use crate::hook_handlers::worktree::{worktree_create, worktree_remove};
+use crate::hook_handlers::worktree::{worktree_create_recovering, worktree_remove};
 use crate::hook_startup_registration::HookStartupRegistration;
 
 const DEBUG_ECHO_KEY: &str = "workflow.debug_echo_context";
@@ -231,7 +231,11 @@ impl DoorHandlers<'_> {
         }
         let ports = self.lanes.worktree.ports(admitted);
         if event.event_type == HookEventType::WorktreeCreate {
-            worktree_create(event, &ports).await
+            let recovery = self.lanes.worktree.recovery(
+                self.delivery.spool_key().map(|key| key.as_str()),
+                self.delivery.is_detached_replay(),
+            );
+            worktree_create_recovering(event, &ports, recovery.as_ref()).await
         } else {
             worktree_remove(event, &ports).await
         }
