@@ -2059,6 +2059,10 @@ async fn drain_timeout_withholds_successor_owner() {
             row.enabled || row.withheld.is_some()
         })
     };
+    drop(release_on_unwind);
+    timeout(bound, handle.settled())
+        .await
+        .expect("the predecessor's join ends once its drop is released");
     let settled = cron_proof_worker();
     attach_cron_proof(
         &handle,
@@ -2073,7 +2077,6 @@ async fn drain_timeout_withholds_successor_owner() {
     })
     .await
     .expect("the new proven attachment was admitted");
-    drop(release_on_unwind);
     let after_join = registry.statuses();
     for name in CRON {
         let row = after_join.group(name).unwrap();
