@@ -38,6 +38,8 @@ pub enum WakeMethod {
     Terminal,
     WebChat,
     Sdk,
+    /// A debounced wake of a sub-agent with no terminal, reported as Python's `live_wake`.
+    LiveWake,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,6 +113,7 @@ async fn settle_wake(
         WakeEffect::Refused(reason) => LiveWake::Deferred(Some(method), reason),
         WakeEffect::Failed(reason) => LiveWake::Failed(Some(method), reason),
         WakeEffect::Indeterminate => LiveWake::Indeterminate(method),
+        WakeEffect::Unavailable => LiveWake::Failed(Some(method), "no_live_wake_channel"),
     }
 }
 

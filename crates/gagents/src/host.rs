@@ -77,6 +77,8 @@ pub enum WakeEffect {
     Refused(&'static str),
     Failed(&'static str),
     Indeterminate,
+    /// No channel exists for this route, as when no SDK resumer is registered.
+    Unavailable,
 }
 
 /// The holder of the shared composer lock for a local terminal.
