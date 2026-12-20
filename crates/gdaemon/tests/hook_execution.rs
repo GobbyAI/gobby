@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use gobby_core::admission::{AgentClaims, ProcessStart, VerifiedSocketPeer};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
@@ -1174,8 +1174,10 @@ mod saved_results {
         for delivery in &deliveries {
             let pass = Recorder::new(allow);
             let binding = binding(&hub, parts(&pass, &home));
-            let execution = binding.execute(delivery.admitted());
-            if runtime.block_on(waits_for_a_permit(&permits, execution))? {
+            if runtime
+                .block_on(waits_for_a_permit(&binding, delivery, &permits, &hub.pool))
+                .with_context(|| delivery.hook_type)?
+            {
                 waiting.push(delivery.hook_type);
             }
             if pass.seen().and_then(|seen| seen.tool_response) == Some(json!(TEXT)) {
@@ -1193,41 +1195,89 @@ mod saved_results {
         Ok(())
     }
 
-    /// Each delivery's own window: a delivery runs alone, so its window holds only its own work.
-    const WINDOW: Duration = Duration::from_secs(5);
+    /// The admission budget `Delivery::claude` gives, counted from each delivery's own start.
+    const BUDGET: Duration = Duration::from_secs(30);
 
-    /// Runs `execution` alone while no transcript permit is free, requires it to succeed, and
-    /// says whether it was queued for a permit. An execution that succeeds within its window
-    /// took none, since none was free. One still pending when its window closes gets exactly one
-    /// permit, before it is polled again. Tokio hands a released permit to a queued acquire at
-    /// once (batch_semaphore.rs add_permits_locked), so `try_acquire` then finds none only if
-    /// this execution was queued. A permit still free is a witness failure, not a slow
-    /// delivery. The execution must then succeed within a new window, and the permit it
-    /// returned is taken back, so none is free for the next delivery.
-    async fn waits_for_a_permit<T, E: std::fmt::Debug>(
+    /// Runs `delivery` alone on `binding` while no transcript permit is free, requires it to
+    /// succeed, and says whether it was queued for a permit. It is admitted with a fresh budget
+    /// and bounded only by it. After each poll the test adds one permit and, before polling
+    /// again, tries to take it: tokio hands a released permit to a queued acquire at once
+    /// (batch_semaphore.rs add_permits_locked), so finding none is the event that this
+    /// execution was queued. A permit still free is taken back and polling goes on. An
+    /// execution that finishes first took none, since none was free. Every branch leaves no
+    /// permit free: the one handed over comes back when the execution ends and is taken back.
+    /// A queued execution that outlives its budget fails naming the step it was still on.
+    async fn waits_for_a_permit(
+        binding: &HookExecution,
+        delivery: &Delivery,
         permits: &Semaphore,
-        execution: impl Future<Output = Result<T, E>>,
+        pool: &Pool,
     ) -> Result<bool> {
         ensure!(
             permits.available_permits() == 0,
             "a transcript permit is free"
         );
-        let mut execution = std::pin::pin!(execution);
-        if let Ok(outcome) = tokio::time::timeout(WINDOW, &mut execution).await {
-            ensure!(outcome.is_ok(), "the delivery failed: {:?}", outcome.err());
-            return Ok(false);
+        let mut admitted = delivery.admitted();
+        admitted.deadline = Instant::now() + BUDGET;
+        let deadline = tokio::time::Instant::from_std(admitted.deadline);
+        let mut execution =
+            std::pin::pin!(tokio::time::timeout_at(deadline, binding.execute(admitted)));
+        let queued = loop {
+            tokio::select! {
+                biased;
+                outcome = &mut execution => break outcome.map(|outcome| (false, outcome)),
+                () = tokio::task::yield_now() => {}
+            }
+            permits.add_permits(1);
+            match permits.try_acquire() {
+                Err(TryAcquireError::NoPermits) => {
+                    let event = Instant::now();
+                    let outcome = execution.await;
+                    if outcome.is_err() {
+                        let pending = after_the_permit(permits, pool, event);
+                        if let Ok(free) = permits.try_acquire() {
+                            free.forget();
+                        }
+                        bail!("the delivery outlived its budget after its permit: {pending}");
+                    }
+                    break outcome.map(|outcome| (true, outcome));
+                }
+                Ok(free) => free.forget(),
+                Err(closed) => return Err(closed.into()),
+            }
+        };
+        if queued.as_ref().is_ok_and(|(queued, _)| *queued) {
+            permits.try_acquire()?.forget();
         }
-        permits.add_permits(1);
-        ensure!(
-            matches!(permits.try_acquire(), Err(TryAcquireError::NoPermits)),
-            "the delivery was pending but not queued for a transcript permit"
-        );
-        let outcome = tokio::time::timeout(WINDOW, execution)
-            .await
-            .context("the delivery still waited after its permit")?;
+        let (queued, outcome) = queued.context("the delivery outlived its budget")?;
         ensure!(outcome.is_ok(), "the delivery failed: {:?}", outcome.err());
-        permits.try_acquire()?.forget();
-        Ok(true)
+        ensure!(
+            permits.available_permits() == 0,
+            "a transcript permit was left free"
+        );
+        Ok(queued)
+    }
+
+    /// The step a queued execution was still on when its budget ran out, read while it is
+    /// still alive: the blocking transcript step holds its permit until it returns
+    /// (transcript_service.rs blocking_step), and a hub pool acquire counts as waiting until
+    /// it returns. Only this execution runs, so either one is its own.
+    fn after_the_permit(permits: &Semaphore, pool: &Pool, event: Instant) -> String {
+        let status = pool.status();
+        let step = if permits.available_permits() == 0 {
+            "a blocking transcript step (the transcript read) under its permit"
+        } else if status.waiting > 0 {
+            "a hub pool acquire"
+        } else {
+            "a step after the transcript read with no pool wait (record_submit or close_wait)"
+        };
+        format!(
+            "{step}; {:?} after the permit was handed over; pool size {} available {} waiting {}",
+            event.elapsed(),
+            status.size,
+            status.available,
+            status.waiting,
+        )
     }
 
     /// A saved result is read only for the session a token minted on the hub proves. With no
@@ -1272,8 +1322,10 @@ mod saved_results {
             .build()?;
         let mut reached = Vec::new();
         for (case, binding, _, delivery) in &cases {
-            let execution = binding.execute(delivery.admitted());
-            if runtime.block_on(waits_for_a_permit(&permits, execution))? {
+            if runtime
+                .block_on(waits_for_a_permit(binding, delivery, &permits, &hub.pool))
+                .with_context(|| *case)?
+            {
                 reached.push(*case);
             }
         }
