@@ -1787,5 +1787,7 @@ async fn only_the_trusted_pipeline_binding_carries_step_provenance() {
 
 #[path = "tests/hook_session.rs"]
 mod hook_session;
+#[path = "tests/memory_scope.rs"]
+mod memory_scope;
 #[path = "route_tests.rs"]
 mod route;

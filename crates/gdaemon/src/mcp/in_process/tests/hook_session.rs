@@ -3,8 +3,19 @@
 use gobby_workflows::engine::driver::SessionBinding;
 
 use super::*;
+use crate::mcp::dispatch::InstalledScope;
 use crate::mcp::in_process::call_for_hook_session;
 use crate::mcp::registry_hook::NativeToolsSlot;
+
+/// An installed-scope evaluator these calls never ask: none of them is a memory write.
+fn unasked(url: &str) -> InstalledScope {
+    InstalledScope::fixture(Arc::new(hub_pool(url)))
+}
+
+/// `scope` with an ordinary policy deadline.
+fn by_deadline(scope: &InstalledScope) -> (&InstalledScope, tokio::time::Instant) {
+    (scope, tokio::time::Instant::now() + Duration::from_secs(10))
+}
 
 /// The seeded rows: two sessions of one machine and project, the second owned by a run.
 struct Rows {
@@ -75,11 +86,20 @@ async fn a_hooks_call_runs_as_its_stored_row() {
     let db = hub_pool(hub.url());
     let fixture = Fixture::new().await;
     let slot = slot(&fixture);
+    let scope = unasked(hub.url());
 
     let call = |session: SessionBinding, args: Value| {
-        let (db, slot) = (&db, &slot);
+        let (db, slot, scope) = (&db, &slot, &scope);
         async move {
-            call_for_hook_session(db, slot, &session, (INNER, "record"), arguments(args)).await
+            call_for_hook_session(
+                db,
+                slot,
+                &session,
+                (INNER, "record"),
+                arguments(args),
+                by_deadline(scope),
+            )
+            .await
         }
     };
     let plain = call(
@@ -162,9 +182,17 @@ async fn a_row_that_moved_or_cannot_be_read_makes_no_call() {
         ),
         ("the read fails", &fixture.db, rows.plain.clone()),
     ];
+    let scope = unasked(hub.url());
     for (case, db, session) in cases {
-        let answer =
-            call_for_hook_session(db, &slot, &session, (INNER, "record"), Map::new()).await;
+        let answer = call_for_hook_session(
+            db,
+            &slot,
+            &session,
+            (INNER, "record"),
+            Map::new(),
+            by_deadline(&scope),
+        )
+        .await;
         assert_eq!(
             answer,
             Err(InProcessDispatchError::SeamUnavailable),
@@ -175,8 +203,15 @@ async fn a_row_that_moved_or_cannot_be_read_makes_no_call() {
 
     // Control: the same row, unchanged.
     assert_eq!(rows.plain.machine_id, rows.machine);
-    let answer =
-        call_for_hook_session(&db, &slot, &rows.plain, (INNER, "record"), Map::new()).await;
+    let answer = call_for_hook_session(
+        &db,
+        &slot,
+        &rows.plain,
+        (INNER, "record"),
+        Map::new(),
+        by_deadline(&scope),
+    )
+    .await;
     assert!(answer.is_ok(), "{answer:?}");
 }
 
@@ -195,6 +230,7 @@ async fn a_hook_sends_no_call_to_the_python_backend() {
         &rows.plain,
         (REMOTE, "remote"),
         Map::new(),
+        by_deadline(&unasked(hub.url())),
     )
     .await;
     assert_eq!(answer, Err(InProcessDispatchError::SeamUnavailable));
@@ -216,6 +252,7 @@ async fn a_hook_calls_authority_ends_with_the_call() {
         &rows.plain,
         (OUTER, "relay"),
         Map::new(),
+        by_deadline(&unasked(hub.url())),
     )
     .await
     .expect("the relaying call");

@@ -38,7 +38,7 @@ use crate::hook_handlers::session_start::response::native::SessionStartRuntime;
 use crate::hook_handlers::session_start::response::reported_model::resolve_reported_model;
 use crate::hook_handlers::stop::{self, MirrorTargets};
 use crate::hook_handlers::worktree::native::Owner;
-use crate::hook_handlers::worktree::{worktree_create, worktree_remove};
+use crate::hook_handlers::worktree::{worktree_create_recovering, worktree_remove};
 use crate::hook_startup_registration::HookStartupRegistration;
 
 const DEBUG_ECHO_KEY: &str = "workflow.debug_echo_context";
@@ -103,25 +103,8 @@ impl Lanes {
     }
 }
 
-/// No model resolver is bound: a reported model is not recorded.
-struct UnboundModels;
-
-impl SessionStartRuntime for UnboundModels {
-    fn schedule_compact_continuation<'a>(&'a self, _row: &'a LifecycleRow) -> StartEffect<'a> {
-        Box::pin(async { Err(unbound("the compact continuation")) })
-    }
-
-    fn resolve_model<'a>(
-        &'a self,
-        _source: SessionSource,
-        _model: &'a str,
-    ) -> BoxFut<'a, Option<String>> {
-        Box::pin(async { None })
-    }
-}
-
-/// A prompt's reported model, resolved against the source's provider catalog on the hub. A prompt
-/// schedules no compact continuation.
+/// A prompt's or model switch's reported model, resolved against the source's provider catalog on
+/// the hub. Neither schedules a compact continuation.
 struct CatalogModels<'a>(&'a Pool);
 
 impl SessionStartRuntime for CatalogModels<'_> {
@@ -260,11 +243,12 @@ impl DoorHandlers<'_> {
             Some(Arc::clone(&handles.status)),
             Some(Arc::clone(&handles.activity)),
         );
+        let models = CatalogModels(&handles.pool);
         let ports = self.lanes.observation().ports(
             self.rows,
             &status,
             self.row().map(wake_binding),
-            &UnboundModels,
+            &models,
         );
         match event.event_type {
             Setup => observation::setup(event, &ports).await,
@@ -306,7 +290,11 @@ impl DoorHandlers<'_> {
         }
         let ports = self.lanes.worktree.ports(admitted);
         if event.event_type == HookEventType::WorktreeCreate {
-            worktree_create(event, &ports).await
+            let recovery = self.lanes.worktree.recovery(
+                self.delivery.spool_key().map(|key| key.as_str()),
+                self.delivery.is_detached_replay(),
+            );
+            worktree_create_recovering(event, &ports, recovery.as_ref()).await
         } else {
             worktree_remove(event, &ports).await
         }

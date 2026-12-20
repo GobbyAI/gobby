@@ -206,6 +206,7 @@ impl RuleDriver for DoorRuleDriver<'_> {
                 let queue = QueuedPass {
                     pool: &self.lanes.handles.pool,
                     tools: &self.lanes.handles.tools,
+                    pass: self.inner.installed_pass(),
                     recovery: &self.lanes.handles.recovery,
                     budget: &self.budget,
                     session_id,

@@ -24,7 +24,7 @@ use gobby_workflows::engine::lifecycle::tool_identity;
 use gobby_workflows::engine::native_driver::{
     BlockAuditRow, DriverStore, HubDriverStore, InlineMcpDelivery, RESOLVED_PROJECT_PATH,
 };
-use gobby_workflows::engine::pass::Outcome;
+use gobby_workflows::engine::pass::{Outcome, PassDriver};
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::event::{ContextPart, HookEvent, HookResponse};
 use serde_json::{Map, Value, json};
@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 use super::inline_mcp::{BoundCallError, BoundCalls};
 use crate::hook_handlers::composer::provider_recovery::RecoveryJobs;
+use crate::mcp::dispatch::InstalledScope;
 use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::mcp::server_inventory::ServerInventory;
 
@@ -42,11 +43,15 @@ const LIST_SERVERS: &str = "list_mcp_servers";
 const PROXY_UNSERVED: &str = "the proxy does not serve this call to a hook yet";
 /// The audit id of a block a call gave (rule_evaluator.py, the block_override branch).
 const DISPATCH_BLOCK: &str = "hook-dispatch-safety";
+const NO_SCOPE: &str = "the rule pass has no installed scope to classify a call by";
 
 /// What one delivery's queue runs with: the admitted facts of its pass and the daemon's owners.
 pub(super) struct QueuedPass<'a> {
     pub pool: &'a Arc<Pool>,
     pub tools: &'a NativeToolsSlot,
+    /// The rule pass's own compiled pass, which classifies a memory write as the gateway does.
+    /// Absent, only a `_proxy` call runs.
+    pub pass: Option<Arc<PassDriver>>,
     /// Owns the background calls: they end when the door's lanes drop, or at daemon stop.
     pub recovery: &'a RecoveryJobs,
     pub budget: &'a BlockingBudget,
@@ -124,7 +129,10 @@ impl QueuedPass<'_> {
                 .map(str::to_owned),
             project_path,
         };
-        let bound = BoundCalls::new(Arc::clone(self.pool), self.tools.clone(), &delivery);
+        let bound = self.pass.as_ref().map(|pass| {
+            let scope = Arc::new(InstalledScope::new(Arc::clone(pass), Arc::clone(self.pool)));
+            BoundCalls::new(Arc::clone(self.pool), self.tools.clone(), scope, &delivery)
+        });
         let tools = self.tools.get();
         let inventory = tools.as_deref().map(|tools| ServerInventory {
             pool: self.pool,
@@ -148,7 +156,10 @@ impl QueuedPass<'_> {
             if call.background && !call.captured() && call.server != PROXY {
                 // No call starts after the hook's deadline, a background one included.
                 if Instant::now() < stop_at {
-                    self.background(&bound, call);
+                    match &bound {
+                        Some(bound) => self.background(bound, call),
+                        None => tracing::warn!(target: "gobby.hooks", "{NO_SCOPE}"),
+                    }
                 }
                 continue;
             }
@@ -156,10 +167,12 @@ impl QueuedPass<'_> {
             let limit = call.limit.unwrap_or(DEFAULT_CALL_LIMIT).min(left);
             let answer = if call.server == PROXY {
                 proxy(&call, inventory.as_ref(), self.project, limit).await
-            } else {
+            } else if let Some(bound) = &bound {
                 bound
                     .call(&call.server, &call.tool, &call.arguments, Some(limit))
                     .await
+            } else {
+                Err(BoundCallError::NoResult(NO_SCOPE))
             };
             let (result, success) = match answer {
                 Ok(result) => (result, true),

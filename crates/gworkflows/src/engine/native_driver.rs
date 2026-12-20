@@ -357,7 +357,7 @@ type ReadRuleConfig = Box<dyn Fn() -> RuleConfig + Send + Sync>;
 type OpenInlineMcp = Box<dyn Fn(InlineMcpDelivery) -> Option<Box<dyn InlineMcp>> + Send + Sync>;
 
 pub struct NativeRuleDriver<S, T> {
-    pass: PassDriver,
+    pass: Arc<PassDriver>,
     source: S,
     store: T,
     definitions: DefinitionReads,
@@ -379,10 +379,10 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         lifecycle: Arc<dyn DriverLifecycle>,
     ) -> Self {
         Self {
-            pass: PassDriver::new(CompiledRules::new(
+            pass: Arc::new(PassDriver::new(CompiledRules::new(
                 Arc::new(rule_functions),
                 Arc::new(Templates::new()),
-            )),
+            ))),
             source,
             store,
             definitions,
@@ -395,6 +395,11 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             sessions: Mutex::default(),
             counts: Mutex::default(),
         }
+    }
+
+    /// The driver's own pass, for a caller that evaluates the installed rules outside an event.
+    pub fn pass(&self) -> Arc<PassDriver> {
+        Arc::clone(&self.pass)
     }
 
     /// Bind the factory for one remote delivery's node checkout reads.
@@ -739,6 +744,10 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
 
     fn outcome_snapshot(&self) -> OutcomeSnapshot {
         lock(&self.counts).clone()
+    }
+
+    fn installed_pass(&self) -> Option<Arc<PassDriver>> {
+        Some(self.pass())
     }
 }
 

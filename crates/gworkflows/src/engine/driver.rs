@@ -1,7 +1,7 @@
 //! Caller-facing driver declarations; no driver implementation or route activation.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::FactReads;
-use super::pass::Outcome;
+use super::pass::{Outcome, PassDriver};
 use super::receipt_effects::StagedEffects;
 use super::tool_class::ToolClassPolicy;
 use crate::condition::helpers::sessions::HelperQueries;
@@ -204,4 +204,11 @@ pub trait RuleDriver: Send + Sync {
     }
 
     fn outcome_snapshot(&self) -> OutcomeSnapshot;
+
+    /// The compiled pass this driver evaluates, which a host reads to classify a call the way
+    /// the pass would. A wrapper a host binds as its rule pass must forward it; the default has
+    /// none.
+    fn installed_pass(&self) -> Option<Arc<PassDriver>> {
+        None
+    }
 }

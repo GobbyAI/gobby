@@ -16,6 +16,8 @@ mod gateway_boundary;
 mod host_lending;
 #[path = "hooks_policy/inline_mcp.rs"]
 mod inline_mcp;
+#[path = "hooks_policy/inline_memory_scope.rs"]
+mod inline_memory_scope;
 #[path = "hooks_policy/observer_host.rs"]
 mod observer_host;
 #[path = "hooks_policy/proxy_block_audit.rs"]
@@ -1248,15 +1250,48 @@ fn context_with_lanes(
     frames: &Arc<Frames>,
     worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
     pass: RulePass,
-    (config_publisher, config): (Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>),
+    config: (Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>),
     lanes: Option<Arc<dyn LaneOverrides>>,
+) -> Result<FamilyContext> {
+    context_parts(hub, frames, worker, pass, config, (lanes, None))
+}
+
+/// [`context`] whose lanes call through `tools`, as serve's lanes share the pass's native tools:
+/// a call a pass queues for after it reaches them through the lanes.
+fn context_with_tools(
+    hub: &Hub,
+    frames: &Arc<Frames>,
+    worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
+    pass: RulePass,
+    tools: NativeToolsSlot,
+) -> Result<FamilyContext> {
+    context_parts(
+        hub,
+        frames,
+        worker,
+        pass,
+        config_channel(ConfigEpoch::unpublished()),
+        (None, Some(tools)),
+    )
+}
+
+fn context_parts(
+    hub: &Hub,
+    frames: &Arc<Frames>,
+    worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
+    pass: RulePass,
+    (config_publisher, config): (Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>),
+    (lanes, tools): (Option<Arc<dyn LaneOverrides>>, Option<NativeToolsSlot>),
 ) -> Result<FamilyContext> {
     let mut extensions = ContextExtensions::new();
     extensions.insert(pass);
     extensions.insert(session_codex_observations(None));
     extensions.insert(hub.transcripts.clone());
     extensions.insert(CwdMarkerCheckouts(Checkouts::new(admitted)));
-    let handles = lane_handles(&hub.pool, &hub.transcripts, &hub.home, uuid(HUB)?);
+    let mut handles = lane_handles(&hub.pool, &hub.transcripts, &hub.home, uuid(HUB)?);
+    if let Some(tools) = tools {
+        handles.tools = Arc::new(tools);
+    }
     if let Some(lanes) = lanes {
         extensions.insert(Lanes::build(handles.clone(), Some(lanes)));
     }

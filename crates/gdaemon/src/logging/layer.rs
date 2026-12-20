@@ -122,6 +122,9 @@ impl RouteHandle {
     /// The settings can change meanwhile, so the floor is checked again under the lock the
     /// record is counted and written under.
     pub(crate) fn route(&self, event: &Event<'_>) {
+        if excluded_dependency_event(event) {
+            return;
+        }
         let metadata = event.metadata();
         let target = metadata.target();
         let (Some(surface), Some(level)) = (
@@ -308,6 +311,33 @@ fn count(surface: Surface, level: Level) {
             1,
         );
     }
+}
+
+/// Check a bridge's original target before visiting fields that can format payloads.
+pub(super) fn excluded_dependency_event(event: &Event<'_>) -> bool {
+    let metadata = event.metadata();
+    if classify::excluded_dependency_target(metadata.target()) {
+        return true;
+    }
+    if metadata.fields().field("log.target").is_none() {
+        return false;
+    }
+    let mut original_target = ExcludedOriginalTarget::default();
+    event.record(&mut original_target);
+    original_target.0
+}
+
+#[derive(Default)]
+struct ExcludedOriginalTarget(bool);
+
+impl Visit for ExcludedOriginalTarget {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "log.target" {
+            self.0 |= classify::excluded_dependency_target(value);
+        }
+    }
+
+    fn record_debug(&mut self, _field: &Field, _value: &dyn Debug) {}
 }
 
 /// A record's message and its other fields, in the order they were recorded.

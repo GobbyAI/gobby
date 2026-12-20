@@ -19,7 +19,9 @@ use gobby_core::{
 use rustix::fs::{Access, access};
 use uuid::Uuid;
 
-use super::{BranchMode, CreateCheckout, Effect, Record, RemoveCheckout, WorktreeFailure};
+use super::{
+    BranchMode, CreateCheckout, Effect, PRESERVED, Record, RemoveCheckout, WorktreeFailure,
+};
 use crate::nodes::agents::removal_lock::RemovalLock;
 
 /// Project and machine identities obtained during admission.
@@ -61,6 +63,11 @@ pub trait Registry {
         existing: Option<&Record>,
         request: &CreateCheckout<'_>,
     ) -> Effect<Uuid>;
+    /// Insert the row of a witnessed partial create in one transaction, refusing a foreign or
+    /// same-machine row at the path, any unique conflict and a live occupant.
+    fn adopt(&self, _owner: Owner, _request: &CreateCheckout<'_>) -> Effect<Uuid> {
+        Err(refusal("Worktree adoption is unavailable"))
+    }
 }
 
 /// Git runs as it does under Python: the daemon's environment and the user's and repository's
@@ -77,15 +84,7 @@ impl<'a, R: Registry> LocalWorktrees<'a, R> {
 
     /// Run on the checkout effect worker, which owns blocking Git and filesystem I/O.
     pub fn create_checkout(&self, request: &CreateCheckout<'_>) -> Effect<()> {
-        self.create_checkout_with(request, launch_git, |repo, reference| {
-            let created = registration(repo, request.path)?
-                .ok_or_else(|| refusal("Created checkout registration is unavailable"))?;
-            let head = checkout_head(repo, request.path, &created)?;
-            if created.branch.as_deref() != Some(reference) || head != request.base.commit {
-                return Err(refusal("Created checkout differs from selected commit"));
-            }
-            Ok(())
-        })
+        self.create_witnessed_checkout(request, None)
     }
 
     fn create_checkout_with(
@@ -173,9 +172,7 @@ impl<'a, R: Registry> LocalWorktrees<'a, R> {
         };
         let check = |entry: &Registration| {
             if path_exists(&entry.path)? {
-                return Err(refusal(
-                    "Branch checkout is still present; registration was preserved",
-                ));
+                return Err(refusal(PRESERVED));
             }
             if entry.locked || entry.head != commit {
                 return Err(refusal(
@@ -201,15 +198,7 @@ impl<'a, R: Registry> LocalWorktrees<'a, R> {
     ) -> Effect<Uuid> {
         self.check_create_request(request)?;
         let _lock = checkout_lock(request.path)?;
-        let repo = self.scope.repository;
-        let expected = branch_ref(repo, request.name)?;
-        let entry = registration(repo, request.path)?
-            .ok_or_else(|| refusal("Checkout registration unavailable"))?;
-        if entry.branch.as_deref() != Some(expected.as_str())
-            || checkout_head(repo, request.path, &entry)? != request.base.commit
-        {
-            return Err(refusal("Checkout does not match its pinned branch"));
-        }
+        self.check_registration(request)?;
         if existing.is_some_and(|record| {
             record.project_id != self.scope.owner.project || record.branch != request.name
         }) {
@@ -891,6 +880,9 @@ fn remove_registration(repo: &Path, path: &Path, deadline: Duration) -> Effect<(
     }
     Ok(())
 }
+
+#[path = "native/recovery.rs"]
+pub mod recovery;
 
 #[cfg(test)]
 #[path = "native/tests.rs"]

@@ -15,7 +15,7 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 
 use super::Level;
 use super::classify::surface_for_target;
-use super::layer::{Fields, RouteHandle};
+use super::layer::{Fields, RouteHandle, excluded_dependency_event};
 
 /// Whether this module's subscriber is the process's global one.
 static INSTALLED: OnceLock<bool> = OnceLock::new();
@@ -100,7 +100,7 @@ impl<S: Subscriber> Layer<S> for ProcessLayer {
 fn pre_config(event: &Event<'_>) {
     let printed =
         Level::from_tracing(*event.metadata().level()).is_some_and(|level| level >= Level::Info);
-    if printed {
+    if printed && !excluded_dependency_event(event) {
         let mut fields = Fields::default();
         event.record(&mut fields);
         raw_stderr(&fields.message);
