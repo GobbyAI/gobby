@@ -1,18 +1,17 @@
 use std::sync::Arc;
 
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     extract::{Query, State},
     http::StatusCode,
+    middleware,
     routing::{get, post},
 };
-use gobby_core::admission::Admission;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use super::{InvalidateError, Maintenance};
-use crate::{graph::prompts::PromptError, http::admission::confined, store::StoreError};
+use crate::{graph::prompts::PromptError, http::admission, store::StoreError};
 
 type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
@@ -37,7 +36,13 @@ pub(super) fn router(service: Arc<Maintenance>) -> Router {
         .route("/api/memories/embeddings/reindex", post(reindex))
         .route("/api/memories/crossrefs/rebuild", post(rebuild_crossrefs))
         .route("/api/memories/invalidate", post(invalidate))
-        .route("/api/memories/graph/rebuild/status", get(status))
+        // Status reads the job as every caller sees it, as Python serves it, behind
+        // Python's caller gate, which also admits an agent.
+        .merge(
+            Router::new()
+                .route("/api/memories/graph/rebuild/status", get(status))
+                .route_layer(middleware::from_fn(admission::admit_agent_read)),
+        )
         .with_state(service)
 }
 
@@ -140,21 +145,9 @@ async fn invalidate(
 
 async fn status(
     State(service): State<Arc<Maintenance>>,
-    admission: Option<Extension<Admission>>,
     Query(query): Query<StatusQuery>,
 ) -> Reply {
     let snapshot = service.jobs.snapshot();
-    // A confined caller sees the idle state and its own project's job, never another
-    // project's or an all-project job, whether or not it names the job.
-    let job_project = snapshot["project_id"]
-        .as_str()
-        .and_then(|id| Uuid::parse_str(id).ok());
-    if let Some(project) = confined(admission)
-        && snapshot["status"] != "idle"
-        && job_project.is_none_or(|job| Uuid::parse_str(&project).ok() != Some(job))
-    {
-        return Err((StatusCode::NOT_FOUND, Json(json!({"detail": "Not Found"}))));
-    }
     if let Some(id) = query.job_id.filter(|id| !id.is_empty())
         && snapshot["job_id"].as_str() != Some(&id)
     {

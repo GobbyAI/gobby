@@ -75,3 +75,26 @@ counter, projection journal entry or derived store.
   `crates/gdaemon/tests/memory_cutover.rs` (`record_door_answers_each_caller_class`,
   `record_write_is_claimed_in_every_mode`).
 - GREEN 5188 and its `security-review` attestation are recorded on #26993 by candidate SHA.
+
+## Managed browser graph reads
+
+The graph reads `GET /api/memories/graph`, `/graph/counts`, `/graph/entities`,
+`/graph/entities/{entity_key}/neighbors` and `/graph/rebuild/status` serve every admitted
+caller with its selector as sent, as Python does. No caller, managed browser included, is
+held to its own project: no selector reads every project, and a foreign selector reads that
+project.
+
+| Caller | Graph, entities, neighbors | Counts, rebuild status |
+| --- | --- | --- |
+| API key, operator, ordinary or managed browser cookie | served | served |
+| Agent token | 403 | served (Python `auth_service.py:158-159`) |
+| Every other class | refused as by the record reads | same |
+
+The memory browser scope names the five reads as `ProjectSelector` and no graph write. The
+door consults that scope on a claimed request only, and the graph routes are still relayed,
+so it takes effect when a family claims them; until then the handler gate above decides.
+
+- RED 5206: `304dfd47c26d76d475d0be942e1993be42001358`, 12 tests failed and 3 controls
+  passed, as forecast. Tests: `crates/gmemory/tests/mem2_admission.rs`
+  (`managed_browser_reads_as_python`) and `crates/gdaemon/tests/memory_cutover.rs`
+  (`graph_door_*`).

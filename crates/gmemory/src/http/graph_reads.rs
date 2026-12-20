@@ -1,31 +1,39 @@
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
+    middleware,
     routing::get,
 };
-use gobby_core::admission::Admission;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ProjectQuery, Reply, StoreState, admission::confined, error, unavailable};
+use super::{ProjectQuery, Reply, StoreState, admission, error, unavailable};
 use crate::{
     config::GraphRead,
     graph::{
         crossrefs,
-        reads::{self, ReadError, Scope},
+        reads::{self, ReadError},
     },
     store::MemoryStore,
 };
 
+/// Every caller reads with its selector as sent, as Python serves these routes. Each read
+/// runs behind Python's caller gate: counts also admit an agent, as Python's agent
+/// capability matrix does.
 pub(super) fn router() -> Router<StoreState> {
     Router::new()
         .route("/api/memories/graph", get(memory_graph))
-        .route("/api/memories/graph/counts", get(counts))
         .route("/api/memories/graph/entities", get(entities))
         .route(
             "/api/memories/graph/entities/{entity_key}/neighbors",
             get(neighbors),
+        )
+        .route_layer(middleware::from_fn(admission::admit_read))
+        .merge(
+            Router::new()
+                .route("/api/memories/graph/counts", get(counts))
+                .route_layer(middleware::from_fn(admission::admit_agent_read)),
         )
 }
 
@@ -44,7 +52,6 @@ struct EntityGraphQuery {
 
 async fn memory_graph(
     State(state): State<StoreState>,
-    admission: Option<Extension<Admission>>,
     Query(query): Query<MemoryGraphQuery>,
 ) -> Reply {
     let limit = integer(
@@ -56,7 +63,7 @@ async fn memory_graph(
     )
     .map_err(|detail| invalid_query(vec![detail]))?;
     let store = state.get().ok_or_else(unavailable)?;
-    let project = confined(admission).or_else(|| query.project_id.filter(|id| !id.is_empty()));
+    let project = query.project_id.filter(|id| !id.is_empty());
     crossrefs::memory_graph(store, project.as_deref(), limit)
         .await
         .map(Json)
@@ -69,30 +76,22 @@ async fn memory_graph(
         })
 }
 
-async fn counts(
-    State(state): State<StoreState>,
-    admission: Option<Extension<Admission>>,
-    Query(query): Query<ProjectQuery>,
-) -> Reply {
+async fn counts(State(state): State<StoreState>, Query(query): Query<ProjectQuery>) -> Reply {
     let (_, config) = graph_store(&state)?;
-    reads::counts(config, scope(admission, query.project_id))
+    reads::counts(config, query.project_id)
         .await
         .map(Json)
         .map_err(|failure| {
             log::warn!("FalkorDB graph counts failed: {failure:?}");
             let detail = match failure {
                 ReadError::Unreachable(_) => "FalkorDB unreachable",
-                ReadError::Failed(_) | ReadError::Backing => "Graph count lookup failed",
+                ReadError::Failed(_) => "Graph count lookup failed",
             };
             error(StatusCode::INTERNAL_SERVER_ERROR, detail)
         })
 }
 
-async fn entities(
-    State(state): State<StoreState>,
-    admission: Option<Extension<Admission>>,
-    Query(query): Query<EntityGraphQuery>,
-) -> Reply {
+async fn entities(State(state): State<StoreState>, Query(query): Query<EntityGraphQuery>) -> Reply {
     let limit = integer(query.limit.as_deref(), "limit", 500, 0, None);
     let relationships = integer(
         query.relationship_limit.as_deref(),
@@ -111,7 +110,7 @@ async fn entities(
     reads::entities(
         store,
         config,
-        scope(admission, query.project_id),
+        query.project_id,
         bounded(limit, entity_ceiling),
         bounded(relationships, relationship_ceiling),
     )
@@ -122,20 +121,14 @@ async fn entities(
 
 async fn neighbors(
     State(state): State<StoreState>,
-    admission: Option<Extension<Admission>>,
     Path(key): Path<String>,
     Query(query): Query<ProjectQuery>,
 ) -> Reply {
     let (store, config) = graph_store(&state)?;
-    reads::neighbors(store, config, scope(admission, query.project_id), key)
+    reads::neighbors(store, config, query.project_id, key)
         .await
         .map(Json)
         .map_err(|failure| graph_failure(failure, "Entity neighbor lookup failed"))
-}
-
-/// A confined caller reads its own project and global rows; any other caller keeps its selector.
-fn scope(admission: Option<Extension<Admission>>, selector: Option<String>) -> Scope {
-    confined(admission).map_or(Scope::Selector(selector), Scope::Confined)
 }
 
 fn bounded(requested: i64, ceiling: i64) -> i64 {
@@ -155,8 +148,6 @@ fn graph_store(state: &StoreState) -> Result<(&MemoryStore, GraphRead), (StatusC
 
 fn graph_failure(failure: ReadError, public: &str) -> (StatusCode, Json<Value>) {
     match failure {
-        // The backing lookup already logged its cause.
-        ReadError::Backing => error(StatusCode::INTERNAL_SERVER_ERROR, public),
         ReadError::Unreachable(cause) => {
             log::warn!("FalkorDB entity graph read failed: {cause:?}");
             error(StatusCode::BAD_GATEWAY, "FalkorDB unreachable")
