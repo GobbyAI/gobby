@@ -40,6 +40,15 @@ impl TelegramInboundHandlers {
         if self.questions.handle(&channel.name, message).await? {
             return Ok(true);
         }
+        self.handle_operator_action(channel, message).await
+    }
+
+    /// Dispatches an operator row after the drain has screened it for question replies.
+    pub async fn handle_operator_action(
+        &self,
+        channel: &ChannelConfig,
+        message: &CommsMessage,
+    ) -> Result<bool, SinkError> {
         match &self.actions {
             Some(actions) => Ok(actions.handle(&channel.name, message).await?),
             None => Ok(false),

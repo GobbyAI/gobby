@@ -77,7 +77,7 @@ pub fn is_operator_dm(channel: &ChannelConfig, message: &InboundMessage) -> bool
 }
 
 /// The channel's operator: its only allowed sender, when it names an operator project.
-fn operator_sender(channel: &ChannelConfig) -> Option<String> {
+pub(crate) fn operator_sender(channel: &ChannelConfig) -> Option<String> {
     let project = channel.config_json.get("operator_project_id")?.as_str()?;
     let mut senders = allowed_senders(&channel.config_json);
     (channel.channel_type == "telegram" && !project.is_empty() && senders.len() == 1)

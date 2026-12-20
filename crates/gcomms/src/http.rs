@@ -109,7 +109,7 @@ fn python_row(message: &CommsMessage) -> Value {
         "session_id": message.session_id.map(|id| id.to_string()),
         "status": message.status,
         "error": message.error,
-        "metadata_json": crate::model::without_attachment_digest(&message.metadata_json),
+        "metadata_json": crate::model::without_sink_metadata(&message.metadata_json),
     })
 }
 
@@ -136,7 +136,7 @@ mod tests {
     use crate::model::Direction;
 
     #[test]
-    fn message_projection_keeps_the_attachment_digest_internal() {
+    fn message_projection_keeps_sink_owned_metadata_internal() {
         let row = CommsMessage {
             id: Uuid::nil(),
             channel_id: Uuid::nil(),
@@ -150,7 +150,11 @@ mod tests {
             session_id: None,
             status: "received".into(),
             error: None,
-            metadata_json: json!({ "platform_channel_id": "room", (ATTACHMENT_SHA256_KEY): {"fixture": "private"} }),
+            metadata_json: json!({
+                "platform_channel_id": "room",
+                (ATTACHMENT_SHA256_KEY): {"fixture": "private"},
+                "operator_question": {"kind": "terminal"},
+            }),
         };
         assert_eq!(
             python_row(&row)["metadata_json"],

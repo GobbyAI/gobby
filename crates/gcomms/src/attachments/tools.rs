@@ -194,6 +194,7 @@ fn store_failure_kind(error: &StoreError) -> &'static str {
         StoreError::Pool(_) => "pool",
         StoreError::Read(_) => "query",
         StoreError::Direction => "row",
+        StoreError::QuestionClaim(_) => "question_claim",
         StoreError::Transaction(_) => "transaction",
         StoreError::Insert => "insert",
         StoreError::Generation(_) => "generation",
