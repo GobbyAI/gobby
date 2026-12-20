@@ -728,20 +728,20 @@ async fn comments(
             .as_array_mut()
             .into_iter()
             .flatten()
-            .for_each(zulu_comment);
+            .for_each(zulu_times);
         Ok(page)
     };
     answer(read.await)
 }
 
-/// A comment row's timestamps as FastAPI encodes a UTC datetime: `Z`, not `+00:00`.
-fn zulu_comment(comment: &mut Value) {
+/// A row's timestamps as FastAPI encodes a UTC datetime: `Z`, not `+00:00`.
+fn zulu_times(row: &mut Value) {
     for field in ["created_at", "updated_at"] {
-        if let Some(utc) = comment[field]
+        if let Some(utc) = row[field]
             .as_str()
             .and_then(|text| text.strip_suffix("+00:00"))
         {
-            comment[field] = Value::String(format!("{utc}Z"));
+            row[field] = Value::String(format!("{utc}Z"));
         }
     }
 }

@@ -143,17 +143,19 @@ async fn call(
     }
     let reply = match tool {
         // These take the whole verified context, not only the caller's project.
-        "review_task_memories" | "surface_memories" | "backup_memories" | "restore_memories" => {
-            memory.write_tool_fixture(tool, context, arguments).await
-        }
+        "get_memory"
+        | "review_task_memories"
+        | "surface_memories"
+        | "backup_memories"
+        | "restore_memories" => memory.write_tool_fixture(tool, context, arguments).await,
         "list_memories" | "search_memories" | "memory_stats" => {
             memory
                 .read_tool_fixture(tool, context.project_id.as_deref(), arguments)
                 .await
         }
-        // No handler is connected here yet, whether or not records are bound: get_memory has
-        // none, and the graph and index tools' handlers need a family context. These stay on
-        // Proxy at activation until they are connected.
+        // The graph and index tools are not connected here yet, whether or not records are
+        // bound: their handlers need a family context. They stay on Proxy at activation until
+        // they are connected.
         _ => None,
     };
     reply.ok_or_else(inactive)

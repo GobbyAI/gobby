@@ -13,8 +13,6 @@ pub use macos_process::{
     session_processes,
 };
 
-const SERVER_NOFILE_LIMIT_TARGET: libc::rlim_t = 8192;
-
 #[cfg(test)]
 fn raw_command_argv(command: &str, flag: &str) -> Vec<std::ffi::OsString> {
     vec!["/bin/sh".into(), flag.into(), command.into()]
@@ -64,52 +62,6 @@ fn shell_quote(value: &str) -> String {
     }
 
     format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-pub fn raise_server_nofile_limit() {
-    match raise_nofile_limit(SERVER_NOFILE_LIMIT_TARGET) {
-        Ok(None) => {}
-        Ok(Some((previous, target))) => {
-            tracing::info!(previous, target, "raised server file descriptor soft limit")
-        }
-        Err(err) => tracing::warn!(err = %err, "failed to raise server file descriptor limit"),
-    }
-}
-
-fn raise_nofile_limit(
-    target: libc::rlim_t,
-) -> std::io::Result<Option<(libc::rlim_t, libc::rlim_t)>> {
-    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    let mut limit = unsafe { limit.assume_init() };
-    let Some(target) = target_nofile_soft_limit(limit.rlim_cur, limit.rlim_max, target) else {
-        return Ok(None);
-    };
-
-    let previous = limit.rlim_cur;
-    limit.rlim_cur = target;
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    Ok(Some((previous, target)))
-}
-
-fn target_nofile_soft_limit(
-    current: libc::rlim_t,
-    hard: libc::rlim_t,
-    target: libc::rlim_t,
-) -> Option<libc::rlim_t> {
-    let target = if hard == libc::RLIM_INFINITY {
-        target
-    } else {
-        target.min(hard)
-    };
-
-    (current < target).then_some(target)
 }
 
 pub fn write_clipboard(bytes: &[u8]) -> bool {

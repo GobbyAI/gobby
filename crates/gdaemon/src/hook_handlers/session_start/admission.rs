@@ -33,7 +33,10 @@ pub enum StartLookup<'a> {
         external_id: &'a str,
         kind: StartRowKind,
     },
-    AcrossProjects(&'a str),
+    AcrossProjects {
+        external_id: &'a str,
+        machine: Uuid,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -316,7 +319,10 @@ pub(super) async fn admit_session_start_verified(
             Ok(None) => scoped_lookup(
                 ports,
                 event,
-                StartLookup::AcrossProjects(&external),
+                StartLookup::AcrossProjects {
+                    external_id: &external,
+                    machine,
+                },
                 machine,
                 None,
             )
@@ -443,7 +449,7 @@ async fn scoped_lookup(
                 StartLookup::Exact {
                     external_id, kind, ..
                 } => row.external_id == external_id && row.kind == kind,
-                StartLookup::AcrossProjects(external_id) => {
+                StartLookup::AcrossProjects { external_id, .. } => {
                     row.external_id == external_id && row.kind == StartRowKind::Terminal
                 }
             }

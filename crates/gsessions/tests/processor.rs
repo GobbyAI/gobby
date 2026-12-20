@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, SubsecRound, TimeDelta, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
@@ -35,14 +36,13 @@ use gobby_sessions::processor::{
     SessionFlushResult,
 };
 use gobby_sessions::tail_cursor::{
-    CursorError, TailCursor, TranscriptTurnInterrupt, TurnObservation, TurnObserver,
-    lifecycle_interrupt_from_lines,
+    CursorError, TailCursor, TurnObservation, TurnObserver, lifecycle_interrupt_from_lines,
 };
 use gobby_sessions::transcript_mirror::{Effect, MirrorError, TranscriptMirror};
 use gobby_sessions::transcript_processing::ModelWindows;
 use gobby_sessions::transcripts::index::get_or_build_index;
 use gobby_sessions::transcripts::parser::CliFormat;
-use gobby_sessions::turn_interrupt::TurnInterruptObserver;
+use gobby_sessions::transcripts::paths::TranscriptFolders;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
@@ -1412,18 +1412,37 @@ enum CursorSubject {
     Observer(TurnObserver),
 }
 
+/// Every source's transcripts under `root`.
+fn folders_at(root: &Path) -> TranscriptFolders {
+    let mut config = ConfigEpoch::unpublished();
+    let values = Arc::make_mut(&mut config.active_values);
+    for source in ["claude", "codex", "droid", "grok", "agy"] {
+        values.insert(
+            format!("session_lifecycle.{source}_transcript_dir"),
+            json!(root),
+        );
+    }
+    TranscriptFolders::new(root, Some(&config))
+}
+
 impl CursorSubject {
-    fn open(scenario: &Value, path: Option<&Path>) -> Result<Option<Self>, CursorError> {
+    fn open(
+        root: &Path,
+        source: &str,
+        scenario: &Value,
+        path: Option<&Path>,
+    ) -> Result<Option<Self>, CursorError> {
+        let folders = folders_at(root);
         if let Some(observer) = scenario["observer"].as_str() {
             let observation = match observer {
                 "interrupt" => TurnObservation::Interrupt,
                 "turn_settled" => TurnObservation::Settled,
                 other => panic!("unknown observer {other}"),
             };
-            TurnObserver::open(string(&scenario["source"]), path, observation)
+            TurnObserver::open(&folders, string(&scenario["source"]), path, observation)
                 .map(|observer| observer.map(Self::Observer))
         } else {
-            TailCursor::at_eof(path).map(|cursor| Some(Self::Cursor(cursor)))
+            TailCursor::at_eof(&folders, source, path).map(|cursor| Some(Self::Cursor(cursor)))
         }
     }
 
@@ -1481,6 +1500,7 @@ fn check_cursor_error(error: &CursorError, expected: &Value, label: &str) {
     let prefix = match error {
         CursorError::Unavailable => "Transcript cursor not available",
         CursorError::NoPath => "session has no transcript path",
+        CursorError::Refused => "transcript is outside its source's folder",
         CursorError::Open(_) => "transcript is unavailable",
         CursorError::Read(_) => "transcript became unavailable",
         CursorError::Replaced => "transcript was replaced",
@@ -1513,7 +1533,7 @@ fn replay_cursor(document: &str, id: &str) {
         let path = scenario["transcript"]
             .as_str()
             .map(|name| fixture_path(root, name));
-        let mut subject = match CursorSubject::open(scenario, path.as_deref()) {
+        let mut subject = match CursorSubject::open(root, source, scenario, path.as_deref()) {
             Ok(Some(subject)) => {
                 assert_eq!(
                     json!(subject.kind()),
@@ -1590,6 +1610,158 @@ cursor_cases!(COMPACT:
     compact_boundary_droid_fresh_compacted,
 );
 
+/// Writes one JSON record per line, creating the file's folders.
+#[cfg(unix)]
+fn write_records(path: &Path, records: &[Value]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let lines: String = records.iter().map(|record| format!("{record}\n")).collect();
+    fs::write(path, lines).unwrap();
+}
+
+#[cfg(unix)]
+fn append_record(path: &Path, record: &Value) {
+    let mut file = OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(file, "{record}").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn cursor_opens_only_a_transcript_of_its_sources_own_root() {
+    let home = TempDir::new().unwrap();
+    let folders = TranscriptFolders::new(home.path(), None);
+    let projects = home.path().join(".claude/projects");
+    let ordinary = projects.join("project/session.jsonl");
+    let codex = home.path().join(".codex/sessions/rollout-session.jsonl");
+    let outside = home.path().join("elsewhere/session.jsonl");
+    for path in [&ordinary, &codex, &outside] {
+        write_records(path, &[json!({"type": "user"})]);
+    }
+    let link = |target: &Path, name: &str| {
+        let link = projects.join(name);
+        std::os::unix::fs::symlink(target.parent().unwrap(), &link).unwrap();
+        link.join("session.jsonl")
+    };
+    let (linked_in, linked_out) = (link(&ordinary, "in"), link(&outside, "out"));
+    let droid = home.path().join(".factory/sessions");
+    fs::create_dir(droid.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&projects, &droid).unwrap();
+    let linked_root = droid.join("project/session.jsonl");
+    assert!(linked_root.is_file(), "the root leads to a transcript");
+    let cases = [
+        ("an ordinary file", "claude", &ordinary, "opened"),
+        ("a folder linked inside", "claude", &linked_in, "opened"),
+        ("a folder linked out", "claude", &linked_out, "refused"),
+        ("a file outside", "claude", &outside, "refused"),
+        ("another source's root", "claude", &codex, "refused"),
+        ("a source without its root", "grok", &ordinary, "refused"),
+        ("an unknown source", "unknown", &ordinary, "refused"),
+        ("a root that is a link", "droid", &linked_root, "refused"),
+    ];
+    let actual = cases.map(|(name, source, path, _)| {
+        let outcome = match TailCursor::at_eof(&folders, source, Some(path)) {
+            Ok(_) => "opened",
+            Err(CursorError::Refused) => "refused",
+            Err(_) => "another error",
+        };
+        (name, outcome)
+    });
+    assert_eq!(actual, cases.map(|(name, .., outcome)| (name, outcome)));
+}
+
+#[cfg(unix)]
+#[test]
+fn cursor_stays_in_the_folder_it_opened() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("root");
+    let folder = root.join("day");
+    let other = dir.path().join("other");
+    let path = folder.join("session.jsonl");
+    let record = |text: &str| json!({"type": "user", "text": text});
+    write_records(&path, &[record("history")]);
+    write_records(&other.join("session.jsonl"), &vec![record("foreign"); 8]);
+    let mut cursor = TailCursor::at_eof(&folders_at(&root), "claude", Some(&path)).unwrap();
+    append_record(&path, &record("appended"));
+
+    fs::rename(&folder, dir.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(&other, &folder).unwrap();
+    let fresh = cursor.fresh_records().map_err(|error| error.to_string());
+    let tail = cursor
+        .tail_records(None, None)
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        (fresh, tail),
+        (
+            Ok(vec![record("appended")]),
+            Ok(vec![record("history"), record("appended")])
+        )
+    );
+}
+
+/// Guard: a folder linked inside the root is read, and a changed file is still noticed there.
+#[cfg(unix)]
+#[test]
+fn cursor_reads_a_folder_linked_inside_the_root_and_notices_a_changed_file() {
+    let dir = TempDir::new().unwrap();
+    let folder = dir.path().join("day");
+    let file = folder.join("session.jsonl");
+    write_records(&file, &[json!({"n": 1})]);
+    let linked = dir.path().join("linked");
+    std::os::unix::fs::symlink(&folder, &linked).unwrap();
+    let path = linked.join("session.jsonl");
+    let folders = folders_at(dir.path());
+    let open = || TailCursor::at_eof(&folders, "claude", Some(&path)).unwrap();
+
+    let mut cursor = open();
+    append_record(&file, &json!({"n": 2}));
+    assert_eq!(cursor.fresh_records().unwrap(), [json!({"n": 2})]);
+
+    let replacement = folder.join("replacement");
+    write_records(&replacement, &[json!({"n": 3}), json!({"n": 4})]);
+    fs::rename(&replacement, &file).unwrap();
+    assert!(matches!(cursor.fresh_records(), Err(CursorError::Replaced)));
+
+    let mut cursor = open();
+    OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(1)
+        .unwrap();
+    assert!(matches!(
+        cursor.fresh_records(),
+        Err(CursorError::Truncated)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn grok_turns_come_only_from_the_transcripts_own_folder() {
+    let home = TempDir::new().unwrap();
+    let folders = TranscriptFolders::new(home.path(), None);
+    let folder = home.path().join(".grok/sessions/project/session");
+    let other = home.path().join("elsewhere");
+    let path = folder.join("updates.jsonl");
+    for (folder, turn) in [(&folder, "turn_started"), (&other, "turn_ended")] {
+        write_records(&folder.join("updates.jsonl"), &[json!({})]);
+        write_records(&folder.join("events.jsonl"), &[json!({"type": turn})]);
+    }
+    let open = || TurnObserver::open(&folders, "grok", Some(&path), TurnObservation::Settled);
+    let mut observer = open().unwrap().expect("Grok records its turns");
+    assert_eq!(observer.observe(), Some(false), "control");
+
+    fs::rename(&folder, home.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(&other, &folder).unwrap();
+    let reopened = open().map(|observer| observer.is_some());
+    assert_eq!(
+        (
+            observer.observe(),
+            matches!(reopened, Err(CursorError::Refused))
+        ),
+        (Some(false), true),
+        "the open observer's answer, then whether a new one is refused"
+    );
+}
+
 #[test]
 fn cursor_lifecycle_interrupt_from_lines() {
     let id = "cursor_lifecycle_interrupt_from_lines";
@@ -1607,33 +1779,6 @@ fn cursor_lifecycle_interrupt_from_lines() {
         assert_eq!(
             json!(actual),
             expected["interrupted"],
-            "{id} query {}",
-            index + 1
-        );
-    }
-}
-
-#[tokio::test]
-async fn cursor_turn_interrupt_initiated() {
-    let id = "cursor_turn_interrupt_initiated";
-    let case = fixture_case(CURSOR, id);
-    let dir = TempDir::new().unwrap();
-    let root = dir.path();
-    prepare_files(root, &case["files"]);
-    let queries = array(&case["queries"]);
-    let answers = array(&case["expect"]["answers"]);
-    assert_eq!(queries.len(), answers.len(), "{id}");
-    for (index, (query, expected)) in queries.iter().zip(answers).enumerate() {
-        assert_eq!(query, &expected["query"], "{id} query {}", index + 1);
-        let path = query["transcript"]
-            .as_str()
-            .map(|name| fixture_path(root, name));
-        let actual = TranscriptTurnInterrupt
-            .turn_interrupt_initiated(query["source"].as_str(), path.as_deref())
-            .await;
-        assert_eq!(
-            actual,
-            Ok(expected["initiated"].as_bool().unwrap()),
             "{id} query {}",
             index + 1
         );
@@ -1687,7 +1832,12 @@ impl HandoffStageHost for HandoffHost {
 fn interrupt_observation_refusal_reaches_handoff() -> anyhow::Result<()> {
     let dir = TempDir::new()?;
     let path = dir.path().join("not-present.jsonl");
-    let opened = TurnObserver::open("codex", Some(&path), TurnObservation::Interrupt);
+    let opened = TurnObserver::open(
+        &folders_at(dir.path()),
+        "codex",
+        Some(&path),
+        TurnObservation::Interrupt,
+    );
     let refusal = match opened {
         Err(CursorError::Open(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             CursorError::Open(error).to_string()

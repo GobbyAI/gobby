@@ -170,12 +170,12 @@ fn recorded_cases() -> Vec<UpdateCase> {
     ]
 }
 
-fn generated(size: usize) -> String {
+pub(super) fn generated(size: usize) -> String {
     UNIT_TEXT.repeat(size / UNIT_TEXT.len() + 1)[..size].to_owned()
 }
 
 /// The size a `@large_body:N@` placeholder names, if `text` is one.
-fn large_body(text: &str) -> Option<usize> {
+pub(super) fn large_body(text: &str) -> Option<usize> {
     text.strip_prefix("@large_body:")?
         .strip_suffix('@')?
         .parse()
@@ -380,7 +380,7 @@ fn expected_frames(case: &Value, answer: &Value) -> Vec<Value> {
 
 /// A synthetic closure evaluator that allows a close only when the snapshot says every child is
 /// closed, as the recordings' rules did: a vacated parent left with an open child stays open.
-struct ChildrenClosed;
+pub(super) struct ChildrenClosed;
 
 impl ClosureEvaluator for ChildrenClosed {
     fn evaluate<'a>(
